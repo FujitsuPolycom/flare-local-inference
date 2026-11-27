@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, path::Path, thread};
+use std::{collections::HashSet, thread};
 
 pub struct NativeModel {
     pub(super) ranks: Vec<NativeResources>,
@@ -311,7 +311,6 @@ impl NativeModel {
                 (descriptor, None, Some(cores), FilesRef::Payload(source))
             }
         };
-        let root = files.path();
         // A multi-host core holds every rank; each host keeps only the bundle it serves, so
         // it never maps another rank's storage.
         let cluster = match (descriptor.cluster.take(), options.cluster_rank) {
@@ -915,7 +914,7 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
-            model.prepare_offload(root, options, progress, active, planned_offload_host)?;
+            model.prepare_offload(options, progress, active, planned_offload_host)?;
         }
         Ok(model)
     }
@@ -924,7 +923,6 @@ impl NativeModel {
     /// pools, and scan its record directory.
     unsafe fn prepare_offload(
         &mut self,
-        root: &Path,
         options: &LoadOptions,
         progress: &StartupProgress,
         max_active: usize,
@@ -964,15 +962,18 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
+        let integrated = self.ranks.iter().any(|rank| rank.integrated);
         let prepared = crate::offload::prepare_with_inputs_budget(
             &options.prefix_cache,
-            root,
             identity,
             geometry,
             contexts,
-            max_active,
-            staging,
-            shard,
+            crate::offload::PrepareInputs {
+                max_active,
+                input_staging: staging,
+                shard,
+                integrated,
+            },
             planned_host_budget,
         )?;
         phase.finish(self.attach_offload(prepared)?);
@@ -1318,9 +1319,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model
-                    .prepare_offload(Path::new("unopened-core"), &options, &progress, 1, None)
-                    .unwrap();
+                model.prepare_offload(&options, &progress, 1, None).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -1331,9 +1330,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let error =
-            unsafe { model.prepare_offload(Path::new("unopened-core"), &options, &progress, 1, None) }
-                .unwrap_err();
+        let error = unsafe { model.prepare_offload(&options, &progress, 1, None) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 

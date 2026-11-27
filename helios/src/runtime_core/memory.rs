@@ -833,8 +833,12 @@ impl NativeModel {
             let (device, tier_host) = options.prefix_cache.headroom_with_inputs_for_budget(
                 self.ranks.len(),
                 &layout,
-                active,
-                staging != 0,
+                crate::offload::PrepareInputs {
+                    max_active: active,
+                    input_staging: staging,
+                    shard: self.cluster().map(|cluster| (cluster.rank, cluster.world)),
+                    integrated: integrated > 0,
+                },
                 capture.then_some(minimum_pages),
                 initial_budget,
             )?;
@@ -1522,6 +1526,57 @@ mod tests {
             ),
             2 * gib - 512 * mib
         );
+
+        // Disk-only offload on integrated GPUs stays bounded at two streaming windows
+        // (`intake_slots(layout, 1)`) even when an explicit `--memory-limit` unlocks
+        // extra unified memory, leaving the difference for GPU KV pages, while warm+disk
+        // retains concurrency-scaled intake under the same explicit/SoC budget.
+        let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 1 << 20)], 8 << 20)];
+        let layout = flare_selene::Layout::new(&geometry).unwrap();
+        let active = 16;
+        let bounded =
+            flare_selene::offload::intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
+        let full =
+            flare_selene::offload::intake_slots(&layout, active) as u64 * layout.page_record_bytes;
+        assert!(bounded < full);
+        let inputs = crate::offload::PrepareInputs {
+            max_active: active,
+            input_staging: 0,
+            shard: None,
+            integrated: true,
+        };
+        let disk_only = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(0),
+            disk: Some("records".into()),
+            disk_limit: Some(10 * gib),
+            ..Default::default()
+        };
+        let gb10 = MemorySnapshot {
+            free: 90 * gib,
+            total: 128 * gib,
+        };
+        let limit = Some(MemoryLimit::Bytes(100 * gib));
+        let initial_disk_budget = integrated_offload_host_budget(gb10, 20 * gib, limit, 0);
+        assert_eq!(initial_disk_budget, 80 * gib);
+        let (disk_dev, disk_host) = disk_only
+            .headroom_with_inputs_for_budget(1, &layout, inputs, None, initial_disk_budget)
+            .unwrap();
+        assert_eq!(disk_host, bounded);
+        let kv_budget =
+            limited_budget(gb10, 20 * gib, limit, HEADROOM_BYTES, true, disk_dev + disk_host)
+                .unwrap();
+        assert_eq!(kv_budget, 80 * gib - (disk_dev + bounded));
+
+        let warm_bytes = 64 * mib;
+        let warm_and_disk = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(warm_bytes),
+            ..disk_only
+        };
+        let orin_warm_budget = integrated_offload_host_budget(orin8, 4 * gib, None, warm_bytes);
+        let (_, warm_host) = warm_and_disk
+            .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
+            .unwrap();
+        assert_eq!(warm_host, warm_bytes + full);
     }
 
     #[test]
