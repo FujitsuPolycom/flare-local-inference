@@ -89,6 +89,144 @@ fn export_reuse_weights(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[pyfunction]
+fn export_verified_reusable_weight_bytes(
+    py: Python<'_>,
+    cache: String,
+    model: String,
+    world_size: usize,
+    architecture: Vec<i32>,
+    preparation_manifest: String,
+    profiles: String,
+) -> PyResult<u64> {
+    py.detach(|| {
+        verified_reusable_weight_bytes(
+            std::path::Path::new(&cache),
+            &model,
+            world_size,
+            &architecture,
+            &preparation_manifest,
+            &profiles,
+        )
+    })
+    .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+#[allow(deprecated)]
+fn verified_reusable_weight_bytes(
+    cache: &std::path::Path,
+    model: &str,
+    world_size: usize,
+    architecture: &[i32],
+    preparation_manifest_json: &str,
+    profiles: &str,
+) -> Result<u64> {
+    let publishers = super::conversion::payload_publishers(profiles)?;
+    if publishers.is_empty() || !cache.is_dir() {
+        return Ok(0);
+    }
+    let manifest_value: serde_json::Value = serde_json::from_str(preparation_manifest_json)?;
+    let expected: super::wire::PreparationManifest =
+        super::binding::message("PreparationManifest", &manifest_value)?;
+    helios_core::runtime_core::validate_preparation_manifest(&expected)?;
+
+    let Ok(root) = cache::Root::open(cache) else {
+        return Ok(0);
+    };
+    let Ok(Some(entry)) = root.resolve(&cache::model_key(model)?) else {
+        return Ok(0);
+    };
+    let Ok(primary) = root.primary(&entry) else {
+        return Ok(0);
+    };
+    let Ok(metadata) = reader::Metadata::open(&primary) else {
+        return Ok(0);
+    };
+    let Ok(catalog) = protection::verify(
+        &metadata.envelope,
+        &publishers,
+        protection::Selection::Catalog,
+    ) else {
+        return Ok(0);
+    };
+    if catalog.core().model_identity != model {
+        return Ok(0);
+    }
+
+    let mut verified_ids = BTreeSet::new();
+    let mut total_bytes = 0u64;
+    for deployment in 0..catalog.deployment_count() {
+        let Ok(body) = catalog.deployment_body(deployment) else {
+            continue;
+        };
+        if body.tensor_parallel as usize != world_size
+            || (!architecture.is_empty() && body.architecture != architecture)
+        {
+            continue;
+        }
+        let Ok(Some(previous)) = helios_core::runtime_core::resolve_preparation(
+            body.preparation.as_ref(),
+            body.rebuild.as_ref(),
+        ) else {
+            continue;
+        };
+        if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected) {
+            continue;
+        }
+        let Ok(verified) = protection::verify(
+            &metadata.envelope,
+            &publishers,
+            protection::Selection::Deployment {
+                deployment,
+                rank: None,
+            },
+        ) else {
+            continue;
+        };
+        let mut record_slice = |role: i32, slice: &pwire::PayloadSlice| {
+            // Only non-tuned stable weight payloads are guaranteed to retain identical
+            // content-addressed digests on a fresh export without `--reuse-weights`.
+            if role != pwire::PayloadRole::Weights as i32 {
+                return;
+            }
+            let Ok(raw_id): std::result::Result<[u8; 32], _> =
+                slice.payload_id.as_slice().try_into()
+            else {
+                return;
+            };
+            let id = helios_core::core::PayloadId::from_bytes(raw_id);
+            if !verified_ids.insert(id) {
+                return;
+            }
+            let Ok(declared_len) = verified.catalog().length(&slice.payload_id) else {
+                return;
+            };
+            if let Ok(Some(object)) = root.payload(id)
+                && object.length() == declared_len
+            {
+                total_bytes = total_bytes.saturating_add(declared_len);
+            }
+        };
+        for rank in verified.ranks() {
+            for initializer in &rank.initializers {
+                if let Some(source) = initializer.source.as_ref()
+                    && let Some(slice) = source.slice.as_ref()
+                {
+                    record_slice(source.role, slice);
+                }
+            }
+        }
+        if let Some(engram) = verified.deployment().and_then(|dep| dep.engram.as_ref()) {
+            for source in engram_uses(engram) {
+                if let Some(slice) = source.slice.as_ref() {
+                    record_slice(source.role, slice);
+                }
+            }
+        }
+    }
+    Ok(total_bytes)
+}
+
 pub(crate) fn open_source(
     cache: &std::path::Path,
     model: &str,
@@ -597,6 +735,10 @@ fn map_groups(
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(export_reuse_weights, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        export_verified_reusable_weight_bytes,
+        module
+    )?)?;
     module.add_class::<NativeWeightSource>()?;
     Ok(())
 }

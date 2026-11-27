@@ -10,9 +10,14 @@ prefix snapshots borrow KV backing while retained; an idle snapshot slot costs
 no physical memory. Active requests need at least 8,192 tokens each.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import warnings
 
 from ignition.declaration import Checkpoint, Recipe
 from ignition.errors import CapacityError, UsageError
@@ -37,6 +42,365 @@ CACHE_STATES_PER_REQUEST = 8
 SUPPORTED_CAPABILITIES = ((8, 7), (10, 3), (12, 0), (12, 1))
 SUPPORTED_ARCHITECTURES = "SM87, SM103, SM120, or SM121"
 _GIB = 1 << 30
+EXPORT_EXECUTION_FLOOR_BYTES = 256 << 20
+EXPORT_EXECUTION_CAP_BYTES = 1 << 30
+
+
+@dataclass(frozen=True)
+class FilesystemSpace:
+    path: Path | str
+    device: int
+    free_bytes: int
+
+
+def probe_filesystem(path: Path | str) -> FilesystemSpace:
+    """Resolve `path` through its deepest existing ancestor and query device ID and free bytes."""
+    display = Path(path).expanduser()
+    current = display if display.is_absolute() else Path.cwd() / display
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    resolved = current.resolve()
+    return FilesystemSpace(
+        path=display,
+        device=os.stat(resolved).st_dev,
+        free_bytes=shutil.disk_usage(resolved).free,
+    )
+
+
+def probe_export_storage(core_cache: Path | str | None,
+                         export_staging: Path | str | None = None) -> dict | None:
+    """Capture serializable filesystem availability for `core_cache` and `export_staging`."""
+    if core_cache is None and export_staging is None:
+        return None
+    cache_space = None if core_cache is None else probe_filesystem(core_cache)
+    effective_staging = export_staging if export_staging is not None else core_cache
+    stage_space = None if effective_staging is None else probe_filesystem(effective_staging)
+    return {
+        "core_cache": None if cache_space is None else {
+            "path": str(cache_space.path),
+            "device": cache_space.device,
+            "free_bytes": cache_space.free_bytes,
+        },
+        "export_staging": None if stage_space is None else {
+            "path": str(stage_space.path),
+            "device": stage_space.device,
+            "free_bytes": stage_space.free_bytes,
+        },
+    }
+
+
+def _space_from_dict(entry: dict | None) -> FilesystemSpace | None:
+    if entry is None:
+        return None
+    return FilesystemSpace(
+        path=str(entry["path"]),
+        device=int(entry["device"]),
+        free_bytes=int(entry["free_bytes"]),
+    )
+
+
+def _model_cache_key(model_id: str) -> str:
+    """Encode `model_id` into the lossless directory name used by `helios::core::cache::model_key`."""
+    pieces = []
+    for byte in model_id.encode("utf-8"):
+        if (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122) or byte in (45, 46):
+            pieces.append(chr(byte))
+        else:
+            pieces.append(f"_{byte:02X}")
+    return "".join(pieces)
+
+
+def _verified_planned_blob_bytes(
+    core_cache: Path | str | None,
+    planned_payloads: Iterable[tuple[str, int]] | None,
+) -> int:
+    """Sum verified content-addressed blob bytes in `core_cache/blobs` for exact `(sha256_hex, nbytes)` pairs."""
+    if core_cache is None or planned_payloads is None:
+        return 0
+    blobs_dir = Path(core_cache).expanduser() / "blobs"
+    try:
+        if not blobs_dir.is_dir():
+            return 0
+    except OSError:
+        return 0
+    seen_ids: set[str] = set()
+    total = 0
+    for raw_id, declared_nbytes in planned_payloads:
+        digest = str(raw_id).strip().lower()
+        if (
+            declared_nbytes <= 0
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or digest in seen_ids
+        ):
+            continue
+        blob_path = blobs_dir / f"{digest}.safetensors"
+        try:
+            stat_result = blob_path.stat()
+        except OSError:
+            continue
+        if stat_result.st_size >= declared_nbytes:
+            seen_ids.add(digest)
+            total += declared_nbytes
+    return total
+
+
+def _verified_manifest_reusable_weight_bytes(
+    core_cache: Path | str | None,
+    model_id: str,
+    plan: "Plan | None",
+    profiles: list[dict] | tuple[dict, ...] | None,
+) -> int:
+    """Query verified reusable stable weight bytes matching `plan`'s exact checkpoint revision and weight parameters."""
+    if (
+        core_cache is None
+        or not model_id
+        or plan is None
+        or not profiles
+        or not plan.checkpoint.revision
+    ):
+        return 0
+    try:
+        import flare_heliopause
+        from types import SimpleNamespace
+        from ignition.preparation.rebuild_manifest import from_plan
+
+        model_ref = SimpleNamespace(directory=None, checkpoint=plan.checkpoint, recipe=plan.recipe)
+        manifest = from_plan(model_ref, plan)
+        architecture = list(plan.gpus[0].capability) if plan.gpus else []
+        return int(
+            flare_heliopause.export_verified_reusable_weight_bytes(
+                str(Path(core_cache).expanduser()),
+                model_id,
+                plan.world_size,
+                architecture,
+                json.dumps(manifest),
+                json.dumps(list(profiles)),
+            )
+        )
+    except Exception:
+        return 0
+
+
+def _checkpoint_host_weight_bytes(checkpoint: Checkpoint | None) -> int:
+    """Estimate non-device checkpoint payload bytes (such as host-resident Engram or PLE tables) published on rank zero."""
+    if checkpoint is None:
+        return 0
+    return max(checkpoint.mapped_host_bytes, checkpoint.stored_bytes - checkpoint.device_bytes)
+
+
+def _export_execution_bytes_per_rank(graph_bytes: int) -> int:
+    return min(EXPORT_EXECUTION_CAP_BYTES, max(EXPORT_EXECUTION_FLOOR_BYTES, graph_bytes // 4))
+
+
+def _check_rank_export_disk(
+    *,
+    rank: int,
+    host_name: str,
+    ranks_on_host: int,
+    weights_per_rank: int,
+    exec_per_rank: int,
+    cache_space: FilesystemSpace | None,
+    stage_space: FilesystemSpace | None,
+    skip_weights: bool,
+    host_weight_bytes: int = 0,
+    verified_reusable_bytes: int = 0,
+) -> list[str]:
+    if cache_space is None and stage_space is None:
+        return []
+    advisories: list[str] = []
+    location = f"rank {rank} ({host_name})"
+    gross_weights = 0 if skip_weights else ranks_on_host * weights_per_rank + host_weight_bytes
+    net_weights = max(0, gross_weights - max(0, verified_reusable_bytes))
+
+    if cache_space is None:
+        assert stage_space is not None
+        if stage_space.free_bytes <= 0:
+            raise UsageError(
+                f"insufficient disk space for export on {location}: {stage_space.path} has "
+                f"0.0 GiB available; free disk space or configure [paths] export_staging "
+                f"on a filesystem with free space"
+            )
+        if not skip_weights and stage_space.free_bytes < net_weights:
+            hint = (
+                "pass --reuse-weights or --no-weights when compatible weights are already cached, "
+                "or configure [paths] export_staging on a filesystem with more free space"
+            )
+            raise UsageError(
+                f"insufficient disk space for export on {location}: {stage_space.path} has "
+                f"{_gib(stage_space.free_bytes)} GiB available, needs at least {_gib(net_weights)} GiB "
+                f"for uncompressed weight payloads; {hint}"
+            )
+        recommended = net_weights + ranks_on_host * exec_per_rank
+        if stage_space.free_bytes < recommended:
+            advisories.append(
+                f"export disk headroom warning on {location}: {stage_space.path} has "
+                f"{_gib(stage_space.free_bytes)} GiB available below estimated {_gib(recommended)} GiB "
+                f"(weights plus executable staging)"
+            )
+        return advisories
+
+    effective_stage = cache_space if stage_space is None else stage_space
+    cache_exec = ranks_on_host * exec_per_rank
+    stage_exec = ranks_on_host * exec_per_rank
+
+    if cache_space.free_bytes <= 0:
+        raise UsageError(
+            f"insufficient disk space for export on {location}: {cache_space.path} has "
+            f"0.0 GiB available; free disk space or configure [paths] core_cache on a filesystem with free space"
+        )
+    if effective_stage.free_bytes <= 0:
+        raise UsageError(
+            f"insufficient disk space for export on {location}: {effective_stage.path} has "
+            f"0.0 GiB available; free disk space or configure [paths] export_staging on a filesystem with free space"
+        )
+
+    if cache_space.device == effective_stage.device:
+        path_label = (
+            f"{cache_space.path}"
+            if effective_stage.path == cache_space.path
+            else f"{cache_space.path} (shared filesystem with {effective_stage.path})"
+        )
+        if not skip_weights and cache_space.free_bytes < net_weights:
+            weight_scope = f"weights across {ranks_on_host} ranks" if ranks_on_host > 1 else "rank weights"
+            hint = (
+                "pass --reuse-weights or --no-weights when compatible weights are already cached, "
+                "or configure [paths] core_cache on a filesystem with more free space"
+            )
+            raise UsageError(
+                f"insufficient disk space for export on {location}: {path_label} has "
+                f"{_gib(cache_space.free_bytes)} GiB available, needs at least {_gib(net_weights)} GiB "
+                f"for uncompressed {weight_scope}; {hint}"
+            )
+        recommended = net_weights + cache_exec + stage_exec
+        if cache_space.free_bytes < recommended:
+            advisories.append(
+                f"export disk headroom warning on {location}: {path_label} has "
+                f"{_gib(cache_space.free_bytes)} GiB available below estimated {_gib(recommended)} GiB "
+                f"({_gib(net_weights)} GiB weights + {_gib(cache_exec + stage_exec)} GiB executables and staging)"
+            )
+        return advisories
+
+    if not skip_weights and cache_space.free_bytes < net_weights:
+        weight_scope = f"weights across {ranks_on_host} ranks" if ranks_on_host > 1 else "rank weights"
+        hint = (
+            "pass --reuse-weights or --no-weights when compatible weights are already cached, "
+            "or configure [paths] core_cache on a filesystem with more free space"
+        )
+        raise UsageError(
+            f"insufficient disk space for export on {location}: {cache_space.path} has "
+            f"{_gib(cache_space.free_bytes)} GiB available, needs at least {_gib(net_weights)} GiB "
+            f"for uncompressed {weight_scope}; {hint}"
+        )
+
+    cache_recommended = net_weights + cache_exec
+    if cache_space.free_bytes < cache_recommended:
+        advisories.append(
+            f"export disk headroom warning on {location}: {cache_space.path} has "
+            f"{_gib(cache_space.free_bytes)} GiB available below estimated {_gib(cache_recommended)} GiB "
+            f"({_gib(net_weights)} GiB weights + {_gib(cache_exec)} GiB executables)"
+        )
+    if effective_stage.free_bytes < stage_exec:
+        advisories.append(
+            f"export disk headroom warning on {location}: {effective_stage.path} has "
+            f"{_gib(effective_stage.free_bytes)} GiB available below estimated {_gib(stage_exec)} GiB "
+            f"for rank export staging"
+        )
+    return advisories
+
+
+def check_export_disk_space(
+    plan: "Plan | None" = None,
+    model_id: str = "",
+    *,
+    checkpoint: Checkpoint | None = None,
+    core_cache: Path | str | None,
+    export_staging: Path | str | None = None,
+    no_weights: bool = False,
+    reuse_weights: bool = False,
+    world_size: int | None = None,
+    weights_bytes: int | None = None,
+    graph_bytes: int | None = None,
+    host_weight_bytes: int | None = None,
+    host_name: str | None = None,
+    topologies: tuple[dict, ...] | list[dict] | None = None,
+    planned_payloads: Iterable[tuple[str, int]] | None = None,
+    profiles: list[dict] | tuple[dict, ...] | None = None,
+) -> tuple[str, ...]:
+    """Reject exports below exact weight byte bounds and warn when heuristic executable margins are tight."""
+    effective_world = plan.world_size if world_size is None and plan is not None else world_size
+    effective_weights = plan.weights_bytes if weights_bytes is None and plan is not None else weights_bytes
+    effective_graphs = plan.graph_bytes if graph_bytes is None and plan is not None else graph_bytes
+    if effective_world is None or effective_weights is None or effective_graphs is None:
+        raise ValueError("check_export_disk_space requires a Plan or explicit world_size, weights_bytes, and graph_bytes")
+    effective_checkpoint = plan.checkpoint if checkpoint is None and plan is not None else checkpoint
+    effective_host_weights = (
+        _checkpoint_host_weight_bytes(effective_checkpoint)
+        if host_weight_bytes is None
+        else host_weight_bytes
+    )
+
+    skip_weights = bool(no_weights or reuse_weights)
+    exec_per_rank = _export_execution_bytes_per_rank(effective_graphs)
+    root_host = (
+        topologies[0]["host"]
+        if topologies and isinstance(topologies[0], dict) and "host" in topologies[0]
+        else (host_name or socket.gethostname())
+    )
+    root_storage = (
+        topologies[0].get("storage")
+        if topologies and isinstance(topologies[0], dict) and "storage" in topologies[0]
+        else probe_export_storage(core_cache, export_staging)
+    )
+    advisories: list[str] = []
+    if root_storage is not None:
+        verified_reusable = 0
+        if not skip_weights:
+            verified_reusable = max(
+                _verified_planned_blob_bytes(core_cache, planned_payloads),
+                _verified_manifest_reusable_weight_bytes(core_cache, model_id, plan, profiles),
+            )
+        advisories.extend(
+            _check_rank_export_disk(
+                rank=0,
+                host_name=root_host,
+                ranks_on_host=effective_world,
+                weights_per_rank=effective_weights,
+                exec_per_rank=exec_per_rank,
+                cache_space=_space_from_dict(root_storage.get("core_cache")),
+                stage_space=_space_from_dict(root_storage.get("export_staging")),
+                skip_weights=skip_weights,
+                host_weight_bytes=effective_host_weights,
+                verified_reusable_bytes=verified_reusable,
+            )
+        )
+
+    if topologies is not None:
+        for peer_rank, topology in enumerate(topologies[1:], start=1):
+            if not isinstance(topology, dict):
+                continue
+            peer_storage = topology.get("storage")
+            if peer_storage is None:
+                continue
+            peer_host = topology.get("host", f"rank-{peer_rank}")
+            advisories.extend(
+                _check_rank_export_disk(
+                    rank=peer_rank,
+                    host_name=peer_host,
+                    ranks_on_host=1,
+                    weights_per_rank=effective_weights,
+                    exec_per_rank=exec_per_rank,
+                    cache_space=_space_from_dict(peer_storage.get("core_cache")),
+                    stage_space=_space_from_dict(peer_storage.get("export_staging")),
+                    skip_weights=skip_weights,
+                )
+            )
+    for message in advisories:
+        warnings.warn(message, UserWarning, stacklevel=2)
+    return tuple(advisories)
 
 
 @dataclass(frozen=True)
