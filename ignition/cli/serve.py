@@ -129,6 +129,15 @@ def _check_host_shape(args) -> None:
         raise UsageError(error)
 
 
+def _skip_weight_export_flags(args) -> tuple[bool, bool]:
+    from ignition.preparation.core_snapshot import _OPTIONS
+
+    active = _OPTIONS.get()
+    no_weights = bool(getattr(args, "no_weights", False) or (active is not None and active.no_weights))
+    reuse_weights = bool(getattr(args, "reuse_weights", False) or (active is not None and active.reuse_weights is not None))
+    return no_weights, reuse_weights
+
+
 def export(args) -> int:
     from ignition.preparation.core_snapshot import export_options
     from .publishing import validate_repository
@@ -190,22 +199,80 @@ def _export_hosts(args):
     if len(selected) != 1 or selected[0] >= len(host.gpus):
         raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
     local = (host.gpus[selected[0]],)
+    core_cache = configuration.directory("core_cache")
+    export_staging = configuration.directory("export_staging")
+    no_weights, reuse_weights = _skip_weight_export_flags(args)
+    snapshot_dir = model.snapshot(hub_cache)
+    from .publishing import _public_profiles
+
+    profiles = _public_profiles(args, configuration)
+    explicit_flags = explicit_flags_from_args(args)
+    if args.ranks in model.recipe.checkpoint_tensor_parallel(model.checkpoint) and local[0].supported:
+        pre_plan = planning.fit(
+            model.recipe,
+            model.checkpoint,
+            local * args.ranks,
+            parameters=parameters,
+            reserve_bytes=configuration.reserve_bytes,
+            explicit_flags=explicit_flags,
+        )
+        planning.check_export_disk_space(
+            pre_plan,
+            model.model_id,
+            local_directory=model.directory,
+            snapshot=snapshot_dir,
+            core_cache=core_cache,
+            export_staging=export_staging,
+            no_weights=no_weights,
+            reuse_weights=reuse_weights,
+            profiles=profiles,
+            emit_warnings=False,
+        )
+    local_storage = planning.probe_export_storage(core_cache, export_staging)
     rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
-                                topology=local_topology(local[0]),
+                                topology=local_topology(local[0], storage=local_storage),
                                 checkpoint_fabric=_checkpoint_fabric(args),
                                 checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
-    with phase(progress, "Wait for tensor-parallel hosts") as stage:
-        topologies = rendezvous.accept(report=stage.update)
-    gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
-    plan = planning.plan(
-        model.recipe,
-        model.checkpoint,
-        gpus,
-        selected=tuple(range(len(gpus))),
-        parameters=parameters,
-        reserve_bytes=configuration.reserve_bytes,
-        explicit_flags=explicit_flags_from_args(args),
-    )
+    try:
+        with phase(progress, "Wait for tensor-parallel hosts") as stage:
+            topologies = rendezvous.accept(report=stage.update)
+        gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+        plan = planning.plan(
+            model.recipe,
+            model.checkpoint,
+            gpus,
+            selected=tuple(range(len(gpus))),
+            parameters=parameters,
+            reserve_bytes=configuration.reserve_bytes,
+            explicit_flags=explicit_flags,
+        )
+        if (
+            not (no_weights or reuse_weights)
+            and hasattr(rendezvous, "query_export_reuse")
+            and getattr(rendezvous, "peers", None)
+        ):
+            topologies = rendezvous.query_export_reuse(
+                model_id=model.model_id,
+                plan=plan,
+                profiles=profiles,
+                local_directory=model.directory,
+                core_cache=core_cache,
+            )
+        planning.check_export_disk_space(
+            plan,
+            model.model_id,
+            local_directory=model.directory,
+            snapshot=snapshot_dir,
+            core_cache=core_cache,
+            export_staging=export_staging,
+            no_weights=no_weights,
+            reuse_weights=reuse_weights,
+            topologies=topologies,
+            profiles=profiles,
+        )
+    except BaseException:
+        rendezvous.abort()
+        raise
     plan = replace(plan, hub_cache=hub_cache)
     environment.apply(configuration, local, plan.recipe.b12x_environment)
     options = _server_options(configuration, model, plan)
@@ -279,6 +346,26 @@ def _prepare(args):
         if plan.tuning_gpus:
             parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
         stage.update(" · ".join(parts))
+    from .publishing import _public_profiles
+
+    core_cache = configuration.directory("core_cache")
+    export_staging = configuration.directory("export_staging")
+    no_weights, reuse_weights = _skip_weight_export_flags(args)
+    profiles = _public_profiles(args, configuration)
+    if not cached and model.directory is None:
+        planning.check_export_disk_space(
+            plan,
+            model.model_id,
+            local_directory=model.directory,
+            core_cache=core_cache,
+            export_staging=export_staging,
+            hub_cache=hub_cache,
+            download_bytes=model.checkpoint.stored_bytes,
+            no_weights=no_weights,
+            reuse_weights=reuse_weights,
+            profiles=profiles,
+            emit_warnings=False,
+        )
     if args.config is None and not configuration.exists:
         configuration.write_initial(model.checkpoint.alias, plan.concurrency)
     if not cached:
@@ -287,6 +374,17 @@ def _prepare(args):
         with phase(progress, "Download checkpoint"):
             fetch(model, hub_cache, progress_bars=False)
             model.verify(hub_cache)
+    planning.check_export_disk_space(
+        plan,
+        model.model_id,
+        local_directory=model.directory,
+        snapshot=model.snapshot(hub_cache),
+        core_cache=core_cache,
+        export_staging=export_staging,
+        no_weights=no_weights,
+        reuse_weights=reuse_weights,
+        profiles=profiles,
+    )
 
     environment.apply(configuration, plan.gpus, plan.recipe.b12x_environment)
     import flare_heliopause
@@ -550,10 +648,13 @@ def join(args) -> int:
     gpu = host.gpus[args.gpu]
     environment.apply(configuration, (gpu,))
     identity = source_identity()
+    core_cache = configuration.directory("core_cache")
+    export_staging = configuration.directory("export_staging")
+    local_storage = planning.probe_export_storage(core_cache, export_staging)
     control, executor = knock(args.rendezvous, args.rank, args.ranks, identity=identity,
-                              topology=local_topology(gpu), report=progress)
+                              topology=local_topology(gpu, storage=local_storage), report=progress)
     serve_peer(control, executor, args.rank, args.ranks, hub_cache=hub_cache, progress=progress,
-               export_staging=configuration.directory("export_staging"), identity=identity,
-               core_cache=configuration.directory("core_cache"),
+               export_staging=export_staging, identity=identity,
+               core_cache=core_cache,
                checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
     return 0

@@ -176,6 +176,15 @@ Core assembly retains file handles and cache leases for every rank's weight
 payloads until publication finishes. For sixteen-rank Kimi exports on Linux, set
 `ulimit -Sn 65536` in the export shell; its hard limit must allow that value.
 
+Before model preparation begins, `ignition export` checks free filesystem space
+for `[paths] core_cache`, `[paths] export_staging`, and any uncached checkpoint
+download into `[paths] hub_cache` across rank zero and participating peer hosts.
+Verified content-addressed weight payloads already present in compatible signed
+cache entries are deducted from the required weight total; exports fail
+immediately when free space cannot hold the remaining uncached weight payloads
+or offloaded table staging, while tight executable, staging, or unquantified
+modality-omission margins emit a warning without blocking export.
+
 Checkpoint reads use b12x's pinned-host reader. Each rank initializes only its
 destination GPU for file transfers, avoiding CUDA contexts on its peers' GPUs.
 

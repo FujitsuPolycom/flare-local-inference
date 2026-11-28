@@ -98,6 +98,9 @@ class Checkpoint:
     stored_bytes: int
     device_bytes: int
     mapped_host_bytes: int = 0
+    # Offloaded non-device weight table bytes (such as Engram or per-layer host tables)
+    # materialized outside GPU device memory during export and serving.
+    offloaded_host_bytes: int = 0
     # The share of `device_bytes` that holds the draft model, loaded only for learned drafts.
     draft_bytes: int = 0
     # Device bytes that loading adds beyond the stored tensors, such as block scales

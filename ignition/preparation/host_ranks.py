@@ -123,13 +123,50 @@ def _rdma_devices():
     return devices
 
 
-def local_topology(gpu):
-    """What a rank reports about its host: identity, its GPU, and its active RDMA devices."""
-    return {"host": socket.gethostname(),
-            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            "gpu": {"name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
-                    "free_bytes": gpu.free_bytes, "capability": list(gpu.capability)},
-            "rdma": _rdma_devices()}
+def local_topology(gpu, *, storage=None):
+    """What a rank reports about its host: identity, its GPU, active RDMA devices, and optional export storage."""
+    topology = {
+        "host": socket.gethostname(),
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "gpu": {"name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
+                "free_bytes": gpu.free_bytes, "capability": list(gpu.capability)},
+        "rdma": _rdma_devices(),
+    }
+    if storage is not None:
+        topology["storage"] = storage
+    return topology
+
+
+def _peer_export_reuse_reply(core_cache, rank, query):
+    """Return verified reusable weight bytes present in this peer's `core_cache`."""
+    if core_cache is None or not isinstance(query, dict):
+        return {"verified_reusable_bytes": 0}
+    import flare_heliopause
+    from ignition import planning
+
+    planned_pairs = [
+        (str(item[0]), int(item[1]))
+        for item in query.get("planned_payloads", ())
+        if isinstance(item, (list, tuple)) and len(item) == 2
+    ]
+    planned_bytes = planning._verified_planned_blob_bytes(core_cache, planned_pairs)
+    manifest_bytes = 0
+    profiles = query.get("profiles") or ()
+    model_id = str(query.get("model_id", ""))
+    manifest = query.get("manifest")
+    if profiles and model_id and isinstance(manifest, dict):
+        manifest_bytes = int(
+            flare_heliopause.export_verified_reusable_weight_bytes(
+                str(Path(core_cache).expanduser()),
+                model_id,
+                int(query["world_size"]),
+                [int(v) for v in query.get("architecture", ())],
+                json.dumps(manifest),
+                json.dumps(list(profiles)),
+                int(rank),
+            )
+        )
+    return {"verified_reusable_bytes": max(planned_bytes, manifest_bytes)}
 
 
 def topology_gpu(topology, index):
@@ -249,6 +286,55 @@ class HostRendezvous:
         boots = self.hosts
         if len(set(boots)) != len(boots):
             raise ValueError("every multi-host tensor-parallel rank must run on a different host")
+        return self.topologies
+
+    def abort(self):
+        """Close the listener and any admitted peer sockets before preparation starts."""
+        self.stopping.set()
+        with contextlib.suppress(OSError):
+            self.listener.close()
+        for peer in self.peers.values():
+            for sock in (peer.control, peer.executor):
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+
+    def query_export_reuse(self, *, model_id, plan, profiles, local_directory=None, core_cache=None):
+        """Query admitted peers for verified reusable weight bytes in each peer's core cache."""
+        if not self.peers:
+            return self.topologies
+        from types import SimpleNamespace
+        from ignition import planning
+        from .rebuild_manifest import from_plan
+
+        directory = planning._effective_local_directory(plan, local_directory)
+        if directory is None and not plan.checkpoint.revision:
+            return self.topologies
+        _, _, rank_payloads = planning._verified_manifest_reusable_summary(
+            core_cache,
+            model_id,
+            plan,
+            profiles,
+            local_directory=directory,
+        )
+        model_ref = SimpleNamespace(directory=directory, checkpoint=plan.checkpoint, recipe=plan.recipe)
+        manifest = from_plan(model_ref, plan)
+        architecture = list(plan.gpus[0].capability) if plan.gpus else []
+        profile_list = list(profiles or ())
+        for peer_rank, peer in sorted(self.peers.items()):
+            if peer.control is None or peer.topology.get("storage") is None:
+                continue
+            send_object(peer.control, ("query-export-reuse", {
+                "model_id": model_id,
+                "world_size": plan.world_size,
+                "architecture": architecture,
+                "manifest": manifest,
+                "profiles": profile_list,
+                "planned_payloads": [list(item) for item in rank_payloads.get(peer_rank, ())],
+            }))
+            reply = receive_object(peer.control)
+            if isinstance(reply, dict) and "verified_reusable_bytes" in reply:
+                peer.topology["verified_reusable_bytes"] = int(reply["verified_reusable_bytes"])
         return self.topologies
 
     def _admit(self, sock, origin, report):
@@ -615,6 +701,9 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         from .checkpoint_source import RemoteSource, token
 
         command = receive_object(control)
+        while isinstance(command, tuple) and command[0] == "query-export-reuse":
+            send_object(control, _peer_export_reuse_reply(core_cache, rank, command[1]))
+            command = receive_object(control)
         if isinstance(command, tuple) and command[0] == "checkpoint-fabric":
             from .checkpoint_fabric import FabricTransport
 
