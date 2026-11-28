@@ -19,7 +19,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::container::{self, Slice, Source, Writer as ContainerWriter};
-use crate::core::protection::{compress_stream, EnvelopeBuilder};
+use crate::core::protection::{CompressedResource, EnvelopeBuilder, compress_stream};
 use crate::core::schema::{self, wire};
 use crate::core::{PayloadId, invalid};
 use prost::Message;
@@ -355,6 +355,553 @@ pub fn publish_reusing_cached_weights(
     publish_inner(request, key, destination, Some(weights))
 }
 
+/// Stored range of one executable resource: assigned id, decoded bytes, stored
+/// end offset, and the SHA-256 of every stored chunk.
+type ExecutableSpan = (u64, u64, u64, Vec<Vec<u8>>);
+
+/// Removes an uninstalled `.sealing-*` payload file when publication exits early.
+struct ScratchFile(Option<PathBuf>);
+
+impl ScratchFile {
+    fn remove(mut self) -> Result<(), crate::Error> {
+        if let Some(path) = self.0.take() {
+            std::fs::remove_file(path).map_err(|e| io("remove sealed scratch", e))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Largest executable resource, in plaintext bytes, compressed in memory.
+const IN_MEMORY_RESOURCE_BYTES: u64 = 64 << 20;
+
+/// Maximum worst-case compressed output bytes retained in one in-memory batch.
+const IN_MEMORY_BATCH_BYTES: u64 = 64 << 20;
+
+/// Smallest per-batch compressed output budget used before switching to stream-only mode.
+const MIN_BATCH_BUDGET_BYTES: u64 = 4 << 20;
+
+/// Minimum available host RAM required before retaining in-memory compression batches.
+const STREAM_ONLY_AVAILABLE_RAM_BYTES: u64 = 512 << 20;
+
+/// Maximum combined RAM budget (writer buffer + active encoder scratch + two batches).
+const MAX_SEALING_MEMORY_BUDGET: u64 = 256 << 20;
+
+/// Fallback combined RAM budget when host memory availability cannot be queried.
+const DEFAULT_SEALING_MEMORY_BUDGET: u64 = 128 << 20;
+
+/// Per-worker scratch ceiling for `compress_stream`: 4 MiB `ChunkHasher` buffer,
+/// 1 MiB plaintext read chunk, 256 KiB `BufReader`, zstd level-3 (`window_log=23`)
+/// encoder context, and transient output `Vec` growth margin.
+const WORKER_SCRATCH_BYTES: u64 = 20 << 20;
+
+/// Upper bound on concurrent zstd encoder workers per sealing pass.
+const MAX_COMPRESSION_WORKERS: usize = 6;
+
+/// Maximum executable resources grouped into one in-memory batch.
+const COMPRESSION_BATCH: usize = 16;
+
+/// Buffer size for reading plaintext executable files into the zstd encoder.
+const EXECUTABLE_READ_BUFFER_BYTES: usize = 256 << 10;
+
+/// Buffer size for writing sealed executable frames to disk.
+const SEALING_BUFFER_BYTES: usize = 4 << 20;
+
+/// Memory-bounded concurrency and batching parameters for [`seal_executable_resources`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SealingPlan {
+    in_memory_resource_limit: u64,
+    batch_budget: u64,
+    max_workers: usize,
+}
+
+impl SealingPlan {
+    fn stream_only(in_memory_resource_limit: u64) -> Self {
+        Self {
+            in_memory_resource_limit,
+            batch_budget: 0,
+            max_workers: 0,
+        }
+    }
+
+    /// Partition `memory_budget` across the 4 MiB [`SealingWriter`], `max_workers`
+    /// concurrent `compress_stream` encoders (`WORKER_SCRATCH_BYTES` each), and
+    /// two retained compressed batches (`pending` + `next_batch`).
+    fn from_memory_budget(
+        memory_budget: u64,
+        in_memory_resource_limit: u64,
+        available_parallelism: usize,
+    ) -> Self {
+        let Some(after_writer) = memory_budget.checked_sub(SEALING_BUFFER_BYTES as u64) else {
+            return Self::stream_only(in_memory_resource_limit);
+        };
+        let min_batch_pair = 2 * MIN_BATCH_BUDGET_BYTES;
+        if after_writer < WORKER_SCRATCH_BYTES + min_batch_pair {
+            return Self::stream_only(in_memory_resource_limit);
+        }
+        let max_workers_by_ram = ((after_writer - min_batch_pair) / WORKER_SCRATCH_BYTES) as usize;
+        let balanced_workers = if max_workers_by_ram <= 1 {
+            1
+        } else {
+            ((after_writer / 2) / WORKER_SCRATCH_BYTES).max(1) as usize
+        };
+        let max_workers = balanced_workers
+            .min(max_workers_by_ram)
+            .min(available_parallelism.max(1))
+            .min(MAX_COMPRESSION_WORKERS);
+        let worker_scratch = (max_workers as u64) * WORKER_SCRATCH_BYTES;
+        let batch_budget = ((after_writer - worker_scratch) / 2)
+            .clamp(MIN_BATCH_BUDGET_BYTES, IN_MEMORY_BATCH_BYTES);
+        Self {
+            in_memory_resource_limit,
+            batch_budget,
+            max_workers,
+        }
+    }
+}
+
+fn plan_executable_sealing(
+    host_available_bytes: Option<u64>,
+    available_parallelism: usize,
+) -> SealingPlan {
+    let memory_budget = match host_available_bytes {
+        Some(available) if available < STREAM_ONLY_AVAILABLE_RAM_BYTES => 0,
+        Some(available) => (available / 16).min(MAX_SEALING_MEMORY_BUDGET),
+        None => DEFAULT_SEALING_MEMORY_BUDGET,
+    };
+    SealingPlan::from_memory_budget(
+        memory_budget,
+        IN_MEMORY_RESOURCE_BYTES,
+        available_parallelism,
+    )
+}
+
+fn current_sealing_plan() -> SealingPlan {
+    let parallelism = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    plan_executable_sealing(crate::runtime_core::memory::host_available_bytes(), parallelism)
+}
+
+/// Upper bound on retained compressed frame and chunk-digest bytes for `plaintext_nbytes`.
+fn estimated_retained_output_bytes(plaintext_nbytes: u64) -> Option<u64> {
+    plaintext_nbytes
+        .checked_add(plaintext_nbytes >> 7)?
+        .checked_add(64 << 10)
+}
+
+/// Buffered file sink that computes the payload SHA-256 digest and byte count
+/// as compressed executable frames are written.
+struct SealingWriter {
+    writer: std::io::BufWriter<File>,
+    hasher: Sha256,
+    written_nbytes: u64,
+}
+
+impl SealingWriter {
+    fn new(file: File) -> Self {
+        Self {
+            writer: std::io::BufWriter::with_capacity(SEALING_BUFFER_BYTES, file),
+            hasher: Sha256::new(),
+            written_nbytes: 0,
+        }
+    }
+
+    fn finish(self) -> Result<(PayloadId, u64), crate::Error> {
+        let file = self
+            .writer
+            .into_inner()
+            .map_err(|error| io("flush executable payload", error.into_error()))?;
+        file.sync_all()
+            .map_err(|error| io("sync executable payload", error))?;
+        drop(file);
+        Ok((
+            PayloadId::from_bytes(self.hasher.finish()),
+            self.written_nbytes,
+        ))
+    }
+}
+
+impl Write for SealingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.writer.write(bytes)?;
+        let written_u64 = u64::try_from(written)
+            .map_err(|_| std::io::Error::other("executable payload write length overflow"))?;
+        self.written_nbytes = self
+            .written_nbytes
+            .checked_add(written_u64)
+            .ok_or_else(|| std::io::Error::other("executable payload length overflow"))?;
+        self.hasher.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// Number of leading `resources` compressed together in memory.
+///
+/// The run ends at [`COMPRESSION_BATCH`] items, at the first resource above
+/// `resource_limit`, or before worst-case retained output bytes exceed `batch_budget`.
+fn in_memory_batch(
+    resources: &[&PublishResource],
+    resource_limit: u64,
+    batch_budget: u64,
+) -> usize {
+    if batch_budget == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for resource in resources.iter().take(COMPRESSION_BATCH) {
+        if resource.nbytes > resource_limit {
+            break;
+        }
+        let Some(estimated) = estimated_retained_output_bytes(resource.nbytes) else {
+            break;
+        };
+        if estimated > batch_budget {
+            break;
+        }
+        let Some(next_total) = total_bytes.checked_add(estimated) else {
+            break;
+        };
+        if next_total > batch_budget {
+            break;
+        }
+        total_bytes = next_total;
+        count += 1;
+    }
+    count
+}
+
+#[cfg(test)]
+struct ActiveWorkerTracker {
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl ActiveWorkerTracker {
+    const fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+fn compress_one_resource(
+    resource: &PublishResource,
+    #[cfg(test)] tracker: Option<&ActiveWorkerTracker>,
+) -> Result<(CompressedResource, Vec<u8>), crate::Error> {
+    #[cfg(test)]
+    struct Guard<'a>(Option<&'a ActiveWorkerTracker>);
+    #[cfg(test)]
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if let Some(tracker) = self.0 {
+                tracker
+                    .active
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    #[cfg(test)]
+    let _guard = {
+        if let Some(t) = tracker {
+            let current = t.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            t.peak.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+        }
+        Guard(tracker)
+    };
+
+    let file = File::open(&resource.path).map_err(|e| io("open executable plaintext", e))?;
+    let capacity = usize::try_from(resource.nbytes / 2)
+        .unwrap_or(8 << 20)
+        .clamp(4096, 8 << 20);
+    let mut stored = Vec::with_capacity(capacity);
+    let compressed = compress_stream(
+        std::io::BufReader::with_capacity(EXECUTABLE_READ_BUFFER_BYTES, file),
+        resource.nbytes,
+        &mut stored,
+    )?;
+    if stored.capacity().saturating_sub(stored.len()) > (64 << 10) {
+        stored.shrink_to_fit();
+    }
+    Ok((compressed, stored))
+}
+
+/// Compress independent executable resources into their own zstd frames using
+/// at most `max_workers` concurrent encoders.
+///
+/// Each frame carries its own chunk commitments and depends only on its resource,
+/// so compression order and thread count cannot change the stored bytes or the
+/// recorded digests. Results keep the input order for writing.
+fn compress_batch(
+    resources: &[&PublishResource],
+    max_workers: usize,
+    #[cfg(test)] tracker: Option<&ActiveWorkerTracker>,
+) -> Result<Vec<(CompressedResource, Vec<u8>)>, crate::Error> {
+    let worker_count = max_workers.max(1).min(resources.len());
+    if worker_count <= 1 {
+        return resources
+            .iter()
+            .map(|resource| {
+                compress_one_resource(
+                    resource,
+                    #[cfg(test)]
+                    tracker,
+                )
+            })
+            .collect();
+    }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let outputs: Vec<Mutex<Option<(CompressedResource, Vec<u8>)>>> =
+        (0..resources.len()).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let first_error: Mutex<Option<crate::Error>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                while !cancelled.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= resources.len() {
+                        break;
+                    }
+                    let outcome = compress_one_resource(
+                        resources[index],
+                        #[cfg(test)]
+                        tracker,
+                    );
+                    match outcome {
+                        Ok(item) => {
+                            *outputs[index].lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(item);
+                        }
+                        Err(error) => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            let mut guard =
+                                first_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(error);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
+    }
+
+    outputs
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| invalid("executable compression worker stopped without output"))
+        })
+        .collect()
+}
+
+/// Record one stored executable range and advance the resource and byte counters.
+fn push_executable_span(
+    resource: &PublishResource,
+    compressed: CompressedResource,
+    stored_end: &mut u64,
+    resource_id: &mut u64,
+    plaintext_bytes: &mut u64,
+) -> Result<ExecutableSpan, crate::Error> {
+    *stored_end = stored_end
+        .checked_add(compressed.stored_nbytes)
+        .ok_or_else(|| invalid("executable payload length overflow"))?;
+    let next_resource_id = resource_id
+        .checked_add(1)
+        .ok_or_else(|| invalid("executable resource identifier overflow"))?;
+    *plaintext_bytes = plaintext_bytes
+        .checked_add(resource.nbytes)
+        .ok_or_else(|| invalid("executable plaintext length overflow"))?;
+    let span = (
+        *resource_id,
+        resource.nbytes,
+        *stored_end,
+        compressed.chunk_sha256,
+    );
+    *resource_id = next_resource_id;
+    Ok(span)
+}
+
+fn write_compressed_batch(
+    writer: &mut SealingWriter,
+    batch: &[&PublishResource],
+    compressed_batch: Vec<(CompressedResource, Vec<u8>)>,
+    spans: &mut Vec<ExecutableSpan>,
+    stored_end: &mut u64,
+    resource_id: &mut u64,
+    plaintext_bytes: &mut u64,
+) -> Result<(), crate::Error> {
+    for (resource, (compressed, stored)) in batch.iter().copied().zip(compressed_batch) {
+        writer
+            .write_all(&stored)
+            .map_err(|e| io("write executable payload", e))?;
+        spans.push(push_executable_span(
+            resource,
+            compressed,
+            stored_end,
+            resource_id,
+            plaintext_bytes,
+        )?);
+    }
+    Ok(())
+}
+
+/// Compress and seal one rank executable group into `scratch` under `plan`,
+/// computing its payload SHA-256 while writing so `publish_inner` avoids a
+/// separate pre-deduplication `hash_file` read pass.
+fn seal_executable_resources(
+    scratch: &Path,
+    resources: &[&PublishResource],
+    plan: SealingPlan,
+    resource_id: &mut u64,
+    executable_phase: &crate::startup::Phase,
+    #[cfg(test)] tracker: Option<&ActiveWorkerTracker>,
+) -> Result<(ScratchFile, PayloadId, u64, u64, Vec<ExecutableSpan>), crate::Error> {
+    let mut scratch_guard = ScratchFile(None);
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(scratch)
+        .map_err(|e| io("create executable payload", e))?;
+    scratch_guard.0 = Some(scratch.to_path_buf());
+    let mut writer = SealingWriter::new(output);
+    let mut stored_end = 0u64;
+    let mut plaintext_bytes = 0u64;
+    let mut spans: Vec<ExecutableSpan> = Vec::with_capacity(resources.len());
+    let batch_budget = if plan.max_workers == 0 {
+        0
+    } else {
+        plan.batch_budget
+    };
+    let mut next = 0;
+    let mut pending: Option<(&[&PublishResource], Vec<(CompressedResource, Vec<u8>)>)> = None;
+
+    while next < resources.len() || pending.is_some() {
+        if let Some((batch, compressed_batch)) = pending.take() {
+            let next_count =
+                in_memory_batch(&resources[next..], plan.in_memory_resource_limit, batch_budget);
+            if next_count > 0 {
+                let next_batch = &resources[next..next + next_count];
+                executable_phase.detail(format!("compressing {} resources", next_batch.len()));
+                let (write_result, next_compressed) = std::thread::scope(|scope| {
+                    let handle = scope.spawn(|| {
+                        compress_batch(
+                            next_batch,
+                            plan.max_workers,
+                            #[cfg(test)]
+                            tracker,
+                        )
+                    });
+                    let write_res = write_compressed_batch(
+                        &mut writer,
+                        batch,
+                        compressed_batch,
+                        &mut spans,
+                        &mut stored_end,
+                        resource_id,
+                        &mut plaintext_bytes,
+                    );
+                    let next_res = handle
+                        .join()
+                        .map_err(|_| invalid("executable compression worker panicked"))?;
+                    Ok::<_, crate::Error>((write_res, next_res))
+                })?;
+                write_result?;
+                pending = Some((next_batch, next_compressed?));
+                next += next_count;
+            } else {
+                write_compressed_batch(
+                    &mut writer,
+                    batch,
+                    compressed_batch,
+                    &mut spans,
+                    &mut stored_end,
+                    resource_id,
+                    &mut plaintext_bytes,
+                )?;
+            }
+            continue;
+        }
+
+        let count =
+            in_memory_batch(&resources[next..], plan.in_memory_resource_limit, batch_budget);
+        if count == 0 {
+            // A resource above the in-memory limit (or under stream-only budget)
+            // streams directly into the payload file without retaining compressed Vecs.
+            let resource = resources[next];
+            executable_phase.detail(format!("compressing {}", resource.path.display()));
+            let file =
+                File::open(&resource.path).map_err(|e| io("open executable plaintext", e))?;
+            let compressed = compress_stream(
+                std::io::BufReader::with_capacity(EXECUTABLE_READ_BUFFER_BYTES, file),
+                resource.nbytes,
+                &mut writer,
+            )?;
+            spans.push(push_executable_span(
+                resource,
+                compressed,
+                &mut stored_end,
+                resource_id,
+                &mut plaintext_bytes,
+            )?);
+            next += 1;
+        } else {
+            let batch = &resources[next..next + count];
+            executable_phase.detail(format!("compressing {} resources", batch.len()));
+            pending = Some((
+                batch,
+                compress_batch(
+                    batch,
+                    plan.max_workers,
+                    #[cfg(test)]
+                    tracker,
+                )?,
+            ));
+            next += count;
+        }
+    }
+
+    let (id, written_nbytes) = writer.finish()?;
+    let payload_len = std::fs::metadata(scratch)
+        .map_err(|e| io("stat executable payload", e))?
+        .len();
+    if payload_len != stored_end || payload_len != written_nbytes {
+        return Err(invalid(
+            "executable payload length disagrees with its stored ranges",
+        ));
+    }
+    if payload_len == 0 {
+        return Err(invalid("executable payload is empty"));
+    }
+    Ok((scratch_guard, id, payload_len, plaintext_bytes, spans))
+}
+
 fn publish_inner(
     request: &PublishRequest,
     key: &ring::signature::Ed25519KeyPair,
@@ -448,7 +995,11 @@ fn publish_inner(
             }) {
                 return Err(invalid("rank resources must list cubins before graphs"));
             }
-            let executable_bytes = rank.resources.iter().map(|resource| resource.nbytes).sum();
+            let executable_bytes = rank
+                .resources
+                .iter()
+                .try_fold(0u64, |sum, resource| sum.checked_add(resource.nbytes))
+                .ok_or_else(|| invalid("rank executable plaintext length overflow"))?;
             let executable_phase = progress.phase(
                 &format!("Compress and publish rank {} executables", rank.body.rank),
                 Some(executable_bytes),
@@ -460,6 +1011,7 @@ fn publish_inner(
                     _ => groups.push((resource.kind, vec![position])),
                 }
             }
+            let sealing_plan = current_sealing_plan();
             for (kind, indices) in groups {
                 let name = match kind {
                     wire::ExecutableKind::Cubin => "kernels",
@@ -470,56 +1022,23 @@ fn publish_inner(
                     body.deployment_id, rank_body.rank
                 );
                 let scratch = staging_name(&destination, &format!(".sealing-{}", rank_body.rank));
-                let mut output = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&scratch)
-                    .map_err(|e| io("create executable payload", e))?;
-                let mut stored_end = 0u64;
-                let mut plaintext_bytes = 0u64;
-                let mut spans = Vec::with_capacity(indices.len());
-                for position in indices {
-                    let resource = &rank.resources[position];
-                    executable_phase.detail(format!("compressing {}", resource.path.display()));
-                    let compressed = compress_stream(
-                        std::io::BufReader::new(
-                            File::open(&resource.path)
-                                .map_err(|e| io("open executable plaintext", e))?,
-                        ),
-                        resource.nbytes,
-                        &mut output,
+                let resources: Vec<&PublishResource> = indices
+                    .iter()
+                    .map(|&position| &rank.resources[position])
+                    .collect();
+                // Hash every fresh occurrence as it is written before deduplication.
+                // Identical rank groups share one companion; later occurrences still verify their bytes and length.
+                let (scratch_guard, id, payload_len, plaintext_bytes, spans) =
+                    seal_executable_resources(
+                        &scratch,
+                        &resources,
+                        sealing_plan,
+                        &mut resource_id,
+                        &executable_phase,
+                        #[cfg(test)]
+                        None,
                     )?;
-                    stored_end = stored_end
-                        .checked_add(compressed.stored_nbytes)
-                        .ok_or_else(|| invalid("executable payload length overflow"))?;
-                    spans.push((
-                        resource_id,
-                        resource.nbytes,
-                        stored_end,
-                        compressed.chunk_sha256,
-                    ));
-                    resource_id += 1;
-                    plaintext_bytes += resource.nbytes;
-                }
-                output
-                    .sync_all()
-                    .map_err(|e| io("sync executable payload", e))?;
-                drop(output);
-                let payload_len = std::fs::metadata(&scratch)
-                    .map_err(|e| io("stat executable payload", e))?
-                    .len();
-                if payload_len != stored_end {
-                    return Err(invalid(
-                        "executable payload length disagrees with its stored ranges",
-                    ));
-                }
-                if payload_len == 0 {
-                    return Err(invalid("executable payload is empty"));
-                }
-                // Hash every fresh occurrence before deduplication. Identical rank groups
-                // share one companion; later occurrences still verify their bytes and length.
                 executable_phase.detail(format!("verifying and installing {payload_len} compressed bytes"));
-                let id = hash_file(&scratch, payload_len)?;
                 if !located.contains_key(&id) {
                     install_path_bytes(
                         &scratch,
@@ -540,7 +1059,7 @@ fn publish_inner(
                         id
                     )));
                 }
-                std::fs::remove_file(&scratch).map_err(|e| io("remove sealed scratch", e))?;
+                scratch_guard.remove()?;
                 executable_phase.advance_bytes(plaintext_bytes);
                 let descriptor = wire::PayloadDescriptor {
                     id: id.as_bytes().to_vec(),
@@ -779,6 +1298,7 @@ fn write_primary(root: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
     Ok(())
 }
 
+#[cfg(test)]
 fn hash_file(path: &Path, nbytes: u64) -> Result<PayloadId, crate::Error> {
     hash_reader(File::open(path).map_err(|e| io("open payload", e))?, nbytes)
 }
@@ -1573,6 +2093,7 @@ fn container_base(path: &Path) -> Result<u64, crate::Error> {
     Ok(container.tensor(container::COMPANION_TENSOR)?.offset())
 }
 
+#[cfg(test)]
 fn hash_reader(mut reader: impl Read, nbytes: u64) -> Result<PayloadId, crate::Error> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
@@ -3142,5 +3663,454 @@ mod tests {
             sources: vec![part],
         }];
         assert!(assemble(&output, &ranks).is_err());
+    }
+
+    fn publish_resource(nbytes: u64) -> PublishResource {
+        PublishResource {
+            kind: wire::ExecutableKind::Cubin,
+            path: PathBuf::from("unused.plain"),
+            nbytes,
+        }
+    }
+
+    #[test]
+    fn sealing_plan_budgets_worker_scratch_and_double_buffered_outputs() {
+        // Below 512 MiB available RAM, sealing switches completely to stream-only mode.
+        let stream = plan_executable_sealing(Some(256 << 20), 64);
+        assert_eq!(stream.batch_budget, 0);
+        assert_eq!(stream.max_workers, 0);
+        assert_eq!(
+            plan_executable_sealing(Some((512 << 20) - 1), 64),
+            SealingPlan::stream_only(IN_MEMORY_RESOURCE_BYTES)
+        );
+
+        // At 520 MiB available RAM (`memory_budget = 32.5 MiB`), only 1 concurrent zstd
+        // encoder is permitted even on a 64-core host, preventing 16-encoder RAM spikes.
+        let tight = plan_executable_sealing(Some(520 << 20), 64);
+        assert_eq!(tight.max_workers, 1);
+        assert!(tight.batch_budget >= MIN_BATCH_BUDGET_BYTES);
+        assert!(
+            (SEALING_BUFFER_BYTES as u64)
+                + (tight.max_workers as u64) * WORKER_SCRATCH_BYTES
+                + 2 * tight.batch_budget
+                <= (520 << 20) / 16
+        );
+
+        // Sixteen 512 KiB resources under `tight` split into bounded sub-batches instead
+        // of admitting all 16 items simultaneously.
+        let small_sixteen: Vec<PublishResource> = (0..16).map(|_| publish_resource(512 << 10)).collect();
+        let small_refs: Vec<&PublishResource> = small_sixteen.iter().collect();
+        let first_batch = in_memory_batch(&small_refs, tight.in_memory_resource_limit, tight.batch_budget);
+        assert!(first_batch > 0 && first_batch < 16);
+
+        // Ample host RAM caps total budget at `MAX_SEALING_MEMORY_BUDGET` (`256 MiB`) and
+        // worker count at `MAX_COMPRESSION_WORKERS`.
+        let ample = plan_executable_sealing(Some(64 << 30), 64);
+        assert_eq!(ample.max_workers, MAX_COMPRESSION_WORKERS);
+        assert_eq!(ample.batch_budget, IN_MEMORY_BATCH_BYTES);
+        assert!(
+            (SEALING_BUFFER_BYTES as u64)
+                + (ample.max_workers as u64) * WORKER_SCRATCH_BYTES
+                + 2 * ample.batch_budget
+                <= MAX_SEALING_MEMORY_BUDGET
+        );
+
+        // Unknown available RAM falls back to `DEFAULT_SEALING_MEMORY_BUDGET` (`128 MiB`).
+        let fallback = plan_executable_sealing(None, 32);
+        assert!(fallback.max_workers >= 1 && fallback.max_workers <= MAX_COMPRESSION_WORKERS);
+        assert!(
+            (SEALING_BUFFER_BYTES as u64)
+                + (fallback.max_workers as u64) * WORKER_SCRATCH_BYTES
+                + 2 * fallback.batch_budget
+                <= DEFAULT_SEALING_MEMORY_BUDGET
+        );
+    }
+
+    #[test]
+    fn in_memory_batch_accounts_for_compressed_expansion_and_streams_oversized_items() {
+        let thirty_two_mib: Vec<PublishResource> = (0..16).map(|_| publish_resource(32 << 20)).collect();
+        let refs: Vec<&PublishResource> = thirty_two_mib.iter().collect();
+        // With incompressible frame overhead accounted for, one 32 MiB item is > 32 MiB
+        // estimated output, so a 64 MiB batch budget admits 1 item rather than 2 (> 64 MiB).
+        assert_eq!(
+            in_memory_batch(&refs, IN_MEMORY_RESOURCE_BYTES, IN_MEMORY_BATCH_BYTES),
+            1
+        );
+
+        let twenty_mib: Vec<PublishResource> = (0..8).map(|_| publish_resource(20 << 20)).collect();
+        let twenty_refs: Vec<&PublishResource> = twenty_mib.iter().collect();
+        assert_eq!(
+            in_memory_batch(&twenty_refs, IN_MEMORY_RESOURCE_BYTES, IN_MEMORY_BATCH_BYTES),
+            3
+        );
+
+        let mixed = [
+            publish_resource(10),
+            publish_resource(IN_MEMORY_RESOURCE_BYTES + 1),
+            publish_resource(10),
+        ];
+        let mixed_refs: Vec<&PublishResource> = mixed.iter().collect();
+        assert_eq!(
+            in_memory_batch(&mixed_refs, IN_MEMORY_RESOURCE_BYTES, IN_MEMORY_BATCH_BYTES),
+            1
+        );
+        assert_eq!(
+            in_memory_batch(&mixed_refs[1..], IN_MEMORY_RESOURCE_BYTES, IN_MEMORY_BATCH_BYTES),
+            0
+        );
+        assert_eq!(in_memory_batch(&mixed_refs, IN_MEMORY_RESOURCE_BYTES, 0), 0);
+    }
+
+    fn executable_bytes(seed: u64, nbytes: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..nbytes)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn seal_executable_resources_enforces_worker_cap_and_matches_across_memory_regimes() {
+        use crate::core::protection;
+        use std::fs::OpenOptions;
+
+        let work = scratch("budgeted-sealing");
+        let sources = work.join("sources");
+        std::fs::create_dir_all(&sources).unwrap();
+
+        // Sixteen 512 KiB resources + varied multi-MiB frames exercise tight-RAM batching,
+        // stream-only fallback, and multi-worker overlap.
+        let mut sizes = vec![512 << 10; 16];
+        sizes.extend_from_slice(&[1usize, 64, 4096, 2 << 20, 5 << 20]);
+        let items: Vec<PublishResource> = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &nbytes)| {
+                let bytes = executable_bytes((index + 1) as u64, nbytes);
+                let path = sources.join(format!("exec-{index}.plain"));
+                std::fs::write(&path, &bytes).unwrap();
+                PublishResource {
+                    kind: wire::ExecutableKind::Cubin,
+                    path,
+                    nbytes: nbytes as u64,
+                }
+            })
+            .collect();
+        let refs: Vec<&PublishResource> = items.iter().collect();
+        let expected_frames: Vec<(Vec<u8>, CompressedResource)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &nbytes)| {
+                let bytes = executable_bytes((index + 1) as u64, nbytes);
+                protection::compress(&bytes).unwrap()
+            })
+            .collect();
+        let expected_concat: Vec<u8> = expected_frames
+            .iter()
+            .flat_map(|(frame, _)| frame.iter().copied())
+            .collect();
+        let expected_id = PayloadId::of(&expected_concat);
+
+        let phase = crate::startup::StartupProgress::silent().phase("test sealing", None);
+        let plans = [
+            ("stream-only", plan_executable_sealing(Some(256 << 20), 64)),
+            ("tight-520mib", plan_executable_sealing(Some(520 << 20), 64)),
+            (
+                "small-limit-2w",
+                SealingPlan {
+                    in_memory_resource_limit: 1 << 20,
+                    batch_budget: 6 << 20,
+                    max_workers: 2,
+                },
+            ),
+            ("ample-ram", plan_executable_sealing(Some(16 << 30), 64)),
+        ];
+
+        let seal_dir = work.join("sealed");
+        std::fs::create_dir_all(&seal_dir).unwrap();
+        for (label, plan) in plans {
+            let tracker = ActiveWorkerTracker::new();
+            let scratch_file = seal_dir.join(format!(".sealing-{label}"));
+            let mut next_id = 1u64;
+            let (guard, id, len, plain_total, spans) = seal_executable_resources(
+                &scratch_file,
+                &refs,
+                plan,
+                &mut next_id,
+                &phase,
+                Some(&tracker),
+            )
+            .unwrap();
+            let peak = tracker.peak.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                peak <= plan.max_workers,
+                "plan {label} exceeded max_workers={} with peak={peak}",
+                plan.max_workers
+            );
+            assert_eq!(id, expected_id, "digest mismatch under {label}");
+            assert_eq!(len, expected_concat.len() as u64);
+            assert_eq!(plain_total, sizes.iter().map(|&n| n as u64).sum::<u64>());
+            assert_eq!(
+                hash_file(&scratch_file, len).unwrap(),
+                expected_id,
+                "on-disk file digest mismatch under {label}"
+            );
+            assert_eq!(spans.len(), expected_frames.len());
+            let mut cursor = 0u64;
+            for (index, ((res_id, decoded, stop, chunks), (frame, expected_meta))) in
+                spans.iter().zip(&expected_frames).enumerate()
+            {
+                assert_eq!(*res_id, (index + 1) as u64);
+                assert_eq!(*decoded, sizes[index] as u64);
+                cursor += frame.len() as u64;
+                assert_eq!(*stop, cursor);
+                assert_eq!(chunks, &expected_meta.chunk_sha256);
+            }
+            guard.remove().unwrap();
+        }
+
+        // Truncating a streamed resource after prior batches cleans up `.sealing-*`.
+        OpenOptions::new()
+            .write(true)
+            .open(&items[items.len() - 1].path)
+            .unwrap()
+            .set_len(64)
+            .unwrap();
+        let mut fail_id = 1u64;
+        assert!(
+            seal_executable_resources(
+                &seal_dir.join(".sealing-truncated"),
+                &refs,
+                SealingPlan {
+                    in_memory_resource_limit: 1 << 20,
+                    batch_budget: 6 << 20,
+                    max_workers: 2,
+                },
+                &mut fail_id,
+                &phase,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&seal_dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn publishing_many_executables_stores_serial_frames_in_capture_order() {
+        use crate::core::cache::Root;
+        use crate::core::protection::{self, Selection};
+        use crate::runtime_core::Publisher;
+        use ring::signature::KeyPair;
+
+        let work = scratch("many-executables");
+        let sources = work.join("sources");
+        std::fs::create_dir_all(&sources).unwrap();
+        let cubin_sizes = [
+            1usize, 63, 64, 65, 997, 4096, 65_537, 200_003, 1 << 20, 2 << 20, 17, 4095, 4 << 20,
+            5 << 20, 700_001, 3, 999_983, 12_345, 100_000, 31,
+        ];
+        let graph_sizes = [7usize, 64, 70_001, 5 << 20, 0x1234, 2, 65_536, 400_000];
+        let write_sources = |prefix: &str, sizes: &[usize]| -> Vec<(PathBuf, Vec<u8>)> {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(index, &nbytes)| {
+                    let bytes = executable_bytes((index + 1) as u64, nbytes);
+                    let path = sources.join(format!("{prefix}-{index}.plain"));
+                    std::fs::write(&path, &bytes).unwrap();
+                    (path, bytes)
+                })
+                .collect()
+        };
+        let cubins = write_sources("kernel", &cubin_sizes);
+        let graphs = write_sources("graph", &graph_sizes);
+        let cubin_plaintexts: Vec<&[u8]> =
+            cubins.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+        let graph_plaintexts: Vec<&[u8]> =
+            graphs.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+        let expected: Vec<(Vec<u8>, CompressedResource)> = cubin_plaintexts
+            .iter()
+            .chain(graph_plaintexts.iter())
+            .map(|bytes| protection::compress(bytes).unwrap())
+            .collect();
+        let rank = wire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(crate::runtime_core::wire::Context::default()),
+            allocations: vec![wire::Allocation {
+                name: "storage".into(),
+                nbytes: 256,
+                alignment: 256,
+                address: Some(0x1000),
+                memory: 0,
+                sizing: None,
+                relocations: vec![],
+            }],
+            modules: (0..cubins.len())
+                .map(|index| wire::Module {
+                    name: format!("kernel-{index}"),
+                    cubin: index as u32,
+                    globals: vec![],
+                })
+                .collect(),
+            functions: (0..cubins.len())
+                .map(|index| wire::Function {
+                    module: format!("kernel-{index}"),
+                    symbol: "run".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect(),
+            graphs: (0..graphs.len())
+                .map(|index| wire::Graph {
+                    name: format!("graph-{index}"),
+                    flags: 0,
+                    resource: (cubins.len() + index) as u32,
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![index as u64],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let resources: Vec<PublishResource> = cubins
+            .iter()
+            .map(|(path, bytes)| PublishResource {
+                kind: wire::ExecutableKind::Cubin,
+                path: path.clone(),
+                nbytes: bytes.len() as u64,
+            })
+            .chain(graphs.iter().map(|(path, bytes)| PublishResource {
+                kind: wire::ExecutableKind::Graph,
+                path: path.clone(),
+                nbytes: bytes.len() as u64,
+            }))
+            .collect();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [23u8; 32];
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: core_id.to_vec(),
+                model_identity: "model".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/model".into(),
+                    development: false,
+                    license_name: String::new(),
+                    license_link: String::new(),
+                    ranks: 1,
+                }),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                payloads: vec![],
+                assets: vec![],
+                deployments: vec![],
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract::default()),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: rank,
+                    payloads: vec![],
+                    resources,
+                }],
+                payloads: vec![],
+            }],
+            core_id,
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        let pub_dir = work.join("published");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        let published = publish(&request, &key, Destination::Directory(&pub_dir)).unwrap();
+        assert_eq!(published.payloads.len(), 2);
+
+        let metadata = crate::core::reader::Metadata::open(&pub_dir).unwrap();
+        let verified = protection::verify(
+            &metadata.envelope,
+            std::slice::from_ref(&publisher),
+            Selection::Deployment {
+                deployment: 0,
+                rank: Some(0),
+            },
+        )
+        .unwrap();
+        let authorized = verified.authorize("example").unwrap();
+        let resources_out = &authorized.verified().ranks()[0].resources;
+        assert_eq!(resources_out.len(), cubins.len() + graphs.len());
+        for (start, plaintexts) in [
+            (0usize, &cubin_plaintexts),
+            (cubins.len(), &graph_plaintexts),
+        ] {
+            let payload_id = resources_out[start]
+                .stored
+                .as_ref()
+                .unwrap()
+                .payload_id
+                .clone();
+            let files = metadata
+                .payloads(authorized.verified().catalog(), [payload_id.as_slice()])
+                .unwrap();
+            files.verify().unwrap();
+            let mut offset = 0u64;
+            for (index, plaintext) in plaintexts.iter().enumerate() {
+                let pos = start + index;
+                let res = &resources_out[pos];
+                let stored = res.stored.as_ref().unwrap();
+                let (frame, expected_meta) = &expected[pos];
+                assert_eq!(res.resource_id, pos as u64 + 1);
+                assert_eq!(stored.offset, offset);
+                assert_eq!(stored.nbytes, frame.len() as u64);
+                assert_eq!(res.decoded_nbytes, plaintext.len() as u64);
+                assert_eq!(res.chunk_sha256, expected_meta.chunk_sha256);
+                let mut bytes = vec![0u8; stored.nbytes as usize];
+                files
+                    .get(&stored.payload_id)
+                    .unwrap()
+                    .read_at(stored.offset, &mut bytes)
+                    .unwrap();
+                assert_eq!(&bytes, frame);
+                assert_eq!(
+                    authorized.open_resource(res, &bytes).unwrap().as_slice(),
+                    *plaintext
+                );
+                offset += stored.nbytes;
+            }
+        }
+
+        let cache_dir = work.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_root = Root::open(&cache_dir).unwrap();
+        let mut staging = cache_root.stage("model", "entry").unwrap();
+        let cached = publish(&request, &key, Destination::Cache(&cache_root, &mut staging)).unwrap();
+        assert_eq!(cached.payloads, published.payloads);
+        drop(staging);
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

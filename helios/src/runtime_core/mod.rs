@@ -26,7 +26,7 @@ mod metadata;
 #[cfg(test)]
 mod programmatic_edge_tests;
 pub use metadata::{unverified_metadata, unverified_metadata_selected};
-mod memory;
+pub(crate) mod memory;
 mod model;
 mod payload;
 mod peer_access;
