@@ -665,9 +665,13 @@ for its host storage before sizing KV pages and continuation snapshots. Entries 
 table rows shared across requests; they copy into the pinned row staging, and
 the cache does not alter that staging's consumer fences. Approximate usage counts protect frequently
 requested rows; recency breaks ties, and periodic count decay adapts to workload
-changes. Each server start creates an empty row cache; request gathers populate
-it without persistent cache files. `/metrics` exposes `flare_engram_` gather
-time, disk traffic, cache hits, misses, evictions, occupancy, capacity, bytes,
+changes. Each server start creates an empty row cache; demand gathers stage
+cached hits and direct-I/O misses into the pinned output frame, signal
+`engram_ready`, and then insert fetched misses into the row cache without
+persistent cache files. `/metrics` exposes `flare_engram_` pre-signal staging
+gather time (`flare_engram_gather_nanoseconds_total`, excluding deferred
+row-cache insertion), disk traffic, cache hits, misses, evictions, occupancy,
+capacity, bytes,
 and advisory lookahead warming counters (`flare_engram_prefetch_rows_loaded_total`
 and `flare_engram_prefetch_errors_total`). When a disk-backed core declares
 per-table `prefetch_buffer` mailboxes and `--no-embedding-table-prefetch` is not

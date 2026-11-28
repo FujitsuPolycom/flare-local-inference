@@ -455,6 +455,16 @@ impl UnixOutput {
 }
 
 #[cfg(unix)]
+impl Drop for UnixLane {
+    fn drop(&mut self) {
+        // Synchronously release registered fixed-buffer memlock accounting before
+        // closing the ring fd so teardown does not queue locked pages behind
+        // deferred io_uring exit work under RLIMIT_MEMLOCK.
+        let _ = self.ring.submitter().unregister_buffers();
+    }
+}
+
+#[cfg(unix)]
 impl UnixLane {
     fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
         let staging = Aligned::new(depth * CHUNK)?;
@@ -885,6 +895,7 @@ struct CachedReader {
     miss_groups: Vec<(usize, usize)>,
     hit_groups: Vec<(usize, usize, usize)>,
     miss_output: Vec<u8>,
+    pending_commit: Option<[usize; 2]>,
     max_rows: usize,
 }
 
@@ -1010,18 +1021,32 @@ impl CachedReader {
             miss_groups,
             hit_groups,
             miss_output,
+            pending_commit: None,
             max_rows,
         })
     }
 
-    fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+    fn clear_pending_commit(&mut self) {
+        self.pending_commit = None;
+        self.miss_ids.clear();
+    }
+
+    /// Populate `output` from cached hits and direct-I/O misses without inserting
+    /// misses into the row cache yet. Returns `true` when [`Self::commit_misses`]
+    /// must insert the fetched misses after the caller signals the consumer.
+    fn gather_into_output(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+    ) -> Result<bool> {
+        self.clear_pending_commit();
         if ids.len() > self.max_rows {
             return Err("embedding gather exceeds the row cache workspace capacity".into());
         }
         let [weights, scales] = planes.map(|plane| plane.row_bytes);
         let scale_base = ids.len() * weights;
         self.requests.clear();
-        self.miss_ids.clear();
         self.miss_groups.clear();
         self.hit_groups.clear();
         for (row, &id) in ids.iter().enumerate() {
@@ -1062,16 +1087,18 @@ impl CachedReader {
             .misses
             .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
         if self.miss_ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let count = self.miss_ids.len();
-        self.disk.gather(
+        if let Err(error) = self.disk.gather(
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
-        )?;
-        for (index, (&id, &(begin, end))) in self.miss_ids.iter().zip(&self.miss_groups).enumerate()
-        {
+        ) {
+            self.clear_pending_commit();
+            return Err(error);
+        }
+        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
             let w = &self.miss_output[index * weights..(index + 1) * weights];
             let s = &self.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
@@ -1080,21 +1107,46 @@ impl CachedReader {
                 output[scale_base + row * scales..scale_base + (row + 1) * scales]
                     .copy_from_slice(s);
             }
+        }
+        self.pending_commit = Some([weights, scales]);
+        Ok(true)
+    }
+
+    /// Insert misses fetched by the preceding successful [`Self::gather_into_output`]
+    /// into the row cache after the staging frame has been signaled.
+    fn commit_misses(&mut self) {
+        let Some([weights, scales]) = self.pending_commit.take() else {
+            self.miss_ids.clear();
+            return;
+        };
+        let count = self.miss_ids.len();
+        if count == 0 {
+            return;
+        }
+        let mut added = 0u64;
+        let mut evicted = 0u64;
+        for (index, &id) in self.miss_ids.iter().enumerate() {
+            let w = &self.miss_output[index * weights..(index + 1) * weights];
+            let s = &self.miss_output
+                [count * weights + index * scales..count * weights + (index + 1) * scales];
             // Only complete successful disk gathers enter the immutable cache.
             let inserted = self.cache.insert(id, w, s);
-            self.disk
-                .stats
-                .resident_rows
-                .fetch_add(u64::from(inserted.added), Ordering::Relaxed);
-            self.disk
-                .stats
-                .evictions
-                .fetch_add(u64::from(inserted.evicted), Ordering::Relaxed);
+            added += u64::from(inserted.added);
+            evicted += u64::from(inserted.evicted);
         }
-        Ok(())
+        self.miss_ids.clear();
+        self.disk
+            .stats
+            .resident_rows
+            .fetch_add(added, Ordering::Relaxed);
+        self.disk
+            .stats
+            .evictions
+            .fetch_add(evicted, Ordering::Relaxed);
     }
 
     fn warm(&mut self, planes: &[Plane; 2], ids: &[i64]) -> Result<usize> {
+        self.clear_pending_commit();
         let [weights, scales] = planes.map(|plane| plane.row_bytes);
         let limit = planes[0].nbytes / weights;
         let mut total_loaded = 0usize;
@@ -1123,11 +1175,14 @@ impl CachedReader {
                 continue;
             }
             let count = self.miss_ids.len();
-            self.disk.gather(
+            if let Err(error) = self.disk.gather(
                 planes,
                 &self.miss_ids,
                 &mut self.miss_output[..count * (weights + scales)],
-            )?;
+            ) {
+                self.miss_ids.clear();
+                return Err(error);
+            }
             let mut added = 0u64;
             let mut evicted = 0u64;
             for (index, &id) in self.miss_ids.iter().enumerate() {
@@ -1138,6 +1193,7 @@ impl CachedReader {
                 added += u64::from(inserted.added);
                 evicted += u64::from(inserted.evicted);
             }
+            self.miss_ids.clear();
             self.disk
                 .stats
                 .resident_rows
@@ -1272,7 +1328,24 @@ impl Reader {
             stats,
         }
     }
+    #[cfg(test)]
     pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+        if self.gather_into_output(planes, ids, output)? {
+            self.commit_misses();
+        }
+        Ok(())
+    }
+
+    /// Gather rows into `output` without inserting row-cache misses yet.
+    /// Records pre-signal staging duration in `flare_engram_gather_nanoseconds_total`;
+    /// call [`Self::commit_misses`] after signaling the consumer when this returns `Ok(true)`.
+    pub fn gather_into_output(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+    ) -> Result<bool> {
+        self.clear_pending_commit();
         if output.len() != ids.len() * planes.iter().map(|p| p.row_bytes).sum::<usize>() {
             return Err("Engram staging size differs from row count".into());
         }
@@ -1286,15 +1359,15 @@ impl Reader {
         }
         let begin = Instant::now();
         let result = match &mut self.data {
-            Data::Disk(reader) => reader.gather(planes, ids, output),
-            Data::Cached(reader) => reader.gather(planes, ids, output),
+            Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
+            Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
             Data::Ram(data) => {
                 let mut base = 0;
                 for (plane, data) in planes.iter().zip(data) {
                     gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
                     base += ids.len() * plane.row_bytes;
                 }
-                Ok(())
+                Ok(false)
             }
         };
         self.stats.gathers.fetch_add(1, Ordering::Relaxed);
@@ -1316,6 +1389,27 @@ impl Reader {
                 self.stats.prefetch_errors.fetch_add(1, Ordering::Relaxed);
                 Err(error)
             }
+        }
+    }
+
+    pub fn clear_pending_commit(&mut self) {
+        if let Data::Cached(reader) = &mut self.data {
+            reader.clear_pending_commit();
+        }
+    }
+
+    /// Insert misses fetched by the preceding successful [`Self::gather_into_output`]
+    /// into the host row cache without adding to `flare_engram_gather_nanoseconds_total`.
+    pub fn commit_misses(&mut self) {
+        if let Data::Cached(reader) = &mut self.data {
+            reader.commit_misses();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn truncate_cache_payload_for_test(&mut self) {
+        if let Data::Cached(reader) = &mut self.data {
+            reader.cache.truncate_payload_for_test();
         }
     }
 }
