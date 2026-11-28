@@ -18,6 +18,8 @@ thread_local! {
     pub(super) static ENTRY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Device interval (or `max(device, wall)` when isolated); `ActionCosts::observe`
+/// deliberately omits `wall_ns` so host delays do not enter retained graph estimates.
 pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
     timing
         .gpu_ns
@@ -26,6 +28,19 @@ pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
         .max()
         .filter(|ns| *ns > 0)
         .map(|ns| if timing.queued { ns } else { ns.max(timing.wall_ns) })
+}
+
+/// Device interval (or isolated wall time) less measured readiness wait; returns
+/// `None` when `gpu_ns <= wait_ns` (discarded as zero by `ActionCosts::observe`,
+/// which deliberately omits `wall_ns`).
+pub(crate) fn observed_compute_duration_ns(timing: ExecutionTiming) -> Option<u64> {
+    let wait_ns = timing.readiness.map_or(0, |intervals| intervals.wait_ns());
+    let gpu_ns = timing.gpu_ns.into_iter().flatten().max().filter(|&ns| ns > 0)?;
+    if gpu_ns <= wait_ns {
+        return None;
+    }
+    let observed = if timing.queued { gpu_ns } else { gpu_ns.max(timing.wall_ns) };
+    Some(observed - wait_ns)
 }
 
 /// Prefers the shortest positive measured duration, yielding `0` only when every

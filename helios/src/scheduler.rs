@@ -1155,11 +1155,11 @@ impl RequestScheduler {
         self.refresh.credit_ns
     }
 
-    pub fn idle(&mut self) -> Result<()> {
+    /// Verifies that no scheduled execution remains in flight when entering idle.
+    pub fn assert_idle(&self) -> Result<()> {
         if !self.submissions.is_empty() {
             return Err("idle requires no submitted execution".into());
         }
-        self.refresh.idle();
         Ok(())
     }
 

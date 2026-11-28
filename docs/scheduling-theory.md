@@ -575,8 +575,11 @@ E <= alpha / (1 - alpha) * F + D.
 
 This permits one nonpreemptible overrun; the 5 ms credit cap is not a graph
 duration limit or a bound on individual request latency. Idle earns no credit
-and discards positive credit while retaining debt. Consequently, separate busy
-bursts shorter than 245 ms cannot fund a probe at the default settings.
+and preserves negative debt: exploratory policies other than `retained-refresh`
+discard positive credit on idle by default (requiring 245 ms within a single
+busy burst at `alpha = 0.02`) unless `--retain-idle-credit` is set, whereas
+`retained-refresh` defaults to `retain_idle_credit = True` to match Helios
+(`helios/src/scheduler/refresh.rs`).
 
 An opportunity requires an alternative physical graph and sufficient credit;
 ungated policies omit the credit condition. The counter advances on commit
@@ -723,10 +726,13 @@ cost through normal service and needs no exploration allowance.
 This policy uses the cumulative estimator only for recorded statistics; no
 posterior, change detector, or request-delay ledger affects its decisions.
 With a 5 ms cap, allowances of 0.2% and 0.5% require respectively 2,495 ms and
-995 ms of ordinary service to fund the first stale remeasurement. Idle discards
-positive credit, so repeated shorter bursts can preserve stale estimates
-indefinitely. The aggregate exploration bound permits one graph-duration
-overrun and does not bound individual decode stalls.
+995 ms of ordinary service to fund the first stale remeasurement, accumulated
+across idle gaps under its default `retain_idle_credit = True` setting.
+Heldout `--preset validate` runs encode `retain_idle_credit` in their
+`--configs` file rather than via the CLI flag. Helios additionally excludes
+measured embedding-delivery readiness wait from timing-refresh credit and
+episode charges, falling back to unexcluded physical or wall time when the GPU
+interval is absent or does not exceed readiness wait.
 
 Retained EMA and greedy policies bootstrap only while no productive measured
 choice exists. They can leave other graphs unmeasured indefinitely. The `ttl`

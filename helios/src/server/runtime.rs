@@ -1181,7 +1181,7 @@ impl<'a> Worker<'a> {
                     }
                     thread::yield_now();
                 } else {
-                    self.scheduler.idle()?;
+                    self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
                         Ok(request) => self.enqueue(request),

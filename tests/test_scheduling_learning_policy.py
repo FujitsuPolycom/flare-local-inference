@@ -1374,8 +1374,13 @@ def test_retained_refresh_invalid_ordinary_timing_keeps_cost_and_earns_no_credit
 
 
 @pytest.mark.parametrize("alpha,ordinary_steps", [(.002, 250), (.005, 100)])
-def test_retained_refresh_idle_preserves_costs_but_requires_busy_credit(alpha, ordinary_steps):
-    s = scheduler("retained-refresh", alpha=alpha)
+def test_retained_refresh_idle_preserves_costs_and_credit_unless_discard_configured(alpha, ordinary_steps):
+    default_s = scheduler("retained-refresh", alpha=alpha)
+    default_s.credit_ms = 3.5
+    default_s.idle()
+    assert default_s.credit_ms == 3.5
+
+    s = scheduler("retained-refresh", alpha=alpha, retain_idle_credit=False)
     seed(s, "large", 10)
     seed(s, "small", 1000)
     counts = {name: estimate.count for name, estimate in s.estimates.items()}
@@ -1499,8 +1504,10 @@ def test_retained_refresh_requires_its_funded_cumulative_contract(changes):
 
 
 @pytest.mark.parametrize("alpha", [.002, .005])
-def test_retained_refresh_allowance_covers_overdraw_invalid_timings_and_idle(alpha):
-    s = scheduler("retained-refresh", alpha=alpha, ttl_ms=200)
+@pytest.mark.parametrize("retain_idle_credit", [True, False])
+def test_retained_refresh_allowance_covers_overdraw_invalid_timings_and_idle(alpha, retain_idle_credit):
+    extra = {} if retain_idle_credit else {"retain_idle_credit": False}
+    s = scheduler("retained-refresh", alpha=alpha, ttl_ms=200, **extra)
     seed(s, "large", 10)
     seed(s, "small", 1000)
     rng = Random(129)
@@ -1522,7 +1529,52 @@ def test_retained_refresh_allowance_covers_overdraw_invalid_timings_and_idle(alp
         if operation % 137 == 0:
             balance = s.credit_ms
             s.idle()
-            assert s.credit_ms == min(0, balance)
+            assert s.credit_ms == (balance if retain_idle_credit else min(0, balance))
             now += 10_000
     assert s.probe_count >= 3
     assert s.invalid_observations > 0
+
+
+def test_retained_refresh_retain_idle_credit_recovers_across_short_bursts_without_starvation():
+    graphs = (
+        GraphSpec("incumbent", prefill_capacity=6144),
+        GraphSpec("large", prefill_capacity=8192),
+        GraphSpec("small", prefill_capacity=2048),
+    )
+    s = scheduler("retained-refresh", catalog=graphs, alpha=0.002)
+    assert s.config.retain_idle_credit is True
+    # large is oldest stale (t=0, D=145ms > ttl/499 and slower than incumbent at 6144/100ms),
+    # so large re-expires during debt refill while small (t=1000, D=30ms) remains older and recovers.
+    seed(s, "large", 300, end=0.0)
+    seed(s, "small", 200, end=1_000.0)
+    seed(s, "incumbent", 100, end=31_000.0)
+    now = 31_000.0
+    probed = []
+    last_probe = 0.0
+    large_reexpired_before_small = False
+    op = 0
+    for _ in range(120):
+        # Short busy burst (~1,000 ms < 2,495 ms) separated by idle gaps.
+        for _ in range(10):
+            op += 1
+            decision = s.choose([view("p", 65_536)], now)
+            name = decision.action.graph.name
+            duration = {"incumbent": 100.0, "large": 145.0, "small": 30.0}[name]
+            if decision.category == "probe":
+                if name == "small" and now >= s._expires["large"]:
+                    large_reexpired_before_small = True
+                probed.append(name)
+                last_probe = duration
+            now = finish(s, decision, duration, op)
+            # Bound E <= alpha / (1 - alpha) * F + D uses the most recent probe duration D.
+            allowance = s.ordinary_ms * s.config.alpha / (1 - s.config.alpha)
+            assert s.probe_ms <= allowance + last_probe + 1e-8
+        before_idle = s.credit_ms
+        s.idle()
+        assert s.credit_ms == before_idle
+        now += 500.0
+        if "small" in probed:
+            break
+    assert probed[:2] == ["large", "small"]
+    assert large_reexpired_before_small
+    assert s.choose([view("p", 65_536)], now).action.graph.name == "small"
