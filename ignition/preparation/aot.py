@@ -7,19 +7,20 @@
 import hashlib
 import importlib
 import inspect
+import io
 import operator
 import os
 import pickle
 import sys
 import tempfile
 import zlib
-from concurrent.futures import FIRST_COMPLETED, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from types import MappingProxyType
 
 import torch
@@ -34,13 +35,128 @@ from ignition import runtime_patches
 
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
-from .device_binding import bind_device, relocate_inductor, restore_device, restore_prepared_device
+from .device_binding import (bind_device, get_source_template, relocate_inductor, restore_device,
+                             restore_prepared_device)
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
 _GUARD_TENSOR_MODE = ContextVar("flare_guard_tensor_mode", default=None)
 _DEFERRED_BINDINGS = ContextVar("flare_deferred_bindings", default=False)
 _CHECK_BINDINGS = ContextVar("flare_check_bindings", default=False)
+_PREFETCHED_ARTIFACT_BYTES = ContextVar("flare_prefetched_artifact_bytes", default=None)
+
+
+def _write_atomic_bytes(path, data):
+    """Write `data` to a sibling temporary file, close its handle, and atomically replace `path`."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    file = tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            if data:
+                file.write(data)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _write_compiled_with_digest(target, data):
+    _write_atomic_bytes(target, data)
+    return target, hashlib.sha256(data).hexdigest()
+
+
+class _BoundedSaveQueue:
+    """Write serialized forward artifacts in background threads with bounded RAM backpressure."""
+
+    def __init__(self, *, max_workers=2, max_pending=2):
+        self._max_workers = max(1, max_workers)
+        self._slots = BoundedSemaphore(max(1, max_pending))
+        self._executor = None
+        self._futures = []
+
+    def __enter__(self):
+        return self
+
+    def submit(self, artifact, path):
+        serialize = getattr(type(artifact), "serialize", None)
+        if not (callable(serialize)
+                and type(artifact).__module__.startswith("torch.")
+                and "save_compiled_function" not in getattr(artifact, "__dict__", {})):
+            artifact.save_compiled_function(str(path))
+            return
+        self._slots.acquire()
+        try:
+            data = serialize(artifact).serialized_data
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=self._max_workers)
+            future = self._executor.submit(_write_compiled_with_digest, str(path), data)
+        except BaseException:
+            self._slots.release()
+            raise
+        future.add_done_callback(lambda _: self._slots.release())
+        self._futures.append(future)
+
+    def drain(self):
+        saved_digests = {}
+        first_error = None
+        while self._futures:
+            future = self._futures.pop(0)
+            try:
+                saved = future.result()
+                if saved is not None:
+                    saved_path, saved_digest = saved
+                    saved_digests[saved_path] = saved_digest
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+        return saved_digests
+
+    def __exit__(self, *exc):
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+
+
+class _BytePrefetcher:
+    """Read upcoming compiled forward artifacts in the background with bounded lookahead."""
+
+    def __init__(self, items, *, window=2):
+        self._items = iter(items)
+        self._window = max(1, window)
+        self._executor = None
+        self._inflight = {}
+
+    def __enter__(self):
+        self._fill()
+        return self
+
+    def _fill(self):
+        while len(self._inflight) < self._window:
+            try:
+                key, path = next(self._items)
+            except StopIteration:
+                break
+            if key not in self._inflight:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=min(2, self._window))
+                self._inflight[key] = self._executor.submit(Path(path).read_bytes)
+
+    def pop(self, key):
+        future = self._inflight.pop(key, None)
+        self._fill()
+        if future is None:
+            return None
+        try:
+            return future.result()
+        except OSError:
+            return None
+
+    def __exit__(self, *exc):
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _load_inductor(data, original, *, frozen=False):
@@ -62,7 +178,8 @@ def _load_inductor(data, original, *, frozen=False):
         for tuner in entry.compiled_fw.result._triton_bundle.static_autotuners:
             for result in tuner.kernel.compile_results:
                 _materialize_selected_cubin(result)
-    serialized = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
+    serialized = zlib.compress(
+        pickle.dumps((entry, kernels, constants), protocol=pickle.HIGHEST_PROTOCOL), level=1)
     compiled = deserialize_bundled_cache_entry(entry)
     serializer = getattr(compiled.serialize, "__self__", None)
     if (not isinstance(serializer, SerializableCompiledFunction)
@@ -209,15 +326,7 @@ def _guard_code_cache(root):
             if path.is_file():
                 return pickle.loads(path.read_bytes())
             result = original(code_parts, closure_args)
-            root.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=root, suffix='.tmp', delete=False) as file:
-                temporary = Path(file.name)
-                try:
-                    pickle.dump(result, file)
-                    file.close()
-                    os.replace(temporary, path)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            _write_atomic_bytes(path, pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
             return result
 
         token = _GUARD_TENSOR_MODE.set(torch._subclasses.FakeTensorMode())
@@ -460,12 +569,27 @@ class StorageBackend(SerializableCallable):
         if sizes is None:
             graph = getattr(fn.artifact, "_flare_graph", None)
             if graph is None:
-                entry, _, _ = pickle.loads(artifact)
+                entry, kernels, constants = pickle.loads(artifact)
                 graph = entry.compiled_fw.result
+                if fn._serialized_artifact is None:
+                    from torch._inductor.output_code import CompiledFxGraph
+                    from torch.utils._ordered_set import OrderedSet
+
+                    if isinstance(graph, CompiledFxGraph):
+                        graph.inductor_post_grad_graph_str = None
+                        graph.cache_linemap = None
+                        cuda_devices = {item[4] for item in fn.signature
+                                        if isinstance(item, tuple) and item[4].type == "cuda"}
+                        if len(cuda_devices) == 1:
+                            original_index = next(iter(cuda_devices)).index
+                            if graph.device_idxs == OrderedSet((original_index,)):
+                                get_source_template(graph, original_index)
+                        artifact = pickle.dumps((entry, kernels, constants), protocol=pickle.HIGHEST_PROTOCOL)
             sizes = tuple(int(size) for device, size in getattr(graph, "_flare_pool_sizes", ())
                           if device == "cuda")
             fn._cuda_allocation_sizes = sizes
-        return pickle.dumps((artifact, fn.inputs, calls, fn.signature, fn._tuning_frozen, sizes))
+        return pickle.dumps((artifact, fn.inputs, calls, fn.signature, fn._tuning_frozen, sizes),
+                            protocol=pickle.HIGHEST_PROTOCOL)
 
     @classmethod
     def deserialize_compile_artifacts(cls, data):
@@ -594,7 +718,8 @@ class BoundForward:
             if owner is None or id(owner) in visited:
                 continue
             visited.add(id(owner))
-            for field, value in (("source_code", ""), ("_triton_bundle", None), ("runnable_graph_str", ""),
+            for field, value in (("source_code", ""), ("_flare_source_template", None),
+                                 ("_triton_bundle", None), ("runnable_graph_str", ""),
                                  ("inductor_provenance_mapping_str", None),
                                  ("inductor_provenance_stack_traces_str", None)):
                 if hasattr(owner, field):
@@ -867,7 +992,10 @@ class ForwardCache:
             ordered_names = allocation_order(functions, sizes)
         else:
             ordered_names = tuple(functions)
-        with phase(progress, "Warm compiled forwards", total=len(functions)) as stage:
+        prefetch_items = [(name, paths[name]) for name in ordered_names if name not in loaded]
+        with (phase(progress, "Warm compiled forwards", total=len(functions)) as stage,
+              _BoundedSaveQueue() as save_queue,
+              _BytePrefetcher(prefetch_items) as prefetcher):
             for name in ordered_names:
                 forward = functions[name]
                 try:
@@ -875,6 +1003,7 @@ class ForwardCache:
                         if name in loaded:
                             bound = loaded.pop(name)
                         else:
+                            prefetch_token = _PREFETCHED_ARTIFACT_BYTES.set(prefetcher.pop(name))
                             try:
                                 bound = self._load(forward, paths[name], required=True,
                                                    before_run=None if before_run is None else lambda name=name: before_run(name))
@@ -885,9 +1014,12 @@ class ForwardCache:
                             else:
                                 if materialize is None:
                                     bound.cache_hit = False
+                            finally:
+                                _PREFETCHED_ARTIFACT_BYTES.reset(prefetch_token)
                         compiled[name] = self._warm(bound, paths[name], name=name, progress=None,
-                                                   selections=selections, warmup=warmup,
-                                                   before_run=None if before_run is None else lambda name=name: before_run(name))
+                                                    selections=selections, warmup=warmup,
+                                                    before_run=None if before_run is None else lambda name=name: before_run(name),
+                                                    save_queue=save_queue)
                         compiled[name].prepare_capture()
                         selections.release(compiled[name])
                         release_unused(generation=0)
@@ -896,6 +1028,12 @@ class ForwardCache:
                         raise RuntimeError(f"failed to prepare compiled forward {name}") from error
                     raise
                 stage.update(advance=1)
+            try:
+                save_queue.drain()
+            except Exception as error:
+                if materialize is None:
+                    raise RuntimeError("failed to save compiled forward") from error
+                raise
         release_unused()
         return compiled
 
@@ -1091,25 +1229,40 @@ class ForwardCache:
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
         published, released = [], 0
-        with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
+        prefetch_items = [
+            (name, paths[name, getattr(functions[name], "compilation_variant", "shared")][0])
+            for name in ordered_names if name not in selected
+        ]
+        with (phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage,
+              _BoundedSaveQueue() as save_queue,
+              _BytePrefetcher(prefetch_items) as prefetcher):
+            post_failure = None
             for name in ordered_names:
                 forward = functions[name]
-                failure = None
-                try:
-                    if name not in selected:
-                        path, compiled = paths[name, getattr(forward, "compilation_variant", "shared")]
-                        with _guard_code_cache(self.root / 'guards'):
-                            selected[name] = self._load(forward, Path(path), required=True,
-                                before_run=None if before_run is None else lambda name=name: before_run(name))
-                        selected[name].cache_hit = not compiled
-                    bound = selected[name]
-                    selections.register(bound)
-                except Exception as error:
-                    import traceback
+                variant = getattr(forward, "compilation_variant", "shared")
+                load_failure = None
+                bound = None
+                if post_failure is None:
+                    try:
+                        if name not in selected:
+                            path, compiled = paths[name, variant]
+                            prefetch_token = _PREFETCHED_ARTIFACT_BYTES.set(prefetcher.pop(name))
+                            try:
+                                with _guard_code_cache(self.root / 'guards'):
+                                    selected[name] = self._load(
+                                        forward, Path(path), required=True,
+                                        before_run=None if before_run is None else lambda name=name: before_run(name))
+                            finally:
+                                _PREFETCHED_ARTIFACT_BYTES.reset(prefetch_token)
+                            selected[name].cache_hit = not compiled
+                        bound = selected[name]
+                        selections.register(bound)
+                    except Exception as error:
+                        import traceback
 
-                    traceback.print_exc(limit=-40)
-                    failure = f"{name}: {type(error).__name__}: {error}"
-                selections._check(failure)
+                        traceback.print_exc(limit=-40)
+                        load_failure = f"{name}: {type(error).__name__}: {error}"
+                selections._check(post_failure or load_failure)
                 coordinator.barrier(f"compiled warmup {name}", ranks)
                 try:
                     selections.warm(bound, warmup,
@@ -1117,21 +1270,24 @@ class ForwardCache:
                 except Exception as error:
                     error.add_note(f"Warming compiled forward {name!r}")
                     raise
-                failure = None
                 try:
                     selections.freeze(bound)
-                    variant = getattr(forward, 'compilation_variant', 'shared')
                     if compilers[name, variant] == share:
                         path, _ = paths[name, variant]
-                        bound.artifact.save_compiled_function(path)
+                        save_queue.submit(bound.artifact, path)
                         published.append(path)
                     released += bound.prepare_capture()
                     selections.release(bound)
                     release_unused(generation=0)
                 except Exception as error:
-                    failure = f"{name}: {type(error).__name__}: {error}"
-                selections._check(failure)
+                    post_failure = f"{name}: {type(error).__name__}: {error}"
                 stage.update(advance=1)
+            try:
+                save_queue.drain()
+            except Exception as error:
+                if post_failure is None:
+                    post_failure = f"{type(error).__name__}: {error}"
+            selections._check(post_failure)
             stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
         release_unused()
         if coordinator.spans_hosts:
@@ -1150,8 +1306,14 @@ class ForwardCache:
         return sizes
 
     def _load(self, forward, path, *, required=False, before_run=None):
+        prefetched = _PREFETCHED_ARTIFACT_BYTES.get()
+        if prefetched is not None:
+            _PREFETCHED_ARTIFACT_BYTES.set(None)
+            stream = io.BytesIO(prefetched)
+        else:
+            stream = Path(path).open('rb')
         with bind_device(self.device, freeze_tuning=self.options.get(
-                'triton.autotune_at_compile_time', False)), path.open('rb') as file:
+                'triton.autotune_at_compile_time', False)), stream as file:
             artifact = torch.compiler.load_compiled_function(file)
         # Bound forwards remain live for the complete catalog. Collect young
         # deserialization temporaries here; scan the retained heap once at each
@@ -1214,7 +1376,7 @@ class ForwardCache:
         return BoundForward(aot_forward(forward, options=self.options), forward, False), path
 
     def _warm(self, bound, path, *, name, progress=None, selections=None, warmup=nullcontext,
-              before_run=None):
+              before_run=None, save_queue=None):
         def report(operation):
             if progress is not None:
                 progress.update(f"{name} · {operation}")
@@ -1235,5 +1397,8 @@ class ForwardCache:
         selections.warm(bound, warmup, before_run=before_run)
         selections.freeze(bound)
         report("saving compiled forward")
-        bound.artifact.save_compiled_function(str(path))
+        if save_queue is not None:
+            save_queue.submit(bound.artifact, path)
+        else:
+            bound.artifact.save_compiled_function(str(path))
         return bound
