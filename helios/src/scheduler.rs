@@ -1791,9 +1791,17 @@ impl RequestScheduler {
         self.admissions += 1;
         if let Some(inbound) = &inbound {
             let request = self.request(handle)?;
-            let role = if request.checkpoint_anchor() as u64 == inbound.consumed_tokens { RetentionRole::Anchor }
-                else if request.message_boundaries.binary_search(&(inbound.consumed_tokens as usize)).is_ok() { RetentionRole::Message }
-                else { RetentionRole::Endpoint };
+            let role = if self.is_request_anchor_endpoint(request, inbound.consumed_tokens) {
+                RetentionRole::Anchor
+            } else if request
+                .message_boundaries
+                .binary_search(&(inbound.consumed_tokens as usize))
+                .is_ok()
+            {
+                RetentionRole::Message
+            } else {
+                RetentionRole::Endpoint
+            };
             let ticket = self.tickets.get_mut(&inbound.key).unwrap();
             ticket.demand_epoch = ticket.demand_epoch.max(demand_epoch);
             ticket.role = ticket.role.max(role);

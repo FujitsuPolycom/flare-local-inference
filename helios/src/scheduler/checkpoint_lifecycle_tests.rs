@@ -275,6 +275,423 @@ fn unused_anchor_guards_revoke_oldest_first_without_cancelling_requests() {
 }
 
 #[test]
+fn zero_budget_multi_chunk_fallback_reservations_match_lifecycle_model() {
+    for cancellation in 0..5 {
+        let mut scheduler = tests::scheduler(2, 64, 3);
+        let mut graphs = tests::duration_graphs(2);
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 1_000;
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut spec = tests::spec(1024, 16);
+        spec.message_boundaries = vec![200];
+        let handle = scheduler.admit(spec).unwrap();
+
+        let init = scheduler.plan().unwrap();
+        assert_eq!(init.kind, GraphKind::Init);
+        scheduler.commit(&init, Fence(1)).unwrap();
+        let records = complete_records(&scheduler, &init, Fence(1));
+        scheduler
+            .complete(Fence(1), &records, Default::default())
+            .unwrap();
+
+        // Chunk 1 (0..512) crosses interior boundary 200 without splitting or reserving a snapshot.
+        let first_chunk = scheduler.plan().unwrap();
+        assert!(first_chunk.kind.is_prefill());
+        assert_eq!(first_chunk.lanes[0].tokens, 512);
+        scheduler.commit(&first_chunk, Fence(2)).unwrap();
+        assert!(
+            scheduler
+                .request(handle)
+                .unwrap()
+                .checkpoint_capture
+                .is_none()
+        );
+        let records = complete_records(&scheduler, &first_chunk, Fence(2));
+        scheduler
+            .complete(Fence(2), &records, Default::default())
+            .unwrap();
+
+        let mut observation = Observation {
+            origin: 2,
+            owners: [0; 3],
+            uses: [0; 3],
+            published: vec![],
+        };
+        let mut before = observation.project(&scheduler);
+
+        // Chunk 2 (512..1024) must retain the prompt-end fallback Anchor and arm its capture.
+        let second_chunk = scheduler.plan().unwrap();
+        assert!(second_chunk.kind.is_prefill());
+        assert_eq!(second_chunk.lanes[0].tokens, 512);
+        scheduler.commit(&second_chunk, Fence(3)).unwrap();
+        let capture = scheduler
+            .request(handle)
+            .unwrap()
+            .checkpoint_capture
+            .expect("multi-chunk prefill must retain zero-budget prompt-end anchor fallback");
+        assert_eq!(capture.role, RetentionRole::Anchor);
+        assert_eq!(capture.endpoint, 1024);
+        let snapshot = capture.snapshot;
+        let request = handle.slot as u64 + 1;
+        let row = snapshot.0 as u64 + 1;
+        let mut after = observation.project(&scheduler);
+        edge(before, [13, request, row], after);
+        before = after;
+
+        if cancellation == 0 {
+            let records = complete_records(&scheduler, &second_chunk, Fence(3));
+            scheduler.cancel(handle).unwrap();
+            after = observation.project(&scheduler);
+            edge(before, [15, request, 0], after);
+            scheduler
+                .complete(Fence(3), &records, Default::default())
+                .unwrap();
+            edge(after, [16, 0, 0], observation.project(&scheduler));
+            assert!(scheduler.free_snapshots.contains(&snapshot));
+            continue;
+        }
+        let records = complete_records(&scheduler, &second_chunk, Fence(3));
+        scheduler
+            .complete(Fence(3), &records, Default::default())
+            .unwrap();
+        after = observation.project(&scheduler);
+        edge(before, [5, 0, 0], after);
+        before = after;
+        if cancellation == 1 {
+            scheduler.cancel(handle).unwrap();
+            edge(before, [15, request, 0], observation.project(&scheduler));
+            continue;
+        }
+        let copy = scheduler.plan().unwrap();
+        assert_eq!(copy.kind, GraphKind::Snapshot);
+        scheduler.commit(&copy, Fence(4)).unwrap();
+        after = observation.project(&scheduler);
+        edge(before, [4, request, row], after);
+        before = after;
+        if cancellation == 2 {
+            let records = complete_records(&scheduler, &copy, Fence(4));
+            scheduler.cancel(handle).unwrap();
+            after = observation.project(&scheduler);
+            edge(before, [15, request, 0], after);
+            scheduler
+                .complete(Fence(4), &records, Default::default())
+                .unwrap();
+            edge(after, [16, 0, 0], observation.project(&scheduler));
+            assert!(scheduler.free_snapshots.contains(&snapshot));
+            continue;
+        }
+        let records = complete_records(&scheduler, &copy, Fence(4));
+        scheduler
+            .complete(Fence(4), &records, Default::default())
+            .unwrap();
+        after = observation.project(&scheduler);
+        edge(before, [14, request, row], after);
+        before = after;
+        if cancellation == 3 {
+            scheduler.cancel(handle).unwrap();
+            edge(before, [15, request, 0], observation.project(&scheduler));
+        }
+        assert_eq!(
+            scheduler
+                .cache
+                .checkpoint(observation.published[0].0)
+                .unwrap()
+                .retention_rank()
+                .role,
+            RetentionRole::Anchor
+        );
+    }
+}
+
+#[test]
+fn zero_budget_interior_anchor_drift_and_mixed_shift_match_lifecycle_model() {
+    // 1. Aligned interior boundary (512 in 1024) with upward GPU EWMA drift on chunk 1
+    // arms and publishes 512 once and leaves chunk 2 free of duplicate Anchor capture.
+    let mut scheduler = tests::scheduler(2, 64, 3);
+    scheduler.prefill_graphs(&[512]).unwrap();
+    let mut graphs = tests::duration_graphs(2);
+    graphs.retain(|g| g.kind != GraphKind::Prefill || g.token_capacity == 512);
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = if graph.kind == GraphKind::Prefill {
+            512_000
+        } else {
+            1_000
+        };
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler
+        .configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut spec = tests::spec(1024, 16);
+    spec.message_boundaries = vec![512];
+    let handle = scheduler.admit(spec).unwrap();
+
+    let init = scheduler.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    scheduler.commit(&init, Fence(1)).unwrap();
+    let records = complete_records(&scheduler, &init, Fence(1));
+    scheduler
+        .complete(Fence(1), &records, Default::default())
+        .unwrap();
+
+    let mut observation = Observation {
+        origin: 1,
+        owners: [0; 3],
+        uses: [0; 3],
+        published: vec![],
+    };
+    let mut before = observation.project(&scheduler);
+
+    let first_chunk = scheduler.plan().unwrap();
+    assert!(first_chunk.kind.is_prefill());
+    assert_eq!(first_chunk.lanes[0].tokens, 512);
+    scheduler.commit(&first_chunk, Fence(2)).unwrap();
+    let capture = scheduler
+        .request(handle)
+        .unwrap()
+        .checkpoint_capture
+        .expect("aligned zero-budget interior boundary must arm Anchor capture");
+    assert_eq!(capture.role, RetentionRole::Anchor);
+    assert_eq!(capture.endpoint, 512);
+    let request = handle.slot as u64 + 1;
+    let row = capture.snapshot.0 as u64 + 1;
+    let mut after = observation.project(&scheduler);
+    edge(before, [13, request, row], after);
+    before = after;
+
+    let records = complete_records(&scheduler, &first_chunk, Fence(2));
+    let mut drift_timing = crate::execution::ExecutionTiming::default();
+    drift_timing.gpu_ns[0] = Some(515_000);
+    scheduler.complete(Fence(2), &records, drift_timing).unwrap();
+    after = observation.project(&scheduler);
+    edge(before, [5, 0, 0], after);
+    before = after;
+
+    let copy = scheduler.plan().unwrap();
+    assert_eq!(copy.kind, GraphKind::Snapshot);
+    scheduler.commit(&copy, Fence(3)).unwrap();
+    after = observation.project(&scheduler);
+    edge(before, [4, request, row], after);
+    before = after;
+
+    let records = complete_records(&scheduler, &copy, Fence(3));
+    scheduler
+        .complete(Fence(3), &records, Default::default())
+        .unwrap();
+    after = observation.project(&scheduler);
+    edge(before, [14, request, row], after);
+
+    let finish_step = |sched: &mut RequestScheduler,
+                       plan: &ScheduledPlan,
+                       fence: Fence,
+                       timing: crate::execution::ExecutionTiming| {
+        let mut records = vec![CompletionRecord::default(); 2];
+        let mut produced = false;
+        for (row, lane) in plan.lanes.iter().enumerate() {
+            let req = sched.request(lane.request).unwrap();
+            let kind = plan.lane_kind(row);
+            let end = lane.start_position + lane.tokens as u64;
+            let emitted = match kind {
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    u32::from(end == req.prompt_tokens as u64)
+                }
+                GraphKind::Decode | GraphKind::Resume => 1,
+                _ => 0,
+            };
+            produced |= emitted > 0;
+            let consumed = if matches!(
+                kind,
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+            ) {
+                req.consumed_tokens
+            } else {
+                end
+            };
+            let generated = req.generated_tokens + emitted;
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence.0 as i64,
+                status: if emitted > 0 && generated == req.max_new_tokens {
+                    2
+                } else {
+                    1
+                },
+                consumed_tokens: consumed as i64,
+                generated_tokens: generated as i64,
+                token_id: if emitted > 0 { 42 } else { -1 },
+                ..Default::default()
+            };
+        }
+        sched.complete(fence, &records, timing).unwrap();
+        if produced {
+            for lane in &plan.lanes {
+                let _ = sched.published_output(lane.request, fence);
+            }
+        }
+    };
+
+    let second_chunk = scheduler.plan().unwrap();
+    assert!(second_chunk.kind.is_prefill());
+    assert_eq!(second_chunk.lanes[0].tokens, 512);
+    scheduler.commit(&second_chunk, Fence(4)).unwrap();
+    assert!(
+        scheduler.request(handle).unwrap().checkpoint_capture.is_none(),
+        "upward EWMA drift after interior Anchor capture must not arm a second Anchor"
+    );
+    finish_step(&mut scheduler, &second_chunk, Fence(4), drift_timing);
+    assert_eq!(scheduler.stats().checkpoint_anchor_captures, 1);
+
+    // 2. Mixed(256) shifting alignment so 256..768..1024 becomes zero-cost arms and publishes
+    // 768 once and leaves chunk 3 (768..1024) free of duplicate Anchor capture.
+    let mut mixed_scheduler = tests::scheduler(2, 64, 3);
+    mixed_scheduler.prefill_graphs(&[128, 512]).unwrap();
+    mixed_scheduler.mixed_graphs(&[(2, 1, 256)]).unwrap();
+    let mut mixed_graphs = tests::duration_graphs(2);
+    mixed_graphs.retain(|g| g.kind != GraphKind::Prefill || [128, 512].contains(&g.token_capacity));
+    for graph in &mut mixed_graphs {
+        graph.estimated_duration_ns = match (graph.kind, graph.token_capacity) {
+            (GraphKind::Prefill, 128) => 150_000,
+            (GraphKind::Prefill, 512) => 400_000,
+            (GraphKind::Decode, _) => 200_000,
+            _ => 10_000,
+        };
+    }
+    mixed_graphs.push(crate::execution::GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        name: "mixed_b2_p256".into(),
+        kind: GraphKind::Mixed,
+        sampling_mode: crate::execution::SamplingMode::General,
+        handle: 1,
+        batch_capacity: 2,
+        token_capacity: 1,
+        prefill_capacity: 256,
+        estimated_duration_ns: 210_000,
+        input_bindings: vec![],
+    });
+    mixed_scheduler
+        .measured_graph_durations(&mixed_graphs)
+        .unwrap();
+    mixed_scheduler
+        .configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut dec_spec = tests::spec(64, 32);
+    dec_spec.prompt.fill(91);
+    let decoder = mixed_scheduler.admit(dec_spec).unwrap();
+    let mut fence_id = 0u64;
+    while mixed_scheduler.request(decoder).unwrap().phase != RequestPhase::Decode {
+        let step = mixed_scheduler.plan().unwrap();
+        fence_id += 1;
+        mixed_scheduler.commit(&step, Fence(fence_id)).unwrap();
+        finish_step(&mut mixed_scheduler, &step, Fence(fence_id), Default::default());
+    }
+    let anchors_before = mixed_scheduler.stats().checkpoint_anchor_captures;
+    let mut shift_spec = tests::spec(1024, 16);
+    shift_spec.message_boundaries = vec![768];
+    let shift_handle = mixed_scheduler.admit(shift_spec).unwrap();
+    while mixed_scheduler.request(shift_handle).unwrap().consumed_tokens < 256 {
+        let step = mixed_scheduler.plan().unwrap();
+        fence_id += 1;
+        mixed_scheduler.commit(&step, Fence(fence_id)).unwrap();
+        finish_step(&mut mixed_scheduler, &step, Fence(fence_id), Default::default());
+    }
+    assert_eq!(
+        mixed_scheduler.request(shift_handle).unwrap().consumed_tokens,
+        256
+    );
+    let dec_id = mixed_scheduler
+        .cache
+        .ready_by_prefix(&mixed_scheduler.request(decoder).unwrap().history.key_at(64).unwrap())
+        .unwrap();
+    let dec_owner = decoder.slot as u64 + 1;
+    mixed_scheduler.cancel(decoder).unwrap();
+    let mut mixed_obs = Observation {
+        origin: fence_id,
+        owners: [0; 3],
+        uses: [0; 3],
+        published: vec![(dec_id, dec_owner)],
+    };
+    let mut m_before = mixed_obs.project(&mixed_scheduler);
+
+    let chunk_768 = mixed_scheduler.plan().unwrap();
+    assert!(chunk_768.kind.is_prefill());
+    assert_eq!(chunk_768.lanes[0].tokens, 512);
+    fence_id += 1;
+    mixed_scheduler.commit(&chunk_768, Fence(fence_id)).unwrap();
+    let shift_cap = mixed_scheduler
+        .request(shift_handle)
+        .unwrap()
+        .checkpoint_capture
+        .expect("Mixed-aligned 256..768..1024 must arm Anchor capture at 768");
+    assert_eq!(shift_cap.role, RetentionRole::Anchor);
+    assert_eq!(shift_cap.endpoint, 768);
+    let shift_req = shift_handle.slot as u64 + 1;
+    let shift_row = shift_cap.snapshot.0 as u64 + 1;
+    let mut m_after = mixed_obs.project(&mixed_scheduler);
+    edge(m_before, [13, shift_req, shift_row], m_after);
+    m_before = m_after;
+
+    let records = complete_records(&mixed_scheduler, &chunk_768, Fence(fence_id));
+    mixed_scheduler
+        .complete(Fence(fence_id), &records, Default::default())
+        .unwrap();
+    m_after = mixed_obs.project(&mixed_scheduler);
+    edge(m_before, [5, 0, 0], m_after);
+    m_before = m_after;
+
+    let copy_768 = mixed_scheduler.plan().unwrap();
+    assert_eq!(copy_768.kind, GraphKind::Snapshot);
+    fence_id += 1;
+    mixed_scheduler.commit(&copy_768, Fence(fence_id)).unwrap();
+    m_after = mixed_obs.project(&mixed_scheduler);
+    edge(m_before, [4, shift_req, shift_row], m_after);
+    m_before = m_after;
+
+    let records = complete_records(&mixed_scheduler, &copy_768, Fence(fence_id));
+    mixed_scheduler
+        .complete(Fence(fence_id), &records, Default::default())
+        .unwrap();
+    m_after = mixed_obs.project(&mixed_scheduler);
+    edge(m_before, [14, shift_req, shift_row], m_after);
+
+    let chunk_1024 = mixed_scheduler.plan().unwrap();
+    assert!(chunk_1024.lane_kind(0).is_prefill());
+    assert_eq!(chunk_1024.lanes[0].tokens, 256);
+    fence_id += 1;
+    mixed_scheduler
+        .commit(&chunk_1024, Fence(fence_id))
+        .unwrap();
+    assert!(
+        mixed_scheduler
+            .request(shift_handle)
+            .unwrap()
+            .checkpoint_capture
+            .is_none(),
+        "chunk 3 after Mixed-aligned 768 Anchor must not arm a duplicate Anchor at 1024"
+    );
+    finish_step(&mut mixed_scheduler, &chunk_1024, Fence(fence_id), Default::default());
+    assert_eq!(
+        mixed_scheduler.stats().checkpoint_anchor_captures - anchors_before,
+        1
+    );
+}
+
+#[test]
 fn terminal_reservations_match_lifecycle_model() {
     #[derive(Clone, Copy)]
     enum Case {
