@@ -1818,16 +1818,25 @@ struct AllocationCommit {
     prepared: super::blob::PreparedBlob,
 }
 
+fn check_cancelled(cancelled: Option<&std::sync::atomic::AtomicBool>) -> ExportResult<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(invalid("rank export cancelled after peer failure"));
+    }
+    Ok(())
+}
+
 fn commit_allocations(
     context: usize,
     store: &super::blob::BlobStore,
     jobs: std::sync::mpsc::Receiver<AllocationCommit>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> ExportResult<u64> {
     let cuda = Cuda::new()?;
     let _context = ContextGuard::enter(&cuda, context)?;
     let mut downloader = Downloader::new(&cuda)?;
     let result = (|| -> ExportResult<()> {
         for job in jobs {
+            check_cancelled(cancelled)?;
             let size = job.spans.iter().map(|&(_, n)| n).sum();
             let mut reader = PackedDownload {
                 downloader: &mut downloader,
@@ -1837,7 +1846,10 @@ fn commit_allocations(
                 pending: std::collections::VecDeque::new(),
                 next: 0,
             };
-            store.commit(job.prepared, |offset, output| reader.fill(offset, output))?;
+            store.commit(job.prepared, |offset, output| {
+                check_cancelled(cancelled)?;
+                reader.fill(offset, output)
+            })?;
             reader.downloader.drain()?;
         }
         Ok(())
@@ -1851,6 +1863,7 @@ fn commit_allocations(
 fn with_allocation_commits<T>(
     context: usize,
     store: Option<&super::blob::BlobStore>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
     produce: impl FnOnce(Option<&std::sync::mpsc::SyncSender<AllocationCommit>>) -> ExportResult<T>,
 ) -> ExportResult<(T, u64)> {
     std::thread::scope(|scope| {
@@ -1858,7 +1871,7 @@ fn with_allocation_commits<T>(
             let (sender, receiver) = std::sync::mpsc::sync_channel(0);
             (
                 Some(sender),
-                Some(scope.spawn(move || commit_allocations(context, store, receiver))),
+                Some(scope.spawn(move || commit_allocations(context, store, receiver, cancelled))),
             )
         } else {
             (None, None)
@@ -1916,6 +1929,7 @@ fn write_allocation(
     reused_numeric: &[(u64, u64)],
     phase: &helios_core::startup::Phase,
     scanned: &mut u64,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> ExportResult<(Option<FileSource>, Vec<(u64, u64)>)> {
     if allocation.initialize == "zero" {
         return Ok((None, vec![]));
@@ -1929,6 +1943,7 @@ fn write_allocation(
     };
     let mut written_since_flush = 0usize;
     downloader.for_each(allocation, &spans, |offset, data| {
+        check_cancelled(cancelled)?;
         reach.contents(allocation, offset, data)?;
         *scanned += data.len() as u64;
         phase.advance_bytes(data.len() as u64);
@@ -1981,6 +1996,7 @@ fn write_allocation(
             next: 0,
         };
         let prepared = store.prepare(size, required, None, |offset, output| {
+            check_cancelled(cancelled)?;
             reader.fill(offset, output)
         })?;
         reader.downloader.drain()?;
@@ -2001,7 +2017,10 @@ fn write_allocation(
                         .map_err(|_| invalid("allocation commit worker stopped"))?;
                     name
                 } else {
-                    store.commit(prepared, |offset, output| reader.fill(offset, output))?
+                    store.commit(prepared, |offset, output| {
+                        check_cancelled(cancelled)?;
+                        reader.fill(offset, output)
+                    })?
                 }
             }
         };
@@ -2184,13 +2203,14 @@ pub(super) fn resolve_staged_weight_payload(
     request: &CaptureRequest,
     output: &mut RankOutput,
 ) -> ExportResult<Option<WeightPayloadSources>> {
-    resolve_weight_payload(request, &output.allocations.clone(), output, None)
+    resolve_weight_payload(request, &output.allocations.clone(), output, None, None)
 }
 fn resolve_weight_payload(
     request: &CaptureRequest,
     all_allocations: &[Allocation],
     output: &mut RankOutput,
     device: Option<(&mut Downloader<'_>, &[Allocation])>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> ExportResult<Option<WeightPayloadSources>> {
     let Some(declaration) = request.weight_payload.clone() else {
         return Ok(None);
@@ -2264,6 +2284,7 @@ fn resolve_weight_payload(
         u64,
     )> = Vec::with_capacity(payloads.len());
     for (is_weight, name, storage, spans) in payloads.drain(..) {
+        check_cancelled(cancelled)?;
         if let Some(root) = &root {
             let (payload_id, length, blocks) = {
                 let mut download = device_reader.as_deref_mut()
@@ -2271,6 +2292,7 @@ fn resolve_weight_payload(
                     .transpose()?;
                 let mut cache_reader = RetainedReader::new(&retained, &parts);
                 scan_group_blocks(&mut |allocation, destination, buffer| {
+                    check_cancelled(cancelled)?;
                     match download.as_mut() {
                         Some(download) => download.read_into(allocation, destination, buffer),
                         None => cache_reader.read_into(allocation, destination, buffer),
@@ -2309,6 +2331,7 @@ fn resolve_weight_payload(
                 let mut insert_reader = RetainedReader::new(&retained, &parts);
                 root.insert_payload(payload_id, length, ElidedBlocks::new(
                     |allocation: &str, destination: u64, buffer: &mut [u8]| {
+                        check_cancelled(cancelled)?;
                         match download.as_mut() {
                             Some(download) => download.read_into(allocation, destination, buffer),
                             None => insert_reader.read_into(allocation, destination, buffer),
@@ -2795,10 +2818,14 @@ fn file_source(path: PathBuf) -> ExportResult<FileSource> {
     })
 }
 
-pub(crate) fn capture_rank(
+pub(crate) fn capture_rank_with_stage(
     request: &CaptureRequest,
     recorder: Option<&Recorder>,
+    export_stage: Option<&super::binding::NativeExportStage>,
 ) -> ExportResult<RankOutput> {
+    let cancelled = export_stage.map(super::binding::NativeExportStage::cancelled_flag);
+    let cancelled = cancelled.as_deref();
+    check_cancelled(cancelled)?;
     if request.world_size == 0 {
         return Err(invalid("export rank count must be positive"));
     }
@@ -2906,6 +2933,7 @@ pub(crate) fn capture_rank(
         "{} bytes",
         zero.iter().map(|&(start, end)| end - start).sum::<u64>()
     ));
+    check_cancelled(cancelled)?;
 
     let inspect_phase = progress.phase(
         "Inspect CUDA graph functions",
@@ -3171,6 +3199,7 @@ pub(crate) fn capture_rank(
     let graph_phase = progress.phase("Serialize CUDA graphs", Some(request.graphs.len() as u64));
     let mut graph_bytes = 0u64;
     for (index, graph) in request.graphs.iter().enumerate() {
+        check_cancelled(cancelled)?;
         let (nodes, edges, flags) = capture_graph(
             &cuda,
             &graph.name,
@@ -3220,6 +3249,7 @@ pub(crate) fn capture_rank(
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
     for (index, (name, image)) in modules.into_iter().enumerate() {
+        check_cancelled(cancelled)?;
         let file = format!("module-{index}.cubin");
         let exported = cubin::strip_debug(&image)?;
         module_bytes += exported.len() as u64;
@@ -3344,7 +3374,10 @@ pub(crate) fn capture_rank(
     // through the live downloader later.
     let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
     let reused_numeric = super::weight_reuse::numeric_ranges(request, &allocations)?;
-    let budget = super::io::IoBudget::for_capture(local_ranks)?;
+    let budget = match export_stage {
+        Some(stage) => stage.shared_transfer_budget(local_ranks)?,
+        None => super::io::IoBudget::for_capture(local_ranks)?,
+    };
     let store = if cache_scan {
         None
     } else {
@@ -3352,14 +3385,16 @@ pub(crate) fn capture_rank(
             .options
             .cache
             .as_ref()
-            .map(|root| super::blob::BlobStore::new(root, budget))
+            .map(|root| super::blob::BlobStore::new(root, budget.clone()))
             .transpose()?
     };
     let (_, committed_downloads) = with_allocation_commits(
         request.context,
         store.as_ref(),
+        cancelled,
         |commits| {
             while let Some(allocation) = reach.take()? {
+                check_cancelled(cancelled)?;
                 if allocation.memory == "device"
                     && allocation.preserve_address
                     && allocation.address < request.device_address_floor
@@ -3382,6 +3417,7 @@ pub(crate) fn capture_rank(
                     &reused_numeric,
                     &storage_phase,
                     &mut scanned,
+                    cancelled,
                 )?;
                 stored_bytes += source.as_ref().map(|s| s.nbytes).unwrap_or(0);
                 for binding in &allocation.relocations {
@@ -3466,6 +3502,7 @@ pub(crate) fn capture_rank(
             } else {
                 None
             },
+            cancelled,
         )?;
     }
     output.hardware = match request.device_identity {
@@ -3473,6 +3510,7 @@ pub(crate) fn capture_rank(
         DeviceIdentity::None => None,
     };
     drop(store);
+    drop(budget);
     let granule = request.granularity.max(1 << 30);
     let reservations = if request.reservations.is_empty() {
         merge_ranges(
@@ -3512,10 +3550,15 @@ pub(crate) fn capture_rank(
     for (name, source) in other_resources {
         append_resource(&mut output, name, source)?;
     }
-    super::binding::finish_rank(request, &mut output)?;
+    super::binding::finish_rank(request, &mut output, export_stage)?;
     if request.options.reuse_weights.is_some() {
-        output.weight_payload = resolve_weight_payload(request, &allocations, &mut output,
-            Some((&mut downloader, device_allocations.as_slice())))?;
+        output.weight_payload = resolve_weight_payload(
+            request,
+            &allocations,
+            &mut output,
+            Some((&mut downloader, device_allocations.as_slice())),
+            cancelled,
+        )?;
     }
     weight_phase.finish("");
     drop(downloader);
@@ -3715,7 +3758,7 @@ mod tests {
         let bytes = vec![0x37u8; 128];
         let (mut request, mut output) = declared_capture_view(directory.path(), &bytes, 64, false)?;
         let mut allocations = output.allocations.clone();
-        let expected = resolve_weight_payload(&request, &allocations, &mut output, None)?.unwrap();
+        let expected = resolve_weight_payload(&request, &allocations, &mut output, None, None)?.unwrap();
         allocations.push(allocation("discarded-scales", 0x2000, 256));
         request.weight_payload.as_mut().unwrap()["views"].as_array_mut().unwrap().push(
             serde_json::json!({
@@ -3723,7 +3766,7 @@ mod tests {
                 "element_bytes": 1, "shape": [256], "stride": [1], "address": 0x2000
             })
         );
-        let actual = resolve_weight_payload(&request, &allocations, &mut output, None)?.unwrap();
+        let actual = resolve_weight_payload(&request, &allocations, &mut output, None, None)?.unwrap();
         assert_eq!(actual.groups.len(), 1);
         assert_eq!(actual.groups[0].payload_id, expected.groups[0].payload_id);
         assert_eq!(actual.groups[0].nbytes, 64);
@@ -4075,7 +4118,7 @@ mod tests {
                 let downloaded = downloader.downloaded;
                 let started = std::time::Instant::now();
                 let actual = resolve_weight_payload(&request, &output.allocations.clone(), &mut output,
-                    Some((&mut downloader, &allocations)))?.unwrap();
+                    Some((&mut downloader, &allocations)), None)?.unwrap();
                 downloader.drain()?;
                 eprintln!("weight materialization: bytes={size}, cached={}, copies={}, elapsed={:?}",
                     pass == 1, downloader.copies - copies, started.elapsed());
@@ -4341,7 +4384,7 @@ mod tests {
                 let mut reach = Reachability::new(&allocations, &[], &[], &[])?;
                 let mut scanned = 0;
                 let (_, downloaded) =
-                    with_allocation_commits(context as usize, Some(&store), |commits| {
+                    with_allocation_commits(context as usize, Some(&store), None, |commits| {
                         for allocation in &allocations {
                             let (source, spans) = write_allocation(
                                 &mut downloader,
@@ -4355,6 +4398,7 @@ mod tests {
                                 &[],
                                 &phase,
                                 &mut scanned,
+                                None,
                             )?;
                             assert_eq!(source.unwrap().nbytes, size);
                             assert_eq!(spans, vec![(0, size)]);
@@ -4377,7 +4421,7 @@ mod tests {
             let mut reach = Reachability::new(&allocations, &[], &[], &[])?;
             let mut scanned = 0;
             let stopped: ExportResult<((), u64)> =
-                with_allocation_commits(context as usize, Some(&store), |commits| {
+                with_allocation_commits(context as usize, Some(&store), None, |commits| {
                     write_allocation(
                         &mut downloader,
                         &allocations[0],
@@ -4390,6 +4434,7 @@ mod tests {
                         &[],
                         &phase,
                         &mut scanned,
+                        None,
                     )?;
                     Err(invalid("producer stopped"))
                 });
@@ -4421,7 +4466,7 @@ mod tests {
                 size as usize
             )?;
             cuda.synchronize()?;
-            let error = with_allocation_commits(context as usize, Some(&empty_store), |commits| {
+            let error = with_allocation_commits(context as usize, Some(&empty_store), None, |commits| {
                 commits.unwrap().send(AllocationCommit {
                     allocation: allocation.clone(),
                     spans: spans.to_vec(),

@@ -12,13 +12,18 @@ use std::io::{Read, Write};
 #[cfg(test)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::Instant;
 
-use ring::hmac;
+use ring::{
+    digest::{Context, SHA256},
+    hmac,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{RankOutput, Result, invalid};
 
@@ -37,17 +42,32 @@ struct FileTransactions {
     receive: usize,
     reserved: usize,
     capacity: usize,
+    ceiling: usize,
 }
-static FILE_TRANSACTIONS: (Mutex<FileTransactions>, Condvar) = (
-    Mutex::new(FileTransactions {
-        send: 0,
-        receive: 0,
-        reserved: 0,
-        capacity: 0,
-    }),
-    Condvar::new(),
-);
-struct FileTransaction {
+struct FileTransactionPool(Mutex<FileTransactions>, Condvar);
+impl FileTransactionPool {
+    const fn new() -> Self {
+        Self(
+            Mutex::new(FileTransactions {
+                send: 0,
+                receive: 0,
+                reserved: 0,
+                capacity: 0,
+                ceiling: 0,
+            }),
+            Condvar::new(),
+        )
+    }
+
+    fn notify_all(&self) {
+        let _guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        self.1.notify_all();
+    }
+}
+static FILE_TRANSACTIONS: FileTransactionPool = FileTransactionPool::new();
+
+struct FileTransaction<'a> {
+    pool: &'a FileTransactionPool,
     direction: FileDirection,
     descriptors: usize,
 }
@@ -58,7 +78,8 @@ fn descriptor_headroom() -> Result<usize> {
         return Err(std::io::Error::last_os_error().into());
     }
     let limit = unsafe { limit.assume_init() }.rlim_cur;
-    let open = fs::read_dir("/proc/self/fd")?
+    let open = fs::read_dir("/proc/self/fd")
+        .or_else(|_| fs::read_dir("/dev/fd"))?
         .collect::<std::io::Result<Vec<_>>>()?
         .len()
         .saturating_sub(1);
@@ -67,13 +88,82 @@ fn descriptor_headroom() -> Result<usize> {
         .saturating_sub(open)
         .saturating_sub(2))
 }
-impl FileTransaction {
+
+pub(super) fn notify_transfer_abort() {
+    FILE_TRANSACTIONS.notify_all();
+}
+
+struct AbortScope<'a> {
+    pool: &'a FileTransactionPool,
+    sockets: Vec<Socket>,
+    aborted: AtomicBool,
+    external_cancel: Option<&'a AtomicBool>,
+}
+impl<'a> AbortScope<'a> {
+    fn new(sockets: Vec<Socket>, external_cancel: Option<&'a AtomicBool>) -> Self {
+        Self::with_pool(&FILE_TRANSACTIONS, sockets, external_cancel)
+    }
+    fn with_pool(
+        pool: &'a FileTransactionPool,
+        sockets: Vec<Socket>,
+        external_cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            pool,
+            sockets,
+            aborted: AtomicBool::new(false),
+            external_cancel,
+        }
+    }
+    fn trigger(&self) {
+        if let Some(cancel) = self.external_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if !self.aborted.swap(true, Ordering::AcqRel) {
+            for socket in &self.sockets {
+                socket.abort();
+            }
+            // Acquire the transaction mutex before notifying so a waiter cannot
+            // miss the abort flag between checking `is_aborted()` and `wait()`.
+            self.pool.notify_all();
+        }
+    }
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+            || self.external_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+impl FileTransaction<'static> {
     fn acquire(direction: FileDirection, descriptors: usize) -> Result<Self> {
-        let (lock, ready) = &FILE_TRANSACTIONS;
-        let mut state = lock.lock().unwrap();
+        Self::acquire_in(&FILE_TRANSACTIONS, direction, descriptors, None)
+    }
+
+    fn acquire_with_abort(
+        direction: FileDirection,
+        descriptors: usize,
+        abort: Option<&AbortScope<'_>>,
+    ) -> Result<Self> {
+        Self::acquire_in(&FILE_TRANSACTIONS, direction, descriptors, abort)
+    }
+}
+
+impl<'a> FileTransaction<'a> {
+    fn acquire_in(
+        pool: &'a FileTransactionPool,
+        direction: FileDirection,
+        descriptors: usize,
+        abort: Option<&AbortScope<'_>>,
+    ) -> Result<Self> {
+        let mut state = pool.0.lock().unwrap_or_else(|error| error.into_inner());
         loop {
+            if abort.is_some_and(AbortScope::is_aborted) {
+                return Err(invalid("rank export aborted"));
+            }
             if state.reserved == 0 {
-                state.capacity = descriptor_headroom()?;
+                let headroom = descriptor_headroom()?;
+                state.capacity = headroom;
+                state.ceiling = headroom;
             }
             // Network writes hold no file transaction; receivers leave room for source reads.
             let peer_reserve = match direction {
@@ -86,8 +176,9 @@ impl FileTransaction {
                     FileDirection::Send => state.send += 1,
                     FileDirection::Receive => state.receive += 1,
                 }
-                ready.notify_all();
+                pool.1.notify_all();
                 return Ok(Self {
+                    pool,
                     direction,
                     descriptors,
                 });
@@ -98,20 +189,102 @@ impl FileTransaction {
                     state.capacity
                 )));
             }
-            state = ready.wait(state).unwrap();
+            state = pool
+                .1
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
         }
     }
+
+    /// Deduct up to `requested` retained descriptors from active headroom,
+    /// returning the exact count subtracted so failure rollback never inflates
+    /// `capacity` above `ceiling`.
+    fn note_retained_in(pool: &FileTransactionPool, requested: usize) -> usize {
+        let mut state = pool.0.lock().unwrap_or_else(|error| error.into_inner());
+        if state.reserved > 0 {
+            let deducted = state.capacity.min(requested);
+            state.capacity -= deducted;
+            deducted
+        } else {
+            0
+        }
+    }
+
+    fn release_retained_in(pool: &FileTransactionPool, deducted: usize) {
+        let mut state = pool.0.lock().unwrap_or_else(|error| error.into_inner());
+        if state.reserved > 0 {
+            state.capacity = state.capacity.saturating_add(deducted).min(state.ceiling);
+        }
+        pool.1.notify_all();
+    }
 }
-impl Drop for FileTransaction {
+impl Drop for FileTransaction<'_> {
     fn drop(&mut self) {
-        let (lock, ready) = &FILE_TRANSACTIONS;
-        let mut state = lock.lock().unwrap();
+        let mut state = self
+            .pool
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         state.reserved -= self.descriptors;
         match self.direction {
             FileDirection::Send => state.send -= 1,
             FileDirection::Receive => state.receive -= 1,
         }
-        ready.notify_all();
+        self.pool.1.notify_all();
+    }
+}
+
+/// Retains installed `PayloadObject` leases during one rank receive and restores
+/// the exact deducted descriptor count if the receive fails before handoff.
+struct RetainedLeases<'a> {
+    pool: &'a FileTransactionPool,
+    objects: Mutex<Vec<helios_core::core::cache::PayloadObject>>,
+    deducted_descriptors: AtomicUsize,
+}
+impl RetainedLeases<'static> {
+    fn new() -> Self {
+        Self::with_pool(&FILE_TRANSACTIONS)
+    }
+}
+impl<'a> RetainedLeases<'a> {
+    fn with_pool(pool: &'a FileTransactionPool) -> Self {
+        Self {
+            pool,
+            objects: Mutex::new(Vec::new()),
+            deducted_descriptors: AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&self, object: helios_core::core::cache::PayloadObject) -> Result<()> {
+        self.objects
+            .lock()
+            .map_err(|_| invalid("payload lease lock poisoned"))?
+            .push(object);
+        let deducted = FileTransaction::note_retained_in(self.pool, 2);
+        if deducted > 0 {
+            self.deducted_descriptors.fetch_add(deducted, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn into_leases(self) -> Result<crate::export::PayloadLeases> {
+        self.deducted_descriptors.store(0, Ordering::Release);
+        let mut guard = self
+            .objects
+            .lock()
+            .map_err(|_| invalid("payload lease lock poisoned"))?;
+        Ok(crate::export::PayloadLeases(std::mem::take(&mut *guard)))
+    }
+}
+impl Drop for RetainedLeases<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.objects.lock() {
+            guard.clear();
+        }
+        let deducted = self.deducted_descriptors.swap(0, Ordering::AcqRel);
+        if deducted > 0 {
+            FileTransaction::release_retained_in(self.pool, deducted);
+        }
     }
 }
 
@@ -129,6 +302,16 @@ pub(crate) struct ChannelState {
 #[derive(Clone)]
 struct Socket(i32);
 
+#[cfg(target_os = "linux")]
+const POLL_WRITE_EVENTS: i16 = libc::POLLOUT | libc::POLLRDHUP;
+#[cfg(not(target_os = "linux"))]
+const POLL_WRITE_EVENTS: i16 = libc::POLLOUT;
+
+#[cfg(target_os = "linux")]
+const POLL_PEER_CLOSED: i16 = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR;
+#[cfg(not(target_os = "linux"))]
+const POLL_PEER_CLOSED: i16 = libc::POLLHUP | libc::POLLERR;
+
 impl Socket {
     fn borrow(fd: i32) -> Result<Self> {
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
@@ -141,7 +324,7 @@ impl Socket {
             libc::shutdown(self.0, libc::SHUT_RDWR);
         }
     }
-    fn ready(&self, events: i16) -> std::io::Result<()> {
+    fn ready(&self, events: i16) -> std::io::Result<i16> {
         let mut poll = libc::pollfd {
             fd: self.0,
             events,
@@ -151,7 +334,7 @@ impl Socket {
             // Peers may be hashing sources, verifying cache entries, or draining bounded disk writers.
             let result = unsafe { libc::poll(&mut poll, 1, EXPORT_IDLE_TIMEOUT_MS) };
             if result > 0 {
-                return Ok(());
+                return Ok(poll.revents);
             }
             if result == 0 {
                 return Err(std::io::Error::new(
@@ -194,7 +377,13 @@ impl Read for Socket {
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         loop {
-            self.ready(libc::POLLOUT)?;
+            let revents = self.ready(POLL_WRITE_EVENTS)?;
+            if (revents & POLL_PEER_CLOSED) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "rank export peer closed connection",
+                ));
+            }
             let size = unsafe {
                 libc::send(
                     self.0,
@@ -401,11 +590,12 @@ fn streams<T: Send>(
         .into_iter()
         .map(Channel::new)
         .collect::<Result<_>>()?;
-    streams_ready(channels, action)
+    streams_ready(channels, None, action)
 }
 
 fn streams_ready<T: Send>(
     channels: Vec<Channel>,
+    external_abort: Option<&AbortScope<'_>>,
     action: impl Fn(usize, &mut Channel) -> Result<T> + Sync,
 ) -> Result<(Vec<T>, Vec<ChannelState>)> {
     let abort: Vec<_> = channels
@@ -431,6 +621,9 @@ fn streams_ready<T: Send>(
                             for socket in abort {
                                 socket.abort();
                             }
+                            if let Some(scope) = external_abort {
+                                scope.trigger();
+                            }
                         }
                         None
                     }
@@ -449,6 +642,9 @@ fn streams_ready<T: Send>(
                 Err(_) => {
                     for socket in &abort {
                         socket.abort();
+                    }
+                    if let Some(scope) = external_abort {
+                        scope.trigger();
                     }
                     return Err(invalid("rank export worker panicked"));
                 }
@@ -537,6 +733,26 @@ pub(crate) fn send_rank(
     control_fd: i32,
     channels: Vec<ChannelState>,
 ) -> Result<Vec<ChannelState>> {
+    let abort_fds: Vec<i32> = std::iter::once(control_fd)
+        .chain(channels.iter().map(|channel| channel.fd))
+        .collect();
+    let result = send_rank_inner(output, inventory, control_fd, channels);
+    if result.is_err() {
+        for fd in abort_fds {
+            if let Ok(socket) = Socket::borrow(fd) {
+                socket.abort();
+            }
+        }
+    }
+    result
+}
+
+fn send_rank_inner(
+    output: RankOutput,
+    inventory: Value,
+    control_fd: i32,
+    channels: Vec<ChannelState>,
+) -> Result<Vec<ChannelState>> {
     // Hold the leases for the whole transfer: the rank's declared payload objects
     // must outlive the manifest, the data channels, and the completion exchange.
     let payload_leases = output.payload_leases.0.clone();
@@ -549,77 +765,121 @@ pub(crate) fn send_rank(
     let budget = super::io::IoBudget::for_ranks(1)?;
     let progress = helios_core::startup::StartupProgress::silent();
     let scan_phase = progress.phase("Hash rank export sources", None);
-    let mut hashed_bytes = 0;
+    let objects = cache_payload_sources(&output)?;
+    let mut seen = BTreeSet::new();
+    let mut scan_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for part in &output.payload {
+        if seen.insert(part.source.path.clone()) {
+            scan_targets.push((part.source.path.clone(), None));
+        }
+    }
+    for (path, hex, _length) in objects {
+        if seen.insert(path.clone()) {
+            scan_targets.push((path, Some(hex)));
+        }
+    }
+    let hashed_bytes = AtomicU64::new(0);
     let mut files = BTreeMap::new();
     let mut identities = BTreeMap::new();
-    for part in &output.payload {
-        let path = &part.source.path;
-        if files.contains_key(path) {
-            continue;
+    if !scan_targets.is_empty() {
+        let workers = (descriptor_headroom().unwrap_or(3) / 4)
+            .clamp(1, 4)
+            .min(scan_targets.len());
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let failure: Mutex<Option<Box<dyn std::error::Error + Send + Sync>>> = Mutex::new(None);
+        let scanned: Mutex<Vec<(PathBuf, Source, super::io::Identity)>> =
+            Mutex::new(Vec::with_capacity(scan_targets.len()));
+        let scan_one = |(path, payload): &(PathBuf, Option<String>)| -> Result<(PathBuf, Source, super::io::Identity)> {
+            let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
+            let file = Arc::new(super::io::open_read(path)?);
+            let before = super::io::Identity::of(&file)?;
+            let size = file.metadata()?.len();
+            let mut digest = Context::new(&SHA256);
+            let source = super::io::Source::from_file(file.clone(), 0, size)?;
+            budget.scan(&source, |bytes| {
+                if failed.load(Ordering::Relaxed) {
+                    return Err(invalid("rank export scan aborted"));
+                }
+                digest.update(bytes);
+                let count = bytes.len() as u64;
+                let total = hashed_bytes.fetch_add(count, Ordering::Relaxed) + count;
+                if payload.is_none() {
+                    scan_phase.advance(count);
+                    scan_phase.detail(format!("{total} bytes hashed"));
+                }
+                Ok(())
+            })?;
+            if super::io::Identity::of(&file)? != before {
+                return Err(invalid(if payload.is_some() {
+                    "cached payload object changed during metadata scan"
+                } else {
+                    "rank export source changed during metadata scan"
+                }));
+            }
+            let sha256 = super::blob::hex(digest.finish().as_ref());
+            let blob = payload.is_none()
+                && path.file_name().and_then(|n| n.to_str())
+                    == Some(&format!("{sha256}.safetensors"));
+            drop(source);
+            drop(file);
+            Ok((
+                path.clone(),
+                Source {
+                    size,
+                    sha256,
+                    blob,
+                    payload: payload.clone(),
+                },
+                before,
+            ))
+        };
+        let worker_loop = || {
+            while !failed.load(Ordering::Acquire) {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= scan_targets.len() {
+                    break;
+                }
+                match scan_one(&scan_targets[index]) {
+                    Ok(entry) => scanned.lock().unwrap().push(entry),
+                    Err(error) => {
+                        failed.store(true, Ordering::Release);
+                        let mut first = failure.lock().unwrap();
+                        if first.is_none() {
+                            *first = Some(error);
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        if workers == 1 {
+            worker_loop();
+        } else {
+            std::thread::scope(|scope| -> Result<()> {
+                let handles: Vec<_> = (1..workers).map(|_| scope.spawn(worker_loop)).collect();
+                worker_loop();
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| invalid("rank export scan worker panicked"))?;
+                }
+                Ok(())
+            })?;
         }
-        let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
-        let file = Arc::new(super::io::open_read(path)?);
-        let before = super::io::Identity::of(&file)?;
-        let mut digest = Sha256::new();
-        let source = super::io::Source::from_file(file.clone(), 0, file.metadata()?.len())?;
-        budget.scan(&source, |bytes| {
-            digest.update(bytes);
-            hashed_bytes += bytes.len() as u64;
-            scan_phase.advance(bytes.len() as u64);
-            scan_phase.detail(format!("{hashed_bytes} bytes hashed"));
-            Ok(())
-        })?;
-        if super::io::Identity::of(&file)? != before {
-            return Err(invalid("rank export source changed during metadata scan"));
+        if let Some(error) = failure.into_inner().unwrap() {
+            return Err(error);
         }
-        let sha256 = format!("{:x}", digest.finalize());
-        let blob =
-            path.file_name().and_then(|n| n.to_str()) == Some(&format!("{sha256}.safetensors"));
-        files.insert(
-            path.clone(),
-            Source {
-                size: file.metadata()?.len(),
-                sha256,
-                blob,
-                payload: None,
-            },
-        );
-        identities.insert(path.clone(), before);
+        for (path, info, before) in scanned.into_inner().unwrap() {
+            files.insert(path.clone(), info);
+            identities.insert(path, before);
+        }
     }
     scan_phase.finish(format!(
-        "{} files, {hashed_bytes} bytes hashed",
-        files.len()
+        "{} files, {} bytes hashed",
+        files.len(),
+        hashed_bytes.load(Ordering::Relaxed)
     ));
-    // Cache-backed declared payloads: one leased object per declared group.
-    let objects = cache_payload_sources(&output)?;
-    for (path, hex, _length) in &objects {
-        if files.contains_key(path) {
-            continue;
-        }
-        let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
-        let file = Arc::new(super::io::open_read(path)?);
-        let before = super::io::Identity::of(&file)?;
-        let mut digest = Sha256::new();
-        let source = super::io::Source::from_file(file.clone(), 0, file.metadata()?.len())?;
-        budget.scan(&source, |bytes| {
-            digest.update(bytes);
-            hashed_bytes += bytes.len() as u64;
-            Ok(())
-        })?;
-        if super::io::Identity::of(&file)? != before {
-            return Err(invalid("cached payload object changed during metadata scan"));
-        }
-        files.insert(
-            path.clone(),
-            Source {
-                size: file.metadata()?.len(),
-                sha256: format!("{:x}", digest.finalize()),
-                blob: false,
-                payload: Some(hex.clone()),
-            },
-        );
-        identities.insert(path.clone(), before);
-    }
     let mut control = Socket::borrow(control_fd)?;
     send_control(
         &mut control,
@@ -770,6 +1030,95 @@ fn install_payload_object(
     Ok(object)
 }
 
+/// Sequential `Read` adapter over one file's authenticated export frames on `channel`.
+struct ChannelFrameStream<'a, 'b> {
+    channel: &'a mut Channel,
+    name: &'a Path,
+    total_size: u64,
+    next_offset: u64,
+    buffer: super::io::Buffer<'b>,
+    frame_pos: usize,
+    frame_len: usize,
+    digest: Context,
+    phase: &'a helios_core::startup::Phase,
+    aggregate: &'a ReceiveProgress,
+    abort: &'a AbortScope<'a>,
+}
+
+impl<'a, 'b> ChannelFrameStream<'a, 'b> {
+    fn new(
+        channel: &'a mut Channel,
+        name: &'a Path,
+        total_size: u64,
+        buffer: super::io::Buffer<'b>,
+        phase: &'a helios_core::startup::Phase,
+        aggregate: &'a ReceiveProgress,
+        abort: &'a AbortScope<'a>,
+    ) -> Self {
+        Self {
+            channel,
+            name,
+            total_size,
+            next_offset: 0,
+            buffer,
+            frame_pos: 0,
+            frame_len: 0,
+            digest: Context::new(&SHA256),
+            phase,
+            aggregate,
+            abort,
+        }
+    }
+
+    fn next_frame(&mut self) -> Result<bool> {
+        if self.next_offset >= self.total_size {
+            return Ok(false);
+        }
+        if self.abort.is_aborted() {
+            return Err(invalid("rank export aborted"));
+        }
+        let length = (self.total_size - self.next_offset).min(BLOCK_BYTES as u64) as usize;
+        let payload = &mut self.buffer.bytes_mut()[..length];
+        let message = self.channel.receive_into("export-data", payload)?;
+        if message["name"].as_str() != self.name.to_str()
+            || message["offset"].as_u64() != Some(self.next_offset)
+        {
+            return Err(invalid("rank export payload range differs"));
+        }
+        self.digest.update(payload);
+        self.next_offset += length as u64;
+        self.frame_pos = 0;
+        self.frame_len = length;
+        self.phase.advance_bytes(length as u64);
+        self.aggregate.advance(length as u64);
+        Ok(true)
+    }
+
+    fn finish_digest(self) -> Result<String> {
+        if self.next_offset != self.total_size || self.frame_pos != self.frame_len {
+            return Err(invalid("rank export payload range differs"));
+        }
+        Ok(super::blob::hex(self.digest.finish().as_ref()))
+    }
+}
+
+impl Read for ChannelFrameStream<'_, '_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        while self.frame_pos == self.frame_len {
+            if !self.next_frame().map_err(std::io::Error::other)? {
+                return Ok(0);
+            }
+        }
+        let count = (self.frame_len - self.frame_pos).min(output.len());
+        output[..count].copy_from_slice(&self.buffer.bytes()[self.frame_pos..self.frame_pos + count]);
+        self.frame_pos += count;
+        Ok(count)
+    }
+}
+
 fn receive_rank(
     request: ReceiveRequest,
     mut control: Socket,
@@ -778,6 +1127,7 @@ fn receive_rank(
     no_weights: bool,
     budget: &Arc<super::io::IoBudget>,
     aggregate: &ReceiveProgress,
+    abort: &AbortScope<'_>,
 ) -> Result<ReceiveOutput> {
     if request.channels.is_empty() {
         return Err(invalid(
@@ -809,8 +1159,7 @@ fn receive_rank(
             .ok_or_else(|| invalid("rank export destination has no parent"))?,
     )?;
     let store = super::blob::BlobStore::new(cache, budget.clone())?;
-    let installed: std::sync::Mutex<Vec<helios_core::core::cache::PayloadObject>> =
-        std::sync::Mutex::new(Vec::new());
+    let installed = RetainedLeases::new();
     let progress = helios_core::startup::StartupProgress::silent();
     let cache_phase = progress.phase("Verify rank export cache", None);
     let mut cached_bytes = 0;
@@ -876,13 +1225,15 @@ fn receive_rank(
                 return Err(invalid("cached rank payload differs from its declared group"));
             }
             if cached_objects.insert(id) {
+                let _transaction =
+                    FileTransaction::acquire_with_abort(FileDirection::Receive, 3, Some(abort))?;
                 let root = helios_core::core::cache::Root::open(cache)?;
                 let object = root.payload(helios_core::core::PayloadId::from_bytes(id))?
                     .ok_or_else(|| invalid("reused payload object disappeared"))?;
                 if object.length() != descriptor.nbytes {
                     return Err(invalid("reused payload object has the wrong length"));
                 }
-                installed.lock().map_err(|_| invalid("payload lease lock poisoned"))?.push(object);
+                installed.push(object)?;
                 cached_bytes += descriptor.nbytes;
                 cached_files += 1;
             }
@@ -936,15 +1287,13 @@ fn receive_rank(
                 .join(format!("{}.source", info.sha256))
         };
         if target.try_exists()? {
-            let _transaction = FileTransaction::acquire(FileDirection::Receive, 3)?;
+            let _transaction =
+                FileTransaction::acquire_with_abort(FileDirection::Receive, 3, Some(abort))?;
             if let Some(hex) = &info.payload {
                 let id = helios_core::core::PayloadId::parse(hex)?;
                 let length = declared_objects[id.as_bytes()];
                 let object = verify_cached_payload(cache, id, length)?;
-                installed
-                    .lock()
-                    .map_err(|_| invalid("payload lease lock poisoned"))?
-                    .push(object);
+                installed.push(object)?;
             } else {
                 super::blob::verify_file(&target, digest_bytes(&info.sha256)?, info.size, &budget)?;
             }
@@ -995,7 +1344,7 @@ fn receive_rank(
     let count = request.channels.len();
     let total: u64 = requested.iter().map(|name| manifest.files[name].size).sum();
     let phase = progress.phase("Receive export payload", Some(total));
-    let (_, channels) = streams_ready(channels, |stream, channel| {
+    let (_, channels) = streams_ready(channels, Some(abort), |stream, channel| {
         let names: Vec<_> = requested
             .iter()
             .skip(stream)
@@ -1006,14 +1355,79 @@ fn receive_rank(
             let info = &manifest.files[name];
             let target = &targets[name];
             channel.socket.ready(libc::POLLIN)?;
-            let _transaction = FileTransaction::acquire(FileDirection::Receive, 4)?;
+            let _transaction =
+                FileTransaction::acquire_with_abort(FileDirection::Receive, 4, Some(abort))?;
+            if let Some(hex) = info.payload.as_deref() {
+                let declared_id = helios_core::core::PayloadId::parse(hex)?;
+                let declared_len = declared_objects[declared_id.as_bytes()];
+                let canonical_prefix = helios_core::core::cache::companion_prefix(declared_len)
+                    .ok()
+                    .filter(|prefix| {
+                        (prefix.len() as u64).checked_add(declared_len) == Some(info.size)
+                    });
+                if let Some(expected_prefix) = canonical_prefix {
+                    let mut stream = ChannelFrameStream::new(
+                        channel,
+                        name,
+                        info.size,
+                        budget.buffer()?,
+                        &phase,
+                        aggregate,
+                        abort,
+                    );
+                    let mut header = vec![0u8; expected_prefix.len()];
+                    stream.read_exact(&mut header)?;
+                    if header == expected_prefix {
+                        // Stream payload bytes directly into a Root-owned staging
+                        // transaction: Root hashes every byte as it writes, verifies
+                        // `declared_id`, and publishes under its lock with zero
+                        // external-path TOCTOU window and zero payload disk readback.
+                        let root = helios_core::core::cache::Root::open(cache)?;
+                        let object =
+                            root.insert_payload(declared_id, declared_len, &mut stream)?;
+                        if object.length() != declared_len {
+                            return Err(invalid("received payload object has the wrong length"));
+                        }
+                        if stream.finish_digest()? != info.sha256 {
+                            return Err(invalid("rank payload digest mismatch"));
+                        }
+                        installed.push(object)?;
+                        continue;
+                    }
+                    let (file, partial) =
+                        super::archive::temporary(target.parent().unwrap(), ".rank-blob-")?;
+                    let fallback = (|| -> Result<()> {
+                        {
+                            let mut writer = std::io::BufWriter::new(&file);
+                            writer.write_all(&header)?;
+                            std::io::copy(&mut stream, &mut writer)?;
+                            writer.flush()?;
+                        }
+                        if stream.finish_digest()? != info.sha256 {
+                            return Err(invalid("rank payload digest mismatch"));
+                        }
+                        file.sync_all()?;
+                        drop(file);
+                        let object =
+                            install_payload_object(cache, declared_id, declared_len, &partial)?;
+                        installed.push(object)?;
+                        Ok(())
+                    })();
+                    let _ = fs::remove_file(&partial);
+                    fallback?;
+                    continue;
+                }
+            }
             let (file, partial) =
                 super::archive::temporary(target.parent().unwrap(), ".rank-blob-")?;
             let result = (|| -> Result<()> {
-                let mut digest = Sha256::new();
+                let mut digest = Context::new(&SHA256);
                 budget.write(&file, 0, info.size, |position, bytes| {
                     let mut filled = 0;
                     while filled < bytes.len() {
+                        if abort.is_aborted() {
+                            return Err(invalid("rank export aborted"));
+                        }
                         let offset = position + filled as u64;
                         let length = (info.size - offset).min(BLOCK_BYTES as u64) as usize;
                         if length > bytes.len() - filled {
@@ -1033,7 +1447,7 @@ fn receive_rank(
                     }
                     Ok(())
                 })?;
-                if format!("{:x}", digest.finalize()) != info.sha256 {
+                if super::blob::hex(digest.finish().as_ref()) != info.sha256 {
                     return Err(invalid("rank payload digest mismatch"));
                 }
                 file.sync_all()?;
@@ -1056,7 +1470,7 @@ fn receive_rank(
                         declared_objects[id.as_bytes()],
                         &partial,
                     )?;
-                    installed.lock().map_err(|_| invalid("payload lease lock poisoned"))?.push(object);
+                    installed.push(object)?;
                     return Ok(());
                 }
                 match fs::hard_link(&partial, target) {
@@ -1082,13 +1496,12 @@ fn receive_rank(
         part.source.path = targets[&part.source.path].clone();
     }
     manifest.output.staging = None;
-    let leases = crate::export::PayloadLeases(
-        installed.into_inner().map_err(|_| invalid("payload lease lock poisoned"))?,
-    );
     {
-        let _transaction = FileTransaction::acquire(FileDirection::Receive, 1)?;
+        let _transaction =
+            FileTransaction::acquire_with_abort(FileDirection::Receive, 1, Some(abort))?;
         super::core::write_sources(&request.destination, &manifest.output)?;
     }
+    let leases = installed.into_leases()?;
     let seconds = started.elapsed().as_secs_f64();
     let size: u64 = requested.iter().map(|n| manifest.files[n].size).sum();
     phase.finish(format!(
@@ -1104,13 +1517,32 @@ fn receive_rank(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn receive_ranks(
     requests: Vec<ReceiveRequest>,
     cache: &Path,
     no_weights: bool,
 ) -> Result<Vec<ReceiveOutput>> {
-    let budget = super::io::IoBudget::for_ranks(1)?;
-    let progress = helios_core::startup::StartupProgress::stderr_rows();
+    receive_ranks_with_stage(requests, cache, no_weights, None, None, false)
+}
+
+pub(crate) fn receive_ranks_with_stage(
+    requests: Vec<ReceiveRequest>,
+    cache: &Path,
+    no_weights: bool,
+    shared_budget: Option<Arc<super::io::IoBudget>>,
+    cancelled: Option<&AtomicBool>,
+    quiet: bool,
+) -> Result<Vec<ReceiveOutput>> {
+    let budget = match shared_budget {
+        Some(budget) => budget,
+        None => super::io::IoBudget::for_ranks(1)?,
+    };
+    let progress = if quiet {
+        helios_core::startup::StartupProgress::silent()
+    } else {
+        helios_core::startup::StartupProgress::stderr_rows()
+    };
     let aggregate = ReceiveProgress {
         phase: progress.phase("Receive rank export payloads", None),
         bytes: Mutex::new(0),
@@ -1133,13 +1565,15 @@ pub(crate) fn receive_ranks(
             Ok((request, control, channels))
         })
         .collect::<Result<Vec<_>>>()?;
-    let abort: Vec<_> = jobs
-        .iter()
-        .flat_map(|(_, control, channels)| {
-            std::iter::once(control.clone())
-                .chain(channels.iter().map(|channel| channel.socket.clone()))
-        })
-        .collect();
+    let abort = AbortScope::new(
+        jobs.iter()
+            .flat_map(|(_, control, channels)| {
+                std::iter::once(control.clone())
+                    .chain(channels.iter().map(|channel| channel.socket.clone()))
+            })
+            .collect(),
+        cancelled,
+    );
     let failure = Mutex::new(None);
     let outputs = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
@@ -1151,17 +1585,15 @@ pub(crate) fn receive_ranks(
                 let aggregate = &aggregate;
                 scope.spawn(move || {
                     match receive_rank(
-                        request, control, channels, cache, no_weights, budget, aggregate,
+                        request, control, channels, cache, no_weights, budget, aggregate, abort,
                     ) {
                         Ok(output) => Some(output),
                         Err(error) => {
+                            abort.trigger();
                             let mut first = failure.lock().unwrap();
                             if first.is_none() {
                                 eprintln!("rank export failed: {error}");
                                 *first = Some(error);
-                                for socket in abort {
-                                    socket.abort();
-                                }
                             }
                             None
                         }
@@ -1175,9 +1607,7 @@ pub(crate) fn receive_ranks(
                 Ok(Some(output)) => outputs.push(output),
                 Ok(None) => {}
                 Err(_) => {
-                    for socket in &abort {
-                        socket.abort();
-                    }
+                    abort.trigger();
                     return Err(invalid("rank export receiver panicked"));
                 }
             }
@@ -1255,8 +1685,21 @@ fn export_receive_ranks(
     }
     let requests = serde_json::from_str(requests)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let shared_budget = stage
+        .shared_transfer_budget(1)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let cancelled = stage.cancelled_flag();
     let mut lease = crate::lifetime::OwnerLease(Some(owners));
-    let result = py.detach(move || receive_ranks(requests, &cache, no_weights));
+    let result = py.detach(move || {
+        receive_ranks_with_stage(
+            requests,
+            &cache,
+            no_weights,
+            Some(shared_budget),
+            Some(cancelled.as_ref()),
+            true,
+        )
+    });
     drop(lease.take_after_drain());
     let mut outputs =
         result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
@@ -1282,9 +1725,11 @@ pub(crate) fn register(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3:
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static SERIAL: AtomicU64 = AtomicU64::new(0);
+    fn sha256_hex(bytes: &[u8]) -> String {
+        super::super::blob::hex(ring::digest::digest(&SHA256, bytes).as_ref())
+    }
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {
@@ -1845,7 +2290,7 @@ mod tests {
         let shared = vec![87; 16_385];
         let shared_path = directory
             .0
-            .join(format!("{:x}.safetensors", Sha256::digest(&shared)));
+            .join(format!("{}.safetensors", sha256_hex(&shared)));
         fs::write(&shared_path, &shared).unwrap();
         let mut requests = Vec::new();
         let mut peers = Vec::new();
@@ -1917,7 +2362,7 @@ mod tests {
     fn verified_cache_hit_transfers_no_weights() {
         let directory = Directory::new();
         let bytes = vec![19; 8193];
-        let name = format!("{:x}.safetensors", Sha256::digest(&bytes));
+        let name = format!("{}.safetensors", sha256_hex(&bytes));
         let path = directory.0.join(name);
         fs::write(&path, &bytes).unwrap();
         let rank = output(path, bytes.len() as u64);
@@ -1932,7 +2377,7 @@ mod tests {
         let bytes = vec![19; 8193];
         let path = directory
             .0
-            .join(format!("{:x}.safetensors", Sha256::digest(&bytes)));
+            .join(format!("{}.safetensors", sha256_hex(&bytes)));
         fs::write(&path, &bytes).unwrap();
         let error = roundtrip(
             &directory,
@@ -1949,7 +2394,7 @@ mod tests {
     fn corrupt_cached_blob_is_rejected() {
         let directory = Directory::new();
         let bytes = vec![19; 8193];
-        let name = format!("{:x}.safetensors", Sha256::digest(&bytes));
+        let name = format!("{}.safetensors", sha256_hex(&bytes));
         let path = directory.0.join(&name);
         fs::write(&path, &bytes).unwrap();
         fs::create_dir_all(directory.0.join("cache/blobs")).unwrap();
@@ -2093,7 +2538,7 @@ mod tests {
             let (root, peer) = sockets();
             let source = directory.0.join("source");
             let bytes = vec![41; 8193];
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let digest = sha256_hex(&bytes);
             let mut files = BTreeMap::new();
             files.insert(
                 source.clone(),
@@ -2164,5 +2609,410 @@ mod tests {
                 .to_string()
                 .contains("capacity")
         );
+    }
+
+    #[test]
+    fn received_companion_streams_into_cache_without_readback_and_rejects_mismatch() {
+        let payload: Vec<u8> = (0..(BLOCK_BYTES + 137) as u32)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let multi = Directory::new();
+        let (source, id) = cache_backed_output(&multi, &payload);
+        let received = roundtrip_with_cache(&multi, "rank.json", &source, false).unwrap();
+        assert_eq!(received.leases.0.len(), 1);
+        assert_eq!(received.leases.0[0].id(), id);
+        let installed_path = received.leases.0[0].path().to_path_buf();
+        assert_eq!(received.leases.0[0].slice().digest().unwrap(), id);
+        // A second receive hitting the installed cache object reads and verifies
+        // without creating temporary `.rank-blob-*` artifacts.
+        let hit = roundtrip_with_cache(&multi, "rank-hit.json", &source, false).unwrap();
+        assert_eq!(hit.leases.0[0].path(), installed_path.as_path());
+        drop(hit);
+        drop(received);
+
+        // A companion whose transport sha256 matches the manifest but whose payload
+        // bytes disagree with the declared PayloadId is rejected inside Root::insert_payload
+        // before entering `blobs/`.
+        let bad_dir = Directory::new();
+        let declared_bytes = vec![0x3a; 8192];
+        let wrong_bytes = vec![0x3b; 8192];
+        let declared_id = helios_core::core::PayloadId::of(&declared_bytes);
+        let mut wrong_wrapper =
+            helios_core::core::cache::companion_prefix(wrong_bytes.len() as u64).unwrap();
+        wrong_wrapper.extend_from_slice(&wrong_bytes);
+        let transport_sha = sha256_hex(&wrong_wrapper);
+        let staged_res = bad_dir.0.join("staged-res");
+        fs::write(&staged_res, b"res").unwrap();
+        let res_sha = sha256_hex(b"res");
+        let fake_companion = bad_dir.0.join("fake-companion.safetensors");
+        let mut rank_out = output(staged_res.clone(), 3);
+        rank_out.weight_payload = Some(crate::export::WeightPayloadSources {
+            cached: Vec::new(),
+            engram: None,
+            groups: vec![crate::export::WeightPayloadGroup {
+                name: "layer-000".into(),
+                storage: "stable".into(),
+                nbytes: declared_bytes.len() as u64,
+                spans: Vec::new(),
+                payload_id: declared_id.as_bytes().to_vec(),
+            }],
+            initial_state: crate::export::WeightPayloadGroup::default(),
+            views: Vec::new(),
+        });
+        let mut files = BTreeMap::new();
+        files.insert(
+            staged_res.clone(),
+            Source {
+                size: 3,
+                sha256: res_sha,
+                blob: false,
+                payload: None,
+            },
+        );
+        files.insert(
+            fake_companion.clone(),
+            Source {
+                size: wrong_wrapper.len() as u64,
+                sha256: transport_sha,
+                blob: false,
+                payload: Some(declared_id.to_hex()),
+            },
+        );
+        let (control_root, control_peer) = sockets();
+        let (root, peer) = sockets();
+        let receiver_cache = bad_dir.0.join("cache");
+        let error = std::thread::scope(|scope| {
+            let sender = scope.spawn(move || {
+                let mut control = Socket::borrow(control_peer.as_raw_fd()).unwrap();
+                send_control(
+                    &mut control,
+                    &Manifest {
+                        version: PROTOCOL,
+                        output: rank_out,
+                        files,
+                        inventory: Value::Null,
+                    },
+                )
+                .unwrap();
+                let req: Request = receive_control(&mut control).unwrap();
+                let mut channel = Channel::new(state(&peer, false)).unwrap();
+                for requested_path in &req.files {
+                    if requested_path == &staged_res {
+                        channel
+                            .send(
+                                json!({"kind":"export-data","name":staged_res,"offset":0}),
+                                b"res",
+                            )
+                            .unwrap();
+                    } else {
+                        channel
+                            .send(
+                                json!({"kind":"export-data","name":fake_companion,"offset":0}),
+                                &wrong_wrapper,
+                            )
+                            .unwrap();
+                    }
+                }
+            });
+            let result = receive_ranks(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root, true)],
+                    destination: bad_dir.0.join("rank.json"),
+                }],
+                &receiver_cache,
+                false,
+            );
+            sender.join().unwrap();
+            result.err().expect("mismatched payload digest must fail")
+        });
+        assert!(
+            error
+                .to_string()
+                .contains("does not match its declared identity"),
+            "{error}"
+        );
+        let store = helios_core::core::cache::Root::open(&receiver_cache).unwrap();
+        assert!(store.payload(declared_id).unwrap().is_none());
+        assert!(
+            store
+                .payload(helios_core::core::PayloadId::of(&wrong_bytes))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fs::read_dir(receiver_cache.join("blobs"))
+                .unwrap()
+                .any(|entry| entry.unwrap().path().is_file())
+        );
+    }
+
+    #[test]
+    fn descriptor_saturation_release_condvar_abort_and_pollrdhup_ordering() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 1. FD saturation + rollback stress: on an isolated `FileTransactionPool` where
+        // active reservations (`reserved = 1`) leave only 1 spare descriptor (`capacity = 2,
+        // ceiling = 2`), pushing 8 two-FD PayloadObject leases (`16` requested) deducts 2
+        // down to 0 (`capacity == 0`), and dropping `RetainedLeases` restores only those 2
+        // deducted permits (`capacity == 2 <= ceiling`), never inflating to `16`.
+        {
+            let directory = Directory::new();
+            let cache_root =
+                helios_core::core::cache::Root::open(directory.0.join("fd-cache")).unwrap();
+            let mut objects = Vec::new();
+            for index in 0..8u8 {
+                let data = vec![index + 1; 256];
+                let id = helios_core::core::PayloadId::of(&data);
+                objects.push(cache_root.insert_payload(id, 256, &data[..]).unwrap());
+            }
+
+            let pool = FileTransactionPool::new();
+            let _pin = FileTransaction::acquire_in(&pool, FileDirection::Send, 1, None).unwrap();
+            {
+                let mut state = pool.0.lock().unwrap();
+                state.capacity = 2;
+                state.ceiling = 2;
+            }
+            let retained = RetainedLeases::with_pool(&pool);
+            for obj in objects {
+                retained.push(obj).unwrap();
+            }
+            assert_eq!(pool.0.lock().unwrap().capacity, 0);
+            drop(retained);
+            let after = pool.0.lock().unwrap();
+            assert_eq!(
+                after.capacity, 2,
+                "release after saturation inflated capacity above ceiling"
+            );
+            assert!(after.capacity <= after.ceiling);
+        }
+
+        // 2. Condvar wakeup under abort: a thread blocked in `acquire_in` wakes promptly
+        // when `AbortScope::trigger()` fires with the pool mutex held before `notify_all()`.
+        {
+            let pool = FileTransactionPool::new();
+            let _pin = FileTransaction::acquire_in(&pool, FileDirection::Send, 1, None).unwrap();
+            {
+                let mut state = pool.0.lock().unwrap();
+                state.capacity = 1;
+                state.ceiling = 1;
+            }
+            let external = AtomicBool::new(false);
+            let abort = AbortScope::with_pool(&pool, Vec::new(), Some(&external));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let pool_ref = &pool;
+                let abort_ref = &abort;
+                scope.spawn(move || {
+                    let _ = entered_tx.send(());
+                    let res = FileTransaction::acquire_in(
+                        pool_ref,
+                        FileDirection::Receive,
+                        4,
+                        Some(abort_ref),
+                    );
+                    let _ = done_tx.send(res.err().map(|e| e.to_string()));
+                });
+                entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                abort.trigger();
+                let err_msg = done_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("waiter in acquire_in missed Condvar wakeup")
+                    .expect("aborted waiter must return Err");
+                assert!(err_msg.contains("rank export aborted"), "{err_msg}");
+                assert!(external.load(Ordering::Acquire));
+            });
+        }
+
+        // 3. `POLLRDHUP` / peer hangup check before `libc::send`: closing the peer socket
+        // while the send buffer still has space immediately fails `Socket::write` with
+        // `BrokenPipe` without writing bytes.
+        {
+            let (sender_stream, receiver_stream) = sockets();
+            drop(receiver_stream);
+            std::thread::sleep(Duration::from_millis(10));
+            let mut writer = Socket::borrow(sender_stream.as_raw_fd()).unwrap();
+            let err = writer
+                .write(b"must-not-succeed-after-hangup")
+                .expect_err("Socket::write must fail immediately on peer hangup");
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "unexpected error kind: {err:?}"
+            );
+        }
+
+        // 4. Early scan failure in `send_rank` aborts borrowed sockets so `receive_ranks`
+        // does not block in `receive_control`.
+        {
+            let directory = Directory::new();
+            let absent_source = directory.0.join("absent-source.bin");
+            let (control_root, control_peer) = sockets();
+            let (root, peer) = sockets();
+            let control_root = Arc::new(control_root);
+            let control_peer = Arc::new(control_peer);
+            let root = Arc::new(root);
+            let peer = Arc::new(peer);
+            let (done_tx, done_rx) = mpsc::channel();
+            let c_root = Arc::clone(&control_root);
+            let c_peer = Arc::clone(&control_peer);
+            let d_root = Arc::clone(&root);
+            let d_peer = Arc::clone(&peer);
+            let dir_path = directory.0.clone();
+            std::thread::spawn(move || {
+                let sender = std::thread::spawn(move || {
+                    send_rank(
+                        output(absent_source, 64),
+                        Value::Null,
+                        c_peer.as_raw_fd(),
+                        vec![state(&d_peer, false)],
+                    )
+                });
+                let receiver = receive_ranks(
+                    vec![ReceiveRequest {
+                        control_fd: c_root.as_raw_fd(),
+                        channels: vec![state(&d_root, true)],
+                        destination: dir_path.join("rank.json"),
+                    }],
+                    &dir_path.join("cache"),
+                    false,
+                );
+                let sent = sender.join().unwrap();
+                let _ = done_tx.send((sent.is_err(), receiver.is_err()));
+            });
+            let (sent_err, recv_err) = done_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("receive_ranks hung after peer send_rank failed during source scan");
+            assert!(sent_err && recv_err);
+        }
+
+        // 5. Multi-peer TCP zero-window abort: Peer 1 fails mid-receive on Rank 0 (setting
+        // `cancelled` for concurrent Rank 0 capture) while Peer 2 is blocked inside
+        // `Socket::write` across a zero-window TCP buffer.
+        {
+            let directory = Directory::new();
+            let small_socket_pair = || -> (Arc<TcpStream>, Arc<TcpStream>) {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                unsafe {
+                    let rcvbuf: libc::c_int = 32_768;
+                    libc::setsockopt(
+                        listener.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        (&rcvbuf as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+                let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                unsafe {
+                    let sndbuf: libc::c_int = 32_768;
+                    libc::setsockopt(
+                        client.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&sndbuf as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+                let (accepted, _) = listener.accept().unwrap();
+                (Arc::new(accepted), Arc::new(client))
+            };
+
+            let peer1_data = vec![0x33u8; BLOCK_BYTES * 2];
+            let peer2_data = vec![0x44u8; BLOCK_BYTES * 4];
+            let peer1_src = directory.0.join("peer1.bin");
+            let peer2_src = directory.0.join("peer2.bin");
+            fs::write(&peer1_src, &peer1_data).unwrap();
+            fs::write(&peer2_src, &peer2_data).unwrap();
+
+            let peer1_ro_dir = directory.0.join("ro-stage");
+            fs::create_dir_all(&peer1_ro_dir).unwrap();
+
+            let (c1_root, c1_peer) = small_socket_pair();
+            let (d1_root, d1_peer) = small_socket_pair();
+            let (c2_root, c2_peer) = small_socket_pair();
+            let (d2_root, d2_peer) = small_socket_pair();
+
+            let retained = vec![
+                Arc::clone(&c1_root),
+                Arc::clone(&d1_root),
+                Arc::clone(&c2_root),
+                Arc::clone(&d2_root),
+                Arc::clone(&c1_peer),
+                Arc::clone(&d1_peer),
+                Arc::clone(&c2_peer),
+                Arc::clone(&d2_peer),
+            ];
+            let cache_dir = directory.0.join("cache");
+            let peer2_dst = directory.0.join("peer2-rank.json");
+            let peer1_dst = peer1_ro_dir.join("peer1-rank.json");
+            fs::set_permissions(&peer1_ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let ro_cleanup = peer1_ro_dir.clone();
+            std::thread::spawn(move || {
+                let cancel_flag = AtomicBool::new(false);
+                let s1 = std::thread::spawn(move || {
+                    send_rank(
+                        output(peer1_src, peer1_data.len() as u64),
+                        json!({"rank": 1}),
+                        c1_peer.as_raw_fd(),
+                        vec![state(&d1_peer, false)],
+                    )
+                });
+                let s2 = std::thread::spawn(move || {
+                    send_rank(
+                        output(peer2_src, peer2_data.len() as u64),
+                        json!({"rank": 2}),
+                        c2_peer.as_raw_fd(),
+                        vec![state(&d2_peer, false)],
+                    )
+                });
+                let recv_res = receive_ranks_with_stage(
+                    vec![
+                        ReceiveRequest {
+                            control_fd: c1_root.as_raw_fd(),
+                            channels: vec![state(&d1_root, true)],
+                            destination: peer1_dst,
+                        },
+                        ReceiveRequest {
+                            control_fd: c2_root.as_raw_fd(),
+                            channels: vec![state(&d2_root, true)],
+                            destination: peer2_dst,
+                        },
+                    ],
+                    &cache_dir,
+                    false,
+                    None,
+                    Some(&cancel_flag),
+                    true,
+                );
+                let r1 = s1.join().unwrap();
+                let r2 = s2.join().unwrap();
+                drop(retained);
+                let _ = done_tx.send((
+                    recv_res.is_err(),
+                    r1.is_err(),
+                    r2.is_err(),
+                    cancel_flag.load(Ordering::Acquire),
+                ));
+            });
+
+            let outcome = done_rx.recv_timeout(Duration::from_secs(5));
+            let _ = fs::set_permissions(&ro_cleanup, fs::Permissions::from_mode(0o755));
+            let (recv_err, r1_err, r2_err, cancelled) =
+                outcome.expect("peer send_rank or receive_ranks hung after mid-transfer abort");
+            assert!(recv_err, "receive_ranks must report failure");
+            assert!(r1_err, "peer 1 send_rank must terminate with error");
+            assert!(r2_err, "peer 2 blocked in zero-window send must terminate with error");
+            assert!(cancelled, "peer failure must signal stage cancellation");
+        }
     }
 }

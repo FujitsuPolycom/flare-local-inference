@@ -13,12 +13,13 @@ use super::{CaptureRequest, recorder::NativeModuleRecorder};
 use crate::lifetime::OwnerLease;
 
 #[pyfunction]
-#[pyo3(signature=(request, owners, recorder=None))]
+#[pyo3(signature=(request, owners, recorder=None, stage=None))]
 fn export_capture(
     py: Python<'_>,
     request: &str,
     owners: Py<PyAny>,
     recorder: Option<PyRef<'_, NativeModuleRecorder>>,
+    stage: Option<PyRef<'_, NativeExportStage>>,
 ) -> PyResult<NativeRankOutput> {
     if owners.bind(py).is_none() {
         return Err(PyValueError::new_err(
@@ -31,15 +32,16 @@ fn export_capture(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut lease = OwnerLease(Some(owners));
     let recorder_lock = recorder.as_ref().map(|r| &r.recorder);
+    let stage_ref = stage.as_deref();
     let outcome = py.detach(|| {
         let result = match recorder_lock {
             Some(recorder) => {
                 let recorder = recorder
                     .lock()
                     .map_err(|_| super::invalid("module recorder lock poisoned"))?;
-                super::capture::capture_rank(&request, Some(&*recorder))
+                super::capture::capture_rank_with_stage(&request, Some(&*recorder), stage_ref)
             }
-            None => super::capture::capture_rank(&request, None),
+            None => super::capture::capture_rank_with_stage(&request, None, stage_ref),
         };
         let result = result.and_then(|mut output| {
             let publication = (|| -> super::Result<()> {
@@ -398,6 +400,7 @@ pub(crate) fn execution(
 pub(crate) fn finish_rank(
     request: &CaptureRequest,
     output: &mut super::RankOutput,
+    export_stage: Option<&NativeExportStage>,
 ) -> super::Result<()> {
     use super::{FilePart, FileSource, wire};
     let mut cursor = output
@@ -415,11 +418,15 @@ pub(crate) fn finish_rank(
         };
         let phase = progress.phase("Export frontend assets", None);
         for (name, asset) in assets {
+            if export_stage.is_some_and(NativeExportStage::is_cancelled) {
+                return Err(super::invalid("rank export cancelled after peer failure"));
+            }
             let stage = output
                 .staging
                 .as_ref()
                 .ok_or_else(|| super::invalid("asset export requires rank staging storage"))?;
-            let (path, nbytes, digest) = write_asset(stage, &name, &asset, request.world_size)?;
+            let (path, nbytes, digest) =
+                write_asset_with_stage(stage, &name, &asset, request.world_size, export_stage)?;
             phase.advance_bytes(nbytes);
             cursor = align(cursor)?;
             output.index.assets.push(wire::Asset {
@@ -635,11 +642,53 @@ pub(crate) struct NativeExportStage {
     directory: std::sync::Mutex<Option<tempfile::TempDir>>,
     cache: Option<std::path::PathBuf>,
     leases: std::sync::Mutex<Vec<crate::core::cache::PayloadObject>>,
+    transfer_budget: std::sync::Mutex<std::sync::Weak<super::io::IoBudget>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[pyo3(get)]
     path: String,
 }
 
 impl NativeExportStage {
+    /// Share one capture-adjusted `IoBudget` across overlapped rank-zero capture
+    /// and peer receive, releasing the buffer pool once both phases drop their `Arc`.
+    pub(crate) fn shared_transfer_budget(
+        &self,
+        local_ranks: usize,
+    ) -> super::Result<std::sync::Arc<super::io::IoBudget>> {
+        let mut guard = self
+            .transfer_budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = guard.upgrade() {
+            return Ok(existing);
+        }
+        let budget = super::io::IoBudget::for_capture(local_ranks.max(1))?;
+        *guard = std::sync::Arc::downgrade(&budget);
+        Ok(budget)
+    }
+
+    pub(crate) fn active_transfer_budget(&self) -> Option<std::sync::Arc<super::io::IoBudget>> {
+        self.transfer_budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade()
+    }
+
+    pub(crate) fn cancelled_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.cancelled)
+    }
+
+    pub(crate) fn cancel_transfer(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(unix)]
+        super::transfer::notify_transfer_abort();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Retain payload object leases for the export's lifetime.
     ///
     /// A closed stage rejects retention instead of accepting leases it will drop
@@ -677,6 +726,8 @@ impl NativeExportStage {
             }),
             cache,
             leases: std::sync::Mutex::new(Vec::new()),
+            transfer_budget: std::sync::Mutex::new(std::sync::Weak::new()),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             path: String::new(),
         }
     }
@@ -711,7 +762,16 @@ impl NativeExportStage {
             directory: std::sync::Mutex::new(Some(directory)),
             cache: cache.map(|path| path.to_path_buf()),
             leases: std::sync::Mutex::new(Vec::new()),
+            transfer_budget: std::sync::Mutex::new(std::sync::Weak::new()),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+    fn cancel(&self) {
+        self.cancel_transfer();
+    }
+    #[getter]
+    fn cancelled(&self) -> bool {
+        self.is_cancelled()
     }
     /// Reserve one rank's staged source path inside the live workspace.
     fn rank_path(&self, py: Python<'_>, rank: usize) -> PyResult<String> {
@@ -766,6 +826,7 @@ impl NativeExportStage {
         Ok(count)
     }
     fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.cancel_transfer();
         let directory = self
             .directory
             .lock()
@@ -834,6 +895,28 @@ mod stage_tests {
             Path::new("cache")
         );
         assert_eq!(staging_parent(None, None, None), Path::new("."));
+    }
+
+    #[test]
+    fn stage_shares_single_transfer_budget_across_concurrent_holders_and_releases_on_drop() {
+        let stage = super::NativeExportStage::for_test(None, false);
+        assert!(stage.active_transfer_budget().is_none());
+        let first = stage.shared_transfer_budget(1).unwrap();
+        let second = stage.shared_transfer_budget(1).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "concurrent capture and peer receive must share one IoBudget pool"
+        );
+        drop(first);
+        assert!(stage.active_transfer_budget().is_some());
+        drop(second);
+        assert!(
+            stage.active_transfer_budget().is_none(),
+            "shared transfer budget must be released once capture and receive finish"
+        );
+        assert!(!stage.is_cancelled());
+        stage.cancel_transfer();
+        assert!(stage.is_cancelled());
     }
 }
 
@@ -1279,7 +1362,7 @@ mod tests {
             weight_payload: None,
         };
         let mut valid = output.clone();
-        finish_rank(&request, &mut valid).unwrap();
+        finish_rank(&request, &mut valid, None).unwrap();
         let tensor = &valid.index.ranks[0].rebuild_weights.as_ref().unwrap().tensors[0];
         assert_eq!(tensor.storage.as_ref().unwrap().allocation, "weights");
         for change in 0..6 {
@@ -1298,7 +1381,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let mut invalid = output.clone();
-            assert!(finish_rank(&request, &mut invalid).is_err(), "change {change}");
+            assert!(finish_rank(&request, &mut invalid, None).is_err(), "change {change}");
             assert!(invalid.index.ranks[0].rebuild_weights.is_none());
         }
     }
@@ -1467,11 +1550,22 @@ fn export_synchronize(py: Python<'_>, context: usize, owners: Py<PyAny>) -> PyRe
     Ok(())
 }
 
+#[cfg(test)]
 fn write_asset(
     stage: &std::path::Path,
     name: &str,
     asset: &serde_json::Value,
     ranks: usize,
+) -> super::Result<(std::path::PathBuf, u64, String)> {
+    write_asset_with_stage(stage, name, asset, ranks, None)
+}
+
+fn write_asset_with_stage(
+    stage: &std::path::Path,
+    name: &str,
+    asset: &serde_json::Value,
+    ranks: usize,
+    export_stage: Option<&NativeExportStage>,
 ) -> super::Result<(std::path::PathBuf, u64, String)> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -1489,8 +1583,14 @@ fn write_asset(
         (Some(source), None) => {
             let nbytes = std::fs::metadata(source)?.len();
             let source = super::io::Source::open(std::path::Path::new(source), 0, nbytes)?;
-            let budget = super::io::IoBudget::for_ranks(ranks)?;
+            let budget = match export_stage.and_then(NativeExportStage::active_transfer_budget) {
+                Some(shared) => shared,
+                None => super::io::IoBudget::for_ranks(ranks)?,
+            };
             budget.scan(&source, |bytes| {
+                if export_stage.is_some_and(NativeExportStage::is_cancelled) {
+                    return Err(super::invalid("rank export cancelled after peer failure"));
+                }
                 digest.update(bytes);
                 output.write_all(bytes)?;
                 length += bytes.len() as u64;
