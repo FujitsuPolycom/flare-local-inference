@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_void};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::ThreadId;
 
 #[repr(C)]
@@ -68,11 +68,14 @@ struct Binding {
 }
 impl Binding {
     fn new(cubin: Arc<Cubin>, context: usize) -> Self {
+        Self::with_owner(cubin, context, Arc::new(()))
+    }
+    fn with_owner(cubin: Arc<Cubin>, context: usize, owner: Arc<()>) -> Self {
         Self {
             cubin,
             context,
             image: None,
-            owner: Arc::new(()),
+            owner,
         }
     }
     fn materialized(image: &Arc<Image>) -> Self {
@@ -94,11 +97,29 @@ impl Binding {
     }
 }
 #[derive(Clone, Debug)]
+enum ModuleOrigin {
+    Standalone { context: usize },
+    Library { context: usize, owner: Arc<()> },
+}
+impl ModuleOrigin {
+    fn context(&self) -> usize {
+        match *self {
+            Self::Standalone { context } | Self::Library { context, .. } => context,
+        }
+    }
+}
+#[derive(Clone, Debug)]
 pub(crate) struct RecordedAllocation {
     pub address: u64,
     pub nbytes: u64,
     pub memory: String,
     pub context: Option<usize>,
+}
+#[derive(Clone, Debug)]
+struct CachedFunctionLayout {
+    module: usize,
+    inserted_epoch: u64,
+    layout: Vec<(usize, usize)>,
 }
 #[derive(Default)]
 struct State {
@@ -106,6 +127,8 @@ struct State {
     images: BTreeMap<(usize, u32), Arc<Image>>,
     modules: BTreeMap<usize, Binding>,
     libraries: BTreeMap<usize, Binding>,
+    library_owners: HashMap<usize, Arc<()>>,
+    module_origins: HashMap<usize, ModuleOrigin>,
     functions: BTreeMap<usize, Arc<Image>>,
     kernels: BTreeMap<usize, Arc<Image>>,
     pending: HashMap<ThreadId, Vec<(String, Vec<Arc<Image>>)>>,
@@ -113,6 +136,8 @@ struct State {
     graphs: BTreeMap<usize, Arc<super::capture::RecordedGraph>>,
     templates: BTreeMap<usize, Arc<super::capture::RecordedGraph>>,
     template_sequence: usize,
+    function_layouts: HashMap<(usize, usize), CachedFunctionLayout>,
+    unload_epoch: u64,
     error: Option<String>,
 }
 struct CallbackState {
@@ -192,14 +217,87 @@ impl State {
         bucket.push(Arc::downgrade(&cubin));
         cubin
     }
+    fn bump_epoch(&mut self) -> u64 {
+        self.unload_epoch = self
+            .unload_epoch
+            .checked_add(1)
+            .expect("unload epoch overflow");
+        self.unload_epoch
+    }
+    fn invalidate_all_layouts(&mut self) {
+        let _ = self.bump_epoch();
+        self.function_layouts.clear();
+    }
+    fn invalidate_context_layouts(&mut self, context: usize) {
+        let _ = self.bump_epoch();
+        self.function_layouts.retain(|&(ctx, _), _| ctx != context);
+    }
+    fn invalidate_module_layouts(&mut self, module: usize) {
+        let _ = self.bump_epoch();
+        self.function_layouts.retain(|_, entry| entry.module != module);
+    }
+    fn invalidate_library_layouts(&mut self, handle: usize) {
+        let _ = self.bump_epoch();
+        let target_owner = self.library_owners.get(&handle).cloned().or_else(|| {
+            self.libraries.get(&handle).map(|library| library.owner.clone())
+        });
+        let module_origins = &self.module_origins;
+        let library_owners = &self.library_owners;
+        self.function_layouts
+            .retain(|_, entry| match module_origins.get(&entry.module) {
+                Some(ModuleOrigin::Standalone { .. }) => true,
+                Some(ModuleOrigin::Library { owner, .. }) => {
+                    let Some(ref target) = target_owner else {
+                        return false;
+                    };
+                    if Arc::ptr_eq(owner, target) {
+                        return false;
+                    }
+                    library_owners
+                        .iter()
+                        .any(|(&h, live_owner)| h != handle && Arc::ptr_eq(live_owner, owner))
+                }
+                None => false,
+            });
+        if let Some(ref target) = target_owner {
+            self.module_origins.retain(|_, origin| {
+                !matches!(origin, ModuleOrigin::Library { owner, .. } if Arc::ptr_eq(owner, target))
+            });
+        }
+    }
     fn drop_module(&mut self, context: usize, module_id: u32) {
+        let _ = self.bump_epoch();
         let image = self.images.remove(&(context, module_id));
         if let Some(image) = image {
-            self.modules.retain(|_, binding| {
-                !binding
+            let modules = &self.modules;
+            let images = &self.images;
+            self.function_layouts.retain(|&(ctx, _), entry| {
+                if ctx != context {
+                    return true;
+                }
+                if let Some(binding) = modules.get(&entry.module) {
+                    if let Some(ref other) = binding.image {
+                        if !Arc::ptr_eq(other, &image)
+                            && images
+                                .get(&(other.context, other.module_id))
+                                .is_some_and(|live| Arc::ptr_eq(live, other))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            let module_origins = &mut self.module_origins;
+            self.modules.retain(|&handle, binding| {
+                let matches = binding
                     .image
                     .as_ref()
-                    .is_some_and(|i| Arc::ptr_eq(i, &image))
+                    .is_some_and(|i| Arc::ptr_eq(i, &image));
+                if matches {
+                    module_origins.remove(&handle);
+                }
+                !matches
             });
             for binding in self.libraries.values_mut() {
                 if binding
@@ -210,6 +308,25 @@ impl State {
                     binding.image = None;
                 }
             }
+        } else {
+            let modules = &self.modules;
+            let images = &self.images;
+            self.function_layouts.retain(|&(ctx, _), entry| {
+                if ctx != context {
+                    return true;
+                }
+                if let Some(binding) = modules.get(&entry.module) {
+                    if let Some(ref other) = binding.image {
+                        if images
+                            .get(&(other.context, other.module_id))
+                            .is_some_and(|live| Arc::ptr_eq(live, other))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
         }
         self.functions
             .retain(|_, i| i.context != context || i.module_id != module_id);
@@ -232,17 +349,31 @@ impl State {
     }
     fn bind_library(&mut self, handle: usize, image: &Arc<Image>) {
         if self.live(image) {
+            let owner = self
+                .library_owners
+                .entry(handle)
+                .or_insert_with(|| {
+                    self.libraries
+                        .get(&handle)
+                        .map_or_else(|| Arc::new(()), |previous| previous.owner.clone())
+                })
+                .clone();
             let mut binding = Binding::materialized(image);
-            if let Some(previous) = self.libraries.get(&handle) {
-                binding.owner = previous.owner.clone();
-            }
+            binding.owner = owner;
             self.libraries.insert(handle, binding);
         }
     }
     fn drop_library(&mut self, handle: usize) {
+        let mut owner = self.library_owners.remove(&handle);
         if let Some(library) = self.libraries.remove(&handle) {
+            owner.get_or_insert(library.owner);
+        }
+        if let Some(owner) = owner {
             self.modules
-                .retain(|_, binding| !Arc::ptr_eq(&binding.owner, &library.owner));
+                .retain(|_, binding| !Arc::ptr_eq(&binding.owner, &owner));
+            self.module_origins.retain(|_, origin| {
+                !matches!(origin, ModuleOrigin::Library { owner: mod_owner, .. } if Arc::ptr_eq(mod_owner, &owner))
+            });
         }
     }
     fn bind(&mut self, kernel: bool, handle: usize, image: &Arc<Image>) {
@@ -263,6 +394,7 @@ impl State {
     unsafe fn resource(&mut self, callback: u32, data: *const c_void) -> ExportResult<()> {
         let resource = unsafe { &*data.cast::<Resource>() };
         if callback == 2 {
+            self.invalidate_context_layouts(resource.context);
             let keys: Vec<_> = self
                 .images
                 .keys()
@@ -279,6 +411,8 @@ impl State {
             self.templates
                 .retain(|_, graph| graph.context != resource.context);
             self.modules.retain(|_, i| i.context != resource.context);
+            self.module_origins
+                .retain(|_, origin| origin.context() != resource.context);
             // Libraries can retain the same cubin in another CUDA context.
             for binding in self.libraries.values_mut() {
                 if binding
@@ -349,6 +483,20 @@ impl State {
                 self.pending.remove(&thread);
             }
         }
+        if call.site == 0 && matches!(name, "cuModuleUnload" | "cuLibraryUnload") {
+            if call.params.is_null() {
+                self.invalidate_all_layouts();
+            } else {
+                let handle = unsafe { *call.params };
+                if name == "cuModuleUnload" {
+                    self.invalidate_module_layouts(handle);
+                    self.module_origins.remove(&handle);
+                } else {
+                    self.invalidate_library_layouts(handle);
+                }
+            }
+            return Ok(());
+        }
         if call.site != 1 {
             return Ok(());
         }
@@ -394,13 +542,33 @@ impl State {
         match name {
             "cuModuleLoadData"
             | "cuModuleLoadDataEx"
+            | "cuModuleLoadFatBinary"
             | "cuLibraryLoadData"
             | "cuModuleLoad"
             | "cuLibraryLoadFromFile" => {
                 let handle = output(0)?;
+                let is_library = name.starts_with("cuLibrary");
+                let all_live = images.iter().all(|image| self.live(image));
+                let owner = Arc::new(());
+                if is_library {
+                    if all_live {
+                        self.library_owners.insert(handle, owner.clone());
+                    }
+                } else if all_live && call.context != 0 {
+                    self.module_origins.insert(
+                        handle,
+                        ModuleOrigin::Standalone {
+                            context: call.context,
+                        },
+                    );
+                } else {
+                    self.module_origins.remove(&handle);
+                }
                 let cubin = if matches!(name, "cuModuleLoad" | "cuLibraryLoadFromFile") {
                     let path = unsafe { CStr::from_ptr(value(1) as *const c_char) }.to_str()?;
                     Some(std::fs::read(path)?)
+                } else if name == "cuModuleLoadFatBinary" {
+                    None
                 } else {
                     unsafe { elf_image(value(1) as *const u8) }?
                 };
@@ -415,19 +583,37 @@ impl State {
                         }
                     });
                 if let Some(cubin) = cubin {
-                    let target = if name.starts_with("cuLibrary") {
+                    let target = if is_library {
                         &mut self.libraries
                     } else {
                         &mut self.modules
                     };
-                    target.insert(handle, Binding::new(cubin, call.context));
+                    target.insert(handle, Binding::with_owner(cubin, call.context, owner));
                 }
             }
             "cuLibraryGetModule" => {
+                let mod_handle = output(0)?;
+                let lib_handle = value(1);
                 if images.iter().all(|image| self.live(image)) {
-                    if let Some(image) = self.libraries.get(&value(1)).cloned() {
+                    let owner = self.library_owners.get(&lib_handle).cloned().or_else(|| {
+                        self.libraries
+                            .get(&lib_handle)
+                            .map(|library| library.owner.clone())
+                    });
+                    if let Some(owner) = owner {
+                        self.module_origins.insert(
+                            mod_handle,
+                            ModuleOrigin::Library {
+                                context: call.context,
+                                owner,
+                            },
+                        );
+                    } else {
+                        self.module_origins.remove(&mod_handle);
+                    }
+                    if let Some(image) = self.libraries.get(&lib_handle).cloned() {
                         self.modules
-                            .insert(output(0)?, image.in_context(call.context));
+                            .insert(mod_handle, image.in_context(call.context));
                     }
                 }
             }
@@ -435,9 +621,12 @@ impl State {
                 self.graphs.remove(&value(0));
             }
             "cuModuleUnload" => {
+                self.invalidate_module_layouts(value(0));
                 self.modules.remove(&value(0));
+                self.module_origins.remove(&value(0));
             }
             "cuLibraryUnload" => {
+                self.invalidate_library_layouts(value(0));
                 self.drop_library(value(0));
             }
             "cuMemAlloc_v2"
@@ -586,10 +775,14 @@ type Subscribe = unsafe extern "C" fn(
 ) -> i32;
 type Enable = unsafe extern "C" fn(u32, usize, i32, u32) -> i32;
 type Unsubscribe = unsafe extern "C" fn(usize) -> i32;
+type GetGraphNodeId = unsafe extern "C" fn(usize, *mut u64) -> i32;
+
 pub(crate) struct Recorder {
     library: Option<Library>,
     state: Option<Box<CallbackState>>,
     subscriber: usize,
+    graph_node_id: OnceLock<GetGraphNodeId>,
+    cuda: OnceLock<super::capture::Cuda>,
 }
 impl Recorder {
     pub(crate) fn new(path: &str) -> ExportResult<Self> {
@@ -597,10 +790,106 @@ impl Recorder {
             library: Some(unsafe { Library::new(path) }?),
             state: Some(Box::new(CallbackState::new())),
             subscriber: 0,
+            graph_node_id: OnceLock::new(),
+            cuda: OnceLock::new(),
         })
     }
     fn state(&self) -> &CallbackState {
         self.state.as_deref().unwrap()
+    }
+    pub(crate) fn is_active(&self) -> bool {
+        self.subscriber != 0
+    }
+    pub(crate) fn cuda(&self) -> ExportResult<&super::capture::Cuda> {
+        if let Some(cuda) = self.cuda.get() {
+            return Ok(cuda);
+        }
+        let loaded = super::capture::Cuda::new()?;
+        let _ = self.cuda.set(loaded);
+        Ok(self.cuda.get().unwrap())
+    }
+    pub(crate) fn unload_epoch(&self) -> u64 {
+        self.state()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unload_epoch
+    }
+    /// Copy kernel arguments under the callback mutex when `(context, function)`
+    /// has remained continuously live since `pre_epoch`.
+    ///
+    /// CUPTI delivers `cuModuleUnload` (`site == 0`), `cuLibraryUnload`
+    /// (`site == 0`), `RESOURCE_MODULE_UNLOAD_STARTING`, and
+    /// `RESOURCE_CONTEXT_DESTROY_STARTING` synchronously before CUDA frees or
+    /// reuses `CUfunction` handles, and every callback acquires `state.lock()`.
+    /// Holding that lock across lookup and `copy` prevents a concurrent unload
+    /// from invalidating the cached parameter layout while raw launch pointers
+    /// are read, without making any CUDA calls inside the lock.
+    pub(crate) fn with_cached_function_layout<F, T>(
+        &self,
+        context: usize,
+        function: usize,
+        pre_epoch: u64,
+        copy: F,
+    ) -> Option<ExportResult<(Vec<(usize, usize)>, T)>>
+    where
+        F: FnOnce(&[(usize, usize)]) -> ExportResult<T>,
+    {
+        if self.subscriber == 0 {
+            return None;
+        }
+        let state = self.state().state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = &state.error {
+            return Some(Err(invalid(format!("module image callback failed: {error}"))));
+        }
+        let entry = state.function_layouts.get(&(context, function))?;
+        if entry.inserted_epoch > pre_epoch {
+            return None;
+        }
+        let layout = entry.layout.clone();
+        let copied = match copy(&layout) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(Ok((layout, copied)))
+    }
+    /// Validate that zero unload events occurred since `pre_epoch`, copy kernel
+    /// arguments under `state.lock()`, and cache `layout` for `(context, function)`.
+    /// Returns `Ok(None)` if any module, library, or context unload began since
+    /// `pre_epoch` (preventing ABA handle-reuse reads on `params` read at `pre_epoch`),
+    /// allowing the caller to retry before touching raw argument pointers.
+    pub(crate) fn finish_missed_function_layout<F, T>(
+        &self,
+        context: usize,
+        module: usize,
+        function: usize,
+        pre_epoch: u64,
+        layout: Vec<(usize, usize)>,
+        copy: F,
+    ) -> ExportResult<Option<(Vec<(usize, usize)>, T)>>
+    where
+        F: FnOnce(&[(usize, usize)]) -> ExportResult<T>,
+    {
+        let mut state = self.state().state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = &state.error {
+            return Err(invalid(format!("module image callback failed: {error}")));
+        }
+        if state.unload_epoch != pre_epoch {
+            return Ok(None);
+        }
+        let copied = copy(&layout)?;
+        if self.subscriber != 0 {
+            let inserted_epoch = state.unload_epoch;
+            state.function_layouts.insert(
+                (context, function),
+                CachedFunctionLayout {
+                    module,
+                    inserted_epoch,
+                    layout: layout.clone(),
+                },
+            );
+        }
+        Ok(Some((layout, copied)))
     }
     fn check(&self, name: &str, status: i32) -> ExportResult<()> {
         if status == 0 {
@@ -611,9 +900,7 @@ impl Recorder {
         let description = unsafe {
             self.library
                 .as_ref()
-                .unwrap()
-                .get::<GetString>(b"cuptiGetResultString\0")
-                .ok()
+                .and_then(|library| library.get::<GetString>(b"cuptiGetResultString\0").ok())
                 .and_then(|f| {
                     if f(status, &mut message) == 0 && !message.is_null() {
                         Some(CStr::from_ptr(message).to_string_lossy().into_owned())
@@ -631,7 +918,15 @@ impl Recorder {
         if self.subscriber != 0 {
             return Err(invalid("module image recorder is already active"));
         }
-        let library = self.library.as_ref().unwrap();
+        self.state()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_all_layouts();
+        let library = self
+            .library
+            .as_ref()
+            .ok_or_else(|| invalid("CUPTI library is not loaded"))?;
         let subscribe = unsafe { *library.get::<Subscribe>(b"cuptiSubscribe\0")? };
         let enable = unsafe { *library.get::<Enable>(b"cuptiEnableCallback\0")? };
         let user = self.state.as_deref_mut().unwrap() as *mut CallbackState;
@@ -665,7 +960,7 @@ impl Recorder {
                 *self
                     .library
                     .as_ref()
-                    .unwrap()
+                    .ok_or_else(|| invalid("CUPTI library is not loaded"))?
                     .get::<Unsubscribe>(b"cuptiUnsubscribe\0")?
             };
             self.check("cuptiUnsubscribe", unsafe { unsubscribe(self.subscriber) })?;
@@ -675,6 +970,11 @@ impl Recorder {
             while *count > 0 {
                 count = state.drained.wait(count).unwrap_or_else(|e| e.into_inner());
             }
+            state
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_all_layouts();
         }
         self.check_error()
     }
@@ -705,13 +1005,17 @@ impl Recorder {
     }
     pub(crate) fn graph_node_id(&self, node: usize) -> ExportResult<u64> {
         self.check_error()?;
-        type GetId = unsafe extern "C" fn(usize, *mut u64) -> i32;
-        let get = unsafe {
-            *self
-                .library
-                .as_ref()
-                .unwrap()
-                .get::<GetId>(b"cuptiGetGraphNodeId\0")?
+        let get = match self.graph_node_id.get() {
+            Some(&get) => get,
+            None => {
+                let library = self
+                    .library
+                    .as_ref()
+                    .ok_or_else(|| invalid("graph node ordering requires CUPTI"))?;
+                let resolved = unsafe { *library.get::<GetGraphNodeId>(b"cuptiGetGraphNodeId\0")? };
+                let _ = self.graph_node_id.set(resolved);
+                resolved
+            }
         };
         let mut id = 0;
         self.check("cuptiGetGraphNodeId", unsafe { get(node, &mut id) })?;
@@ -779,18 +1083,7 @@ impl Recorder {
 
     pub(crate) fn image_for(&self, function: usize) -> ExportResult<Arc<[u8]>> {
         self.check_error()?;
-        #[cfg(windows)]
-        let library: Library =
-            unsafe { libloading::os::windows::Library::load_with_flags("nvcuda.dll", 0x800)? }
-                .into();
-        #[cfg(not(windows))]
-        let library = unsafe { Library::new("libcuda.so.1") }?;
-        type Get = unsafe extern "C" fn(*mut usize, usize) -> i32;
-        type Name = unsafe extern "C" fn(*mut *const c_char, usize) -> i32;
-        type Current = unsafe extern "C" fn(*mut usize) -> i32;
-        let get = unsafe { *library.get::<Get>(b"cuFuncGetModule\0")? };
-        let kernel_get = unsafe { *library.get::<Get>(b"cuKernelGetFunction\0")? };
-        let library_get = unsafe { *library.get::<Get>(b"cuLibraryGetModule\0")? };
+        let api = self.cuda()?.api()?;
         let check = |name: &str, status: i32| -> ExportResult<()> {
             if status == 0 {
                 Ok(())
@@ -798,11 +1091,16 @@ impl Recorder {
                 Err(invalid(format!("{name} failed with CUDA status {status}")))
             }
         };
-        let mut context = 0;
-        let current = unsafe { *library.get::<Current>(b"cuCtxGetCurrent\0")? };
-        check("cuCtxGetCurrent", unsafe { current(&mut context) })?;
-        let mut module = 0;
-        check("cuFuncGetModule", unsafe { get(&mut module, function) })?;
+        let mut context_ptr = std::ptr::null_mut();
+        check("cuCtxGetCurrent", unsafe {
+            (api.ctx_get_current)(&mut context_ptr)
+        })?;
+        let context = context_ptr as usize;
+        let mut module_ptr = std::ptr::null_mut();
+        check("cuFuncGetModule", unsafe {
+            (api.func_get_module)(&mut module_ptr, function as *mut c_void)
+        })?;
+        let module = module_ptr as usize;
         {
             let state = self.state().state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(image) = state.modules.get(&module) {
@@ -818,37 +1116,44 @@ impl Recorder {
             )
         };
         for (kernel, image) in kernels {
-            let mut handle = 0;
+            let mut handle = std::ptr::null_mut();
             check("cuKernelGetFunction", unsafe {
-                kernel_get(&mut handle, kernel)
+                (api.kernel_get_function)(&mut handle, kernel as *mut c_void)
             })?;
-            functions.insert(handle, image);
+            functions.insert(handle as usize, image);
         }
         let mut resolved = Vec::new();
         for (handle, image) in functions {
-            let mut parent = 0;
-            let status = unsafe { get(&mut parent, handle) };
+            let mut parent = std::ptr::null_mut();
+            let status = unsafe { (api.func_get_module)(&mut parent, handle as *mut c_void) };
             if status == 400 {
-                let mut function = 0;
+                let mut function_ptr = std::ptr::null_mut();
                 check("cuKernelGetFunction", unsafe {
-                    kernel_get(&mut function, handle)
+                    (api.kernel_get_function)(&mut function_ptr, handle as *mut c_void)
                 })?;
-                check("cuFuncGetModule", unsafe { get(&mut parent, function) })?;
+                check("cuFuncGetModule", unsafe {
+                    (api.func_get_module)(&mut parent, function_ptr)
+                })?;
             } else {
                 check("cuFuncGetModule", status)?;
             }
-            resolved.push((parent, Binding::materialized(&image)));
+            resolved.push((parent as usize, Binding::materialized(&image), false));
         }
         for (handle, image) in libraries {
-            let mut parent = 0;
+            let mut parent = std::ptr::null_mut();
             check("cuLibraryGetModule", unsafe {
-                library_get(&mut parent, handle)
+                (api.library_get_module)(&mut parent, handle as *mut c_void)
             })?;
-            resolved.push((parent, image.in_context(context)));
+            resolved.push((parent as usize, image.in_context(context), true));
         }
         {
             let mut state = self.state().state.lock().unwrap_or_else(|e| e.into_inner());
-            for (handle, binding) in resolved {
+            for (handle, mut binding, from_library) in resolved {
+                if !from_library {
+                    if let Some(previous) = state.modules.get(&handle) {
+                        binding.owner = previous.owner.clone();
+                    }
+                }
                 let live = binding.image.as_ref().map_or_else(
                     || {
                         state
@@ -859,6 +1164,23 @@ impl Recorder {
                     |image| state.live(image),
                 );
                 if live {
+                    if from_library {
+                        let library_live = state
+                            .library_owners
+                            .values()
+                            .any(|live_owner| Arc::ptr_eq(live_owner, &binding.owner));
+                        if library_live {
+                            state.module_origins.insert(
+                                handle,
+                                ModuleOrigin::Library {
+                                    context,
+                                    owner: binding.owner.clone(),
+                                },
+                            );
+                        } else {
+                            state.module_origins.remove(&handle);
+                        }
+                    }
                     state.modules.insert(handle, binding);
                 }
             }
@@ -867,8 +1189,9 @@ impl Recorder {
             }
         }
         let mut name = std::ptr::null();
-        let get_name = unsafe { *library.get::<Name>(b"cuFuncGetName\0")? };
-        check("cuFuncGetName", unsafe { get_name(&mut name, function) })?;
+        check("cuFuncGetName", unsafe {
+            (api.func_get_name)(&mut name, function as *mut c_void)
+        })?;
         if name.is_null() {
             return Err(invalid("CUDA returned a kernel without its name"));
         }
@@ -898,9 +1221,54 @@ impl Recorder {
         Ok(image.cubin.bytes.clone())
     }
 }
+#[cfg(test)]
+impl Recorder {
+    pub(crate) fn test_active(
+        cuda: super::capture::Cuda,
+        node_id: unsafe extern "C" fn(usize, *mut u64) -> i32,
+    ) -> Self {
+        let recorder = Self {
+            library: None,
+            state: Some(Box::new(CallbackState::new())),
+            subscriber: 1,
+            graph_node_id: OnceLock::new(),
+            cuda: OnceLock::new(),
+        };
+        let _ = recorder.graph_node_id.set(node_id);
+        let _ = recorder.cuda.set(cuda);
+        recorder
+    }
+    pub(crate) fn test_register_standalone_module(&self, handle: usize, context: usize) {
+        let mut state = self.state().state.lock().unwrap();
+        let cubin = state.cubin(b"\x7fELF\x02\x01standalone");
+        state
+            .modules
+            .insert(handle, Binding::new(cubin, context));
+        state
+            .module_origins
+            .insert(handle, ModuleOrigin::Standalone { context });
+    }
+    pub(crate) fn test_unload_module_enter(&self, module: usize, context: usize) {
+        tests::call_public(self.state(), "cuModuleUnload", 0, &[module], 0, context);
+    }
+    pub(crate) fn test_unload_module_exit(&self, module: usize, context: usize) {
+        tests::call_public(self.state(), "cuModuleUnload", 1, &[module], 0, context);
+    }
+    pub(crate) fn test_unload_library_enter(&self, library: usize, context: usize) {
+        tests::call_public(self.state(), "cuLibraryUnload", 0, &[library], 0, context);
+    }
+    pub(crate) fn test_destroy_context(&self, context: usize) {
+        tests::resource_public(self.state(), context, 0, 2, &[]);
+    }
+}
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.state().state.lock().unwrap_or_else(|e| e.into_inner()).graphs.clear();
+        {
+            let mut state = self.state().state.lock().unwrap_or_else(|e| e.into_inner());
+            state.graphs.clear();
+            state.templates.clear();
+            state.invalidate_all_layouts();
+        }
         if self.stop().is_err() && self.subscriber != 0 {
             // Failed unsubscription leaves CUDA free to invoke the retained callback state.
             if let Some(state) = self.state.take() {
@@ -1079,11 +1447,32 @@ mod tests {
         };
         call(owner, name, 1, &params, 0, context);
     }
+    pub(super) fn call_public(
+        owner: &CallbackState,
+        name: &str,
+        site: i32,
+        params: &[usize],
+        status: i32,
+        context: usize,
+    ) {
+        call(owner, name, site, params, status, context);
+    }
+    pub(super) fn resource_public(
+        owner: &CallbackState,
+        context: usize,
+        id: u32,
+        kind: u32,
+        image: &[u8],
+    ) {
+        resource(owner, context, id, kind, image);
+    }
     fn graph_recorder() -> Recorder {
         Recorder {
             library: None,
             state: Some(Box::new(CallbackState::new())),
             subscriber: 0,
+            graph_node_id: OnceLock::new(),
+            cuda: OnceLock::new(),
         }
     }
 
@@ -1629,5 +2018,445 @@ mod tests {
         assert!(unsafe { elf_image(short_ptx.as_ptr()) }.unwrap().is_none());
         let partial_magic = b"\x7fELF\x01\0";
         assert!(unsafe { elf_image(partial_magic.as_ptr()) }.unwrap().is_none());
+    }
+
+    #[test]
+    fn function_layout_cache_scopes_unloads_by_module_library_and_context() {
+        let mut recorder = graph_recorder();
+        let layout_a = vec![(0, 8), (8, 4)];
+        let layout_b = vec![(0, 16)];
+        let layout_other_ctx = vec![(0, 32)];
+
+        // Without an active CUPTI subscription, layouts are neither stored nor served.
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x11, 0, |_| Ok(()))
+                .is_none()
+        );
+        let stored_inactive = recorder
+            .finish_missed_function_layout(0x1000, 0x100, 0x11, 0, layout_a.clone(), |l| {
+                Ok(l.len())
+            })
+            .unwrap();
+        assert_eq!(stored_inactive, Some((layout_a.clone(), 2)));
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x11, 0, |_| Ok(()))
+                .is_none()
+        );
+
+        recorder.subscriber = 1;
+        let image_a = library_image(1);
+        let image_b = library_image(2);
+        load_library(recorder.state(), 0x10, &image_a, 0x1000);
+        load_library(recorder.state(), 0x20, &image_b, 0x1000);
+        library_module(recorder.state(), 0x10, 0x100, 0x1000, Some((7, &image_a)));
+        library_module(recorder.state(), 0x20, 0x200, 0x1000, Some((9, &image_b)));
+        recorder.test_register_standalone_module(0x300, 0x1000);
+        recorder.test_register_standalone_module(0x400, 0x2000);
+
+        let epoch = recorder.unload_epoch();
+        assert!(
+            recorder
+                .finish_missed_function_layout(0x1000, 0x100, 0x11, epoch, layout_a.clone(), |l| {
+                    Ok(l.len())
+                })
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            recorder
+                .finish_missed_function_layout(0x1000, 0x200, 0x22, epoch, layout_b.clone(), |l| {
+                    Ok(l.len())
+                })
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            recorder
+                .finish_missed_function_layout(0x1000, 0x300, 0x33, epoch, layout_a.clone(), |l| {
+                    Ok(l.len())
+                })
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            recorder
+                .finish_missed_function_layout(
+                    0x2000,
+                    0x400,
+                    0x44,
+                    epoch,
+                    layout_other_ctx.clone(),
+                    |l| Ok(l.len()),
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        // Unloading module 0x100 at API entry evicts 0x11 while keeping sibling modules warm.
+        call(recorder.state(), "cuModuleUnload", 0, &[0x100], 0, 0x1000);
+        let after_mod = recorder.unload_epoch();
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x11, after_mod, |_| Ok(()))
+                .is_none()
+        );
+        assert_eq!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x22, after_mod, |l| Ok(l.to_vec()))
+                .unwrap()
+                .unwrap()
+                .1,
+            layout_b
+        );
+        assert_eq!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x33, after_mod, |l| Ok(l.to_vec()))
+                .unwrap()
+                .unwrap()
+                .1,
+            layout_a
+        );
+
+        // Unloading library 0x20 evicts its module 0x200 without evicting standalone module 0x300
+        // or context 0x2000.
+        call(recorder.state(), "cuLibraryUnload", 0, &[0x20], 0, 0x1000);
+        let after_lib = recorder.unload_epoch();
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x22, after_lib, |_| Ok(()))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x33, after_lib, |_| Ok(()))
+                .is_some()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x2000, 0x44, after_lib, |_| Ok(()))
+                .is_some()
+        );
+
+        // Destroying context 0x2000 evicts only context 0x2000 while keeping context 0x1000 warm.
+        resource(recorder.state(), 0x2000, 0, 2, &[]);
+        let after_ctx = recorder.unload_epoch();
+        assert!(
+            recorder
+                .with_cached_function_layout(0x2000, 0x44, after_ctx, |_| Ok(()))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x33, after_ctx, |_| Ok(()))
+                .is_some()
+        );
+
+        // ABA check on both miss and hit paths: any unload after `pre_epoch` causes
+        // `finish_missed_function_layout` to reject `pre_epoch` without invoking `copy`,
+        // and an entry inserted at `rebound_epoch` is treated as a miss for `stale_pre_epoch`.
+        let stale_pre_epoch = recorder.unload_epoch();
+        call(recorder.state(), "cuModuleUnload", 0, &[0x300], 0, 0x1000);
+        let rebound_epoch = recorder.unload_epoch();
+        assert!(
+            recorder
+                .finish_missed_function_layout(
+                    0x1000,
+                    0x301,
+                    0x33,
+                    stale_pre_epoch,
+                    vec![(0, 64)],
+                    |_| -> ExportResult<()> {
+                        panic!("must not copy missed layout across an intervening unload")
+                    },
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recorder
+                .finish_missed_function_layout(
+                    0x1000,
+                    0x301,
+                    0x33,
+                    rebound_epoch,
+                    vec![(0, 64)],
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(
+                    0x1000,
+                    0x33,
+                    stale_pre_epoch,
+                    |_| -> ExportResult<()> {
+                        panic!("must not feed post-unload layout to pre-unload params")
+                    },
+                )
+                .is_none()
+        );
+
+        recorder.subscriber = 0;
+    }
+
+    #[test]
+    fn fatbin_library_unload_evicts_lazy_and_implicit_module_layouts_at_entry() {
+        let mut recorder = graph_recorder();
+        recorder.subscriber = 1;
+
+        // CUDA fatbin header (`0xBA55ED50` magic) produces `elf_image(...) == Ok(None)`
+        // and zero eager CUPTI module-load callbacks under lazy loading.
+        let fatbin = [
+            0x50u8, 0xED, 0x55, 0xBA, 0x01, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut lib_a = 0x50usize;
+        call(recorder.state(), "cuLibraryLoadData", 0, &[], 0, 0x1000);
+        call(
+            recorder.state(),
+            "cuLibraryLoadData",
+            1,
+            &[(&mut lib_a as *mut usize) as usize, fatbin.as_ptr() as usize],
+            0,
+            0x1000,
+        );
+        let mut lib_b = 0x60usize;
+        call(recorder.state(), "cuLibraryLoadData", 0, &[], 0, 0x1000);
+        call(
+            recorder.state(),
+            "cuLibraryLoadData",
+            1,
+            &[(&mut lib_b as *mut usize) as usize, fatbin.as_ptr() as usize],
+            0,
+            0x1000,
+        );
+
+        // `mod_a` (0x500) and `mod_b` (0x600) are obtained via `cuLibraryGetModule`, then
+        // `mod_a` materializes lazily on `cuModuleGetFunction` (`bind_module`).
+        library_module(recorder.state(), lib_a, 0x500, 0x1000, None);
+        library_module(recorder.state(), lib_b, 0x600, 0x1000, None);
+        let lazy_img_a = library_image(51);
+        let mut func_a = 0x51usize;
+        call(recorder.state(), "cuModuleGetFunction", 0, &[], 0, 0x1000);
+        resource(recorder.state(), 0x1000, 51, 6, &lazy_img_a);
+        call(
+            recorder.state(),
+            "cuModuleGetFunction",
+            1,
+            &[(&mut func_a as *mut usize) as usize, 0x500],
+            0,
+            0x1000,
+        );
+
+        // `mod_implicit` (0x700) is materialized without `cuLibraryGetModule` (e.g. via
+        // `cuLibraryGetKernel` -> `cuKernelGetFunction` -> `cuFuncGetModule` / `bind_module`).
+        let implicit_img = library_image(71);
+        let mut func_implicit = 0x71usize;
+        call(recorder.state(), "cuModuleGetFunction", 0, &[], 0, 0x1000);
+        resource(recorder.state(), 0x1000, 71, 6, &implicit_img);
+        call(
+            recorder.state(),
+            "cuModuleGetFunction",
+            1,
+            &[(&mut func_implicit as *mut usize) as usize, 0x700],
+            0,
+            0x1000,
+        );
+
+        // `mod_standalone` (0x800) is loaded via `cuModuleLoadFatBinary`.
+        let mut mod_standalone = 0x800usize;
+        call(recorder.state(), "cuModuleLoadFatBinary", 0, &[], 0, 0x1000);
+        call(
+            recorder.state(),
+            "cuModuleLoadFatBinary",
+            1,
+            &[
+                (&mut mod_standalone as *mut usize) as usize,
+                fatbin.as_ptr() as usize,
+            ],
+            0,
+            0x1000,
+        );
+
+        let epoch = recorder.unload_epoch();
+        for (module, func) in [
+            (0x500usize, 0x51usize),
+            (0x600, 0x61),
+            (0x700, 0x71),
+            (0x800, 0x81),
+        ] {
+            assert!(
+                recorder
+                    .finish_missed_function_layout(
+                        0x1000,
+                        module,
+                        func,
+                        epoch,
+                        vec![(0, 8)],
+                        |_| Ok(()),
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // Unloading fatbin library `lib_a` at `site == 0` must immediately evict both
+        // `mod_a` (0x500) and `mod_implicit` (0x700) while keeping sibling `lib_b` (`0x600`)
+        // and standalone `cuModuleLoadFatBinary` (`0x800`) warm.
+        call(recorder.state(), "cuLibraryUnload", 0, &[lib_a], 0, 0x1000);
+        let after_unload = recorder.unload_epoch();
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x51, after_unload, |_| Ok(()))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x71, after_unload, |_| Ok(()))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x61, after_unload, |_| Ok(()))
+                .is_some()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x81, after_unload, |_| Ok(()))
+                .is_some()
+        );
+
+        // `cuModuleUnload` at `site == 0` clears `Standalone` origin immediately so a
+        // module handle reused implicitly before `site == 1` is still evicted by `cuLibraryUnload`.
+        call(recorder.state(), "cuModuleUnload", 0, &[0x800], 0, 0x1000);
+        let reused_epoch = recorder.unload_epoch();
+        assert!(
+            recorder
+                .finish_missed_function_layout(
+                    0x1000,
+                    0x800,
+                    0x82,
+                    reused_epoch,
+                    vec![(0, 8)],
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .is_some()
+        );
+        // `cuLibraryGetModule` for an unknown library must not create a phantom
+        // `library_owners` entry that exempts its module from future `cuLibraryUnload`s.
+        let mut mod_unknown_lib = 0x900usize;
+        call(recorder.state(), "cuLibraryGetModule", 0, &[], 0, 0x1000);
+        call(
+            recorder.state(),
+            "cuLibraryGetModule",
+            1,
+            &[(&mut mod_unknown_lib as *mut usize) as usize, 0xDEAD],
+            0,
+            0x1000,
+        );
+        assert!(
+            !recorder
+                .state()
+                .state
+                .lock()
+                .unwrap()
+                .library_owners
+                .contains_key(&0xDEAD)
+        );
+        assert!(
+            recorder
+                .finish_missed_function_layout(
+                    0x1000,
+                    0x900,
+                    0x91,
+                    reused_epoch,
+                    vec![(0, 8)],
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .is_some()
+        );
+        call(recorder.state(), "cuLibraryUnload", 0, &[lib_b], 0, 0x1000);
+        let after_lib_b = recorder.unload_epoch();
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x82, after_lib_b, |_| Ok(()))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0x91, after_lib_b, |_| Ok(()))
+                .is_none()
+        );
+
+        // `cuLibraryUnload` at `site == 0` with null params and `context == 0`
+        // invalidates cached layouts across every context.
+        recorder.test_register_standalone_module(0xA00, 0x1000);
+        let before_null = recorder.unload_epoch();
+        assert!(
+            recorder
+                .finish_missed_function_layout(
+                    0x1000,
+                    0xA00,
+                    0xA1,
+                    before_null,
+                    vec![(0, 8)],
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .is_some()
+        );
+        let null_name = CString::new("cuLibraryUnload").unwrap();
+        let status = 0i32;
+        let null_call = Call {
+            site: 0,
+            name: null_name.as_ptr(),
+            params: std::ptr::null(),
+            result: &status,
+            symbol: std::ptr::null(),
+            context: 0,
+            context_id: 0,
+            correlation: std::ptr::null_mut(),
+            correlation_id: 0,
+        };
+        unsafe {
+            callback(
+                recorder.state() as *const _ as *mut c_void,
+                1,
+                0,
+                &null_call as *const _ as *const c_void,
+            );
+        }
+        let after_null = recorder.unload_epoch();
+        assert!(
+            recorder
+                .with_cached_function_layout(0x1000, 0xA1, after_null, |_| Ok(()))
+                .is_none()
+        );
+
+        recorder.subscriber = 0;
+    }
+
+    #[test]
+    fn graph_node_id_invokes_cached_cupti_function_pointer() {
+        unsafe extern "C" fn stub_node_id(node: usize, out: *mut u64) -> i32 {
+            if node == 0 {
+                return 99;
+            }
+            unsafe {
+                *out = (node as u64) ^ 0xA5A5_0000;
+            }
+            0
+        }
+        let recorder = graph_recorder();
+        assert!(recorder.graph_node_id(1).is_err());
+        recorder.graph_node_id.set(stub_node_id).unwrap();
+        assert_eq!(recorder.graph_node_id(0x42).unwrap(), 0xA5A5_0042);
+        assert_eq!(recorder.graph_node_id(0x99).unwrap(), 0xA5A5_0099);
+        assert!(recorder.graph_node_id(0).is_err());
     }
 }
