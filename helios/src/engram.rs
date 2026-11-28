@@ -22,11 +22,12 @@ pub(crate) use reader::Plane;
 use std::fmt::Write;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -359,8 +360,127 @@ fn next_reader_action(
     }
 }
 
+/// Maximum time a later table (`ordinal > 0`) on the same backing storage device
+/// yields demand disk I/O to table `0` before proceeding unconditionally.
+const EARLY_IO_YIELD_MAX: Duration = Duration::from_millis(3);
+
+#[derive(Default)]
+struct PriorityState {
+    resolved_sequence: u64,
+    active_disk: usize,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+/// Per-group priority gate ordering demand disk gathers between table `0` and
+/// later tables sharing its backing storage device.
+#[derive(Default)]
+struct EarliestTableGate {
+    state: Mutex<PriorityState>,
+    cv: Condvar,
+}
+
+impl EarliestTableGate {
+    fn finish_without_disk(&self, sequence: u64) {
+        let mut state = self.state.lock().unwrap();
+        if sequence > state.resolved_sequence {
+            state.resolved_sequence = sequence;
+        }
+        self.cv.notify_all();
+    }
+
+    fn enter_disk(self: &Arc<Self>, sequence: u64) -> EarliestDiskGuard {
+        let mut state = self.state.lock().unwrap();
+        state.active_disk += 1;
+        EarliestDiskGuard {
+            gate: self.clone(),
+            sequence,
+        }
+    }
+
+    fn wait_for_earliest(&self, sequence: u64) {
+        let deadline = Instant::now() + EARLY_IO_YIELD_MAX;
+        let mut state = self.state.lock().unwrap();
+        while state.resolved_sequence < sequence || state.active_disk > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            #[cfg(test)]
+            {
+                state.waiters += 1;
+                self.cv.notify_all();
+            }
+            let (mut next, timeout) = self.cv.wait_timeout(state, remaining).unwrap();
+            #[cfg(test)]
+            {
+                next.waiters -= 1;
+                self.cv.notify_all();
+            }
+            state = next;
+            if timeout.timed_out() {
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_until_waiters(&self, target: usize) {
+        let mut state = self.state.lock().unwrap();
+        while state.waiters < target {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+}
+
+struct EarliestDiskGuard {
+    gate: Arc<EarliestTableGate>,
+    sequence: u64,
+}
+
+impl Drop for EarliestDiskGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        state.active_disk = state.active_disk.saturating_sub(1);
+        if self.sequence > state.resolved_sequence {
+            state.resolved_sequence = self.sequence;
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+fn table_device_ids(files: &[Arc<std::fs::File>], table: &Table) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(table.planes.len());
+    for plane in &table.planes {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            files
+                .get(plane.file)
+                .and_then(|file| file.metadata().ok())
+                .map_or(plane.file as u64, |meta| meta.dev())
+        };
+        #[cfg(not(unix))]
+        let id = plane.file as u64;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn table_shares_storage_device(
+    files: &[Arc<std::fs::File>],
+    earliest: &Table,
+    later: &Table,
+) -> bool {
+    let earliest_devs = table_device_ids(files, earliest);
+    let later_devs = table_device_ids(files, later);
+    later_devs.iter().any(|dev| earliest_devs.contains(dev))
+}
+
 struct Job {
     frame: usize,
+    sequence: u64,
     generation: u32,
     requests: Requests,
 }
@@ -496,7 +616,20 @@ impl Shared {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::with_readers(
+        let shared_later_mask: Vec<bool> = if storage == Storage::Disk && index.tables.len() > 1 {
+            let earliest = &index.tables[0];
+            index
+                .tables
+                .iter()
+                .enumerate()
+                .map(|(ordinal, table)| {
+                    ordinal > 0 && table_shares_storage_device(files, earliest, table)
+                })
+                .collect()
+        } else {
+            vec![false; index.tables.len()]
+        };
+        Self::with_readers_and_priority(
             index,
             readers,
             ranks,
@@ -505,6 +638,7 @@ impl Shared {
             device,
             stats,
             prefetch,
+            &shared_later_mask,
         )
     }
 
@@ -518,12 +652,47 @@ impl Shared {
         stats: Arc<Stats>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
-        if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
+        let mask = vec![false; index.tables.len()];
+        Self::with_readers_and_priority(
+            index,
+            readers,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            stats,
+            prefetch,
+            &mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_readers_and_priority(
+        index: Arc<Index>,
+        readers: Vec<reader::Reader>,
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        stats: Arc<Stats>,
+        prefetch: bool,
+        later_yields_to_earliest: &[bool],
+    ) -> Result<Arc<Self>> {
+        if ranks == 0
+            || ranks > 16
+            || max_tokens == 0
+            || readers.len() != index.tables.len()
+            || later_yields_to_earliest.len() != index.tables.len()
+        {
             return Err("invalid embedding delivery geometry".into());
         }
         let stream = Stream::open(context, device)?;
+        let earliest_gate = later_yields_to_earliest
+            .iter()
+            .any(|&yields| yields)
+            .then(|| Arc::new(EarliestTableGate::default()));
         let mut layers = Vec::new();
-        for (table, mut reader) in index.tables.iter().zip(readers) {
+        for (ordinal, (table, mut reader)) in index.tables.iter().zip(readers).enumerate() {
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
             let mut staging = Vec::with_capacity(STAGING_FRAMES);
             for _ in 0..STAGING_FRAMES {
@@ -549,6 +718,12 @@ impl Shared {
             } else {
                 0
             };
+            let table_gate = if ordinal == 0 || later_yields_to_earliest[ordinal] {
+                earliest_gate.clone()
+            } else {
+                None
+            };
+            let is_earliest_table = ordinal == 0;
             let worker = thread::Builder::new()
                 .name(format!("flare-{}", table.event))
                 .spawn(move || {
@@ -584,13 +759,33 @@ impl Shared {
                                         job.requests.rows() * row_bytes,
                                     )
                                 };
+                                let mut early_disk_guard = None;
+                                let mut early_notified = false;
                                 let result = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
                                         if stop.load(Ordering::Acquire) {
                                             return Err("n-gram request cancelled".into());
                                         }
                                         let ids = job.requests.read(&stop)?;
-                                        reader.gather(&planes, &ids, output)
+                                        let mut disk_hook = |needs_disk: bool| {
+                                            if let Some(gate) = table_gate.as_ref() {
+                                                if is_earliest_table {
+                                                    early_notified = true;
+                                                    if needs_disk {
+                                                        early_disk_guard =
+                                                            Some(gate.enter_disk(job.sequence));
+                                                    } else {
+                                                        gate.finish_without_disk(job.sequence);
+                                                    }
+                                                } else if needs_disk {
+                                                    gate.wait_for_earliest(job.sequence);
+                                                }
+                                            }
+                                        };
+                                        let hook = table_gate
+                                            .is_some()
+                                            .then_some(&mut disk_hook as &mut dyn FnMut(bool));
+                                        reader.gather_with_disk_hook(&planes, &ids, output, hook)
                                     }),
                                 )
                                 .unwrap_or_else(|_| Err("Engram reader panicked".into()));
@@ -606,6 +801,14 @@ impl Shared {
                                 }
                                 // Release failed reads too, so graph shutdown can drain before reporting the error.
                                 buffers.signal(job.generation);
+                                if early_disk_guard.is_some() {
+                                    drop(early_disk_guard);
+                                } else if is_earliest_table
+                                    && !early_notified
+                                    && let Some(gate) = table_gate.as_ref()
+                                {
+                                    gate.finish_without_disk(job.sequence);
+                                }
                             }
                             ReaderAction::Warm => {
                                 let end = (warm_cursor + WARM_BATCH_ROWS).min(pending_warm.len());
@@ -700,6 +903,7 @@ impl Shared {
                 .unwrap()
                 .send(Job {
                     frame,
+                    sequence,
                     generation: state.generation,
                     requests,
                 })
@@ -1056,6 +1260,7 @@ mod tests {
         sender
             .send(Job {
                 frame: 0,
+                sequence: 1,
                 generation: 1,
                 requests: Requests::Device {
                     address: ids.as_ptr() as usize,
@@ -1084,6 +1289,7 @@ mod tests {
         sender
             .send(Job {
                 frame: 1,
+                sequence: 2,
                 generation: 2,
                 requests: Requests::Device {
                     address: ids.as_ptr() as usize,
@@ -1110,5 +1316,148 @@ mod tests {
             next_reader_action(&mut held, &receiver, true, &cancelled),
             ReaderAction::Exit
         );
+    }
+
+    #[test]
+    fn earliest_table_gate_waits_deterministically_skips_cache_hits_and_isolates_groups() {
+        // 1. Deterministic Condvar-synchronized wait and release (no wall-clock sleeps).
+        let group_a = Arc::new(EarliestTableGate::default());
+        let group_b = Arc::new(EarliestTableGate::default());
+        let guard_a = group_a.enter_disk(5);
+
+        let released = Arc::new(AtomicBool::new(false));
+        let waiter_gate = group_a.clone();
+        let waiter_released = released.clone();
+        let waiter = thread::spawn(move || {
+            waiter_gate.wait_for_earliest(5);
+            waiter_released.store(true, Ordering::Release);
+        });
+        group_a.wait_until_waiters(1);
+        assert!(!released.load(Ordering::Acquire));
+
+        // An unrelated storage group does not share group_a's gate and completes immediately
+        // once its own sequence is resolved without disk I/O.
+        group_b.finish_without_disk(5);
+        group_b.wait_for_earliest(5);
+        assert!(!released.load(Ordering::Acquire));
+
+        drop(guard_a);
+        waiter.join().unwrap();
+        assert!(released.load(Ordering::Acquire));
+        assert_eq!(group_a.state.lock().unwrap().resolved_sequence, 5);
+
+        // 2. Earliest-table cache hits resolve the sequence without entering active_disk,
+        // and CachedReader/DiskReader report needs_disk=false on cache hits and padding.
+        group_a.finish_without_disk(6);
+        assert_eq!(group_a.state.lock().unwrap().active_disk, 0);
+        group_a.wait_for_earliest(6);
+
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-priority-{}.bin",
+            std::process::id()
+        ));
+        let rows = 32;
+        let bytes: Vec<u8> = (0..rows * (80 + 10))
+            .map(|i| ((i * 19 + 5) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: 0,
+                nbytes: rows * 80,
+                row_bytes: 80,
+            },
+            Plane {
+                file: 0,
+                offset: (rows * 80) as u64,
+                nbytes: rows * 10,
+                row_bytes: 10,
+            },
+        ];
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let mut cached = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            16,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+        let ids = [2i64, 9, -1];
+        let mut out = vec![0u8; ids.len() * 90];
+        let mut decisions = Vec::new();
+        {
+            let mut hook = |needs_disk: bool| decisions.push(needs_disk);
+            cached
+                .gather_with_disk_hook(&planes, &ids, &mut out, Some(&mut hook))
+                .unwrap();
+            cached
+                .gather_with_disk_hook(&planes, &ids, &mut out, Some(&mut hook))
+                .unwrap();
+        }
+        assert_eq!(
+            decisions,
+            vec![true, false],
+            "second gather is a cache hit and must not trigger the disk priority gate"
+        );
+
+        let mut uncached = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            16,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut pad_decisions = Vec::new();
+        let mut pad_out = vec![0xffu8; 90];
+        {
+            let mut hook = |needs_disk: bool| pad_decisions.push(needs_disk);
+            uncached
+                .gather_with_disk_hook(&planes, &[-1], &mut pad_out, Some(&mut hook))
+                .unwrap();
+            uncached
+                .gather_with_disk_hook(&planes, &[2], &mut pad_out, Some(&mut hook))
+                .unwrap();
+        }
+        assert_eq!(pad_decisions, vec![false, true]);
+        assert!(table_shares_storage_device(
+            std::slice::from_ref(&file),
+            &Table {
+                planes,
+                heads: 1,
+                weights: "w0".into(),
+                scales: "s0".into(),
+                hashes: "h0".into(),
+                event: "e0".into(),
+                request: None,
+                prefetch: None,
+            },
+            &Table {
+                planes,
+                heads: 1,
+                weights: "w1".into(),
+                scales: "s1".into(),
+                hashes: "h1".into(),
+                event: "e1".into(),
+                request: None,
+                prefetch: None,
+            }
+        ));
+
+        // 3. Unresolved sequence times out within EARLY_IO_YIELD_MAX without hanging.
+        let begin = Instant::now();
+        group_a.wait_for_earliest(99);
+        assert!(begin.elapsed() >= EARLY_IO_YIELD_MAX.saturating_sub(Duration::from_millis(1)));
+        assert!(begin.elapsed() < Duration::from_secs(1));
+
+        std::fs::remove_file(path).unwrap();
     }
 }

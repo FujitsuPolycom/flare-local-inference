@@ -954,7 +954,13 @@ impl CachedReader {
         })
     }
 
-    fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+    fn gather(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+        on_disk_decision: Option<&mut dyn FnMut(bool)>,
+    ) -> Result<()> {
         if ids.len() > self.max_rows {
             return Err("embedding gather exceeds the row cache workspace capacity".into());
         }
@@ -1002,7 +1008,13 @@ impl CachedReader {
             .misses
             .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
         if self.miss_ids.is_empty() {
+            if let Some(hook) = on_disk_decision {
+                hook(false);
+            }
             return Ok(());
+        }
+        if let Some(hook) = on_disk_decision {
+            hook(true);
         }
         let count = self.miss_ids.len();
         self.disk.gather(
@@ -1205,7 +1217,18 @@ impl Reader {
             stats,
         }
     }
+    #[cfg(test)]
     pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+        self.gather_with_disk_hook(planes, ids, output, None)
+    }
+
+    pub fn gather_with_disk_hook(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+        on_disk_decision: Option<&mut dyn FnMut(bool)>,
+    ) -> Result<()> {
         if output.len() != ids.len() * planes.iter().map(|p| p.row_bytes).sum::<usize>() {
             return Err("Engram staging size differs from row count".into());
         }
@@ -1219,9 +1242,18 @@ impl Reader {
         }
         let begin = Instant::now();
         let result = match &mut self.data {
-            Data::Disk(reader) => reader.gather(planes, ids, output),
-            Data::Cached(reader) => reader.gather(planes, ids, output),
+            Data::Disk(reader) => {
+                let needs_disk = ids.iter().any(|&id| id >= 0);
+                if let Some(hook) = on_disk_decision {
+                    hook(needs_disk);
+                }
+                reader.gather(planes, ids, output)
+            }
+            Data::Cached(reader) => reader.gather(planes, ids, output, on_disk_decision),
             Data::Ram(data) => {
+                if let Some(hook) = on_disk_decision {
+                    hook(false);
+                }
                 let mut base = 0;
                 for (plane, data) in planes.iter().zip(data) {
                     gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
