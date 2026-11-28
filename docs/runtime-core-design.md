@@ -329,6 +329,9 @@ A cache miss installs an immutable object without replacing existing entries.
 `--no-weights` requires exact cached weight payloads, including tuned weights;
 missing or corrupt required payloads fail publication. Executable and initial-state
 payloads may be installed during this export.
+Temporary uncompressed cubin and graph spans extracted during rank assembly skip
+standalone digests and per-file `fsync` calls because executable sealing
+compresses, hashes, and syncs each rank's archive before publication.
 
 Native stderr rows omit the Flare banner. Rank-zero capture reports storage
 clearing, graph inspection and serialization, module/global capture, storage scans,
