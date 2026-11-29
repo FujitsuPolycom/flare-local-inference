@@ -300,11 +300,13 @@ Transfer concurrency uses the smaller of 1 GiB and one sixteenth of available
 host RAM, divided across preparation ranks after accounting for capture's pinned
 rings. Every rank retains at least one lazily allocated file buffer even when
 this estimate cannot cover the minimum storage. Low available RAM reduces
-concurrency; allocation and I/O failures propagate normally. Capture releases its
-storage-transfer pool and pinned rings before materializing frontend assets.
-Publication after model closure uses the full file-transfer budget. Concurrent
-preparation and rank-transfer processes budget their pools independently.
-Metadata and cubin images occupy separate retained storage.
+concurrency; allocation and I/O failures propagate normally. Capture releases its storage-transfer pool and pinned rings before materializing
+frontend assets. Publication after model closure uses the full file-transfer
+budget. When the multi-host coordinator overlaps rank-zero capture with peer
+rank reception on the same host, both workers share one capture-adjusted
+transfer pool through `NativeExportStage` and release it once both finish;
+separate preparation processes on distinct hosts budget their pools
+independently. Metadata and cubin images occupy separate retained storage.
 
 Rank transfers borrow established control and fabric sockets. The binding retains
 their Python owners until all native workers have joined, including cancellation

@@ -106,7 +106,7 @@ class RuntimeCore:
             cubin_bytes=sum(len(image) for image in self.modules.values() if isinstance(image, bytes)))
 
     def write(self, path, graphs, *, execution=None, server=None, progress=None, core_data=None,
-              publisher=None, sources=False, rebuild_weights=None, zero_ranges=()):
+              publisher=None, sources=False, rebuild_weights=None, zero_ranges=(), stage=None):
         import flare_heliopause
         from .core_snapshot import _OPTIONS
         from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
@@ -132,12 +132,15 @@ class RuntimeCore:
             zero_ranges=list(zero_ranges), sources=sources,
             options=_cache_options(cache))
         self.source_path = Path(path)
-        self._capture(request, (self, self.owners, graphs), self.recorder)
+        self._capture(request, (self, self.owners, graphs), self.recorder, stage=stage)
 
-    def _capture(self, request, owners, recorder):
+    def _capture(self, request, owners, recorder, *, stage=None):
         import flare_heliopause
 
-        self.native_output = flare_heliopause.export_capture(json.dumps(request), owners, recorder)
+        if stage is None:
+            self.native_output = flare_heliopause.export_capture(json.dumps(request), owners, recorder)
+        else:
+            self.native_output = flare_heliopause.export_capture(json.dumps(request), owners, recorder, stage)
         output = json.loads(self.native_output.summary())
         self.allocations = tuple(Allocation(**a) for a in output["allocations"])
         self.module_globals = output["module_globals"]
@@ -278,7 +281,7 @@ def _publisher_metadata(publisher):
 
 
 def export_model(prepared, images, storage, path, *, options, progress=None, publisher=None, bundle_only=False,
-                 sources=False):
+                 sources=False, stage=None):
     """Hand captured handles and preparation metadata to the native exporter."""
     import flare_heliopause
     from .tensor_metadata import live_metadata
@@ -370,7 +373,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         options=_cache_options(cache, options), sources=sources)
     core = RuntimeCore(allocations=allocations, modules={}, kernels=(), owners=(prepared, storage, images))
     core.source_path = Path(path)
-    core._capture(request, core.owners, images.native)
+    core._capture(request, core.owners, images.native, stage=stage)
     core.memory_inventory = collect_inventory(prepared, storage, core, external=core.external)
     if publisher is not None:
         print_inventory([core.memory_inventory], console=getattr(progress, "console", None))

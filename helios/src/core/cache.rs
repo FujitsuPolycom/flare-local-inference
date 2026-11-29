@@ -45,9 +45,16 @@ thread_local! {
 }
 use crate::Result;
 use crate::core::container::{
-    COMPANION_TENSOR, Container, PAYLOAD_FORMAT, Slice, Source, Writer, link_companion,
-    open_relative, validate_relative_path, write_companion,
+    COMPANION_TENSOR, Container, PAYLOAD_FORMAT, Slice, Source, Writer,
+    companion_prefix as container_companion_prefix, link_companion, open_relative,
+    validate_relative_path, write_companion,
 };
+
+/// Deterministic header prefix preceding the payload bytes of a single-tensor
+/// companion container holding `length` payload bytes.
+pub fn companion_prefix(length: u64) -> Result<Vec<u8>> {
+    container_companion_prefix(length)
+}
 
 const MAX_NAME: usize = 128;
 
@@ -2962,6 +2969,13 @@ impl Root {
             }
             drop(guard);
             output.sync_all().map_err(failure)?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let _ = unsafe {
+                    libc::posix_fadvise(output.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+                };
+            }
             drop(output);
             let context = std::rc::Rc::try_unwrap(digest)
                 .map_err(|_| "payload digest remains shared".to_string())?
@@ -8741,6 +8755,51 @@ mod selection_tests {
         // A second signed container makes discovery ambiguous rather than picking one.
         fs::write(entry.directory().join("other.safetensors"), &bytes).unwrap();
         assert!(root.primary(&entry).is_err(), "ambiguous primaries must be rejected");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn insert_payload_and_adopt_companion_verify_payload_digest_and_emit_canonical_prefix() {
+        let (path, root) = scratch();
+        let payload = vec![0x6bu8; 16_384];
+        let declared = PayloadId::of(&payload);
+        let wrong_id = PayloadId::of(b"different-payload");
+
+        assert!(
+            root.insert_payload(wrong_id, payload.len() as u64, &payload[..])
+                .is_err(),
+            "mismatched PayloadId must be rejected before publication"
+        );
+        assert!(root.payload(wrong_id).unwrap().is_none());
+        assert!(root.payload(declared).unwrap().is_none());
+
+        let object = root
+            .insert_payload(declared, payload.len() as u64, &payload[..])
+            .unwrap();
+        let written = fs::read(object.path()).unwrap();
+        let prefix = companion_prefix(payload.len() as u64).unwrap();
+        assert_eq!(written.len(), prefix.len() + payload.len());
+        assert_eq!(&written[..prefix.len()], prefix.as_slice());
+        assert_eq!(&written[prefix.len()..], payload.as_slice());
+        drop(object);
+
+        // `adopt_companion` verifies stored bytes and rejects tampered companions.
+        let (_, root2) = scratch();
+        let corrupt = path.join("corrupt-companion.safetensors");
+        let mut tampered = written;
+        tampered[prefix.len()] ^= 0xff;
+        fs::write(&corrupt, &tampered).unwrap();
+        let corrupt_slice = Container::open(&corrupt)
+            .unwrap()
+            .tensor(COMPANION_TENSOR)
+            .unwrap();
+        assert!(
+            root2
+                .adopt_companion(declared, &corrupt_slice, "corrupt-companion")
+                .is_err(),
+            "adopt_companion must verify SHA-256 and reject tampered payload bytes"
+        );
+        assert!(root2.payload(declared).unwrap().is_none());
         let _ = fs::remove_dir_all(path);
     }
 }
