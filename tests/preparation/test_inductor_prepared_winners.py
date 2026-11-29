@@ -235,8 +235,10 @@ def test_artifact_binding_freezes_an_unpickled_entry_before_deserialization(monk
     from torch._functorch._aot_autograd import aot_autograd_result
     from torch._functorch._aot_autograd.runtime_wrappers import SerializableCompiledFunction
     from torch._functorch._aot_autograd.utils import simple_wraps
+    from ignition import runtime_patches
     from ignition.preparation import aot
     standalone_compile = importlib.import_module('torch._inductor.standalone_compile')
+    runtime_patches.apply()
 
     tuner, selected = restored_reduction(monkeypatch)
     stored = StoredTuner()
@@ -312,3 +314,181 @@ def test_effective_last_snapshot_preserves_the_tuned_winner(monkeypatch):
     assert len(initial.compile_results) == 2
     with pytest.raises(ValueError, match="unresolved"):
         _freeze_tuning_winners(SimpleNamespace(static_autotuners=snapshots[::-1]))
+
+
+def test_source_template_relocates_and_registers_without_reparsing(monkeypatch):
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from torch._inductor.codecache import code_hash
+    from torch._inductor.output_code import CompiledFxGraph
+    from torch.utils._ordered_set import OrderedSet
+    from ignition.preparation import device_binding
+    from ignition.preparation.device_binding import bind_device, build_source_template, relocate_inductor
+    from ignition.preparation.inductor_tuning import InductorSelections
+
+    DeviceProps = namedtuple("DeviceProps", ["index"])
+    tuner, _ = restored_reduction(monkeypatch)
+    tuner.compile_results[0].compile_meta["device"] = 0
+    tuner.compile_results[0].kernel.cubin_raw = b"cubin-bytes"
+    tuner._make_launchers()
+
+    stored = StoredTuner()
+    stored.compile_results = tuner.compile_results
+    stored.inductor_meta = tuner.inductor_meta
+    stored.triton_meta = {"device": 0}
+    stored.device_props = DeviceProps(0)
+
+    kernel_source = "device = DeviceProperties(index=0)\nstream0 = get_raw_stream(0)\n"
+    wrapper_source = (
+        "import torch\n"
+        "torch.cuda.set_device(0)\n"
+        "with torch.cuda._DeviceGuard(0):\n"
+        "    stream0 = get_raw_stream(0)\n"
+        "kernel = async_compile.triton('reduction', " + repr(kernel_source) + ")\n"
+    )
+    template = build_source_template(wrapper_source, 0)
+
+    graph = CompiledFxGraph.__new__(CompiledFxGraph)
+    graph.compiled_fn_runner = None
+    graph.source_code = wrapper_source
+    graph.cache_key = code_hash(wrapper_source)
+    graph.device_idxs = OrderedSet((0,))
+    graph._flare_source_template = template
+    graph._triton_bundle = StoredBundle(
+        static_autotuners=[StoredEntry(CompiledTritonKernels.key(kernel_source), stored, "restored_reduction")],
+        kernel_artifacts=[StoredArtifact(0)],
+    )
+    entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
+
+    def forbid_reparse(*args, **kwargs):
+        raise AssertionError("cached _SourceTemplate should not rebuild or reparse generated AST")
+
+    monkeypatch.setattr(device_binding, "build_source_template", forbid_reparse)
+
+    with bind_device("cuda:3", freeze_tuning=True):
+        relocate_inductor(entry, torch.device("cuda", 0))
+
+    assert "torch.cuda.set_device(3)" in graph.source_code
+    assert "torch.cuda._DeviceGuard(3)" in graph.source_code
+    assert "index=3" in graph.source_code
+    assert graph.device_idxs == OrderedSet((3,))
+    assert graph._flare_source_template.current_device == 3
+
+    fake_code = compile("def call(args):\n    return args\n", f"/tmp/{graph.cache_key}.py", "exec")
+    namespace = {"kernel": tuner}
+    exec(fake_code, namespace)
+    graph.current_callable = namespace["call"]
+
+    backend = SimpleNamespace(
+        artifact=SimpleNamespace(_flare_graph=graph),
+        _serialized_artifact=None,
+        _tuning_frozen=True,
+        signature=(),
+        inputs=[],
+        invocations=[],
+    )
+    bound = SimpleNamespace(backend=backend, owner=SimpleNamespace(), execution_identity=None)
+    selections = InductorSelections(torch.device("cuda", 3), source_identity="unit")
+    selections.register(bound)
+    assert len(selections.forwards[id(bound)][2]) == 1
+
+
+def test_source_template_handles_unicode_separators_utf8_same_line_assignments_and_same_length_mutation():
+    from torch._inductor.output_code import CompiledFxGraph
+    from ignition.preparation.device_binding import (
+        _device_source,
+        build_source_template,
+        get_source_template,
+    )
+
+    kernel_a = "# formfeed \x0c and unicode sep \u2028 αβγ\r\ndevice = DeviceProperties(index=0); s = get_raw_stream(0)\n"
+    kernel_b = "x = 'Ω'; stream = get_raw_stream(0)\n"
+    wrapper = (
+        "# comment with \x0b \x0c \x85 \u2028 \u2029 and UTF-8 🚀\n"
+        "label = 'αβγ'; torch.cuda.set_device(0)\r\n"
+        "k_first = async_compile.triton('k_first', " + repr(kernel_a) + "); "
+        "k_second = async_compile.triton('k_second', " + repr(kernel_b) + ")\n"
+    )
+    template = build_source_template(wrapper, 0)
+    assert [name for name, _, _ in template.assigned_kernels] == ["k_first", "k_second"]
+    assert template.invalid_kernel_assignment is False
+    rendered = template.render(2)
+    assert "label = 'αβγ'; torch.cuda.set_device(2)" in rendered
+    assert "DeviceProperties(index=2); s = get_raw_stream(2)" in rendered
+    assert "x = 'Ω'; stream = get_raw_stream(2)" in rendered
+    assert _device_source(wrapper, 0, 2) == rendered
+
+    unassigned = "async_compile.triton('orphan', 'get_raw_stream(0)')\n"
+    assert build_source_template(unassigned, 0).invalid_kernel_assignment is True
+
+    graph = CompiledFxGraph.__new__(CompiledFxGraph)
+    graph.compiled_fn_runner = None
+    graph.source_code = "tag = 'aaaa'\ntorch.cuda.set_device(0)\n"
+    first = get_source_template(graph, 0)
+    assert get_source_template(graph, 0) is first
+    # Mutating source_code to a distinct string of identical character length must rebuild the template.
+    graph.source_code = "tag = 'bbbb'\ntorch.cuda.set_device(0)\n"
+    assert len(graph.source_code) == len("tag = 'aaaa'\ntorch.cuda.set_device(0)\n")
+    second = get_source_template(graph, 0)
+    assert second is not first
+    assert "tag = 'bbbb'" in second.render(1)
+
+
+def test_relocate_inductor_drops_unreferenced_candidates_and_rejects_named_unbound_kernels(monkeypatch):
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from torch._inductor.codecache import code_hash
+    from torch._inductor.output_code import CompiledFxGraph
+    from torch.utils._ordered_set import OrderedSet
+
+    tuner, _ = restored_reduction(monkeypatch)
+    tuner.compile_results[0].compile_meta["device"] = 0
+    stored = StoredTuner()
+    stored.compile_results = tuner.compile_results
+    stored.inductor_meta = tuner.inductor_meta
+    stored.triton_meta = {"device": 0}
+    stored.device_props = DeviceProperties(0)
+
+    orphan = StoredTuner()
+    orphan.compile_results = tuner.compile_results
+    orphan.inductor_meta = {"kernel_name": "UNREFERENCED_TEMPLATE"}
+    orphan.triton_meta = {"device": 0}
+    orphan.device_props = DeviceProperties(0)
+
+    kernel_source = "device = DeviceProperties(index=0)\n"
+    wrapper_source = (
+        "torch.cuda.set_device(0)\n"
+        "kernel = async_compile.triton('restored_reduction', " + repr(kernel_source) + ")\n"
+    )
+
+    graph = CompiledFxGraph.__new__(CompiledFxGraph)
+    graph.compiled_fn_runner = None
+    graph.source_code = wrapper_source
+    graph.cache_key = code_hash(wrapper_source)
+    graph.device_idxs = OrderedSet((0,))
+    graph._triton_bundle = StoredBundle(
+        static_autotuners=[
+            StoredEntry(CompiledTritonKernels.key(kernel_source), stored, "restored_reduction"),
+            StoredEntry("epilogue-candidate-key", orphan, "UNREFERENCED_TEMPLATE"),
+        ],
+        kernel_artifacts=[StoredArtifact(0)],
+    )
+    entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
+    with bind_device("cuda:1"):
+        relocate_inductor(entry, torch.device("cuda", 0))
+    assert len(graph._triton_bundle.static_autotuners) == 1
+    assert graph._triton_bundle.static_autotuners[0].kernel_name == "restored_reduction"
+
+    bad_graph = CompiledFxGraph.__new__(CompiledFxGraph)
+    bad_graph.compiled_fn_runner = None
+    bad_graph.source_code = wrapper_source
+    bad_graph.cache_key = code_hash(wrapper_source)
+    bad_graph.device_idxs = OrderedSet((0,))
+    bad_graph._triton_bundle = StoredBundle(
+        static_autotuners=[
+            StoredEntry("mismatched-key", stored, "restored_reduction"),
+        ],
+        kernel_artifacts=[StoredArtifact(0)],
+    )
+    bad_entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=bad_graph), compiled_bw=None)
+    with bind_device("cuda:1"):
+        with pytest.raises(ValueError, match="unbound static Inductor kernels"):
+            relocate_inductor(bad_entry, torch.device("cuda", 0))

@@ -4,7 +4,6 @@
 
 """Agree and retain compiled Inductor kernel selections before graph capture."""
 
-import ast
 import copy
 import inspect
 import hashlib
@@ -37,15 +36,25 @@ def _selected(tuner):
 
 
 def _materialize_selected_cubin(result):
-    from torch._inductor.codecache import write_atomic
+    import os
+    import tempfile
 
     raw = result.kernel.cubin_raw
     if raw is None:
         raise ValueError('selected Inductor kernel lacks its compiled cubin bytes')
     result.reload_cubin_path()
-    path = result.kernel.cubin_path
-    if Path(path).read_bytes() != raw:
-        write_atomic(path, raw)
+    target = Path(result.kernel.cubin_path)
+    if not target.is_file() or target.read_bytes() != raw:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        file = tempfile.NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False)
+        temporary = Path(file.name)
+        try:
+            with file:
+                file.write(raw)
+            os.replace(temporary, target)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
 
 def _install(tuner, encoded):
@@ -135,6 +144,7 @@ class InductorSelections:
     def register(self, bound):
         from torch._inductor.async_compile import CompiledTritonKernels
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from .device_binding import get_source_template
 
         backend = bound.backend
         graph = backend.artifact._flare_graph
@@ -142,16 +152,12 @@ class InductorSelections:
         entries = ({} if graph._triton_bundle is None else
                    {entry.cache_key: entry for entry in graph._triton_bundle.static_autotuners})
         module = _kernel_globals(graph) if entries else {}
+        template = get_source_template(graph, original)
+        if template.invalid_kernel_assignment:
+            raise ValueError("unsupported generated Inductor kernel assignment")
         bindings = {}
-        for node in ast.walk(ast.parse(graph.source_code)):
-            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-                    and ast.unparse(node.value.func) == 'async_compile.triton'):
-                continue
-            if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-                raise ValueError("unsupported generated Inductor kernel assignment")
-            source = ast.literal_eval(node.value.args[1])
-            cache_key = CompiledTritonKernels.key(source)
-            name = node.targets[0].id
+        for name, kernel_template, identity in template.assigned_kernels:
+            cache_key = CompiledTritonKernels.key(kernel_template.render(original))
             tuner = module.get(name)
             if not isinstance(tuner, CachingAutotuner) or cache_key not in entries:
                 kind = f'{type(tuner).__module__}.{type(tuner).__qualname__}'
@@ -159,7 +165,6 @@ class InductorSelections:
                     f'generated Inductor kernel {name!r} in graph {graph.cache_key} lacks its static '
                     f'autotuner binding: live_type={kind}, source_key={cache_key}, '
                     f'bundled={cache_key in entries}, static_entries={len(entries)}')
-            identity = CompiledTritonKernels.key(_device_source(source, original, 0))
             bindings[cache_key] = identity, entries[cache_key], tuner
             instances = self.instances.setdefault(identity, {})
             if id(tuner) not in instances:
