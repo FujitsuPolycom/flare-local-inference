@@ -24,6 +24,8 @@ mod host;
 mod limits;
 mod metadata;
 #[cfg(test)]
+mod node_priority_tests;
+#[cfg(test)]
 mod programmatic_edge_tests;
 pub use metadata::{unverified_metadata, unverified_metadata_selected};
 mod memory;

@@ -37,6 +37,14 @@ def test_template_export_rejects_unsupported_flags(flags):
         _graphs({"decode": SimpleNamespace(_flare_instantiation_flags=flags)})
 
 
+def test_template_export_rejects_released_zero_template():
+    from types import SimpleNamespace
+    from ignition.preparation.runtime_core import _graphs
+
+    with pytest.raises(ValueError, match="retained CUDA graph template"):
+        _graphs({"decode": SimpleNamespace(raw_cuda_graph=lambda: 0, _flare_instantiation_flags=8)})
+
+
 @pytest.mark.parametrize("graph", [dict(name="decode"), dict(name="decode", recorded=1, graph=1),
     dict(name="decode", recorded=1, executable=1), dict(name="decode", recorded=1, instantiate_flags=1),
     dict(name="decode", graph=1, executable=1, instantiate_flags=1),
