@@ -729,10 +729,8 @@ With a 5 ms cap, allowances of 0.2% and 0.5% require respectively 2,495 ms and
 995 ms of ordinary service to fund the first stale remeasurement, accumulated
 across idle gaps under its default `retain_idle_credit = True` setting.
 Heldout `--preset validate` runs encode `retain_idle_credit` in their
-`--configs` file rather than via the CLI flag. Helios additionally excludes
-measured embedding-delivery readiness wait from timing-refresh credit and
-episode charges, falling back to unexcluded physical or wall time when the GPU
-interval is absent or does not exceed readiness wait.
+`--configs` file rather than via the CLI flag. The aggregate exploration bound
+permits one graph-duration overrun and does not bound individual decode stalls.
 
 Retained EMA and greedy policies bootstrap only while no productive measured
 choice exists. They can leave other graphs unmeasured indefinitely. The `ttl`

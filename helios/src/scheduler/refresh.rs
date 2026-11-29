@@ -71,24 +71,16 @@ impl RefreshState {
     pub fn complete(&mut self, origin: PlanOrigin, timing: ExecutionTiming) {
         match origin {
             PlanOrigin::Ordinary => {
-                if let Some(duration) = cost::observed_compute_duration_ns(timing) {
-                    self.credit_ns = CREDIT_CAP_NS.min(self.credit_ns + INCOME_RATE * duration as f64);
-                }
                 if let Some(duration) = cost::observed_duration_ns(timing) {
+                    self.credit_ns = CREDIT_CAP_NS.min(self.credit_ns + INCOME_RATE * duration as f64);
                     self.acceptance_credit_ns = CREDIT_CAP_NS.min(self.acceptance_credit_ns + ACCEPTANCE_INCOME_RATE * duration as f64);
                 }
             }
             PlanOrigin::Discovery => {}
             _ => {
-                if origin.is_acceptance() {
-                    let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
-                    self.acceptance_credit_ns -= duration as f64;
-                } else {
-                    let duration = cost::observed_compute_duration_ns(timing)
-                        .or_else(|| cost::observed_duration_ns(timing))
-                        .unwrap_or(timing.wall_ns);
-                    self.credit_ns -= duration as f64;
-                }
+                let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
+                if origin.is_acceptance() { self.acceptance_credit_ns -= duration as f64; }
+                else { self.credit_ns -= duration as f64; }
                 self.active = false;
             }
         }

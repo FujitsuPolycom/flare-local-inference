@@ -433,29 +433,26 @@ because a saved plan can outlive the estimate's freshness interval.
 
 ## Funded timing refresh
 
-Ordinary valid completions earn `0.002 / 0.998` times their measured compute
-execution duration, capped at 5 ms. Credited compute time is the maximum
-positive device interval (or the larger of that interval and wall time when
-isolated) minus measured readiness wait; samples whose maximum device interval
-does not exceed readiness wait are discarded by `ActionCosts::observe` and earn
-no timing-refresh credit. Initial discovery earns no credit.
+Ordinary valid completions earn `0.002 / 0.998` times their measured execution
+duration, capped at 5 ms. For queued executions, credited time is the maximum
+positive device interval; for isolated executions it is the larger of that
+interval and wall time. Initial discovery earns no credit.
 
 Full credit permits one stale alternative to displace the ordinary measured
 winner. Feasible alternatives are ordered by the later of their last valid
 observation and last attempted dispatch, then by ordinary useful-value ranking.
-Attempts advance only on committed execution. Completed refresh episodes pay
-their compute duration once, or their unexcluded physical or isolated wall
-duration when device timing is absent or does not exceed readiness wait; invalid
-timings do not make the estimate fresh. Ordinary winners update their costs
-through normal service without spending refresh credit.
+Attempts advance only on committed execution. Invalid timing does not make
+the estimate fresh, and its isolated wall time pays for the attempt.
+Ordinary winners update their costs through normal service without spending
+refresh credit.
 
-A funded speculative refresh executes one complete captured program and pays
-that episode charge once, including proposal and verification work. Cancellation
-suppresses publication without inventing a timing observation. Another episode
-requires full credit after the preceding episode closes.
+A funded speculative refresh executes one complete captured program. It pays
+that program's actual duration once, including proposal and verification work.
+Cancellation suppresses publication without inventing a timing observation.
+Another episode requires full credit after the preceding episode closes.
 
-For credited ordinary compute duration `O`, charged refresh duration `P`, and
-the charged duration `D` of the current or last refresh episode:
+For credited ordinary duration `O`, refresh duration `P`, and the actual duration
+`D` of the current or last refresh episode:
 
 ```text
 P <= 0.002 / 0.998 * O + D.
@@ -463,9 +460,11 @@ P <= 0.002 / 0.998 * O + D.
 
 The allowance bounds aggregate expense with one nonpreemptible episode overrun;
 it does not cap individual decode stalls. Funding the first refresh requires
-2,495 ms of cumulative credited ordinary compute execution, accumulated across
+2,495 ms of cumulative credited ordinary execution, accumulated across
 idle-separated requests because idle intervals add neither credit nor ordinary
-duration.
+duration. When full credit carries across an idle gap longer than the freshness
+lifetime, the first waking request can execute one refresh episode before
+negative debt suppresses further probes.
 
 ## Funded acceptance learning
 
@@ -483,13 +482,13 @@ An acceptance episode pays one complete graph interval, including readiness
 stalls. Forecast observations stop at each lane's frozen `min(D + 1, W)`
 ceiling. Timing and acceptance ledgers never charge the same execution. An
 already-started episode can incur debt; another episode waits for full credit.
-For ordinary physical duration `O`, acceptance-probe duration `P`, and one
-episode's actual duration `D`, the bound is `P <= 0.01 / 0.99 * O + D`. Initial
-cost discovery is accounted separately. Both timing-refresh and
-acceptance-learning ledgers retain bounded earned credit (`<= 5 ms`) and
-negative debt across idle, while abort discards positive credit and preserves
-debt; cost-model estimates and timing-refresh budgets exclude measured readiness
-stalls, whereas acceptance-learning budgets use raw physical time.
+For ordinary duration `O`, acceptance-probe duration `P`, and one episode's
+actual duration `D`, the bound is `P <= 0.01 / 0.99 * O + D`. Initial cost
+discovery is accounted separately. Both timing-refresh and acceptance-learning
+ledgers retain bounded earned credit (`<= 5 ms`) and negative debt across idle,
+while abort discards positive credit and preserves debt. Cost-model estimates
+are median replay durations corrected for measured readiness stalls; exploration
+budgets use raw physical time.
 `flare_scheduler_execution_nanoseconds_total` and
 `flare_scheduler_executions_total` expose ordinary, discovery, timing-refresh,
 and acceptance-learning execution separately.
