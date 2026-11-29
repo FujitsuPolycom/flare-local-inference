@@ -32,6 +32,12 @@ pub(super) fn shared_available(meminfo: &str, total: usize) -> Result<usize> {
     Ok(flare_selene::offload::available_memory(meminfo, total)?)
 }
 
+/// Available physical host RAM in bytes (`MemAvailable` on Unix, `ullAvailPhys`
+/// on Windows), without subtracting serving reserves.
+pub(crate) fn host_available_bytes() -> Option<u64> {
+    flare_selene::offload::host_pool_budget_with_reserve(0, false).ok()
+}
+
 /// Memory this process can commit once every page file reaches its maximum size.
 ///
 /// WDDM charges CUDA allocations on an integrated GPU, including the dedicated carveout,
