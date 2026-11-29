@@ -26,6 +26,10 @@ pub(super) struct PatchProcessor {
 }
 
 impl PatchProcessor {
+    pub(super) fn pixel_width(&self) -> usize {
+        3 * 2 * self.patch_size * self.patch_size
+    }
+
     pub fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
         check_input_extent(self.limits, width, height)?;
         if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
@@ -83,10 +87,11 @@ impl PatchProcessor {
                 Error::frontend(FrontendError::Input(Failure::new("patch count overflow")))
             })?;
         self.limits.check_batch(images.len(), total)?;
+        let pixel_width = self.pixel_width();
         let mut result = ProcessedImages {
             pixel_values: Vec::with_capacity(
                 total
-                    .checked_mul(3 * 2 * self.patch_size * self.patch_size)
+                    .checked_mul(pixel_width)
                     .ok_or(Error::frontend(FrontendError::Input(Failure::new(
                         "patch buffer extent overflow",
                     ))))?,
@@ -97,7 +102,7 @@ impl PatchProcessor {
             interpolation_weights: Vec::new(),
             cu_seqlens: vec![0],
         };
-        result.reserve_outputs(total, FEATURES, false, images.len(), images.len() + 1)?;
+        result.reserve_outputs(total, pixel_width, false, images.len(), images.len() + 1)?;
         let normalized: [Vec<f32>; 3] = std::array::from_fn(|channel| {
             (0..256)
                 .map(|value| match self.normalization {

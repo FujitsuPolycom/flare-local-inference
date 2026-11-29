@@ -1743,7 +1743,11 @@ impl<'a, 'cuda> WeightDownload<'a, 'cuda> {
         };
         let buffer = unsafe { std::slice::from_raw_parts_mut(slot_ptr, size) };
         let whole = [(0, allocation.nbytes)];
-        let ranges = allocation.snapshot_spans.as_deref().unwrap_or(&whole);
+        let ranges = if allocation.initialize == "zero" {
+            &[][..]
+        } else {
+            allocation.snapshot_spans.as_deref().unwrap_or(&whole)
+        };
         let mut d2h_end = 0usize;
         copy_recorded_ranges(ranges, allocation.nbytes, destination, buffer, |offset, output| {
             if output.is_empty() {
@@ -1769,7 +1773,7 @@ impl<'a, 'cuda> WeightDownload<'a, 'cuda> {
             }
             Ok(())
         })?;
-        if allocation.memory != "mapped_host" {
+        if allocation.memory != "mapped_host" && allocation.initialize != "zero" {
             downloader.flush_d2h_tail(slot_ptr, d2h_end)?;
             cu!(downloader.cuda, "cuEventRecord", (Handle, Handle), slot_event, downloader.stream)?;
         }
@@ -1786,7 +1790,10 @@ impl<'a, 'cuda> WeightDownload<'a, 'cuda> {
             if self.spans[*span].allocation != allocation || slot.offset + *consumed as u64 != destination {
                 return Err(invalid("weight payload reads must follow declared span order"));
             }
-            if *consumed == 0 && self.allocations[*span].memory != "mapped_host" {
+            if *consumed == 0
+                && self.allocations[*span].memory != "mapped_host"
+                && self.allocations[*span].initialize != "zero"
+            {
                 cu!(self.downloader.cuda, "cuEventSynchronize", (Handle), slot.event)?;
             }
             let count = output.len().min(slot.nbytes - *consumed);
@@ -2114,6 +2121,14 @@ fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
         }
         Ok(value as c_uint)
     };
+    let integrated = attribute("cuDeviceGetAttribute", 18, b"cuDeviceGetAttribute\0")?;
+    if integrated != 0 {
+        let major = attribute("cuDeviceGetAttribute", 75, b"cuDeviceGetAttribute\0")?;
+        let minor = attribute("cuDeviceGetAttribute", 76, b"cuDeviceGetAttribute\0")?;
+        if let Some(platform) = helios_core::core::naming::platform_from_capability(major, minor) {
+            return Ok(Some(platform.to_string()));
+        }
+    }
     // 33/34/50 are the PCI bus, slot, and domain of the device location; the
     // NVML product id comes from that device's PCI information, never from
     // these attributes.
@@ -2209,8 +2224,19 @@ fn resolve_weight_payload(
         .collect();
     let retained_allocations = weight_allocations(&output.allocations);
     let retained = retained_allocations.iter().map(|a| a.name.as_str()).collect();
+    let mut zero_ranges = request.zero_ranges.clone();
+    for allocation in &output.allocations {
+        if allocation.initialize == "zero"
+            && allocation.memory != "peer"
+            && allocation.sizing.is_none()
+            && allocation.nbytes > 0
+            && allocation.address != 0
+        {
+            zero_ranges.push((allocation.address, allocation.nbytes));
+        }
+    }
     let catalog = weight_payload::extract_retained(
-        &declaration.into_request(allocations, request.zero_ranges.clone()),
+        &declaration.into_request(allocations, zero_ranges),
         &retained,
     )?;
     let root = match request.options.cache.as_ref() {
@@ -4111,6 +4137,185 @@ mod tests {
         })();
         cuda.synchronize()?;
         if address != 0 { cu!(&cuda, "cuMemFree_v2", (u64), address)?; }
+        cu!(&cuda, "cuCtxDestroy_v2", (Handle), context)?;
+        cu!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle)?;
+        result
+    }
+
+    #[test]
+    fn zero_init_allocations_skip_weight_download_and_match_staged_state() -> ExportResult<()> {
+        let cuda = metadata_cuda();
+        let mut backing = vec![0xAAu8; 4096];
+        let mut downloader = Downloader {
+            cuda: &cuda,
+            stream: std::ptr::null_mut(),
+            fence: 0,
+            slots: vec![DownloadSlot {
+                pointer: backing.as_mut_ptr().cast(),
+                event: std::ptr::null_mut(),
+                offset: 0,
+                nbytes: 0,
+            }],
+            drained: true,
+            downloaded: 0,
+            copies: 0,
+        };
+        let host_dirty = vec![0xCCu8; 256];
+        let mut host_zero = allocation("host-zero", host_dirty.as_ptr() as u64, host_dirty.len() as u64);
+        host_zero.memory = "mapped_host".into();
+        host_zero.initialize = "zero".into();
+        let mut device_zero = allocation("device-zero", 0xDEAD_0000, 512);
+        device_zero.initialize = "zero".into();
+        let allocations = [host_zero.clone(), device_zero.clone()];
+        let spans = [
+            weight_payload::PayloadSpan {
+                payload_offset: 0,
+                allocation: "host-zero".into(),
+                destination_offset: 0,
+                nbytes: 256,
+            },
+            weight_payload::PayloadSpan {
+                payload_offset: 256,
+                allocation: "device-zero".into(),
+                destination_offset: 0,
+                nbytes: 512,
+            },
+        ];
+        {
+            let mut reader = WeightDownload::new(&mut downloader, &allocations, &spans)?;
+            let mut out = vec![0xFFu8; 256];
+            reader.read_into("host-zero", 0, &mut out)?;
+            assert!(out.iter().all(|&byte| byte == 0));
+            let mut out = vec![0xFFu8; 512];
+            reader.read_into("device-zero", 0, &mut out)?;
+            assert!(out.iter().all(|&byte| byte == 0));
+        }
+        assert_eq!(downloader.copies, 0);
+        assert_eq!(downloader.downloaded, 0);
+
+        // Compare uncached staged resolution vs cached live resolution when a retained
+        // mapped_host allocation is initialize="zero" with dirty bytes in memory.
+        let snapshot_bytes = vec![0x37u8; 128];
+        let staged_dir = tempfile::tempdir()?;
+        let live_dir = tempfile::tempdir()?;
+        let prepare = |directory: &Path| -> ExportResult<(CaptureRequest, RankOutput)> {
+            let (mut request, mut output) = declared_capture_view(directory, &snapshot_bytes, 64, false)?;
+            let mut snapshot_host = allocation("device-0", snapshot_bytes.as_ptr() as u64, snapshot_bytes.len() as u64);
+            snapshot_host.memory = "mapped_host".into();
+            request.weight_payload.as_mut().unwrap()["views"][0]["address"] =
+                (snapshot_bytes.as_ptr() as u64).into();
+            output.allocations[0] = snapshot_host;
+            output.index.ranks[0].allocations[0].address = Some(snapshot_bytes.as_ptr() as u64);
+            output.allocations.push(host_zero.clone());
+            output.index.ranks[0].allocations.push(wire::Allocation {
+                name: host_zero.name.clone(),
+                nbytes: host_zero.nbytes,
+                alignment: host_zero.alignment,
+                address: Some(host_zero.address),
+                memory: 1,
+                ..Default::default()
+            });
+            Ok((request, output))
+        };
+        let (staged_req, mut staged_out) = prepare(staged_dir.path())?;
+        let expected = resolve_staged_weight_payload(&staged_req, &mut staged_out)?.unwrap();
+        let (live_req, mut live_out) = prepare(live_dir.path())?;
+        let live_allocs = live_out.allocations.clone();
+        let actual = resolve_weight_payload(
+            &live_req,
+            &live_allocs,
+            &mut live_out,
+            Some((&mut downloader, &live_allocs)),
+        )?
+        .unwrap();
+        assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(&expected)?);
+        assert!(actual.initial_state.spans.iter().all(|span| span.allocation != "host-zero"));
+        assert_eq!(actual.initial_state.nbytes, 64);
+        downloader.slots.clear();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly assigned CUDA device"]
+    fn weight_payload_zero_init_device_allocation_matches_staged_bytes() -> ExportResult<()> {
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (u32), 0)?;
+        let previous = cuda.current()?;
+        let mut context = std::ptr::null_mut();
+        cu!(&cuda, "cuCtxCreate_v2", (*mut Handle, u32, c_int), &mut context, 0, 0)?;
+        let snapshot_size = 128usize;
+        let zero_size = (2 * weight_payload::ELIDE_BLOCK as usize) + 64;
+        let mut snapshot_addr = 0u64;
+        let mut zero_addr = 0u64;
+        let result = (|| -> ExportResult<()> {
+            let snapshot_bytes = vec![0x37u8; snapshot_size];
+            cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut snapshot_addr, snapshot_size)?;
+            cu!(&cuda, "cuMemcpyHtoD_v2", (u64, *const u8, usize), snapshot_addr, snapshot_bytes.as_ptr(), snapshot_size)?;
+            cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut zero_addr, zero_size)?;
+            // Poison post-warmup GPU bytes in the initialize="zero" allocation.
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), zero_addr, 0xCC, zero_size)?;
+            cuda.synchronize()?;
+
+            let mut downloader = Downloader::new(&cuda)?;
+            let mut zero_alloc = allocation("zero-scratch", zero_addr, zero_size as u64);
+            zero_alloc.initialize = "zero".into();
+            let direct_spans = [weight_payload::PayloadSpan {
+                payload_offset: 0,
+                allocation: "zero-scratch".into(),
+                destination_offset: 0,
+                nbytes: zero_size as u64,
+            }];
+            {
+                let mut reader = WeightDownload::new(&mut downloader, std::slice::from_ref(&zero_alloc), &direct_spans)?;
+                let mut out = vec![0xFFu8; zero_size];
+                reader.read_into("zero-scratch", 0, &mut out)?;
+                assert!(out.iter().all(|&byte| byte == 0));
+            }
+            assert_eq!(downloader.copies, 0);
+            assert_eq!(downloader.downloaded, 0);
+
+            let staged_dir = tempfile::tempdir()?;
+            let live_dir = tempfile::tempdir()?;
+            let prepare = |directory: &Path| -> ExportResult<(CaptureRequest, RankOutput)> {
+                let (mut request, mut output) = declared_capture_view(directory, &snapshot_bytes, 64, false)?;
+                request.weight_payload.as_mut().unwrap()["views"][0]["address"] = snapshot_addr.into();
+                output.allocations[0].address = snapshot_addr;
+                output.index.ranks[0].allocations[0].address = Some(snapshot_addr);
+                output.allocations.push(zero_alloc.clone());
+                output.index.ranks[0].allocations.push(wire::Allocation {
+                    name: zero_alloc.name.clone(),
+                    nbytes: zero_alloc.nbytes,
+                    alignment: zero_alloc.alignment,
+                    address: Some(zero_alloc.address),
+                    ..Default::default()
+                });
+                Ok((request, output))
+            };
+            let (staged_req, mut staged_out) = prepare(staged_dir.path())?;
+            let expected = resolve_staged_weight_payload(&staged_req, &mut staged_out)?.unwrap();
+            let (live_req, mut live_out) = prepare(live_dir.path())?;
+            let live_allocs = live_out.allocations.clone();
+            let copies_before = downloader.copies;
+            let downloaded_before = downloader.downloaded;
+            let actual = resolve_weight_payload(
+                &live_req,
+                &live_allocs,
+                &mut live_out,
+                Some((&mut downloader, &live_allocs)),
+            )?
+            .unwrap();
+            downloader.drain()?;
+            assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(&expected)?);
+            assert!(actual.initial_state.spans.iter().all(|span| span.allocation != "zero-scratch"));
+            assert_eq!(actual.initial_state.nbytes, 64);
+            // Only the snapshot allocation (64B weight + 64B state, scanned + inserted) is read.
+            assert_eq!(downloader.downloaded - downloaded_before, 2 * snapshot_size as u64);
+            assert!(downloader.copies > copies_before);
+            Ok(())
+        })();
+        cuda.synchronize()?;
+        if zero_addr != 0 { cu!(&cuda, "cuMemFree_v2", (u64), zero_addr)?; }
+        if snapshot_addr != 0 { cu!(&cuda, "cuMemFree_v2", (u64), snapshot_addr)?; }
         cu!(&cuda, "cuCtxDestroy_v2", (Handle), context)?;
         cu!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle)?;
         result

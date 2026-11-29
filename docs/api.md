@@ -42,6 +42,7 @@ The additional `flare` object reports prepared and selected serving metadata:
 | `sampling_defaults` | Prepared seed, temperature, filters, and penalties used for omitted request fields |
 | `thinking_token_budget` | Operator default reasoning-token cap for conversational requests; null when unset |
 | `sampling_ranges` | Inclusive `{min, max}` bounds for distribution parameters; null fixes a parameter at its prepared default; seed is request-controlled |
+| `core_parameters` | Ordered per-request FP32 parameters declared by the model core; each entry contains `name`, `default`, and an optional inclusive `range` with `min` and `max` |
 | `max_images_per_prompt` | Context-derived upper bound on image count; image sizes, framing, text, output, and HTTP body size further constrain admission; zero for text-only cores |
 | `max_image_tokens_per_prompt` | Context-derived upper bound on image tokens across the entire conversation; text, framing, and output also occupy context; zero for text-only cores |
 | `image_feature_window_tokens` | Prepared feature storage per active image request; chunked prefill reuses this storage across windows, so it does not limit total conversation image tokens |
@@ -349,7 +350,10 @@ GPU checkpoint retention exports `flare_checkpoint_captures_total{role}` with
 `anchor`, `message`, and `endpoint` roles, and
 `flare_checkpoint_skips_total{reason}` with `unknown_cost`, `work_budget`, and
 `storage` reasons. Skip counters count selection or capture rejections, not failed
-requests. `flare_checkpoint_extra_work_nanoseconds_total` sums charged predicted
+requests. The `storage` reason includes optional `Endpoint` captures declined
+when available storage cannot preserve running decode headroom or would evict
+more age-discounted protected leaf tokens than the capture's marginal token gain.
+`flare_checkpoint_extra_work_nanoseconds_total` sums charged predicted
 extra prefill and copy work; it is not a GPU timing measurement.
 `flare_checkpoint_anchor_reservations` reports unused anchor guards, excluding
 armed destinations and in-flight copies.
@@ -441,13 +445,19 @@ the same accumulated output for buffered responses and SSE. Tool arguments are
 JSON objects, bounded to 8 MiB. The model parsers buffer tool envelopes until
 they are complete, so argument events do not imply incremental generation of an
 unfinished call. Truncated tool envelopes are omitted and the response reports
-its output limit; recognized but incomplete calls at natural completion are errors.
+its output limit. At natural completion, tagged tool parsers accept a non-strict
+call whose inner arguments are structurally complete and self-delimited when
+only its closing wrapper tag is omitted; undecided openers, bare headers
+without a closing argument delimiter, unclosed arguments, trailing text, and
+unclosed strict calls remain errors.
 
 DeepSeek reasoning and both DSML tool syntaxes use the pinned official
 `deepseek-recipe` state machine. Helios adapts its actions into the same neutral
 events, validates nonempty tool names and JSON objects with nonempty, unique
 argument names, and publishes each call when its arguments complete. A parameter
-marked `string="false"` keeps its JSON type if its text decodes as one value
+tag that closes before its string attribute is discarded, so the following
+well-formed parameter is parsed normally. A parameter marked `string="false"`
+keeps its JSON type if its text decodes as one value
 inside the argument object. If decoding fails, Helios retains the original
 text as a JSON string. This includes valid JSON exceeding 126 levels of array
 or object nesting within the parameter. The combined size of the UTF-8 tool
@@ -504,6 +514,18 @@ Gemma 4's `<|tool_call>` opener and MiniMax's namespace-prefixed opener always
 start a call; they do not take part in this check. DeepSeek
 DSML and XTML are parsed by their own parsers rather than this path.
 A missing `</parameter>` is closed by the next parameter or function boundary.
+When a non-strict tagged call omits its closing wrapper tag at natural
+completion, each dialect accepts it only when its argument body is
+self-delimited with no trailing non-whitespace: GLM requires at least one closed
+`<arg_key>...</arg_key><arg_value>...</arg_value>` pair without `</tool_call>`,
+function-tag parsers require at least one closed `<parameter=...>...</parameter>`
+without `</function>` (also accepted when closed by `</tool_call>`), Gemma 4
+requires a balanced `{...}` argument object without `<tool_call|>`, and MiniMax
+XML requires at least one closed parameter element without `</invoke>` (also
+accepted when closed by `</tool_call>`). Bare headers without a closing argument
+delimiter, undecided openers, unclosed arguments, strict calls missing their
+wire closer, and calls cut off by output limits or stop sequences are never
+recovered.
 Parameter schemas guide
 best-effort type conversion; non-strict schemas do not reject invalid values.
 Qwen removes one leading and one trailing wrapping newline from parameter values;
@@ -725,6 +747,24 @@ Malformed types return HTTP 400; `top_k` must be an integer. `seed` is
 request-controlled and uses its prepared default when omitted. Sampling defaults
 and ranges come from the model author's recommendations declared in the recipe,
 except for DeepSeek V4.1's repetition-penalty range based on measured use.
+
+Every generation protocol accepts an optional top-level `core_parameters` JSON
+object whose keys name FP32 parameters declared by the loaded model core
+(and advertised under `flare.core_parameters` in `/v1/models`). Omitting
+`core_parameters` or setting it to `null` uses prepared defaults for all
+declared parameters. Non-object values, empty or undeclared names, booleans,
+non-numeric values, non-finite numbers, values whose magnitude exceeds
+`f32::MAX`, and nonzero values that underflow to FP32 zero return HTTP 400.
+
+An omitted declared parameter uses its prepared default. A declaration with an
+inclusive `range` clamps finite FP32 request values to `[min, max]`; a
+declaration without a range accepts any finite FP32 value. Resolution
+canonicalizes `-0.0` to `+0.0`. Declared core parameters are bound
+independently of the six-column sampling layout. Prefix-cache identity hashes
+every declared effective parameter in declaration order (length-prefixed name
+and canonical FP32 bits) into the prefix root, so requests with different
+resolved values cannot share checkpoints. For cores without declared core
+parameters, the prefix root hashes only the domain tag and core identity.
 
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values

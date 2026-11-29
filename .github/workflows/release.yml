@@ -47,26 +47,38 @@ jobs:
             arch: arm64
             target: aarch64-unknown-linux-gnu
             build-packages: libibverbs-dev
-            runtime-packages: libibverbs1 ibverbs-providers
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       ARCHIVE: flare-linux-${{ matrix.arch }}.tgz
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake nasm pkg-config protobuf-compiler ${{ matrix.build-packages }}
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-docs
-          rustup default "$RUST_TOOLCHAIN"
       - name: Set the release version
         run: python3 scripts/set_release_version.py "$VERSION"
-      - name: Build the CLI
-        run: cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare
-      - name: Package the CLI and license notices
-        run: python3 packaging/archive.py --binary flare-cli/target/release/flare --target ${{ matrix.target }} --output "$ARCHIVE"
-      - name: Check the archive in a clean Ubuntu 24.04 container
+      - name: Build and package the CLI in Ubuntu 22.04 (glibc 2.35)
+        run: |
+          docker run --rm --volume "$PWD:/src" --workdir /src \
+            --env RUST_TOOLCHAIN \
+            --env TARGET="${{ matrix.target }}" \
+            --env ARCHIVE \
+            --env BUILD_PACKAGES="${{ matrix.build-packages }}" \
+            --env HOST_UID="$(id -u)" \
+            --env HOST_GID="$(id -g)" \
+            ubuntu:22.04 bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential ca-certificates cmake curl git nasm pkg-config \
+                protobuf-compiler python3 $BUILD_PACKAGES
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+                --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component rust-docs
+              export PATH="$HOME/.cargo/bin:$PATH"
+              export CARGO_TARGET_DIR=/tmp/target
+              cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare
+              python3 packaging/archive.py --binary /tmp/target/release/flare \
+                --target "$TARGET" --output "$ARCHIVE"
+              chown "$HOST_UID:$HOST_GID" "$ARCHIVE"'
+      - name: Verify ELF dependencies and check the archive in clean Ubuntu 22.04 and 24.04 containers
         run: |
           mkdir check
           tar -xzf "$ARCHIVE" -C check
@@ -77,22 +89,36 @@ jobs:
               exit 1
             fi
           done
-          # The container has only Ubuntu 24.04's libraries, so libraries
-          # installed on the runner cannot satisfy the executable.
-          docker run --rm --volume "$PWD/check/flare:/opt/flare:ro" \
-            --env VERSION --env RUNTIME_PACKAGES="${{ matrix.runtime-packages }}" ubuntu:24.04 bash -euc '
-              if [[ -n "$RUNTIME_PACKAGES" ]]; then
-                apt-get update
-                apt-get install -y --no-install-recommends $RUNTIME_PACKAGES
-              fi
-              reported=$(/opt/flare/flare --version)
-              if [[ "$reported" != "flare $VERSION" ]]; then
-                echo "::error::flare --version printed \"$reported\"; expected \"flare $VERSION\"."
-                exit 1
-              fi
-              for command in run agent orbit; do
-                /opt/flare/flare "$command" --help > /dev/null
-              done'
+          if readelf -d check/flare/flare | grep -F "libibverbs.so"; then
+            echo "::error::flare must not hard-link libibverbs.so in DT_NEEDED."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "--version-info", "check/flare/flare"], text=True)
+          too_new = sorted({
+              m.group(0)
+              for m in re.finditer(r"GLIBC_(\d+)\.(\d+)", out)
+              if (int(m.group(1)), int(m.group(2))) > (2, 35)
+          })
+          if too_new:
+              print(f"::error::flare requires glibc newer than 2.35: {', '.join(too_new)}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          # Both containers hold only base image libraries (no libibverbs1), proving
+          # glibc <= 2.35 compatibility (including JetPack 6) and lazy libibverbs loading.
+          for image in ubuntu:22.04 ubuntu:24.04; do
+            docker run --rm --volume "$PWD/check/flare:/opt/flare:ro" \
+              --env VERSION "$image" bash -euc '
+                reported=$(/opt/flare/flare --version)
+                if [[ "$reported" != "flare $VERSION" ]]; then
+                  echo "::error::flare --version printed \"$reported\"; expected \"flare $VERSION\"."
+                  exit 1
+                fi
+                for command in run agent orbit; do
+                  /opt/flare/flare "$command" --help > /dev/null
+                done'
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: flare-linux-${{ matrix.arch }}

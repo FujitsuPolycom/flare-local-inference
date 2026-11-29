@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, path::Path, thread};
+use std::{collections::HashSet, thread};
 
 pub struct NativeModel {
     pub(super) ranks: Vec<NativeResources>,
@@ -311,7 +311,6 @@ impl NativeModel {
                 (descriptor, None, Some(cores), FilesRef::Payload(source))
             }
         };
-        let root = files.path();
         // A multi-host core holds every rank; each host keeps only the bundle it serves, so
         // it never maps another rank's storage.
         let cluster = match (descriptor.cluster.take(), options.cluster_rank) {
@@ -742,9 +741,22 @@ impl NativeModel {
                 !engram.is_empty(),
                 model.ranks.iter().any(|rank| rank.integrated),
             );
+            let embedding_table_prefetch = options.embedding_prefetch(embedding_table_cache_bytes);
+            let prefetch_queue_bytes = if embedding_table_prefetch {
+                engram.iter().try_fold(0u64, |total, (index, _)| {
+                    total
+                        .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                        .ok_or_else(|| {
+                            invalid("embedding prefetch queue exceeds the memory budget")
+                        })
+                })?
+            } else {
+                0
+            };
             let embedding_host_bytes = resident_bytes
                 .checked_add(staging_bytes)
                 .and_then(|bytes| bytes.checked_add(embedding_table_cache_bytes))
+                .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
                 .ok_or_else(|| {
                     invalid("embedding tables, staging, and row cache exceed the memory budget")
                 })?;
@@ -836,6 +848,10 @@ impl NativeModel {
                         }
                     }
                 }
+                let has_prefetch_mailbox = engram
+                    .iter()
+                    .flat_map(|(index, _)| &index.tables)
+                    .any(|table| table.prefetch.is_some());
                 let mut bindings = Vec::new();
                 for ((index, ranks), tokens) in engram.into_iter().zip(engram_tokens) {
                     let first = ranks[0];
@@ -850,6 +866,7 @@ impl NativeModel {
                         group_budget,
                         options.embedding_workers(),
                         embedding_table_resident_scales,
+                        embedding_table_prefetch,
                     )?;
                     for (delivery_rank, local) in ranks.into_iter().enumerate() {
                         bindings.push((local, shared.clone(), delivery_rank));
@@ -873,17 +890,22 @@ impl NativeModel {
                     .filter(|(_, rank)| *rank == 0)
                     .map(|(shared, _)| shared.cache_bytes())
                     .sum();
+                let prefetch_note = if embedding_table_prefetch && has_prefetch_mailbox {
+                    " · lookahead prefetch"
+                } else {
+                    ""
+                };
                 phase.finish(if cache_bytes == 0 {
                     label.to_owned()
                 } else {
                     format!(
-                        "{label} · {:.0} MiB row cache",
+                        "{label} · {:.0} MiB row cache{prefetch_note}",
                         cache_bytes as f64 / (1u64 << 20) as f64
                     )
                 });
             }
             Files::release_page_cache(&files);
-            model.allocate_caches(
+            let planned_offload_host = model.allocate_caches(
                 &mut cores,
                 progress,
                 active,
@@ -892,7 +914,7 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
-            model.prepare_offload(root, options, progress, active)?;
+            model.prepare_offload(options, progress, active, planned_offload_host)?;
         }
         Ok(model)
     }
@@ -901,10 +923,10 @@ impl NativeModel {
     /// pools, and scan its record directory.
     unsafe fn prepare_offload(
         &mut self,
-        root: &Path,
         options: &LoadOptions,
         progress: &StartupProgress,
         max_active: usize,
+        planned_host_budget: Option<u64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
@@ -940,15 +962,19 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let prepared = crate::offload::prepare_with_inputs(
+        let integrated = self.ranks.iter().any(|rank| rank.integrated);
+        let prepared = crate::offload::prepare_with_inputs_budget(
             &options.prefix_cache,
-            root,
             identity,
             geometry,
             contexts,
-            max_active,
-            staging,
-            shard,
+            crate::offload::PrepareInputs {
+                max_active,
+                input_staging: staging,
+                shard,
+                integrated,
+            },
+            planned_host_budget,
         )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())
@@ -1293,9 +1319,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model
-                    .prepare_offload(Path::new("unopened-core"), &options, &progress, 1)
-                    .unwrap();
+                model.prepare_offload(&options, &progress, 1, None).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -1306,9 +1330,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let error =
-            unsafe { model.prepare_offload(Path::new("unopened-core"), &options, &progress, 1) }
-                .unwrap_err();
+        let error = unsafe { model.prepare_offload(&options, &progress, 1, None) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 

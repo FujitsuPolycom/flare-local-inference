@@ -360,6 +360,107 @@ mod tests {
     }
 
     #[test]
+    fn unclosed_glm_tool_call_at_eos_preserves_content_logprobs_and_reasoning_tokens() {
+        use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+        let pieces = [
+            "plan",
+            "</think>",
+            "Answer.",
+            "<tool_call>",
+            "run",
+            "<arg_key>",
+            "text",
+            "</arg_key>",
+            "<arg_value>",
+            "ok",
+            "</arg_value>",
+        ];
+        let frontend = Arc::new(crate::server::output::tests::frontend(&pieces));
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+        });
+        let cfg = OutputConfig {
+            syntax,
+            control_tokens: vec![(1, "</think>".into())],
+            content: Tags {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: vec![json!({"type":"function","function":{
+                    "name":"run","parameters":{"type":"object","properties":{"text":{"type":"string"}}}
+                }})],
+            },
+        };
+        for (worker, streaming) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(cfg.clone()));
+            decoder.track_logprobs(&frontend, true);
+            let mut encoder = encoder(Protocol::Responses, frontend.clone(), streaming);
+            let mut streamed = Vec::new();
+            let mut stops =
+                crate::server::stops::TextStops::new(&frontend, vec!["UNMATCHED".into()]).unwrap();
+            stops.track(&frontend);
+            for token in 0..pieces.len() as u32 {
+                let events = if worker {
+                    let (p, matched) = stops.push_logprob(token, value(token), false).unwrap();
+                    assert!(!matched);
+                    decoder.push_protocol(p).unwrap()
+                } else {
+                    decoder.push_logprob(value(token)).unwrap()
+                };
+                for frame in encoder.apply(0, events).unwrap() {
+                    if frame.data["type"] == "response.output_text.delta" {
+                        streamed.extend(frame.data["logprobs"].as_array().unwrap().iter().cloned());
+                    }
+                }
+            }
+            if worker {
+                let (p, _) = stops.finish(None).unwrap();
+                encoder
+                    .apply(0, decoder.push_protocol(p).unwrap())
+                    .unwrap();
+            }
+            let tail = decoder.finish(Termination::Eos).unwrap();
+            encoder.apply(0, tail).unwrap();
+            encoder.report_reasoning_tokens(0, decoder.reasoning_tokens());
+            encoder
+                .finish(0, Termination::Eos, pieces.len() as u32, 0, None)
+                .unwrap();
+            let response = encoder.response();
+            assert_eq!(response["status"], "completed");
+            assert_eq!(response["output"][0]["content"][0]["text"], "plan");
+            let part = &response["output"][1]["content"][0];
+            assert_eq!(part["text"], "Answer.");
+            let tokens: Vec<_> = part["logprobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["token"].clone())
+                .collect();
+            assert_eq!(tokens, ["token_id:2"], "worker {worker} streaming {streaming}");
+            assert_eq!(response["output"][2]["type"], "function_call");
+            assert_eq!(response["output"][2]["name"], "run");
+            assert_eq!(response["output"][2]["arguments"], r#"{"text":"ok"}"#);
+            assert_eq!(
+                response["usage"]["output_tokens_details"]["reasoning_tokens"],
+                1,
+                "worker {worker} streaming {streaming}"
+            );
+            if streaming {
+                assert_eq!(json!(streamed), part["logprobs"]);
+            }
+        }
+    }
+
+    #[test]
     fn streamed_token_suffix_at_finish_reuses_its_previously_delivered_entry() {
         for (reasoning, token_text) in [(true, "tail\n"), (false, "tail<")] {
             for worker in [false, true] {

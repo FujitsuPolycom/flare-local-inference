@@ -2312,5 +2312,353 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
             "{} truncated call reached the response",
             case.name
         );
+
+        // Strict calls missing only their outer closing tag still fail at EOS.
+        if let Some(unclosed_strict) = match case.kind {
+            ToolParserKind::QwenCoder => Some("<function=lookup><parameter=q>ok</parameter>"),
+            ToolParserKind::GlmArgumentTags => {
+                Some("<tool_call>lookup<arg_key>q</arg_key><arg_value>ok</arg_value>")
+            }
+            _ => None,
+        } {
+            let mut parser = make_parser();
+            let mut encoder = make_encoder();
+            let _ = encoder.start();
+            assert_eq!(
+                stream_wire(
+                    &mut parser,
+                    &mut encoder,
+                    unclosed_strict,
+                    &controls,
+                    case.name
+                )
+                .unwrap(),
+                0,
+                "{} unclosed strict call streamed early",
+                case.name
+            );
+            assert!(
+                parser.finish(Termination::Eos).is_err(),
+                "{} unclosed strict call unexpectedly succeeded at EOS",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{Input as OutputInput, OutputConfig, OutputPipeline, tagged},
+    };
+
+    struct Case {
+        name: &'static str,
+        kind: ToolParserKind,
+        wrapping_newlines: u32,
+        declared_unclosed: &'static str,
+        undeclared_unclosed: &'static str,
+        two_calls_second_unclosed: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "glm",
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.<tool_call>lookup<arg_key>query</arg_key><arg_value>café</arg_value>",
+            undeclared_unclosed: "<tool_call>missing__lookup<arg_key>query</arg_key><arg_value>café</arg_value>",
+            two_calls_second_unclosed: "<tool_call>lookup<arg_key>query</arg_key><arg_value>first</arg_value></tool_call><tool_call>lookup<arg_key>query</arg_key><arg_value>second</arg_value>",
+        },
+        Case {
+            name: "qwen",
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 1,
+            declared_unclosed: "Answer.\n\n<tool_call>\n<function=lookup>\n<parameter=query>\ncafé\n</parameter>\n",
+            undeclared_unclosed: "<tool_call>\n<function=missing__lookup>\n<parameter=query>\ncafé\n</parameter>\n",
+            two_calls_second_unclosed: "<tool_call><function=lookup><parameter=query>first</parameter></function></tool_call><tool_call><function=lookup><parameter=query>second</parameter>",
+        },
+        Case {
+            name: "mimo",
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.<tool_call><function=lookup><parameter=query>café</parameter>",
+            undeclared_unclosed: "<tool_call><function=missing__lookup><parameter=query>café</parameter>",
+            two_calls_second_unclosed: "<tool_call><function=lookup><parameter=query>first</parameter></function></tool_call><tool_call><function=lookup><parameter=query>second</parameter>",
+        },
+        Case {
+            name: "gemma",
+            kind: ToolParserKind::GemmaCall,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.<|tool_call>call:lookup{query:<|\"|>café<|\"|>}",
+            undeclared_unclosed: "<|tool_call>call:missing__lookup{query:<|\"|>café<|\"|>}",
+            two_calls_second_unclosed: "<|tool_call>call:lookup{query:<|\"|>first<|\"|>}<tool_call|><|tool_call>call:lookup{query:<|\"|>second<|\"|>}",
+        },
+        Case {
+            name: "minimax",
+            kind: ToolParserKind::MiniMaxXml,
+            wrapping_newlines: 0,
+            declared_unclosed: "Answer.]<]minimax[>[<tool_call>]<]minimax[>[<invoke name='lookup'>]<]minimax[>[<query>café]<]minimax[>[</query>",
+            undeclared_unclosed: "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name='missing__lookup'>]<]minimax[>[<query>café]<]minimax[>[</query>",
+            two_calls_second_unclosed: "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name='lookup'>]<]minimax[>[<query>first]<]minimax[>[</query>]<]minimax[>[</invoke>]<]minimax[>[<invoke name='lookup'>]<]minimax[>[<query>second]<]minimax[>[</query>",
+        },
+    ];
+    let declared_tool = json!({"type":"function","function":{
+        "name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}
+    }});
+
+    for case in cases {
+        let make_parser = || {
+            let mut syntax = crate::model::testing::metadata().frontend;
+            syntax.reasoning = None;
+            syntax.tools = Some(ToolParser {
+                kind: case.kind,
+                wrapping_newlines: case.wrapping_newlines,
+                tag_separator: String::new(),
+            });
+            OutputPipeline::new(OutputConfig {
+                syntax,
+                control_tokens: vec![],
+                content: tagged::OutputConfig {
+                    structured: false,
+                    start: tagged::OutputStart::Content,
+                    tools: vec![declared_tool.clone()],
+                },
+            })
+        };
+
+        for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+            // 1. Auto mode with declared unclosed call at EOS (char-by-char streaming).
+            let mut parser = make_parser();
+            let mut enc = encoder(protocol);
+            let mut frames = enc.start();
+            for (at, ch) in case.declared_unclosed.char_indices() {
+                let parsed = parser
+                    .push(OutputInput::Text(&case.declared_unclosed[at..at + ch.len_utf8()]))
+                    .unwrap();
+                frames.extend(enc.apply(0, parsed).unwrap());
+            }
+            let tail = parser.finish(Termination::Eos).unwrap();
+            frames.extend(enc.apply(0, tail).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            let response = enc.response();
+            let expected = json!({"query":"café"});
+            match protocol {
+                Protocol::Chat => {
+                    assert_eq!(response["choices"][0]["finish_reason"], "tool_calls", "{}", case.name);
+                    assert_eq!(response["choices"][0]["message"]["content"], "Answer.", "{}", case.name);
+                    let call = &response["choices"][0]["message"]["tool_calls"][0];
+                    assert_eq!(call["function"]["name"], "lookup", "{}", case.name);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+                        expected
+                    );
+                    assert!(frames.last().unwrap().done);
+                }
+                Protocol::Messages => {
+                    assert_eq!(response["stop_reason"], "tool_use", "{}", case.name);
+                    assert_eq!(response["content"][0]["text"], "Answer.", "{}", case.name);
+                    assert_eq!(response["content"][1]["name"], "lookup", "{}", case.name);
+                    assert_eq!(response["content"][1]["input"], expected);
+                    assert_eq!(frames.last().unwrap().data["type"], "message_stop");
+                }
+                Protocol::Responses => {
+                    assert_eq!(response["status"], "completed", "{}", case.name);
+                    assert_eq!(response["output"][0]["content"][0]["text"], "Answer.", "{}", case.name);
+                    let call = &response["output"][1];
+                    assert_eq!(call["name"], "lookup", "{}", case.name);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
+                        expected
+                    );
+                    assert_eq!(frames.last().unwrap().data["type"], "response.completed");
+                }
+                _ => unreachable!(),
+            }
+            let streamed_arguments: String = frames
+                .iter()
+                .filter_map(|frame| match protocol {
+                    Protocol::Chat => frame.data["choices"][0]["delta"]["tool_calls"][0]
+                        ["function"]["arguments"]
+                        .as_str(),
+                    Protocol::Messages => frame.data["delta"]["partial_json"].as_str(),
+                    Protocol::Responses
+                        if frame.data["type"] == "response.function_call_arguments.delta" =>
+                    {
+                        frame.data["delta"].as_str()
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&streamed_arguments).unwrap(),
+                expected,
+                "{} {protocol:?}",
+                case.name
+            );
+
+            // 1b. Required tool_choice succeeds on declared unclosed EOS call.
+            let mut parser = make_parser();
+            let mut req_ok = encoder_with_choice(protocol, ToolChoice::Required);
+            let _ = req_ok.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            req_ok.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::Eos).unwrap();
+            req_ok.apply(0, ev2).unwrap();
+            req_ok.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            match protocol {
+                Protocol::Chat => assert_eq!(req_ok.response()["choices"][0]["finish_reason"], "tool_calls"),
+                Protocol::Messages => assert_eq!(req_ok.response()["stop_reason"], "tool_use"),
+                Protocol::Responses => assert_eq!(req_ok.response()["status"], "completed"),
+                _ => unreachable!(),
+            }
+
+            // 2. Named tool_choice omits answer text and succeeds on unclosed EOS call.
+            let mut parser = make_parser();
+            let mut named = encoder_with_choice(protocol, ToolChoice::Named("lookup".into()));
+            let _ = named.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            named.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::Eos).unwrap();
+            named.apply(0, ev2).unwrap();
+            named.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            let named_resp = named.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert!(named_resp["choices"][0]["message"]["content"].is_null(), "{}", case.name);
+                    assert_eq!(named_resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
+                }
+                Protocol::Messages => {
+                    assert_eq!(named_resp["content"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(named_resp["content"][0]["name"], "lookup");
+                }
+                Protocol::Responses => {
+                    assert_eq!(named_resp["output"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(named_resp["output"][0]["name"], "lookup");
+                }
+                _ => unreachable!(),
+            }
+
+            // 3. Auto accepts undeclared unclosed EOS call; Required and Named reject it.
+            let mut parser = make_parser();
+            let mut events = parser.push(OutputInput::Text(case.undeclared_unclosed)).unwrap();
+            events.extend(parser.finish(Termination::Eos).unwrap());
+            let mut auto_enc = encoder(protocol);
+            auto_enc.apply(0, events.clone()).unwrap();
+            auto_enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+            let mut required_enc = encoder_with_choice(protocol, ToolChoice::Required);
+            assert!(required_enc.apply(0, events.clone()).is_err(), "{} {protocol:?}", case.name);
+            let mut wrong_named = encoder_with_choice(protocol, ToolChoice::Named("lookup".into()));
+            assert!(wrong_named.apply(0, events).is_err(), "{} {protocol:?}", case.name);
+
+            // 4. parallel_tool_calls: false keeps call 1 and discards unclosed call 2 at EOS.
+            let mut parser = make_parser();
+            let mut single = Encoder::new(
+                protocol,
+                format!("single_{}", case.name),
+                "model".into(),
+                0,
+                1,
+                vec![PromptUsage::default()],
+                vec![inference::Tool {
+                    name: "lookup".into(),
+                    namespace: None,
+                    description: String::new(),
+                    parameters: json!({"type":"object","properties":{"query":{"type":"string"}}}),
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                }],
+                ToolChoice::Auto,
+                false,
+                false,
+                Value::Null,
+            );
+            let _ = single.start();
+            let ev1 = parser.push(OutputInput::Text(case.two_calls_second_unclosed)).unwrap();
+            single.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::Eos).unwrap();
+            single.apply(0, ev2).unwrap();
+            assert!(single.tool_limit_reached, "{} {protocol:?}", case.name);
+            single.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            let single_resp = single.response();
+            match protocol {
+                Protocol::Chat => {
+                    let calls = single_resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls.len(), 1, "{}", case.name);
+                    assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"first"}"#);
+                    assert_eq!(single_resp["choices"][0]["finish_reason"], "tool_calls");
+                }
+                Protocol::Messages => {
+                    assert_eq!(single_resp["content"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(single_resp["content"][0]["input"], json!({"query":"first"}));
+                    assert_eq!(single_resp["stop_reason"], "tool_use");
+                }
+                Protocol::Responses => {
+                    assert_eq!(single_resp["output"].as_array().unwrap().len(), 1, "{}", case.name);
+                    assert_eq!(single_resp["output"][0]["arguments"], r#"{"query":"first"}"#);
+                    assert_eq!(single_resp["status"], "completed");
+                }
+                _ => unreachable!(),
+            }
+
+            // 5. OutputLimit omits structurally complete unclosed call and reports limit finish reason.
+            let mut parser = make_parser();
+            let mut limited = encoder(protocol);
+            let _ = limited.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            limited.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::OutputLimit).unwrap();
+            assert!(ev2.is_empty(), "{}", case.name);
+            limited.apply(0, ev2).unwrap();
+            limited.finish(0, Termination::OutputLimit, 12, 0, None).unwrap();
+            let limited_resp = limited.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert_eq!(limited_resp["choices"][0]["finish_reason"], "length", "{}", case.name);
+                    assert!(limited_resp["choices"][0]["message"]["tool_calls"].is_null());
+                }
+                Protocol::Messages => {
+                    assert_eq!(limited_resp["stop_reason"], "max_tokens", "{}", case.name);
+                    assert_eq!(limited_resp["content"].as_array().unwrap().len(), 1);
+                }
+                Protocol::Responses => {
+                    assert_eq!(limited_resp["status"], "incomplete", "{}", case.name);
+                    assert_eq!(limited_resp["output"].as_array().unwrap().len(), 1);
+                }
+                _ => unreachable!(),
+            }
+
+            // 6. UserStop omits structurally complete unclosed call and reports stop reason.
+            let mut parser = make_parser();
+            let mut stopped = encoder(protocol);
+            let _ = stopped.start();
+            let ev1 = parser.push(OutputInput::Text(case.declared_unclosed)).unwrap();
+            stopped.apply(0, ev1).unwrap();
+            let ev2 = parser.finish(Termination::UserStop).unwrap();
+            assert!(ev2.is_empty(), "{}", case.name);
+            stopped.apply(0, ev2).unwrap();
+            stopped
+                .finish(0, Termination::UserStop, 12, 0, Some("STOP".into()))
+                .unwrap();
+            let stopped_resp = stopped.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert_eq!(stopped_resp["choices"][0]["finish_reason"], "stop", "{}", case.name);
+                    assert!(stopped_resp["choices"][0]["message"]["tool_calls"].is_null());
+                }
+                Protocol::Messages => {
+                    assert_eq!(stopped_resp["stop_reason"], "stop_sequence", "{}", case.name);
+                    assert_eq!(stopped_resp["stop_sequence"], "STOP");
+                    assert_eq!(stopped_resp["content"].as_array().unwrap().len(), 1);
+                }
+                Protocol::Responses => {
+                    assert_eq!(stopped_resp["status"], "completed", "{}", case.name);
+                    assert_eq!(stopped_resp["output"].as_array().unwrap().len(), 1);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }

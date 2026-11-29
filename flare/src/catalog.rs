@@ -558,13 +558,41 @@ mod tests {
                     assert_eq!(entry.build_target_match, Some(target == published));
                 }
             }
-            let refs = serde_json::from_value(json!({"branches": [
-                {"name": "ga102-tp1"}, {"name": "gb10-tp1"}, {"name": "gb202"}, {"name": "gb300-tp8"}
-            ]})).unwrap();
+            let refs = serde_json::from_value(json!({
+                "branches": flare_helios::core::naming::PLATFORMS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let suffix = ["", "-tp1", "-tp8"][i % 3];
+                        json!({"name": format!("{p}{suffix}")})
+                    })
+                    .collect::<Vec<_>>()
+            }))
+            .unwrap();
             let mut entry = CatalogEntry::default();
             let branches = apply_refs(&mut entry, refs, Some(target));
             assert_eq!(entry.build_target_match, Some(true));
             assert_eq!(branch_platform(select_revision(&branches, Some(target)).unwrap()), Some(target));
+        }
+        // Platforms whose names share a prefix (gb10 vs gb100/gb102/gb10b, gb202 vs gb203)
+        // must never match each other.
+        let branches = ["gb10", "gb100-tp1", "gb102-tp1", "gb10b-tp1", "gb202", "gb203-tp1"]
+            .map(String::from)
+            .into_iter()
+            .collect();
+        for (target, expected) in [
+            ("gb10", "gb10"),
+            ("gb100", "gb100-tp1"),
+            ("gb102", "gb102-tp1"),
+            ("gb10b", "gb10b-tp1"),
+            ("gb202", "gb202"),
+            ("gb203", "gb203-tp1"),
+        ] {
+            assert_eq!(
+                select_revision(&branches, Some(target)).map(String::as_str),
+                Some(expected)
+            );
+            assert_eq!(branch_platform(expected), Some(target));
         }
     }
     #[test]

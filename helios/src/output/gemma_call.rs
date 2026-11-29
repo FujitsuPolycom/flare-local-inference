@@ -105,13 +105,8 @@ fn value(text: &mut &str, schema: Option<&Value>, depth: usize) -> Result<Value>
 }
 
 pub struct GemmaCall;
-impl super::tagged::ToolDialect for GemmaCall {
-    const NAME: &'static str = "Gemma call";
-    const TRIM_NEWLINES: bool = false;
-    const OPEN: &'static str = "<|tool_call>";
-    const CLOSE: &'static str = "<tool_call|>";
-
-    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+impl GemmaCall {
+    fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Vec<(String, String)>> {
         let body = body.trim_start();
         let call = body
             .strip_prefix("call:")
@@ -125,16 +120,32 @@ impl super::tagged::ToolDialect for GemmaCall {
         if name.is_empty() {
             return Err("tool function name is empty".into());
         }
-        let schema = tools
+        let function = tools
             .iter()
             .filter_map(|tool| tool.get("function"))
-            .find(|function| function.get("name").and_then(Value::as_str) == Some(name))
-            .and_then(|function| function.get("parameters"));
+            .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
+        if eos && function.is_some_and(|f| f["strict"].as_bool() == Some(true)) {
+            return Err("incomplete strict Gemma call tool call".into());
+        }
+        let schema = function.and_then(|function| function.get("parameters"));
         let arguments = value(&mut rest, schema, 0)?;
         if !rest.trim().is_empty() {
             return Err("unexpected content after tool call arguments".into());
         }
         Ok(vec![(name.to_owned(), arguments.to_string())])
+    }
+}
+impl super::tagged::ToolDialect for GemmaCall {
+    const NAME: &'static str = "Gemma call";
+    const TRIM_NEWLINES: bool = false;
+    const OPEN: &'static str = "<|tool_call>";
+    const CLOSE: &'static str = "<tool_call|>";
+
+    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        Self::parse_body(body, tools, false)
+    }
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        Self::parse_body(body, tools, true)
     }
 }
 
@@ -202,5 +213,114 @@ mod tests {
         }
         let nested = format!("call:lookup{{a:{}{}}}", "[".repeat(130), "]".repeat(130));
         assert!(GemmaCall::parse(&nested, &[]).is_err());
+    }
+
+    #[test]
+    fn unclosed_gemma_calls_recover_balanced_braces_at_eos_and_reject_incomplete() {
+        use crate::output::{
+            Input, ModelOutput, Termination,
+            tagged::{OutputConfig, OutputStart, TaggedOutput},
+        };
+        use crate::server::output::Accumulator;
+
+        let tools = vec![json!({"function":{"name":"lookup","parameters":{"properties":{
+            "n":{"type":"integer"},"q":{"type":"string"}
+        }}}})];
+        for (text, expected_calls) in [
+            (
+                "<|tool_call>call:lookup{n:3,q:<|\"|>a,b<|\"|>}",
+                vec![("lookup", json!({"n":3,"q":"a,b"}))],
+            ),
+            (
+                "<|tool_call>call:lookup{}\n",
+                vec![("lookup", json!({}))],
+            ),
+            (
+                "<|tool_call>:lookup{n:1}",
+                vec![("lookup", json!({"n":1}))],
+            ),
+            (
+                "<|tool_call>call:lookup{n:1}<tool_call|><|tool_call>call:other{q:<|\"|>café<|\"|>}",
+                vec![
+                    ("lookup", json!({"n":1})),
+                    ("other", json!({"q":"café"})),
+                ],
+            ),
+        ] {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+                    structured: false,
+                    start: OutputStart::Content,
+                    tools: tools.clone(),
+                });
+                let mut output = Accumulator::new("gemma-eos".into());
+                for part in [&text[..split], &text[split..]] {
+                    output
+                        .apply(parser.push(Input::Text(part)).unwrap())
+                        .unwrap();
+                }
+                output
+                    .apply(parser.finish(Termination::Eos).unwrap())
+                    .unwrap();
+                output.finish().unwrap();
+                let calls = output.message()["tool_calls"].as_array().unwrap().clone();
+                assert_eq!(calls.len(), expected_calls.len(), "{text:?} split {split}");
+                for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                    assert_eq!(call["function"]["name"], *name, "{text:?} split {split}");
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(&args, expected_args, "{text:?} split {split}");
+                }
+            }
+        }
+        for invalid in [
+            "<|tool_call>",
+            "<|tool_call>call:lookup",
+            "<|tool_call>call:lookup{n:3",
+            "<|tool_call>call:lookup{q:<|\"|>open}",
+            "<|tool_call>call:lookup{n:3}<tool_call",
+            "<|tool_call>call:lookup{n:3}trailing",
+            "<|tool_call>call:lookup{n:1}<|tool_call>call:lookup{n:2}",
+        ] {
+            let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            });
+            parser.push(Input::Text(invalid)).unwrap();
+            assert!(parser.finish(Termination::Eos).is_err(), "{invalid:?}");
+        }
+        // Strict tool rejects omitted `<tool_call|>` at EOS.
+        let mut strict_parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({"function":{"name":"lookup","strict":true,"parameters":{
+                "type":"object","additionalProperties":false,"required":["n"],
+                "properties":{"n":{"type":"integer"}}
+            }}})],
+        });
+        strict_parser
+            .push(Input::Text("<|tool_call>call:lookup{n:3}"))
+            .unwrap();
+        assert!(strict_parser.finish(Termination::Eos).is_err());
+
+        // Non-EOS termination causes always omit unclosed calls.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            });
+            parser
+                .push(Input::Text("<|tool_call>call:lookup{n:3}"))
+                .unwrap();
+            assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
+        }
     }
 }

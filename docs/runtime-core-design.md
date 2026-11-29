@@ -7,8 +7,8 @@ interpreter. The [core format](core-format-design.md) defines a packed
 payload companions. The Flare model cache stores the directory form. Engine upgrades preserve previously supported models without re-export.
 Execution ABI labels do not gate loading; declared operations and layouts are validated. Preparation happens in Python with PyTorch, Transformers, and b12x. Serving requires the NVIDIA driver,
 the core, the Rust `flare` executable, and its system library dependencies:
-the C and C++ runtime libraries, plus libibverbs on aarch64 Linux builds, which
-enable RoCE. libjpeg-turbo is compiled from source through the `turbojpeg`
+the C and C++ runtime libraries, plus `libibverbs.so.1` loaded lazily at run
+time on aarch64 Linux builds only when serving multi-host RoCE cores. libjpeg-turbo is compiled from source through the `turbojpeg`
 crate's `cmake` feature; the x86-64 Linux executable has no dynamic
 libturbojpeg dependency. Python and preparation tools are not required.
 The [core design](core-design.md) defines the model contracts, scheduling,
@@ -329,6 +329,9 @@ A cache miss installs an immutable object without replacing existing entries.
 `--no-weights` requires exact cached weight payloads, including tuned weights;
 missing or corrupt required payloads fail publication. Executable and initial-state
 payloads may be installed during this export.
+Temporary uncompressed cubin and graph spans extracted during rank assembly skip
+standalone digests and per-file `fsync` calls because executable sealing
+compresses, hashes, and syncs each rank's archive before publication.
 
 Native stderr rows omit the Flare banner. Rank-zero capture reports storage
 clearing, graph inspection and serialization, module/global capture, storage scans,
@@ -395,12 +398,12 @@ rules:
   and `expert_scale_compression`) that must agree for both core combination and
   cached-weight reuse.
 - `PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT`: draft-model weight semantics
-  (`speculation.has_draft`, resolved `speculation.draft_body_quantization`,
-  `speculation.draft_head_quantization`, and
-  `speculation.markov_head_quantization`) that must agree for core combination
-  and for cached-weight reuse when the export prepares a draft model. With
-  `--reuse-weights --no-mtp`, the export omits draft-weight parameters and
-  reuses target views independently of cached draft settings.
+  (`speculation.has_draft`, `speculation.method`, resolved
+  `speculation.draft_body_quantization`, `speculation.draft_head_quantization`,
+  and `speculation.markov_head_quantization`) that must agree for core
+  combination and for cached-weight reuse when the export prepares a draft
+  model. With `--reuse-weights --no-mtp`, the export omits draft-weight
+  parameters and reuses target views independently of cached draft settings.
 
 Ignition resolves effective defaults and inheritance before export—including
 explicitly recording `online_mxfp8_scope` (`all` when omitted) and DFlash2's
@@ -669,8 +672,10 @@ sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and `CUDA_DISABLE_JIT=1`. The loader requi
 compiled cubins; missing native GPU code fails instead of compiling PTX.
 
 `LoadOptions` selects runtime concurrency, maximum actual MTP draft count, and
-adaptive or fixed prefix selection before CUDA initialization. Every required
-power-of-two request bucket has width-one execution. Wider programs fit the
+adaptive or fixed prefix selection before CUDA initialization. Helios enumerates
+available batch capacities directly from the loaded core's execution catalog
+within `1..=request_slots` (up to 64) and requires at least one width-one graph
+for each required execution kind rather than a hardcoded bucket list. Wider programs fit the
 prepared aggregate target envelope. A core must include its configured
 maximum prefill chunk; intermediate prefill capacities are optional.
 

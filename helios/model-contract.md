@@ -83,6 +83,7 @@ serving contract and replay path unchanged.
 | `cache` | Logical page tokens, attention-history storage, and page-table views |
 | `graphs` | Per-program operation, value bindings, persistent-state accesses, and resource dependencies |
 | `frontend` | Independent parser and image implementation identifiers plus their syntax and layout data |
+| `core_parameters` | Ordered per-request FP32 core parameters, each with a unique nonempty name, finite default, and optional inclusive range |
 
 Every enum has an unspecified zero value, which cannot select an implementation.
 Unknown identifiers, unsupported versions, and unknown semantic JSON fields are
@@ -97,20 +98,53 @@ registered transport destination and an enum-selected source:
 
 | Sources | Values supplied by shared packing |
 |---|---|
-| Request identity and lane geometry | Slot, generation, live-row count, query length, speculative prefix ceiling, sampling decision, and mixed prefill row |
-| Tokens and positions | Prompt tokens, scored-prefill target tokens, completed pending token, prompt positions, image feature/context indices, and image feature slot |
+| Request identity and lane geometry | Slot, generation, live-row count, query length, lookahead query length, speculative prefix ceiling, sampling decision, and mixed prefill row |
+| Tokens and positions | Prompt tokens, prompt lookahead tokens, scored-prefill target tokens, completed pending token, prompt positions, image feature/context indices, and image feature slot |
 | Cache bindings | Page tables, live state rows, restore source, snapshot destination, and consumed-token endpoints |
 | Admission sampling | Seed bits, sampling parameters, output limit, EOS IDs, full prompt histogram, and grammar mask |
 | Copied proposals | Candidate IDs, count, generation, consumed endpoint, and per-position grammar masks |
 | Constants | Declared integer values and inactive-row padding |
 | Image tensors | Named outputs of the selected image layout implementation |
+| Declared core parameters | One named FP32 value per request row on text forward graphs, bound independently of sampling storage |
 
 Indexing is explicit: scalar, submission row, active row, physical request row,
 or packed token. Active rows omit inactive tails; submission rows initialize
 padding across the request capacity. Packed-token indices follow each lane's
 actual token count. Integer offsets and padding are declared separately.
 Omitted transfers retain device bytes; scratch buffers need no host value source.
+
+`CORE_PARAMETER` (`ValueSource` 43) requires a nonempty `ValueBinding.parameter`
+matching one unique `ModelContract.core_parameters` declaration; every other
+value source leaves `ValueBinding.parameter` empty. Its destination is a
+contiguous width-one FP32 buffer covering at least the prepared request capacity
+with `SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW` indexing, zero value
+offset, zero padding, and an empty `tensor` field. `CORE_PARAMETER` bindings
+belong only to text forward graphs (`PREFILL`, `TERMINAL_PREFILL`,
+`SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`, and `MIXED`), not `VISION`,
+`INIT`, `RESTORE`, or `SNAPSHOT` graphs. Every selected text forward graph must
+bind every declared core parameter, and a core with declarations requires at
+least one selected text forward graph, ensuring every forward submission writes
+each active lane's resolved value rather than reading stale slot contents.
+Inactive rows of a `SUBMISSION_ROW` core-parameter binding receive `0.0`. Shared
+admission fills omitted names from declared defaults, clamps finite FP32 request
+values to declared inclusive ranges, accepts any finite FP32 value when `range`
+is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names or
+out-of-range numeric encodings. The six-column `SAMPLING_PARAMETERS` layout
+remains unchanged.
+
 The execution transport owns frame index and submission sequence.
+
+Prefill-capable graphs (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`, `MIXED`)
+may optionally declare the paired advisory lookahead inputs
+`PROMPT_LOOKAHEAD_TOKEN` (`ValueSource` 41, `lookahead_token_ids`, `PACKED_TOKEN`,
+zero offset and zero padding) and `PROMPT_LOOKAHEAD_LENGTH` (`ValueSource` 42,
+`lookahead_query_lengths`, `Int32`, `SUBMISSION_ROW`, zero offset and zero
+padding). For each active prefill lane, shared packing supplies the remaining
+prompt tokens immediately following the current chunk within the lookahead token
+buffer's capacity (giving a single active prefill lane up to the full capacity
+and bounding each lane in a multi-lane prefill batch by its current chunk length
+and remaining budget). Lanes with no following chunk and non-prefill lanes in
+mixed steps receive zero length.
 
 `GraphContract.tuned_bindings` names persistent buffers populated by captured
 startup tuning graphs. Each binding declares the buffer and its producer graph
@@ -237,6 +271,14 @@ checkpoints own complete pages; partial-page payloads remain in continuation
 storage. Restore copies those payloads to private writable pages. Cancellation
 and preemption retain resources through their final GPU fence. Failed execution
 cannot publish a successful checkpoint.
+
+Prefix-history roots include every declared core parameter in declaration order,
+including zero values, encoded as length-prefixed name bytes and canonical FP32
+bits (`-0.0` canonicalized to `+0.0`). A core with no declared core parameters
+hashes only the domain tag and core identity into the prefix root. Admission
+plans retain the resolved parameter map through pool lookup retries, preemption,
+and readmission, and input packing verifies that every uploaded parameter bit
+pattern matches the admission plan's prefix-history value.
 
 ## Frontend implementations
 

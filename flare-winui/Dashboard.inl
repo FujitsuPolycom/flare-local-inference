@@ -24,7 +24,7 @@
         StackPanel info;info.Spacing(5);Grid::SetColumn(info,1);info.VerticalAlignment(VerticalAlignment::Center);
         if(model.recommended())info.Children().Append(recommendation_badge());
         auto name=label(model.name,15);name.MaxLines(2);name.FontWeight(Windows::UI::Text::FontWeights::SemiBold());info.Children().Append(name);
-        auto metadata=model.available()?(model.size_known?bytes(model.size)+L" · ":L"")+(model.flags&FLARE_MODEL_LOCAL?L"Downloaded":L"On this PC"):L"";
+        auto metadata=model.available()?(model.size_known?bytes(model.size)+L" · ":L"")+(model.previous()?L"Previous Version":model.flags&FLARE_MODEL_LOCAL?L"Downloaded":L"On this PC"):L"";
         if(!model.available()&&(model.metadata_known&FLARE_MODEL_REVISION_SIZE))metadata=bytes(model.revision_bytes)+L" repository files";
         if(!model.revision_updated_at.empty())metadata+=(metadata.empty()?L"":L" · ")+std::wstring(L"Hub updated ")+updated_text(model.revision_updated_at,true);
         if(!model.error.empty())metadata=L"Needs attention";
@@ -34,16 +34,20 @@
         Button use;use.Content(box_value(model.flags&FLARE_MODEL_ACTIVE?L"In use":model.available()?L"Run model":home_inventory_pending_?L"Checking…":L"Download"));use.Style(control<Button>(L"ChooseModelButton").Style());
         use.IsEnabled((model.available()?can_change_model_:!home_inventory_pending_)&&model.error.empty()&&!(model.flags&FLARE_MODEL_ACTIVE));
         Automation::AutomationProperties::SetName(use,(model.available()?L"Run ":L"Download ")+model.name);if(!action_id.empty())Automation::AutomationProperties::SetAutomationId(use,action_id);
-        use.Click([this,model](auto const&,auto const&){if(model.available())activate(model.id,model.name);else download_repository(model.source);});actions.Children().Append(use);row.Children().Append(actions);
+        use.Click([this,model](auto const&,auto const&){if(model.available())activate(model.id,model.name);else download_repository(model.source);});actions.Children().Append(use);
+        if (!model.update_commit.empty()) actions.Children().Append(model_update_button(model));
+        row.Children().Append(actions);
         StackPanel body;body.Children().Append(row);auto result=card(body);if(!model.error.empty())ToolTipService::SetToolTip(result,box_value(model.error));return result;
     }
     void render_home_models() {
         if(!root_)return;
         std::vector<ModelItem const*> local,recommended;
         auto fingerprint=std::to_wstring(can_change_model_)+L"/"+std::to_wstring(current_operation_)+L"/"+std::to_wstring(session_state_)+L"/"+std::to_wstring(home_inventory_pending_)+L"/"+std::to_wstring(card_padding_);
-        for(auto const& model:models_)if((model.available()&&!model.catalog())||(model.catalog()&&model.recommended())){
-            if(model.catalog())recommended.push_back(&model);else local.push_back(&model);
-            for(auto const& field:{std::wstring(to_hstring(model.id)),model.name,model.source,model.error,model.revision_updated_at})fingerprint+=std::to_wstring(field.size())+L":"+field;
+        for (auto const& model : models_) {
+            if (model.catalog() && model.recommended()) recommended.push_back(&model);
+            else if (!model.catalog() && (model.flags & (FLARE_MODEL_HOME | FLARE_MODEL_EXTERNAL))) local.push_back(&model);
+            else continue;
+            for(auto const& field:{std::wstring(to_hstring(model.id)),model.name,model.source,model.error,model.revision_updated_at,std::wstring(to_hstring(model.update_commit)),model.update_updated_at})fingerprint+=std::to_wstring(field.size())+L":"+field;
             fingerprint+=L"/"+std::to_wstring(model.flags)+L"/"+std::to_wstring(model.size)+L"/"+std::to_wstring(model.size_known);
             fingerprint+=L"/"+std::to_wstring(model.metadata_known)+L"/"+std::to_wstring(model.revision_bytes);
         }
@@ -96,14 +100,14 @@
     void render_status(flare_status const& value) {
         session_state_=value.state;current_operation_=value.current_operation;active_requests_=value.active_requests;waiting_requests_=value.waiting_requests;
         active_name_=wide(value.active_model);model_directory_=wide(value.model_directory);endpoint_=wide(value.endpoint);
-        can_change_model_=!value.busy&&(value.state==FLARE_IDLE||value.state==FLARE_READY||value.state==FLARE_FAILED);
+        can_change_model_=!launch_check_&&!value.busy&&(value.state==FLARE_IDLE||value.state==FLARE_READY||value.state==FLARE_FAILED);
         control<Button>(L"ChooseModelButton").IsEnabled(can_change_model_);
         bool transition=value.state==FLARE_LOADING||value.state==FLARE_DRAINING||value.state==FLARE_REVIEW_REQUIRED;
         text(L"ActiveModel",value.state==FLARE_IDLE?L"Run a model":transition&&!pending_model_name_.empty()?pending_model_name_:!active_name_.empty()?active_name_:!pending_model_name_.empty()?pending_model_name_:L"Run a model");
         bool ready=value.state==FLARE_READY&&value.accepting;
         text(L"Readiness",ready?(value.active_requests?L"● Running":L"● Ready"):value.state==FLARE_IDLE?L"No model loaded":state_name(value.state));
         control<TextBlock>(L"Readiness").Foreground(theme_resources_.Lookup(box_value(ready?L"PositiveBrush":L"SecondaryTextBrush")).as<Microsoft::UI::Xaml::Media::Brush>());
-        control<Button>(L"ChooseModelButton").Content(box_value(value.state==FLARE_READY?L"Switch model":L"Run a model"));
+        control<Button>(L"ChooseModelButton").Content(box_value(launch_check_?L"Checking for updates…":value.state==FLARE_READY?L"Switch model":L"Run a model"));
         control<Button>(L"StopButton").IsEnabled(value.state==FLARE_READY||value.state==FLARE_LOADING);
         text(L"ModelDirectory",model_directory_);text(L"DownloadsDirectory",model_directory_);
         text(L"Endpoint",endpoint_.empty()?L"":endpoint_+L"/v1");

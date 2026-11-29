@@ -46,6 +46,9 @@ impl super::tagged::ToolDialect for PlainText {
     fn parse(_: &str, _: &[serde_json::Value]) -> Result<Vec<(String, String)>> {
         Err("tool parsing is not configured".into())
     }
+    fn parse_eos(_: &str, _: &[serde_json::Value]) -> Result<Vec<(String, String)>> {
+        Err("tool parsing is not configured".into())
+    }
 }
 
 macro_rules! dispatch {
@@ -383,6 +386,9 @@ mod tests {
 
     #[test]
     fn absent_parsers_preserve_plain_and_structured_content() {
+        use super::super::tagged::ToolDialect;
+        assert!(PlainText::parse("body", &[]).is_err());
+        assert!(PlainText::parse_eos("body", &[]).is_err());
         for structured in [false, true] {
             let text = "{\"literal\":\"<think>content</think><tool_call>\"}";
             assert_eq!(
@@ -1362,6 +1368,111 @@ mod tests {
                     "{pieces:?} feed {feed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn token_gated_reasoning_delimiters_preserve_unclosed_eos_tool_calls() {
+        use crate::output::tagged::OutputStart;
+        let glm = contract(include_str!("../../tests/support/contracts/glm53.json"));
+        let tools = [json!({"type":"function","function":{
+            "name":"run","parameters":{"type":"object","properties":{"text":{"type":"string"}}}
+        }})];
+        let close = (true, "</think>");
+        let text = |s| (false, s);
+
+        // Token-gated `</think>` (including a duplicate close delimiter) followed by an
+        // unclosed GLM call at EOS recovers the call across all delivery modes.
+        for (pieces, content) in [
+            (
+                &[
+                    text("Plan."),
+                    close,
+                    text("<tool_call>run<arg_key>text</arg_key><arg_value>ok</arg_value>"),
+                ][..],
+                "",
+            ),
+            (
+                &[
+                    text("Plan."),
+                    close,
+                    text("Note. "),
+                    close,
+                    text("<tool_call>run<arg_key>text</arg_key><arg_value>ok</arg_value>"),
+                ][..],
+                "Note. ",
+            ),
+        ] {
+            for feed in 0..3 {
+                let message = delimited(&glm, OutputStart::Reasoning, &tools, pieces, feed);
+                assert_eq!(message["reasoning_content"], "Plan.", "{pieces:?} feed {feed}");
+                assert_eq!(
+                    message["content"].as_str().unwrap_or_default(),
+                    content,
+                    "{pieces:?} feed {feed}"
+                );
+                let calls = message["tool_calls"].as_array().unwrap();
+                assert_eq!(calls.len(), 1, "{pieces:?} feed {feed}");
+                assert_eq!(calls[0]["function"]["name"], "run");
+                assert_eq!(calls[0]["function"]["arguments"], r#"{"text":"ok"}"#);
+            }
+        }
+
+        // Plain-text `</think>` (not the control token) keeps `<tool_call>...` inside reasoning.
+        for feed in 0..3 {
+            let message = delimited(
+                &glm,
+                OutputStart::Reasoning,
+                &tools,
+                &[text(
+                    "Plan.</think><tool_call>run<arg_key>text</arg_key><arg_value>ok</arg_value>",
+                )],
+                feed,
+            );
+            assert_eq!(
+                message["reasoning_content"],
+                "Plan.</think><tool_call>run<arg_key>text</arg_key><arg_value>ok</arg_value>",
+                "feed {feed}"
+            );
+            assert!(message.get("tool_calls").is_none(), "feed {feed}");
+        }
+
+        // Gemma 4 implicit reasoning end into an unclosed `<|tool_call>` at EOS.
+        let mut gemma = crate::model::testing::metadata().frontend;
+        gemma.tools = Some(ToolParser {
+            kind: ToolParserKind::GemmaCall,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+        });
+        gemma.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ChannelThought,
+            open: "<|channel>thought".into(),
+            close: "<channel|>".into(),
+            wrapping_newlines: 1,
+            terminal_markers: vec!["<|tool_call>".into()],
+        });
+        let gemma_control = [(2, "<channel|>".to_owned())];
+        let gemma_tools = [json!({"function":{"name":"lookup","parameters":{"properties":{
+            "n":{"type":"integer"}
+        }}}})];
+        for feed in 0..3 {
+            let message = delimited_by(
+                &gemma,
+                &gemma_control,
+                OutputStart::Reasoning,
+                &gemma_tools,
+                &[text("Quote <channel|> first."), text("<|tool_call>call:lookup{n:1}")],
+                feed,
+            );
+            assert_eq!(
+                message["reasoning_content"], "Quote <channel|> first.",
+                "feed {feed}"
+            );
+            assert_eq!(
+                message["tool_calls"][0]["function"]["arguments"],
+                r#"{"n":1}"#,
+                "feed {feed}"
+            );
         }
     }
 }

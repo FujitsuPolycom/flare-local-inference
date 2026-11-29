@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::{Command, ExecutionManifest, Fence, FrameCompletion, Peer, Result, VecDeque, invalid};
+use std::{fmt::Write as _, time::Duration};
+
+use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
 use crate::execution::GraphKind;
 
 pub(crate) trait PendingFrame {
@@ -93,11 +95,23 @@ pub(crate) fn ready_to_commit<P: PendingFrame>(frame: &P) -> bool {
     !frame.committed() && frame.ready().iter().all(|ready| *ready)
 }
 
-pub(super) fn dispatch_commit(peers: &[Peer], fence: Fence, graph: usize) -> Result<()> {
+pub(crate) fn dispatch_commit<P>(
+    peers: &mut [P],
+    mut send: impl FnMut(&mut P) -> Result<()>,
+) -> Result<()> {
     for peer in peers {
-        peer.send(Command::Commit(fence, graph))?;
+        send(peer)?;
     }
     Ok(())
+}
+
+pub(crate) fn commit_and_launch<P>(
+    peers: &mut [P],
+    send: impl FnMut(&mut P) -> Result<()>,
+    local_submit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    dispatch_commit(peers, send)?;
+    local_submit()
 }
 
 pub(crate) fn pop_completed_front<P: PendingFrame>(pending: &mut VecDeque<P>) -> Option<P> {
@@ -108,4 +122,64 @@ pub(crate) fn pop_completed_front<P: PendingFrame>(pending: &mut VecDeque<P>) ->
         return None;
     }
     pending.pop_front()
+}
+
+pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
+    frame: &P,
+    manifest: &ExecutionManifest,
+    elapsed: Duration,
+    pending_count: usize,
+) -> String {
+    let mut message = String::from("tensor-parallel graph completion deadline expired:");
+    match manifest.graphs.get(frame.graph()) {
+        Some(graph) => {
+            let _ = write!(
+                message,
+                " graph={} (index={}, kind={:?}, batch={}, tokens={}, packed={})",
+                graph.name,
+                frame.graph(),
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.packed_tokens(),
+            );
+        }
+        None => {
+            let _ = write!(message, " graph=<unknown> (index={})", frame.graph());
+        }
+    }
+    let mut ranks_done = Vec::new();
+    let mut ranks_pending = Vec::new();
+    for (rank, completion) in frame.completions().iter().enumerate() {
+        if completion.is_some() {
+            ranks_done.push(rank);
+        } else {
+            ranks_pending.push(rank);
+        }
+    }
+    let _ = write!(
+        message,
+        " fence={} grammar={} committed={} pending={} elapsed_ms={} ranks_done={ranks_done:?} ranks_pending={ranks_pending:?}",
+        frame.fence().0,
+        frame.grammar(),
+        frame.committed(),
+        pending_count,
+        elapsed.as_millis(),
+    );
+    if !frame.committed() && !frame.ready().is_empty() {
+        let mut peers_ready = Vec::new();
+        let mut peers_not_ready = Vec::new();
+        for (peer, ready) in frame.ready().iter().enumerate() {
+            if *ready {
+                peers_ready.push(peer + 1);
+            } else {
+                peers_not_ready.push(peer + 1);
+            }
+        }
+        let _ = write!(
+            message,
+            " peers_ready={peers_ready:?} peers_not_ready={peers_not_ready:?}",
+        );
+    }
+    message
 }

@@ -10,6 +10,7 @@
             auto modal=dialog(model.name);modal.PrimaryButtonText(model.flags&FLARE_MODEL_ACTIVE?L"":model.available()?L"Use model":L"Download");
             modal.DefaultButton(model.flags&FLARE_MODEL_ACTIVE?ContentDialogButton::Close:ContentDialogButton::Primary);
             modal.IsPrimaryButtonEnabled(model.error.empty()&&(!model.available()||can_change_model_));
+            if (!model.update_commit.empty() && model.error.empty()) modal.SecondaryButtonText(L"Update");
             detail_model_=model;detail_rows_=StackPanel();detail_rows_.Spacing(12);
             bool hub_only=model.catalog()&&!model.available();
             if(hub_only) {
@@ -32,6 +33,7 @@
             if(!hub_only)accepted(flare_app_inspect_model(app_,model.id.data(),model.id.size()));
             auto result=co_await modal.ShowAsync();modal_scope.release(); detail_open_=false;detail_dialog_=nullptr;detail_rows_=nullptr;render_model_cards();
             if(result==ContentDialogResult::Primary&&!closing_) {if(model.available())activate(model.id,model.name);else download_repository(model.source.empty()?model.name:model.source);}
+            if(result==ContentDialogResult::Secondary&&!closing_) update_model(model.id, model.update_commit);
         }catch(hresult_error const& error){detail_open_=false;show_error(std::wstring(error.message()));}
     }
     void update_detail(flare_snapshot const* snapshot,flare_status const& status) {
@@ -42,11 +44,17 @@
             return;
         }
         compatibilities_[detail_model_.id]=value.compatibility;
-        auto fingerprint=wide(value.metadata_status)+wide(value.path)+wide(value.source_revision)+wide(value.publisher)+wide(value.inspection_error)+wide(value.compatibility_reason)+std::to_wstring(value.known_fields)+std::to_wstring(value.compatibility);
+        auto model = std::find_if(models_.begin(), models_.end(), [&](auto const& entry) { return entry.id == detail_model_.id; });
+        auto installed_date = model == models_.end() ? detail_model_.installed_updated_at : model->installed_updated_at;
+        auto fingerprint=wide(value.metadata_status)+wide(value.path)+wide(value.source_revision)+wide(value.publisher)+wide(value.inspection_error)+wide(value.compatibility_reason)+std::to_wstring(value.known_fields)+std::to_wstring(value.compatibility)+installed_date;
         if(fingerprint==detail_fingerprint_)return;detail_fingerprint_=fingerprint;
         detail_rows_.Children().Clear();detail_rows_.Children().Append(label(detail_model_.description.empty()?L"Prepared Flare core":detail_model_.description,14,true));
         property(detail_rows_,L"Source",detail_model_.catalog()?detail_model_.source:L"On this PC");
-        if(!detail_model_.revision_updated_at.empty())property(detail_rows_,L"Hub last updated",updated_text(detail_model_.revision_updated_at)+L" · "+detail_model_.revision);
+        if (!installed_date.empty()) {
+            property(detail_rows_, L"Hub updated", updated_text(installed_date));
+        } else if (auto date = cache_added_date(detail_model_.version); !date.empty()) {
+            property(detail_rows_, L"Added", date);
+        }
         property(detail_rows_,L"Publisher",wide(value.publisher));
         property(detail_rows_,L"Core checks",wide(value.metadata_status));
         property(detail_rows_,L"Core size",detail_model_.size_known?bytes(detail_model_.size):L"Not reported");

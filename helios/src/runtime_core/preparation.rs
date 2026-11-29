@@ -214,6 +214,13 @@ pub fn from_legacy_rebuild_manifest(legacy: &wire::RebuildManifest) -> wire::Pre
 
         // Draft-model weight semantics.
         insert("speculation.has_draft", Scope::DraftWeight, param_bool(true));
+        if !speculation.method.is_empty() {
+            insert(
+                "speculation.method",
+                Scope::DraftWeight,
+                param_string(speculation.method.clone()),
+            );
+        }
         if let Some(quant) = legacy.effective_draft_body_quantization() {
             insert(
                 "speculation.draft_body_quantization",
@@ -590,6 +597,11 @@ mod tests {
             param_bool(true),
         ));
         modern.parameters.push(param(
+            "speculation.method",
+            wire::PreparationParameterScope::DraftWeight,
+            param_string("dflash2"),
+        ));
+        modern.parameters.push(param(
             "speculation.vocabulary_parallel_sampling",
             wire::PreparationParameterScope::Combine,
             param_bool(false),
@@ -598,5 +610,23 @@ mod tests {
         assert!(compatible_for_combine(Some(&projected), Some(&modern)));
         assert!(compatible_for_weight_reuse(&projected, &modern));
         assert!(compatible_for_weight_reuse(&modern, &projected));
+
+        // Different drafter methods must fail both combine and draft weight reuse,
+        // while target-only exports (--no-mtp) can still reuse target weights.
+        let mut mtp = modern.clone();
+        mtp.parameters
+            .iter_mut()
+            .find(|p| p.key == "speculation.method")
+            .unwrap()
+            .value = Some(param_string("mtp"));
+        validate_preparation_manifest(&mtp).unwrap();
+        assert!(!compatible_for_combine(Some(&modern), Some(&mtp)));
+        assert!(!compatible_for_weight_reuse(&modern, &mtp));
+        assert!(!compatible_for_combine(Some(&projected), Some(&mtp)));
+        assert!(!compatible_for_weight_reuse(&projected, &mtp));
+
+        let target_only = base_manifest();
+        assert!(compatible_for_weight_reuse(&modern, &target_only));
+        assert!(compatible_for_weight_reuse(&projected, &target_only));
     }
 }

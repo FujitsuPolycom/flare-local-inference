@@ -13,8 +13,11 @@ MODEL = Path(__file__).resolve().parent
 ROOT = MODEL.parent.parent
 TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
+DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
+DISPATCH_RING_SUITE = "execution::threaded::tests::"
 CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -54,26 +57,39 @@ def check_observations(output, directory, java, jar, module, prefix, width):
     for before, action, after in edges:
         if len(before) != width or len(action) != 3 or len(after) != width:
             raise ValueError(f"invalid {module} projection geometry")
+    cfg = (MODEL / f"{module}.cfg").read_text()
+    if "SPECIFICATION Spec" not in cfg:
+        raise RuntimeError(f"unexpected SPECIFICATION line in {module}.cfg")
+    observed_cfg = (
+        cfg.replace("SPECIFICATION Spec", "SPECIFICATION ObservedSpec", 1).rstrip()
+        + "\nINVARIANT Corresponds\n"
+    )
     for offset in range(0, len(edges), 2000):
         cases = ",\n".join(tla(edge) for edge in edges[offset:offset + 2000])
         (directory / "Observed.tla").write_text(
             "---------------- MODULE Observed ----------------\n"
-            f"EXTENDS {module}\nVARIABLE edgeIndex, observed\n"
+            f"EXTENDS {module}\nVARIABLE edgeIndex, observed, side\n"
             f"Edges == <<\n{cases}\n>>\n"
-            "ObservedInit == state = Initial /\\ edgeIndex = 1 /\\ observed = Edges[1]\n"
-            "ObservedNext == /\\ edgeIndex' = IF edgeIndex < Len(Edges)\n"
-            "                                  THEN edgeIndex + 1 ELSE edgeIndex\n"
-            "                /\\ observed' = Edges[edgeIndex']\n"
-            "                /\\ UNCHANGED state\n"
+            "ObservedInit == /\\ edgeIndex = 1\n"
+            "                /\\ observed = Edges[1]\n"
+            "                /\\ side = 0\n"
+            "                /\\ state = ObservedState(Edges[1][1])\n"
+            "ObservedNext == IF side = 0\n"
+            "                THEN /\\ side' = 1\n"
+            "                     /\\ edgeIndex' = edgeIndex\n"
+            "                     /\\ observed' = observed\n"
+            "                     /\\ state' = ObservedState(observed[3])\n"
+            "                ELSE IF edgeIndex < Len(Edges)\n"
+            "                     THEN /\\ side' = 0\n"
+            "                          /\\ edgeIndex' = edgeIndex + 1\n"
+            "                          /\\ observed' = Edges[edgeIndex + 1]\n"
+            "                          /\\ state' = ObservedState(Edges[edgeIndex + 1][1])\n"
+            "                     ELSE UNCHANGED <<state, edgeIndex, observed, side>>\n"
             "Corresponds == AllowedEdge(observed)\n"
-            "ObservedSpec == ObservedInit /\\ [][ObservedNext]_<<state, edgeIndex, observed>>\n"
+            "ObservedSpec == ObservedInit /\\ [][ObservedNext]_<<state, edgeIndex, observed, side>>\n"
             "=================================================\n"
         )
-        (directory / "Observed.cfg").write_text(
-            (MODEL / f"{module}.cfg").read_text().split("SPECIFICATION", 1)[0]
-            + "\n"
-            "SPECIFICATION ObservedSpec\nINVARIANT Corresponds\n"
-        )
+        (directory / "Observed.cfg").write_text(observed_cfg)
         run(tlc(java, jar, directory, "Observed"), cwd=directory)
     print(f"Checked {len(edges)} observed Rust transitions against {module}.tla", flush=True)
 
@@ -156,6 +172,11 @@ def main():
                      "scheduler::speculative_lifecycle_tests::packed_two_lane_completions_validate_atomically_for_bounded_geometry",
                      "scheduler::speculative_lifecycle_tests::terminal_noop_and_cancel_preserve_queued_speculative_storage",
                      "scheduler::cache_memory::tests::all_two_snapshot_alias_layouts_preserve_page_ownership_and_reservation_budget",
+                     "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
+                     "scheduler::cache_memory::tests::retain_snapshot_skips_in_flight_older_victim_and_evicts_only_reclaimable_row",
+                     "scheduler::cache_memory::tests::retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv",
+                     "execution::threaded::tests::poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target",
+                     "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
                      "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
                      "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
                      "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement"]:
@@ -172,6 +193,37 @@ def main():
                  "0 \\in Head(before.queue).done", "RemovalRequiresEveryRank"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
+                ("DispatchRing",
+                 "    IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN \"Commit\" ELSE \"Cancel\")\n"
+                 "    ELSE IF s.drain THEN \"Drain\"",
+                 "    IF s.drain THEN \"Drain\"\n"
+                 "    ELSE IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN \"Commit\" ELSE \"Cancel\")",
+                 "NoStrandedCollective"),
+                ("DispatchRing",
+                 "PeerFinishDrain(before, after, p) ==\n"
+                 "    /\\ before.peerPhase[p] = \"Draining\"\n"
+                 "    /\\ before.peerInFlight[p] = {}",
+                 "PeerFinishDrain(before, after, p) ==\n"
+                 "    /\\ before.peerPhase[p] = \"Draining\"",
+                 "NoAbandonedInFlightWork"),
+                ("DispatchRing",
+                 "CoordCommit(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"WaitingReady\"\n"
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ \\A p \\in Peers : before.peerAck[p] >= 2 * before.coordEpoch",
+                 "CoordCommit(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"WaitingReady\"\n"
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ \\E p \\in Peers : before.peerAck[p] >= 2 * before.coordEpoch",
+                 "CommitRequiresEveryPeer"),
+                ("DispatchRing",
+                 "        !.decisionEpoch = before.coordEpoch,\n"
+                 "        !.decisionCommit = TRUE,\n"
+                 "        !.coordPhase = \"LaunchingLocal\",",
+                 "        !.decisionEpoch = before.decisionEpoch,\n"
+                 "        !.decisionCommit = before.decisionCommit,\n"
+                 "        !.coordPhase = \"LaunchingLocal\",",
+                 "CommitBeforeLocalLaunch"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -194,24 +246,146 @@ def main():
                  "unconfirmed drain accepted resource release"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs", RANK_TEST, [
-                ("partial readiness", "frame.ready.iter().all(|ready| *ready)",
-                 "frame.ready.iter().any(|ready| *ready)", "commit must wait for every peer readiness"),
-                ("partial completion", "frame.completions.iter().all(Option::is_some)",
-                 "frame.completions.iter().any(Option::is_some)",
+                ("partial readiness", "frame.ready().iter().all(|ready| *ready)",
+                 "frame.ready().iter().any(|ready| *ready)", "commit must wait for every peer readiness"),
+                ("partial completion", "frame.completions().iter().all(Option::is_some)",
+                 "frame.completions().iter().any(Option::is_some)",
                  "publish must wait for every rank completion at the queue front"),
-                ("ignored dispatch failure", "peer.send(Command::Commit(fence, graph))?;",
-                 "let _ = peer.send(Command::Commit(fence, graph));",
+                ("ignored dispatch failure", "send(peer)?;",
+                 "let _ = send(peer);",
                  "partial commit dispatch must report disconnected peer"),
+                ("parallel local submit before peer commit",
+                 "    dispatch_commit(peers, send)?;\n    local_submit()",
+                 "    local_submit()?;\n    dispatch_commit(peers, send)",
+                 "parallel commit must be dispatched to every peer before local CUDA submission"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[3][1], [
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", DISPATCH_RING_SUITE, [
+                ("drain before commit decision",
+                 "        let value = self.decision.0.load(Ordering::Acquire);\n"
+                 "        if (value >> 1) >= epoch {\n"
+                 "            return Some(if (value & 1) != 0 {\n"
+                 "                DecisionEvent::Commit\n"
+                 "            } else {\n"
+                 "                DecisionEvent::Cancel\n"
+                 "            });\n"
+                 "        }\n"
+                 "        if self.drain.0.load(Ordering::SeqCst) {",
+                 "        if self.drain.0.load(Ordering::SeqCst) {\n"
+                 "            return Some(DecisionEvent::Drain);\n"
+                 "        }\n"
+                 "        let value = self.decision.0.load(Ordering::Acquire);\n"
+                 "        if (value >> 1) >= epoch {\n"
+                 "            return Some(if (value & 1) != 0 {\n"
+                 "                DecisionEvent::Commit\n"
+                 "            } else {\n"
+                 "                DecisionEvent::Cancel\n"
+                 "            });\n"
+                 "        }\n"
+                 "        if false {",
+                 "committed step must be observed before drain"),
+                ("abandon in-flight work on drain",
+                 "    while outstanding(state) != 0 {",
+                 "    if outstanding(state) != 0 {\n"
+                 "        return Err(invalid(\"rank drain arrived with outstanding frames\"));\n"
+                 "    }\n"
+                 "    while false {",
+                 "surviving peer must drain in-flight work before closing"),
+                ("partial dispatch-ring readiness",
+                 "if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {",
+                 "if (0..peer_count).any(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {",
+                 "commit must wait for every peer readiness"),
+                ("peer exit checked after peer acks",
+                 "        if self.peer_exited() {\n"
+                 "            return Some(Err(WaitPeersError::PeerExited));\n"
+                 "        }\n"
+                 "        if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {\n"
+                 "            if self.peer_exited() {\n"
+                 "                return Some(Err(WaitPeersError::PeerExited));\n"
+                 "            }\n"
+                 "            return Some(Ok(()));\n"
+                 "        }",
+                 "        if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {\n"
+                 "            return Some(Ok(()));\n"
+                 "        }",
+                 "peer exit must fail readiness polling even when all peers already acked"),
+                ("commit without re-checking peer exit",
+                 "        Ok(Some(local_fence)) if local_fence == fence => {\n"
+                 "            if ring.peer_exited() {\n"
+                 "                ring.request_drain();\n"
+                 "                return Err(on_peer_exit());\n"
+                 "            }",
+                 "        Ok(Some(local_fence)) if local_fence == fence => {",
+                 "coordinate_step must re-check peer_exited before publishing Commit"),
+                ("local submit before peer commit",
+                 "            ring.commit(epoch);\n"
+                 "            *next_epoch += 1;\n"
+                 "            match local_submit(local) {\n"
+                 "                Ok(Some(submitted)) if submitted == fence => Ok(Some(fence)),",
+                 "            match local_submit(local) {\n"
+                 "                Ok(Some(submitted)) if submitted == fence => {\n"
+                 "                    ring.commit(epoch);\n"
+                 "                    *next_epoch += 1;\n"
+                 "                    Ok(Some(fence))\n"
+                 "                }",
+                 "peer commit must be published before local CUDA submission"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", CHECKS[2][1], [
+            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
+                ("unbounded endpoint leaf eviction",
+                 "let tokens = self.protected_eviction_tokens(node, rank);",
+                 "let tokens = 0;",
+                 "short terminal endpoint must not evict a larger protected anchor leaf"),
+            ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
+                [
+                    ("immediate=false retain_snapshot eviction loop",
+                     "        let Some(quote) = self.quote_snapshots_with_budget(1, 0, rank, protected_token_budget)\n"
+                     "        else {\n"
+                     "            return Ok(None);\n"
+                     "        };\n"
+                     "        Ok(self\n"
+                     "            .apply_snapshot_quote(&quote)?\n"
+                     "            .and_then(|rows| rows.first().copied()))",
+                     "        loop {\n"
+                     "            if let Some(id) = self.reserve_snapshot(0) {\n"
+                     "                return Ok(Some(id));\n"
+                     "            }\n"
+                     "            let evicted = self.evict(EvictionTarget { pages: 0, snapshots: 1 });\n"
+                     "            let update = self.cache.advance_completed(self.completed)?;\n"
+                     "            self.apply_completion(update);\n"
+                     "            if evicted.retired.is_empty() {\n"
+                     "                return Ok(None);\n"
+                     "            }\n"
+                     "        }",
+                     "in-flight checkpoints must not be evicted to retain a terminal snapshot"),
+                ],
+            )
+            # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
+            bad_edge = (
+                "DISPATCH_RING_EDGE "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0], "
+                "[1, 3, 0], "
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1]]\n"
+            )
+            try:
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 18)
+            except subprocess.CalledProcessError as failure:
+                if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
+                    raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure
+                print("Detected observed-edge safety violation: DispatchRing SlotReuseSafe", flush=True)
+            else:
+                raise RuntimeError("Observed.tla / AllowedEdge missed DispatchRing SlotReuseSafe violation")
+            check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", CHECKS[3][1], [
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[5][1], [
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
                 ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
                  "_capacity: None,\n                admission: admitted,",
                  "retained output lost its admission reservation"),
@@ -223,7 +397,7 @@ def main():
                 ("undersized response queue", "async_mpsc::channel(event_capacity);",
                  "async_mpsc::channel(2);", "response queue must cover its complete output allowance"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[4][1], [
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[5][1], [
                 ("physical pending capacity", "lane.tokens.min(self.packed_token_capacity)", "lane.tokens",
                  "pending speculative advance must use physical capacity"),
                 ("full lane reservation", "let pages = self.pages_through(request, through);",

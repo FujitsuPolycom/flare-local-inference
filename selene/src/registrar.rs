@@ -24,6 +24,17 @@ pub trait HostRegistrar {
     /// to its own device and the host only. The host cannot address a record
     /// across parts, so slot addresses in such a pool are identities.
     fn map_split(&self, requests: &[(usize, i32, usize)]) -> Result<Box<dyn SplitMapping>>;
+
+    /// Like [`HostRegistrar::map_split`], returning `Ok(None)` when the device
+    /// or driver does not support per-rank `HOST_NUMA` split mappings so the
+    /// caller can fall back to a registered anonymous host mapping. Allocation
+    /// failures such as out-of-memory still return `Err`.
+    fn try_map_split(
+        &self,
+        requests: &[(usize, i32, usize)],
+    ) -> Result<Option<Box<dyn SplitMapping>>> {
+        self.map_split(requests).map(Some)
+    }
 }
 
 /// An owned registration. Dropping it unregisters the range; the caller

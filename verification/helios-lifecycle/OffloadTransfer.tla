@@ -49,27 +49,43 @@ Next == (\E window \in Windows, accepted \in SUBSET Ranks : Submit(state, state'
      \/ (\E window \in Windows, rank \in Ranks, failed \in BOOLEAN : Complete(state, state', window, rank, failed))
      \/ UNCHANGED state
 
-TypeOK == /\ state.rankCount \in {2, RankCount}
-          /\ DOMAIN state.outstanding = Ranks
-          /\ \A r \in Ranks : state.outstanding[r] \in 0..2
-          /\ \A w \in Windows :
-               /\ state.windows[w].accepted \subseteq Active(state)
-               /\ state.windows[w].done \subseteq state.windows[w].accepted
-               /\ state.windows[w].pending \in BOOLEAN
-               /\ state.windows[w].replies \in 0..1
-               /\ state.windows[w].error \in 0..6
-               /\ state.windows[w].bytes \in 0..6
-PendingRetainsAcceptedRanks ==
-    \A w \in Windows : state.windows[w].pending = (state.windows[w].accepted \ state.windows[w].done # {})
-AggregateRequiresEveryAcceptedRank ==
-    \A w \in Windows : state.windows[w].replies = 1 =>
-        state.windows[w].accepted # {} /\ state.windows[w].done = state.windows[w].accepted
-EveryAcceptedJobRepliesOnce ==
-    \A w \in Windows : state.windows[w].accepted # {} /\ ~state.windows[w].pending => state.windows[w].replies = 1
-PartialAcceptanceReturnsError ==
-    \A w \in Windows : state.windows[w].accepted # {} /\ state.windows[w].accepted # Active(state) => state.windows[w].error # 0
-OutstandingCountsAcceptedRanks ==
-    \A r \in Ranks : state.outstanding[r] = Cardinality({w \in Windows : r \in state.windows[w].accepted \ state.windows[w].done})
+WellTyped(st) ==
+    /\ st.rankCount \in {2, RankCount}
+    /\ DOMAIN st.outstanding = Ranks
+    /\ \A r \in Ranks : st.outstanding[r] \in 0..2
+    /\ \A w \in Windows :
+         /\ st.windows[w].accepted \subseteq Active(st)
+         /\ st.windows[w].done \subseteq st.windows[w].accepted
+         /\ st.windows[w].pending \in BOOLEAN
+         /\ st.windows[w].replies \in 0..1
+         /\ st.windows[w].error \in 0..6
+         /\ st.windows[w].bytes \in 0..6
+PendingRetainsAcceptedRanksAt(st) ==
+    \A w \in Windows : st.windows[w].pending = (st.windows[w].accepted \ st.windows[w].done # {})
+AggregateRequiresEveryAcceptedRankAt(st) ==
+    \A w \in Windows : st.windows[w].replies = 1 =>
+        st.windows[w].accepted # {} /\ st.windows[w].done = st.windows[w].accepted
+EveryAcceptedJobRepliesOnceAt(st) ==
+    \A w \in Windows : st.windows[w].accepted # {} /\ ~st.windows[w].pending => st.windows[w].replies = 1
+PartialAcceptanceReturnsErrorAt(st) ==
+    \A w \in Windows : st.windows[w].accepted # {} /\ st.windows[w].accepted # Active(st) => st.windows[w].error # 0
+OutstandingCountsAcceptedRanksAt(st) ==
+    \A r \in Ranks : st.outstanding[r] = Cardinality({w \in Windows : r \in st.windows[w].accepted \ st.windows[w].done})
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ PendingRetainsAcceptedRanksAt(st)
+    /\ AggregateRequiresEveryAcceptedRankAt(st)
+    /\ EveryAcceptedJobRepliesOnceAt(st)
+    /\ PartialAcceptanceReturnsErrorAt(st)
+    /\ OutstandingCountsAcceptedRanksAt(st)
+
+TypeOK == WellTyped(state)
+PendingRetainsAcceptedRanks == PendingRetainsAcceptedRanksAt(state)
+AggregateRequiresEveryAcceptedRank == AggregateRequiresEveryAcceptedRankAt(state)
+EveryAcceptedJobRepliesOnce == EveryAcceptedJobRepliesOnceAt(state)
+PartialAcceptanceReturnsError == PartialAcceptanceReturnsErrorAt(state)
+OutstandingCountsAcceptedRanks == OutstandingCountsAcceptedRanksAt(state)
 
 Mask(ranks) == (IF 0 \in ranks THEN 1 ELSE 0) + (IF 1 \in ranks THEN 2 ELSE 0) + (IF 2 \in ranks THEN 4 ELSE 0)
 Unmask(mask) == {r \in Ranks : (mask \div (2 ^ r)) % 2 = 1}
@@ -83,12 +99,16 @@ Decode(v) ==
                       error |-> v[start + 5], bytes |-> v[start + 6]]
     IN [windows |-> <<job(1), job(2)>>, outstanding |-> [r \in Ranks |-> v[13 + r]], rankCount |-> v[16]]
 
+ObservedState(v) == Decode(v)
+
 AllowedEdge(edge) ==
     LET before == Decode(edge[1])
         action == edge[2]
         after == Decode(edge[3])
     IN /\ Projection(before) = edge[1]
        /\ Projection(after) = edge[3]
+       /\ ObservedSafe(before)
+       /\ ObservedSafe(after)
        /\ CASE action[1] = 1 -> Submit(before, after, action[2] + 1, Unmask(action[3]))
             [] action[1] = 2 -> Complete(before, after, action[2] + 1, action[3] % 3, action[3] >= 3)
             [] action[1] = 3 -> before = after

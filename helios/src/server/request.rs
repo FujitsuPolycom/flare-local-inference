@@ -330,6 +330,9 @@ pub(super) fn prepare_validated_inference(
     }
     let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
+    let core_parameters = config
+        .contract
+        .resolve_core_parameters(&opts.core_parameters)?;
     let stop_sequences = opts.token_stops.clone();
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
@@ -403,6 +406,7 @@ pub(super) fn prepare_validated_inference(
             conditioned_inputs,
             conditioning,
             sampling,
+            core_parameters,
             max_new_tokens,
             reasoning_cut,
             stop_sequences,

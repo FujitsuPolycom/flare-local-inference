@@ -27,6 +27,14 @@ impl HostRegistrar for CudaRegistrar {
     fn map_split(&self, requests: &[(usize, i32, usize)]) -> Result<Box<dyn SplitMapping>> {
         Ok(Box::new(cuda::map_device_host_parts(requests)?))
     }
+
+    fn try_map_split(
+        &self,
+        requests: &[(usize, i32, usize)],
+    ) -> Result<Option<Box<dyn SplitMapping>>> {
+        Ok(cuda::try_map_device_host_parts(requests)?
+            .map(|parts| Box::new(parts) as Box<dyn SplitMapping>))
+    }
 }
 
 impl Registration for HostRegistration {

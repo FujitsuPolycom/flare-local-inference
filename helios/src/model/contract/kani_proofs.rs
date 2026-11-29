@@ -81,3 +81,62 @@ fn state_view_storage_validation_matches_wide_arithmetic() {
         && rows as u128 * view.stride as u128 <= nbytes as u128;
     assert_eq!(view.fits_storage(&buffer), expected);
 }
+
+#[kani::proof]
+fn core_parameter_validation_enforces_finite_ordered_bounds() {
+    let default_value: f32 = kani::any();
+    let has_range: bool = kani::any();
+    let min: f32 = kani::any();
+    let max: f32 = kani::any();
+    let empty_name: bool = kani::any();
+    let parameter = CoreParameter {
+        name: if empty_name { String::new() } else { "x".into() },
+        default_value,
+        range: has_range.then_some(CoreParameterRange { min, max }),
+    };
+    let expected = !empty_name
+        && default_value.is_finite()
+        && (!has_range
+            || (min.is_finite()
+                && max.is_finite()
+                && min <= max
+                && min <= default_value
+                && default_value <= max));
+    assert_eq!(parameter.validate().is_ok(), expected);
+}
+
+#[kani::proof]
+fn core_parameter_resolution_produces_valid_canonical_value() {
+    let default_value: f32 = kani::any();
+    let has_range: bool = kani::any();
+    let min: f32 = kani::any();
+    let max: f32 = kani::any();
+    let parameter = CoreParameter {
+        name: "x".into(),
+        default_value,
+        range: has_range.then_some(CoreParameterRange { min, max }),
+    };
+    kani::assume(parameter.validate().is_ok());
+
+    let requested: Option<f32> = if kani::any() {
+        Some(kani::any())
+    } else {
+        None
+    };
+    match parameter.resolve_value(requested) {
+        Ok(resolved) => {
+            if let Some(value) = requested {
+                assert!(value.is_finite());
+            }
+            assert!(resolved.is_finite());
+            assert_ne!(resolved.to_bits(), (-0.0f32).to_bits());
+            if let Some(range) = parameter.range {
+                assert!(resolved >= range.min && resolved <= range.max);
+            }
+            assert!(parameter.validate_value(resolved));
+        }
+        Err(_) => {
+            assert!(requested.is_some_and(|value| !value.is_finite()));
+        }
+    }
+}

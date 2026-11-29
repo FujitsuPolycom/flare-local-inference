@@ -33,6 +33,7 @@ struct Context {
 }
 
 unsafe extern "C" {
+    fn roce_ensure_libibverbs(err: *mut c_char, err_len: u64) -> c_int;
     fn roce_abi_version() -> c_int;
     fn roce_layout(
         world: c_int,
@@ -187,10 +188,14 @@ impl RoceTransport {
         if spec.region_address == 0 {
             return Err(failure("RoCE transport region address is null"));
         }
+        let mut message = [0 as c_char; 512];
+        if unsafe { roce_ensure_libibverbs(message.as_mut_ptr(), message.len() as u64) } != 0 {
+            let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_string_lossy();
+            return Err(failure(format!("RoCE transport setup failed: {text}")));
+        }
         let region = spec.region_address as *mut c_void;
         // Flags and the control record must start at zero: every rank begins again at sequence 1.
         unsafe { std::ptr::write_bytes(region.cast::<u8>(), 0, spec.region_bytes as usize) };
-        let mut message = [0 as c_char; 512];
         let context = unsafe {
             roce_create(
                 spec.world as c_int,
@@ -501,5 +506,19 @@ mod tests {
         assert!(error.contains("transport is poisoned"));
         // A subsequent health poll cannot turn the failed sequence into success.
         assert!(check_control(2, &words).is_err());
+    }
+
+    #[test]
+    fn lazy_libibverbs_loader_resolves_symbols_or_reports_install_hint() {
+        let mut message = [0 as c_char; 512];
+        // SAFETY: `message` is a valid writable buffer of length 512.
+        let status = unsafe { roce_ensure_libibverbs(message.as_mut_ptr(), message.len() as u64) };
+        if status != 0 {
+            let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_string_lossy();
+            assert!(
+                text.contains("libibverbs.so.1") && text.contains("libibverbs1"),
+                "unexpected dlopen error: {text}"
+            );
+        }
     }
 }

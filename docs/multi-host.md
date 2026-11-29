@@ -47,11 +47,16 @@ needs only Flare, the driver, and the core.
 Linux aarch64 builds include RoCE transport by default. To enable it on Linux
 x86_64, install the libibverbs development package and build with
 `cargo build --release --locked --manifest-path flare-cli/Cargo.toml --features roce`.
-The resulting executable requires libibverbs at runtime. Default x86_64 builds
-do not link it and reject multi-host serving before loading GPU resources.
+Both builds load `libibverbs.so.1` lazily at run time only when opening a
+multi-host RoCE transport, so single-host serving runs without RDMA packages.
+Default x86_64 builds omit RoCE transport and reject multi-host serving before
+loading GPU resources.
 Staging (`--stage-only`) does not need RoCE. Not qualified: x86_64 RoCE serving
 on RDMA hardware; its coverage is functional, over Soft-RoCE.
 The separate `rdma` feature enables the prefix pool's data channel.
+
+Run [`flare doctor`](cli-design.md#54-flare-doctor) on each DGX Spark to
+verify its local ConnectX-7 link and IPv4 RoCEv2 configuration before launch.
 
 ### Prefix cache pool
 

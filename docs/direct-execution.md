@@ -81,6 +81,11 @@ kind, device errors by code, request outcomes and prefix-cache counters. Each
 retired request prints one line on stderr: prompt and reused tokens, generated
 tokens, speculative rounds and outcome.
 
+`/v1/models` reports the core's declared `core_parameters` under `flare`. Chat
+requests accept the same top-level `core_parameters` object as native serving;
+omitting it or passing `null` uses declared defaults, and the direct scheduler
+resolves defaults and ranges before prefix lookup.
+
 ## Design
 
 **Scheduler** (`ignition/direct/scheduler.py`, CPU only). FIFO admission
@@ -100,7 +105,8 @@ private one, as in Helios.
 chosen as Helios chooses among its decode candidates (`select_plan` in
 `helios/src/scheduler/policy.rs`, described in [scheduling-runtime-design.md](scheduling-runtime-design.md)),
 so a fault that depends on particular graphs meets them as often as under
-Helios. Every prepared batch capacity up to the concurrency's power of two
+Helios. Every prepared batch capacity present in the layout up to the
+concurrency's covering capacity
 competes at every loaded verification width, or at the fixed width without
 adaptive verification. Each carries its highest-valued decoding requests, so a
 round can leave requests out or run in a larger, padded batch when that graph is
@@ -145,10 +151,12 @@ would otherwise age every request and expire estimates sooner than under Helios.
 **Packing.** Each step's uploads follow the prepared graph's typed value bindings,
 as in Helios's shared packer: state-row indices, row slots and
 generations, page and draft page tables, token IDs, query lengths, sampling
-flags, state-transfer commands and admission rows. Bytes it does not write
-keep their resident values, as with native partial uploads. Combined packed
-rounds bind `SPECULATIVE_PREFIX_LIMIT` and leave query lengths to the captured
-GPU allocator.
+flags, state-transfer commands, admission rows, and declared FP32 core
+parameters on text forward graphs. Bytes it does not write keep their resident
+values, as with native partial uploads. Combined packed rounds bind
+`SPECULATIVE_PREFIX_LIMIT` and leave query lengths to the captured GPU
+allocator. Direct prefix keys include the same canonical core-parameter
+identity as native serving when a core declares core parameters.
 Completion records are validated against the step before any state changes;
 a record that contradicts it stops execution.
 

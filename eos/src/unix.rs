@@ -88,7 +88,7 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
             std::ptr::null_mut(),
             bytes,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
             0,
         )
@@ -96,8 +96,24 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     if ptr == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
+    // Advise transparent huge pages before faulting so Linux backs the mapping
+    // with 2 MiB pages when THP is set to `madvise` rather than faulting 4 KiB
+    // pages first via MAP_POPULATE.
     unsafe {
         libc::madvise(ptr, bytes, libc::MADV_HUGEPAGE);
+    }
+    #[cfg(target_os = "linux")]
+    let populated = unsafe { libc::madvise(ptr, bytes, libc::MADV_POPULATE_WRITE) == 0 };
+    #[cfg(not(target_os = "linux"))]
+    let populated = false;
+    if !populated {
+        let step = page_size().max(1);
+        for offset in (0..bytes).step_by(step) {
+            // SAFETY: `offset < bytes` and the mapping is writable.
+            unsafe {
+                ptr.cast::<u8>().add(offset).write_volatile(0);
+            }
+        }
     }
     Ok(ptr as usize)
 }
@@ -186,5 +202,48 @@ mod tests {
         assert!(raised >= cur && raised <= desired.min(expected_max));
         // Restore the prior soft limit so other tests in the process see the original value.
         let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &before) };
+    }
+
+    #[test]
+    fn map_host_advises_hugepages_and_prefaults_zeroed_pages() {
+        let bytes = 4 << 20;
+        let address = map_host(bytes).unwrap();
+        let slice = unsafe { std::slice::from_raw_parts(address as *const u8, bytes) };
+        assert!(slice.iter().all(|&b| b == 0));
+        #[cfg(target_os = "linux")]
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let needle = format!("{address:x}-");
+            if let Some(start) = smaps.find(&needle) {
+                let block = &smaps[start..];
+                let end = block[1..]
+                    .find('\n')
+                    .and_then(|first_nl| {
+                        block[first_nl + 1..]
+                            .lines()
+                            .position(|line| {
+                                line.as_bytes().first().is_some_and(u8::is_ascii_hexdigit)
+                                    && line.contains('-')
+                            })
+                            .map(|idx| {
+                                block[first_nl + 1..]
+                                    .lines()
+                                    .take(idx)
+                                    .map(|l| l.len() + 1)
+                                    .sum::<usize>()
+                                    + first_nl
+                                    + 1
+                            })
+                    })
+                    .unwrap_or(block.len());
+                let vma = &block[..end];
+                if let Some(flags) = vma.lines().find(|l| l.starts_with("VmFlags:")) {
+                    assert!(
+                        flags.split_whitespace().any(|flag| flag == "hg"),
+                        "expected MADV_HUGEPAGE (hg) in VmFlags, got: {flags}"
+                    );
+                }
+            }
+        }
+        unsafe { unmap_host(address, bytes) };
     }
 }

@@ -34,8 +34,8 @@ MINIMUM_REQUEST_TOKENS = 8192
 # Each exchange can retain prompt and terminal checkpoints; snapshot slots have
 # virtual capacity for about four recent exchanges per concurrent request.
 CACHE_STATES_PER_REQUEST = 8
-SUPPORTED_CAPABILITIES = ((10, 3), (12, 0), (12, 1))
-SUPPORTED_ARCHITECTURES = "SM103, SM120, or SM121"
+SUPPORTED_CAPABILITIES = ((8, 7), (10, 3), (12, 0), (12, 1))
+SUPPORTED_ARCHITECTURES = "SM87, SM103, SM120, or SM121"
 _GIB = 1 << 30
 
 
@@ -78,8 +78,12 @@ def discover_gpus() -> tuple[Gpu, ...]:
                     if shared is not None:
                         total, free = shared
             except nvml.NotSupportedError:
-                # GB10 has no framebuffer for NVML to report; it allocates from system memory.
-                total, free = _integrated_memory(nvml.device_get_pci_info_v3(handle).bus_id)
+                # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
+                try:
+                    bus_id = nvml.device_get_pci_info_v3(handle).bus_id
+                except nvml.NotSupportedError:
+                    bus_id = None
+                total, free = _integrated_memory(bus_id, index=index)
             gpus.append(Gpu(index, nvml.device_get_name(handle), nvml.device_get_uuid(handle), total,
                             free, capability))
         return tuple(gpus)
@@ -87,7 +91,7 @@ def discover_gpus() -> tuple[Gpu, ...]:
         nvml.shutdown()
 
 
-def _integrated_memory(bus_id: str, *, required=True) -> tuple[int, int] | None:
+def _integrated_memory(bus_id: str | None, *, required=True, index: int | None = None) -> tuple[int, int] | None:
     """Query shared DRAM on Linux or the dedicated-plus-shared CUDA budget on Windows."""
     from cuda.bindings import driver
 
@@ -98,11 +102,17 @@ def _integrated_memory(bus_id: str, *, required=True) -> tuple[int, int] | None:
         return values[0] if len(values) == 1 else tuple(values) if values else None
 
     checked(driver.cuInit, 0)
-    device = checked(driver.cuDeviceGetByPCIBusId, bus_id.encode())
+    if bus_id is not None:
+        device = checked(driver.cuDeviceGetByPCIBusId, bus_id.encode())
+    elif index is not None:
+        device = checked(driver.cuDeviceGet, index)
+    else:
+        raise CapacityError("cannot identify integrated GPU without PCI bus ID or device index")
     if not checked(driver.cuDeviceGetAttribute, driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_INTEGRATED, device):
         if not required:
             return None
-        raise CapacityError(f"GPU {bus_id} does not report device memory and is not an integrated GPU")
+        label = bus_id if bus_id is not None else f"index {index}"
+        raise CapacityError(f"GPU {label} does not report device memory and is not an integrated GPU")
     if os.name == "nt":
         context = checked(driver.cuDevicePrimaryCtxRetain, device)
         try:
@@ -179,10 +189,12 @@ class Plan:
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
             raise TypeError("Plan.parameters must be a RecipeParameters instance")
+        _validate_checkpoint_context(self.recipe, self.checkpoint)
         if self.parameters.tensor_parallel != self.world_size:
             object.__setattr__(self, "parameters", replace(self.parameters, tensor_parallel=self.world_size))
         context = self.parameter_context
         self.parameters.validate(context)
+        _validate_declared_context(self.recipe, self.checkpoint, self.declared_context)
         if self.benchmark_selection is not None:
             selection = self.benchmark_selection
             if not isinstance(selection, BenchmarkSelection):
@@ -313,7 +325,7 @@ class Plan:
 
     @property
     def demand_pages(self) -> int:
-        return self.concurrency * (self.recipe.context // self.page_tokens)
+        return self.concurrency * (self.declared_context // self.page_tokens)
 
     @property
     def page_tokens(self) -> int:
@@ -345,14 +357,19 @@ class Plan:
         return self.pages * self.page_tokens
 
     @property
+    def declared_context(self) -> int:
+        """The longest sequence the checkpoint and resolved parameters serve, before page limits."""
+        return self.parameters.adjust_context(self.recipe.base_context(self.checkpoint), self.parameter_context)
+
+    @property
     def context(self) -> int:
         """The longest sequence one request may reach."""
-        return min(self.recipe.context, self.tokens)
+        return min(self.declared_context, self.tokens)
 
     @property
     def guaranteed_tokens(self) -> int:
         """Tokens every request can hold while all admitted requests are active."""
-        return min(self.recipe.context, self.pages // self.concurrency * self.page_tokens)
+        return min(self.declared_context, self.pages // self.concurrency * self.page_tokens)
 
     @property
     def snapshots(self) -> int:
@@ -380,7 +397,7 @@ class Plan:
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
             "benchmark_selection": None if self.benchmark_selection is None else self.benchmark_selection.to_dict(),
             "context": self.context,
-            "checkpoint_context": self.recipe.context,
+            "checkpoint_context": self.declared_context,
             "weights_bytes": self.weights_bytes,
             "mapped_host_bytes": self.checkpoint.mapped_host_bytes,
             "graph_bytes": self.graph_bytes,
@@ -401,6 +418,23 @@ class Plan:
             "reserve_bytes": self.reserve_bytes,
             "supply_bytes": self.supply_bytes,
         }
+
+
+def _validate_declared_context(recipe: Recipe, checkpoint: Checkpoint, declared: int) -> None:
+    if type(declared) is not int or not 64 <= declared < 2**31 or declared % 64:
+        raise UsageError(
+            f"{checkpoint.alias} declared context ({declared!r}) must be a 64-aligned positive int32"
+        )
+    if declared % recipe.page_tokens:
+        raise UsageError(
+            f"{checkpoint.alias} context ({declared:,}) must be a multiple of"
+            f" the recipe page size ({recipe.page_tokens})"
+        )
+
+
+def _validate_checkpoint_context(recipe: Recipe, checkpoint: Checkpoint) -> None:
+    if checkpoint.context is not None:
+        _validate_declared_context(recipe, checkpoint, checkpoint.context)
 
 
 def _normalize_parameters(recipe: Recipe, parameters: RecipeParameters | None,
@@ -430,6 +464,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     the recipe's estimate, adjusted through `parameters` hooks.
     """
     params = _normalize_parameters(recipe, parameters, reserve_bytes)
+    _validate_checkpoint_context(recipe, checkpoint)
     params = replace(params, tensor_parallel=len(gpus))
     context = ParameterContext(
         recipe=recipe,
@@ -517,6 +552,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     for which enough GPUs fit, taking the first such GPUs in index order.
     """
     params = _normalize_parameters(recipe, parameters, reserve_bytes)
+    _validate_checkpoint_context(recipe, checkpoint)
     pre_context = ParameterContext(
         recipe=recipe,
         checkpoint=checkpoint,

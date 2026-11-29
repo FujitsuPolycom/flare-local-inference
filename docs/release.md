@@ -27,10 +27,12 @@ preparation inputs and are never part of a release.
 Every executable loads the NVIDIA driver at run time; no archive contains CUDA
 libraries, and no build links the CUDA toolkit.
 
-- The Linux executables are built on Ubuntu 24.04 and require glibc 2.39 or
-  later.
-- The arm64 Linux executable links `libibverbs` for multi-host RoCE serving.
-  Install `libibverbs1` and `ibverbs-providers`.
+- The Linux executables are built in Ubuntu 22.04 and require glibc 2.35 or
+  later (covering Ubuntu 22.04+, JetPack 6, and Ubuntu 24.04+).
+- The arm64 Linux executable loads `libibverbs.so.1` lazily at run time only
+  when serving multi-host RoCE cores. Single-host serving requires no RDMA
+  packages; multi-host RoCE serving requires `libibverbs1` and
+  `ibverbs-providers`.
 - The Windows desktop requires Windows 11. It bundles its Windows App SDK and
   Visual C++ runtime files. `Flare.exe` is unsigned.
 
@@ -65,13 +67,16 @@ before anything is published; no target can be skipped.
   default branch and all three release manifests and lockfiles to contain
   `0.0.0`. Each build job applies the tag's version before compiling. A
   dispatched run builds `0.0.0` without publishing a release.
-- **Linux.** The runner builds `flare` with
+- **Linux.** Each runner builds `flare` with
   `cargo build --locked --release --manifest-path flare-cli/Cargo.toml` and
-  packages it with `packaging/archive.py`. The extracted archive then runs in
-  an `ubuntu:24.04` container that holds only that image's libraries, plus the
-  two RoCE packages on arm64: `flare --version` must print `flare VERSION`, and
-  `flare run --help`, `flare agent --help`, and `flare orbit --help` must
-  succeed. The job also requires the license and notice files in the archive.
+  packages it with `packaging/archive.py` inside an `ubuntu:22.04` container so
+  dynamic symbol versions stay at or below `GLIBC_2.35`. The job verifies that
+  `flare` has no `libibverbs.so` `DT_NEEDED` entry and no `GLIBC_` symbol
+  version newer than `2.35`, requires the license and notice files in the
+  archive, and runs the extracted archive in clean `ubuntu:22.04` and
+  `ubuntu:24.04` containers with only base image libraries (no RDMA packages):
+  `flare --version` must print `flare VERSION`, and `flare run --help`,
+  `flare agent --help`, and `flare orbit --help` must succeed.
 - **Windows.** The runner installs tools with
   `scripts/setup_windows.ps1 -RustToolchain 1.94.1 -BuildToolsOnly`, builds
   with `scripts/build_winui.ps1 -Platform PLATFORM -SingleFile`, and packages

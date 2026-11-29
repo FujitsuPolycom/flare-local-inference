@@ -171,20 +171,25 @@ fn list_entries(
             .collect(),
     };
     let mut documents = Vec::new();
+    let mut hub_cores = Vec::new();
+    let mut hub_rows = Vec::new();
     for (model, identity) in models {
         let default = root.ref_entry(&model)?;
         let versions = root.versions(&model)?;
         let mut entries = Vec::new();
         for version in versions {
             let selected = default.as_deref() == Some(version.as_str());
-            let report = (|| -> Result<(bool, flare_helios::core::cache::EntrySummary, Usage), Box<dyn std::error::Error>> {
+            let report = (|| -> Result<_, Box<dyn std::error::Error>> {
                 let leased = root.is_leased(&model, &version)?;
                 let entry = root.entry(&model, &version)?;
                 let summary = root.summarize_entry(&entry)?;
                 let usage = usage(entry.directory())?;
-                Ok((leased, summary, usage))
+                let ready_sizes = summary.deployments.iter().filter(|deployment| deployment.ready)
+                    .map(|deployment| deployment.tensor_parallel).collect();
+                let hub_core = flare::hub::InstalledHubCore::read(root, &entry, ready_sizes).ok().flatten();
+                Ok((leased, summary, usage, hub_core))
             })();
-            let (leased, summary, usage) = match report {
+            let (leased, summary, usage, hub_core) = match report {
                 Ok(values) => values,
                 Err(error) => {
                     // One unreadable entry must not hide the rest of the cache.
@@ -220,6 +225,10 @@ fn list_entries(
             } else {
                 (physical, None)
             };
+            if let Some(hub_core) = hub_core {
+                hub_rows.push((documents.len(), entries.len()));
+                hub_cores.push(hub_core);
+            }
             entries.push(serde_json::json!({
                 "model": identity,
                 "model_key": model,
@@ -258,6 +267,15 @@ fn list_entries(
             "default": default,
             "versions": entries,
         }));
+    }
+    let options = flare::options::HubOptions { offline: list.offline, ..Default::default() };
+    for ((model, version), report) in hub_rows.into_iter().zip(flare::hub::check_core_updates(&options, &hub_cores)) {
+        let row = &mut documents[model]["versions"][version];
+        row["installed_updated_at"] = serde_json::json!(report.installed_updated_at);
+        row["update_available"] = serde_json::json!(report.update_available);
+        row["update_commit"] = serde_json::json!(report.update.as_ref().map(|update| &update.commit));
+        row["update_updated_at"] = serde_json::json!(report.update.as_ref()
+            .map(|update| update.updated_at.as_str()).filter(|date| !date.is_empty()));
     }
     let document = serde_json::json!({
         "cache": root.path().display().to_string(),
@@ -335,6 +353,22 @@ fn render_list(document: &Value, mut output: Canvas) -> String {
                 output.row("Error", &text(error));
                 output.note("");
                 continue;
+            }
+            if let Some(installed) = entry.get("installed_updated_at") {
+                let date = |value: &Value| {
+                    if value.is_null() { "unavailable".into() } else { text(value) }
+                };
+                output.row("Last updated", &date(installed));
+                let available = entry["update_available"].as_bool();
+                let availability = match available {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unavailable",
+                };
+                output.row("Update available", availability);
+                if available == Some(true) {
+                    output.row("Update date", &date(&entry["update_updated_at"]));
+                }
             }
             output.row(
                 "Format",

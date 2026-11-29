@@ -186,20 +186,15 @@ impl SlabPool {
         )
     }
 
-    /// A pool with the slot counts of [`SlabPool::sized`], split by
-    /// rank: each rank's part of every slot is pinned host memory that only the
-    /// device of `contexts[rank]` and the host access. Registering one mapping
-    /// maps it into every device at about 2 MiB of device memory per GiB; a
-    /// split pool costs each device that for its own part only. The CPU cannot
-    /// address a slot's record, so the pool suits stores that move records only
-    /// between devices and slots; [`SlabPool::rank_parts`] locates the parts.
-    pub fn sized_by_rank(
+    /// Like [`SlabPool::sized_by_rank`], returning `Ok(None)` when the registrar
+    /// reports per-rank `HOST_NUMA` split mapping is unsupported on this host.
+    pub fn try_sized_by_rank(
         layout: &Layout,
         bytes: u64,
         intake_slots: usize,
         contexts: &[(usize, i32)],
         registrar: &dyn HostRegistrar,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         if contexts.len() != layout.ranks.len() {
             return Err(invalid(format!(
                 "a pool split by rank needs one context per rank: {} contexts for {} ranks",
@@ -217,7 +212,9 @@ impl SlabPool {
             .zip(&shares)
             .map(|(&(context, device), page)| (context, device, page * slot_count))
             .collect();
-        let memory = registrar.map_split(&requests)?;
+        let Some(memory) = registrar.try_map_split(&requests)? else {
+            return Ok(None);
+        };
         let base = memory.address();
         if memory.nbytes() < page_region {
             return Err(invalid(
@@ -237,7 +234,7 @@ impl SlabPool {
                 part_bytes: page,
             })
             .collect();
-        Ok(Self {
+        Ok(Some(Self {
             memory: Arc::new(Memory {
                 intake_slots,
                 mapping: base,
@@ -251,7 +248,25 @@ impl SlabPool {
                 }),
             }),
             slots: Arc::new(Mutex::new(Slots::new(slot_count))),
-        })
+        }))
+    }
+
+    /// A pool with the slot counts of [`SlabPool::sized`], split by
+    /// rank: each rank's part of every slot is pinned host memory that only the
+    /// device of `contexts[rank]` and the host access. Registering one mapping
+    /// maps it into every device at about 2 MiB of device memory per GiB; a
+    /// split pool costs each device that for its own part only. The CPU cannot
+    /// address a slot's record, so the pool suits stores that move records only
+    /// between devices and slots; [`SlabPool::rank_parts`] locates the parts.
+    pub fn sized_by_rank(
+        layout: &Layout,
+        bytes: u64,
+        intake_slots: usize,
+        contexts: &[(usize, i32)],
+        registrar: &dyn HostRegistrar,
+    ) -> Result<Self> {
+        Self::try_sized_by_rank(layout, bytes, intake_slots, contexts, registrar)?
+            .ok_or_else(|| invalid("split host mapping is not supported on this host"))
     }
 
     /// Each rank's part of the slots, in rank order, for a pool split by rank.

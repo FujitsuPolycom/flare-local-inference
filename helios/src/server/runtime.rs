@@ -34,6 +34,7 @@ pub struct Prompt {
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
+    pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
     pub stop_sequences: Vec<Vec<u32>>,
@@ -689,9 +690,7 @@ impl ModelRuntime {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
-                        if let Some(warning) =
-                            prepared.intake_warning(worker_config.limits.max_active)
-                        {
+                        if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
                         crate::offload::open(prepared, gpu_cubins)
@@ -1195,6 +1194,14 @@ impl<'a> Worker<'a> {
     }
 
     fn idle_wait(&self) -> std::time::Duration {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.scheduler.stats().inbound_waiting > 0
+        {
+            return std::time::Duration::from_micros(50);
+        }
         let now = std::time::Instant::now();
         if self
             .pending
@@ -1235,7 +1242,12 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
-            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+            begin_pool_lookup(
+                &mut self.scheduler,
+                store.as_mut(),
+                &self.config.contract.core_parameters,
+                incoming,
+            );
         }
     }
 
@@ -1261,6 +1273,15 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
+        clear_active_entry(
+            &mut self.active,
+            &mut self.admissions,
+            &mut self.preparing_image,
+            slot,
+        )
+    }
+
     fn complete_image_preparation(&mut self) -> Result<bool> {
         let mut progress = false;
         loop {
@@ -1280,7 +1301,9 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|active| active.request == handle)
             else {
-                self.preparing_image = None;
+                if self.preparing_image == Some(handle) {
+                    self.preparing_image = None;
+                }
                 continue;
             };
             match prepared {
@@ -1294,8 +1317,7 @@ impl<'a> Worker<'a> {
                 Err(error) => {
                     self.preparing_image = None;
                     self.scheduler.cancel(handle)?;
-                    let active = self.active[slot].take().unwrap();
-                    self.admissions[slot] = None;
+                    let active = self.clear_active_slot(slot).unwrap();
                     active.incoming.fail(error);
                 }
             }
@@ -1342,10 +1364,7 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                let active = self.active[slot].take().unwrap();
-                if active.prepared_image.is_some() {
-                    self.preparing_image = None;
-                }
+                let active = self.clear_active_slot(slot).unwrap();
                 let live = self.scheduler.request(active.request)?;
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
@@ -1355,7 +1374,6 @@ impl<'a> Worker<'a> {
                 });
                 self.scheduler.cancel(active.request)?;
                 self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-                self.admissions[slot] = None;
                 progress = true;
             }
         }
@@ -1365,7 +1383,12 @@ impl<'a> Worker<'a> {
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
-                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                    begin_pool_lookup(
+                        &mut self.scheduler,
+                        store.as_mut(),
+                        &self.config.contract.core_parameters,
+                        incoming,
+                    );
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
@@ -1409,7 +1432,12 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if let Some(store) = self.store.as_mut().filter(|store| store.pooled()) {
-                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming);
+                begin_pool_lookup(
+                    &mut self.scheduler,
+                    store.as_mut(),
+                    &self.config.contract.core_parameters,
+                    &mut incoming,
+                );
             }
             if incoming.awaits_pool(std::time::Instant::now()) {
                 match parked {
@@ -1433,6 +1461,8 @@ impl<'a> Worker<'a> {
                     store.as_mut(),
                     incoming.pool_lookup.as_ref(),
                     spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
                     incoming.pool_plan.as_ref(),
                     checkpoint_accounting,
                     self.prefill_rate,
@@ -1446,7 +1476,13 @@ impl<'a> Worker<'a> {
                     handle
                 })
             } else {
-                admit_with_checkpoint_accounting(&mut self.scheduler, spec, checkpoint_accounting)
+                admit_with_checkpoint_accounting(
+                    &mut self.scheduler,
+                    spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
+                    checkpoint_accounting,
+                )
             };
             let handle = match admission {
                 Ok(handle) => handle,
@@ -1940,9 +1976,9 @@ impl<'a> Worker<'a> {
                                 continue;
                             }
                             if abandon {
-                                self.scheduler.cancel(request.request)?;
-                                self.active[slot] = None;
-                                self.admissions[slot] = None;
+                                let handle = request.request;
+                                self.scheduler.cancel(handle)?;
+                                self.clear_active_slot(slot);
                                 progress = true;
                                 continue;
                             }
@@ -1970,10 +2006,10 @@ impl<'a> Worker<'a> {
                                     matched
                                 }
                                 Err(error) => {
+                                    let handle = request.request;
                                     request.incoming.fail(error);
-                                    self.scheduler.cancel(request.request)?;
-                                    self.active[slot] = None;
-                                    self.admissions[slot] = None;
+                                    self.scheduler.cancel(handle)?;
+                                    self.clear_active_slot(slot);
                                     progress = true;
                                     continue;
                                 }
@@ -2021,16 +2057,16 @@ impl<'a> Worker<'a> {
                                 },
                             });
                         if user_stop {
-                            self.scheduler.cancel(request.request)?;
-                            self.active[slot] = None;
-                            self.admissions[slot] = None;
+                            let handle = request.request;
+                            self.scheduler.cancel(handle)?;
+                            self.clear_active_slot(slot);
                             progress = true;
                             continue;
                         }
                     }
-                    self.scheduler.finish(request.request)?;
-                    self.active[slot] = None;
-                    self.admissions[slot] = None;
+                    let handle = request.request;
+                    self.scheduler.finish(handle)?;
+                    self.clear_active_slot(slot);
                     progress = true;
                 }
             }
@@ -2077,8 +2113,7 @@ impl<'a> Worker<'a> {
         );
         let checkpoint_accounting = live.checkpoint_accounting();
         self.scheduler.finish(handle)?;
-        let active = self.active[slot].take().unwrap();
-        self.admissions[slot] = None;
+        let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
@@ -2114,6 +2149,7 @@ impl<'a> Worker<'a> {
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
+            &mut self.preparing_image,
         )
     }
 
@@ -2152,6 +2188,7 @@ impl<'a> Worker<'a> {
                         .scheduler
                         .set_copy_proposal(request.request, proposal)?,
                     Err(error) => {
+                        let handle = request.request;
                         request.incoming.fail(
                             ExecutionError::State(Failure::caused_by(
                                 format!("copy grammar preparation failed: {error}"),
@@ -2159,9 +2196,8 @@ impl<'a> Worker<'a> {
                             ))
                             .into(),
                         );
-                        self.scheduler.cancel(request.request)?;
-                        self.active[slot] = None;
-                        self.admissions[slot] = None;
+                        self.scheduler.cancel(handle)?;
+                        self.clear_active_slot(slot);
                         progress = true;
                     }
                 }
@@ -2580,13 +2616,13 @@ impl<'a> Worker<'a> {
     /// Return a retired request to the front of the queue for another admission.
     fn requeue(&mut self, handle: RequestHandle, host_lookup: bool) {
         let slot = handle.slot as usize;
-        let Some(active) = self.active[slot].take_if(|active| active.request == handle) else {
+        if !self.active[slot]
+            .as_ref()
+            .is_some_and(|active| active.request == handle)
+        {
             return;
-        };
-        self.admissions[slot] = None;
-        if active.prepared_image.is_some() {
-            self.preparing_image = None;
         }
+        let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
         incoming.host_lookup = host_lookup;
         if !host_lookup {
@@ -2708,6 +2744,7 @@ fn serve_export(
 fn begin_pool_lookup(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
     incoming: &mut Incoming,
 ) {
     if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
@@ -2721,7 +2758,11 @@ fn begin_pool_lookup(
     }
     let plan = match incoming.pool_plan.as_ref() {
         Some(plan) => scheduler.refresh_admission_plan(plan),
-        None => scheduler.plan_admission(&incoming.spec()),
+        None => scheduler.plan_admission_with_core_parameters(
+            &incoming.spec(),
+            core_parameter_defs,
+            &incoming.prompt.core_parameters,
+        ),
     };
     let Ok(plan) = plan else {
         return;
@@ -2739,9 +2780,15 @@ fn begin_pool_lookup(
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission(&spec)?;
+    let plan = scheduler.plan_admission_with_core_parameters(
+        &spec,
+        core_parameter_defs,
+        core_parameters,
+    )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -2752,6 +2799,8 @@ fn admit_with_host_store(
     store: &mut dyn flare_selene::HostStore,
     pool_lookup: Option<&flare_selene::pool::LookupTicket>,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     queued_plan: Option<&crate::scheduler::AdmissionPlan>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     prefill_rate: f64,
@@ -2760,7 +2809,11 @@ fn admit_with_host_store(
 ) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
     let plan = match queued_plan {
         Some(plan) => scheduler.refresh_admission_plan(plan)?,
-        None => scheduler.plan_admission(&spec)?,
+        None => scheduler.plan_admission_with_core_parameters(
+            &spec,
+            core_parameter_defs,
+            core_parameters,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -2808,7 +2861,13 @@ fn admit_with_host_store(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(scheduler, spec, accounting.clone())?;
+                let handle = admit_with_checkpoint_accounting(
+                    scheduler,
+                    spec,
+                    core_parameter_defs,
+                    core_parameters,
+                    accounting.clone(),
+                )?;
                 scheduler.record_host_lookup();
                 return Ok((handle, Some(LookupOutcome::CapacityRejected)));
             }
@@ -2824,8 +2883,14 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(scheduler, spec, Some(admitted_accounting))
-                .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
+            return admit_with_checkpoint_accounting(
+                scheduler,
+                spec,
+                core_parameter_defs,
+                core_parameters,
+                Some(admitted_accounting),
+            )
+            .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
         }
         Ok((admitted.handle, Some(LookupOutcome::Admitted)))
     })();
@@ -2835,11 +2900,30 @@ fn admit_with_host_store(
     result
 }
 
+fn clear_active_entry<'a>(
+    active: &mut [Option<Active<'a>>],
+    admissions: &mut [Option<crate::model::Admission>],
+    preparing_image: &mut Option<RequestHandle>,
+    slot: usize,
+) -> Option<Active<'a>> {
+    admissions[slot] = None;
+    let removed = active[slot].take()?;
+    // When the worker already delivered `prepared_image`, no reply remains in flight to
+    // clear `preparing_image`, so releasing the slot must release the global preparation slot.
+    // When `prepared_image` is `None`, any in-flight worker reply clears `preparing_image`
+    // once drained by `complete_image_preparation`.
+    if removed.prepared_image.is_some() {
+        *preparing_image = None;
+    }
+    Some(removed)
+}
+
 fn cancel_stopped(
     stopped: &[RequestHandle],
     scheduler: &mut RequestScheduler,
     active: &mut [Option<Active<'_>>],
     admissions: &mut [Option<crate::model::Admission>],
+    preparing_image: &mut Option<RequestHandle>,
 ) -> Result<()> {
     for (index, &handle) in stopped.iter().enumerate() {
         // Several tokens from one completion can encounter the same poisoned grammar.
@@ -2847,8 +2931,7 @@ fn cancel_stopped(
             continue;
         }
         scheduler.cancel(handle)?;
-        active[handle.slot as usize] = None;
-        admissions[handle.slot as usize] = None;
+        clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
     }
     Ok(())
 }
@@ -2950,6 +3033,7 @@ mod tests {
                     top_k: 1,
                     ..Default::default()
                 },
+                core_parameters: Default::default(),
                 max_new_tokens: 16,
                 prompt: vec![7],
                 data: PromptData {
@@ -3205,6 +3289,7 @@ mod tests {
                 conditioned_inputs: vec![],
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 stop_sequences: vec![],
@@ -3539,6 +3624,7 @@ mod tests {
             admissions[handle.slot as usize] = Some(Admission {
                 handle,
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 prompt: vec![0],
                 data: PromptData {
@@ -3578,7 +3664,18 @@ mod tests {
         }
         assert_eq!(stopped, [failed; 3]);
         assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
-        cancel_stopped(&stopped, &mut scheduler, &mut active, &mut admissions).unwrap();
+        let mut preparing_image = Some(failed);
+        active[failed.slot as usize].as_mut().unwrap().prepared_image =
+            Some(crate::frontend::images::ProcessedImages::default());
+        cancel_stopped(
+            &stopped,
+            &mut scheduler,
+            &mut active,
+            &mut admissions,
+            &mut preparing_image,
+        )
+        .unwrap();
+        assert_eq!(preparing_image, None);
         assert!(scheduler.request(failed).is_err());
         assert!(active[failed.slot as usize].is_none());
         assert!(admissions[failed.slot as usize].is_none());
@@ -3637,6 +3734,7 @@ mod tests {
             &mut scheduler,
             &mut active,
             &mut admissions,
+            &mut None,
         )
         .unwrap();
         assert_eq!(scheduler.stats().retiring_slots, 1);
@@ -3680,6 +3778,7 @@ mod tests {
             &mut scheduler,
             &mut active,
             &mut admissions,
+            &mut None,
         )
         .unwrap_err();
         assert!(matches!(error, Error::Execution(ExecutionError::State(_))));

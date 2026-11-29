@@ -1341,7 +1341,7 @@ fn speculative_cohorts_are_selected_by_expected_lane_value() {
                 .observe(speculation::ProposalSource::Mtp, 0, 7, if index >= 6 { 7 } else { 0 }, true, None);
         }
     }
-    for batch in [1, 2, 4, 8] {
+    for batch in [1, 2, 4, 6, 8] {
         for width in [1, 3, 8] {
             set_cost(&mut s, GraphKind::Speculative, batch, width, 200 * MS);
         }
@@ -1626,17 +1626,11 @@ fn snapshot_enabling_a_shared_decode_batch_competes_by_the_complete_sequence_cos
     assert_eq!(plan.estimated_duration_ns(), MS / 10);
     let handle = plan.lanes[0].request;
     let tokens = s.request(handle).unwrap().generated_tokens;
-    for batch in crate::execution::BATCH_CAPACITIES
-        .into_iter()
-        .take_while(|b| *b <= 16)
-    {
+    for batch in [1, 2, 4, 6, 8, 12, 16] {
         set_cost(&mut s, GraphKind::Snapshot, batch, 1, 1000 * MS);
     }
     assert_eq!(s.plan().unwrap().kind, GraphKind::Speculative);
-    for batch in crate::execution::BATCH_CAPACITIES
-        .into_iter()
-        .take_while(|b| *b <= 16)
-    {
+    for batch in [1, 2, 4, 6, 8, 12, 16] {
         set_cost(&mut s, GraphKind::Snapshot, batch, 1, MS / 10);
     }
     assert_eq!(step(&mut s, 7).kind, GraphKind::Snapshot);
@@ -2211,9 +2205,9 @@ fn mixed_catalog_completes_common_concurrent_workloads_without_decode_starvation
     ] {
         let active: usize = prefills + decoders;
         let mut shapes = Vec::new();
-        for b in crate::execution::BATCH_CAPACITIES
+        for b in [2, 4, 6, 8, 12, 16, 24, 32, 64]
             .into_iter()
-            .filter(|b| *b >= 2 && *b <= active.next_power_of_two())
+            .filter(|b| *b <= active.next_power_of_two())
         {
             for p in [64, 512, 4096] {
                 for w in [1, 3, 8] {
@@ -3399,6 +3393,114 @@ fn terminal_age_starts_at_eos_and_survives_an_already_queued_decode() {
 }
 
 #[test]
+fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_it_unset() {
+    // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 256).
+    let mut s = engine_with_terminal_prefill(&[512]);
+    // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 768
+    // and selects non-terminal Prefill(512), setting deferred_prefill.
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
+
+    let handle = s
+        .admit(RequestSpec {
+            prompt: vec![1; 1024],
+            message_boundaries: vec![768, 1024],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    initialize(&mut s, handle);
+
+    let first = s.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.token_capacity, first.lanes[0].tokens),
+        (GraphKind::Prefill, 512, 512)
+    );
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence).unwrap();
+    complete(&mut s, &first, fence, 0, false);
+    assert!(s.request(handle).unwrap().deferred_prefill);
+
+    // Once Snapshot timing drops within the checkpoint budget, chunk 1 cuts at message boundary
+    // 768 (256 tokens, outside the terminal catalog), so both remaining chunks run regular
+    // Prefill(256) with deferred_prefill still set.
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+
+    let second = s.plan().unwrap();
+    assert_eq!(
+        (second.kind, second.token_capacity, second.lanes[0].tokens),
+        (GraphKind::Prefill, 256, 256)
+    );
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&second, fence).unwrap();
+    complete(&mut s, &second, fence, 0, false);
+    // Mid-request message boundary capture resumes Prefill and must not stamp terminal_since_ns.
+    let request = s.request(handle).unwrap();
+    assert_eq!(request.phase, RequestPhase::Snapshot);
+    assert_eq!(request.boundary_capture.unwrap().resume, RequestPhase::Prefill);
+    assert_eq!(request.accounting.terminal_since_ns, None);
+
+    let msg_snap = s.plan().unwrap();
+    assert_eq!(msg_snap.kind, GraphKind::Snapshot);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&msg_snap, fence).unwrap();
+    complete(&mut s, &msg_snap, fence, 0, false);
+    assert!(s.request(handle).unwrap().deferred_prefill);
+
+    // Final prefill finishes max_new_tokens=1 while deferred_prefill is still set, so phase
+    // derivation yields Finishing while the armed prompt capture transitions into Snapshot.
+    let third = s.plan().unwrap();
+    assert_eq!(
+        (third.kind, third.token_capacity, third.lanes[0].tokens),
+        (GraphKind::Prefill, 256, 256)
+    );
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&third, fence).unwrap();
+    s.advance_to(s.now_ns + 5 * MS).unwrap();
+    complete(&mut s, &third, fence, 0, false);
+
+    let since = s.now_ns;
+    let request = s.request(handle).unwrap();
+    assert_eq!(request.phase, RequestPhase::Snapshot);
+    assert_eq!(
+        request.boundary_capture.unwrap().resume,
+        RequestPhase::Finishing
+    );
+
+    s.advance_to(since + 5 * MS).unwrap();
+    assert_eq!(s.lane_values(0).0[handle.slot as usize].age_ms, 5.0);
+    assert_eq!(
+        s.request(handle).unwrap().accounting.terminal_since_ns,
+        Some(since)
+    );
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&snap, fence).unwrap();
+    let records = completion_records(&s, &snap, fence, 0);
+    s.complete(fence, &records, Default::default()).unwrap();
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Finishing);
+    assert!(s.finish(handle).unwrap().is_some());
+
+    // A prompt boundary capture that resumes Decode must also leave terminal_since_ns unset.
+    let continuing = add(&mut s, 2, 256, 8);
+    initialize(&mut s, continuing);
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&prefill, fence).unwrap();
+    complete(&mut s, &prefill, fence, 0, false);
+    let request = s.request(continuing).unwrap();
+    assert_eq!(request.phase, RequestPhase::Snapshot);
+    assert_eq!(request.boundary_capture.unwrap().resume, RequestPhase::Decode);
+    assert_eq!(request.accounting.terminal_since_ns, None);
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Snapshot);
+}
+
+#[test]
 fn terminal_cohort_matches_exhaustive_common_utility_scoring() {
     let mut s = engine(4, false);
     s.configure_policy(PolicyConfig::throughput()).unwrap();
@@ -3840,7 +3942,7 @@ fn registered_ragged_graphs_preserve_physical_width_above_average_row_budget() {
             });
             scheduler.measured_graph_durations(&graphs).unwrap();
             scheduler.capabilities.speculative_allocations = vec![(batch, 7, 8, packed, allocation)];
-            let registered: Vec<_> = crate::execution::BATCH_CAPACITIES.into_iter()
+            let registered: Vec<_> = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64].into_iter()
                 .take_while(|&capacity| capacity <= batch).map(|capacity| (capacity, 1))
                 .chain(std::iter::once((batch, 8))).collect();
             scheduler.speculative_graphs(&registered).unwrap();
@@ -5798,4 +5900,273 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
         (10_240, 10_000, PlanOrigin::Ordinary)
     );
     assert_eq!(span_sched.request(h).unwrap().consumed_tokens, 20_000);
+}
+
+fn retention_engine(pages: u32, snapshots: u32) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [19; 32],
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 512,
+            pages,
+            snapshots,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    let mut graphs = super::tests::duration_graphs(2);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Prefill => 2 * MS + g.token_capacity as u64 * MS / 64,
+            GraphKind::Decode => 10 * MS,
+            GraphKind::Snapshot => MS,
+            _ => MS / 10,
+        };
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s
+}
+
+/// Drives one request end-to-end through `admit`, `plan`, `commit`, `complete`, and `finish`,
+/// returning `(admission_reused_tokens, emitted_tokens)`.
+fn run_turn_to_completion(
+    s: &mut RequestScheduler,
+    prompt: Vec<u32>,
+    message_boundaries: Vec<usize>,
+    max_new_tokens: u32,
+) -> (u64, Vec<u32>) {
+    let h = s
+        .admit(RequestSpec {
+            prompt,
+            message_boundaries,
+            conditioning: vec![],
+            max_new_tokens,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let reused = s.request(h).unwrap().admission_reused_tokens;
+    let mut emitted = Vec::new();
+    while s.request(h).is_ok() {
+        let plan = s.plan().expect("active request must make progress");
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let dur = plan.estimated_duration_ns();
+        s.advance_to(s.now_ns + dur).unwrap();
+        let records = completion_records(s, &plan, fence, 0);
+        let tokens = s.complete(fence, &records, gpu_time(dur)).unwrap();
+        for token in tokens {
+            if token.request == h {
+                emitted.push(token.token);
+            }
+            s.published_output(token.request, fence).unwrap();
+        }
+        if s.request(h)
+            .is_ok_and(|r| r.phase == RequestPhase::Finishing && r.pending == 0)
+        {
+            s.finish(h).unwrap();
+        }
+    }
+    (reused, emitted)
+}
+
+#[test]
+fn policy_reverse_order_large_document_revisits_preserve_anchors_under_short_answers() {
+    // 12-snapshot pool serving 8 distinct 1,536-token document+question requests (Anchor at
+    // prompt end 1,536, short 24-token JSON reply). Under pure-LRU terminal eviction, 12 rows
+    // hold only 6 documents (6 anchors + 6 terminal endpoints). With age-discounted marginal-value
+    // budgeting on Endpoint captures, short 24-token replies skip recent 1,536-token Anchors and
+    // evict older Endpoint leaves instead, preserving 7/8 document Anchors on reverse revisit
+    // while still letting doc 7's Anchor reap doc 0's oldest Anchor by LRU.
+    let mut s = retention_engine(256, 12);
+    let docs: Vec<Vec<u32>> = (0..8u32)
+        .map(|i| {
+            let mut d = vec![100 + i; 1_536];
+            d[0] = 500 + i;
+            d
+        })
+        .collect();
+
+    for doc in &docs {
+        let (reused, emitted) = run_turn_to_completion(&mut s, doc.clone(), vec![1_536], 25);
+        assert_eq!(reused, 0);
+        assert_eq!(emitted.len(), 25);
+    }
+
+    let mut full_doc_hits = 0usize;
+    for (i, doc) in docs.iter().enumerate().rev() {
+        let mut prompt = doc.clone();
+        prompt.extend(vec![800 + i as u32; 32]);
+        let (reused, _) = run_turn_to_completion(&mut s, prompt, vec![1_536], 25);
+        if reused == 1_536 {
+            full_doc_hits += 1;
+        }
+    }
+    assert!(
+        full_doc_hits >= 7,
+        "expected at least 7/8 document anchors to survive short 24-token terminal captures, got {full_doc_hits}/8"
+    );
+}
+
+#[test]
+fn policy_steady_state_multiturn_chat_retains_terminal_checkpoints_without_starvation() {
+    // 3 interleaved multi-turn chat sessions over 6 turns each (18 turns total) in a small
+    // 8-snapshot pool that fills completely by turn 2. Active sessions must keep reusing prior
+    // turns' 128-token assistant replies in steady state via interior compaction and Endpoint LRU.
+    let mut s = retention_engine(512, 8);
+    let mut histories: Vec<Vec<u32>> = (0..3u32)
+        .map(|session| vec![100 + session; 128])
+        .collect();
+    let mut boundaries: Vec<Vec<usize>> = vec![vec![128]; 3];
+
+    let mut steady_state_terminal_hits = 0usize;
+    for turn in 0..6u32 {
+        for session in 0..3usize {
+            let mut prompt = histories[session].clone();
+            let user_msg = vec![200 + turn * 10 + session as u32; 64];
+            prompt.extend(&user_msg);
+            let mut msg_bounds = boundaries[session].clone();
+            msg_bounds.push(prompt.len());
+            let prior_consumed = histories[session].len() as u64;
+
+            let (reused, emitted) = run_turn_to_completion(&mut s, prompt.clone(), msg_bounds.clone(), 129);
+            assert_eq!(emitted.len(), 129);
+            if turn >= 3 {
+                // Terminal capture saves prompt + first 128 emitted tokens (excluding final pending token).
+                let expected_terminal = prior_consumed - 1;
+                assert_eq!(
+                    reused, expected_terminal,
+                    "steady-state turn {turn} of session {session} must reuse prior 128-token reply"
+                );
+                steady_state_terminal_hits += 1;
+            }
+            // Append full emitted assistant reply for the next turn's history.
+            prompt.extend(&emitted);
+            histories[session] = prompt;
+            boundaries[session] = msg_bounds;
+        }
+    }
+    assert_eq!(steady_state_terminal_hits, 9);
+}
+
+#[test]
+fn policy_regime_shift_ages_out_old_large_documents_for_newer_chat_workload() {
+    // Phase 1 loads 4 distinct 1,536-token documents into a 6-snapshot pool.
+    // Phase 2 shifts to 16 newer 256-token chats with 64-token replies, followed by a 2-turn
+    // conversation. Old Phase-1 documents must age out cleanly rather than pinning the pool.
+    let mut s = retention_engine(512, 6);
+    let old_docs: Vec<Vec<u32>> = (0..4u32)
+        .map(|i| vec![100 + i; 1_536])
+        .collect();
+    for (i, doc) in old_docs.iter().enumerate() {
+        let mut prompt = doc.clone();
+        prompt.extend(vec![300 + i as u32; 32]);
+        let (reused, _) = run_turn_to_completion(&mut s, prompt, vec![1_536], 17);
+        assert_eq!(reused, 0);
+    }
+
+    for i in 0..16u32 {
+        let prompt = vec![400 + i; 256];
+        let _ = run_turn_to_completion(&mut s, prompt, vec![224], 65);
+    }
+
+    // Old Phase-1 documents should have aged out and been reaped by the newer workload.
+    let mut surviving_old = 0usize;
+    for doc in &old_docs {
+        let mut history = PrefixHistory::new([19; 32]);
+        history.append(doc, &[]).unwrap();
+        if s.cache.lookup(&history).unwrap().checkpoint.is_some() {
+            surviving_old += 1;
+        }
+    }
+    assert_eq!(
+        surviving_old, 0,
+        "stale Phase-1 document anchors must age out and be reaped by newer traffic"
+    );
+
+    // A fresh multi-turn conversation in Phase 2 must retain its 64-token terminal reply.
+    let turn1_prompt = vec![900; 256];
+    let (reused1, emitted1) = run_turn_to_completion(&mut s, turn1_prompt.clone(), vec![256], 65);
+    assert_eq!(reused1, 0);
+    let mut turn2_prompt = turn1_prompt;
+    turn2_prompt.extend(&emitted1);
+    turn2_prompt.extend(vec![901; 32]);
+    let (reused2, _) = run_turn_to_completion(&mut s, turn2_prompt, vec![256, 353], 33);
+    assert_eq!(
+        reused2,
+        256 + 64,
+        "Phase-2 multi-turn continuation must restore full prompt plus 64-token reply"
+    );
+}
+
+#[test]
+fn policy_long_reasoning_reply_reclaims_stale_short_anchors_for_next_turn() {
+    // 5-snapshot pool: 4 rows hold older trivial 128-token short-chat Anchors.
+    // A new reasoning turn uses the 5th row for its 256-token Anchor and generates 256 consumed
+    // reasoning tokens; its terminal capture must outweigh and reap the oldest 128-token Anchor
+    // so Turn 2 restores all 512 tokens instead of re-prefilling 256 reasoning tokens.
+    let mut s = retention_engine(512, 5);
+    for i in 0..4u32 {
+        let prompt = vec![100 + i; 128];
+        let _ = run_turn_to_completion(&mut s, prompt, vec![128], 1);
+    }
+
+    let turn1_prompt = vec![500; 256];
+    let (reused1, emitted1) = run_turn_to_completion(&mut s, turn1_prompt.clone(), vec![256], 257);
+    assert_eq!(reused1, 0);
+    assert_eq!(emitted1.len(), 257);
+
+    let mut turn2_prompt = turn1_prompt;
+    turn2_prompt.extend(&emitted1);
+    turn2_prompt.extend(vec![501; 32]);
+    let (reused2, _) = run_turn_to_completion(&mut s, turn2_prompt, vec![256, 545], 17);
+    assert_eq!(
+        reused2, 512,
+        "Turn 2 must restore prompt (256) plus full reasoning output (256)"
+    );
+}
+
+#[test]
+fn policy_hot_document_anchors_survive_burst_of_short_single_turn_noise() {
+    // 6-snapshot pool: 3 hot 2,048-token shared documents (Anchor at 2,048, 16-token reply)
+    // fill all 6 rows (A0, T0, A1, T1, A2, T2). A one-off short 128-token chat arrives: its
+    // Anchor evicts T0 by LRU, and then its 16-token terminal Endpoint must NOT evict A0
+    // (2,048 / (1 + age) > 16), evicting T1 instead so all 3 hot 2,048-token documents survive.
+    // Re-visiting each hot document between further noisy short chats keeps all 3 hot Anchors
+    // intact while short noisy terminal replies rotate through Endpoint rows.
+    let mut s = retention_engine(512, 6);
+    let hot_docs: Vec<Vec<u32>> = (0..3u32)
+        .map(|i| vec![100 + i; 2_048])
+        .collect();
+    for doc in &hot_docs {
+        let _ = run_turn_to_completion(&mut s, doc.clone(), vec![2_048], 17);
+    }
+
+    // One noisy short chat: Anchor evicts T0, 16-token terminal evicts T1 rather than A0.
+    let _ = run_turn_to_completion(&mut s, vec![400; 128], vec![128], 17);
+
+    // Every hot 2,048-token document survives and hits its full Anchor prefix.
+    for (i, doc) in hot_docs.iter().enumerate() {
+        let mut prompt = doc.clone();
+        prompt.extend(vec![600 + i as u32; 32]);
+        let (reused, _) = run_turn_to_completion(&mut s, prompt, vec![2_048], 17);
+        assert_eq!(
+            reused, 2_048,
+            "hot 2,048-token document {i} must survive a short-reply single-turn interruption"
+        );
+    }
 }

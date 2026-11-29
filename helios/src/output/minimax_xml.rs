@@ -89,13 +89,13 @@ fn container(schema: &Value) -> Option<(&str, &Value)> {
 }
 
 fn convert(value: Element, schema: Option<&Value>) -> Value {
-    let schema = schema.filter(|s| s.is_object());
+    let schema = schema.filter(|s| s.is_object() || s.as_bool() == Some(true));
     let shape = schema.and_then(container);
     match value {
         Element::Text(text) => {
             let mut types = Vec::new();
-            super::chatml::parameter_types(schema, &mut types);
-            if text.trim().is_empty() && !types.contains(&"string") {
+            let unconstrained = super::chatml::parameter_types(schema, &mut types);
+            if text.trim().is_empty() && !unconstrained && !types.contains(&"string") {
                 match shape {
                     Some(("array", _)) => return Value::Array(Vec::new()),
                     Some(("object", _)) => return Value::Object(Map::new()),
@@ -140,14 +140,12 @@ fn object(elements: Vec<(String, Element)>, schema: Option<&Value>) -> Value {
 }
 
 pub struct MiniMaxXml;
-impl super::tagged::ToolDialect for MiniMaxXml {
-    const NAME: &'static str = "namespace XML";
-    const TRIM_NEWLINES: bool = false;
-    const OPEN: &'static str = "]<]minimax[>[<tool_call>";
-    const CLOSE: &'static str = "]<]minimax[>[</tool_call>";
-    const FUNCTION: Option<(&'static str, &'static str)> = Some((INVOKE, INVOKE_END));
-
-    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+impl MiniMaxXml {
+    fn parse_body(
+        body: &str,
+        tools: &[Value],
+        allow_unclosed_invoke: bool,
+    ) -> Result<Vec<(String, String)>> {
         let mut rest = body.trim();
         let mut calls = Vec::new();
         while !rest.is_empty() {
@@ -161,22 +159,49 @@ impl super::tagged::ToolDialect for MiniMaxXml {
             if name.is_empty() {
                 return Err("tool function name is empty".into());
             }
-            let schema = tools
+            let function = tools
                 .iter()
-                .find(|t| t["function"]["name"].as_str() == Some(name))
-                .and_then(|tool| tool["function"].get("parameters"));
-            let (mut parameters, tail) = tail
-                .split_once(INVOKE_END)
-                .ok_or("unterminated XML invocation")?;
+                .filter_map(|tool| tool.get("function"))
+                .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
+            let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
+            let schema = function.and_then(|tool| tool.get("parameters"));
+            let (mut parameters, next, closed) = match tail.split_once(INVOKE_END) {
+                Some((parameters, next)) => (parameters, next, true),
+                None if allow_unclosed_invoke && !strict => (tail, "", false),
+                None => return Err("unterminated XML invocation".into()),
+            };
             let mut values = Vec::new();
             while let Some((name, value, tail)) = element(parameters.trim_start(), 1) {
                 values.push((name, value));
                 parameters = tail;
             }
+            if !closed && (values.is_empty() || !parameters.trim().is_empty()) {
+                return Err("unterminated XML invocation".into());
+            }
             calls.push((name.to_owned(), object(values, schema).to_string()));
-            rest = tail.trim_start();
+            rest = next.trim_start();
+        }
+        if allow_unclosed_invoke && calls.is_empty() {
+            return Err("XML tool call requires an invoke tag".into());
         }
         Ok(calls)
+    }
+}
+impl super::tagged::ToolDialect for MiniMaxXml {
+    const NAME: &'static str = "namespace XML";
+    const TRIM_NEWLINES: bool = false;
+    const OPEN: &'static str = "]<]minimax[>[<tool_call>";
+    const CLOSE: &'static str = "]<]minimax[>[</tool_call>";
+    const FUNCTION: Option<(&'static str, &'static str)> = Some((INVOKE, INVOKE_END));
+
+    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        Self::parse_body(body, tools, false)
+    }
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
+        Self::parse_body(body, tools, true).map(Some)
+    }
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        Self::parse_body(body, tools, true)
     }
 }
 
@@ -265,5 +290,154 @@ mod tests {
             let body = format!("{INVOKE}{name}>{INVOKE_END}");
             assert!(MiniMaxXml::parse(&body, &tools).is_err());
         }
+    }
+
+    #[test]
+    fn unclosed_minimax_invocations_recover_complete_elements_at_eos_or_tool_close() {
+        use crate::output::{
+            Input, ModelOutput, Termination,
+            tagged::{OutputConfig, OutputStart, TaggedOutput},
+        };
+        use crate::server::output::Accumulator;
+
+        let tools = vec![json!({"function":{"name":"lookup","parameters":{"properties":{
+            "n":{"type":"integer"},
+            "items":{"type":"array","items":{"type":"string"}}
+        }}}})];
+        let open = MiniMaxXml::OPEN;
+        let close = MiniMaxXml::CLOSE;
+        for (text, content, expected_calls) in [
+            (
+                format!("{open}\n{INVOKE}'lookup'>{ELEMENT}n>3{NAMESPACE}</n>\n"),
+                None,
+                vec![("lookup", json!({"n":3}))],
+            ),
+            (
+                format!("{open}{INVOKE}'lookup'>{ELEMENT}items>{ELEMENT}item>café{NAMESPACE}</item>{NAMESPACE}</items>"),
+                None,
+                vec![("lookup", json!({"items":["café"]}))],
+            ),
+            (
+                format!("{open}{INVOKE}'lookup'>{ELEMENT}n>3{NAMESPACE}</n>{close}Done."),
+                Some("Done."),
+                vec![("lookup", json!({"n":3}))],
+            ),
+            (
+                format!("{open}{INVOKE}'lookup'>{ELEMENT}n>1{NAMESPACE}</n>{INVOKE_END}\n{INVOKE}'search'>{ELEMENT}q>7{NAMESPACE}</q>"),
+                None,
+                vec![("lookup", json!({"n":1})), ("search", json!({"q":"7"}))],
+            ),
+        ] {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = TaggedOutput::<MiniMaxXml>::new(OutputConfig {
+                    structured: false,
+                    start: OutputStart::Content,
+                    tools: tools.clone(),
+                });
+                let mut output = Accumulator::new("minimax-eos".into());
+                for part in [&text[..split], &text[split..]] {
+                    output
+                        .apply(parser.push(Input::Text(part)).unwrap())
+                        .unwrap();
+                }
+                output
+                    .apply(parser.finish(Termination::Eos).unwrap())
+                    .unwrap();
+                output.finish().unwrap();
+                let message = output.message();
+                assert_eq!(
+                    message.get("content").and_then(Value::as_str),
+                    content,
+                    "{text:?} split {split}"
+                );
+                let calls = message["tool_calls"].as_array().unwrap();
+                assert_eq!(calls.len(), expected_calls.len(), "{text:?} split {split}");
+                for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                    assert_eq!(call["function"]["name"], *name, "{text:?} split {split}");
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(&args, expected_args, "{text:?} split {split}");
+                }
+            }
+        }
+        for invalid in [
+            open.to_owned(),
+            format!("{open}{close}"),
+            format!("{open}{INVOKE}'lookup'>"),
+            format!("{open}{INVOKE}'lookup'>{close}"),
+            format!("{open}{INVOKE}'lookup'>{ELEMENT}n>3"),
+            format!("{open}{INVOKE}'lookup'>{ELEMENT}n>3{NAMESPACE}</n>{ELEMENT}b>broken"),
+            format!("{open}{INVOKE}'lookup'>{ELEMENT}n>3{NAMESPACE}</n>{NAMESPACE}</inv"),
+            format!("{open}{INVOKE}'lookup'>{ELEMENT}n>1{NAMESPACE}</n>{INVOKE}'search'>{ELEMENT}q>2{NAMESPACE}</q>"),
+        ] {
+            let mut parser = TaggedOutput::<MiniMaxXml>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            });
+            let pushed = parser.push(Input::Text(&invalid));
+            assert!(
+                pushed.is_err() || parser.finish(Termination::Eos).is_err(),
+                "{invalid:?}"
+            );
+        }
+        // Strict tool requires explicit `</invoke>`.
+        let mut strict_parser = TaggedOutput::<MiniMaxXml>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({"function":{"name":"lookup","strict":true,"parameters":{
+                "type":"object","additionalProperties":false,"required":["n"],
+                "properties":{"n":{"type":"integer"}}
+            }}})],
+        });
+        strict_parser
+            .push(Input::Text(&format!(
+                "{open}{INVOKE}'lookup'>{ELEMENT}n>3{NAMESPACE}</n>"
+            )))
+            .unwrap();
+        assert!(strict_parser.finish(Termination::Eos).is_err());
+
+        // Non-EOS termination causes always omit unclosed calls.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = TaggedOutput::<MiniMaxXml>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            });
+            parser
+                .push(Input::Text(&format!(
+                    "{open}{INVOKE}'lookup'>{ELEMENT}n>3{NAMESPACE}</n>"
+                )))
+                .unwrap();
+            assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn unconstrained_and_typeless_container_schemas_preserve_json_values() {
+        let args = parse(
+            &format!(
+                "{ELEMENT}value>[\"user_input\"]{NAMESPACE}</value>\
+                 {ELEMENT}plain>hello{NAMESPACE}</plain>\
+                 {ELEMENT}empty_list>{NAMESPACE}</empty_list>"
+            ),
+            json!({
+                "properties": {
+                    "value": {},
+                    "plain": {},
+                    "empty_list": {"items": {"type": "integer"}}
+                }
+            }),
+        );
+        assert_eq!(
+            args,
+            json!({"value": ["user_input"], "plain": "hello", "empty_list": []})
+        );
     }
 }

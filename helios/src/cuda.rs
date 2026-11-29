@@ -78,6 +78,7 @@ type MemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
 type MemFree = unsafe extern "C" fn(u64) -> c_int;
 type MemsetD8 = unsafe extern "C" fn(u64, u8, usize, Handle) -> c_int;
 type CopyDtoD = unsafe extern "C" fn(u64, u64, usize, Handle) -> c_int;
+type CopyAsync = unsafe extern "C" fn(u64, u64, usize, Handle) -> c_int;
 
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
 const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
@@ -142,6 +143,9 @@ struct AccessDescriptor {
 const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ATTRIBUTE_INTEGRATED: c_int = 18;
 /// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`: the host NUMA node closest to the device, or -1.
 const ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 /// `CU_MEM_ALLOCATION_TYPE_PINNED`.
@@ -200,7 +204,7 @@ struct Driver {
     #[cfg(feature = "runtime-core")]
     device_uuid: DeviceUuid,
     event_synchronize: StreamOperation,
-    memcpy_batch: MemcpyBatch,
+    memcpy_batch: Option<MemcpyBatch>,
     address_reserve: AddressReserve,
     address_free: AddressFree,
     memory_create: MemoryCreate,
@@ -218,6 +222,7 @@ struct Driver {
     mem_free: MemFree,
     memset_d8: MemsetD8,
     copy_dtod: CopyDtoD,
+    copy_async: CopyAsync,
 }
 
 impl Driver {
@@ -274,7 +279,10 @@ impl Driver {
                 #[cfg(feature = "runtime-core")]
                 device_uuid: symbol!("cuDeviceGetUuid"),
                 event_synchronize: symbol!("cuEventSynchronize"),
-                memcpy_batch: symbol!("cuMemcpyBatchAsync_v2"),
+                memcpy_batch: library
+                    .get::<MemcpyBatch>(b"cuMemcpyBatchAsync_v2\0")
+                    .ok()
+                    .map(|f| *f),
                 address_reserve: symbol!("cuMemAddressReserve"),
                 address_free: symbol!("cuMemAddressFree"),
                 memory_create: symbol!("cuMemCreate"),
@@ -292,6 +300,7 @@ impl Driver {
                 mem_free: symbol!("cuMemFree_v2"),
                 memset_d8: symbol!("cuMemsetD8Async"),
                 copy_dtod: symbol!("cuMemcpyDtoDAsync_v2"),
+                copy_async: symbol!("cuMemcpyAsync"),
                 _library: library,
             }))
         }
@@ -520,13 +529,25 @@ impl Drop for DeviceHostParts {
     }
 }
 
+/// `CUDA_ERROR_INVALID_VALUE` (1) or `CUDA_ERROR_NOT_SUPPORTED` (801), returned by
+/// CUDA drivers on platforms without `CU_MEM_LOCATION_TYPE_HOST_NUMA` VMM support
+/// (such as Windows WDDM and integrated Tegra/GA10B GPUs).
+fn is_host_numa_unsupported(status: c_int) -> bool {
+    matches!(status, 1 | 801)
+}
+
 /// Reserve one range and back it with one pinned host part per `(context,
 /// device, bytes)` request, in request order. Each part is created on the host
 /// NUMA node closest to its device, rounded up to the allocation granularity,
 /// and made accessible to that device and the host only. Each request's
 /// context is made current on the calling thread while its part is planned
 /// and created.
-pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<DeviceHostParts> {
+///
+/// Returns `Ok(None)` when the driver reports `HOST_NUMA` VMM allocation is
+/// unsupported on this platform; real failures (such as out-of-memory) return `Err`.
+pub(crate) fn try_map_device_host_parts(
+    requests: &[(usize, i32, usize)],
+) -> Result<Option<DeviceHostParts>> {
     let invalid = |message: String| Error::execution(ExecutionError::State, message);
     if requests.is_empty() || requests.iter().any(|(_, _, bytes)| *bytes == 0) {
         return Err(invalid(
@@ -553,16 +574,20 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
         // this call; every output pointer is valid for its call.
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
-            driver.check(
-                "cuDeviceGetAttribute",
-                (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device),
-            )?;
+            let node_status =
+                (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device);
+            if is_host_numa_unsupported(node_status) {
+                return Ok(None);
+            }
+            driver.check("cuDeviceGetAttribute", node_status)?;
             // A host without NUMA reports -1 and takes node 0.
             properties.location.id = node.max(0);
-            driver.check(
-                "cuMemGetAllocationGranularity",
-                (driver.granularity)(&mut granularity, &properties, GRANULARITY_MINIMUM),
-            )?;
+            let gran_status =
+                (driver.granularity)(&mut granularity, &properties, GRANULARITY_MINIMUM);
+            if is_host_numa_unsupported(gran_status) {
+                return Ok(None);
+            }
+            driver.check("cuMemGetAllocationGranularity", gran_status)?;
         }
         let granularity = granularity.max(1);
         let offset = total.checked_next_multiple_of(granularity);
@@ -613,10 +638,11 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
         // reservation, and `memory` records each step so its drop undoes it.
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
-            driver.check(
-                "cuMemCreate",
-                (driver.memory_create)(&mut handle, nbytes, &properties, 0),
-            )?;
+            let create_status = (driver.memory_create)(&mut handle, nbytes, &properties, 0);
+            if is_host_numa_unsupported(create_status) {
+                return Ok(None);
+            }
+            driver.check("cuMemCreate", create_status)?;
             memory.parts.push(HostPart {
                 offset,
                 nbytes,
@@ -627,13 +653,26 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
             if let Some(part) = memory.parts.last_mut() {
                 part.mapped = true;
             }
-            driver.check(
-                "cuMemSetAccess",
-                (driver.memory_access)(start, nbytes, access.as_ptr(), access.len()),
-            )?;
+            let access_status =
+                (driver.memory_access)(start, nbytes, access.as_ptr(), access.len());
+            if is_host_numa_unsupported(access_status) {
+                return Ok(None);
+            }
+            driver.check("cuMemSetAccess", access_status)?;
         }
     }
-    Ok(memory)
+    Ok(Some(memory))
+}
+
+/// Like [`try_map_device_host_parts`], returning an error when `HOST_NUMA` VMM
+/// allocation is unsupported on this device or driver.
+pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<DeviceHostParts> {
+    try_map_device_host_parts(requests)?.ok_or_else(|| {
+        Error::execution(
+            ExecutionError::State,
+            "HOST_NUMA virtual memory allocation is not supported on this device or driver",
+        )
+    })
 }
 
 pub(crate) struct Stream {
@@ -708,6 +747,17 @@ impl Stream {
         })
     }
 
+    /// Report whether `device` is integrated with host memory and SoC power.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_integrated(&self, device: i32) -> Result<bool> {
+        let mut integrated = 0;
+        // SAFETY: `device` is a valid CUDA device ordinal and `integrated` is a valid output pointer.
+        self.driver.check("cuDeviceGetAttribute(INTEGRATED)", unsafe {
+            (self.driver.device_attribute)(&mut integrated, ATTRIBUTE_INTEGRATED, device)
+        })?;
+        Ok(integrated != 0)
+    }
+
     /// A stream at the lowest priority the context supports, for copies that
     /// must yield to model work.
     pub(crate) fn open_lowest_priority(context: usize, expected_device: i32) -> Result<Self> {
@@ -748,27 +798,39 @@ impl Stream {
         if sizes.is_empty() {
             return Ok(());
         }
-        let attributes = CopyAttributes {
-            source_order: SOURCE_ORDER_STREAM,
-            source_location: [0; 2],
-            destination_location: [0; 2],
-            flags: 0,
-        };
-        let first_entry = [0usize];
-        // SAFETY: The arrays have equal validated lengths, the single attribute
-        // applies from entry 0, and the caller guarantees every range's lifetime.
-        self.driver.check("cuMemcpyBatchAsync_v2", unsafe {
-            (self.driver.memcpy_batch)(
-                destinations.as_ptr(),
-                sources.as_ptr(),
-                sizes.as_ptr(),
-                sizes.len(),
-                &attributes,
-                first_entry.as_ptr(),
-                1,
-                self.handle as Handle,
-            )
-        })
+        if let Some(memcpy_batch) = self.driver.memcpy_batch {
+            let attributes = CopyAttributes {
+                source_order: SOURCE_ORDER_STREAM,
+                source_location: [0; 2],
+                destination_location: [0; 2],
+                flags: 0,
+            };
+            let first_entry = [0usize];
+            // SAFETY: The arrays have equal validated lengths, the single attribute
+            // applies from entry 0, and the caller guarantees every range's lifetime.
+            return self.driver.check("cuMemcpyBatchAsync_v2", unsafe {
+                memcpy_batch(
+                    destinations.as_ptr(),
+                    sources.as_ptr(),
+                    sizes.as_ptr(),
+                    sizes.len(),
+                    &attributes,
+                    first_entry.as_ptr(),
+                    1,
+                    self.handle as Handle,
+                )
+            });
+        }
+        // Fallback for CUDA < 13.0 drivers (e.g. JetPack 6 / CUDA 12.6 on Jetson Orin
+        // and discrete CUDA 12.x GPUs) where cuMemcpyBatchAsync_v2 is absent: issue
+        // individual UVA stream-ordered copies via cuMemcpyAsync, which accepts device
+        // addresses, registered host aliases, and raw cuMemHostAlloc(..., flags=0) pointers.
+        for ((&dst, &src), &size) in destinations.iter().zip(sources.iter()).zip(sizes.iter()) {
+            self.driver.check("cuMemcpyAsync", unsafe {
+                (self.driver.copy_async)(dst, src, size, self.handle as Handle)
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn launch(&self, graph: usize) -> Result<()> {

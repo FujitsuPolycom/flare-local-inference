@@ -439,28 +439,7 @@ impl ServerConfig {
 }
 
 pub(crate) fn image_limits(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<ImageLimits> {
-    let live_patches = vision
-        .features_per_request
-        .checked_mul(vision.patches_per_feature)
-        .ok_or("prepared image patch capacity overflow")?;
-    let max_patches_per_image = vision
-        .patch_capacities
-        .last()
-        .copied()
-        .ok_or("vision requires a captured patch capacity")?
-        .min(live_patches);
-    let max_total_patches = context_tokens.checked_mul(vision.patches_per_feature)
-        .ok_or("image context patch capacity overflow")?;
-    if context_tokens == 0 || context_tokens > i32::MAX as usize {
-        return Err("image context capacity must fit positive int32 indices".into());
-    }
-    Ok(ImageLimits {
-        max_images: context_tokens,
-        max_patches_per_image,
-        max_total_patches,
-        patches_per_feature: vision.patches_per_feature,
-        ..ImageLimits::default()
-    })
+    ImageLimits::for_vision(vision, context_tokens)
 }
 
 #[cfg(test)]
@@ -491,7 +470,10 @@ mod tests {
             assert_eq!(limits.patches_per_feature, merge);
             assert_eq!(limits.max_image_tokens_per_prompt(), features * 3);
             assert_eq!(limits.max_image_tokens_per_image(), graph_patches.min(total) / merge);
+            let expected_retention = ((graph_patches.min(total) as u64) * 4096).clamp(16 << 20, 64 << 20);
+            assert_eq!(limits.source_retention_bytes().unwrap(), expected_retention);
             let processor = ImageProcessor::load(ImageSettings::Moonvit {}, limits).unwrap();
+            assert_eq!(processor.preparation_counts().decoded_source_capacity, expected_retention);
             let geometry = processor.geometry(3584, 3584);
             if graph_patches == 65536 {
                 let geometry = geometry.unwrap();

@@ -5397,6 +5397,7 @@ mod tests {
                         hash_buffer: "h".into(),
                         ready_event: "e".into(),
                         request_buffer: "r".into(),
+                        prefetch_buffer: "p".into(),
                         encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
                         global_scale: 1.0,
                         shards: vec![],
@@ -5458,6 +5459,7 @@ mod tests {
                         hash_buffer: "h".into(),
                         ready_event: "e".into(),
                         request_buffer: "r".into(),
+                        prefetch_buffer: "p".into(),
                         encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
                         global_scale: 1.0,
                         shards: vec![],
@@ -5534,6 +5536,7 @@ mod tests {
                         hash_buffer: "h".into(),
                         ready_event: "e".into(),
                         request_buffer: "r".into(),
+                        prefetch_buffer: "p".into(),
                         encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
                         global_scale: 1.0,
                         shards,
@@ -8521,6 +8524,7 @@ mod tests {
         assert!(table.weights.is_none());
         assert!(table.scales.is_none());
         assert_eq!(table.request_buffer, "r");
+        assert_eq!(table.prefetch_buffer, "p");
         assert_eq!(table.shards.len(), 2);
         let catalog = selected.catalog().clone();
         let files = metadata
@@ -9462,6 +9466,13 @@ mod tests {
                     }),
                 },
                 runtime::PreparationParameter {
+                    key: "speculation.method".into(),
+                    scope: runtime::PreparationParameterScope::DraftWeight as i32,
+                    value: Some(runtime::PreparationValue {
+                        value: Some(runtime::preparation_value::Value::StringValue("dflash2".into())),
+                    }),
+                },
+                runtime::PreparationParameter {
                     key: "speculation.vocabulary_parallel_sampling".into(),
                     scope: runtime::PreparationParameterScope::Combine as i32,
                     value: Some(runtime::PreparationValue {
@@ -9497,6 +9508,32 @@ mod tests {
         let tp2_body = wire::DeploymentBody::decode(envelope.deployments[1].body.as_slice()).unwrap();
         assert!(tp1_body.rebuild.is_some() && tp1_body.preparation.is_none());
         assert!(tp2_body.rebuild.is_none() && tp2_body.preparation.as_ref() == Some(&modern_tp2));
+
+        // A different drafter method must reject combination.
+        let mut wrong_method = modern_tp2.clone();
+        wrong_method
+            .parameters
+            .iter_mut()
+            .find(|p| p.key == "speculation.method")
+            .unwrap()
+            .value = Some(runtime::PreparationValue {
+            value: Some(runtime::preparation_value::Value::StringValue("mtp".into())),
+        });
+        let tp2_wrong_method = publish_source_full(
+            &scratch, "cross-tp2-wrong-method", 2, &[half0, half1], &[col0.as_slice(), col1.as_slice()],
+            &key, &publisher, "model", EngramFixture::None, Some(wrong_method), None, false,
+        );
+        let method_error = combine(&CombineRequest {
+            sources: &[tp1.clone(), tp2_wrong_method],
+            output: &scratch.join("cross-wrong-method-combined"),
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err();
+        assert!(method_error.to_string().contains("preparation semantics"), "{method_error}");
 
         // A new semantic Ignition parameter in Combine scope must match across deployments.
         let mut mismatch = modern_tp2;

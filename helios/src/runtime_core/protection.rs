@@ -1668,6 +1668,16 @@ impl PayloadSource {
     fn supporting_payload_ids(&self) -> Result<std::collections::BTreeSet<Vec<u8>>> {
         let mut ids = std::collections::BTreeSet::new();
         for rank in self.authorized.verified().ranks() {
+            for initializer in &rank.initializers {
+                let Some(use_) = initializer.source.as_ref() else {
+                    continue;
+                };
+                if use_.role == payload_wire::PayloadRole::InitialState as i32
+                    && let Some(slice) = use_.slice.as_ref()
+                {
+                    ids.insert(slice.payload_id.clone());
+                }
+            }
             for module in &rank.modules {
                 for global in &module.globals {
                     if let Some(slice) = global
@@ -2070,6 +2080,7 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
                     ready_event: table.ready_event.clone(),
                     encoding: table.encoding,
                     request_buffer: table.request_buffer.clone(),
+                    prefetch_buffer: table.prefetch_buffer.clone(),
                     global_scale: table.global_scale,
                     // A rank-selective copy holds only the partitions of the ranks it verifies:
                     // keep every shard's geometry, but resolve planes only for those ranks.
@@ -3440,12 +3451,31 @@ mod payload_core_tests {
                 format!("initializer rank {rank}").as_bytes(),
                 pw::PayloadRole::Weights,
             );
+            let (state_id, state_len, state_payload) = payload(
+                &format!("initial-state/rank-{rank}.safetensors"),
+                format!("initial state rank {rank}").as_bytes(),
+                pw::PayloadRole::InitialState,
+            );
             let (global_id, global_len, global) = payload(
                 &format!("globals/rank-{rank}.safetensors"),
                 format!("module global rank {rank}").as_bytes(),
                 pw::PayloadRole::InitialState,
             );
             let mut body = rank_body("sm120-tp2", rank, weight_id.as_bytes(), weight_len);
+            body.allocations.push(pw::Allocation {
+                name: format!("initial-state-{rank}"),
+                nbytes: state_len,
+                alignment: 256,
+                address: Some(0x10_0000),
+                memory: 0,
+                sizing: None,
+                relocations: vec![],
+            });
+            body.initializers.push(pw::Initializer {
+                allocation: format!("initial-state-{rank}"),
+                destination_offset: 0,
+                source: Some(use_of(state_id, state_len, pw::PayloadRole::InitialState)),
+            });
             body.modules[0].globals.push(pw::ModuleGlobal {
                 symbol: format!("global_{rank}"),
                 contents: Some(use_of(global_id, global_len, pw::PayloadRole::InitialState)),
@@ -3454,7 +3484,7 @@ mod payload_core_tests {
             });
             ranks.push(PublishRank {
                 body,
-                payloads: vec![weight, global],
+                payloads: vec![weight, state_payload, global],
                 resources: resources(),
             });
         }
@@ -3747,7 +3777,7 @@ mod payload_core_tests {
     #[test]
     fn payload_stored_data_hashes_every_selected_role_and_respects_rank_scope() {
         use crate::core::reader::Metadata;
-        for role in ["frontend", "global", "engram", "executable"] {
+        for role in ["frontend", "global", "initial-state", "engram", "executable"] {
             let (root, publishers) = engram_core();
             let baseline =
                 VerifiedCore::open_tensor_parallel(&root, &publishers, 2, None).unwrap();
@@ -3757,6 +3787,7 @@ mod payload_core_tests {
             let needle = match role {
                 "frontend" => "assets/tokenizer",
                 "global" => "globals/rank-0",
+                "initial-state" => "initial-state/rank-0",
                 "engram" => "engram/shared-weights",
                 "executable" => "deployments/sm120-tp2/rank-0/graphs",
                 _ => unreachable!(),
@@ -3812,6 +3843,7 @@ mod payload_core_tests {
         for (name, optional) in [
             ("frontend.tokenizer", false),
             ("globals/rank-1", false),
+            ("initial-state/rank-1", false),
             ("engram/shared-weights", true),
             ("engram/shared-scales", true),
             ("engram/shard-1-weights", true),
@@ -3844,7 +3876,12 @@ mod payload_core_tests {
         }
 
         let (root, publishers) = engram_core();
-        for name in ["globals/rank-0", "engram/shard-0-weights", "weights/rank-0"] {
+        for name in [
+            "globals/rank-0",
+            "initial-state/rank-0",
+            "engram/shard-0-weights",
+            "weights/rank-0",
+        ] {
             let metadata = payload_reader::Metadata::open(&root).unwrap();
             let location = metadata.locations.locations.iter().find(|location| location.file.contains(name)).unwrap();
             corrupt_payload_companion(&root.join(&location.file));
@@ -3886,6 +3923,7 @@ mod payload_core_tests {
             "{names:?}"
         );
         assert!(names.contains(&"weights/rank-1.safetensors"), "{names:?}");
+        assert!(names.contains(&"initial-state/rank-1.safetensors"), "{names:?}");
         assert!(names.contains(&"globals/rank-1.safetensors"), "{names:?}");
         let ranks = payload.source.authorized.verified().ranks();
         let metadata = crate::core::reader::Metadata::open(&root).unwrap();
@@ -3898,6 +3936,7 @@ mod payload_core_tests {
             assert!(names.contains(&location.file.as_str()), "{names:?}");
         }
         assert!(!names.contains(&"weights/rank-0.safetensors"), "{names:?}");
+        assert!(!names.contains(&"initial-state/rank-0.safetensors"), "{names:?}");
         assert!(!names.contains(&"globals/rank-0.safetensors"), "{names:?}");
         let _ = std::fs::remove_dir_all(root);
     }

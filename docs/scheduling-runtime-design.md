@@ -40,7 +40,10 @@ For learned proposals D counts produced candidate positions, including greedy
 proposals. For copy proposals it bounds the supplied prefix and contributes no
 learned-proposal draws to sampling metrics.
 
-Ignition captures power-of-two request buckets through padded concurrency.
+Ignition captures request buckets from its preparation catalog
+(`1, 2, 4, 6, 8, 12, 16, 24, 32, 64`) through padded concurrency; Helios
+enumerates and schedules whatever valid batch capacities (`1..=request_slots`)
+the loaded core declares.
 The `--speculative-token-capacity R` envelope bounds aggregate target rows for
 wider programs. Rectangular programs require B × W <= R; ragged programs require
 P <= R. Each recipe captures its concrete supported shapes. Load-time selection
@@ -275,8 +278,10 @@ and clips work to that candidate's capacity. Refresh and discovery plans
 retain their capacities and clip work to fit. Atomic image spans, feature windows,
 and prompt length also restrict logical work. A graph with 64 useful prompt tokens
 earns 64 prompt units and at most one output token, regardless of physical capacity.
-Candidate scoring has no smallest-fitting-shape filter, duration ceiling, forced
-oldest-request filter, or per-chunk prefill lateness cost.
+Apart from the natural-fit restriction on unmeasured pure prefill graphs
+described below, candidate scoring has no smallest-fitting-shape filter,
+duration ceiling, forced oldest-request filter, or per-chunk prefill lateness
+cost.
 
 When a prepared model registers `TERMINAL_PREFILL` graphs for a subset of
 aligned prefill capacities, Helios infers the tail-protection window as the
@@ -291,9 +296,7 @@ state is active, the scheduler excludes the request from `MIXED` graphs and
 suppresses checkpoint and early-retirement snapshot capture so incomplete
 continuation state is never published. Checkpoint cut budgeting prices
 non-terminal and terminal chunks using their separate measured durations with
-sibling fallback when only one operation is measured, skipping unmeasured
-larger capacities that consume no additional tokens and unmeasured non-target
-capacities on terminal-prefill catalogs.
+sibling fallback when only one operation is measured.
 
 With no active decoder, the age term vanishes. Fully occupied large prefill
 graphs win when their useful value rate is highest. With decoding streams, a
@@ -554,10 +557,17 @@ messages are considered in reverse order, followed by a distinct prompt end.
 Additional prefill splits and snapshot copies must fit a request-local allowance
 of `scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill
 work, defaulting to 0.05. Prefill predictions use measured costs, including stale
-estimates retained for dispatch ranking. Unknown prefill costs and unknown or
-stale snapshot-copy costs disable extras while preserving anchor eligibility.
-Productive completed decode earns the same fraction of measured time for a
-distinct terminal capture. There is no fixed capture count or
+estimates retained for dispatch ranking. Pricing skips unmeasured capacities
+that consume no additional tokens over a smaller capacity, and unmeasured
+capacities other than the chunk's pricing capacity: the smallest catalog
+capacity covering the tokens remaining before the chunk's limit, falling back
+to the largest catalog capacity when none does. Pure prefill dispatch discovers
+only the natural-fit capacity, and an atomic span can make the natural fit
+smaller than the pricing capacity. An unmeasured pricing capacity that consumes
+additional tokens leaves the prefill cost unknown. Unknown prefill costs and
+unknown or stale snapshot-copy costs disable extras while preserving anchor
+eligibility. Productive completed decode earns the same fraction of measured
+time for a distinct terminal capture. There is no fixed capture count or
 concurrency-based snapshot share.
 
 An extra prefill cut is selected only with an obtainable snapshot destination.
@@ -567,7 +577,14 @@ optional captures; mandatory execution
 may revoke an unused guard. Armed destinations and in-flight copies retain their
 rows through GPU completion and cancellation. The alias-aware global allocator
 uses demand recency, checkpoint role, and endpoint length to compare eligible
-victims. See [complete-state checkpoint ownership](core-design.md#exact-endpoint-capture)
+victims; optional `Endpoint` captures additionally bound cumulative
+age-discounted protected victim cost (`leaf_tokens / (1 + age)` for
+higher-role/root leaves and role-destroying compactions) by their marginal token
+gain beyond their resident parent, while leaving role-preserving single-child
+compactions and older non-root `Endpoint` leaves eligible at zero protected
+cost. Early finish under page pressure may
+reclaim storage directly for the decoder state. See
+[complete-state checkpoint ownership](core-design.md#exact-endpoint-capture)
 for publication, preemption accounting, and retention rules.
 
 Feedback-dependent candidates remain visible while ordinary work is queued.
@@ -632,7 +649,8 @@ preferences, not latency bounds. `--mtp-adaptive-verification-alpha` sets
 
 A mixed graph declares `batch_capacity` total physical request rows,
 `token_capacity` decode verification positions per row, and `prefill_capacity`
-prompt tokens. The batch capacity is a power of two from 2 through 64; decode
+prompt tokens. The batch capacity is an integer from 2 through `request_slots`
+(at most 64), enumerated from the loaded core metadata; decode
 width is 1 through the core's completion token capacity, which is eight when
 the core declares none; prompt capacity is positive and aligned to 64. Other graph
 families set `prefill_capacity` to zero. Core selection retains the explicit

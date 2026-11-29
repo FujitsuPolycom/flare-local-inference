@@ -51,13 +51,38 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
+pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result<()> {
+    let mut parsed = Vec::with_capacity(contract.core_parameters.len());
+    for parameter in &contract.core_parameters {
+        let default_value = required(parameter.default_value, "core parameter default_value")?;
+        let range = match &parameter.range {
+            Some(range) => Some(crate::model::contract::CoreParameterRange {
+                min: required(range.min, "core parameter range min")?,
+                max: required(range.max, "core parameter range max")?,
+            }),
+            None => None,
+        };
+        parsed.push(crate::model::contract::CoreParameter {
+            name: parameter.name.clone(),
+            default_value,
+            range,
+        });
+    }
+    crate::model::contract::validate_core_parameter_declarations(&parsed)
+        .map_err(|error| invalid(error.to_string()))
+}
+
 pub(super) fn serving_contract(
     value: wire::ServingContract,
     _prepared_concurrency: u64,
 ) -> Result<serde_json::Value> {
-    if value.model_contract.as_ref().is_none_or(|contract| !(1..=3).contains(&contract.version)) {
+    let Some(contract) = value.model_contract.as_ref() else {
+        return Err(invalid("unsupported prepared model contract version; re-export the model core"));
+    };
+    if !(1..=3).contains(&contract.version) {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
+    validate_core_parameters(contract)?;
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -879,6 +904,7 @@ mod tests {
             contract.inputs[0].indexing,
             crate::model::contract::InputIndexing::PackedToken
         );
+        assert!(contract.inputs[0].parameter.is_empty());
         let execution =
             wire::ExecutionGraph::decode(b"\x12\x0escored_prefill\x20\x01\x28\x40".as_slice())
                 .unwrap();
@@ -888,6 +914,103 @@ mod tests {
         );
         assert_eq!(execution.draft_tokens, None);
         assert_eq!(execution.packed_tokens(), 64);
+    }
+
+    #[test]
+    fn core_parameter_declarations_and_bindings_round_trip_additively() {
+        let contract = wire::ModelContract {
+            version: 3,
+            core_parameters: vec![
+                wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(0.),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.),
+                        max: Some(1.),
+                    }),
+                },
+                wire::CoreParameter {
+                    name: "residual_gain".into(),
+                    default_value: Some(0.25),
+                    range: None,
+                },
+            ],
+            graphs: vec![wire::GraphContract {
+                inputs: vec![wire::ValueBinding {
+                    buffer: "request_gain".into(),
+                    source: 43,
+                    indexing: 3,
+                    parameter: "gain".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let restored = wire::ModelContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, contract);
+        validate_core_parameters(&restored).unwrap();
+        let binding: crate::model::contract::ValueBinding = serde_json::from_value(
+            serde_json::to_value(&restored.graphs[0].inputs[0]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            binding.source,
+            crate::model::contract::ValueSource::CoreParameter
+        );
+        assert_eq!(binding.parameter, "gain");
+
+        let previous = wire::ModelContract::decode(b"\x08\x03".as_slice()).unwrap();
+        assert_eq!(previous.version, 3);
+        assert!(previous.core_parameters.is_empty());
+        validate_core_parameters(&previous).unwrap();
+
+        for invalid_contract in [
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: None,
+                    range: None,
+                }],
+                ..Default::default()
+            },
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(0.5),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.0),
+                        max: None,
+                    }),
+                }],
+                ..Default::default()
+            },
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(2.0),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.0),
+                        max: Some(1.0),
+                    }),
+                }],
+                ..Default::default()
+            },
+            wire::ModelContract {
+                version: 3,
+                core_parameters: vec![wire::CoreParameter {
+                    name: "gain".into(),
+                    default_value: Some(f32::NAN),
+                    range: None,
+                }],
+                ..Default::default()
+            },
+        ] {
+            assert!(validate_core_parameters(&invalid_contract).is_err());
+        }
     }
 
     #[test]

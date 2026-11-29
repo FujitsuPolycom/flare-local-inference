@@ -381,8 +381,9 @@ per-request share of snapshot rows. The global allocator accounts for snapshot
 aliases, guards a later anchor against earlier optional captures, and reclaims
 unused guards for mandatory execution. Only obtainable capture destinations
 introduce prefill cuts. See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
-context capacity. Batched graphs use power-of-two capacities up to the selected
-concurrency rounded up to a power of two.
+context capacity. Batched graphs declare batch capacities in `1..=request_slots`
+(at most 64); Helios enumerates and schedules whatever valid batch capacities
+the loaded core provides rather than requiring a hardcoded bucket list.
 Prefill, decode cohorts, speculative widths, mixed graphs, and prerequisite
 stages compete in that one selection. Full prompt cache hits restore state and
 resume sampling from saved hidden state without replaying prompt tokens. See
@@ -666,7 +667,14 @@ the cache does not alter that staging's consumer fences. Approximate usage count
 requested rows; recency breaks ties, and periodic count decay adapts to workload
 changes. Each server start creates an empty row cache; request gathers populate
 it without persistent cache files. `/metrics` exposes `flare_engram_` gather
-time, disk traffic, cache hits, misses, evictions, occupancy, capacity and bytes.
+time, disk traffic, cache hits, misses, evictions, occupancy, capacity, bytes,
+and advisory lookahead warming counters (`flare_engram_prefetch_rows_loaded_total`
+and `flare_engram_prefetch_errors_total`). When a disk-backed core declares
+per-table `prefetch_buffer` mailboxes and `--no-embedding-table-prefetch` is not
+set, each table reader snapshots next-chunk advisory row IDs before signaling
+`engram_ready` and warms the row cache between synchronous gathers, pinning
+warmed entries with a 1-bit flag until consumed or aged out after one cache
+turnover.
 
 ## Prefix checkpoint policy
 

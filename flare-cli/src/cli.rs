@@ -47,7 +47,7 @@ pub enum Command {
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
     Inspect(Inspect),
-    /// Check Linux host PCIe, NVIDIA driver, IOMMU, and ACS settings for TP>1 serving.
+    /// Check Linux host readiness for PCIe and DGX Spark tensor-parallel serving.
     Doctor(Doctor),
     #[command(hide = true)]
     HardwareRevision {
@@ -146,6 +146,10 @@ pub struct CacheList {
     /// Print the listing as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// List the cache without checking Hugging Face for revision dates or updates.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Args)]
@@ -199,7 +203,7 @@ pub struct CacheGc {
 
 #[derive(Debug, Args, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HubOptions {
-    /// Hub revision; uses the model origin when cached, otherwise detects ga102, gb10, gb202, or gb300.
+    /// Hub revision; uses the model origin when cached, otherwise detects the GPU's platform.
     #[arg(long, value_name = "REVISION", help_heading = "Download options")]
     pub revision: Option<String>,
 
@@ -949,6 +953,11 @@ pub struct ServingOptions {
     )]
     pub no_embedding_table_resident_scales: bool,
 
+    /// Disable advisory host row-cache warming from graph-published lookahead mailboxes
+    /// [default: enabled for disk tables with a row cache when the core declares prefetch mailboxes].
+    #[arg(long, help_heading = "Serving options")]
+    pub no_embedding_table_prefetch: bool,
+
     /// Disk workers per embedding table; shares a fixed I/O budget [default: 4 on Windows, 1 elsewhere].
     #[arg(long, value_name = "N", help_heading = "Advanced serving options",
         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
@@ -1198,6 +1207,9 @@ impl ServingOptions {
         if self.no_embedding_table_resident_scales {
             options.push("--no-embedding-table-resident-scales".into());
         }
+        if self.no_embedding_table_prefetch {
+            options.push("--no-embedding-table-prefetch".into());
+        }
         // Every rank keeps its own records under its host's directory; rank zero's store drives
         // all of them, so every rank needs the same settings.
         if let Some(bytes) = self.prefix_cache_memory {
@@ -1249,6 +1261,7 @@ impl ServingOptions {
             } else {
                 None
             },
+            no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
@@ -2420,6 +2433,7 @@ mod cache_cli_tests {
             "/cache",
             "list",
             "--json",
+            "--offline",
         ]);
         assert_eq!(
             list.core_cache.as_deref(),
@@ -2429,6 +2443,7 @@ mod cache_cli_tests {
             CacheCommand::List(CacheList {
                 model: None,
                 json: true,
+                offline: true,
             }) => {}
             other => panic!("unexpected list command: {other:?}"),
         }

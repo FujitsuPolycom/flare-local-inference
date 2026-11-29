@@ -41,6 +41,19 @@ ReserveExtra(before, after, request, row) ==
     /\ before.rows[row].phase = Free
     /\ after = [before EXCEPT !.rows[row] = [phase |-> Armed, owner |-> request, fence |-> 0]]
 
+\* Terminal allocation after GPU work drains, including early finish and marginal-value
+\* eviction gating. The eviction branch reclaims one eligible published row whose GPU use
+\* has completed.
+TerminalDestination(before, after, request, row, canEvict) ==
+    /\ request \in before.live
+    /\ Captures(before, request) = {}
+    /\ IF row = 0 THEN after = before
+       ELSE \/ ReserveExtra(before, after, request, row)
+            \/ /\ canEvict
+               /\ before.rows[row].phase = Published
+               /\ before.uses[row] <= before.completed
+               /\ after = [before EXCEPT !.rows[row] = [phase |-> Armed, owner |-> request, fence |-> 0]]
+
 Produce(before, after, row) ==
     /\ before.rows[row].phase = Armed
     /\ before.rows[row].fence = 0
@@ -149,24 +162,55 @@ Next == (\E request \in Requests, row \in Rows : ReserveGuard(state, state', req
      \/ (\E request \in Requests : CancelAndReclaim(state, state', request))
      \/ CompleteAndReclaim(state, state')
      \/ (\E row \in Rows : ReleaseGuard(state, state', row))
+     \/ (\E request \in Requests, row \in Rows \cup {0}, canEvict \in BOOLEAN :
+              TerminalDestination(state, state', request, row, canEvict))
      \/ UNCHANGED state
 
-TypeOK == /\ state.live \subseteq Requests
-          /\ state.completed \in 0..state.submitted
-          /\ state.submitted \in 0..MaxFence
-          /\ \A row \in Rows :
-              /\ state.rows[row].phase \in Free..Mandatory
-              /\ state.rows[row].owner \in 0..RequestCount
-              /\ state.rows[row].fence \in 0..state.submitted
-              /\ state.uses[row] \in 0..state.submitted
-OutstandingUseRetainsRow == \A row \in Rows :
-    state.uses[row] > state.completed => state.rows[row].phase \in {Armed, Copying, Retired}
-PublicationWaitsForCopy == \A row \in Rows :
-    state.rows[row].phase = Published => state.rows[row].fence <= state.completed
-OneGuardAndCapturePerRequest == \A request \in Requests :
-    Cardinality(Guards(state, request)) <= 1 /\ Cardinality(Captures(state, request)) <= 1
-CancelledRequestsHaveNoReservation == \A request \in Requests \ state.live : Owned(state, request) = {}
-GuardsHaveNoGPUUse == \A row \in Rows : state.rows[row].phase = Guard => state.rows[row].fence = 0
+WellTyped(st) ==
+    /\ st.live \subseteq Requests
+    /\ st.completed \in 0..st.submitted
+    /\ st.submitted \in 0..MaxFence
+    /\ \A row \in Rows :
+        /\ st.rows[row].phase \in Free..Mandatory
+        /\ st.rows[row].owner \in 0..RequestCount
+        /\ st.rows[row].fence \in 0..st.submitted
+        /\ st.uses[row] \in 0..st.submitted
+OutstandingUseRetainsRowAt(st) == \A row \in Rows :
+    st.uses[row] > st.completed => st.rows[row].phase \in {Armed, Copying, Retired}
+PublicationWaitsForCopyAt(st) == \A row \in Rows :
+    st.rows[row].phase = Published => st.rows[row].fence <= st.completed
+OneGuardAndCapturePerRequestAt(st) == \A request \in Requests :
+    Cardinality(Guards(st, request)) <= 1 /\ Cardinality(Captures(st, request)) <= 1
+CancelledRequestsHaveNoReservationAt(st) == \A request \in Requests \ st.live : Owned(st, request) = {}
+GuardsHaveNoGPUUseAt(st) == \A row \in Rows : st.rows[row].phase = Guard => st.rows[row].fence = 0
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ OutstandingUseRetainsRowAt(st)
+    /\ PublicationWaitsForCopyAt(st)
+    /\ OneGuardAndCapturePerRequestAt(st)
+    /\ CancelledRequestsHaveNoReservationAt(st)
+    /\ GuardsHaveNoGPUUseAt(st)
+
+TypeOK == WellTyped(state)
+OutstandingUseRetainsRow == OutstandingUseRetainsRowAt(state)
+PublicationWaitsForCopy == PublicationWaitsForCopyAt(state)
+OneGuardAndCapturePerRequest == OneGuardAndCapturePerRequestAt(state)
+CancelledRequestsHaveNoReservation == CancelledRequestsHaveNoReservationAt(state)
+GuardsHaveNoGPUUse == GuardsHaveNoGPUUseAt(state)
+
+RECURSIVE LiveMaskUpTo(_, _)
+LiveMaskUpTo(live, r) ==
+    IF r = 0 THEN 0
+    ELSE (IF r \in live THEN 2 ^ (r - 1) ELSE 0) + LiveMaskUpTo(live, r - 1)
+
+RowProjection(st, row) == <<st.rows[row].phase, st.rows[row].owner, st.rows[row].fence, st.uses[row]>>
+RECURSIVE RowsProjection(_, _)
+RowsProjection(st, row) ==
+    IF row > RowCount THEN <<>>
+    ELSE RowProjection(st, row) \o RowsProjection(st, row + 1)
+
+Projection(st) == <<st.submitted, st.completed, LiveMaskUpTo(st.live, RequestCount)>> \o RowsProjection(st, 1)
 
 FromProjection(p) ==
     [submitted |-> p[1], completed |-> p[2],
@@ -176,28 +220,36 @@ FromProjection(p) ==
                                    fence |-> p[6 + (row - 1) * 4]]],
      uses |-> [row \in Rows |-> p[7 + (row - 1) * 4]]]
 
+ObservedState(p) == FromProjection(p)
+
 AllowedEdge(edge) ==
     LET before == FromProjection(edge[1])
         action == edge[2]
         after == FromProjection(edge[3])
-    IN CASE action[1] = 1 -> ReserveGuard(before, after, action[2], action[3])
-         [] action[1] = 2 -> ArmGuard(before, after, action[3])
-         [] action[1] = 3 -> Produce(before, after, action[3])
-         [] action[1] = 4 -> StartCopy(before, after, action[3])
-         [] action[1] = 5 -> Complete(before, after)
-         [] action[1] = 6 -> Publish(before, after, action[3])
-         [] action[1] = 7 -> Cancel(before, after, action[2])
-         [] action[1] = 8 -> MandatoryAllocation(before, after, action[3])
-         [] action[1] = 9 -> ReleaseMandatory(before, after, action[3])
-         [] action[1] = 10 -> Evict(before, after, action[3])
-         [] action[1] = 11 -> Reclaim(before, after, action[3])
-         [] action[1] = 12 -> ReserveExtra(before, after, action[2], action[3])
-         [] action[1] = 13 -> ArmAndProduce(before, after, action[2], action[3])
-         [] action[1] = 14 -> CompleteAndPublish(before, after, action[3])
-         [] action[1] = 15 -> CancelAndReclaim(before, after, action[2])
-         [] action[1] = 16 -> CompleteAndReclaim(before, after)
-         [] action[1] = 17 -> ReleaseGuard(before, after, action[3])
-         [] OTHER -> FALSE
+    IN /\ Projection(before) = edge[1]
+       /\ Projection(after) = edge[3]
+       /\ ObservedSafe(before)
+       /\ ObservedSafe(after)
+       /\ CASE action[1] = 1 -> ReserveGuard(before, after, action[2], action[3])
+            [] action[1] = 2 -> ArmGuard(before, after, action[3])
+            [] action[1] = 3 -> Produce(before, after, action[3])
+            [] action[1] = 4 -> StartCopy(before, after, action[3])
+            [] action[1] = 5 -> Complete(before, after)
+            [] action[1] = 6 -> Publish(before, after, action[3])
+            [] action[1] = 7 -> Cancel(before, after, action[2])
+            [] action[1] = 8 -> MandatoryAllocation(before, after, action[3])
+            [] action[1] = 9 -> ReleaseMandatory(before, after, action[3])
+            [] action[1] = 10 -> Evict(before, after, action[3])
+            [] action[1] = 11 -> Reclaim(before, after, action[3])
+            [] action[1] = 12 -> ReserveExtra(before, after, action[2], action[3])
+            [] action[1] = 13 -> ArmAndProduce(before, after, action[2], action[3])
+            [] action[1] = 14 -> CompleteAndPublish(before, after, action[3])
+            [] action[1] = 15 -> CancelAndReclaim(before, after, action[2])
+            [] action[1] = 16 -> CompleteAndReclaim(before, after)
+            [] action[1] = 17 -> ReleaseGuard(before, after, action[3])
+            [] action[1] = 18 -> TerminalDestination(before, after, action[2], action[3], FALSE)
+            [] action[1] = 19 -> TerminalDestination(before, after, action[2], action[3], TRUE)
+            [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state
 =============================================================================

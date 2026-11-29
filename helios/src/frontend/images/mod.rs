@@ -36,8 +36,15 @@ use crate::{Error, Failure, FrontendError, Result};
 
 const PATCH: usize = 16;
 const MERGE: usize = 2;
+#[cfg(test)]
 const FEATURES: usize = 3 * 2 * PATCH * PATCH;
 const IMAGE_TOKEN: &str = "<|image_pad|>";
+/// Upper bound on opportunistically retained decoded source images between request
+/// admission and vision preprocessing. Images that exceed the remaining budget are
+/// re-decoded from their encoded bytes on demand during preprocessing.
+const MAX_SOURCE_RETENTION_BYTES: u64 = 64 << 20;
+const MIN_SOURCE_RETENTION_BYTES: u64 = 16 << 20;
+const SOURCE_RETENTION_BYTES_PER_PATCH: u64 = 4096;
 
 /// Admission limits for one request's images. Patch counts are the encoder's unit;
 /// `patches_per_feature` patches merge into one image token, the unit that the model card
@@ -77,14 +84,50 @@ pub struct ImageOverrun {
 }
 
 impl ImageLimits {
+    /// Derive admission and decoded-source retention limits from a model's declared vision contract.
+    pub fn for_vision(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<Self> {
+        let live_patches = vision
+            .features_per_request
+            .checked_mul(vision.patches_per_feature)
+            .ok_or("prepared image patch capacity overflow")?;
+        let max_patches_per_image = vision
+            .patch_capacities
+            .last()
+            .copied()
+            .ok_or("vision requires a captured patch capacity")?
+            .min(live_patches);
+        let max_total_patches = context_tokens
+            .checked_mul(vision.patches_per_feature)
+            .ok_or("image context patch capacity overflow")?;
+        if context_tokens == 0 || context_tokens > i32::MAX as usize {
+            return Err("image context capacity must fit positive int32 indices".into());
+        }
+        Ok(Self {
+            max_images: context_tokens,
+            max_patches_per_image,
+            max_total_patches,
+            patches_per_feature: vision.patches_per_feature,
+            ..Self::default()
+        })
+    }
+
     /// Image tokens for `patches`, rounding partial features up.
     pub fn tokens(&self, patches: usize) -> usize {
         patches.div_ceil(self.patches_per_feature.max(1))
     }
 
+    /// Soft byte cap for decoded source images retained between prompt admission and preprocessing.
+    ///
+    /// Scales with `max_patches_per_image` within `[16 MiB, 64 MiB]` and never exceeds the
+    /// single-image decoder limit `max_input_pixels * 8`.
     pub fn source_retention_bytes(&self) -> Result<u64> {
-        (self.max_input_pixels as u64).checked_mul(8)
-            .ok_or_else(|| "decoded image source capacity overflows".into())
+        let decode_limit = (self.max_input_pixels as u64)
+            .checked_mul(8)
+            .ok_or_else(|| "decoded image source capacity overflows")?;
+        let patch_budget = (self.max_patches_per_image as u64)
+            .saturating_mul(SOURCE_RETENTION_BYTES_PER_PATCH)
+            .clamp(MIN_SOURCE_RETENTION_BYTES, MAX_SOURCE_RETENTION_BYTES);
+        Ok(decode_limit.min(patch_budget))
     }
 
     pub fn max_image_tokens_per_prompt(&self) -> usize {

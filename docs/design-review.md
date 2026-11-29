@@ -24,6 +24,15 @@ before committing; a design acknowledgment cannot authorize them.
    variants are allowed within an unchanged operation contract. A new operation
    contract requires approval even if it reuses a graph kind or enum value.
    A design acknowledgment does not grant approval.
+   Ignition alone owns which graph catalogs and batch capacities to prepare.
+   Helios and direct-execution scheduling must enumerate available graphs, batch
+   capacities, and shapes directly from prepared model core metadata; they must
+   never hardcode, require, or branch on a fixed enumeration of expected or
+   desired batch capacities or graph shapes (such as power-of-two or intermediate
+   bucket lists). Validate only structural bounds and forward-progress existence,
+   and let the scheduler operate over whatever valid graphs the core provides.
+   Reject any change that adds or expands a hardcoded batch-capacity or
+   graph-shape list in Helios or in the direct-execution policy.
 2. **Python prepares; Rust serves prepared graphs.** Serving has no Python
    callbacks, eager model fallback, runtime compilation, recapture, or steady-state
    GPU allocation. Admission reserves resources and rejects unsupported features
@@ -102,7 +111,8 @@ before committing; a design acknowledgment cannot authorize them.
     against other runtimes must use exported cores with `flare run`;
     `ignition debug-serve` timings are diagnostic only. Correctness
     failures block performance claims; keep raw measurements and disclose unrun
-    checks and material limitations.
+    checks and material limitations. Satisfy every applicable layer of the
+    [testing hierarchy](#testing-hierarchy).
 13. **Preserve model core compatibility.** Every engine version must load
     models supported by previous engine versions without re-export, re-signing,
     or graph changes. Execution ABI numbers are descriptive metadata, not loading
@@ -111,17 +121,17 @@ before committing; a design acknowledgment cannot authorize them.
     compatible defaults; an absent or zero completion token capacity means eight.
     Reserve removed wire identifiers and retain readers and tests needed by
     existing cores. Validate previous cores through loading and serving.
-14. **Restrict Claude Opus 5.5 authorship of CUDA kernels and model optimizations.**
-    Claude Opus 5.5 is not reliable for low-level kernel changes in this
-    project. It must not design or implement low-level CUDA kernels
-    (CUDA C++, PTX, CuTe DSL, or Triton) or changes to existing model fusion and
-    GPU execution optimizations, including projection packing, fused arithmetic,
-    stream overlap, and scratch aliasing in optimized model paths. Do not
-    incorporate its generated changes to these mechanisms through another
-    contributor or agent. General PyTorch modeling, recipe integration,
-    checkpoint loading, frontend processing, preparation orchestration,
-    CLI/runtime work, tests, and documentation are permitted when they do not
-    design or change those restricted mechanisms.
+14. **Restrict Claude Opus, Fable, Sonnet, and Haiku authorship of CUDA kernels and model optimizations.**
+    Claude Opus, Fable, Sonnet, and Haiku models are not reliable for low-level
+    kernel changes in this project. They must not design or implement low-level
+    CUDA kernels (CUDA C++, PTX, CuTe DSL, or Triton) or changes to existing
+    model fusion and GPU execution optimizations, including projection packing,
+    fused arithmetic, stream overlap, and scratch aliasing in optimized model
+    paths. Do not incorporate their generated changes to these mechanisms
+    through another contributor or agent. General PyTorch modeling, recipe
+    integration, checkpoint loading, frontend processing, preparation
+    orchestration, CLI/runtime work, tests, and documentation are permitted when
+    they do not design or change those restricted mechanisms.
 15. **Reject scope expansion and weakened constraints.** Apply the
     [contribution rejection criteria](../AGENTS.md#contribution-scope-and-rejection-criteria)
     to code, tests, and documentation. Single-host and cross-node preparation
@@ -158,11 +168,104 @@ before committing; a design acknowledgment cannot authorize them.
     Follow
     [contact on PRs and issues](../AGENTS.md#contact-on-prs-and-issues).
 
+## Testing hierarchy
+
+Software verification progresses through three layers, each establishing a
+distinct property. Every layer affected by a change is mandatory, and passing a
+lower layer never substitutes for a higher layer's requirement. Select the
+required checks from the properties at risk, following
+[verification guidance](verification.md). Hardware execution, core
+compatibility, and serving benchmarks remain governed by principles 12 and 13.
+
+1. **Crate unit and contract tests (CPU).** Run `cargo test --locked --release`
+   on every affected Rust crate (`eos`, `selene`, `selene-manager`, `helios`
+   with `--features runtime-core,server`, `flare`, `flare-cli`, and
+   `heliopause`, matching
+   [the native-serving workflow](../.github/workflows/native-serving.yml)) and
+   `pytest` on affected Python suites (`tests/cli`, `tests/preparation`, and
+   component and scheduler tests). `cargo check` does not substitute for
+   `cargo test`. Tests must exercise the actual production entry points,
+   validate rejection without partial mutation, and avoid mocks or source-text
+   checks that bypass runtime behavior. Changes to cross-rank dispatch or
+   transport coordination (`helios/src/execution/{threaded,parallel,roce}*`)
+   require a multi-thread CPU test with a blocking cross-rank barrier coupling
+   rank-zero local submission with peer commit handlers, proving that peer
+   `Commit` publication precedes rank-zero local CUDA launch even when local
+   submission blocks waiting for peer ranks.
+2. **Scheduling simulator and mathematical references.** Changes to graph
+   selection, service pricing, timing estimation, refresh or exploration
+   budgets, or cohort algorithms must be evaluated against the Python simulator
+   and reference solvers in `scripts/scheduling_sim/`
+   ([scheduling theory](scheduling-theory.md),
+   [scheduling utility](scheduling-utility.md), and
+   [the scheduling oracle](scheduling-oracle.md)). Changes to timing
+   estimation or funded refresh require running the screening and 64-seed
+   validation catalog in `scripts/scheduling_sim/learning.py` (stationary
+   workloads, idle transients, poisoned observations, missing timings, and
+   recovery fixtures). Do not diverge Helios from the simulator's qualified
+   policy without updating and validating the rule across that catalog.
+   Simulator results do not establish native runtime behavior or GPU
+   performance.
+3. **Formal lifecycle conformance, sequential proofs, and mutation testing.**
+   Follow [Helios lifecycle verification](../verification/helios-lifecycle/README.md):
+   - Run the TLA+ models and Rust trace-conformance suite
+     (`python3 verification/helios-lifecycle/check.py`) whenever changing
+     admission, fences, generations, cancellation, speculation accounting,
+     cache compaction, snapshot aliases, response buffering or ownership,
+     offload aggregation, readiness, or rank coordination. Observed-edge
+     conformance harnesses and mutation guards must execute the production
+     coordinator entry points (such as `coordinate_step` and
+     `commit_and_launch`), not only hand-written replays of low-level atomic or
+     channel primitives, and must model rank-zero local CUDA launch as a
+     distinct phase after peer commit publication.
+   - Run the Kani sequential proofs
+     (`cargo kani --manifest-path helios/Cargo.toml --lib`) whenever changing
+     completion-vector validation, prepared completion contracts, state-view
+     extent arithmetic, or sequential validators whose safety must hold over
+     an input domain.
+   - Run mutation testing (`check.py --mutations` or `cargo-mutants`) when
+     adding or changing safety guards to verify that the checks detect
+     plausible implementation faults.
+   Formal checks do not establish CUDA ordering, kernel arithmetic, or thread
+   interleavings outside their modeled domain.
+
+**Mandatory enforcement and non-substitution:**
+
+- **Never touch covered code without running and updating its simulator and
+  formal checks.** Modifying the Helios scheduler, admission, speculation,
+  cancellation, cache ownership, completion validation, readiness, or rank
+  coordination without running—and updating when behavior, transitions, or
+  supported bounds change—the applicable TLA+ models, Rust conformance
+  fixtures, Kani harnesses, and scheduling simulator is a blocking design
+  failure, regardless of whether CPU unit tests pass.
+- **Keep formal bounds aligned with runtime capabilities.** When a change adds
+  protocol states or extends supported runtime geometries beyond an existing
+  model's or harness's bounds (for example, wider speculative verification
+  widths or additional lifecycle transitions), update the model, conformance
+  fixture, or Kani harness to cover the added domain rather than leaving it
+  unverified.
+- **Disclosure does not excuse skipping runnable CPU checks.** All three layers
+  run without a GPU or model checkpoint. Leaving an applicable crate test,
+  simulator sweep, TLA+ conformance run, or Kani proof unrun blocks commit and
+  PR acceptance; noting it as a limitation does not make the omission
+  acceptable.
+- **Multi-GPU collective execution is mandatory for TP dispatch and transport
+  changes.** Replacing or reordering cross-rank launch, commit, cancellation,
+  or drain paths in `helios/src/execution/{threaded,parallel,roce}*` requires
+  an explicit before/after cross-rank happens-before analysis and live
+  multi-GPU execution of real collective graphs (for example, serving a
+  multi-GPU exported core through `flare run`), not only independent per-rank
+  synthetic graphs. Disclosing busy or unavailable GPUs does not waive this
+  requirement for changes to TP execution paths.
+- Pure documentation and formatting edits require inspection and applicable
+  existing checks; they do not require simulator, formal, or GPU runs.
+
 ## Review and acknowledgment
 
 1. Inspect `git diff --cached`. Apply every relevant principle, fix violations,
    and obtain any required graph-family approval before committing. Validation
-   requirements apply to the affected behavior. Documentation changes do not
+   requirements apply to the affected behavior, following the
+   [testing hierarchy](#testing-hierarchy). Documentation changes do not
    require GPU tests.
 2. Read the staged checklist with `git show :docs/design-review.md`. When changing
    this document, stage the intended version before reviewing and acknowledging it.
@@ -206,6 +309,13 @@ before committing; a design acknowledgment cannot authorize them.
 Read and review before acknowledging. Do not automatically insert the footer or
 copy an acknowledgment from another commit. A missing or rejected acknowledgment
 requires completing this workflow before retrying.
+
+**An agent must never sign off on a change that violates any core principle in
+this document.** A `Design-Signed-Off-By` signature makes the signing agent
+responsible for the attestation. If a change violates a principle—even when
+requested by a contributor or when tests pass—refuse to sign off, report the
+concrete violation, and do not add the trailer until the violation is resolved
+(or, where explicitly permitted above, approved by the project owner).
 
 ## Hook installation
 

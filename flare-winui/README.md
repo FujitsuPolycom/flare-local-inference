@@ -127,8 +127,30 @@ For production identities, revocation at the signed official source also prevent
 import.
 
 Discovery cards recognize downloaded cores through retained acquisition records,
-including CLI downloads, and offer Run model for that local version. The
-association does not claim that the local version is the latest Hub revision.
+including CLI downloads. At startup and when you refresh Models, Flare checks
+each downloaded core's recorded Hugging Face revision. A different commit that
+contains the recorded core file enables **Update** if the library still needs
+to install its requested deployments. **Run model** checks again
+and, when an update is available, shows the Hub revision's update date if
+reported. Choose **Update and run**, **Run installed**, or **Cancel**. Updates
+download the displayed revision's commit through the normal publisher and core
+verification flow and select it in the shared cache. Older versions remain in
+the library. Only cores with a recorded Hub origin that tracks a branch or tag
+are checked. If an update check fails, you can still launch the installed core
+through the normal publisher and core checks.
+
+The Library shows each managed core's cache version and the Hugging Face update
+date for the installed commit when available. **Added** shows the local cache
+entry's creation date when the Hub date is unavailable.
+
+Home shows the newest readable cached version of each managed model. The
+Library lists each retained version.
+
+**Previous Version** marks earlier cache entries for the same model, platform,
+and tensor-parallel configuration. **Delete** asks for confirmation before
+removing the version shown on the card. Flare blocks deletion while a process
+holds the version open. Cache files shared with other versions remain available.
+Deleting the selected version clears its default selection when confirmed.
 
 Discovery cards show the repository author, published precision, task, license,
 context, and hardware builds when that metadata is available. Missing fields

@@ -56,6 +56,459 @@ pub(super) fn config() -> ModelConfig {
     }
 }
 
+fn bind_text_forward_core_parameters(
+    contract: &mut PreparedContract,
+    bindings: &[(&str, &str)],
+    indexing: InputIndexing,
+) {
+    for graph in &mut contract.graphs {
+        if !matches!(
+            graph.kind,
+            GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Resume
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed
+        ) {
+            continue;
+        }
+        for &(buffer, parameter) in bindings {
+            let mut binding =
+                testing::binding(buffer, ValueSource::CoreParameter, indexing, 0, 0);
+            binding.parameter = parameter.into();
+            graph.inputs.push(binding);
+        }
+    }
+}
+
+#[test]
+fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
+    let mut config = config();
+    config.contract.core_parameters = vec![
+        CoreParameter {
+            name: "gain".into(),
+            default_value: 0.,
+            range: Some(CoreParameterRange { min: 0., max: 1. }),
+        },
+        CoreParameter {
+            name: "offset".into(),
+            default_value: 0.25,
+            range: None,
+        },
+    ];
+    bind_text_forward_core_parameters(
+        &mut config.contract,
+        &[("request_gain", "gain"), ("request_offset", "offset")],
+        InputIndexing::RequestRow,
+    );
+    let manifest = manifest(&config);
+    assert_eq!(
+        manifest.buffer("admission_parameters").unwrap().shape,
+        [config.limits.request_capacity(), 6]
+    );
+    let requested = std::collections::BTreeMap::from([("gain".into(), 3.)]);
+    let resolved = config.contract.resolve_core_parameters(&requested).unwrap();
+    assert_eq!(
+        resolved,
+        std::collections::BTreeMap::from([("gain".into(), 1.), ("offset".into(), 0.25)])
+    );
+    let mut unknown = requested.clone();
+    unknown.insert("unknown".into(), 1.);
+    assert!(config.contract.resolve_core_parameters(&unknown).is_err());
+
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&manifest.graphs).unwrap();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![7; 4],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        host_stops: false,
+        prompt_logprobs: false,
+        growable_output: false,
+    };
+    // Unified validation rejects out-of-range and non-canonical -0.0 values in plan_admission_with_core_parameters.
+    let out_of_range =
+        std::collections::BTreeMap::from([("gain".into(), 2.), ("offset".into(), 0.25)]);
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &out_of_range)
+            .is_err()
+    );
+    let neg_zero =
+        std::collections::BTreeMap::from([("gain".into(), -0.0f32), ("offset".into(), 0.25)]);
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &neg_zero)
+            .is_err()
+    );
+
+    let plan = scheduler
+        .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &resolved)
+        .unwrap();
+    let handle = scheduler.admit_planned(spec, plan, None).unwrap().handle;
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: resolved,
+        max_new_tokens: 2,
+        prompt: vec![7; 4],
+        data: PromptData {
+            positions: (0..4).map(|position| [position; 3]).collect(),
+            vision_token_indices: vec![-1; 4],
+            ..Default::default()
+        },
+        grammar_mask: None,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let init = scheduler.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    scheduler.commit(&init, Fence(1)).unwrap();
+    pack_inputs(&mut inputs, &config, &scheduler, &init, &admissions).unwrap();
+    assert!(
+        !inputs
+            .uploads()
+            .iter()
+            .any(|upload| upload.buffer == "request_gain")
+    );
+    let mut initialized = vec![CompletionRecord::default(); config.limits.request_capacity()];
+    initialized[handle.slot as usize] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: 1,
+        status: 1,
+        token_id: -1,
+        ..Default::default()
+    };
+    scheduler
+        .complete(Fence(1), &initialized, Default::default())
+        .unwrap();
+
+    let prefill = scheduler.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    scheduler.commit(&prefill, Fence(2)).unwrap();
+    pack_inputs(&mut inputs, &config, &scheduler, &prefill, &admissions).unwrap();
+    let uploads = inputs.uploads();
+    for (buffer, expected) in [("request_gain", 1.0f32), ("request_offset", 0.25f32)] {
+        let upload = uploads.iter().find(|upload| upload.buffer == buffer).unwrap();
+        assert_eq!(upload.offset, 0);
+        assert_eq!(upload.bytes, expected.to_le_bytes());
+    }
+
+    config.contract.validate(&manifest).unwrap();
+    let mut wrong_type = manifest.clone();
+    wrong_type
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .dtype = crate::execution::Dtype::Int32;
+    assert!(config.contract.validate(&wrong_type).is_err());
+
+    let mut wrong_width = manifest.clone();
+    wrong_width
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .shape
+        .push(2);
+    assert!(config.contract.validate(&wrong_width).is_err());
+
+    let mut no_row_dimension = manifest.clone();
+    no_row_dimension
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .shape = vec![];
+    assert!(config.contract.validate(&no_row_dimension).is_err());
+
+    let mut short_buffer = manifest.clone();
+    short_buffer
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .shape[0] -= 1;
+    assert!(config.contract.validate(&short_buffer).is_err());
+
+    // Omitting a core-parameter binding from even one selected text forward graph is rejected.
+    let mut missing_on_decode = config.contract.clone();
+    missing_on_decode
+        .graphs
+        .iter_mut()
+        .find(|graph| graph.kind == GraphOperation::Decode)
+        .unwrap()
+        .inputs
+        .retain(|input| input.parameter != "gain");
+    let error = missing_on_decode
+        .validate(&manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("every selected text forward graph"), "{error}");
+
+    // Binding a core parameter on a non-forward graph (Init, Restore, Snapshot, Vision) is rejected.
+    for forbidden in [
+        GraphOperation::Init,
+        GraphOperation::Restore,
+        GraphOperation::Snapshot,
+    ] {
+        let mut on_maintenance = config.clone();
+        let target = on_maintenance
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|graph| graph.kind == forbidden)
+            .unwrap();
+        let mut binding = testing::binding(
+            "request_gain",
+            ValueSource::CoreParameter,
+            InputIndexing::RequestRow,
+            0,
+            0,
+        );
+        binding.parameter = "gain".into();
+        target.inputs.push(binding);
+        let maintenance_manifest = self::manifest(&on_maintenance);
+        let error = on_maintenance
+            .contract
+            .validate(&maintenance_manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("text forward graphs"), "{forbidden:?}: {error}");
+    }
+
+    // Binding a core parameter on a Vision graph is rejected at load time (never deferred to pack_vision).
+    let mut on_vision = config.clone();
+    let mut vision_binding = testing::binding(
+        "request_gain",
+        ValueSource::CoreParameter,
+        InputIndexing::RequestRow,
+        0,
+        0,
+    );
+    vision_binding.parameter = "gain".into();
+    on_vision.contract.graphs.push(GraphContract {
+        graph: "vision-1-1".into(),
+        kind: GraphOperation::Vision,
+        inputs: vec![vision_binding],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+    });
+    let mut vision_manifest = manifest.clone();
+    vision_manifest.graphs.push(crate::execution::GraphDescriptor {
+        name: "vision-1-1".into(),
+        kind: GraphKind::Vision,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        sampling_mode: crate::execution::SamplingMode::General,
+        handle: 0,
+        input_bindings: vec![crate::execution::InputBinding {
+            buffer_name: "request_gain".into(),
+            host_offset: 0,
+            nbytes: config.limits.request_capacity() * 4,
+        }],
+        tuned_bindings: vec![],
+        estimated_duration_ns: 1000,
+    });
+    let error = on_vision
+        .contract
+        .validate(&vision_manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("text forward graphs"), "{error}");
+
+    let mut duplicate = config.contract.clone();
+    duplicate
+        .core_parameters
+        .push(duplicate.core_parameters[0].clone());
+    assert!(duplicate.validate(&manifest).is_err());
+
+    let mut non_core_parameter = config.contract.clone();
+    non_core_parameter.graphs.iter_mut().for_each(|graph| {
+        if let Some(binding) = graph.inputs.first_mut() {
+            binding.parameter = "undeclared".into();
+        }
+    });
+    assert!(non_core_parameter.validate(&manifest).is_err());
+}
+
+#[test]
+fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
+    let mut config = config();
+    config.contract.core_parameters = vec![CoreParameter {
+        name: "gain".into(),
+        default_value: 0.25,
+        range: None,
+    }];
+    bind_text_forward_core_parameters(
+        &mut config.contract,
+        &[("request_gain", "gain")],
+        InputIndexing::SubmissionRow,
+    );
+    let manifest = manifest(&config);
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&manifest.graphs).unwrap();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![7; 4],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        host_stops: false,
+        prompt_logprobs: false,
+        growable_output: false,
+    };
+    let requests = [0.125f32, 0.25, 0.5, 0.75]
+        .into_iter()
+        .map(|gain| {
+            let parameters = std::collections::BTreeMap::from([("gain".into(), gain)]);
+            let plan = scheduler
+                .plan_admission_with_core_parameters(
+                    &spec,
+                    &config.contract.core_parameters,
+                    &parameters,
+                )
+                .unwrap();
+            let handle = scheduler
+                .admit_planned(spec.clone(), plan, None)
+                .unwrap()
+                .handle;
+            assert_eq!(scheduler.request(handle).unwrap().core_parameters(), &parameters);
+            (handle, parameters)
+        })
+        .collect::<Vec<_>>();
+    for index in [0, 2] {
+        scheduler.cancel(requests[index].0).unwrap();
+    }
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    for index in [1, 3] {
+        let handle = requests[index].0;
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: requests[index].1.clone(),
+            max_new_tokens: 2,
+            prompt: vec![7; 4],
+            data: PromptData {
+                positions: (0..4).map(|position| [position; 3]).collect(),
+                vision_token_indices: vec![-1; 4],
+                ..Default::default()
+            },
+            grammar_mask: None,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+    }
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Decode,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: None,
+        requires_feedback: true,
+        lanes: [3, 1]
+            .map(|index| crate::scheduler::ScheduledLane {
+                request: requests[index].0,
+                start_position: 0,
+                tokens: 1,
+            })
+            .into(),
+    };
+
+    for indexing in [
+        InputIndexing::SubmissionRow,
+        InputIndexing::ActiveRow,
+        InputIndexing::RequestRow,
+    ] {
+        let mut indexed_config = config.clone();
+        for graph in &mut indexed_config.contract.graphs {
+            if let Some(binding) = graph
+                .inputs
+                .iter_mut()
+                .find(|binding| binding.buffer == "request_gain")
+            {
+                binding.indexing = indexing;
+            }
+        }
+        let mut inputs = Inputs::new(&indexed_config, &manifest).unwrap();
+        admissions[3]
+            .as_mut()
+            .unwrap()
+            .core_parameters
+            .insert("gain".into(), 0.5);
+        assert!(
+            pack_inputs(&mut inputs, &indexed_config, &scheduler, &step, &admissions).is_err()
+        );
+        admissions[3]
+            .as_mut()
+            .unwrap()
+            .core_parameters
+            .insert("gain".into(), 0.75);
+        pack_inputs(&mut inputs, &indexed_config, &scheduler, &step, &admissions).unwrap();
+
+        let uploads = inputs
+            .uploads()
+            .into_iter()
+            .filter(|upload| upload.buffer == "request_gain")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            uploads.len(),
+            if indexing == InputIndexing::SubmissionRow {
+                1
+            } else {
+                2
+            }
+        );
+        let mut actual = vec![0xa5; config.limits.request_capacity() * 4];
+        for upload in uploads {
+            let end = upload.offset + upload.bytes.len();
+            actual[upload.offset..end].copy_from_slice(upload.bytes);
+        }
+        let mut expected = vec![0xa5; actual.len()];
+        let destinations = match indexing {
+            InputIndexing::SubmissionRow => {
+                expected.fill(0);
+                [0, 1]
+            }
+            InputIndexing::ActiveRow => [0, 1],
+            InputIndexing::RequestRow => [3, 1],
+            InputIndexing::Scalar | InputIndexing::PackedToken => unreachable!(),
+        };
+        for (destination, value) in destinations.into_iter().zip([0.75f32, 0.25]) {
+            expected[destination * 4..(destination + 1) * 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(actual, expected, "{indexing:?}");
+    }
+}
+
 #[test]
 fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics() {
     let config = config();
@@ -88,6 +541,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             temperature: 1.,
             ..Default::default()
         },
+        core_parameters: Default::default(),
         max_new_tokens: 4,
         prompt: vec![7; 65],
         data: PromptData {
@@ -232,6 +686,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
     admissions[handle.slot as usize] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
         max_new_tokens: 4,
         data: PromptData {
             positions: prompt.iter().map(|&token| [token as i64; 3]).collect(),
@@ -547,6 +1002,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             seed: u64::MAX,
             ..Default::default()
         },
+        core_parameters: Default::default(),
         max_new_tokens: 4,
         prompt: vec![7; 65],
         data: PromptData {
@@ -704,6 +1160,7 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
     admissions[2] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
         max_new_tokens: 16,
         prompt: vec![7; 65],
         data: PromptData {
@@ -917,6 +1374,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
             admissions[h.slot as usize] = Some(Admission {
                 handle: h,
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 16,
                 prompt,
                 data: PromptData {
@@ -1131,6 +1589,7 @@ fn state_transfer_and_resume_upload_fixture() {
         admissions[handle.slot as usize] = Some(Admission {
             handle,
             sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
             max_new_tokens: 2,
             prompt,
             data: PromptData {
@@ -1349,6 +1808,7 @@ fn grammar_packing_fixture() -> (
         admissions.push(Some(Admission {
             handle,
             sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
             max_new_tokens: 512,
             prompt: vec![7; 66],
             data: PromptData::default(),
@@ -1587,6 +2047,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
     admissions[handle.slot as usize] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
         max_new_tokens: 1,
         prompt: vec![7; 4],
         data: PromptData {
@@ -1688,6 +2149,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
                 max_new_tokens: 64, grammar_constrained: false, host_stops: false, prompt_logprobs: false, growable_output: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 64, prompt: vec![7; 64], data: PromptData {
                     positions: (0..64).map(|position| [position; 3]).collect(),
                     vision_token_indices: vec![-1; 64], ..Default::default()
@@ -1749,4 +2211,380 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
         }
     }
+}
+
+#[test]
+fn prompt_lookahead_contract_validation_rejects_malformed_bindings() {
+    let base_with_lookahead = || {
+        let mut cfg = config();
+        for graph in &mut cfg.contract.graphs {
+            if graph.kind == GraphOperation::Prefill {
+                graph.inputs.push(testing::binding(
+                    "lookahead_token_ids",
+                    ValueSource::PromptLookaheadToken,
+                    InputIndexing::PackedToken,
+                    0,
+                    0,
+                ));
+                graph.inputs.push(testing::binding(
+                    "lookahead_query_lengths",
+                    ValueSource::PromptLookaheadLength,
+                    InputIndexing::SubmissionRow,
+                    0,
+                    0,
+                ));
+            }
+        }
+        let m = manifest(&cfg);
+        (cfg, m)
+    };
+    let (ok_cfg, ok_manifest) = base_with_lookahead();
+    assert!(Inputs::new(&ok_cfg, &ok_manifest).is_ok());
+
+    // Unpaired lookahead token without length must reject.
+    let (mut bad_cfg, bad_manifest) = base_with_lookahead();
+    for graph in &mut bad_cfg.contract.graphs {
+        if graph.kind == GraphOperation::Prefill {
+            graph
+                .inputs
+                .retain(|b| b.source != ValueSource::PromptLookaheadLength);
+        }
+    }
+    assert!(Inputs::new(&bad_cfg, &bad_manifest).is_err());
+
+    // Lookahead on a decode graph must reject.
+    let mut decode_cfg = config();
+    for graph in &mut decode_cfg.contract.graphs {
+        if graph.kind == GraphOperation::Decode {
+            graph.inputs.push(testing::binding(
+                "lookahead_token_ids",
+                ValueSource::PromptLookaheadToken,
+                InputIndexing::PackedToken,
+                0,
+                0,
+            ));
+            graph.inputs.push(testing::binding(
+                "lookahead_query_lengths",
+                ValueSource::PromptLookaheadLength,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        }
+    }
+    let decode_manifest = manifest(&decode_cfg);
+    assert!(Inputs::new(&decode_cfg, &decode_manifest).is_err());
+
+    // Wrong buffer name, non-zero padding, or non-Int32 length dtype must reject.
+    let (mut bad_name_cfg, _) = base_with_lookahead();
+    for graph in &mut bad_name_cfg.contract.graphs {
+        if let Some(b) = graph
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::PromptLookaheadToken)
+        {
+            b.buffer = "wrong_lookahead_name".into();
+        }
+    }
+    let bad_name_manifest = manifest(&bad_name_cfg);
+    assert!(Inputs::new(&bad_name_cfg, &bad_name_manifest).is_err());
+
+    let (mut bad_pad_cfg, bad_pad_manifest) = base_with_lookahead();
+    for graph in &mut bad_pad_cfg.contract.graphs {
+        if let Some(b) = graph
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::PromptLookaheadToken)
+        {
+            b.padding = -1;
+        }
+    }
+    assert!(Inputs::new(&bad_pad_cfg, &bad_pad_manifest).is_err());
+
+    let (bad_dtype_cfg, mut bad_dtype_manifest) = base_with_lookahead();
+    bad_dtype_manifest
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "lookahead_query_lengths")
+        .unwrap()
+        .dtype = crate::execution::Dtype::Int64;
+    assert!(Inputs::new(&bad_dtype_cfg, &bad_dtype_manifest).is_err());
+}
+
+#[test]
+fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lanes() {
+    use crate::scheduler::{MixedStep, ScheduledLane, ScheduledStep};
+
+    let mut cfg = config();
+    for graph in &mut cfg.contract.graphs {
+        if graph.kind == GraphOperation::Prefill {
+            graph.inputs.push(testing::binding(
+                "lookahead_token_ids",
+                ValueSource::PromptLookaheadToken,
+                InputIndexing::PackedToken,
+                0,
+                0,
+            ));
+            graph.inputs.push(testing::binding(
+                "lookahead_query_lengths",
+                ValueSource::PromptLookaheadLength,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        }
+    }
+    let mut m = mixed_manifest(&mut cfg, 1);
+    for graph in &mut cfg.contract.graphs {
+        if graph.kind == GraphOperation::Mixed
+            && !graph
+                .inputs
+                .iter()
+                .any(|b| b.source == ValueSource::PromptLookaheadToken)
+        {
+            graph.inputs.push(testing::binding(
+                "lookahead_token_ids",
+                ValueSource::PromptLookaheadToken,
+                InputIndexing::PackedToken,
+                0,
+                0,
+            ));
+            graph.inputs.push(testing::binding(
+                "lookahead_query_lengths",
+                ValueSource::PromptLookaheadLength,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        }
+    }
+    for g in &mut m.graphs {
+        if g.kind == GraphKind::Mixed {
+            for name in ["lookahead_token_ids", "lookahead_query_lengths"] {
+                if !g.input_bindings.iter().any(|b| b.buffer_name == name) {
+                    let b = m.buffers.iter().find(|b| b.name == name).unwrap();
+                    g.input_bindings.push(crate::execution::InputBinding {
+                        buffer_name: b.name.clone(),
+                        host_offset: 0,
+                        nbytes: b.nbytes,
+                    });
+                }
+            }
+        }
+    }
+    let prefill_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity >= 2)
+        .unwrap()
+        .clone();
+    let mixed_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Mixed && g.batch_capacity == 2 && g.prefill_capacity == 64)
+        .unwrap()
+        .clone();
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut scheduler = RequestScheduler::new(
+        cfg.identity,
+        cfg.limits,
+        scheduler_capabilities(&cfg),
+    )
+    .unwrap();
+    scheduler.mixed_graphs(&[(2, 1, 64), (2, 1, 128)]).unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let mut admit = |scheduler: &mut RequestScheduler, start_tok: u32, count: usize| {
+        let prompt: Vec<u32> = (start_tok..start_tok + count as u32).collect();
+        let h = scheduler
+            .admit(RequestSpec {
+                prompt: prompt.clone(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                host_stops: false,
+                prompt_logprobs: false,
+                growable_output: false,
+            })
+            .unwrap();
+        admissions[h.slot as usize] = Some(Admission {
+            handle: h,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            prompt,
+            data: PromptData {
+                positions: (0..count).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: vec![-1; count],
+                ..Default::default()
+            },
+            grammar_mask: None,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+        h
+    };
+    let a = admit(&mut scheduler, 1000, 900);
+    let b = admit(&mut scheduler, 2000, 356);
+    let c = admit(&mut scheduler, 3000, 64);
+
+    let read_i32 = |uploads: &[crate::execution::Upload<'_>], name: &str| -> Vec<i32> {
+        let u = uploads.iter().find(|u| u.buffer == name).unwrap();
+        u.bytes
+            .chunks_exact(4)
+            .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect()
+    };
+    let read_i64 = |uploads: &[crate::execution::Upload<'_>], name: &str| -> Vec<i64> {
+        let mut out = Vec::new();
+        for u in uploads.iter().filter(|u| u.buffer == name) {
+            out.extend(
+                u.bytes
+                    .chunks_exact(8)
+                    .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap())),
+            );
+        }
+        out
+    };
+
+    // 1. Single prefill lane (tokens=300, remaining=600, lookahead capacity=512) -> full 512 tokens.
+    let single = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Prefill,
+        batch_capacity: prefill_graph.batch_capacity,
+        token_capacity: prefill_graph.token_capacity,
+        packed_token_capacity: prefill_graph.packed_token_capacity,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: a,
+            start_position: 0,
+            tokens: 300,
+        }],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &single, &admissions).unwrap();
+    let ups = inputs.uploads();
+    assert_eq!(read_i32(&ups, "lookahead_query_lengths"), vec![512, 0, 0, 0]);
+    let toks = read_i64(&ups, "lookahead_token_ids");
+    assert_eq!(toks, (1300i64..1812).collect::<Vec<_>>());
+
+    // 2. Single prefill lane at tail (zero remaining) -> 0 lookahead tokens.
+    let tail = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Prefill,
+        batch_capacity: prefill_graph.batch_capacity,
+        token_capacity: prefill_graph.token_capacity,
+        packed_token_capacity: prefill_graph.packed_token_capacity,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: c,
+            start_position: 0,
+            tokens: 64,
+        }],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &tail, &admissions).unwrap();
+    let ups = inputs.uploads();
+    assert_eq!(read_i32(&ups, "lookahead_query_lengths"), vec![0, 0, 0, 0]);
+    assert!(read_i64(&ups, "lookahead_token_ids").is_empty());
+
+    // 3. Multi-lane prefill (two 256-token lanes, capacity=512): lane 0 caps at lane.tokens=256
+    //    (not remaining=644), lane 1 caps at remaining=100.
+    let multi = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Prefill,
+        batch_capacity: prefill_graph.batch_capacity,
+        token_capacity: prefill_graph.token_capacity,
+        packed_token_capacity: prefill_graph.packed_token_capacity,
+        mixed: None,
+        lanes: vec![
+            ScheduledLane {
+                request: a,
+                start_position: 0,
+                tokens: 256,
+            },
+            ScheduledLane {
+                request: b,
+                start_position: 0,
+                tokens: 256,
+            },
+        ],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &multi, &admissions).unwrap();
+    let ups = inputs.uploads();
+    assert_eq!(read_i32(&ups, "lookahead_query_lengths"), vec![256, 100, 0, 0]);
+    let mut expected: Vec<i64> = (1256..1512).collect();
+    expected.extend(2256..2356);
+    assert_eq!(read_i64(&ups, "lookahead_token_ids"), expected);
+
+    // 4. Transition `c` into decode phase and `a` into prefill phase, then pack a mixed step.
+    for (fence, kind, consumed, generated, token) in [
+        (1, GraphKind::Init, 0, 0, -1),
+        (2, GraphKind::Prefill, 64, 1, 3000),
+        (3, GraphKind::Snapshot, 64, 1, -1),
+    ] {
+        let plan = scheduler.phase_plan(kind, Some(c));
+        scheduler.commit(&plan, Fence(fence)).unwrap();
+        let mut records = vec![CompletionRecord::default(); 4];
+        records[c.slot as usize] = CompletionRecord {
+            generation: c.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            ..Default::default()
+        };
+        scheduler
+            .complete(Fence(fence), &records, Default::default())
+            .unwrap();
+    }
+    let init_a = scheduler.phase_plan(GraphKind::Init, Some(a));
+    scheduler.commit(&init_a, Fence(4)).unwrap();
+    let mut records = vec![CompletionRecord::default(); 4];
+    records[a.slot as usize] = CompletionRecord {
+        generation: a.generation as i64,
+        submission_sequence: 4,
+        token_id: -1,
+        status: 1,
+        ..Default::default()
+    };
+    scheduler
+        .complete(Fence(4), &records, Default::default())
+        .unwrap();
+    let mixed = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: mixed_graph.batch_capacity,
+        token_capacity: mixed_graph.token_capacity,
+        packed_token_capacity: mixed_graph.packed_token_capacity,
+        mixed: Some(MixedStep {
+            prefill_capacity: 64,
+            prefill_row: Some(1),
+            speculative: false,
+        }),
+        lanes: vec![
+            ScheduledLane {
+                request: c,
+                start_position: 64,
+                tokens: 1,
+            },
+            ScheduledLane {
+                request: a,
+                start_position: 0,
+                tokens: 64,
+            },
+        ],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &mixed, &admissions).unwrap();
+    let ups = inputs.uploads();
+    assert_eq!(read_i32(&ups, "lookahead_query_lengths"), vec![0, 512, 0, 0]);
+    assert_eq!(
+        read_i64(&ups, "lookahead_token_ids"),
+        (1064i64..1576).collect::<Vec<_>>()
+    );
 }

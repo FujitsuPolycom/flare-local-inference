@@ -22,13 +22,10 @@ use crate::{
 // Graphs are uploaded before sizing caches; leave room for driver bookkeeping
 // and the execution streams and events created when the server starts.
 pub(super) const HEADROOM_BYTES: u64 = 64 << 20;
-// A GPU that allocates from system memory (GB10) shares it with the operating system and with
-// the server's host allocations made after sizing: frontend workers, tokenizers and request
+// A GPU that allocates from system memory (GB10, GA10B) shares it with the operating system and
+// with the server's host allocations made after sizing: frontend workers, tokenizers and request
 // buffers took about 1.4 GiB on a DGX Spark. Caches leave room for both beyond the reserve.
-use flare_selene::offload::{
-    HOST_SERVICE_HEADROOM_BYTES as INTEGRATED_HOST_BYTES,
-    HOST_SYSTEM_SHARE as INTEGRATED_SYSTEM_SHARE,
-};
+use flare_selene::offload::host_reserve_bytes;
 
 #[cfg(any(unix, test))]
 pub(super) fn shared_available(meminfo: &str, total: usize) -> Result<usize> {
@@ -181,14 +178,46 @@ fn headroom(config: &serde_json::Value) -> Result<u64> {
 }
 
 /// Memory caches may use on one rank: free memory less the headroom, and on an integrated GPU
-/// also the server's later host allocations and a twentieth of memory for the system.
-fn budget(free: u64, total: u64, headroom: u64, integrated: bool) -> u64 {
-    let host = if integrated {
-        INTEGRATED_HOST_BYTES + total / INTEGRATED_SYSTEM_SHARE
+/// also the server's later host allocations and a twentieth of memory for the system when using
+/// the default reserve. An explicit memory limit removes those implicit reserves.
+fn budget(free: u64, total: u64, headroom: u64, integrated: bool, explicit_limit: bool) -> u64 {
+    let host = if integrated && !explicit_limit {
+        host_reserve_bytes(total)
     } else {
         0
     };
     free.saturating_sub(headroom.saturating_add(host))
+}
+
+/// Host memory available for prefix-cache offload on an integrated (unified-memory) GPU.
+/// Honors an explicit `--memory-limit` directly without subtracting implicit service or
+/// system reserves; otherwise applies the same scaled host reserve as [`budget`].
+fn integrated_offload_host_budget(
+    memory: MemorySnapshot,
+    loaded: u64,
+    limit: Option<MemoryLimit>,
+    future: u64,
+) -> u64 {
+    match limit {
+        None => flare_selene::offload::host_pool_budget_from(
+            memory.free,
+            memory.total,
+            future,
+            true,
+        ),
+        Some(MemoryLimit::Reserve(reserve)) => memory
+            .free
+            .min(memory.total)
+            .saturating_sub(reserve)
+            .saturating_sub(future),
+        Some(limit) => {
+            let physical = memory.free.min(memory.total).saturating_sub(future);
+            match limit.occupied_bytes(memory.total) {
+                Some(cap) => physical.min(cap.saturating_sub(loaded.saturating_add(future))),
+                None => physical,
+            }
+        }
+    }
 }
 
 /// Account for loaded storage and observed module/graph growth. The device observation is
@@ -245,30 +274,25 @@ fn limited_budget(
 ) -> Result<u64> {
     let headroom = match limit {
         None => default_headroom,
-        Some(MemoryLimit::Reserve(reserve)) => reserve
-            .checked_add(HEADROOM_BYTES)
-            .ok_or_else(|| invalid("memory reserve overflows the device budget"))?,
-        Some(_) => HEADROOM_BYTES,
+        Some(MemoryLimit::Reserve(reserve)) => reserve,
+        Some(_) => 0,
     };
     let available = budget(
         memory.free.min(memory.total),
         memory.total,
         headroom,
         integrated,
+        limit.is_some(),
     )
     .saturating_sub(future);
     let Some(cap) = limit.and_then(|limit| limit.occupied_bytes(memory.total)) else {
         return Ok(available);
     };
-    // System headroom is unoccupied memory, whereas the server's later host allocations
-    // and driver allowance are part of its occupied budget.
     let required = loaded
         .checked_add(future)
-        .and_then(|n| n.checked_add(HEADROOM_BYTES))
-        .and_then(|n| n.checked_add(if integrated { INTEGRATED_HOST_BYTES } else { 0 }))
         .ok_or_else(|| invalid("loaded memory footprint overflows the device budget"))?;
     let remaining = cap.checked_sub(required).ok_or_else(|| invalid(format!(
-        "memory limit is {cap} bytes, but loaded model resources and runtime headroom require {required} bytes"
+        "memory limit is {cap} bytes, but loaded model resources require {required} bytes"
     )))?;
     Ok(available.min(remaining))
 }
@@ -577,7 +601,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         // Local host tiers register after cache backing; pool regions register before sizing.
         let reserve = headroom(&self.server_config)?;
         let page_tokens = self.server_config["page_tokens"]
@@ -619,6 +643,55 @@ impl NativeModel {
             .map(|rank| unsafe { rank.memory_snapshot() })
             .collect::<Result<Vec<_>>>()?;
         let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
+        let integrated_state = (integrated > 0)
+            .then(|| -> Result<(MemorySnapshot, u64)> {
+                let free = observations
+                    .iter()
+                    .zip(&self.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .map(|(m, _)| m.free)
+                    .min()
+                    .unwrap();
+                let total = observations
+                    .iter()
+                    .zip(&self.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .map(|(m, _)| m.total)
+                    .min()
+                    .unwrap();
+                let fixed = cores
+                    .iter()
+                    .zip(&self.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .try_fold(0u64, |n, (p, _)| {
+                        fixed_bytes(p, true).and_then(|bytes| {
+                            n.checked_add(bytes)
+                                .ok_or_else(|| invalid("shared fixed memory overflow"))
+                        })
+                    })?
+                    .checked_add(embedding_host_bytes)
+                    .ok_or_else(|| invalid("resident host memory overflows the shared budget"))?;
+                let observed_drop = initial
+                    .iter()
+                    .zip(&self.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .map(|(m, _)| m.free.saturating_sub(free))
+                    .max()
+                    .unwrap_or(0);
+                Ok((MemorySnapshot { free, total }, fixed.max(observed_drop)))
+            })
+            .transpose()?;
+        let host_budget_for = |future: u64| -> Result<u64> {
+            match integrated_state {
+                Some((memory, loaded)) => Ok(integrated_offload_host_budget(
+                    memory,
+                    loaded,
+                    options.memory_limit,
+                    future,
+                )),
+                None => Ok(flare_selene::offload::host_pool_budget(future)?),
+            }
+        };
         let input_window = crate::offload::input_staging_bytes(&contract, |name| {
             cores[0]
                 .execution
@@ -752,12 +825,22 @@ impl NativeModel {
         let (offload_bytes, offload_host, tier_host) = if cfg.enabled() {
             let layout = flare_selene::Layout::new(&geometry)?;
             let staging = input_window;
-            let (device, tier_host) = options.prefix_cache.headroom_with_inputs(
+            let initial_budget = host_budget_for(if capture {
+                0
+            } else {
+                options.prefix_cache.memory_bytes.unwrap_or(0)
+            })?;
+            let (device, tier_host) = options.prefix_cache.headroom_with_inputs_for_budget(
                 self.ranks.len(),
                 &layout,
-                active,
-                staging != 0,
+                crate::offload::PrepareInputs {
+                    max_active: active,
+                    input_staging: staging,
+                    shard: self.cluster().map(|cluster| (cluster.rank, cluster.world)),
+                    integrated: integrated > 0,
+                },
                 capture.then_some(minimum_pages),
+                initial_budget,
             )?;
             let device = device
                 .checked_add(codec_device)
@@ -779,6 +862,11 @@ impl NativeModel {
         #[cfg(feature = "images")]
         let source_window = if input_window == 0 {
             0
+        } else if contract.vision.enabled() {
+            let context_tokens = usize::try_from(context)
+                .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;
+            crate::frontend::images::ImageLimits::for_vision(&contract.vision, context_tokens)?
+                .source_retention_bytes()?
         } else {
             crate::frontend::images::ImageLimits::default().source_retention_bytes()?
         };
@@ -869,6 +957,7 @@ impl NativeModel {
         } else {
             None
         };
+        let mut pool_host_charge = 0u64;
         if let Some(pool) = &options.prefix_cache.pool {
             let minimum = cores
                 .iter()
@@ -888,8 +977,7 @@ impl NativeModel {
                 ceiling,
                 |_, _| Some(0),
             )?;
-            let host = flare_selene::offload::host_pool_budget(host_future)
-                .map_err(|error| error.to_string());
+            let host = host_budget_for(host_future).map_err(|error| error.to_string());
             let budget = crate::offload::pool::Budget {
                 host,
                 devices: available
@@ -926,13 +1014,16 @@ impl NativeModel {
                     None => Ok(true),
                 },
             )?;
-            for (available, charge) in available.iter_mut().zip(charges) {
+            for ((available, charge), rank) in available.iter_mut().zip(charges).zip(&self.ranks) {
                 *available = available.saturating_sub(charge);
+                if rank.integrated {
+                    pool_host_charge = pool_host_charge.saturating_add(charge);
+                }
             }
         }
         let capture_layout = capture.then(|| flare_selene::Layout::new(&geometry)).transpose()?;
         let host_growth = if capture {
-            flare_selene::offload::host_pool_budget(host_future)?
+            host_budget_for(host_future.saturating_add(pool_host_charge))?
         } else {
             0
         };
@@ -1012,6 +1103,17 @@ impl NativeModel {
                 "ranks agreed on a cache capacity this rank cannot back",
             ));
         }
+        let planned_offload_host = if capture {
+            let layout = capture_layout.as_ref().unwrap();
+            let chain_bytes = pages
+                .saturating_add(layout.row_slots() as u64)
+                .saturating_mul(layout.page_record_bytes);
+            Some(tier_host.max(chain_bytes))
+        } else if cfg.enabled() {
+            Some(tier_host.saturating_sub(cfg.memory_bytes.unwrap_or(0)))
+        } else {
+            None
+        };
         summary.push_str(&format!(" · {pages} KV pages · {} shared snapshot slots", rows - execution));
         progress.phase("Plan cache", None).finish(summary);
         unsafe {
@@ -1025,8 +1127,9 @@ impl NativeModel {
                 pages,
                 execution,
                 &limiting,
-            )
+            )?;
         }
+        Ok(planned_offload_host)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1376,11 +1479,104 @@ mod tests {
     #[test]
     fn integrated_gpus_keep_host_memory_for_the_server_beyond_the_reserve() {
         let gib = 1u64 << 30;
-        assert_eq!(budget(40 * gib, 120 * gib, 5 * gib, false), 35 * gib);
+        assert_eq!(budget(40 * gib, 120 * gib, 5 * gib, false, false), 35 * gib);
         // Two GiB for the server and a twentieth of memory for the system.
-        assert_eq!(budget(40 * gib, 120 * gib, 5 * gib, true), 27 * gib);
-        assert_eq!(budget(40 * gib, 120 * gib, 0, true), 32 * gib);
-        assert_eq!(budget(6 * gib, 120 * gib, 0, true), 0);
+        assert_eq!(budget(40 * gib, 120 * gib, 5 * gib, true, false), 27 * gib);
+        assert_eq!(budget(40 * gib, 120 * gib, 0, true, false), 32 * gib);
+        assert_eq!(budget(6 * gib, 120 * gib, 0, true, false), 0);
+        // Explicit memory limit drops both the host server bytes and the 5% system reserve.
+        assert_eq!(budget(40 * gib, 120 * gib, 5 * gib, true, true), 35 * gib);
+        // Small integrated SoCs (<= 16 GiB) scale host headroom down to 64 MiB.
+        assert_eq!(
+            budget(4 * gib, 8 * gib, 0, true, false),
+            4 * gib - ((64 << 20) + (8 * gib) / 20)
+        );
+    }
+
+    #[test]
+    fn integrated_offload_host_budget_matches_small_soc_scaling_and_explicit_limits() {
+        let mib = 1u64 << 20;
+        let gib = 1u64 << 30;
+        let orin8 = MemorySnapshot {
+            free: 3 * gib,
+            total: 8 * gib,
+        };
+        // Default uses scaled 64 MiB + total/20 reserve.
+        assert_eq!(
+            integrated_offload_host_budget(orin8, 4 * gib, None, 512 * mib),
+            3 * gib - 512 * mib - (64 * mib + (8 * gib) / 20)
+        );
+        // Explicit reserve replaces implicit host/system reserve.
+        assert_eq!(
+            integrated_offload_host_budget(
+                orin8,
+                4 * gib,
+                Some(MemoryLimit::Reserve(256 * mib)),
+                512 * mib
+            ),
+            3 * gib - 256 * mib - 512 * mib
+        );
+        // Explicit occupied cap bounds host supply by remaining cap without implicit reserve.
+        assert_eq!(
+            integrated_offload_host_budget(
+                orin8,
+                4 * gib,
+                Some(MemoryLimit::Bytes(6 * gib)),
+                512 * mib
+            ),
+            2 * gib - 512 * mib
+        );
+
+        // Disk-only offload on integrated GPUs stays bounded at two streaming windows
+        // (`intake_slots(layout, 1)`) even when an explicit `--memory-limit` unlocks
+        // extra unified memory, leaving the difference for GPU KV pages, while warm+disk
+        // retains concurrency-scaled intake under the same explicit/SoC budget.
+        let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 1 << 20)], 8 << 20)];
+        let layout = flare_selene::Layout::new(&geometry).unwrap();
+        let active = 16;
+        let bounded =
+            flare_selene::offload::intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
+        let full =
+            flare_selene::offload::intake_slots(&layout, active) as u64 * layout.page_record_bytes;
+        assert!(bounded < full);
+        let inputs = crate::offload::PrepareInputs {
+            max_active: active,
+            input_staging: 0,
+            shard: None,
+            integrated: true,
+        };
+        let disk_only = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(0),
+            disk: Some("records".into()),
+            disk_limit: Some(10 * gib),
+            ..Default::default()
+        };
+        let gb10 = MemorySnapshot {
+            free: 90 * gib,
+            total: 128 * gib,
+        };
+        let limit = Some(MemoryLimit::Bytes(100 * gib));
+        let initial_disk_budget = integrated_offload_host_budget(gb10, 20 * gib, limit, 0);
+        assert_eq!(initial_disk_budget, 80 * gib);
+        let (disk_dev, disk_host) = disk_only
+            .headroom_with_inputs_for_budget(1, &layout, inputs, None, initial_disk_budget)
+            .unwrap();
+        assert_eq!(disk_host, bounded);
+        let kv_budget =
+            limited_budget(gb10, 20 * gib, limit, HEADROOM_BYTES, true, disk_dev + disk_host)
+                .unwrap();
+        assert_eq!(kv_budget, 80 * gib - (disk_dev + bounded));
+
+        let warm_bytes = 64 * mib;
+        let warm_and_disk = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(warm_bytes),
+            ..disk_only
+        };
+        let orin_warm_budget = integrated_offload_host_budget(orin8, 4 * gib, None, warm_bytes);
+        let (_, warm_host) = warm_and_disk
+            .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
+            .unwrap();
+        assert_eq!(warm_host, warm_bytes + full);
     }
 
     #[test]
@@ -1395,7 +1591,7 @@ mod tests {
             limited_budget(memory, 20 * gib, None, legacy, false, 0).unwrap(),
             35 * gib - HEADROOM_BYTES
         );
-        // An explicit flag replaces the core reserve, including for occupied limits.
+        // An explicit limit replaces the default reserve without adding hidden headroom.
         assert_eq!(
             limited_budget(
                 memory,
@@ -1406,7 +1602,7 @@ mod tests {
                 gib
             )
             .unwrap(),
-            9 * gib - HEADROOM_BYTES
+            9 * gib
         );
         assert_eq!(
             limited_budget(
@@ -1418,7 +1614,7 @@ mod tests {
                 0
             )
             .unwrap(),
-            30 * gib - HEADROOM_BYTES
+            30 * gib
         );
         assert_eq!(
             limited_budget(
@@ -1430,7 +1626,7 @@ mod tests {
                 0
             )
             .unwrap(),
-            30 * gib - HEADROOM_BYTES
+            30 * gib
         );
         // Other processes still bound the physical supply, even when our cap is larger.
         let busy = MemorySnapshot {
@@ -1447,9 +1643,9 @@ mod tests {
                 0
             )
             .unwrap(),
-            gib - HEADROOM_BYTES
+            gib
         );
-        assert!(
+        assert_eq!(
             limited_budget(
                 memory,
                 30 * gib,
@@ -1458,29 +1654,41 @@ mod tests {
                 false,
                 0
             )
-            .is_err()
+            .unwrap(),
+            0
         );
         assert!(
             limited_budget(
                 memory,
-                0,
-                Some(MemoryLimit::Reserve(u64::MAX)),
+                30 * gib,
+                Some(MemoryLimit::Bytes(30 * gib - 1)),
                 legacy,
                 false,
                 0
             )
             .is_err()
         );
+        assert!(
+            limited_budget(
+                memory,
+                u64::MAX,
+                Some(MemoryLimit::Bytes(u64::MAX)),
+                legacy,
+                false,
+                1
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn integrated_budgets_charge_later_host_allocations_once() {
+    fn integrated_budgets_charge_later_host_allocations_only_by_default() {
         let gib = 1u64 << 30;
         let memory = MemorySnapshot {
             free: 60 * gib,
             total: 100 * gib,
         };
-        // 20 GiB loaded + 2 GiB server host allowance + 8 GiB offload + driver headroom.
+        // Explicit limit uses exact loaded + future allocations without hidden reserves.
         assert_eq!(
             limited_budget(
                 memory,
@@ -1491,9 +1699,9 @@ mod tests {
                 8 * gib
             )
             .unwrap(),
-            10 * gib - HEADROOM_BYTES
+            12 * gib
         );
-        // Without an occupied cap, retain the five-percent system margin too.
+        // Without an explicit limit, retain default headroom, host allowance, and the 5% system share.
         assert_eq!(
             limited_budget(memory, 20 * gib, None, HEADROOM_BYTES, true, 8 * gib).unwrap(),
             45 * gib - HEADROOM_BYTES
@@ -1830,21 +2038,14 @@ mod tests {
                 limited_budget(
                     memory,
                     loaded,
-                    Some(MemoryLimit::Bytes(loaded)),
+                    Some(MemoryLimit::Bytes(loaded.saturating_sub(1))),
                     0,
                     owner.integrated,
                     0
                 )
                 .is_err()
             );
-            let cap = loaded
-                + HEADROOM_BYTES
-                + (16 << 20)
-                + if owner.integrated {
-                    INTEGRATED_HOST_BYTES
-                } else {
-                    0
-                };
+            let cap = loaded + (16 << 20);
             assert_eq!(
                 limited_budget(
                     memory,

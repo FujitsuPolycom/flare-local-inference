@@ -21,6 +21,7 @@ pub(super) struct SnapshotQuote {
     witness: Vec<SnapshotId>,
     keep_pages: usize,
     rank: crate::cache::RetentionRank,
+    protected_token_budget: Option<u64>,
 }
 
 // Counts pages visited by select_snapshots; read only by the work-bound test.
@@ -252,9 +253,26 @@ impl RequestScheduler {
         keep_pages: usize,
         rank: crate::cache::RetentionRank,
     ) -> Option<SnapshotQuote> {
-        self.quote_snapshots_preserving(rows, rows, keep_pages, rank)
+        self.quote_snapshots_with_budget(rows, keep_pages, rank, None)
     }
 
+    pub(super) fn quote_snapshots_with_budget(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        self.quote_snapshots_preserving_with_budget(
+            rows,
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn quote_snapshots_preserving(
         &self,
         rows: usize,
@@ -262,16 +280,44 @@ impl RequestScheduler {
         keep_pages: usize,
         rank: crate::cache::RetentionRank,
     ) -> Option<SnapshotQuote> {
+        self.quote_snapshots_preserving_with_budget(rows, planned_rows, keep_pages, rank, None)
+    }
+
+    pub(super) fn quote_snapshots_preserving_with_budget(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
         if rows > planned_rows {
             return None;
         }
         if rows == planned_rows {
-            return self.simulate_snapshot_quote(rows, keep_pages, rank, None);
+            return self.simulate_snapshot_quote(
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                None,
+            );
         }
-        let future = self.simulate_snapshot_quote(planned_rows, keep_pages, rank, None)?;
+        let future = self.simulate_snapshot_quote(
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
         let candidates = future.snapshots.iter().copied().collect();
-        let mut current =
-            self.simulate_snapshot_quote(rows, keep_pages, rank, Some(&candidates))?;
+        let mut current = self.simulate_snapshot_quote(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
         current.planned_rows = planned_rows;
         current.witness = future.snapshots;
         Some(current)
@@ -282,6 +328,7 @@ impl RequestScheduler {
         rows: usize,
         keep_pages: usize,
         rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
     ) -> Option<SnapshotQuote> {
         #[cfg(test)]
@@ -292,6 +339,7 @@ impl RequestScheduler {
         let mut free_snapshots = self.free_snapshots.clone();
         let mut refs = self.page_snapshot_refs.clone();
         let mut victims = Vec::new();
+        let mut remaining_budget = protected_token_budget;
         loop {
             let candidates =
                 allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
@@ -310,9 +358,14 @@ impl RequestScheduler {
                     planned_rows: rows,
                     keep_pages,
                     rank,
+                    protected_token_budget,
                 });
             }
-            let id = cache.eviction_candidate(Some(rank), true)?;
+            let (id, spent) =
+                cache.eviction_candidate_within_budget(Some(rank), true, remaining_budget)?;
+            if let Some(budget) = remaining_budget.as_mut() {
+                *budget = budget.saturating_sub(spent);
+            }
             cache.evict_checkpoint(id).ok()?;
             victims.push(id);
             let reusable = cache.advance_completed(self.completed).ok()?.reusable;
@@ -357,11 +410,12 @@ impl RequestScheduler {
         quote: &SnapshotQuote,
     ) -> Result<Option<Vec<SnapshotId>>> {
         if self
-            .quote_snapshots_preserving(
+            .quote_snapshots_preserving_with_budget(
                 quote.snapshots.len(),
                 quote.planned_rows,
                 quote.keep_pages,
                 quote.rank,
+                quote.protected_token_budget,
             )
             .as_ref()
             != Some(quote)
@@ -385,25 +439,27 @@ impl RequestScheduler {
         Ok(Some(quote.snapshots.clone()))
     }
 
-    pub(super) fn retain_snapshot(&mut self) -> Result<Option<SnapshotId>> {
-        loop {
+    /// Atomically reserve an immediately usable snapshot row for early finish or
+    /// preemption. Evictions use `immediate = true` and enforce the caller's
+    /// retention rank and protected-anchor budget on a simulated cache clone so
+    /// in-flight checkpoints and aliased KV backing never trigger fruitless evictions.
+    pub(super) fn retain_snapshot(
+        &mut self,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Result<Option<SnapshotId>> {
+        if self.snapshot_pages.is_empty() {
             if let Some(id) = self.reserve_snapshot(0) {
                 return Ok(Some(id));
             }
-            if self.revoke_unused_anchor_guards() {
-                continue;
-            }
-            let evicted = self.evict(EvictionTarget {
-                pages: 0,
-                snapshots: 1,
-            });
-            self.stats.snapshot_evictions += evicted.retired.len() as u64;
-            let update = self.cache.advance_completed(self.completed)?;
-            self.apply_completion(update);
-            if evicted.retired.is_empty() {
-                return Ok(None);
-            }
         }
+        let Some(quote) = self.quote_snapshots_with_budget(1, 0, rank, protected_token_budget)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .apply_snapshot_quote(&quote)?
+            .and_then(|rows| rows.first().copied()))
     }
 
     /// Backing that is free or becomes free once every retired owner and `extra` reaches
@@ -1063,6 +1119,7 @@ mod tests {
                     planned_rows: rows,
                     keep_pages,
                     rank,
+                    protected_token_budget: None,
                 });
             }
             let id = cache.eviction_candidate(Some(rank), true)?;
@@ -1670,5 +1727,188 @@ mod tests {
             )
             .and_then(|ids| ids.first().copied())
         );
+    }
+
+    #[test]
+    fn retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt() {
+        for preempted in [false, true] {
+            let mut s = super::super::tests::scheduler(2, 16, 3);
+            s.enable_evictions();
+            let mut ids = Vec::new();
+            for (index, fill) in [(0usize, 10u32), (1, 20), (2, 30)] {
+                let mut history = PrefixHistory::new([9; 32]);
+                history.append(&vec![fill; 128], &[]).unwrap();
+                let pages = vec![
+                    s.free_pages.pop_first().unwrap(),
+                    s.free_pages.pop_first().unwrap(),
+                ];
+                let snapshot = s.reserve_snapshot(0).unwrap();
+                let epoch = s.cache.new_use_epoch().unwrap();
+                let id = s
+                    .cache
+                    .publish_with_retention(
+                        &history,
+                        &Publication {
+                            parent: None,
+                            consumed_tokens: 128,
+                            tail_pages: pages,
+                            snapshot: StateSnapshot {
+                                id: snapshot,
+                                consumed_tokens: 128,
+                            },
+                            ready_after: Fence(0),
+                        },
+                        crate::cache::RetentionRole::Anchor,
+                        epoch,
+                    )
+                    .unwrap()
+                    .id();
+                // Mark the two unpinned checkpoints as still in flight past completed Fence(0).
+                if index < 2 {
+                    s.cache.mark_used(id, Fence(1)).unwrap();
+                }
+                ids.push(id);
+            }
+            let mut spec = super::super::tests::spec(128, 128);
+            spec.prompt.fill(30);
+            spec.growable_output = true;
+            let handle = s.admit(spec).unwrap();
+            assert_eq!(s.request(handle).unwrap().prefix, Some(ids[2]));
+            let req = s.request_mut(handle).unwrap();
+            req.phase = RequestPhase::Decode;
+            req.consumed_tokens = 128 + 64;
+            req.scheduled_consumed = 128 + 64;
+            let page = req.reserved_pages.pop().unwrap();
+            req.private_pages.push(page);
+
+            if preempted {
+                s.preempt_newest().unwrap();
+            } else {
+                s.finish_early(handle, false).unwrap();
+            }
+            assert!(
+                s.request(handle).unwrap().terminal_snapshot.is_none(),
+                "in-flight checkpoints must not be evicted to retain a terminal snapshot"
+            );
+            assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Finishing);
+            assert_eq!(s.stats().checkpoint_skip_storage, 1);
+            assert!(
+                s.take_evictions().is_empty(),
+                "in-flight checkpoints must not be evicted to retain a terminal snapshot"
+            );
+            assert!(s.cache.pending_retirement().is_empty());
+            for id in &ids {
+                assert!(
+                    s.cache.checkpoint(*id).is_ok(),
+                    "in-flight prefix checkpoint {id:?} must survive retain_snapshot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retain_snapshot_skips_in_flight_older_victim_and_evicts_only_reclaimable_row() {
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        s.enable_evictions();
+        let mut ids = Vec::new();
+        for (index, fill) in [(0usize, 11u32), (1, 22), (2, 33)] {
+            let mut history = PrefixHistory::new([9; 32]);
+            history.append(&vec![fill; 128], &[]).unwrap();
+            let pages = vec![
+                s.free_pages.pop_first().unwrap(),
+                s.free_pages.pop_first().unwrap(),
+            ];
+            let snapshot = s.reserve_snapshot(0).unwrap();
+            let epoch = s.cache.new_use_epoch().unwrap();
+            let id = s
+                .cache
+                .publish_with_retention(
+                    &history,
+                    &Publication {
+                        parent: None,
+                        consumed_tokens: 128,
+                        tail_pages: pages,
+                        snapshot: StateSnapshot {
+                            id: snapshot,
+                            consumed_tokens: 128,
+                        },
+                        ready_after: Fence(0),
+                    },
+                    crate::cache::RetentionRole::Anchor,
+                    epoch,
+                )
+                .unwrap()
+                .id();
+            if index == 0 {
+                s.cache.mark_used(id, Fence(1)).unwrap();
+            }
+            ids.push(id);
+        }
+        let mut spec = super::super::tests::spec(128, 128);
+        spec.prompt.fill(33);
+        let handle = s.admit(spec).unwrap();
+        let req = s.request_mut(handle).unwrap();
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 128 + 64;
+        req.scheduled_consumed = 128 + 64;
+
+        s.finish_early(handle, false).unwrap();
+        assert_eq!(s.request(handle).unwrap().terminal_snapshot, Some(SnapshotId(1)));
+        assert!(s.cache.checkpoint(ids[0]).is_ok());
+        assert!(s.cache.checkpoint(ids[1]).is_err());
+        assert!(s.cache.checkpoint(ids[2]).is_ok());
+        assert!(s.cache.pending_retirement().is_empty());
+        assert_eq!(s.take_evictions().len(), 1);
+    }
+
+    #[test]
+    fn retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv() {
+        let mut s = super::super::tests::scheduler(2, 6, 2);
+        s.enable_evictions();
+        // Row 0 aliases pages 0..2; row 1 aliases pages 4..6.
+        s.share_snapshot_pages(&[0..2, 4..6]).unwrap();
+        let row1 = s.reserve_snapshot(0).unwrap();
+        assert_eq!(row1, SnapshotId(0));
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&vec![7; 64], &[]).unwrap();
+        let tail_page = s.free_pages.pop_first().unwrap();
+        let cached = s
+            .cache
+            .publish_with_retention(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![tail_page],
+                    snapshot: StateSnapshot {
+                        id: row1,
+                        consumed_tokens: 64,
+                    },
+                    ready_after: Fence(0),
+                },
+                crate::cache::RetentionRole::Anchor,
+                1,
+            )
+            .unwrap()
+            .id();
+        // Move the admitted pages into live private KV so finish_early cannot free them
+        // into row 1's alias range, and mark row 0's cached checkpoint in flight so neither
+        // row is immediately usable.
+        let mut spec = super::super::tests::spec(128, 1);
+        spec.prompt.fill(8);
+        let handle = s.admit(spec).unwrap();
+        s.cache.mark_used(cached, Fence(1)).unwrap();
+        let req = s.request_mut(handle).unwrap();
+        let live_pages = std::mem::take(&mut req.reserved_pages);
+        req.private_pages.extend(live_pages);
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 192;
+        req.scheduled_consumed = 192;
+
+        s.finish_early(handle, false).unwrap();
+        assert!(s.request(handle).unwrap().terminal_snapshot.is_none());
+        assert_eq!(s.stats().checkpoint_skip_storage, 1);
+        assert!(s.take_evictions().is_empty());
+        assert!(s.cache.checkpoint(cached).is_ok());
     }
 }
