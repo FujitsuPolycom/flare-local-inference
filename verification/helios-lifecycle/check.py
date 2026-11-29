@@ -655,7 +655,7 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
                 ("dropped multi-chunk zero-budget fallback",
-                 "accounting.zero_budget_anchor = Some((raw_anchor, chosen));",
+                 "accounting.zero_budget_anchor = Some((raw_anchor, request.prompt_tokens, chosen));",
                  "accounting.zero_budget_anchor = None;",
                  "multi-chunk prefill must retain zero-budget prompt-end anchor fallback"),
             ])

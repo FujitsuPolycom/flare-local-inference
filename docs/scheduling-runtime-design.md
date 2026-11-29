@@ -570,9 +570,9 @@ smaller than the pricing capacity. An unmeasured pricing capacity that consumes
 additional tokens leaves the prefill cost unknown. Unknown prefill costs and
 unknown or stale snapshot-copy costs disable extras while preserving the
 selected anchor; when the fraction is zero, unknown prefill costs fall back from
-an interior message boundary to the prompt-end anchor. Productive completed decode earns the same fraction of measured
-time for a distinct terminal capture. There is no fixed capture count or
-concurrency-based snapshot share.
+an interior message boundary to the prompt-end anchor. Productive completed
+decode earns the same fraction of measured time for a distinct terminal capture.
+There is no fixed capture count or concurrency-based snapshot share.
 
 An extra prefill cut is selected only with an obtainable snapshot destination.
 If its cost expires after dispatch, its copy can be skipped after the split has

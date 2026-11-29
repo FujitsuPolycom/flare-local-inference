@@ -25,7 +25,7 @@ pub struct CheckpointAccounting {
     pub productive_decode_ns: u64,
     pub extra_spent_ns: u64,
     baseline_interval: Option<(usize, usize)>,
-    zero_budget_anchor: Option<(usize, usize)>,
+    zero_budget_anchor: Option<(usize, usize, usize)>,
     window_ends: Vec<usize>,
     reserved_ns: u64,
     cuts: Vec<Cut>,
@@ -395,14 +395,16 @@ impl RequestScheduler {
         {
             return Some(raw_anchor);
         }
-        if let Some((latched_raw, chosen)) = request.checkpoints.zero_budget_anchor
+        if let Some((latched_raw, latched_prompt, chosen)) = request.checkpoints.zero_budget_anchor
             && latched_raw == raw_anchor
+            && latched_prompt == request.prompt_tokens
         {
             return Some(chosen);
         }
         let baseline_start = request
             .checkpoints
             .baseline_interval
+            .filter(|&(_, end)| end == request.prompt_tokens)
             .map_or(request.admission_reused_tokens as usize, |(start, _)| start);
         let price_start = if baseline_start < raw_anchor {
             baseline_start
@@ -421,16 +423,14 @@ impl RequestScheduler {
                 {
                     return Some(raw_anchor);
                 }
-                let parent_tokens = request
+                if request
                     .prefix
-                    .and_then(|id| self.cache.checkpoint(id).ok()?.parent())
-                    .and_then(|parent| self.cache.checkpoint(parent).ok())
-                    .map_or(0, |cp| cp.prefix().consumed_tokens as usize);
-                if parent_tokens < raw_anchor {
-                    parent_tokens
-                } else {
-                    return Some(raw_anchor);
+                    .and_then(|id| self.cache.checkpoint(id).ok())
+                    .is_some_and(|cp| cp.retention_rank().role == RetentionRole::Anchor)
+                {
+                    return Some(request.prompt_tokens);
                 }
+                0
             } else {
                 return Some(raw_anchor);
             }
@@ -523,15 +523,17 @@ impl RequestScheduler {
                 } else {
                     request.prompt_tokens
                 };
-                accounting.zero_budget_anchor = Some((raw_anchor, chosen));
+                accounting.zero_budget_anchor = Some((raw_anchor, request.prompt_tokens, chosen));
                 chosen
             } else if request.prefix_tokens != raw_anchor as u64
-                && let Some((latched_raw, chosen)) = accounting.zero_budget_anchor
+                && let Some((latched_raw, latched_prompt, chosen)) = accounting.zero_budget_anchor
                 && latched_raw == raw_anchor
+                && latched_prompt == request.prompt_tokens
             {
                 chosen
             } else {
-                accounting.zero_budget_anchor = Some((raw_anchor, raw_anchor));
+                accounting.zero_budget_anchor =
+                    Some((raw_anchor, request.prompt_tokens, raw_anchor));
                 raw_anchor
             }
         } else {
@@ -704,20 +706,7 @@ impl RequestScheduler {
                 .cuts
                 .iter()
                 .find(|cut| cut.role == RetentionRole::Anchor)
-                .map_or_else(
-                    || {
-                        let raw_anchor = request.checkpoint_anchor();
-                        if request.prefix_tokens != raw_anchor as u64
-                            && let Some((latched_raw, chosen)) = accounting.zero_budget_anchor
-                            && latched_raw == raw_anchor
-                        {
-                            chosen
-                        } else {
-                            raw_anchor
-                        }
-                    },
-                    |cut| cut.endpoint,
-                );
+                .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
             let deferred_after = (request.deferred_prefill
                 || self.is_non_terminal_prefill(kind, step.token_capacity))
@@ -791,17 +780,24 @@ impl RequestScheduler {
         let Some(anchor) = self.request_anchor_endpoint(request) else {
             return Ok(());
         };
-        if anchor != request.checkpoint_anchor()
-            && request.consumed_tokens < request.checkpoint_anchor() as u64
-        {
+        let raw_anchor = request.checkpoint_anchor();
+        if anchor != raw_anchor && request.consumed_tokens < raw_anchor as u64 {
             return Ok(());
         }
+        let prompt_tokens = request.prompt_tokens;
+        let latch = (self.policy.checkpoint_extra_work_fraction == 0.0
+            && raw_anchor < prompt_tokens
+            && request.prefix_tokens != raw_anchor as u64
+            && request.consumed_tokens >= prompt_tokens as u64)
+            .then_some((raw_anchor, prompt_tokens, anchor));
         let epoch = request.checkpoints.demand_epoch;
-        if let Some(id) = request
-            .history
-            .key_at(anchor as u64)
-            .and_then(|key| self.cache.ready_by_prefix(&key))
+        let key = request.history.key_at(anchor as u64);
+        if let Some(target) = latch
+            && request.checkpoints.zero_budget_anchor != Some(target)
         {
+            self.request_mut(handle)?.checkpoints.zero_budget_anchor = Some(target);
+        }
+        if let Some(id) = key.and_then(|key| self.cache.ready_by_prefix(&key)) {
             let promoted = self.cache.checkpoint(id)?.retention_rank().role < RetentionRole::Anchor;
             self.cache.promote(id, RetentionRole::Anchor, epoch)?;
             if promoted {
@@ -3502,5 +3498,418 @@ mod tests {
         scheduler.commit(&chunk, Fence(2)).unwrap();
         assert_eq!(scheduler.stats().checkpoint_skip_work_budget, 0);
         assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+    }
+
+    #[test]
+    fn zero_fraction_grown_prompt_readmission_does_not_split_at_stale_prompt_end() {
+        // Reproduces real preemption/readmission where park() appends generated tokens to
+        // prompt_tokens (1024 -> 1124) while message_boundaries ([200]) stays unchanged:
+        // a latched (200, 1024, 1024) fallback must not split 512..1124 at obsolete 1024.
+        let template = super::super::tests::scheduler(2, 128, 16);
+        let mut scheduler = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                prefill_chunk_size: 1024,
+                pages: 128,
+                snapshots: 16,
+                ..template.limits
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        scheduler.prefill_graphs(&[128, 512, 1024]).unwrap();
+        let mut graphs = super::super::tests::duration_graphs(2);
+        graphs.retain(|g| {
+            g.kind != GraphKind::Prefill || [128, 512, 1024].contains(&g.token_capacity)
+        });
+        if !graphs
+            .iter()
+            .any(|g| g.kind == GraphKind::Prefill && g.token_capacity == 1024)
+        {
+            let mut g1024 = graphs
+                .iter()
+                .find(|g| g.kind == GraphKind::Prefill && g.token_capacity == 512)
+                .cloned()
+                .unwrap();
+            g1024.name = "prefill-1024".to_string();
+            g1024.token_capacity = 1024;
+            graphs.push(g1024);
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        measure(&mut scheduler, GraphKind::Prefill, 128, 150_000);
+        measure(&mut scheduler, GraphKind::Prefill, 512, 400_000);
+        measure(&mut scheduler, GraphKind::Prefill, 1024, 500_000);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 10_000);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let base_prompt: Vec<u32> = (0..1024).map(|i| (8000 + i) as u32).collect();
+        let mut initial_spec = super::super::tests::spec(1024, 128);
+        initial_spec.prompt = base_prompt.clone();
+        initial_spec.message_boundaries = vec![200];
+        let handle = scheduler.admit(initial_spec).unwrap();
+        let (initial_sel, _, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert_eq!(
+            initial_sel.zero_budget_anchor,
+            Some((200, 1024, 1024)),
+            "initial zero-budget selection should latch (raw_anchor=200, prompt=1024, chosen=1024)"
+        );
+        scheduler.cancel(handle).unwrap();
+
+        // Resident prefix at 512 while 1024/1124 checkpoints are absent/evicted.
+        let mut prefix_history = PrefixHistory::new([9; 32]);
+        prefix_history.append(&base_prompt[..512], &[]).unwrap();
+        let snap_512 = scheduler.reserve_snapshot(0).unwrap();
+        let pages_512 = (0..(512 / 64))
+            .map(|_| scheduler.free_pages.pop_first().unwrap())
+            .collect();
+        let prefix_512 = scheduler
+            .cache
+            .publish_with_retention(
+                &prefix_history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 512,
+                    tail_pages: pages_512,
+                    snapshot: StateSnapshot {
+                        id: snap_512,
+                        consumed_tokens: 512,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                1,
+            )
+            .unwrap()
+            .id();
+
+        // Simulate park() readmission after decoding 100 tokens: prompt_tokens grows 1024 -> 1124,
+        // message_boundaries stays [200], and CheckpointAccounting carries the old latch across
+        // clear_reservations().
+        let mut grown_prompt = base_prompt.clone();
+        let grown_spec_prompt_1024 = base_prompt;
+        grown_prompt.extend((0..100).map(|i| (20_000 + i) as u32));
+        let grown_prompt_copy = grown_prompt.clone();
+        let mut grown_spec = super::super::tests::spec(1124, 28);
+        grown_spec.prompt = grown_prompt;
+        grown_spec.message_boundaries = vec![200];
+        let plan = scheduler.plan_admission(&grown_spec).unwrap();
+        assert_eq!(plan.lookup.checkpoint, Some(prefix_512));
+        let readmitted = scheduler
+            .admit_planned_with_checkpoint_accounting(
+                grown_spec,
+                plan,
+                None,
+                Some(initial_sel.clone()),
+            )
+            .unwrap()
+            .handle;
+        assert_eq!(
+            scheduler.checkpoint_cut(scheduler.request(readmitted).unwrap()),
+            None,
+            "grown post-decode prompt must not split 512..1124 at obsolete pre-preemption prompt end 1024"
+        );
+
+        let restore = scheduler.plan().unwrap();
+        assert_eq!(restore.kind, GraphKind::Restore);
+        scheduler.commit(&restore, Fence(1)).unwrap();
+        assert_eq!(
+            scheduler.checkpoint_cut(scheduler.request(readmitted).unwrap()),
+            None,
+            "Restore commit must not fabricate a zero_budget_anchor latch at 1124 before prefill completes"
+        );
+        complete_test_step(&mut scheduler, &restore, Fence(1), 10_000);
+
+        let prefill = scheduler.plan().unwrap();
+        assert_eq!(prefill.kind, GraphKind::Prefill);
+        assert_eq!(prefill.token_capacity, 1024);
+        assert_eq!(
+            prefill.lanes[0].tokens,
+            1124 - 512,
+            "512..1124 must finish in a single unsplit Prefill(1024) launch"
+        );
+        scheduler.commit(&prefill, Fence(2)).unwrap();
+        assert!(
+            scheduler.request(readmitted).unwrap().checkpoint_capture.is_none(),
+            "grown-prompt readmission prefill must not arm a duplicate Anchor capture at mid-generation 1124"
+        );
+        complete_test_step(&mut scheduler, &prefill, Fence(2), 500_000);
+        assert_eq!(scheduler.stats().checkpoint_anchor_captures, 0);
+        let grown_history = scheduler.request(readmitted).unwrap().history.clone();
+        assert!(
+            scheduler
+                .cache
+                .ready_by_prefix(&grown_history.key_at(1124).unwrap())
+                .is_none(),
+            "mid-generation preemption point 1124 must not be published as an Anchor"
+        );
+        scheduler.cancel(readmitted).unwrap();
+
+        // Also cover the normal case where the original fallback Anchor at 1024 is still resident
+        // on readmission (prefix = 1024, prompt_tokens = 1124): Restore must refresh 1024 without
+        // fabricating a duplicate Anchor at 1124 on the 1024..1124 prefill tail.
+        let mut anchor_history = PrefixHistory::new([9; 32]);
+        anchor_history.append(&grown_spec_prompt_1024, &[]).unwrap();
+        let snap_1024 = scheduler.reserve_snapshot(0).unwrap();
+        let pages_1024 = (0..((1024 - 512) / 64))
+            .map(|_| scheduler.free_pages.pop_first().unwrap())
+            .collect();
+        let anchor_1024 = scheduler
+            .cache
+            .publish_with_retention(
+                &anchor_history,
+                &Publication {
+                    parent: Some(prefix_512),
+                    consumed_tokens: 1024,
+                    tail_pages: pages_1024,
+                    snapshot: StateSnapshot {
+                        id: snap_1024,
+                        consumed_tokens: 1024,
+                    },
+                    ready_after: Fence(2),
+                },
+                RetentionRole::Anchor,
+                1,
+            )
+            .unwrap()
+            .id();
+        let mut grown_spec_1024 = super::super::tests::spec(1124, 28);
+        grown_spec_1024.prompt = grown_prompt_copy;
+        grown_spec_1024.message_boundaries = vec![200];
+        let plan_1024 = scheduler.plan_admission(&grown_spec_1024).unwrap();
+        assert_eq!(plan_1024.lookup.checkpoint, Some(anchor_1024));
+        let readmitted_1024 = scheduler
+            .admit_planned_with_checkpoint_accounting(
+                grown_spec_1024,
+                plan_1024,
+                None,
+                Some(initial_sel),
+            )
+            .unwrap()
+            .handle;
+        let restore2 = scheduler.plan().unwrap();
+        assert_eq!(restore2.kind, GraphKind::Restore);
+        scheduler.commit(&restore2, Fence(3)).unwrap();
+        assert_eq!(
+            scheduler.checkpoint_cut(scheduler.request(readmitted_1024).unwrap()),
+            None,
+            "Restore on resident 1024 Anchor must not fabricate a 1124 cut on grown prompt"
+        );
+        complete_test_step(&mut scheduler, &restore2, Fence(3), 10_000);
+        let tail_prefill = scheduler.plan().unwrap();
+        assert_eq!(tail_prefill.kind, GraphKind::Prefill);
+        assert_eq!(tail_prefill.lanes[0].tokens, 1124 - 1024);
+        scheduler.commit(&tail_prefill, Fence(4)).unwrap();
+        assert!(
+            scheduler
+                .request(readmitted_1024)
+                .unwrap()
+                .checkpoint_capture
+                .is_none(),
+            "1024..1124 tail prefill must not arm a duplicate Anchor capture at 1124"
+        );
+        complete_test_step(&mut scheduler, &tail_prefill, Fence(4), 150_000);
+        assert_eq!(scheduler.stats().checkpoint_anchor_captures, 0);
+        assert!(
+            scheduler
+                .cache
+                .ready_by_prefix(&grown_history.key_at(1124).unwrap())
+                .is_none()
+        );
+        scheduler.cancel(readmitted_1024).unwrap();
+    }
+
+    #[test]
+    fn zero_fraction_full_prompt_cache_hit_refreshes_anchor_with_system_parent_and_latches() {
+        // Covers two fixes for full-prompt GPU cache hits under fraction == 0.0:
+        // 1. A cached 1024-token Anchor whose cache parent is a 128-token system-prompt
+        //    checkpoint (where 128..640..1024 = 512 + 384 looks zero-cost while 640 is absent)
+        //    still refreshes demand_epoch on 1024 instead of returning non-existent 640.
+        // 2. promote_request_anchor latches zero_budget_anchor on the first step so subsequent
+        //    decode steps do zero catalog allocations / interval_prefill_ns calls (STRIDE_RUNS == 0).
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 512]).unwrap();
+        let mut graphs = super::super::tests::duration_graphs(2);
+        graphs.retain(|g| g.kind != GraphKind::Prefill || [128, 512].contains(&g.token_capacity));
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        measure(&mut scheduler, GraphKind::Prefill, 128, 150_000);
+        measure(&mut scheduler, GraphKind::Prefill, 512, 400_000);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 10_000);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let prefix_128 =
+            publish_test_checkpoint(&mut scheduler, None, 610, 128, RetentionRole::Endpoint);
+        let mut prompt: Vec<u32> = vec![610; 128];
+        prompt.extend((128..1024).map(|i| (30_000 + i) as u32));
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&prompt, &[]).unwrap();
+        let snap_1024 = scheduler.reserve_snapshot(0).unwrap();
+        let pages_1024 = (0..((1024 - 128) / 64))
+            .map(|_| scheduler.free_pages.pop_first().unwrap())
+            .collect();
+        let anchor_1024 = scheduler
+            .cache
+            .publish_with_retention(
+                &history,
+                &Publication {
+                    parent: Some(prefix_128),
+                    consumed_tokens: 1024,
+                    tail_pages: pages_1024,
+                    snapshot: StateSnapshot {
+                        id: snap_1024,
+                        consumed_tokens: 1024,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Anchor,
+                1,
+            )
+            .unwrap()
+            .id();
+
+        let mut spec = super::super::tests::spec(1024, 4);
+        spec.prompt = prompt;
+        spec.message_boundaries = vec![640];
+        let handle = scheduler.admit(spec).unwrap();
+        let epoch = scheduler.request(handle).unwrap().checkpoints.demand_epoch;
+        assert!(epoch > 1);
+        assert_eq!(scheduler.request(handle).unwrap().prefix, Some(anchor_1024));
+        assert_eq!(
+            scheduler.request_anchor_endpoint(scheduler.request(handle).unwrap()),
+            Some(1024),
+            "cached Anchor at 1024 must stay the anchor even when its 128-token parent makes 128..640..1024 zero-cost"
+        );
+
+        let restore = scheduler.plan().unwrap();
+        assert_eq!(restore.kind, GraphKind::Restore);
+        scheduler.commit(&restore, Fence(1)).unwrap();
+        assert_eq!(
+            scheduler
+                .cache
+                .checkpoint(anchor_1024)
+                .unwrap()
+                .retention_rank(),
+            RetentionRank {
+                use_epoch: epoch,
+                role: RetentionRole::Anchor,
+                consumed_tokens: 1024,
+            },
+            "Restore commit must refresh demand_epoch on the resident 1024 fallback Anchor"
+        );
+        assert_eq!(
+            scheduler
+                .request(handle)
+                .unwrap()
+                .checkpoints
+                .zero_budget_anchor,
+            Some((640, 1024, 1024)),
+            "promote_request_anchor must latch zero_budget_anchor on full-prompt cache hits"
+        );
+        complete_test_step(&mut scheduler, &restore, Fence(1), 10_000);
+
+        // Subsequent Resume and Decode steps must hit the latch in O(1) without calling
+        // interval_prefill_ns.
+        STRIDE_RUNS.set(0);
+        let resume = scheduler.plan().unwrap();
+        assert_eq!(resume.kind, GraphKind::Resume);
+        scheduler.commit(&resume, Fence(2)).unwrap();
+        complete_test_step(&mut scheduler, &resume, Fence(2), 10_000);
+        let dec1 = scheduler.plan().unwrap();
+        assert_eq!(dec1.kind, GraphKind::Decode);
+        scheduler.commit(&dec1, Fence(3)).unwrap();
+        assert_eq!(
+            STRIDE_RUNS.get(),
+            0,
+            "latched full-prompt cache hit must not re-price prefill intervals on Resume/Decode steps"
+        );
+        complete_test_step(&mut scheduler, &dec1, Fence(3), 10_000);
+        scheduler.cancel(handle).unwrap();
+
+        // Also directly exercise the pricing-bypass latch on a full-prompt Endpoint cache hit
+        // where raw_anchor = 512 (zero-cost from 0, absent from cache) keeps 1024 at Endpoint so
+        // the early RetentionRole::Anchor shortcut does not apply: Restore prices once and latches
+        // (512, 1024, 512), then subsequent Resume/Decode steps run with STRIDE_RUNS == 0.
+        let ep_prompt: Vec<u32> = (0..1024).map(|i| (40_000 + i) as u32).collect();
+        let mut ep_history = PrefixHistory::new([9; 32]);
+        ep_history.append(&ep_prompt, &[]).unwrap();
+        let snap_ep = scheduler.reserve_snapshot(0).unwrap();
+        let pages_ep = (0..(1024 / 64))
+            .map(|_| scheduler.free_pages.pop_first().unwrap())
+            .collect();
+        let endpoint_1024 = scheduler
+            .cache
+            .publish_with_retention(
+                &ep_history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 1024,
+                    tail_pages: pages_ep,
+                    snapshot: StateSnapshot {
+                        id: snap_ep,
+                        consumed_tokens: 1024,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                1,
+            )
+            .unwrap()
+            .id();
+        let mut ep_spec = super::super::tests::spec(1024, 4);
+        ep_spec.prompt = ep_prompt;
+        ep_spec.message_boundaries = vec![512];
+        let ep_handle = scheduler.admit(ep_spec).unwrap();
+        assert_eq!(scheduler.request(ep_handle).unwrap().prefix, Some(endpoint_1024));
+        STRIDE_RUNS.set(0);
+        let ep_restore = scheduler.plan().unwrap();
+        assert_eq!(ep_restore.kind, GraphKind::Restore);
+        scheduler.commit(&ep_restore, Fence(4)).unwrap();
+        assert!(
+            STRIDE_RUNS.get() > 0,
+            "first Restore commit on full-prompt Endpoint hit should price once before latching"
+        );
+        assert_eq!(
+            scheduler
+                .cache
+                .checkpoint(endpoint_1024)
+                .unwrap()
+                .retention_rank()
+                .role,
+            RetentionRole::Endpoint
+        );
+        assert_eq!(
+            scheduler
+                .request(ep_handle)
+                .unwrap()
+                .checkpoints
+                .zero_budget_anchor,
+            Some((512, 1024, 512))
+        );
+        complete_test_step(&mut scheduler, &ep_restore, Fence(4), 10_000);
+
+        STRIDE_RUNS.set(0);
+        let ep_resume = scheduler.plan().unwrap();
+        assert_eq!(ep_resume.kind, GraphKind::Resume);
+        scheduler.commit(&ep_resume, Fence(5)).unwrap();
+        complete_test_step(&mut scheduler, &ep_resume, Fence(5), 10_000);
+        let ep_dec = scheduler.plan().unwrap();
+        assert_eq!(ep_dec.kind, GraphKind::Decode);
+        scheduler.commit(&ep_dec, Fence(6)).unwrap();
+        assert_eq!(
+            STRIDE_RUNS.get(),
+            0,
+            "latched full-prompt Endpoint hit must bypass interval_prefill_ns on Resume/Decode steps"
+        );
+        scheduler.cancel(ep_handle).unwrap();
     }
 }
