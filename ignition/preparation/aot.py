@@ -746,6 +746,7 @@ class ForwardCache:
         self.headroom_bytes = headroom_bytes
         self.compile_workers = compile_workers
         self.lock_gpu_clocks = lock_gpu_clocks
+        self._explicit_compile_threads = None if options is None else options.get('compile_threads')
         self.options = MappingProxyType(_compile_options(options))
         properties = torch.cuda.get_device_properties(device)
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
@@ -761,6 +762,11 @@ class ForwardCache:
                 key.update(path.read_bytes())
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
         self.root = root / 'forwards' / key.hexdigest()
+
+    def _resource_options(self):
+        if self.compile_workers is None or getattr(self, "_explicit_compile_threads", None) is not None:
+            return self.options
+        return {name: value for name, value in self.options.items() if name != "compile_threads"}
 
     def prepare(self, forward, *, name, signature, progress=None):
         """Bind and warm one callable on the caller's preparation stream."""
@@ -830,14 +836,20 @@ class ForwardCache:
         selections = InductorSelections(self.device, lock_gpu_clocks=self.lock_gpu_clocks,
                                         source_identity=self.root.name)
         compiled, loaded, paths, pending = {}, {}, {}, []
+        release_unused()
         with phase(progress, "Compile model forwards", total=len(functions)) as stage, CompilePool(self.device,
-                headroom_bytes=self.headroom_bytes, options=self.options, compile_workers=self.compile_workers) as compiler:
+                headroom_bytes=self.headroom_bytes, options=self._resource_options(),
+                compile_workers=self.compile_workers) as compiler:
+            unsubmitted = len(functions)
+
             def finish():
                 name, bound, path = _completed(pending)
                 try:
                     with _guard_code_cache(self.root / 'guards'):
                         if bound.pending is not None:
-                            bound.pending.result()
+                            rss = bound.pending.result()
+                            if rss is not None:
+                                compiler.observe_worker_rss(rss, remaining=unsubmitted + len(pending))
                         elif materialize is None and bound.cache_hit:
                             loaded[name] = bound
                         paths[name] = path
@@ -846,12 +858,13 @@ class ForwardCache:
                 stage.update(advance=1)
 
             for name, forward in functions.items():
+                unsubmitted -= 1
                 with _guard_code_cache(self.root / 'guards'):
                     bound, path = self._prepare(forward, name=name, signature=signatures[name], compiler=compiler,
                                                 deferred=materialize is not None,
                                                 before_run=None if before_run is None else lambda name=name: before_run(name))
                 pending.append((name, bound, path))
-                if len(pending) >= compiler.workers:
+                while len(pending) >= compiler.workers:
                     finish()
             while pending:
                 finish()
@@ -911,9 +924,11 @@ class ForwardCache:
         artifacts it lacks from the ranks that compiled them. Every rank then binds the same
         artifacts.
         """
+        from dataclasses import replace
         import torch.distributed as dist
         from ignition.progress import phase
-        from .compile_pool import CompilePool, allocate_workers, compiler_resources
+        from . import host_memory
+        from .compile_pool import (CompilePool, _SHARED_GROWTH_WORKER_BYTES, allocate_workers, compiler_resources)
         from .inductor_tuning import InductorSelections
 
         group, ranks = coordinator.group, coordinator.ranks
@@ -956,11 +971,32 @@ class ForwardCache:
             dist.barrier(group=group)
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
-                    options=self.options, compile_workers=self.compile_workers)
+                    options=self._resource_options(), compile_workers=self.compile_workers)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
             dist.all_gather_object(demand, (len(missing), resources, error), group=group)
+
+            def pool_bounds(active_workers):
+                host = coordinator.hosts[share]
+                members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                host_pools = sum(1 for index in members if active_workers[index] > 0)
+                host_available = min(demand[index][1].available for index in members)
+                local_resources = demand[share][1]
+                host_limit = max(1, min(demand[index][1].limit for index in members) // host_pools)
+                device_cap = local_resources.capacity
+                if local_resources.worker_bytes > host_memory.FORWARD_WORKER_BYTES:
+                    device_cap //= host_pools
+                max_workers = max(active_workers[share], min(host_limit, device_cap))
+                return host_pools, host_available, max_workers
+
+            counts = []
+            workers = []
+            probe_hosts = set()
+            probe_host_rss = {}
+            probe_assigned = [[] for _ in ranks]
+            probe_consumed = [0] * len(ranks)
+            probe_done = set()
             try:
                 failures = [(rank, failure) for rank, (_, _, failure) in zip(ranks, demand) if failure is not None]
                 if failures:
@@ -968,41 +1004,219 @@ class ForwardCache:
                 counts = [count for count, _, _ in demand]
                 workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
                 stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
-                assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):
                     members = [index for index, name in enumerate(coordinator.hosts) if name == host]
-                    if not any(counts[index] for index in members):
-                        continue
-                    local = _balance_compilations([counts[index] for index in members],
-                                                  [workers[index] for index in members])
-                    for borrower, forwards in zip(members, local):
-                        assigned[borrower] = [(members[owner], index) for owner, index in forwards]
-                if workers[share]:
-                    compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share]))
-                loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
-                         for owner, index in forwards if owner == share and borrower != share]
-                lent = {work[index][:2] for _, index in loans}
-                from .forward_metadata import dumps
+                    host_jobs = sum(counts[index] for index in members)
+                    host_workers = sum(workers[index] for index in members)
+                    host_limit = min(demand[index][1].limit for index in members)
+                    if (host_workers > 0
+                            and host_jobs > host_workers
+                            and host_workers < host_limit
+                            and any(workers[index] == 0 and demand[index][1].capacity > 0 for index in members)):
+                        probe_hosts.add(host)
+                        for member in members:
+                            if not workers[member]:
+                                continue
+                            own_take = min(workers[member], counts[member] - probe_consumed[member])
+                            for offset in range(own_take):
+                                probe_assigned[member].append((member, probe_consumed[member] + offset))
+                            probe_consumed[member] += own_take
+                        for member in members:
+                            need = workers[member] - len(probe_assigned[member])
+                            if need <= 0:
+                                continue
+                            for donor in members:
+                                if need <= 0:
+                                    break
+                                available_jobs = counts[donor] - probe_consumed[donor]
+                                if available_jobs <= 0:
+                                    continue
+                                take = min(need, available_jobs)
+                                for offset in range(take):
+                                    probe_assigned[member].append((donor, probe_consumed[donor] + offset))
+                                probe_consumed[donor] += take
+                                need -= take
+            except Exception as failure:
+                error = error or f"{type(failure).__name__}: {failure}"
+            if probe_hosts:
+                # When the conservative startup estimate leaves capable GPUs without workers on a host,
+                # run one wave on the admitted ranks first to measure actual worker RSS and double host concurrency.
+                probe_error = None
+                probe_sent = []
+                probe_lent = set()
+                try:
+                    if probe_assigned[share]:
+                        host_pools, host_available, max_workers = pool_bounds(workers)
+                        compiler = compiler_scope.enter_context(CompilePool(
+                            self.device, options=self.options, workers=workers[share],
+                            headroom_bytes=self.headroom_bytes, max_workers=max_workers,
+                            host_pools=host_pools, host_available=host_available))
+                    probe_loans = [
+                        (borrower, missing[local_idx])
+                        for borrower, forwards in enumerate(probe_assigned)
+                        for owner, local_idx in forwards
+                        if owner == share and borrower != share
+                    ]
+                    probe_lent = {work[index][:2] for _, index in probe_loans}
+                    if probe_loans:
+                        from .forward_metadata import dumps
 
-                if loans:
-                    jobs = self.root / 'lent'
-                    jobs.mkdir(parents=True, exist_ok=True)
-                    for borrower, index in loans:
-                        name, variant, forward = work[index]
-                        path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
-                        job = jobs / f"{path.stem}.forward"
-                        with tempfile.NamedTemporaryFile(dir=jobs, suffix='.tmp', delete=False) as file:
+                        jobs = self.root / 'lent'
+                        jobs.mkdir(parents=True, exist_ok=True)
+                        for borrower, index in probe_loans:
+                            name, variant, forward = work[index]
+                            path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
+                            job = jobs / f"{path.stem}.probe.forward"
+                            file = tempfile.NamedTemporaryFile(dir=jobs, suffix='.tmp', delete=False)
                             temporary = Path(file.name)
                             try:
-                                pickle.dump((dumps(forward), str(path)), file)
-                                file.close()
+                                with file:
+                                    pickle.dump((dumps(forward), str(path)), file)
                                 os.replace(temporary, job)
-                            finally:
+                            except BaseException:
                                 temporary.unlink(missing_ok=True)
-                        sent.append((borrower, str(job)))
-                        # The borrower compiles it before every rank gathers the outcome below.
-                        paths[name, variant] = str(path), True
+                                raise
+                            probe_sent.append((borrower, str(job)))
+                            paths[name, variant] = str(path), True
+                except Exception as failure:
+                    probe_error = f"{type(failure).__name__}: {failure}"
+                probe_mailed = [None] * len(ranks)
+                dist.all_gather_object(probe_mailed, (probe_sent, probe_error), group=group)
+                probe_setup_failures = [
+                    (rank, failure) for rank, (_, failure) in zip(ranks, probe_mailed) if failure is not None
+                ]
+                if probe_setup_failures:
+                    for _, job in probe_sent:
+                        Path(job).unlink(missing_ok=True)
+                    try:
+                        compiler_scope.close()
+                    except Exception as failure:
+                        probe_setup_failures.append((ranks[share], f"{type(failure).__name__}: {failure}"))
+                    raise RuntimeError(f"forward compilation failed: {probe_setup_failures}")
+                probe_borrowed = [job for jobs, _ in probe_mailed for borrower, job in jobs if borrower == share]
+                probe_peak_rss = 0
+                try:
+                    probe_pending = []
+                    for owner, local_idx in probe_assigned[share]:
+                        if owner != share:
+                            continue
+                        index = missing[local_idx]
+                        name, variant, forward = work[index]
+                        path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
+                        bound = BoundForward(None, forward, False, compiler.submit(forward, path))
+                        probe_pending.append((name, variant, bound, path))
+                    for job in probe_borrowed:
+                        with open(job, 'rb') as file:
+                            payload, path = pickle.load(file)
+                        os.unlink(job)
+                        future = compiler.submit_payload(payload, Path(path))
+                        probe_pending.append((None, None, BoundForward(None, None, False, future), path))
+                    while probe_pending:
+                        name, variant, bound, path = _completed(probe_pending)
+                        rss = bound.pending.result()
+                        if rss is not None and rss > probe_peak_rss:
+                            probe_peak_rss = int(rss)
+                        if name is not None:
+                            paths[name, variant] = str(path), True
+                            stage.update(advance=1)
+                except Exception as failure:
+                    probe_error = probe_error or f"{type(failure).__name__}: {failure}"
+                probe_results = [None] * len(ranks)
+                dist.all_gather_object(probe_results, (probe_peak_rss, probe_error), group=group)
+                for _, job in probe_sent:
+                    Path(job).unlink(missing_ok=True)
+                probe_failures = [(rank, failure) for rank, (_, failure) in zip(ranks, probe_results)
+                                  if failure is not None]
+                if probe_failures:
+                    try:
+                        compiler_scope.close()
+                    except Exception as failure:
+                        probe_failures.append((ranks[share], f"{type(failure).__name__}: {failure}"))
+                    raise RuntimeError(f"forward compilation failed: {probe_failures}")
+                stage.update(advance=len(probe_lent))
+                probe_done = set(missing[:probe_consumed[share]])
+                missing = missing[probe_consumed[share]:]
+                counts = [count - consumed for count, consumed in zip(counts, probe_consumed)]
+                try:
+                    sized_resources = [item for _, item, _ in demand]
+                    for host in probe_hosts:
+                        members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                        initial_host_workers = sum(workers[index] for index in members)
+                        max_host_rss = max(probe_results[index][0] for index in members)
+                        if max_host_rss > 0:
+                            probe_host_rss[host] = int(max_host_rss)
+                            measured_unit = max(host_memory._WORKER_BYTES, (max_host_rss * 5 + 3) // 4)
+                            for index in members:
+                                orig_res = demand[index][1]
+                                shared_device_bytes = orig_res.worker_bytes - host_memory.FORWARD_WORKER_BYTES
+                                if shared_device_bytes > 0:
+                                    worker_bytes = max(_SHARED_GROWTH_WORKER_BYTES, measured_unit + shared_device_bytes)
+                                else:
+                                    worker_bytes = measured_unit
+                                sized_resources[index] = replace(
+                                    orig_res,
+                                    limit=min(orig_res.limit, initial_host_workers * 2),
+                                    worker_bytes=worker_bytes,
+                                )
+                    workers = allocate_workers(sized_resources, counts, coordinator.hosts)
+                    stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                except Exception as failure:
+                    error = error or f"{type(failure).__name__}: {failure}"
+            try:
+                if error is None:
+                    assigned = [[] for _ in ranks]
+                    for host in dict.fromkeys(coordinator.hosts):
+                        members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                        if not any(counts[index] for index in members):
+                            continue
+                        local = _balance_compilations([counts[index] for index in members],
+                                                      [workers[index] for index in members])
+                        for borrower, forwards in zip(members, local):
+                            assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+                    if workers[share] and assigned[share]:
+                        host_pools, host_available, max_workers = pool_bounds(workers)
+                        local_host = coordinator.hosts[share]
+                        min_workers = 1 if local_host in probe_hosts else None
+                        if compiler is None:
+                            compiler = compiler_scope.enter_context(CompilePool(
+                                self.device, options=self.options, workers=workers[share],
+                                headroom_bytes=self.headroom_bytes, max_workers=max_workers,
+                                min_workers=min_workers, host_pools=host_pools, host_available=host_available))
+                        else:
+                            compiler.reconfigure(
+                                workers=workers[share], max_workers=max_workers,
+                                host_pools=host_pools, min_workers=min_workers)
+                        if local_host in probe_host_rss and hasattr(compiler, "peak_worker_rss"):
+                            compiler.peak_worker_rss = max(compiler.peak_worker_rss, probe_host_rss[local_host])
+                        if local_host in probe_hosts and hasattr(compiler, "_wave_remaining"):
+                            compiler._wave_remaining = max(compiler._wave_remaining, workers[share])
+                    elif compiler is not None:
+                        compiler_scope.close()
+                        compiler = None
+                    loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
+                             for owner, index in forwards if owner == share and borrower != share]
+                    lent = {work[index][:2] for _, index in loans}
+                    from .forward_metadata import dumps
+
+                    if loans:
+                        jobs = self.root / 'lent'
+                        jobs.mkdir(parents=True, exist_ok=True)
+                        for borrower, index in loans:
+                            name, variant, forward = work[index]
+                            path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
+                            job = jobs / f"{path.stem}.forward"
+                            file = tempfile.NamedTemporaryFile(dir=jobs, suffix='.tmp', delete=False)
+                            temporary = Path(file.name)
+                            try:
+                                with file:
+                                    pickle.dump((dumps(forward), str(path)), file)
+                                os.replace(temporary, job)
+                            except BaseException:
+                                temporary.unlink(missing_ok=True)
+                                raise
+                            sent.append((borrower, str(job)))
+                            # The borrower compiles it before every rank gathers the outcome below.
+                            paths[name, variant] = str(path), True
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             mailed = [None] * len(ranks)
@@ -1012,11 +1226,18 @@ class ForwardCache:
                 if error is not None:
                     raise RuntimeError(error)
                 pending = []
+                unsubmitted_compiles = sum(
+                    1 for index, (name, variant, _) in enumerate(work)
+                    if index not in probe_done and (name, variant) not in lent and index not in restored
+                ) + len(borrowed)
 
                 def finish():
                     name, variant, bound, path = _completed(pending)
                     if bound.pending is not None:
-                        bound.pending.result()
+                        rss = bound.pending.result()
+                        if rss is not None:
+                            in_flight = sum(1 for item in pending if item[2].pending is not None)
+                            compiler.observe_worker_rss(rss, remaining=unsubmitted_compiles + in_flight)
                     elif materialize is None:
                         # Restored and bound to this rank's own forward already.
                         selected[name] = bound
@@ -1026,23 +1247,25 @@ class ForwardCache:
                         stage.update(advance=1)
 
                 for index, (name, variant, forward) in enumerate(work):
-                    if (name, variant) in lent:
+                    if index in probe_done or (name, variant) in lent:
                         continue
                     if index in restored:
                         bound, path = restored[index]
                     else:
+                        unsubmitted_compiles -= 1
                         path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
                         bound = BoundForward(None, forward, False, compiler.submit(forward, path))
                     pending.append((name, variant, bound, path))
-                    if compiler is not None and len(pending) >= compiler.workers:
+                    while compiler is not None and len(pending) >= compiler.workers:
                         finish()
                 for job in borrowed:
+                    unsubmitted_compiles -= 1
                     with open(job, 'rb') as file:
                         payload, path = pickle.load(file)
                     os.unlink(job)
                     future = compiler.submit_payload(payload, Path(path))
                     pending.append((None, None, BoundForward(None, None, False, future), path))
-                    if len(pending) >= compiler.workers:
+                    while len(pending) >= compiler.workers:
                         finish()
                 while pending:
                     finish()

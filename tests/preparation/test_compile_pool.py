@@ -4,6 +4,7 @@
 
 """Compiler workers receive tensor layouts and aliases without tensor contents."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -556,3 +557,573 @@ def test_compiler_does_not_serialize_preparation_session_resources(recorded):
         assert session.resource is token
     finally:
         context.reset(token)
+
+
+def test_unused_device_worker_capacity_is_absent():
+    from ignition.preparation import compile_pool
+
+    assert not hasattr(compile_pool, "device_worker_capacity")
+    assert compile_pool._peak_rss_bytes() > (1 << 20)
+
+
+def _simulate_host(monkeypatch, available, *, free=30 << 30, cpus=16):
+    from ignition.preparation import compile_pool, host_memory
+
+    state = {"available": available, "free": free}
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (state["free"], 96 << 30))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: state["available"])
+    monkeypatch.setattr(compile_pool, "cpu_workers",
+                        lambda requested=None, *, pools=1: max(1, (requested or cpus) // pools))
+    return state
+
+
+def test_worker_pool_grows_by_completed_waves_within_eight_per_gpu_cap_and_host_budget(monkeypatch):
+    from ignition.preparation import compile_pool
+
+    state = _simulate_host(monkeypatch, 31 << 30)
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    pool = compile_pool.CompilePool("cuda:0")
+    # Default per-GPU cap is 8 when compile_workers is None.
+    assert (pool.workers, pool.max_workers) == (1, 8)
+    state["available"] = 29 << 30
+    assert pool.observe_worker_rss(2 << 30) == 2
+    assert pool.observe_worker_rss(2 << 30) == 4
+    # A two-worker increment requires two completions before doubling again.
+    assert pool.observe_worker_rss(2 << 30) == 4
+    assert pool.observe_worker_rss(2 << 30) == 8
+    for _ in range(4):
+        assert pool.observe_worker_rss(2 << 30) == 8
+    # A later heavy forward shrinks admitted concurrency back to the host's safe ceiling.
+    assert pool.observe_worker_rss(16 << 30) == 1
+
+
+def test_compile_pool_and_forward_cache_enforce_compile_threads_and_eight_per_gpu_cap(monkeypatch):
+    from types import MappingProxyType
+    from ignition.preparation import aot, compile_pool
+
+    _simulate_host(monkeypatch, 512 << 30, free=95 << 30, cpus=128)
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 64)
+
+    # Without explicit compile_workers, default per-GPU capacity caps growth at 8 even on a 128-core 96 GiB box.
+    default_pool = compile_pool.CompilePool("cuda:0")
+    assert (default_pool.workers, default_pool.max_workers) == (8, 8)
+
+    # Explicit compile_options['compile_threads'] caps both initial admission and max_workers,
+    # even when an explicit compile_workers budget is larger.
+    explicit_opt_pool = compile_pool.CompilePool("cuda:0", options={"compile_threads": 4}, compile_workers=32)
+    assert (explicit_opt_pool.workers, explicit_opt_pool.max_workers) == (4, 4)
+    assert explicit_opt_pool.observe_worker_rss(1 << 30) == 4
+
+    low_ram_state = _simulate_host(monkeypatch, 31 << 30, free=95 << 30, cpus=128)
+    capped_growth = compile_pool.CompilePool("cuda:0", options={"compile_threads": 3})
+    assert (capped_growth.workers, capped_growth.max_workers) == (1, 3)
+    low_ram_state["available"] = 64 << 30
+    assert capped_growth.observe_worker_rss(1 << 30) == 2
+    assert capped_growth.observe_worker_rss(1 << 30) == 3
+    assert capped_growth.observe_worker_rss(1 << 30) == 3
+
+    # ForwardCache._resource_options preserves explicit compile_threads while letting compile_workers
+    # exceed the module-default _OPTIONS['compile_threads'] when options omitted compile_threads.
+    _simulate_host(monkeypatch, 512 << 30, free=95 << 30, cpus=64)
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    cache_default = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache_default.compile_workers = 32
+    cache_default._explicit_compile_threads = None
+    cache_default.options = MappingProxyType(compile_pool._compile_options(None))
+    res_unconstrained = compile_pool.compiler_resources(
+        "cuda:0", options=cache_default._resource_options(), compile_workers=32
+    )
+    assert (res_unconstrained.limit, res_unconstrained.capacity) == (32, 95)
+
+    cache_explicit = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache_explicit.compile_workers = 32
+    cache_explicit._explicit_compile_threads = 4
+    cache_explicit.options = MappingProxyType(compile_pool._compile_options({"compile_threads": 4}))
+    res_constrained = compile_pool.compiler_resources(
+        "cuda:0", options=cache_explicit._resource_options(), compile_workers=32
+    )
+    assert (res_constrained.limit, res_constrained.capacity) == (4, 4)
+
+
+def test_shrinking_workers_closes_idle_and_draining_excess_shards(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import compile_pool
+
+    state = _simulate_host(monkeypatch, 31 << 30, free=20 << 30, cpus=16)
+    executors = []
+
+    class Executor:
+        def __init__(self, count, *, kind=None, mp_context=None):
+            self.count, self.calls, self.closed = count, [], False
+            executors.append(self)
+
+        def submit(self, function, *arguments):
+            future = Future()
+            self.calls.append((arguments, future))
+            return future
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(subproc_pool, "SubprocPool", Executor)
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", Executor)
+
+    with compile_pool.CompilePool("cuda:0") as pool:
+        f0 = pool.submit_payload("j0", tmp_path / "j0.bin")
+        state["available"] = 29 << 30
+        f0.set_result(2 << 30)
+        assert pool.observe_worker_rss(2 << 30) == 2
+
+        f1 = pool.submit_payload("j1", tmp_path / "j1.bin")
+        f2 = pool.submit_payload("j2", tmp_path / "j2.bin")
+        f1.set_result(2 << 30)
+        assert pool.observe_worker_rss(2 << 30) == 4
+        f2.set_result(2 << 30)
+
+        # Spawn third shard of capacity 2 -> capacities [1, 1, 2].
+        batch = [pool.submit_payload(f"b{i}", tmp_path / f"b{i}.bin") for i in range(4)]
+        assert [ex.count for ex in executors] == [1, 1, 2]
+        # Complete b0 (shard 0) and b1 (shard 1), leaving shard 1 idle while shard 2 still runs b2 and b3!
+        batch[0].set_result(2 << 30)
+        batch[1].set_result(20 << 30)
+
+        # Heavy 20 GiB RSS shrinks pool.workers from 4 -> 1:
+        # idle shard 1 closes immediately, shard 2 is marked draining while b2/b3 remain in-flight, shard 0 stays open!
+        assert pool.observe_worker_rss(20 << 30) == 1
+        assert [ex.closed for ex in executors] == [False, True, False]
+
+        batch[2].set_result(2 << 30)
+        assert executors[2].closed is False
+        batch[3].set_result(2 << 30)
+        # Reap drained shard 2 on the next caller entry point.
+        assert pool.observe_worker_rss(2 << 30) == 1
+        assert [ex.closed for ex in executors] == [False, True, True]
+    assert [ex.closed for ex in executors] == [True, True, True]
+
+
+def test_exit_closes_all_shards_when_first_shard_raises_keyboard_interrupt(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import compile_pool
+
+    state = _simulate_host(monkeypatch, 31 << 30)
+    executors = []
+
+    class Executor:
+        def __init__(self, count, *, kind=None, mp_context=None):
+            self.closed = False
+            executors.append(self)
+
+        def submit(self, function, *arguments):
+            return Future()
+
+        def shutdown(self):
+            self.closed = True
+            if self is executors[0]:
+                raise KeyboardInterrupt("user interrupted shard 0 shutdown")
+
+    monkeypatch.setattr(subproc_pool, "SubprocPool", Executor)
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", Executor)
+
+    pool = compile_pool.CompilePool("cuda:0")
+    pool.submit_payload("first", tmp_path / "first.bin")
+    state["available"] = 28 << 30
+    pool.observe_worker_rss(2 << 30)
+    pool.submit_payload("second", tmp_path / "second.bin")
+    assert len(executors) == 2
+
+    with pytest.raises(KeyboardInterrupt, match="user interrupted shard 0 shutdown"):
+        pool.__exit__(None, None, None)
+    assert [ex.closed for ex in executors] == [True, True]
+
+
+def _echo_worker_banner(tag):
+    import sys
+
+    print(tag, flush=True)
+    print(f"{tag}-err", file=sys.stderr, flush=True)
+    return tag
+
+
+def test_additional_subproc_pool_shards_append_without_truncating_shared_worker_log(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import textwrap
+
+    if os.name == "nt":
+        pytest.skip("SubprocPool shared log-file test targets POSIX SubprocPool")
+
+    log_path = tmp_path / "inductor_workers.log"
+    code = textwrap.dedent('''
+        import sys
+        from pathlib import Path
+        import torch._inductor.config as inductor_config
+        from ignition.preparation import compile_pool
+        from tests.preparation.test_compile_pool import _echo_worker_banner
+
+        log_path = Path(sys.argv[1])
+        inductor_config.worker_suppress_logging = False
+        inductor_config.torchinductor_worker_logpath = str(log_path)
+
+        with compile_pool.CompilePool("cuda:0", workers=1, max_workers=2) as pool:
+            s0, i0 = pool._select_shard()
+            try:
+                assert s0.submit(_echo_worker_banner, "SHARD_ZERO_LOG_MARKER").result(timeout=30) == "SHARD_ZERO_LOG_MARKER"
+                assert "SHARD_ZERO_LOG_MARKER" in log_path.read_text()
+                pool.reconfigure(workers=2, max_workers=2, host_pools=1)
+                s1, i1 = pool._select_shard()
+                try:
+                    assert s1 is not s0
+                    assert s1.submit(_echo_worker_banner, "SHARD_ONE_LOG_MARKER").result(timeout=30) == "SHARD_ONE_LOG_MARKER"
+                finally:
+                    pool._release_slot(i1)
+            finally:
+                pool._release_slot(i0)
+
+        contents = log_path.read_text()
+        assert "SHARD_ZERO_LOG_MARKER" in contents
+        assert "SHARD_ONE_LOG_MARKER" in contents
+    ''')
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(__file__).resolve().parents[2]), env.get("PYTHONPATH", "")]
+    ).rstrip(os.pathsep)
+    subprocess.run([sys.executable, "-c", code, str(log_path)], check=True, env=env, timeout=120)
+
+
+def test_compiler_resources_reclaims_cached_allocator_segments_when_cuda_initialized(monkeypatch):
+    from ignition.preparation import compile_pool, host_memory
+
+    gib = 1 << 30
+    state = {"free": round(2.65 * gib), "available": 64 * gib}
+    events = []
+
+    def empty_cache():
+        events.append("empty_cache")
+        state["free"] = round(11.4 * gib)
+        state["available"] = 72 * gib
+
+    def available_bytes():
+        events.append("available_bytes")
+        return state["available"]
+
+    def mem_get_info(device):
+        events.append("mem_get_info")
+        return state["free"], 96 * gib
+
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 16)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    monkeypatch.setattr(host_memory, "available_bytes", available_bytes)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mem_get_info)
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    uninitialized = compile_pool.compiler_resources("cuda:0")
+    assert events == ["available_bytes", "mem_get_info"]
+    assert (uninitialized.capacity, uninitialized.available) == (2, 64 * gib)
+
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    initialized = compile_pool.compiler_resources("cuda:0")
+    assert events == ["empty_cache", "available_bytes", "mem_get_info"]
+    assert (initialized.capacity, initialized.available) == (8, 72 * gib)
+
+    state["free"] = round(2.65 * gib)
+    explicit = compile_pool.compiler_resources("cuda:0", compile_workers=16)
+    assert explicit.capacity == 11
+
+
+def test_integrated_gpu_small_forward_rss_enforces_eight_gib_unified_memory_floor(monkeypatch):
+    from ignition.preparation import compile_pool, host_memory
+
+    gib = 1 << 30
+    state = {"available": round(16.4 * gib), "free": round(12.4 * gib)}
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (state["free"], 122 * gib))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: state["available"])
+    monkeypatch.setattr(compile_pool, "cpu_workers",
+                        lambda requested=None, *, pools=1: max(1, (requested or 20) // pools))
+
+    constrained = compile_pool.CompilePool("cuda:0", headroom_bytes=1 * gib)
+    assert constrained.workers == 1
+    state["available"] = round(12.1 * gib)
+    assert constrained.observe_worker_rss(round(1.3 * gib)) == 1
+
+    state["available"] = 44 * gib
+    state["free"] = 44 * gib
+    spacious = compile_pool.CompilePool("cuda:0", headroom_bytes=1 * gib)
+    assert spacious.workers == 1
+    state["available"] = 40 * gib
+    assert spacious.observe_worker_rss(round(1.3 * gib)) == 2
+    assert spacious.observe_worker_rss(round(1.3 * gib)) == 4
+    assert spacious.observe_worker_rss(round(1.3 * gib)) == 4
+
+
+class _Forward:
+    def __init__(self, variant, name):
+        self.compilation_variant = variant
+        self.name = name
+
+
+class _Artifact:
+    def __init__(self, execute):
+        from inspect import signature
+        from ignition.preparation.aot import StorageBackend
+        from torch._dynamo.guards import GuardManagerWrapper
+
+        backend = StorageBackend.__new__(StorageBackend)
+        backend.artifact = SimpleNamespace(inner_fn=SimpleNamespace(compiled_fn=execute))
+        backend._serialized_artifact = b"portable backend"
+        backend._cuda_allocation_sizes = ()
+        backend._tuning_frozen = False
+        guards = SimpleNamespace(check=lambda arguments: isinstance(arguments["forward"], _Forward),
+                                 check_verbose=lambda arguments: "forward type differs")
+        self._artifacts = SimpleNamespace(signature=signature(lambda forward: None),
+            runtime_env=SimpleNamespace(closure=()), guard_manager=GuardManagerWrapper(root=guards),
+            compiled_fn=backend, guards_state=b"portable guards", compiler_graph=SimpleNamespace())
+        self.fn = execute
+
+    def __call__(self, owner):
+        self.fn(owner)
+
+    def save_compiled_function(self, path):
+        assert Path(path).exists()
+
+
+def _probe_wave_rank(rank, store, root, outcome, probe_rss, available, integrated, fail_probe_setup=False):
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from pathlib import Path
+    from types import MappingProxyType
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool, host_memory, inductor_tuning
+
+    messages = []
+    pool_events = []
+    submit_count = 0
+    try:
+        class Pool:
+            def __init__(self, device, **kwargs):
+                if fail_probe_setup and rank == 0:
+                    raise RuntimeError("injected probe pool setup failure on rank 0")
+                self.workers = kwargs["workers"]
+                self.max_workers = kwargs["max_workers"]
+                self.min_workers = kwargs.get("min_workers")
+                self.host_pools = kwargs["host_pools"]
+                self.peak_worker_rss = 0
+                self._wave_remaining = 0
+                pool_events.append(("open", self.workers, self.max_workers, self.host_pools, self.min_workers))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pool_events.append(("close", self.workers, self.max_workers, self.host_pools, self.min_workers))
+
+            def reconfigure(self, *, workers, max_workers, host_pools, min_workers=None):
+                previous = self.workers
+                self.workers = workers
+                self.max_workers = max_workers
+                self.min_workers = min_workers
+                self.host_pools = host_pools
+                self._wave_remaining = max(0, workers - previous)
+                pool_events.append(("reconfigure", self.workers, self.max_workers, self.host_pools, self.min_workers))
+
+            def observe_worker_rss(self, rss_bytes, *, remaining=None):
+                if self._wave_remaining > 0:
+                    self._wave_remaining -= 1
+                    if self._wave_remaining > 0:
+                        return self.workers
+                if self.workers < self.max_workers:
+                    target = min(self.max_workers, self.workers * 2)
+                    if remaining is not None:
+                        target = min(target, max(self.workers, remaining))
+                    if target > self.workers:
+                        self._wave_remaining = target - self.workers
+                        self.workers = target
+                        pool_events.append(("grow", self.workers))
+                return self.workers
+
+            def submit(self, forward, path):
+                import pickle
+
+                return self.submit_payload(pickle.dumps(forward), path)
+
+            def submit_payload(self, payload, path):
+                nonlocal submit_count
+                import pickle
+
+                submit_count += 1
+                forward = pickle.loads(payload)
+                Path(path).write_text(f"{forward.name} compiled by rank {rank}")
+                future = Future()
+                future.set_result(probe_rss)
+                return future
+
+        class Selections(inductor_tuning.InductorSelections):
+            def register(self, bound):
+                state = bound.artifact._artifacts
+                self.forwards[id(bound)] = state.compiled_fn, state.compiler_graph, {}
+
+            def freeze(self, bound):
+                self.forwards[id(bound)][0]._tuning_frozen = True
+
+        shared_bytes = compile_pool._WORKER_DEVICE_BYTES if integrated else 0
+        compile_pool.CompilePool = Pool
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            8,
+            available,
+            16,
+            host_memory.FORWARD_WORKER_BYTES + shared_bytes,
+            8 << 30,
+            min_worker_bytes=host_memory._WORKER_BYTES + shared_bytes,
+        )
+        inductor_tuning.InductorSelections = Selections
+        torch.cuda.current_stream = lambda device: SimpleNamespace(synchronize=lambda: None)
+        aot._guard_code_cache = lambda path: nullcontext()
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+        aot.ForwardCache._load = lambda self, forward, path, required=False, before_run=None: aot.BoundForward(
+            _Artifact(lambda owner: None), forward, True)
+
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=4,
+                                timeout=timedelta(seconds=30))
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.root, cache.device, cache.headroom_bytes = Path(root), "cpu", 0
+        cache._explicit_compile_threads = None
+        cache.options, cache.compile_workers, cache.lock_gpu_clocks = MappingProxyType({}), None, False
+
+        functions = {f"f{index:02d}": _Forward("shared", f"f{index:02d}") for index in range(32)}
+        signatures = {name: name for name in functions}
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD, ranks=(0, 1, 2, 3), spans_hosts=False, hosts=("host",) * 4,
+            local_ranks=4, barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD))
+        try:
+            selected = cache._prepare_ranks(
+                functions, signatures, coordinator, progress=messages.append,
+                materialize=None, warmup=nullcontext, before_run=None)
+            outcome.put((rank, ("ok", sorted(selected), pool_events, messages, submit_count)))
+        except RuntimeError as error:
+            outcome.put((rank, ("error", str(error), pool_events, messages, submit_count)))
+    except Exception:
+        import traceback
+
+        outcome.put((rank, ("unexpected", traceback.format_exc(), pool_events, messages, submit_count)))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_rss_probe_wave_doubles_gradually_instead_of_jumping_to_max_and_respects_integrated_floor(tmp_path):
+    import multiprocessing
+
+    context = multiprocessing.get_context("spawn")
+    # 1) Discrete 88 GiB host: initial [1, 1, 0, 0] (2 workers) steps 2x to [1, 1, 1, 1] (4 workers),
+    # never jumping 8x to [4, 4, 4, 4] right after probe, then grows 1 -> 2 -> 4 per rank across completed waves.
+    root_discrete = tmp_path / "discrete"
+    root_discrete.mkdir()
+    outcome1 = context.Queue()
+    procs1 = [
+        context.Process(
+            target=_probe_wave_rank,
+            args=(rank, tmp_path / "store1", root_discrete, outcome1, 2 << 30, 88 << 30, False, False),
+        )
+        for rank in range(4)
+    ]
+    for proc in procs1:
+        proc.start()
+    try:
+        res1 = dict(outcome1.get(timeout=90) for _ in procs1)
+        for proc in procs1:
+            proc.join(timeout=30)
+            assert proc.exitcode == 0
+        for rank in range(4):
+            status, names, events, messages, submits = res1[rank]
+            assert status == "ok", f"rank {rank} failed: {names}"
+            assert len(names) == 32 and submits > 0
+            assert any("2 compiler workers; per rank [1, 1, 0, 0]" in msg for msg in messages)
+            assert any("4 compiler workers; per rank [1, 1, 1, 1]" in msg for msg in messages)
+            assert not any("per rank [4, 4, 4, 4]" in msg for msg in messages)
+            # Each rank's pool then grows wave-by-wave (1 -> 2 -> 4) within max_workers=4.
+            grows = [ev[1] for ev in events if ev[0] == "grow"]
+            assert grows == [2, 4]
+    finally:
+        for proc in procs1:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+
+    # 2) Integrated unified-memory host (24 GiB available, 8 GiB headroom -> 16 GiB usable):
+    # initial 34 GiB unit admits [1, 0, 0, 0] via 4 GiB min fallback; light 1.2 GiB probe RSS MUST enforce
+    # the 8 GiB _SHARED_GROWTH_WORKER_BYTES floor -> at most 2 workers ([1, 1, 0, 0]), never 4!
+    root_integrated = tmp_path / "integrated"
+    root_integrated.mkdir()
+    outcome2 = context.Queue()
+    procs2 = [
+        context.Process(
+            target=_probe_wave_rank,
+            args=(rank, tmp_path / "store2", root_integrated, outcome2, 1200 << 20, 24 << 30, True, False),
+        )
+        for rank in range(4)
+    ]
+    for proc in procs2:
+        proc.start()
+    try:
+        res2 = dict(outcome2.get(timeout=90) for _ in procs2)
+        for proc in procs2:
+            proc.join(timeout=30)
+            assert proc.exitcode == 0
+        for rank in range(4):
+            status, _, _, messages, _ = res2[rank]
+            assert status == "ok"
+            assert any("1 compiler workers; per rank [1, 0, 0, 0]" in msg for msg in messages)
+            assert any("2 compiler workers; per rank [1, 1, 0, 0]" in msg for msg in messages)
+    finally:
+        for proc in procs2:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+
+
+def test_probe_setup_failure_aborts_all_ranks_before_peer_probe_compilation(tmp_path):
+    import multiprocessing
+
+    context = multiprocessing.get_context("spawn")
+    root = tmp_path / "probe_fail"
+    root.mkdir()
+    outcome = context.Queue()
+    procs = [
+        context.Process(
+            target=_probe_wave_rank,
+            args=(rank, tmp_path / "store_fail", root, outcome, 2 << 30, 88 << 30, False, True),
+        )
+        for rank in range(4)
+    ]
+    for proc in procs:
+        proc.start()
+    try:
+        res = dict(outcome.get(timeout=60) for _ in procs)
+        for proc in procs:
+            proc.join(timeout=30)
+            assert proc.exitcode == 0
+        for rank in range(4):
+            status, detail, _, messages, submits = res[rank]
+            assert status == "error"
+            assert "injected probe pool setup failure on rank 0" in detail
+            # Peer rank 1 must abort immediately without launching probe compilations!
+            assert submits == 0
+            assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
