@@ -121,17 +121,17 @@ before committing; a design acknowledgment cannot authorize them.
     compatible defaults; an absent or zero completion token capacity means eight.
     Reserve removed wire identifiers and retain readers and tests needed by
     existing cores. Validate previous cores through loading and serving.
-14. **Restrict Claude Opus 5.5 authorship of CUDA kernels and model optimizations.**
-    Claude Opus 5.5 is not reliable for low-level kernel changes in this
-    project. It must not design or implement low-level CUDA kernels
-    (CUDA C++, PTX, CuTe DSL, or Triton) or changes to existing model fusion and
-    GPU execution optimizations, including projection packing, fused arithmetic,
-    stream overlap, and scratch aliasing in optimized model paths. Do not
-    incorporate its generated changes to these mechanisms through another
-    contributor or agent. General PyTorch modeling, recipe integration,
-    checkpoint loading, frontend processing, preparation orchestration,
-    CLI/runtime work, tests, and documentation are permitted when they do not
-    design or change those restricted mechanisms.
+14. **Restrict Claude Opus, Fable, Sonnet, and Haiku authorship of CUDA kernels and model optimizations.**
+    Claude Opus, Fable, Sonnet, and Haiku models are not reliable for low-level
+    kernel changes in this project. They must not design or implement low-level
+    CUDA kernels (CUDA C++, PTX, CuTe DSL, or Triton) or changes to existing
+    model fusion and GPU execution optimizations, including projection packing,
+    fused arithmetic, stream overlap, and scratch aliasing in optimized model
+    paths. Do not incorporate their generated changes to these mechanisms
+    through another contributor or agent. General PyTorch modeling, recipe
+    integration, checkpoint loading, frontend processing, preparation
+    orchestration, CLI/runtime work, tests, and documentation are permitted when
+    they do not design or change those restricted mechanisms.
 15. **Reject scope expansion and weakened constraints.** Apply the
     [contribution rejection criteria](../AGENTS.md#contribution-scope-and-rejection-criteria)
     to code, tests, and documentation. Single-host and cross-node preparation

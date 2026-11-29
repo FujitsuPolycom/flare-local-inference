@@ -13,15 +13,25 @@
 //! file at the row segment. Every byte movement goes through a [`DiskTransport`].
 //! [`Staged`] streams records between GPU ids and files through a registered
 //! shared slot pool, the shared transfer threads, and the disk thread, in windows of
-//! at most [`WINDOW_PAGES`] pages with at most [`WINDOWS_IN_FLIGHT`] windows of
-//! one record staged at a time. It also moves records between files and
-//! caller-owned registered buffers retained by the composite's memory tier.
-//! Nothing here waits: `store`, `fetch`, `truncate`, and `unlink`
-//! enqueue, and `poll` advances every pipeline as far as free slots and queue
-//! space allow before reporting completions.
+//! at most [`WINDOW_PAGES`] pages. Outbound and caller-buffer pipelines stage at
+//! most [`WINDOWS_IN_FLIGHT`] windows per record. Each device `fetch` holds at
+//! most [`WINDOWS_IN_FLIGHT`] active window credits and runs plans out of order:
+//! concurrent fetches reading the same record file share one open handle and
+//! attach as followers to [`WINDOW_PAGES`]-aligned windows (staging raw v1–v3
+//! records in shared slots or v4 packed records in shared `ReadPacked` buffers)
+//! while those windows remain referenced, submitting one GPU upload per follower.
+//! It also moves records between files and caller-owned host buffers retained by
+//! the composite's memory tier. Submissions never block the caller (`store`,
+//! `fetch`, `truncate`, and `unlink` enqueue work, and `poll` advances every
+//! pipeline as free slots and queue space allow); the last user of a shared
+//! segment holds its [`TransportEvent::Fetched`] event until the file close
+//! settles on the disk thread so no disk read outlives the caller's index pin.
 
 #[cfg(test)]
 use crate::store::TierStore;
+
+mod coalesce;
+use coalesce::{DeviceCoalescer, SharedSegmentId};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -53,7 +63,7 @@ use super::{
     slab::{SlabPool, Slot, WINDOW_PAGES},
 };
 
-/// Windows of one record the staged transport keeps in staging at a time.
+/// Active staging window credits per outbound record, host read, or device fetch.
 pub const WINDOWS_IN_FLIGHT: usize = crate::shared::WINDOW_CREDITS as usize;
 /// Records per direction a disk store keeps in flight. Further `store` calls
 /// are skipped and further `fetch` calls refused until one completes, so GPU
@@ -61,6 +71,9 @@ pub const WINDOWS_IN_FLIGHT: usize = crate::shared::WINDOW_CREDITS as usize;
 pub const RECORDS_IN_FLIGHT: usize = 8;
 /// Leave room in the sharded transport's backlog for stores and fetches.
 const MAINTENANCE_IN_FLIGHT: usize = crate::shard::BACKLOG / 2;
+/// Consecutive `pump_all` passes with free disk-queue space before a queued
+/// unlink or truncate takes one disk slot ahead of inbound restores.
+const MAINTENANCE_DEFER_LIMIT: usize = 8;
 
 /// A record file as the disk index sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,17 +195,34 @@ struct Buffers {
     slots: Option<(Vec<Slot>, Option<Vec<Slot>>)>,
 }
 
+impl Buffers {
+    fn slot_count(&self) -> usize {
+        self.slots
+            .as_ref()
+            .map_or(0, |(pages, row)| pages.len() + row.as_ref().map_or(0, Vec::len))
+    }
+}
+
 /// The threads and pool every pipeline draws on, with the counters that keep
 /// submissions within the queues' depths so a refusal is a failure, not backpressure.
 struct Resources {
-    /// Declared before `pool` so Drop joins `DiskThread` before unmapping pinned slabs.
+    /// Declared before `pool` so Drop joins `DiskThread` and copy threads before unmapping slabs.
     disk: DiskThread,
+    transfers: SharedCopier,
     /// Shared slots for device transfers; host-buffer-only users may omit them.
     pool: Option<SlabPool>,
-    transfers: SharedCopier,
     /// Disk jobs submitted whose replies have not been polled.
     disk_outstanding: usize,
     next_disk: u64,
+    /// Physical `disk::Job::Open` calls submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    disk_opens: u64,
+    /// Physical disk window reads submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    disk_window_reads: u64,
+    /// Logical device-fetch windows satisfied by attaching to an in-flight shared window.
+    #[cfg(any(test, feature = "test-support"))]
+    coalesced_windows: u64,
 }
 
 impl Resources {
@@ -224,6 +254,11 @@ impl Resources {
         lock(&self.transfers).codec_profile().is_some()
     }
 
+    /// Free slots in the shared pool; zero when this transport has no pool.
+    fn free_slots(&self) -> usize {
+        self.pool.as_ref().map_or(0, SlabPool::free_slots)
+    }
+
     /// Slots for `pages` page records and, when `row`, all row pieces;
     /// `None` leaves the pool unchanged when it cannot supply all of them.
     fn allocate(&mut self, pages: usize, row: bool) -> Option<Buffers> {
@@ -250,7 +285,8 @@ impl Resources {
 #[derive(Clone, Copy)]
 enum Owner {
     Outbound(JobId),
-    Inbound(JobId, usize),
+    HostInbound(JobId, usize),
+    SharedSegment(SharedSegmentId),
     Truncate(JobId),
     Unlink(JobId),
 }
@@ -951,20 +987,15 @@ impl OutboundRecord {
     }
 }
 
-/// Where an inbound record's bytes go.
-enum Destination {
-    /// The ticket's GPU ids and state slot, through the pool.
-    Device {
-        pages: Vec<PageId>,
-        slot: StateSlotId,
-    },
+/// Where a private host-buffer inbound read's bytes go.
+enum HostDestination {
     /// Caller-owned registered buffers.
-    Host {
+    Slots {
         pages: Vec<usize>,
         row: Option<Vec<usize>>,
     },
     /// Contiguous packed payload for a single v4 record, handed back to the caller.
-    HostPacked,
+    Packed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1003,60 +1034,54 @@ struct WindowPlan {
     row: bool,
 }
 
-/// Split segments of `(first page, page count, row)` into windows.
-fn plan_windows(segments: impl IntoIterator<Item = (u32, usize, bool)>) -> Vec<WindowPlan> {
+/// Split segments of `(first page, page count, row)` into staging windows.
+/// Caller-owned `read_into` keeps `align_to_window = false` so each host read packs
+/// segment-relative windows without splitting an unaligned suffix into an extra job.
+fn plan_windows(
+    segments: impl IntoIterator<Item = (u32, usize, bool)>,
+    align_to_window: bool,
+) -> Vec<WindowPlan> {
     let mut plans = Vec::new();
     let mut offset = 0;
     for (segment, (first, pages, row)) in segments.into_iter().enumerate() {
-        let windows = if pages == 0 {
-            usize::from(row)
-        } else {
-            pages.div_ceil(WINDOW_PAGES)
-        };
-        for window in 0..windows {
-            let start = window * WINDOW_PAGES;
+        if pages == 0 {
+            if row {
+                plans.push(WindowPlan {
+                    segment,
+                    index: plans.len() as u32,
+                    first,
+                    count: 0,
+                    offset,
+                    row: true,
+                });
+            }
+            continue;
+        }
+        let mut cursor = first as usize;
+        let end = cursor + pages;
+        let mut dst_offset = offset;
+        while cursor < end {
+            let limit = if align_to_window {
+                ((cursor / WINDOW_PAGES) + 1) * WINDOW_PAGES
+            } else {
+                cursor + WINDOW_PAGES
+            };
+            let chunk_end = end.min(limit);
+            let count = chunk_end - cursor;
             plans.push(WindowPlan {
                 segment,
                 index: plans.len() as u32,
-                first: first + start as u32,
-                count: (pages - start).min(WINDOW_PAGES),
-                offset: offset + start,
-                row: row && window + 1 == windows,
+                first: cursor as u32,
+                count,
+                offset: dst_offset,
+                row: row && chunk_end == end,
             });
+            cursor = chunk_end;
+            dst_offset += count;
         }
         offset += pages;
     }
     plans
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InPhase {
-    Reading,
-    Read,
-    Uploading,
-}
-
-struct InWindow {
-    plan: WindowPlan,
-    buffers: Buffers,
-    packed_buf: Option<Arc<Vec<u8>>>,
-    phase: InPhase,
-    pages_submitted: bool,
-    row_submitted: bool,
-    referenced: usize,
-}
-
-struct InboundRecord {
-    segments: Vec<Segment>,
-    destination: Destination,
-    plans: Vec<WindowPlan>,
-    next_window: usize,
-    active: Vec<InWindow>,
-    done: usize,
-    outstanding: usize,
-    bytes: u64,
-    completed_packed: Option<(Header, Arc<Vec<u8>>)>,
-    error: Option<Error>,
 }
 
 fn is_packed_content_error(error: &Error) -> bool {
@@ -1070,8 +1095,43 @@ fn is_packed_content_error(error: &Error) -> bool {
     })
 }
 
-impl InboundRecord {
-    fn new(segments: Vec<Segment>, destination: Destination, plans: Vec<WindowPlan>) -> Self {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostInPhase {
+    Reading,
+    Read,
+}
+
+struct HostWindow {
+    plan: WindowPlan,
+    pages: Vec<usize>,
+    row: Option<Vec<usize>>,
+    packed_buf: Option<Arc<Vec<u8>>>,
+    phase: HostInPhase,
+    pages_submitted: bool,
+    row_submitted: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    disk_read_counted: bool,
+    referenced: usize,
+}
+
+/// An isolated host-buffer inbound read (`Staged::read_into` or
+/// `Staged::read_into_packed`) targeting caller-owned buffers rather than the
+/// shared device staging pool.
+struct HostInbound {
+    segments: Vec<Segment>,
+    destination: HostDestination,
+    plans: Vec<WindowPlan>,
+    next_window: usize,
+    active: Vec<HostWindow>,
+    done: usize,
+    outstanding: usize,
+    bytes: u64,
+    completed_packed: Option<(Header, Arc<Vec<u8>>)>,
+    error: Option<Error>,
+}
+
+impl HostInbound {
+    fn new(segments: Vec<Segment>, destination: HostDestination, plans: Vec<WindowPlan>) -> Self {
         Self {
             segments,
             destination,
@@ -1114,12 +1174,12 @@ impl InboundRecord {
                 if let Some(window) = window {
                     window.referenced = window.referenced.saturating_sub(1);
                     window.packed_buf = reply.payload;
-                    if window.phase == InPhase::Reading
+                    if window.phase == HostInPhase::Reading
                         && window.pages_submitted
                         && window.row_submitted
                         && window.referenced == 0
                     {
-                        window.phase = InPhase::Read;
+                        window.phase = HostInPhase::Read;
                         finished = true;
                     }
                 }
@@ -1143,12 +1203,12 @@ impl InboundRecord {
                 let mut finished = false;
                 if let Some(window) = window {
                     window.referenced = window.referenced.saturating_sub(1);
-                    if window.phase == InPhase::Reading
+                    if window.phase == HostInPhase::Reading
                         && window.pages_submitted
                         && window.row_submitted
                         && window.referenced == 0
                     {
-                        window.phase = InPhase::Read;
+                        window.phase = HostInPhase::Read;
                         finished = true;
                     }
                 }
@@ -1165,47 +1225,20 @@ impl InboundRecord {
         }
     }
 
-    fn apply_transfer(&mut self, reply: copier::Reply) {
-        self.outstanding = self.outstanding.saturating_sub(1);
-        let Some(window) = self
-            .active
-            .iter_mut()
-            .find(|window| window.plan.index == reply.window)
-        else {
-            return;
-        };
-        window.referenced = window.referenced.saturating_sub(1);
-        if let Err(error) = reply.result {
-            let error = if window.packed_buf.is_some() && is_packed_content_error(&error) {
-                error.with_record_read()
-            } else {
-                error
-            };
-            self.fail(error);
-        }
-    }
-
-    fn pump(&mut self, id: JobId, resources: &mut Resources) -> Option<Result<u64>> {
+    fn pump(&mut self, resources: &mut Resources) -> Option<Result<u64>> {
         if self.error.is_some() {
             return self.unwind(resources);
         }
         let mut index = 0;
         while index < self.active.len() {
-            let window = &self.active[index];
-            let complete = match (&self.destination, window.phase) {
-                (Destination::Device { .. }, InPhase::Uploading) => window.referenced == 0,
-                (Destination::Host { .. } | Destination::HostPacked, InPhase::Read) => true,
-                _ => false,
-            };
-            if complete {
+            if self.active[index].phase == HostInPhase::Read {
                 let mut window = self.active.remove(index);
-                if matches!(self.destination, Destination::HostPacked)
+                if matches!(self.destination, HostDestination::Packed)
                     && let Some(buf) = window.packed_buf.take()
                 {
                     let header = self.segments[window.plan.segment].expected.clone();
                     self.completed_packed = Some((header, buf));
                 }
-                resources.release(&mut window.buffers);
                 self.done += 1;
             } else {
                 index += 1;
@@ -1222,12 +1255,9 @@ impl InboundRecord {
             }
         }
         for index in 0..self.active.len() {
-            let outcome = match self.active[index].phase {
-                InPhase::Reading => self.submit_reads(index, resources),
-                InPhase::Read => self.submit_upload(id, index, resources),
-                InPhase::Uploading => Ok(()),
-            };
-            if let Err(error) = outcome {
+            if self.active[index].phase == HostInPhase::Reading
+                && let Err(error) = self.submit_reads(index, resources)
+            {
                 self.fail(error);
                 return self.unwind(resources);
             }
@@ -1267,41 +1297,34 @@ impl InboundRecord {
                 path: segment.path.clone(),
                 expected: segment.expected.clone(),
             })?;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                resources.disk_opens += 1;
+            }
             segment.state = FileState::Opened;
             self.outstanding += 1;
         }
-        let packed = segment.expected.packed.is_some();
-        let buffers = if packed {
-            Buffers {
-                pages: Vec::new(),
-                row: None,
-                slots: None,
-            }
+        let (pages, row) = if segment.expected.packed.is_some() {
+            (Vec::new(), None)
         } else {
             match &self.destination {
-                Destination::Device { .. } => match resources.allocate(plan.count, plan.row) {
-                    Some(buffers) => buffers,
-                    None => return Ok(false),
-                },
-                Destination::Host { pages, row } => Buffers {
-                    pages: pages[plan.offset..plan.offset + plan.count].to_vec(),
-                    row: if plan.row { row.clone() } else { None },
-                    slots: None,
-                },
-                Destination::HostPacked => Buffers {
-                    pages: Vec::new(),
-                    row: None,
-                    slots: None,
-                },
+                HostDestination::Slots { pages, row } => (
+                    pages[plan.offset..plan.offset + plan.count].to_vec(),
+                    if plan.row { row.clone() } else { None },
+                ),
+                HostDestination::Packed => (Vec::new(), None),
             }
         };
-        self.active.push(InWindow {
+        self.active.push(HostWindow {
             plan,
-            buffers,
+            pages,
+            row,
             packed_buf: None,
-            phase: InPhase::Reading,
+            phase: HostInPhase::Reading,
             pages_submitted: false,
             row_submitted: false,
+            #[cfg(any(test, feature = "test-support"))]
+            disk_read_counted: false,
             referenced: 0,
         });
         self.next_window += 1;
@@ -1338,6 +1361,11 @@ impl InboundRecord {
                     offset,
                     length,
                 })?;
+                #[cfg(any(test, feature = "test-support"))]
+                if !window.disk_read_counted {
+                    window.disk_read_counted = true;
+                    resources.disk_window_reads += 1;
+                }
                 window.pages_submitted = true;
                 window.row_submitted = true;
                 window.referenced += 1;
@@ -1346,7 +1374,7 @@ impl InboundRecord {
             return Ok(());
         }
         if !window.pages_submitted {
-            if window.buffers.pages.is_empty() {
+            if window.pages.is_empty() {
                 window.pages_submitted = true;
             } else {
                 if !resources.disk_space() {
@@ -1356,21 +1384,31 @@ impl InboundRecord {
                     id: disk,
                     window: window.plan.index,
                     first: window.plan.first,
-                    buffers: window.buffers.pages.clone(),
+                    buffers: window.pages.clone(),
                 })?;
+                #[cfg(any(test, feature = "test-support"))]
+                if !window.disk_read_counted {
+                    window.disk_read_counted = true;
+                    resources.disk_window_reads += 1;
+                }
                 window.pages_submitted = true;
                 window.referenced += 1;
                 self.outstanding += 1;
             }
         }
         if !window.row_submitted {
-            match window.buffers.row.clone() {
+            match window.row.clone() {
                 None => window.row_submitted = true,
                 Some(buffers) => {
                     if !resources.disk_space() {
                         return Ok(());
                     }
                     resources.submit_disk(disk::Job::ReadRow { id: disk, buffers })?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    if !window.disk_read_counted {
+                        window.disk_read_counted = true;
+                        resources.disk_window_reads += 1;
+                    }
                     window.row_submitted = true;
                     window.referenced += 1;
                     self.outstanding += 1;
@@ -1380,90 +1418,10 @@ impl InboundRecord {
         Ok(())
     }
 
-    fn submit_upload(&mut self, id: JobId, index: usize, resources: &mut Resources) -> Result<()> {
-        let Destination::Device { pages, slot } = &self.destination else {
-            return Ok(());
-        };
-        let window = &mut self.active[index];
-        if !resources.transfer_space() {
-            return Ok(());
-        }
-        let plan = window.plan;
-        if let Some(layout) = &self.segments[plan.segment].expected.packed {
-            let buf = window
-                .packed_buf
-                .as_ref()
-                .ok_or_else(|| invalid("packed window missing disk payload"))?;
-            let units = layout
-                .units(plan.first as usize, plan.count, plan.row)
-                .ok_or_else(|| invalid("packed window out of layout range"))?;
-            let base = buf.as_ptr() as usize;
-            let mut cursor = 0usize;
-            let mut packets = Vec::with_capacity(units.len());
-            for unit in units {
-                let len = usize::try_from(unit.stored_length)
-                    .map_err(|_| invalid("packed unit length overflow"))?;
-                if cursor + len > buf.len() {
-                    return Err(invalid("packed disk payload truncated"));
-                }
-                packets.push(crate::codec_copy::PinnedPacket {
-                    unit: unit.clone(),
-                    spans: vec![(base + cursor, len)],
-                });
-                cursor += len;
-            }
-            let first_logical = layout.offer().first_page + plan.first as u64;
-            resources.submit_transfer(copier::Job {
-                codec: Some(crate::codec_copy::Window::restore_pinned(
-                    first_logical,
-                    packets,
-                )),
-                replication: Default::default(),
-                id,
-                window: plan.index,
-                direction: Direction::In,
-                pages: pages[plan.offset..plan.offset + plan.count]
-                    .iter()
-                    .copied()
-                    .map(|p| (p, 0))
-                    .collect(),
-                row: plan.row.then_some((*slot, vec![0])),
-            })?;
-            window.phase = InPhase::Uploading;
-            window.referenced += 1;
-            self.outstanding += 1;
-            return Ok(());
-        }
-        resources.submit_transfer(copier::Job {
-            codec: None,
-            replication: Default::default(),
-            id,
-            window: plan.index,
-            direction: Direction::In,
-            pages: pages[plan.offset..plan.offset + plan.count]
-                .iter()
-                .copied()
-                .zip(window.buffers.pages.iter().copied())
-                .collect(),
-            row: window.buffers.row.clone().map(|address| (*slot, address)),
-        })?;
-        window.phase = InPhase::Uploading;
-        window.referenced += 1;
-        self.outstanding += 1;
-        Ok(())
-    }
-
-    /// Release every window no job references, close every opened file, and
+    /// Wait for every referenced window reply, close every opened file, and
     /// report the failure once every reply has arrived.
     fn unwind(&mut self, resources: &mut Resources) -> Option<Result<u64>> {
-        self.active.retain_mut(|window| {
-            if window.referenced == 0 {
-                resources.release(&mut window.buffers);
-                false
-            } else {
-                true
-            }
-        });
+        self.active.retain(|window| window.referenced > 0);
         for segment in &mut self.segments {
             if segment.state == FileState::Opened && resources.disk_space() {
                 match resources.submit_disk(disk::Job::Close { id: segment.disk }) {
@@ -1494,12 +1452,15 @@ impl InboundRecord {
 pub struct Staged {
     resources: Resources,
     outbound: HashMap<JobId, OutboundRecord>,
-    inbound: HashMap<JobId, InboundRecord>,
+    host_inbound: HashMap<JobId, HostInbound>,
+    device: DeviceCoalescer,
     completed_packed_reads: HashMap<JobId, (Header, Arc<Vec<u8>>)>,
-    /// Disk job ids to the store job each belongs to.
+    /// Disk job ids to the store job or shared segment each belongs to.
     owners: HashMap<JobId, Owner>,
     /// Truncate and unlink jobs awaiting disk queue space.
     maintenance: VecDeque<(JobId, disk::Job)>,
+    /// Consecutive `pump_all` passes with disk space where queued maintenance won no slot.
+    maintenance_deferred: usize,
     events: Vec<TransportEvent>,
     closed: bool,
 }
@@ -1508,17 +1469,25 @@ impl Staged {
     pub fn new(pool: Option<SlabPool>, transfers: SharedCopier, disk: DiskThread) -> Self {
         Self {
             resources: Resources {
+                disk,
                 pool,
                 transfers,
-                disk,
                 disk_outstanding: 0,
                 next_disk: 1,
+                #[cfg(any(test, feature = "test-support"))]
+                disk_opens: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                disk_window_reads: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                coalesced_windows: 0,
             },
             outbound: HashMap::new(),
-            inbound: HashMap::new(),
+            host_inbound: HashMap::new(),
+            device: DeviceCoalescer::new(),
             completed_packed_reads: HashMap::new(),
             owners: HashMap::new(),
             maintenance: VecDeque::new(),
+            maintenance_deferred: 0,
             events: Vec::new(),
             closed: false,
         }
@@ -1532,9 +1501,30 @@ impl Staged {
         self.resources.pool.as_ref()
     }
 
+    /// Physical `disk::Job::Open` calls submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disk_opens(&self) -> u64 {
+        self.resources.disk_opens
+    }
+
+    /// Physical disk window reads submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disk_window_reads(&self) -> u64 {
+        self.resources.disk_window_reads
+    }
+
+    /// Logical device-fetch windows satisfied by attaching to an in-flight shared window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn coalesced_windows(&self) -> u64 {
+        self.resources.coalesced_windows
+    }
+
     /// Records of each direction whose pipelines have not finished.
     pub fn in_flight(&self) -> (usize, usize) {
-        (self.outbound.len(), self.inbound.len())
+        (
+            self.outbound.len(),
+            self.host_inbound.len() + self.device.in_flight(),
+        )
     }
 
     /// Write a record whose page and row bytes already sit in caller-owned
@@ -1617,7 +1607,7 @@ impl Staged {
             row,
         };
         let disk = self.resources.disk_id();
-        self.owners.insert(disk, Owner::Inbound(id, 0));
+        self.owners.insert(disk, Owner::HostInbound(id, 0));
         let segment = Segment {
             disk,
             path,
@@ -1625,11 +1615,11 @@ impl Staged {
             state: FileState::Unopened,
             reads_left: 1,
         };
-        self.inbound.insert(
+        self.host_inbound.insert(
             id,
-            InboundRecord::new(vec![segment], Destination::HostPacked, vec![plan]),
+            HostInbound::new(vec![segment], HostDestination::Packed, vec![plan]),
         );
-        self.pump_inbound(id);
+        self.pump_host_inbound(id);
         Ok(())
     }
 
@@ -1654,9 +1644,9 @@ impl Staged {
                 "a record read must name page buffers or the row buffer",
             ));
         }
-        let plans = plan_windows([(first_page, pages.len(), row.is_some())]);
+        let plans = plan_windows([(first_page, pages.len(), row.is_some())], false);
         let disk = self.resources.disk_id();
-        self.owners.insert(disk, Owner::Inbound(id, 0));
+        self.owners.insert(disk, Owner::HostInbound(id, 0));
         let segment = Segment {
             disk,
             path,
@@ -1664,11 +1654,15 @@ impl Staged {
             state: FileState::Unopened,
             reads_left: plans.len(),
         };
-        self.inbound.insert(
+        self.host_inbound.insert(
             id,
-            InboundRecord::new(vec![segment], Destination::Host { pages, row }, plans),
+            HostInbound::new(
+                vec![segment],
+                HostDestination::Slots { pages, row },
+                plans,
+            ),
         );
-        self.pump_inbound(id);
+        self.pump_host_inbound(id);
         Ok(())
     }
 
@@ -1711,7 +1705,10 @@ impl Staged {
         if self.closed {
             return Err(invalid("the staged transport is closed"));
         }
-        if self.outbound.contains_key(&id) || self.inbound.contains_key(&id) {
+        if self.outbound.contains_key(&id)
+            || self.host_inbound.contains_key(&id)
+            || self.device.contains(id)
+        {
             return Err(invalid(format!(
                 "disk transport job {} is already in flight",
                 id.0
@@ -1760,12 +1757,12 @@ impl Staged {
         }
     }
 
-    fn pump_inbound(&mut self, id: JobId) {
-        let Some(record) = self.inbound.get_mut(&id) else {
+    fn pump_host_inbound(&mut self, id: JobId) {
+        let Some(record) = self.host_inbound.get_mut(&id) else {
             return;
         };
-        if let Some(result) = record.pump(id, &mut self.resources) {
-            let mut record = self.inbound.remove(&id).unwrap();
+        if let Some(result) = record.pump(&mut self.resources) {
+            let mut record = self.host_inbound.remove(&id).unwrap();
             for segment in &record.segments {
                 self.owners.remove(&segment.disk);
             }
@@ -1778,25 +1775,70 @@ impl Staged {
         }
     }
 
+    fn outbound_staged_slots(&self) -> usize {
+        self.outbound
+            .values()
+            .flat_map(|record| record.active.iter())
+            .map(|window| window.buffers.slot_count())
+            .sum()
+    }
+
+    fn pump_device_inbound(&mut self) {
+        let outbound_slots = self.outbound_staged_slots();
+        self.device.pump(
+            &mut self.resources,
+            &mut self.owners,
+            &mut self.events,
+            outbound_slots,
+        );
+    }
+
+    #[cfg(test)]
+    pub(self) fn apply_device_transfer(&mut self, reply: copier::Reply) {
+        self.device.apply_transfer(reply);
+    }
+
+    #[cfg(test)]
+    pub(self) fn demand_builds(&self) -> u64 {
+        self.device.demand_builds()
+    }
     fn pump_all(&mut self) {
-        while let Some((disk, _)) = self.maintenance.front()
+        if self.maintenance_deferred >= MAINTENANCE_DEFER_LIMIT
             && self.resources.disk_space()
+            && let Some((disk, job)) = self.maintenance.pop_front()
         {
-            let disk = *disk;
-            let (_, job) = self.maintenance.pop_front().unwrap();
+            self.maintenance_deferred = 0;
             if let Err(error) = self.resources.submit_disk(job) {
                 self.finish_maintenance(disk, Err(error));
             }
+        }
+        let had_space = self.resources.disk_space();
+        // Prioritize interactive inbound restores ahead of background writes and maintenance;
+        // sorting `JobId`s grants scarce disk slots in deterministic FIFO admission order.
+        self.pump_device_inbound();
+        let mut ids: Vec<JobId> = self.host_inbound.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.pump_host_inbound(id);
         }
         let mut ids: Vec<JobId> = self.outbound.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
             self.pump_outbound(id);
         }
-        let mut ids: Vec<JobId> = self.inbound.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            self.pump_inbound(id);
+        let mut drained_maintenance = false;
+        while self.resources.disk_space()
+            && let Some((disk, job)) = self.maintenance.pop_front()
+        {
+            drained_maintenance = true;
+            if let Err(error) = self.resources.submit_disk(job) {
+                self.finish_maintenance(disk, Err(error));
+            }
+        }
+        if drained_maintenance || self.maintenance.is_empty() {
+            self.maintenance_deferred = 0;
+        } else if had_space {
+            self.maintenance_deferred += 1;
         }
     }
 
@@ -1820,10 +1862,13 @@ impl Staged {
                         record.apply_disk(reply);
                     }
                 }
-                Some(Owner::Inbound(id, segment)) => {
-                    if let Some(record) = self.inbound.get_mut(&id) {
+                Some(Owner::HostInbound(id, segment)) => {
+                    if let Some(record) = self.host_inbound.get_mut(&id) {
                         record.apply_disk(segment, reply);
                     }
+                }
+                Some(Owner::SharedSegment(seg_id)) => {
+                    self.device.apply_disk(seg_id, reply);
                 }
                 Some(Owner::Truncate(_) | Owner::Unlink(_)) => {
                     self.finish_maintenance(reply.id, reply.result);
@@ -1842,9 +1887,7 @@ impl Staged {
                         }
                     }
                     Direction::In => {
-                        if let Some(record) = self.inbound.get_mut(&reply.id) {
-                            record.apply_transfer(reply);
-                        }
+                        self.device.apply_transfer(reply);
                     }
                 }
             }
@@ -1853,7 +1896,10 @@ impl Staged {
     }
 
     fn busy(&self) -> bool {
-        !self.outbound.is_empty() || !self.inbound.is_empty() || !self.owners.is_empty()
+        !self.outbound.is_empty()
+            || !self.host_inbound.is_empty()
+            || self.device.busy()
+            || !self.owners.is_empty()
     }
 }
 
@@ -1902,42 +1948,8 @@ impl DiskTransport for Staged {
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
         }
-        let pages: usize = plan.iter().map(|segment| segment.pages as usize).sum();
-        if pages != ticket.pages.len() {
-            return Err(invalid(format!(
-                "fetch plan covers {pages} pages; the ticket reserved {}",
-                ticket.pages.len()
-            )));
-        }
-        let rows = plan.iter().filter(|segment| segment.row).count();
-        if rows != 1 || !plan.last().is_some_and(|segment| segment.row) {
-            return Err(invalid(
-                "fetch plan must take the row from its last record only",
-            ));
-        }
-        let plans = plan_windows(
-            plan.iter()
-                .map(|segment| (segment.first_page, segment.pages as usize, segment.row)),
-        );
-        let mut segments = Vec::with_capacity(plan.len());
-        for (index, segment) in plan.into_iter().enumerate() {
-            let disk = self.resources.disk_id();
-            self.owners.insert(disk, Owner::Inbound(id, index));
-            segments.push(Segment {
-                disk,
-                path: segment.path,
-                expected: segment.header,
-                state: FileState::Unopened,
-                reads_left: plans.iter().filter(|plan| plan.segment == index).count(),
-            });
-        }
-        let destination = Destination::Device {
-            pages: ticket.pages.clone(),
-            slot: ticket.slot,
-        };
-        self.inbound
-            .insert(id, InboundRecord::new(segments, destination, plans));
-        self.pump_inbound(id);
+        self.device.start_fetch(id, plan, ticket)?;
+        self.pump_device_inbound();
         Ok(())
     }
 
@@ -1991,7 +2003,19 @@ impl DiskTransport for Staged {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.closed = true;
-        let abandoned = self.owners.len();
+        let maintenance_jobs = self
+            .owners
+            .values()
+            .filter(|owner| matches!(owner, Owner::Truncate(_) | Owner::Unlink(_)))
+            .count();
+        let store_jobs = self.outbound.len()
+            + self.host_inbound.len()
+            + self.device.in_flight()
+            + maintenance_jobs;
+        let abandoned_jobs = store_jobs
+            .max(self.owners.len())
+            .max(self.maintenance.len());
+        let leaked_shared = self.device.leaked_shared();
         let disk = self.resources.disk.close();
         let transfers = match self.resources.pool {
             Some(_) => lock(&self.resources.transfers).close(),
@@ -2002,10 +2026,19 @@ impl DiskTransport for Staged {
         {
             pool.leak();
         }
+        if transfers.is_err() {
+            self.device.forget_referenced_packed();
+        }
         disk.and(transfers)?;
-        if abandoned > 0 {
+        if abandoned_jobs > 0 {
             return Err(invalid(format!(
-                "{abandoned} disk transport jobs did not complete within {:?}",
+                "{abandoned_jobs} disk transport jobs did not complete within {:?}",
+                copier::CLOSE_TIMEOUT
+            )));
+        }
+        if leaked_shared > 0 {
+            return Err(invalid(format!(
+                "{leaked_shared} shared staging entries remained after close within {:?}",
                 copier::CLOSE_TIMEOUT
             )));
         }
@@ -2034,9 +2067,20 @@ struct Outbound {
 struct Inbound {
     key: PrefixKey,
     nodes: Vec<PrefixKey>,
+    /// Nodes whose record files contribute at least one page or row.
+    read_nodes: Vec<PrefixKey>,
+    /// Logical checkpoint bytes matching [`HostHit::bytes`], observed over
+    /// end-to-end fetch wall time so `worth_fetching` prices raw and v4 packed
+    /// restores in the same units as `HostHit::estimated_seconds`.
+    logical_bytes: u64,
     /// Tokens the restore saves over prefill.
     tokens: u64,
     started: Instant,
+    /// True when an in-flight restore already read a shared segment at
+    /// submission time; followers may ride pre-existing staged windows, so they
+    /// skip `inbound_rate.started()` and observe `inbound_rate` only downward
+    /// (when slower than the current estimate).
+    rode_preexisting: bool,
 }
 
 /// Bytes charged until the unlink or truncate succeeds.
@@ -2044,6 +2088,8 @@ struct Reclaim {
     /// The compacted record, for a truncate; `None` for an unlink.
     key: Option<PrefixKey>,
     bytes: u64,
+    /// Set if the compacted record was subsequently unlinked before truncate finished.
+    unlinked: bool,
 }
 
 pub struct DiskStore {
@@ -2109,10 +2155,13 @@ impl DiskStore {
         let receive_profiles = transport.codec_receive_profiles();
         let can_read = |record: &Scanned| match &record.header.packed {
             None => true,
-            Some(layout) => layout
-                .required_profiles(record.row)
-                .iter()
-                .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice())),
+            Some(layout) => {
+                !receive_profiles.is_empty()
+                    && layout
+                        .required_profiles(record.row)
+                        .iter()
+                        .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice()))
+            }
         };
         let scanned = if scanned.iter().any(|record| !can_read(record)) {
             let mut kept = Vec::with_capacity(scanned.len());
@@ -2359,7 +2408,7 @@ impl DiskStore {
     fn reclaim_inputs(&mut self) {
         let pressure = self.budget.as_ref().map_or(0, |b| b.checkpoint_pressure());
         if pressure != 0 {
-            let _ = self.make_room(pressure);
+            let _ = self.make_room_inner(pressure, false);
         }
     }
 
@@ -2850,6 +2899,10 @@ impl DiskStore {
     /// evictable remains, and false before evicting anything when `bytes`
     /// alone exceed the limit.
     fn make_room(&mut self, bytes: u64) -> Result<bool> {
+        self.make_room_inner(bytes, true)
+    }
+
+    fn make_room_inner(&mut self, bytes: u64, request_input_reclaim: bool) -> Result<bool> {
         if bytes > self.limit {
             return Ok(false);
         }
@@ -2884,7 +2937,9 @@ impl DiskStore {
                     self.compact(&key)?;
                 }
                 None => {
-                    if let Some(budget) = &self.budget {
+                    if request_input_reclaim
+                        && let Some(budget) = &self.budget
+                    {
                         budget.request_input_reclaim(bytes);
                     }
                     return Ok(false);
@@ -3020,12 +3075,18 @@ impl DiskStore {
         if node.location.bytes == 0 {
             return Ok(());
         }
+        for pending in self.maintenance.values_mut() {
+            if pending.key == Some(node.key) {
+                pending.unlinked = true;
+            }
+        }
         let id = self.next_job();
         self.maintenance.insert(
             id,
             Reclaim {
                 key: None,
                 bytes: node.location.bytes,
+                unlinked: false,
             },
         );
         self.sync_budget();
@@ -3072,6 +3133,7 @@ impl DiskStore {
             Reclaim {
                 key: Some(*key),
                 bytes: freed,
+                unlinked: false,
             },
         );
         self.sync_budget();
@@ -3218,7 +3280,16 @@ impl DiskStore {
                         self.stats.restores_by_tier[crate::Tier::Nvme as usize] += 1;
                         self.stats.bytes_in += bytes;
                         self.stats.reused_tokens += job.tokens;
-                        self.inbound_rate.observe(*bytes, job.started.elapsed());
+                        if *bytes > 0 {
+                            let elapsed = job.started.elapsed();
+                            let should_observe = !job.rode_preexisting
+                                || (!elapsed.is_zero()
+                                    && (job.logical_bytes as f64 / elapsed.as_secs_f64())
+                                        < self.inbound_rate.get());
+                            if should_observe {
+                                self.inbound_rate.observe(job.logical_bytes, elapsed);
+                            }
+                        }
                     }
                     Err(error) => {
                         self.stats.fetch_failed += 1;
@@ -3242,8 +3313,12 @@ impl DiskStore {
                 let Some(reclaim) = self.maintenance.remove(&id) else {
                     return;
                 };
-                let Reclaim { key, bytes } = reclaim;
-                if result.is_ok() {
+                let Reclaim {
+                    key,
+                    bytes,
+                    unlinked,
+                } = reclaim;
+                if result.is_ok() || unlinked {
                     self.sync_budget();
                     return;
                 }
@@ -3389,21 +3464,38 @@ impl HostStore for DiskStore {
                 return Err(error);
             }
         }
+        let read_nodes: Vec<PrefixKey> = chain
+            .nodes
+            .iter()
+            .zip(&plan)
+            .filter(|(_, segment)| segment.pages > 0 || segment.row)
+            .map(|(&key, _)| key)
+            .collect();
+        let rode_preexisting = self
+            .inbound
+            .values()
+            .any(|active| active.read_nodes.iter().any(|node| read_nodes.contains(node)));
         let id = self.next_job();
+        let started = Instant::now();
         if let Err(error) = self.transport.fetch(id, plan, &ticket) {
             for key in &chain.nodes {
                 let _ = self.index.unpin(key);
             }
             return Err(error);
         }
-        self.inbound_rate.started();
+        if !rode_preexisting {
+            self.inbound_rate.started();
+        }
         self.inbound.insert(
             id,
             Inbound {
                 key: hit.key,
                 nodes: chain.nodes,
+                read_nodes,
+                logical_bytes: self.layout.record_bytes(chain.pages as u64),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
-                started: Instant::now(),
+                started,
+                rode_preexisting,
             },
         );
         Ok(())
@@ -3536,20 +3628,20 @@ mod tests {
         time::UNIX_EPOCH,
     };
 
-    const IDENTITY: [u8; 32] = [0x5a; 32];
-    const FINGERPRINT: [u8; 16] = [0xa5; 16];
-    const PAGE_TOKENS: u64 = 64;
+    pub(super) const IDENTITY: [u8; 32] = [0x5a; 32];
+    pub(super) const FINGERPRINT: [u8; 16] = [0xa5; 16];
+    pub(super) const PAGE_TOKENS: u64 = 64;
     /// Page record bytes of the test geometry: two 8 KiB planes.
-    const PAGE_RECORD: u64 = 16384;
+    pub(super) const PAGE_RECORD: u64 = 16384;
     /// Row record bytes of the test geometry: one 4 KiB row.
-    const ROW_RECORD: u64 = 4096;
+    pub(super) const ROW_RECORD: u64 = 4096;
     const CREATED: Duration = Duration::from_secs(1_700_000_000);
 
-    fn geometry() -> Vec<CacheGeometry> {
+    pub(super) fn geometry() -> Vec<CacheGeometry> {
         vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 4096)]
     }
 
-    fn history(tokens: u64) -> PrefixHistory {
+    pub(super) fn history(tokens: u64) -> PrefixHistory {
         let mut history = PrefixHistory::new(IDENTITY);
         let tokens: Vec<u32> = (0..tokens as u32)
             .map(|t| t.wrapping_mul(2654435761))
@@ -3558,7 +3650,7 @@ mod tests {
         history
     }
 
-    fn header(
+    pub(super) fn header(
         geometry: &[CacheGeometry],
         history: &PrefixHistory,
         consumed: u64,
@@ -3587,7 +3679,7 @@ mod tests {
         header(geometry, history, consumed, parent).with_capture_role(crate::CaptureRole::Endpoint)
     }
 
-    fn scanned(directory: &Path, header: Header, age: u64, row: bool) -> Scanned {
+    pub(super) fn scanned(directory: &Path, header: Header, age: u64, row: bool) -> Scanned {
         let bytes = if row {
             header.length_with_row()
         } else {
@@ -3602,7 +3694,7 @@ mod tests {
         }
     }
 
-    fn pages(range: std::ops::Range<u32>) -> Vec<PageId> {
+    pub(super) fn pages(range: std::ops::Range<u32>) -> Vec<PageId> {
         range.map(PageId).collect()
     }
 
@@ -5847,7 +5939,7 @@ mod tests {
 
     #[test]
     fn windows_split_segments_at_the_window_size_and_carry_the_row_last() {
-        let plans = plan_windows([(5u32, 3usize, false), (0, 0, false), (2, 130, true)]);
+        let plans = plan_windows([(5u32, 3usize, false), (0, 0, false), (2, 130, true)], false);
         let summary: Vec<_> = plans
             .iter()
             .map(|plan| {
@@ -5870,14 +5962,14 @@ mod tests {
                 (2, 3, 130, 2, 131, true),
             ]
         );
-        let row_only = plan_windows([(0, 0, true)]);
+        let row_only = plan_windows([(0, 0, true)], false);
         assert_eq!(row_only.len(), 1);
         assert_eq!((row_only[0].count, row_only[0].row), (0, true));
-        let exact = plan_windows([(0, 64, true)]);
+        let exact = plan_windows([(0, 64, true)], false);
         assert_eq!(exact.len(), 1);
         assert_eq!((exact[0].count, exact[0].row), (64, true));
-        assert!(plan_windows([]).is_empty());
-        assert!(plan_windows([(0, 0, false)]).is_empty());
+        assert!(plan_windows([], false).is_empty());
+        assert!(plan_windows([(0, 0, false)], false).is_empty());
     }
 
     fn stopped_transfers() -> SharedCopier {
@@ -5931,15 +6023,17 @@ mod tests {
         events
     }
 
-    /// Nothing in flight, no disk job owned, and no disk reply awaited.
-    fn settled(staged: &Staged) -> bool {
+    /// Nothing in flight, no disk job owned, no shared segment or window held,
+    /// and no disk reply awaited.
+    pub(super) fn settled(staged: &Staged) -> bool {
         staged.in_flight() == (0, 0)
             && staged.owners.is_empty()
             && staged.resources.disk_outstanding == 0
             && staged.maintenance.is_empty()
+            && staged.device.settled()
     }
 
-    fn corrupt(path: &Path, offset: u64) {
+    pub(super) fn corrupt(path: &Path, offset: u64) {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -6832,7 +6926,7 @@ mod tests {
 
     /// Write the record file of `header` with known pages, their checksums and a
     /// row; returns the pages and the row.
-    fn write_record(directory: &Path, header: &mut Header, seed: u8) -> (Vec<Vec<u8>>, Vec<u8>) {
+    pub(super) fn write_record(directory: &Path, header: &mut Header, seed: u8) -> (Vec<Vec<u8>>, Vec<u8>) {
         let tail = header.tail_pages as usize;
         let pages: Vec<Vec<u8>> = (0..tail)
             .map(|p| {
@@ -8009,5 +8103,494 @@ mod tests {
         assert!(is_packed_content_error(&stored_bad));
         assert!(is_packed_content_error(&orig_bad));
         assert!(is_packed_content_error(&corrupt_pkt));
+    }
+
+    #[test]
+    fn staged_pump_all_prioritizes_inbound_ahead_of_outbound_and_maintenance() {
+        let Some(directory) = test_directory("disk-store", "pump-priority") else {
+            return;
+        };
+        let geometry = geometry();
+        let h_in = history(PAGE_TOKENS);
+        let in_header = header(&geometry, &h_in, PAGE_TOKENS, None);
+        let in_path = directory.join(record::file_name(&in_header.key));
+        let in_tmp = directory.join(record::temporary_name(&in_header.key));
+        let h_out = history(2 * PAGE_TOKENS);
+        let out_header = header(&geometry, &h_out, 2 * PAGE_TOKENS, None);
+        let out_path = directory.join(record::file_name(&out_header.key));
+        let out_tmp = directory.join(record::temporary_name(&out_header.key));
+        let stale_path = directory.join("stale.ckpt");
+        fs::write(&stale_path, vec![0u8; 4096]).unwrap();
+
+        let mut pool = host_pool();
+        let src_pages = page_slabs(&mut pool, in_header.tail_pages as usize, 10);
+        let src_row = row_slab(&mut pool, 20);
+        let out_pages = page_slabs(&mut pool, out_header.tail_pages as usize, 30);
+        let out_row = row_slab(&mut pool, 40);
+        let dst_pages = page_slabs(&mut pool, in_header.tail_pages as usize, 0);
+        let dst_row = row_slab(&mut pool, 0);
+
+        let mut staged = Staged::new(
+            None,
+            stopped_transfers(),
+            DiskThread::start("pump-priority").unwrap(),
+        );
+        staged
+            .write_from(
+                JobId(1),
+                in_header.clone(),
+                in_tmp,
+                in_path.clone(),
+                addresses(&pool, &src_pages),
+                Some(vec![pool.slot_address(src_row)]),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            &transport_events(&mut staged, 1)[..],
+            [TransportEvent::Stored {
+                id: JobId(1),
+                result: Ok(_),
+                ..
+            }]
+        ));
+        assert!(settled(&staged));
+
+        // Saturate the disk queue bookkeeping so queued jobs wait for `pump_all`.
+        staged.resources.disk_outstanding = disk::QUEUE_DEPTH;
+        staged.unlink(JobId(10), stale_path.clone()).unwrap();
+        staged
+            .write_from(
+                JobId(11),
+                out_header.clone(),
+                out_tmp,
+                out_path.clone(),
+                addresses(&pool, &out_pages),
+                Some(vec![pool.slot_address(out_row)]),
+                None,
+            )
+            .unwrap();
+        staged
+            .read_into(
+                JobId(12),
+                in_path.clone(),
+                in_header.clone(),
+                0,
+                addresses(&pool, &dst_pages),
+                Some(vec![pool.slot_address(dst_row)]),
+            )
+            .unwrap();
+        assert_eq!(staged.maintenance.len(), 1);
+        assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
+        assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::Unopened);
+
+        // First three freed slots go to inbound (Open, ReadPages, ReadRow).
+        let mut submitted = 0usize;
+        for expected_inbound in 1..=3 {
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            assert_eq!(staged.host_inbound[&JobId(12)].outstanding, expected_inbound);
+            assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::Opened);
+            assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
+            assert_eq!(staged.maintenance.len(), 1);
+        }
+
+        // Next three freed slots go to outbound (Create, WritePages, WriteRow) before maintenance.
+        for expected_outbound in 1..=3 {
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            assert_eq!(staged.outbound[&JobId(11)].outstanding, expected_outbound);
+            assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Creating);
+            assert_eq!(staged.maintenance.len(), 1);
+        }
+
+        // Once inbound and outbound have no immediately submittable disk jobs, maintenance runs.
+        staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+        staged.pump_all();
+        submitted += 1;
+        assert!(staged.maintenance.is_empty());
+
+        // Restore actual in-flight count and let all three jobs complete cleanly.
+        staged.resources.disk_outstanding = submitted;
+        let events = transport_events(&mut staged, 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Fetched {
+                id: JobId(12),
+                result: Ok(_)
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Stored {
+                id: JobId(11),
+                result: Ok(_),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Unlinked {
+                id: JobId(10),
+                result: Ok(())
+            }
+        )));
+        assert!(settled(&staged));
+        assert!(!stale_path.exists());
+        assert!(out_path.is_file());
+        staged.close().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn sustained_inbound_burst_still_drains_maintenance_and_reclaims_bytes() {
+        let Some(directory) = test_directory("disk-store", "burst-maintenance") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let intake = crate::offload::intake_slots(&layout, 8);
+        let pool = SlabPool::new(layout.page_record_bytes, intake + 64, intake).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry.clone(),
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start("burst-maintenance").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        const PAGES: u32 = 4;
+        let mut ids = Ids::new();
+        let mut histories = Vec::new();
+        let mut keys = Vec::new();
+        for index in 0..4u32 {
+            let mut h = PrefixHistory::new(IDENTITY);
+            h.append(
+                &vec![index + 1; PAGES as usize * PAGE_TOKENS as usize],
+                &[],
+            )
+            .unwrap();
+            let base = index * PAGES;
+            for page in 0..PAGES {
+                gpu.pages.lock().unwrap().insert(
+                    base + page,
+                    vec![(index * 17 + page + 3) as u8; layout.page_record_bytes as usize],
+                );
+            }
+            gpu.rows.lock().unwrap().insert(
+                index,
+                vec![(index * 29 + 7) as u8; layout.row_record_bytes as usize],
+            );
+            let ckpt = checkpoint(
+                &mut ids,
+                &h,
+                PAGES as u64 * PAGE_TOKENS,
+                None,
+                pages(base..base + PAGES),
+                PAGES as usize,
+                StateSlotId(index),
+            );
+            keys.push(ckpt.key);
+            histories.push(h);
+            assert_eq!(store.store(&ckpt).unwrap(), StoreOutcome::Queued);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stored_count = 0usize;
+        while stored_count < 4 {
+            let events = poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { .. })
+            });
+            for event in events {
+                if let StoreEvent::Stored { result, .. } = event {
+                    result.unwrap();
+                    stored_count += 1;
+                }
+            }
+        }
+        let record_bytes = store.record(&keys[0]).unwrap().bytes;
+        let unlinked_paths = [
+            store.record(&keys[0]).unwrap().path.clone(),
+            store.record(&keys[1]).unwrap().path.clone(),
+        ];
+        let close_unlink_path = store.record(&keys[3]).unwrap().path.clone();
+        let limit = 4 * record_bytes;
+        let budget = super::super::input::DiskBudget::new(limit, limit);
+        store.set_limit(limit);
+        store.share_budget(budget.clone());
+        assert_eq!(store.free_retention_bytes(), 0);
+        assert!(!budget.reserve_checkpoint(1));
+
+        // Hold the disk queue full while queueing two unlinks and continuous inbound fetches
+        // so every `pump_all` pass sees ready inbound work competing for one freed slot.
+        store.transport.staged_mut().unwrap().resources.disk_outstanding = disk::QUEUE_DEPTH;
+        for &victim in &keys[..2] {
+            for node in store.index.remove(&victim, |_| false).unwrap() {
+                store.unlink(node).unwrap();
+            }
+        }
+        assert_eq!(store.pending_bytes(), 2 * record_bytes);
+        assert_eq!(store.free_retention_bytes(), 2 * record_bytes);
+        // Pending unlinks stay charged against the shared retention budget until completion.
+        assert!(!store.make_room(1).unwrap());
+        assert!(!budget.reserve_checkpoint(1));
+        assert_eq!(store.transport.staged().unwrap().maintenance.len(), 2);
+
+        let mut submitted = 0usize;
+        let mut next_ticket_page = 100u32;
+        let mut next_slot = 10u32;
+        let enqueue_burst_fetches =
+            |store: &mut DiskStore, next_page: &mut u32, next_slot: &mut u32| {
+                while store.stats().inbound_in_flight < 4 {
+                    let target = if store.stats().inbound_in_flight % 2 == 0 {
+                        2
+                    } else {
+                        3
+                    };
+                    if store.inbound.values().any(|inb| inb.key == keys[target]) {
+                        break;
+                    }
+                    let hit = store.lookup(&histories[target], 0, u64::MAX).unwrap();
+                    let p = *next_page;
+                    *next_page += PAGES;
+                    let s = *next_slot;
+                    *next_slot += 1;
+                    store
+                        .fetch(
+                            hit,
+                            InboundTicket {
+                                key: keys[target],
+                                pages: pages(p..p + PAGES),
+                                slot: StateSlotId(s),
+                            },
+                        )
+                        .unwrap();
+                }
+            };
+        enqueue_burst_fetches(&mut store, &mut next_ticket_page, &mut next_slot);
+
+        // Add host-buffer reads so inbound has more than `2 * MAINTENANCE_DEFER_LIMIT`
+        // ready disk submissions waiting in `staged.host_inbound`.
+        let mut host = host_pool();
+        let keep_header = store.record(&keys[2]).unwrap().header.clone();
+        let keep_path = store.record(&keys[2]).unwrap().path.clone();
+        for extra in 0..8u64 {
+            let dst_pages = page_slabs(&mut host, PAGES as usize, 0);
+            let dst_row = row_slab(&mut host, 0);
+            store
+                .transport
+                .staged_mut()
+                .unwrap()
+                .read_into(
+                    JobId(500 + extra),
+                    keep_path.clone(),
+                    keep_header.clone(),
+                    0,
+                    addresses(&host, &dst_pages),
+                    Some(vec![host.slot_address(dst_row)]),
+                )
+                .unwrap();
+        }
+
+        for pass in 1..=(MAINTENANCE_DEFER_LIMIT + 1) {
+            let staged = store.transport.staged_mut().unwrap();
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            if pass <= MAINTENANCE_DEFER_LIMIT {
+                assert_eq!(staged.maintenance.len(), 2, "early drain on pass {pass}");
+            } else {
+                assert_eq!(staged.maintenance.len(), 1);
+            }
+        }
+        for pass in 1..=(MAINTENANCE_DEFER_LIMIT + 1) {
+            let staged = store.transport.staged_mut().unwrap();
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            if pass <= MAINTENANCE_DEFER_LIMIT {
+                assert_eq!(staged.maintenance.len(), 1, "early drain on pass {pass}");
+            } else {
+                assert!(staged.maintenance.is_empty());
+            }
+        }
+
+        // Release real outstanding accounting and keep restores active while completions reclaim budget.
+        store.transport.staged_mut().unwrap().resources.disk_outstanding = submitted;
+        while store.pending_bytes() > 0 || store.stats().inbound_in_flight > 0 {
+            assert!(Instant::now() < deadline, "burst maintenance reclamation stalled");
+            let mut events = Vec::new();
+            store.poll(&mut events).unwrap();
+            if store.pending_bytes() > 0 {
+                enqueue_burst_fetches(&mut store, &mut next_ticket_page, &mut next_slot);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while !settled(store.transport.staged().unwrap()) {
+            assert!(Instant::now() < deadline, "staged host reads stalled");
+            let mut ignored = Vec::new();
+            store.transport.poll(&mut ignored).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(store.pending_bytes(), 0);
+        assert_eq!(store.free_retention_bytes(), 2 * record_bytes);
+        assert!(store.make_room(2 * record_bytes).unwrap());
+        assert!(budget.reserve_checkpoint(record_bytes));
+        for path in &unlinked_paths {
+            assert!(!path.exists(), "{} still exists after unlink", path.display());
+        }
+
+        // Verify `store.close()` drains queued maintenance alongside an active restore.
+        let hit = store.lookup(&histories[2], 0, u64::MAX).unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: keys[2],
+                    pages: pages(next_ticket_page..next_ticket_page + PAGES),
+                    slot: StateSlotId(next_slot),
+                },
+            )
+            .unwrap();
+        for node in store.index.remove(&keys[3], |_| false).unwrap() {
+            store.unlink(node).unwrap();
+        }
+        assert_eq!(store.transport.staged().unwrap().maintenance.len(), 1);
+        store.close().unwrap();
+        assert!(!close_unlink_path.exists());
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn integrated_two_window_intake_serializes_concurrent_unique_prefix_restores() {
+        let Some(directory) = test_directory("disk-store", "two-window-burst") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let bounded_slots = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(layout.page_record_bytes, bounded_slots, bounded_slots).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start("two-window-burst").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        // Each prefix spans two windows (`WINDOW_PAGES + 8`), so four concurrent restores
+        // require eight windows and serialize through `intake_slots(&layout, 1)`.
+        const PREFIXES: usize = 4;
+        const PAGES: usize = WINDOW_PAGES + 8;
+        let page_fill = |prefix: usize, page: u32| ((prefix as u32 * 31 + page * 7 + 5) % 251) as u8;
+        let row_fill = |prefix: usize| (prefix as u8).wrapping_mul(37).wrapping_add(9);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+        let mut entries = Vec::with_capacity(PREFIXES);
+
+        for prefix in 0..PREFIXES {
+            let mut h = PrefixHistory::new(IDENTITY);
+            h.append(&vec![(prefix + 11) as u32; PAGES * PAGE_TOKENS as usize], &[])
+                .unwrap();
+            let base = (prefix * PAGES) as u32;
+            for page in 0..PAGES as u32 {
+                gpu.pages.lock().unwrap().insert(
+                    base + page,
+                    vec![page_fill(prefix, page); layout.page_record_bytes as usize],
+                );
+            }
+            gpu.rows.lock().unwrap().insert(
+                prefix as u32,
+                vec![row_fill(prefix); layout.row_record_bytes as usize],
+            );
+            let ckpt = checkpoint(
+                &mut ids,
+                &h,
+                PAGES as u64 * PAGE_TOKENS,
+                None,
+                pages(base..base + PAGES as u32),
+                PAGES,
+                StateSlotId(prefix as u32),
+            );
+            assert_eq!(store.store(&ckpt).unwrap(), StoreOutcome::Queued);
+            assert!(matches!(
+                &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+                [StoreEvent::Stored { result: Ok(_), .. }]
+            ));
+            entries.push((h, ckpt.key));
+        }
+
+        for (prefix, (h, key)) in entries.iter().enumerate() {
+            let hit = store.lookup(h, 0, u64::MAX).unwrap();
+            let dst_base = 1000 + (prefix * PAGES) as u32;
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: *key,
+                        pages: pages(dst_base..dst_base + PAGES as u32),
+                        slot: StateSlotId(100 + prefix as u32),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.stats().inbound_in_flight, PREFIXES);
+
+        let mut completed = 0usize;
+        while completed < PREFIXES {
+            for event in poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Fetched { .. })
+            }) {
+                if let StoreEvent::Fetched { result, .. } = event {
+                    result.unwrap();
+                    completed += 1;
+                }
+            }
+        }
+        assert_eq!(store.stats().fetch_failed, 0);
+        assert_eq!(
+            store.transport.staged().unwrap().pool().unwrap().free_slots(),
+            bounded_slots
+        );
+
+        let (gpu_pages, gpu_rows) = (gpu.pages.lock().unwrap(), gpu.rows.lock().unwrap());
+        for prefix in 0..PREFIXES {
+            let dst_base = 1000 + (prefix * PAGES) as u32;
+            for page in 0..PAGES as u32 {
+                assert_eq!(
+                    gpu_pages[&(dst_base + page)],
+                    vec![page_fill(prefix, page); layout.page_record_bytes as usize]
+                );
+            }
+            assert_eq!(
+                gpu_rows[&(100 + prefix as u32)],
+                vec![row_fill(prefix); layout.row_record_bytes as usize]
+            );
+        }
+        drop((gpu_pages, gpu_rows));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

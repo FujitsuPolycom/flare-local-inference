@@ -82,9 +82,31 @@ def check_export(tmp_path):
                 recorder=images.native, owners=(bundle, storage))
             package.write(path, bundle.graphs, execution=manifest, sources=True)
             index, _ = read_sources(path)
-            assert index.ranks[0].graphs[0].flags == 1
-            assert index.ranks[0].graphs[0].node_count > 0
-            assert {value.name for value in index.ranks[0].graphs} == {"decode", "tune"}
+            flags_by_name = {value.name: value.flags for value in index.ranks[0].graphs}
+            assert flags_by_name == {"decode": 9, "tune": 1}
+            assert all(value.node_count > 0 for value in index.ranks[0].graphs)
             graph.reset()
             graph.reset()
             tuner.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
+def test_exported_node_priority_core_loads_and_replays_in_helios(tmp_path):
+    from ignition.preparation.module_images import cupti_library
+
+    root = Path(__file__).resolve().parents[2]
+    fixture_env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, [str(root), str(root / "helios/tests"), os.environ.get("PYTHONPATH")]))}
+    subprocess.run([
+        sys.executable, str(root / "helios/tests/node_priority_core_fixture.py"), str(tmp_path),
+    ], check=True, cwd=root, timeout=120, env=fixture_env)
+    subprocess.run([
+        "cargo", "test", "--locked", "--release", "--manifest-path", str(root / "helios/Cargo.toml"),
+        "--no-default-features", "--features", "runtime-core", "--lib",
+        "exported_node_priority_core_instantiates_and_replays_in_helios", "--", "--ignored",
+    ], check=True, cwd=root, timeout=180,
+        env={
+            **os.environ,
+            "FLARE_NODE_PRIORITY_TEST_CORE": str(tmp_path),
+            "FLARE_NODE_PRIORITY_CUPTI_PATH": str(cupti_library()),
+        })

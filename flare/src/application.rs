@@ -149,6 +149,10 @@ impl ModelStore {
         self.root.path()
     }
 
+    pub(crate) fn hub_origin(&self, entry: &Entry) -> Result<Option<crate::hub::HubOrigin>> {
+        crate::hub::entry_origin(&self.root, entry)
+    }
+
     /// Report each manifest independently; an unreadable entry does not hide its neighbors.
     pub fn inventory(&self) -> Result<Vec<LibraryEntry>> {
         let mut entries = Vec::new();

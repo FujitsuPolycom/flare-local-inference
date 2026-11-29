@@ -3425,20 +3425,21 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     assert!(s.request(handle).unwrap().deferred_prefill);
 
     // Once Snapshot timing drops within the checkpoint budget, chunk 1 cuts at message boundary
-    // 768 (256 tokens, outside the terminal catalog), so both remaining chunks run regular
-    // Prefill(256) with deferred_prefill still set.
+    // 768 (256 tokens). Because deferred_prefill is set, it must run TerminalPrefill(512) to
+    // rebuild complete continuation state before capturing the message checkpoint.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
 
     let second = s.plan().unwrap();
     assert_eq!(
         (second.kind, second.token_capacity, second.lanes[0].tokens),
-        (GraphKind::Prefill, 256, 256)
+        (GraphKind::TerminalPrefill, 512, 256)
     );
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&second, fence).unwrap();
     complete(&mut s, &second, fence, 0, false);
     // Mid-request message boundary capture resumes Prefill and must not stamp terminal_since_ns.
     let request = s.request(handle).unwrap();
+    assert!(!request.deferred_prefill);
     assert_eq!(request.phase, RequestPhase::Snapshot);
     assert_eq!(request.boundary_capture.unwrap().resume, RequestPhase::Prefill);
     assert_eq!(request.accounting.terminal_since_ns, None);
@@ -3448,10 +3449,10 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&msg_snap, fence).unwrap();
     complete(&mut s, &msg_snap, fence, 0, false);
-    assert!(s.request(handle).unwrap().deferred_prefill);
+    assert!(!s.request(handle).unwrap().deferred_prefill);
 
-    // Final prefill finishes max_new_tokens=1 while deferred_prefill is still set, so phase
-    // derivation yields Finishing while the armed prompt capture transitions into Snapshot.
+    // Final prefill finishes max_new_tokens=1 with deferred_prefill cleared, so the armed prompt
+    // capture transitions into a retiring Snapshot capture and stamps terminal_since_ns.
     let third = s.plan().unwrap();
     assert_eq!(
         (third.kind, third.token_capacity, third.lanes[0].tokens),
@@ -3467,7 +3468,7 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     assert_eq!(request.phase, RequestPhase::Snapshot);
     assert_eq!(
         request.boundary_capture.unwrap().resume,
-        RequestPhase::Finishing
+        RequestPhase::Snapshot
     );
 
     s.advance_to(since + 5 * MS).unwrap();
@@ -4759,6 +4760,81 @@ fn deferred_prefill_finish_early_skips_incomplete_terminal_snapshot() {
     let request = s.request(second).unwrap();
     assert_eq!(request.phase, RequestPhase::Snapshot);
     assert!(request.terminal_snapshot.is_some());
+}
+
+#[test]
+fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode() {
+    // Only capacity 512 has a TerminalPrefill graph (window = 256).
+    let mut s = engine_with_terminal_prefill(&[512]);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
+    let handle = s
+        .admit(RequestSpec {
+            prompt: vec![5; 1024],
+            message_boundaries: vec![768, 1024],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    initialize(&mut s, handle);
+
+    // Chunk 0 (0..512) skips the expensive 768 cut and runs non-terminal Prefill(512).
+    let first = s.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.token_capacity, first.lanes[0].tokens),
+        (GraphKind::Prefill, 512, 512)
+    );
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence).unwrap();
+    complete(&mut s, &first, fence, 0, false);
+    assert!(s.request(handle).unwrap().deferred_prefill);
+    assert!(s.allocate_terminal_capture(handle).unwrap().is_none());
+
+    // Make Prefill(256) stale + refresh-ready while keeping Snapshot fresh and cheap so 768
+    // becomes a cut (256 remaining, outside the terminal catalog [512]) and RefreshStart would
+    // pick Prefill(256) if deferred_prefill were ignored.
+    s.advance_to(s.now_ns + 60_000 * MS).unwrap();
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+    s.refresh.credit_ns = (100 * MS) as f64;
+
+    let second = s.plan().unwrap();
+    assert_eq!(
+        (second.kind, second.token_capacity, second.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 512, 256),
+        "deferred_prefill must force TerminalPrefill even for a 256-token cut and stale Prefill(256)"
+    );
+    assert!(!matches!(second.origin, PlanOrigin::RefreshStart(_)));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&second, fence).unwrap();
+    // Completing TerminalPrefill clears deferred_prefill before the message Snapshot runs.
+    complete(&mut s, &second, fence, 0, false);
+    assert!(!s.request(handle).unwrap().deferred_prefill);
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&snap, fence).unwrap();
+    complete(&mut s, &snap, fence, 0, false);
+
+    // The remaining 256 tokens now run with deferred_prefill cleared (so RefreshStart may select
+    // a smaller Prefill capacity) and enter Decode without deferred_prefill stuck true.
+    while s.request(handle).unwrap().phase != RequestPhase::Decode {
+        let step = s.plan().unwrap();
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&step, fence).unwrap();
+        let emitted = usize::from(
+            step.kind.is_prefill()
+                && step.lanes[0].start_position + step.lanes[0].tokens as u64 == 1024,
+        );
+        complete_timed(&mut s, &step, fence, emitted, false, gpu_time(MS));
+    }
+    let request = s.request(handle).unwrap();
+    assert_eq!(request.phase, RequestPhase::Decode);
+    assert!(!request.deferred_prefill);
 }
 
 #[test]

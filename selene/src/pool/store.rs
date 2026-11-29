@@ -450,6 +450,14 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             .into_iter()
             .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
+        let estimated_seconds = self.rates.part_seconds(plan.part.level, bytes);
+        if self.rates.is_degraded(plan.part.level)
+            && let Some(local_hit) = local.as_ref()
+            && local_hit.consumed_tokens == plan.endpoint().consumed_tokens
+            && local_hit.estimated_seconds < estimated_seconds
+        {
+            return local;
+        }
         let hit = HostHit {
             key: plan.endpoint(),
             consumed_tokens: plan.endpoint().consumed_tokens,
@@ -457,7 +465,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             pages: plan.pages(),
             bytes,
             tier: Tier::Dram,
-            estimated_seconds: self.rates.part_seconds(plan.part.level, bytes),
+            estimated_seconds,
             chain: Match {
                 key: plan.endpoint(),
                 consumed_tokens: plan.endpoint().consumed_tokens,
@@ -486,6 +494,9 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
+        if self.restores.contains_key(&hit.key) {
+            return Err(Error::new("a restore for this prefix key is already in flight"));
+        }
         let Some(planned) = self.plans.remove(&(hit.key, hit.resident_tokens)) else {
             return self.fetch_local(hit, ticket);
         };
@@ -496,7 +507,6 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         let level = planned.plan.part.level;
         let bytes = hit.bytes;
         let started = Instant::now();
-        self.rates.started(level);
         let tier = planned.candidate.tier;
         let id = self.pool.fetch(PoolFetch {
             id: 0,
@@ -508,6 +518,9 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 slot: Some(ticket.slot),
             },
         })?;
+        if !ticket.pages.is_empty() {
+            self.rates.started(level);
+        }
         self.restores.insert(
             hit.key,
             Restore {

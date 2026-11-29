@@ -61,7 +61,7 @@ pub(crate) struct Staging {
     /// Registrations by local data socket address. Declared first so staging is
     /// unregistered before the region is unmapped.
     rdma: Mutex<HashMap<IpAddr, Option<Arc<rdma::Device>>>>,
-    region: Region,
+    region: Arc<Region>,
     slot_bytes: u64,
     free: Mutex<Vec<u32>>,
     permits: Semaphore,
@@ -71,7 +71,10 @@ pub(crate) struct Staging {
 impl Staging {
     /// The bytes `Staging::new(.., slots, slot_bytes)` maps.
     pub(crate) fn planned_bytes(slots: u32, slot_bytes: u64) -> u64 {
-        slot_bytes.div_ceil(ALIGN) * ALIGN * u64::from(slots)
+        slot_bytes
+            .checked_next_multiple_of(ALIGN)
+            .and_then(|aligned| aligned.checked_mul(u64::from(slots)))
+            .unwrap_or(u64::MAX)
     }
 
     /// `slots` windows of up to `slot_bytes` each, mapped and registered with
@@ -82,14 +85,18 @@ impl Staging {
         slots: u32,
         slot_bytes: u64,
     ) -> Result<Self> {
-        let slot_bytes = slot_bytes.div_ceil(ALIGN) * ALIGN;
-        let total = usize::try_from(slot_bytes * u64::from(slots))
-            .map_err(|_| Error::new("the data channel's staging is too large"))?;
+        let slot_bytes = slot_bytes
+            .checked_next_multiple_of(ALIGN)
+            .ok_or_else(|| Error::new("the data channel's slot size overflows"))?;
+        let total = slot_bytes
+            .checked_mul(u64::from(slots))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| Error::new("the data channel's staging is too large"))?;
         let mut region = Region::anonymous(total)?;
         region.register(registrar, context)?;
         Ok(Self {
             rdma: Mutex::new(HashMap::new()),
-            region,
+            region: Arc::new(region),
             slot_bytes,
             free: Mutex::new((0..slots).rev().collect()),
             permits: Semaphore::new(slots as usize),
@@ -111,11 +118,7 @@ impl Staging {
             .unwrap()
             .entry(local_address)
             .or_insert_with(|| {
-                // SAFETY: the region stays mapped at this address for as long as `self`
-                // lives, and the device is dropped first (field order).
-                match unsafe {
-                    rdma::Device::open(self.region.base() as *mut u8, self.region.len(), local_address)
-                } {
+                match rdma::Device::open(self.region.clone(), local_address) {
                     Ok(device) => Some(device),
                     Err(error) => {
                         eprintln!(
@@ -159,7 +162,10 @@ impl Staging {
     /// Give a slot back. The caller guarantees nothing reads or writes it.
     pub(crate) fn release(&self, slot: u32) {
         debug_assert!(slot < self.slots);
-        self.free.lock().unwrap().push(slot);
+        let mut free = self.free.lock().unwrap();
+        debug_assert!(!free.contains(&slot), "staging slot {slot} released twice");
+        free.push(slot);
+        drop(free);
         self.permits.add_permits(1);
     }
 

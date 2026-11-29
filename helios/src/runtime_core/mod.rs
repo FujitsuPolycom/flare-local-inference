@@ -24,6 +24,8 @@ mod host;
 mod limits;
 mod metadata;
 #[cfg(test)]
+mod node_priority_tests;
+#[cfg(test)]
 mod programmatic_edge_tests;
 pub use metadata::{unverified_metadata, unverified_metadata_selected};
 mod memory;
@@ -42,6 +44,9 @@ pub use preparation::{
 };
 pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> crate::Result<()> {
     protobuf::sampling_defaults(value.clone()).map(|_| ())
+}
+pub fn validate_core_parameters(value: &wire::ModelContract) -> crate::Result<()> {
+    protobuf::validate_core_parameters(value)
 }
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
@@ -1377,10 +1382,6 @@ impl NativeResources {
         self.cache.as_ref()
     }
 
-    pub(super) fn context_handle(&self) -> (usize, i32) {
-        (self.context as usize, self.device)
-    }
-
     pub(super) fn execution_context(&self) -> Handle {
         self.green_partition
             .as_ref()
@@ -1580,21 +1581,15 @@ impl NativeResources {
                 (self.driver.unmap)(address, bytes);
             }
             self.persistent_worker = None;
-            let mut previous_destroyed = false;
-            if let Some(mut partition) = self.green_partition.take() {
-                if previous == partition.worker_context || previous == partition.compute_context {
-                    previous_destroyed = true;
-                }
-                partition.destroy_green_contexts(&self.driver);
-            }
-            if had_previous && previous != self.context && !previous_destroyed {
+            if had_previous && previous != self.context {
                 (self.driver.context_set)(previous);
             }
             true
         }
     }
 
-    /// Phase 2 of teardown: release VA reservations and destroy or release this rank's CUDA context.
+    /// Phase 2 of teardown: destroy green contexts, release VA reservations, and destroy or
+    /// release this rank's CUDA context.
     pub(super) fn release_reservations_and_context(&mut self) {
         if self.context.is_null() {
             return;
@@ -1607,18 +1602,25 @@ impl NativeResources {
                 std::mem::forget(self.driver.clone());
                 return;
             }
+            let mut previous_destroyed = false;
+            if let Some(mut partition) = self.green_partition.take() {
+                if previous == partition.worker_context || previous == partition.compute_context {
+                    previous_destroyed = true;
+                }
+                partition.destroy_green_contexts(&self.driver);
+            }
             for (address, size) in self.reservations.drain(..).rev() {
                 (self.driver.release_address)(address, size);
             }
             if self.primary_context {
-                if !had_previous || previous == context {
+                if !had_previous || previous == context || previous_destroyed {
                     let _ = (self.driver.context_set)(null_mut());
                 }
                 (self.driver.primary_ctx_release)(self.device);
             } else {
                 (self.driver.context_destroy)(context);
             }
-            if had_previous && previous != context {
+            if had_previous && previous != context && !previous_destroyed {
                 (self.driver.context_set)(previous);
             }
         }

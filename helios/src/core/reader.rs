@@ -9,14 +9,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use prost::Message;
 
 use super::{
+    PayloadId,
     container::{self, Container, Slice},
     invalid,
-    protection::VerifiedCore,
+    protection::{BodyStore, VerifiedCore},
     schema::{self, Catalog, wire},
 };
 use crate::Result;
@@ -25,6 +27,31 @@ use ring::digest;
 pub const MANIFEST: &str = "flare.manifest";
 pub const LOCATIONS: &str = "flare.locations";
 pub const DERIVATIONS: &str = "flare.derivations";
+/// Prefix for external zstd-compressed signed metadata body tensors in the primary container.
+pub const EXTERNAL_BODY_PREFIX: &str = "flare.body.";
+
+/// Deterministic primary tensor name for one SHA-256-referenced external metadata body.
+pub fn external_body_tensor(sha256: &[u8; 32]) -> String {
+    format!("{EXTERNAL_BODY_PREFIX}{}", PayloadId::from_bytes(*sha256))
+}
+
+impl BodyStore for Container {
+    fn read_body(&self, sha256: &[u8; 32], stored_nbytes: u64) -> Result<Vec<u8>> {
+        if stored_nbytes == 0 || stored_nbytes > schema::MAX_BODY as u64 {
+            return Err(invalid("external metadata body length exceeds its limit"));
+        }
+        let name = external_body_tensor(sha256);
+        let slice = self.tensor(&name)?;
+        if slice.len() != stored_nbytes {
+            return Err(invalid(
+                "external metadata body tensor length differs from its declaration",
+            ));
+        }
+        let mut bytes = vec![0u8; stored_nbytes as usize];
+        slice.read_at(0, &mut bytes)?;
+        Ok(bytes)
+    }
+}
 
 /// Primary metadata is untrusted until its envelope has been authenticated.
 pub struct Metadata {
@@ -32,7 +59,7 @@ pub struct Metadata {
     pub envelope: Vec<u8>,
     pub locations: wire::LocationSet,
     pub derivations: Option<wire::DerivationSet>,
-    primary: Container,
+    primary: Arc<Container>,
 }
 
 /// The declared `__metadata__.format` of a safetensors header, read leniently within the largest
@@ -79,7 +106,7 @@ impl Metadata {
         } else {
             path.to_owned()
         };
-        let primary = Container::open(&path)?;
+        let primary = Arc::new(Container::open(&path)?);
         if primary.format() != container::PAYLOAD_FORMAT {
             return Err(invalid("expected a payload-format model core"));
         }
@@ -109,6 +136,11 @@ impl Metadata {
 
     pub fn primary(&self) -> &Container {
         &self.primary
+    }
+
+    /// Pinned reader for external signed metadata body tensors stored in this primary container.
+    pub fn body_store(&self) -> Arc<dyn BodyStore> {
+        Arc::clone(&self.primary) as Arc<dyn BodyStore>
     }
 
     /// Open only the requested payloads, checking lengths against authenticated descriptors.

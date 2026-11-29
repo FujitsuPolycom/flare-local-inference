@@ -129,53 +129,83 @@ fn unverified_payload(
     use prost::Message as _;
     let metadata = crate::core::reader::Metadata::open(path)?;
     let envelope = crate::core::protection::envelope(&metadata.envelope)?;
+    let body_store = metadata.body_store();
     let core =
         crate::core::schema::wire::CoreBody::decode(envelope.core_body.as_slice())
             .map_err(|e| invalid(format!("invalid core body: {e}")))?;
-    let mut deployments = Vec::new();
+    let mut deployments = Vec::with_capacity(envelope.deployments.len());
     for signed in &envelope.deployments {
-        deployments.push(
-            crate::core::schema::wire::DeploymentBody::decode(signed.body.as_slice())
+        let raw = crate::core::protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
+        deployments.push((
+            signed.index,
+            crate::core::schema::wire::DeploymentBody::decode(raw.as_ref())
                 .map_err(|e| invalid(format!("invalid deployment body: {e}")))?,
-        );
+        ));
     }
-    let mut rank_bodies = Vec::new();
-    for signed in &envelope.ranks {
+    let all_rank_count = envelope.ranks.len();
+    let mut selected_deployment_index: Option<u32> = None;
+    let deployments: Vec<crate::core::schema::wire::DeploymentBody> =
+        if let Some(tensor_parallel) = tensor_parallel {
+            let matching: Vec<usize> = deployments
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, body))| body.tensor_parallel == tensor_parallel)
+                .map(|(index, _)| index)
+                .collect();
+            let available: Vec<u32> = deployments
+                .iter()
+                .map(|(_, body)| body.tensor_parallel)
+                .collect();
+            match matching.as_slice() {
+                [index] => {
+                    let (dep_index, selected) = deployments.remove(*index);
+                    selected_deployment_index = Some(dep_index);
+                    vec![selected]
+                }
+                [] => {
+                    return Err(invalid(format!(
+                        "core has no deployment with tensor-parallel size {tensor_parallel}; available: {available:?}"
+                    )));
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "core has several deployments with tensor-parallel size {tensor_parallel}; inspect the catalog"
+                    )));
+                }
+            }
+        } else {
+            deployments.into_iter().map(|(_, body)| body).collect()
+        };
+
+    // Enforce the aggregate decoded rank-metadata budget before decompressing
+    // any external rank body.
+    let candidate_ranks: Vec<&crate::core::schema::wire::SignedRank> = envelope
+        .ranks
+        .iter()
+        .filter(|signed| {
+            selected_deployment_index.is_none_or(|dep| signed.deployment == dep)
+        })
+        .collect();
+    let mut declared_rank_nbytes = 0u64;
+    for signed in &candidate_ranks {
+        let rank_nbytes = match &signed.external_body {
+            Some(ext) => ext.decoded_nbytes,
+            None => signed.body.len() as u64,
+        };
+        declared_rank_nbytes = declared_rank_nbytes
+            .checked_add(rank_nbytes)
+            .ok_or_else(|| invalid("rank metadata length overflow"))?;
+        if declared_rank_nbytes > crate::core::schema::MAX_SELECTED_RANK_METADATA {
+            return Err(invalid("unverified rank metadata exceeds its limit"));
+        }
+    }
+    let mut rank_bodies = Vec::with_capacity(candidate_ranks.len());
+    for signed in candidate_ranks {
+        let raw = crate::core::protection::read_rank_body(signed, Some(body_store.as_ref()))?;
         rank_bodies.push(
-            crate::core::schema::wire::RankBody::decode(signed.body.as_slice())
+            crate::core::schema::wire::RankBody::decode(raw.as_ref())
                 .map_err(|e| invalid(format!("invalid rank body: {e}")))?,
         );
-    }
-    let all_rank_count = rank_bodies.len();
-    if let Some(tensor_parallel) = tensor_parallel {
-        let matching: Vec<usize> = deployments
-            .iter()
-            .enumerate()
-            .filter(|(_, body)| body.tensor_parallel == tensor_parallel)
-            .map(|(index, _)| index)
-            .collect();
-        let available: Vec<u32> = deployments
-            .iter()
-            .map(|body| body.tensor_parallel)
-            .collect();
-        match matching.as_slice() {
-            [index] => {
-                let selected_id = deployments[*index].deployment_id.clone();
-                let selected = deployments.remove(*index);
-                deployments = vec![selected];
-                rank_bodies.retain(|body| body.deployment_id == selected_id);
-            }
-            [] => {
-                return Err(invalid(format!(
-                    "core has no deployment with tensor-parallel size {tensor_parallel}; available: {available:?}"
-                )));
-            }
-            _ => {
-                return Err(invalid(format!(
-                    "core has several deployments with tensor-parallel size {tensor_parallel}; inspect the catalog"
-                )));
-            }
-        }
     }
 
     let selected_ranks: Vec<usize> = match rank {

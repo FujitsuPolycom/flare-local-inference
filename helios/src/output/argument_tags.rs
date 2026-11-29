@@ -48,10 +48,13 @@ impl ArgumentTags {
         if eos && rest.trim().is_empty() {
             return Err("incomplete GLM tool call".into());
         }
-        let properties = function
-            .and_then(|function| function.get("parameters"))
+        let parameters = function.and_then(|function| function.get("parameters"));
+        let properties = parameters
             .and_then(|parameters| parameters.get("properties"))
             .and_then(Value::as_object);
+        let additional_properties = parameters
+            .and_then(|parameters| parameters.get("additionalProperties"))
+            .filter(|v| v.is_object() || v.as_bool() == Some(true));
         let mut arguments = RawArguments::new();
         while !rest.trim().is_empty() {
             let key = rest
@@ -68,7 +71,9 @@ impl ArgumentTags {
                 .trim_start()
                 .strip_prefix("<arg_value>")
                 .ok_or("GLM argument requires a value tag")?;
-            let schema = properties.and_then(|p| p.get(key));
+            let schema = properties
+                .and_then(|p| p.get(key))
+                .or(additional_properties);
             let Ok(container) =
                 super::tagged::container_parameter(value, schema.filter(|_| strict))
             else {
@@ -672,5 +677,71 @@ mod tests {
             }
         }
         assert!(saw_true && saw_false && saw_none);
+    }
+
+    #[test]
+    fn unconstrained_and_union_schemas_preserve_json_values() {
+        let tools = [json!({
+            "type": "function",
+            "function": {
+                "name": "apply_filters",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": {"type": "string"},
+                                    "value": {}
+                                }
+                            }
+                        },
+                        "any_val": {},
+                        "described": {"description": "Any value"},
+                        "str_or_any": {"anyOf": [{"type": "string"}, {}]},
+                        "str_or_arr": {"anyOf": [{"type": "string"}, {"type": "array"}]},
+                        "type_list": {"type": ["string", "array"]},
+                        "all_str": {"allOf": [{"description": "text"}, {"type": "string"}]},
+                        "str_enum": {"enum": ["1", "2"]},
+                        "str_const": {"const": "1"},
+                        "plain": {}
+                    },
+                    "additionalProperties": true
+                }
+            }
+        })];
+        let body = concat!(
+            "apply_filters",
+            "<arg_key>filters</arg_key><arg_value>[{\"column\":\"name\",\"value\":[\"user_input\"]}]</arg_value>",
+            "<arg_key>any_val</arg_key><arg_value>[\"user_input\"]</arg_value>",
+            "<arg_key>described</arg_key><arg_value>{\"k\":1}</arg_value>",
+            "<arg_key>str_or_any</arg_key><arg_value>[1,2]</arg_value>",
+            "<arg_key>str_or_arr</arg_key><arg_value>[\"a\"]</arg_value>",
+            "<arg_key>type_list</arg_key><arg_value>[\"b\"]</arg_value>",
+            "<arg_key>all_str</arg_key><arg_value>[1,2]</arg_value>",
+            "<arg_key>str_enum</arg_key><arg_value>1</arg_value>",
+            "<arg_key>str_const</arg_key><arg_value>1</arg_value>",
+            "<arg_key>plain</arg_key><arg_value>plain text</arg_value>",
+            "<arg_key>extra</arg_key><arg_value>[\"from_additional\"]</arg_value>"
+        );
+        let calls = ArgumentTags::parse(body, &tools).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+            json!({
+                "filters": [{"column": "name", "value": ["user_input"]}],
+                "any_val": ["user_input"],
+                "described": {"k": 1},
+                "str_or_any": [1, 2],
+                "str_or_arr": ["a"],
+                "type_list": ["b"],
+                "all_str": "[1,2]",
+                "str_enum": "1",
+                "str_const": "1",
+                "plain": "plain text",
+                "extra": ["from_additional"]
+            })
+        );
     }
 }

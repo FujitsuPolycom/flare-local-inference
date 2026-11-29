@@ -26,8 +26,10 @@ python3 verification/helios-lifecycle/check.py --tlc-jar /path/to/tla2tools.jar
 
 Use `--java /path/to/java` when Java is outside `PATH`. Use
 `--target-dir /path/to/build-directory` to isolate Cargo outputs from another
-worktree. Tool failure, a timeout, a Rust assertion, or a TLC violation fails the
-command. Temporary TLA modules and test inputs are removed on exit.
+worktree. Use `--jobs N` (`-j N`) to bound parallel TLC and Rust test workers
+(defaults to `min(os.cpu_count(), 32)`). Tool failure, a timeout, a Rust
+assertion, or a TLC violation fails the command. Temporary TLA modules and test
+inputs are removed on exit.
 
 In an idle worktree, add `--mutations` to check deliberate Rust faults in
 retirement fencing, generation validation, unconfirmed drain, rank readiness,
@@ -74,9 +76,13 @@ selected request, submission, retirement, resource, and statistics fields.
 This is bounded conformance testing, not exhaustive Rust-state exploration.
 
 Each operation emits its before state, action, and after state. The runner writes
-these observed edges into a temporary TLA module. TLC checks every edge with
-`AllowedEdge`, which uses the same transition definitions as `Next` in the
-exhaustive model. Model and Rust state are connected through a 14-integer
+these observed edges into a temporary `Observed.tla` module whose `Observed.cfg`
+retains every `INVARIANT` from `<module>.cfg` alongside `INVARIANT Corresponds`.
+TLC steps `state` across each observed `before` and `after` projection and checks
+every edge with `AllowedEdge`, which checks exact projection round-trip,
+`ObservedSafe` (type and safety invariants) on both endpoints, and the same
+transition definitions as `Next` in the exhaustive model. Model and Rust state
+are connected through a 14-integer
 projection containing submitted/completed fences, slot phases, generations,
 last-use fences, queue fences, participant masks, and feedback barriers.
 Queued generations are checked directly against the real submission lanes in
@@ -171,11 +177,12 @@ multi-thread runs of the production `coordinate_step` orchestrator (including a
 blocking cross-rank collective barrier across all 18 model actions) and the
 complete reachable state graph of the `DispatchRing` atomics and
 `drain_outstanding_frames` helper across two peers and three epochs, emitting an
-18-integer projection checked against `DispatchRing.AllowedEdge`. Both TLA+
-model mutations and Rust source mutations in `check.py --mutations` verify that
-checking `drain` before `decision`, abandoning in-flight work on drain, accepting
-partial peer readiness, or calling rank-zero local submission before publishing
-peer `Commit` is caught immediately.
+18-integer projection checked against `DispatchRing.AllowedEdge`. Both TLA+ model mutations, a synthetic observed-edge
+`SlotReuseSafe` violation check, and Rust source mutations in `check.py --mutations`
+verify that checking `drain` before `decision`, abandoning in-flight work on drain,
+accepting partial peer readiness, checking peer acks before `peer_exited`, committing
+without re-checking `peer_exited`, or calling rank-zero local submission before
+publishing peer `Commit` is caught immediately.
 
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
@@ -242,13 +249,17 @@ budgets. It does not exercise physical CUDA memory aliasing.
 ## Checkpoint destination reservations
 
 `CheckpointReservation.tla` checks two requests, three snapshot rows, and submission
-fences zero through two. Each row is free, an unused anchor guard, an armed capture
+fences zero through three. Each row is free, an unused anchor guard, an armed capture
 destination, an in-flight copy, a published checkpoint, a retired destination, or
-mandatory execution storage. A request may hold one guard while an earlier extra
-capture owns another row. Mandatory allocation can revoke a guard; it cannot
-reclaim an armed or copying destination before completion. Cancellation immediately
-releases unused guards and retains outstanding destinations through their final
-fence. Publication requires copy completion. Submitted and completed fences do
+mandatory execution storage. Each live request also tracks whether a non-terminal
+prefill chunk left trailing continuation state deferred (`deferred`). A request may
+hold one guard while an earlier extra capture owns another row. Mandatory allocation
+can revoke a guard; it cannot reclaim an armed or copying destination before
+completion. Cancellation immediately releases unused guards, clears deferred status,
+and retains outstanding destinations through their final fence. Publication requires
+copy completion, and deferred requests cannot hold a completed armed capture, start
+a checkpoint copy, or reserve a terminal snapshot until a terminal prefill completes
+and clears `deferred` (`DeferredHasNoReadyCapture`). Submitted and completed fences do
 not wrap, and rows can be reused within those bounds.
 
 `scheduler::checkpoint_lifecycle_tests` calls the production scheduler's planning,
@@ -262,19 +273,27 @@ live requests; it does not exercise optional-cut selection.
 `terminal_reservations_match_lifecycle_model` additionally checks ordinary
 terminal allocation (`allocate_terminal_capture` across spare-row reservation,
 protected-anchor refusal, aged-anchor reaping, large-gain anchor eviction, and
-non-root endpoint replacement) alongside early finish and preemption against
-`TerminalDestination` in `CheckpointReservation.tla`. `check.py --mutations`
-verifies that removing the protected-token budget check in `helios/src/cache.rs`
-fails this suite.
+non-root endpoint replacement) alongside early finish and preemption (including
+protected-anchor refusal) against `TerminalDestination` in
+`CheckpointReservation.tla`, projecting `request.terminal_snapshot` and
+`cache.pending_retirement()` directly without overwriting observed states.
+`deferred_prefill_reservations_match_lifecycle_model` checks non-terminal prefill
+deferral, refused terminal capture while deferred, forced `TerminalPrefill` at a
+small boundary cut, deferred clearing on completion, and subsequent boundary
+publication.
+`check.py --mutations` verifies that removing the protected-token budget check
+in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true`
+quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
+guard fails this suite.
 
-A 15-integer projection contains submitted/completed fences, the live-request
-mask, and each row's phase, request owner, retention fence, and observed GPU-use
-fence. TLC checks the observed edges with the same transition relations used by
-`Next`. Scheduler commit and completion are atomic compositions of reservation,
-arming, submission, publication, and reclamation actions. These traces cover
-selected cancellation boundaries, not exhaustive Rust-state exploration. Optional
-work arithmetic, victim ranking, physical CUDA aliases, and executor fence truth
-remain outside this model.
+A 16-integer projection contains submitted/completed fences, the live-request
+mask, the deferred-prefill request mask, and each row's phase, request owner,
+retention fence, and observed GPU-use fence. TLC checks the observed edges with
+the same transition relations used by `Next`. Scheduler commit and completion are
+atomic compositions of reservation, arming, submission, publication, and reclamation
+actions. These traces cover selected cancellation and deferral boundaries, not
+exhaustive Rust-state exploration. Optional work arithmetic, victim ranking,
+physical CUDA aliases, and executor fence truth remain outside this model.
 
 ## Speculative accounting
 

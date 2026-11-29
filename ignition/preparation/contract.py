@@ -4,12 +4,36 @@
 
 """Semantic host uploads and persistent-state dependencies of prepared programs."""
 
+import math
+import struct
+
 from . import runtime_core_pb2 as p
 
+_FP32_MAX = 3.4028234663852886e38
 
-def binding(buffer, source, indexing=p.SUBMISSION_ROW, *, offset=0, padding=0, tensor=""):
-    return dict(buffer=buffer, source=source, indexing=indexing, value_offset=offset,
-                padding=padding, tensor=tensor)
+
+def _wire_fp32(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite FP32 number")
+    try:
+        wide = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} must be a finite FP32 number") from error
+    if not math.isfinite(wide) or abs(wide) > _FP32_MAX:
+        raise ValueError(f"{label} must be a finite FP32 number")
+    narrowed = struct.unpack("<f", struct.pack("<f", wide))[0]
+    if not math.isfinite(narrowed) or (wide != 0.0 and narrowed == 0.0):
+        raise ValueError(f"{label} is outside the finite FP32 range")
+    return 0.0 if narrowed == 0.0 else narrowed
+
+
+def binding(buffer, source, indexing=p.SUBMISSION_ROW, *, offset=0, padding=0, tensor="",
+            parameter=""):
+    result = dict(buffer=buffer, source=source, indexing=indexing, value_offset=offset,
+                  padding=padding, tensor=tensor)
+    if parameter:
+        result["parameter"] = parameter
+    return result
 
 
 def state_view(buffer, stride, *, offset=0, nbytes=None):
@@ -108,12 +132,33 @@ def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_sta
         required_marker=required_marker)
 
 
+def core_parameter(name, default, *, minimum=None, maximum=None):
+    """Declare one named per-request FP32 core parameter."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("core parameter name must be a nonempty string")
+    default_value = _wire_fp32(default, f"core parameter {name!r} default")
+    if (minimum is None) != (maximum is None):
+        raise ValueError("core parameter range requires both minimum and maximum")
+    result = dict(name=name, default_value=default_value)
+    if minimum is not None:
+        min_value = _wire_fp32(minimum, f"core parameter {name!r} minimum")
+        max_value = _wire_fp32(maximum, f"core parameter {name!r} maximum")
+        if min_value > max_value or not min_value <= default_value <= max_value:
+            raise ValueError(
+                f"core parameter {name!r} range [{min_value}, {max_value}] must contain default {default_value}")
+        result["range"] = dict(min=min_value, max=max_value)
+    return result
+
+
 def model_contract(*, vocabulary, input_vocabulary=None, vision=None, page_tokens, page_tables, graphs, frontend,
-                   regions, codec_layout=None):
-    return dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
+                   regions, codec_layout=None, core_parameters=()):
+    result = dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
         vision={"feature_slots": 0, **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
         cache=dict(page_tokens=page_tokens, page_tables=page_tables, regions=regions,
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
+    if core_parameters:
+        result["core_parameters"] = list(core_parameters)
+    return result
 
 
 def codec_layout(pool, regions, buffers, *, field_encoding=None):

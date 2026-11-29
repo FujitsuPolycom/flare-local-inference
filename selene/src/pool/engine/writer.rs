@@ -314,12 +314,24 @@ impl Engine {
 
     pub(crate) fn on_put_accept(&mut self, accept: wire::PutAccept) {
         let id = accept.put_id;
-        let Some(put) = self.writer.puts.get(&id) else {
+        let Some(put) = self.writer.puts.get_mut(&id) else {
+            // The put was cancelled or timed out locally before PutAccept arrived;
+            // send PutCancel + FenceAck(Drained) so the manager frees its put slot
+            // and any pipelined window grant.
+            self.emit(Out::PutCancel(wire::PutCancel { put_id: id }));
+            self.emit(Out::FenceAck(wire::FenceAck {
+                subject: Some(wire::fence_ack::Subject::PutId(id)),
+                outcome: wire::FenceOutcome::Drained as i32,
+            }));
             return;
         };
         if put.phase != Phase::Begun || put.cancelled || put.failed.is_some() {
             return;
         }
+        // The manager accepted the put (and may pipeline a shared-window grant),
+        // so any subsequent local rejection must transition through `Accepted`
+        // and emit `FenceAck(Drained)` when driving the put to completion.
+        put.phase = Phase::Accepted;
         let pages = put.chain_pages.checked_sub(accept.first_page);
         let parent = accept
             .parent
@@ -355,6 +367,12 @@ impl Engine {
             return self.fail_put(
                 id,
                 Error::new("the manager rejected packed storage for a compressed host record"),
+            );
+        }
+        if put.packed_offer.is_none() && accept.packed {
+            return self.fail_put(
+                id,
+                Error::new("the manager accepted packed storage for an uncompressed host record"),
             );
         }
         put.capture_role = role;

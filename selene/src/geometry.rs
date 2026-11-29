@@ -122,6 +122,11 @@ impl CacheGeometry {
                 "cache geometry requires nonempty planes and capacities",
             ));
         }
+        if padded_bytes(self.row.unit_bytes).is_none()
+            || self.planes.iter().any(|p| padded_bytes(p.unit_bytes).is_none())
+        {
+            return Err(invalid("cache geometry plane padded byte length overflow"));
+        }
         Ok(())
     }
 }
@@ -162,10 +167,14 @@ impl Layout {
                 return Err(invalid("ranks disagree on page token count"));
             }
             let mut plane_offsets = Vec::with_capacity(rank.planes.len());
-            let mut offset = 0;
+            let mut offset = 0u64;
             for plane in &rank.planes {
                 plane_offsets.push(offset);
-                offset += plane.padded_bytes();
+                let padded = padded_bytes(plane.unit_bytes)
+                    .ok_or_else(|| invalid("plane padded byte length overflow"))?;
+                offset = offset
+                    .checked_add(padded)
+                    .ok_or_else(|| invalid("rank page byte length overflow"))?;
             }
             ranks.push(RankLayout {
                 page_offset: page_record_bytes,
@@ -174,8 +183,14 @@ impl Layout {
                 row_bytes: rank.row.unit_bytes,
                 row_offset: row_record_bytes,
             });
-            page_record_bytes += offset;
-            row_record_bytes += rank.row_record_bytes();
+            page_record_bytes = page_record_bytes
+                .checked_add(offset)
+                .ok_or_else(|| invalid("page record byte length overflow"))?;
+            let rank_row = padded_bytes(rank.row.unit_bytes)
+                .ok_or_else(|| invalid("row padded byte length overflow"))?;
+            row_record_bytes = row_record_bytes
+                .checked_add(rank_row)
+                .ok_or_else(|| invalid("row record byte length overflow"))?;
         }
         Ok(Self {
             page_tokens: first.page_tokens,

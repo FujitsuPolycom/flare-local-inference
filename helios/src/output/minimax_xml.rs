@@ -89,13 +89,13 @@ fn container(schema: &Value) -> Option<(&str, &Value)> {
 }
 
 fn convert(value: Element, schema: Option<&Value>) -> Value {
-    let schema = schema.filter(|s| s.is_object());
+    let schema = schema.filter(|s| s.is_object() || s.as_bool() == Some(true));
     let shape = schema.and_then(container);
     match value {
         Element::Text(text) => {
             let mut types = Vec::new();
-            super::chatml::parameter_types(schema, &mut types);
-            if text.trim().is_empty() && !types.contains(&"string") {
+            let unconstrained = super::chatml::parameter_types(schema, &mut types);
+            if text.trim().is_empty() && !unconstrained && !types.contains(&"string") {
                 match shape {
                     Some(("array", _)) => return Value::Array(Vec::new()),
                     Some(("object", _)) => return Value::Object(Map::new()),
@@ -417,5 +417,27 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
         }
+    }
+
+    #[test]
+    fn unconstrained_and_typeless_container_schemas_preserve_json_values() {
+        let args = parse(
+            &format!(
+                "{ELEMENT}value>[\"user_input\"]{NAMESPACE}</value>\
+                 {ELEMENT}plain>hello{NAMESPACE}</plain>\
+                 {ELEMENT}empty_list>{NAMESPACE}</empty_list>"
+            ),
+            json!({
+                "properties": {
+                    "value": {},
+                    "plain": {},
+                    "empty_list": {"items": {"type": "integer"}}
+                }
+            }),
+        );
+        assert_eq!(
+            args,
+            json!({"value": ["user_input"], "plain": "hello", "empty_list": []})
+        );
     }
 }

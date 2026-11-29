@@ -1412,9 +1412,9 @@ pub(super) struct ResolvedUploads<'uploads, 'bytes, 'storage> {
     bindings: &'storage [ResolvedUpload],
     frame_index: ResolvedUpload,
     submission_sequence: ResolvedUpload,
-    logprobs: u64,
+    pub(super) logprobs: u64,
     logprob_width: usize,
-    logprob_token_ids: Vec<Vec<u32>>,
+    pub(super) logprob_token_ids: Vec<Vec<u32>>,
 }
 
 impl ResolvedUploads<'_, '_, '_> {
@@ -1579,15 +1579,19 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             if logprob_token_ids.is_empty() {
                 logprob_token_ids.resize_with(capacity, Vec::new);
             }
+            let start = slot * super::MAX_LOGPROB_TOKEN_IDS * 4;
+            let len = count as usize * 4;
             let ids = uploads
                 .iter()
-                .find(|u| {
-                    u.buffer == "logprob_token_ids"
-                        && u.offset == slot * super::MAX_LOGPROB_TOKEN_IDS * 4
-                        && u.bytes.len() == count as usize * 4
+                .find_map(|u| {
+                    if u.buffer != "logprob_token_ids" || u.offset > start {
+                        return None;
+                    }
+                    let rel = start - u.offset;
+                    u.bytes.get(rel..rel.checked_add(len)?)
                 })
                 .ok_or("missing requested logprob token ID prefix")?;
-            for id in ids.bytes.chunks_exact(4) {
+            for id in ids.chunks_exact(4) {
                 let id = i32::from_ne_bytes(id.try_into().unwrap());
                 if id < 0 || logprob_token_ids[slot].contains(&(id as u32)) {
                     return Err("invalid or duplicate requested logprob token ID".into());

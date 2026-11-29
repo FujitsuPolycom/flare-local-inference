@@ -348,6 +348,26 @@ impl Driver {
         self.check("cuCtxGetDevice", unsafe { (self.get_device)(&mut device) })?;
         Ok((context as usize, device))
     }
+
+    unsafe fn with_context<T>(
+        &self,
+        context: usize,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut previous: Handle = std::ptr::null_mut();
+        let had_previous = unsafe { (self.get_context)(&mut previous) == 0 };
+        let target = context as Handle;
+        let outcome = if !had_previous || previous != target {
+            self.check("cuCtxSetCurrent", unsafe { (self.set_context)(target) })
+                .and_then(|()| operation())
+        } else {
+            operation()
+        };
+        if had_previous && previous != target {
+            let _ = unsafe { (self.set_context)(previous) };
+        }
+        outcome
+    }
 }
 
 pub fn current_context() -> Result<(usize, i32)> {
@@ -677,6 +697,7 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
 
 pub(crate) struct Stream {
     driver: Arc<Driver>,
+    context: usize,
     handle: usize,
 }
 
@@ -743,6 +764,7 @@ impl Stream {
         })?;
         Ok(Self {
             driver,
+            context,
             handle: handle as usize,
         })
     }
@@ -774,6 +796,7 @@ impl Stream {
         })?;
         Ok(Self {
             driver,
+            context,
             handle: handle as usize,
         })
     }
@@ -848,6 +871,15 @@ impl Stream {
     }
 
     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
+        let mut ctx: Handle = std::ptr::null_mut();
+        self.driver
+            .check("cuCtxGetCurrent", unsafe { (self.driver.get_context)(&mut ctx) })?;
+        if ctx.is_null() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "pinned host allocation requires a current CUDA context",
+            ));
+        }
         let mut handle = std::ptr::null_mut();
         self.driver.check("cuMemHostAlloc", unsafe {
             (self.driver.host_alloc)(&mut handle, nbytes, flags)
@@ -857,6 +889,7 @@ impl Stream {
         }
         Ok(PinnedHost {
             driver: self.driver.clone(),
+            context: ctx as usize,
             handle: handle as usize,
             nbytes,
         })
@@ -878,6 +911,15 @@ impl Stream {
     }
 
     fn create_event(&self, flags: c_uint) -> Result<Event> {
+        let mut ctx: Handle = std::ptr::null_mut();
+        self.driver
+            .check("cuCtxGetCurrent", unsafe { (self.driver.get_context)(&mut ctx) })?;
+        if ctx.is_null() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "CUDA event creation requires a current CUDA context",
+            ));
+        }
         let mut handle = std::ptr::null_mut();
         // SAFETY: The driver owns the ABI and `handle` is a valid output pointer.
         self.driver.check("cuEventCreate", unsafe {
@@ -885,6 +927,7 @@ impl Stream {
         })?;
         Ok(Event {
             driver: self.driver.clone(),
+            context: ctx as usize,
             handle: handle as usize,
         })
     }
@@ -1059,9 +1102,17 @@ impl Stream {
 
     pub(crate) fn destroy(mut self) -> Result<()> {
         let handle = std::mem::take(&mut self.handle);
-        self.driver.check("cuStreamDestroy_v2", unsafe {
-            (self.driver.stream_destroy)(handle as Handle)
-        })
+        if handle == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuStreamDestroy_v2",
+                    (self.driver.stream_destroy)(handle as Handle),
+                )
+            })
+        }
     }
 
     pub(crate) fn alloc_device(&self, bytes: usize) -> Result<DeviceBuffer> {
@@ -1272,6 +1323,7 @@ impl Drop for LoadedModule {
 
 pub(crate) struct Event {
     driver: Arc<Driver>,
+    context: usize,
     handle: usize,
 }
 
@@ -1310,14 +1362,26 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        unsafe {
-            (self.driver.event_destroy)(self.handle as Handle);
+        if self.handle == 0 {
+            return;
+        }
+        let result = unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuEventDestroy_v2",
+                    (self.driver.event_destroy)(self.handle as Handle),
+                )
+            })
+        };
+        if let Err(error) = result {
+            eprintln!("warning: cannot destroy CUDA event: {error}");
         }
     }
 }
 
 pub(crate) struct PinnedHost {
     driver: Arc<Driver>,
+    context: usize,
     handle: usize,
     nbytes: usize,
 }
@@ -1336,8 +1400,22 @@ impl PinnedHost {
 
 impl Drop for PinnedHost {
     fn drop(&mut self) {
-        unsafe {
-            (self.driver.host_free)(self.handle as Handle);
+        if self.handle == 0 {
+            return;
+        }
+        let result = unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuMemFreeHost",
+                    (self.driver.host_free)(self.handle as Handle),
+                )
+            })
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "warning: cannot free pinned host memory at {:#x}: {error}",
+                self.handle
+            );
         }
     }
 }
@@ -1346,8 +1424,16 @@ impl Drop for Stream {
     fn drop(&mut self) {
         if self.handle != 0 {
             // Explicit synchronization reports errors; Drop only releases the stream handle.
-            unsafe {
-                (self.driver.stream_destroy)(self.handle as Handle);
+            let result = unsafe {
+                self.driver.with_context(self.context, || {
+                    self.driver.check(
+                        "cuStreamDestroy_v2",
+                        (self.driver.stream_destroy)(self.handle as Handle),
+                    )
+                })
+            };
+            if let Err(error) = result {
+                eprintln!("warning: cannot destroy CUDA stream: {error}");
             }
         }
     }
@@ -1693,5 +1779,85 @@ mod tests {
             direct || std::env::var_os("FLARE_OFFLOAD_TEST_DIR").is_none(),
             "the configured test directory refused direct I/O"
         );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn pinned_host_event_and_stream_release_when_dropped_on_another_thread() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and the output pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let context_usize = context as usize;
+        let (stream, event, pinned, pinned_addr) = std::thread::spawn(move || {
+            let stream = Stream::open(context_usize, 0).unwrap();
+            let event = stream.event().unwrap();
+            let pinned = stream.host_buffer(64 * 1024).unwrap();
+            let addr = pinned.address();
+            (stream, event, pinned, addr)
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            let driver = Driver::load().unwrap();
+            // SAFETY: Clearing the thread context guarantees Drop must bind and restore it.
+            driver
+                .check("cuCtxSetCurrent", unsafe {
+                    (driver.set_context)(std::ptr::null_mut())
+                })
+                .unwrap();
+            drop(pinned);
+            drop(event);
+            drop(stream);
+            let mut after: Handle = std::ptr::null_mut();
+            driver
+                .check("cuCtxGetCurrent", unsafe {
+                    (driver.get_context)(&mut after)
+                })
+                .unwrap();
+            assert!(
+                after.is_null(),
+                "cross-thread CUDA resource drop must restore null thread context"
+            );
+            // Re-bind the allocating context and verify the pinned pointer was actually freed.
+            driver
+                .check("cuCtxSetCurrent", unsafe {
+                    (driver.set_context)(context_usize as Handle)
+                })
+                .unwrap();
+            let mut kind: c_int = 0;
+            let status = unsafe {
+                (driver.pointer_attribute)(
+                    (&mut kind as *mut c_int).cast(),
+                    2, // CU_POINTER_ATTRIBUTE_MEMORY_TYPE
+                    pinned_addr as u64,
+                )
+            };
+            assert_ne!(
+                status, 0,
+                "pinned host allocation must be freed by cross-thread drop"
+            );
+        })
+        .join()
+        .unwrap();
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
     }
 }

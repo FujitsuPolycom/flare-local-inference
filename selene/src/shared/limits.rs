@@ -119,5 +119,22 @@ pub(crate) fn validate(stated: Option<wire::Limits>) -> std::result::Result<(), 
 }
 
 pub(crate) fn staging_slots(limits: &wire::Limits, claims: u32, exports: u32) -> u32 {
-    (claims + limits.max_open_puts + exports).max(1) * limits.window_credits
+    claims
+        .saturating_add(limits.max_open_puts)
+        .saturating_add(exports)
+        .max(1)
+        .saturating_mul(limits.window_credits)
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    #[test]
+    fn staging_slots_saturates_instead_of_overflowing() {
+        let mut limits = wire_defaults();
+        limits.max_open_puts = u32::MAX;
+        limits.window_credits = 4;
+        assert_eq!(staging_slots(&limits, 8, 8), u32::MAX);
+    }
 }

@@ -203,51 +203,68 @@ Next ==
     \/ (\E e \in Epochs : CoordRetireFront(state, state', e))
     \/ UNCHANGED state
 
-TypeOK ==
-    /\ state.prepareEpoch \in 0..MaxEpochs
-    /\ state.decisionEpoch \in 0..MaxEpochs
-    /\ state.decisionCommit \in BOOLEAN
-    /\ state.drain \in BOOLEAN
-    /\ state.peerExited \in BOOLEAN
-    /\ state.coordPhase \in CoordPhases
-    /\ state.coordEpoch \in 1..(MaxEpochs + 1)
-    /\ state.pending \subseteq Epochs
-    /\ state.committed \subseteq Epochs
-    /\ state.peerPhase \in [Peers -> PeerPhases]
-    /\ state.peerEpoch \in [Peers -> 1..(MaxEpochs + 1)]
-    /\ state.peerAck \in [Peers -> 0..(2 * MaxEpochs + 1)]
-    /\ state.peerInFlight \in [Peers -> SUBSET Epochs]
-    /\ state.slotWriteConflict \in BOOLEAN
-    /\ state.strandedOnDrain \in BOOLEAN
-    /\ state.abandonedInFlight \in BOOLEAN
-    /\ state.localLaunchBeforeCommit \in BOOLEAN
+WellTyped(st) ==
+    /\ st.prepareEpoch \in 0..MaxEpochs
+    /\ st.decisionEpoch \in 0..MaxEpochs
+    /\ st.decisionCommit \in BOOLEAN
+    /\ st.drain \in BOOLEAN
+    /\ st.peerExited \in BOOLEAN
+    /\ st.coordPhase \in CoordPhases
+    /\ st.coordEpoch \in 1..(MaxEpochs + 1)
+    /\ st.pending \subseteq Epochs
+    /\ st.committed \subseteq Epochs
+    /\ st.peerPhase \in [Peers -> PeerPhases]
+    /\ st.peerEpoch \in [Peers -> 1..(MaxEpochs + 1)]
+    /\ st.peerAck \in [Peers -> 0..(2 * MaxEpochs + 1)]
+    /\ st.peerInFlight \in [Peers -> SUBSET Epochs]
+    /\ st.slotWriteConflict \in BOOLEAN
+    /\ st.strandedOnDrain \in BOOLEAN
+    /\ st.abandonedInFlight \in BOOLEAN
+    /\ st.localLaunchBeforeCommit \in BOOLEAN
 
-CommitRequiresEveryPeer ==
-    \A e \in state.committed :
+CommitRequiresEveryPeerAt(st) ==
+    \A e \in st.committed :
         \A p \in Peers :
-            state.peerEpoch[p] > e \/ state.peerAck[p] >= 2 * e
+            st.peerEpoch[p] > e \/ st.peerAck[p] >= 2 * e
 
-CommitBeforeLocalLaunch == ~state.localLaunchBeforeCommit
+CommitBeforeLocalLaunchAt(st) == ~st.localLaunchBeforeCommit
 
-SlotReuseSafe == ~state.slotWriteConflict
+SlotReuseSafeAt(st) == ~st.slotWriteConflict
 
-NoStrandedCollective ==
-    /\ ~state.strandedOnDrain
+NoStrandedCollectiveAt(st) ==
+    /\ ~st.strandedOnDrain
     /\ \A p \in Peers :
-        state.peerPhase[p] \in {"Draining", "Closed", "Abandoned"} =>
-            (\A e \in state.committed : state.peerEpoch[p] > e)
+        st.peerPhase[p] \in {"Draining", "Closed", "Abandoned"} =>
+            (\A e \in st.committed : st.peerEpoch[p] > e)
 
-NoAbandonedInFlightWork ==
-    /\ ~state.abandonedInFlight
+NoAbandonedInFlightWorkAt(st) ==
+    /\ ~st.abandonedInFlight
     /\ \A p \in Peers :
-        state.peerPhase[p] \in {"Closed", "Abandoned"} => state.peerInFlight[p] = {}
+        st.peerPhase[p] \in {"Closed", "Abandoned"} => st.peerInFlight[p] = {}
 
-WindowAndOrder ==
-    /\ Cardinality(state.pending) <= 2
-    /\ state.pending \subseteq state.committed
+WindowAndOrderAt(st) ==
+    /\ Cardinality(st.pending) <= 2
+    /\ st.pending \subseteq st.committed
     /\ \A p \in Peers :
-        /\ state.peerInFlight[p] \subseteq state.committed
-        /\ \A e \in state.peerInFlight[p] : e < state.peerEpoch[p]
+        /\ st.peerInFlight[p] \subseteq st.committed
+        /\ \A e \in st.peerInFlight[p] : e < st.peerEpoch[p]
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ CommitRequiresEveryPeerAt(st)
+    /\ CommitBeforeLocalLaunchAt(st)
+    /\ SlotReuseSafeAt(st)
+    /\ NoStrandedCollectiveAt(st)
+    /\ NoAbandonedInFlightWorkAt(st)
+    /\ WindowAndOrderAt(st)
+
+TypeOK == WellTyped(state)
+CommitRequiresEveryPeer == CommitRequiresEveryPeerAt(state)
+CommitBeforeLocalLaunch == CommitBeforeLocalLaunchAt(state)
+SlotReuseSafe == SlotReuseSafeAt(state)
+NoStrandedCollective == NoStrandedCollectiveAt(state)
+NoAbandonedInFlightWork == NoAbandonedInFlightWorkAt(state)
+WindowAndOrder == WindowAndOrderAt(state)
 
 Spec == Init /\ [][Next]_state
 
@@ -255,12 +272,28 @@ Spec == Init /\ [][Next]_state
 BoolInt(b) == IF b THEN 1 ELSE 0
 IntBool(i) == i = 1
 
+EncodeCoordPhase(phase) ==
+    CASE phase = "Idle" -> 0
+      [] phase = "WaitingReady" -> 1
+      [] phase = "WaitingCancel" -> 2
+      [] phase = "Draining" -> 3
+      [] phase = "LaunchingLocal" -> 4
+
 DecodeCoordPhase(code) ==
     CASE code = 0 -> "Idle"
       [] code = 1 -> "WaitingReady"
       [] code = 2 -> "WaitingCancel"
       [] code = 3 -> "Draining"
       [] code = 4 -> "LaunchingLocal"
+
+EncodePeerPhase(phase) ==
+    CASE phase = "WaitingStep" -> 0
+      [] phase = "ReadingPrepare" -> 1
+      [] phase = "WaitingDecision" -> 2
+      [] phase = "ReadingCommit" -> 3
+      [] phase = "Draining" -> 4
+      [] phase = "Closed" -> 5
+      [] phase = "Abandoned" -> 6
 
 DecodePeerPhase(code) ==
     CASE code = 0 -> "WaitingStep"
@@ -271,7 +304,41 @@ DecodePeerPhase(code) ==
       [] code = 5 -> "Closed"
       [] code = 6 -> "Abandoned"
 
+RECURSIVE EncodeMaskUpTo(_, _)
+EncodeMaskUpTo(epochs, e) ==
+    IF e = 0 THEN 0
+    ELSE (IF e \in epochs THEN 2 ^ (e - 1) ELSE 0) + EncodeMaskUpTo(epochs, e - 1)
+
+EncodeMask(epochs) == EncodeMaskUpTo(epochs, MaxEpochs)
+
 DecodeMask(mask) == {e \in Epochs : (mask \div (2 ^ (e - 1))) % 2 = 1}
+
+EncodeFlags(st) ==
+    BoolInt(st.slotWriteConflict)
+        + 2 * BoolInt(st.strandedOnDrain)
+        + 4 * BoolInt(st.abandonedInFlight)
+        + 8 * BoolInt(st.localLaunchBeforeCommit)
+
+Projection(st) == <<
+    st.prepareEpoch,
+    st.decisionEpoch,
+    BoolInt(st.decisionCommit),
+    BoolInt(st.drain),
+    BoolInt(st.peerExited),
+    EncodeCoordPhase(st.coordPhase),
+    st.coordEpoch,
+    EncodeMask(st.pending),
+    EncodeMask(st.committed),
+    EncodePeerPhase(st.peerPhase[0]),
+    st.peerEpoch[0],
+    st.peerAck[0],
+    EncodeMask(st.peerInFlight[0]),
+    EncodePeerPhase(st.peerPhase[1]),
+    st.peerEpoch[1],
+    st.peerAck[1],
+    EncodeMask(st.peerInFlight[1]),
+    EncodeFlags(st)
+>>
 
 Decode(vec) == [
     prepareEpoch |-> vec[1],
@@ -293,27 +360,33 @@ Decode(vec) == [
     localLaunchBeforeCommit |-> ((vec[18] \div 8) % 2) = 1
 ]
 
+ObservedState(vec) == Decode(vec)
+
 AllowedEdge(edge) ==
     LET before == Decode(edge[1])
         action == edge[2]
         after == Decode(edge[3])
-    IN CASE action[1] = 1 -> CoordPrepare(before, after)
-         [] action[1] = 2 -> PeerObserveStep(before, after, action[2])
-         [] action[1] = 3 -> PeerValidateOk(before, after, action[2])
-         [] action[1] = 4 -> PeerValidateFail(before, after, action[2])
-         [] action[1] = 5 -> CoordCommit(before, after)
-         [] action[1] = 6 -> CoordCancel(before, after)
-         [] action[1] = 7 -> CoordCancelComplete(before, after)
-         [] action[1] = 8 -> CoordRequestDrain(before, after)
-         [] action[1] = 9 -> PeerObserveCommit(before, after, action[2])
-         [] action[1] = 10 -> PeerObserveCancel(before, after, action[2])
-         [] action[1] = 11 -> PeerObserveDecisionDrain(before, after, action[2])
-         [] action[1] = 12 -> PeerSubmitCommitted(before, after, action[2])
-         [] action[1] = 13 -> PeerObserveStepDrain(before, after, action[2])
-         [] action[1] = 14 -> PeerCompleteFrame(before, after, action[2], action[3])
-         [] action[1] = 15 -> PeerFinishDrain(before, after, action[2])
-         [] action[1] = 16 -> CoordRetireFront(before, after, action[2])
-         [] action[1] = 17 -> CoordLaunchLocal(before, after)
-         [] action[1] = 18 -> CoordLaunchLocalFail(before, after)
-         [] OTHER -> FALSE
+    IN /\ Projection(before) = edge[1]
+       /\ Projection(after) = edge[3]
+       /\ ObservedSafe(before)
+       /\ ObservedSafe(after)
+       /\ CASE action[1] = 1 -> CoordPrepare(before, after)
+            [] action[1] = 2 -> PeerObserveStep(before, after, action[2])
+            [] action[1] = 3 -> PeerValidateOk(before, after, action[2])
+            [] action[1] = 4 -> PeerValidateFail(before, after, action[2])
+            [] action[1] = 5 -> CoordCommit(before, after)
+            [] action[1] = 6 -> CoordCancel(before, after)
+            [] action[1] = 7 -> CoordCancelComplete(before, after)
+            [] action[1] = 8 -> CoordRequestDrain(before, after)
+            [] action[1] = 9 -> PeerObserveCommit(before, after, action[2])
+            [] action[1] = 10 -> PeerObserveCancel(before, after, action[2])
+            [] action[1] = 11 -> PeerObserveDecisionDrain(before, after, action[2])
+            [] action[1] = 12 -> PeerSubmitCommitted(before, after, action[2])
+            [] action[1] = 13 -> PeerObserveStepDrain(before, after, action[2])
+            [] action[1] = 14 -> PeerCompleteFrame(before, after, action[2], action[3])
+            [] action[1] = 15 -> PeerFinishDrain(before, after, action[2])
+            [] action[1] = 16 -> CoordRetireFront(before, after, action[2])
+            [] action[1] = 17 -> CoordLaunchLocal(before, after)
+            [] action[1] = 18 -> CoordLaunchLocalFail(before, after)
+            [] OTHER -> FALSE
 =============================================================================

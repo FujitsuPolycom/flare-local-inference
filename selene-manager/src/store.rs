@@ -908,7 +908,11 @@ impl Store {
             .get(&id)
             .and_then(|namespace| namespace.tree.node(&key))
             .is_some_and(|node| {
-                node.ready && node.children() == 0 && !node.pinned() && !node.location.disk_busy()
+                node.ready
+                    && node.children() == 0
+                    && !node.pinned()
+                    && !node.location.disk_busy()
+                    && !node.location.reading()
             });
         if !eligible {
             return 0;
@@ -916,7 +920,9 @@ impl Store {
         let removed = self.namespaces.get_mut(&id).and_then(|namespace| {
             namespace
                 .tree
-                .remove(&key, |node| node.location.disk_busy())
+                .remove(&key, |node| {
+                    node.location.disk_busy() || node.location.reading()
+                })
                 .ok()
         });
         let Some(nodes) = removed else {
@@ -1552,7 +1558,12 @@ impl Store {
         // root there is no disk to stream to, so a record whose own extent
         // cannot fit the arena can never be stored. Whether it fits beside
         // what else must stay resident is a capacity question.
-        if rootless && child_header.length(row).max(4096).next_power_of_two() > arena_bytes {
+        let Some(extent) = child_header.length(row).max(4096).checked_next_power_of_two() else {
+            self.metrics.oversize += 1;
+            self.reject_put(&pending.events, proto::Reason::Oversize as u8);
+            return;
+        };
+        if rootless && extent > arena_bytes {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
@@ -1567,7 +1578,6 @@ impl Store {
         // its mandatory two-window staging hold. Only the record's own charge
         // can make it OVERSIZE; a shortage caused by what else must stay
         // resident is a Budget refusal.
-        let extent = child_header.length(row).max(4096).next_power_of_two();
         let charge = if extent <= arena_bytes {
             extent
         } else {
@@ -2902,6 +2912,14 @@ impl Store {
         let inserted = {
             let namespace = self.namespaces.get_mut(&id).unwrap();
             let inserted = if replace {
+                let needs_reparent = namespace.tree.node(&key).is_some_and(|node| {
+                    node.parent != header.parent || node.tail_pages != header.tail_pages as usize
+                });
+                if needs_reparent && header.parent.is_none() {
+                    namespace
+                        .tree
+                        .reparent_to_root(&key, header.tail_pages as usize);
+                }
                 let node = namespace.tree.node_mut(&key).unwrap();
                 let old = std::mem::replace(&mut node.location, location);
                 rescan = old.durable;

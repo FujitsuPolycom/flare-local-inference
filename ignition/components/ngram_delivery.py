@@ -75,6 +75,26 @@ def _requests_fake(token_ids, query_start, history, num_seqs, num_tokens, multip
     pass
 
 
+@torch.library.custom_op("flare::ple_advisory_requests", mutates_args=("ids", "requests", "mailbox"))
+def _advisory_requests(token_ids: torch.Tensor, query_start: torch.Tensor, history: torch.Tensor,
+                       num_seqs: torch.Tensor, num_tokens: torch.Tensor, multipliers: torch.Tensor,
+                       primes: torch.Tensor, offsets: torch.Tensor, ids: torch.Tensor,
+                       requests: torch.Tensor, live_rows: torch.Tensor, mailbox: torch.Tensor,
+                       sequence: torch.Tensor, plan: int) -> None:
+    state = require_prepared(plan_from_handle(plan), "sequence.ple_embedding", ids.device)
+    state.hash_state.run_tensors(token_ids, query_start, history, num_seqs, num_tokens,
+        multipliers, primes, offsets, ids, requests, token_count=ids.shape[0])
+    n = ids.numel()
+    _copy_requests[(triton.cdiv(n, 256),)](ids, live_rows, mailbox, n, 256, True)
+    _publish[(1,)](mailbox, live_rows, sequence, mailbox.numel() - 1, True)
+
+
+@_advisory_requests.register_fake
+def _advisory_requests_fake(token_ids, query_start, history, num_seqs, num_tokens, multipliers,
+                            primes, offsets, ids, requests, live_rows, mailbox, sequence, plan):
+    pass
+
+
 @torch.library.custom_op("flare::staged_ple", mutates_args=("out", "timings", "barrier_output"))
 def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
             scale: torch.Tensor, ids: torch.Tensor, count: torch.Tensor, out: torch.Tensor,
@@ -133,6 +153,15 @@ class PreparedPLELookup:
         _requests(m.token_ids, m.query_start_loc, m.committed_history, m.num_seqs, m.num_tokens,
             g.multipliers, g.prime_sizes, g.table_offsets,
             self.ids, requests, self.mailbox, self.sequence, self.plan.handle)
+
+    def publish_lookahead(self, token_ids, query_start, history, num_seqs, num_tokens, live_rows, mailbox):
+        """Hash an upcoming prompt window during graph capture and publish to an advisory mailbox."""
+        g = self.geometry
+        ids = torch.empty_like(self.ids)
+        requests = torch.empty(self.ids.shape[0], dtype=torch.int32, device=self.ids.device)
+        _advisory_requests(token_ids, query_start, history, num_seqs, num_tokens,
+            g.multipliers, g.prime_sizes, g.table_offsets,
+            ids, requests, live_rows, mailbox, self.sequence, self.plan.handle)
 
     def __call__(self, source, metadata=None):
         metadata = self.metadata if metadata is None else metadata

@@ -144,6 +144,7 @@ impl ThinkingBudget {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     pub sampling: Sampling,
+    pub core_parameters: crate::model::CoreParameters,
     pub logprobs: Option<LogprobOptions>,
     pub prompt_logprobs: Option<usize>,
     pub effort: Option<Effort>,

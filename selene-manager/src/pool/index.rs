@@ -168,7 +168,7 @@ pub fn walk_chain(
     start_page: u64,
     max_nodes: usize,
 ) -> Option<ChainWalk> {
-    if page_tokens == 0 {
+    if page_tokens == 0 || max_nodes == 0 {
         return None;
     }
     let end_of = |key: Key| key.consumed_tokens / page_tokens;
@@ -181,6 +181,7 @@ pub fn walk_chain(
     }];
     let endpoint_end = end_of(endpoint.key);
     let mut current = endpoint.clone();
+    let mut steps = 1usize;
     loop {
         let end = end_of(current.key);
         let first = end.checked_sub(u64::from(current.tail_pages))?;
@@ -188,6 +189,12 @@ pub fn walk_chain(
             break;
         }
         let parent_key = current.parent?;
+        if parent_key.consumed_tokens == 0
+            || parent_key.consumed_tokens >= current.key.consumed_tokens
+            || steps >= max_nodes
+        {
+            return None;
+        }
         let parent = index.get(source, parent_key, endpoint.tier).or_else(|| {
             // The manager reads a chain record by record from its own memory or disk.
             if source != SourceId::Manager {
@@ -204,6 +211,7 @@ pub fn walk_chain(
         if end_of(parent.key) != first || nodes.len() >= max_nodes {
             return None;
         }
+        steps += 1;
         // A checkpoint that ends in the page its parent ended in holds no page of its
         // own, and a record with no page and no row is not part of a claim.
         if parent.tail_pages > 0 {
@@ -390,5 +398,32 @@ mod tests {
         let endpoint = entry(384, 3, Some((128, 1)), 3, Tier::Dram);
         index.upsert(SOURCE, endpoint.clone());
         assert!(walk_chain(&index, SOURCE, &endpoint, 64, 0, 100).is_none());
+    }
+
+    #[test]
+    fn walk_chain_rejects_self_parent_cycles_and_zero_page_chains_beyond_max_nodes() {
+        // Self-parenting zero-tail entry must terminate and return None.
+        let mut index = ScopeIndex::default();
+        let self_parent = entry(128, 1, Some((128, 1)), 0, Tier::Dram);
+        index.upsert(SOURCE, self_parent.clone());
+        assert!(walk_chain(&index, SOURCE, &self_parent, 64, 0, 100).is_none());
+
+        // Two-node cycle with tail_pages == 0 must terminate and return None.
+        let mut index = ScopeIndex::default();
+        let a = entry(128, 1, Some((128, 2)), 0, Tier::Dram);
+        let b = entry(128, 2, Some((128, 1)), 0, Tier::Dram);
+        index.upsert(SOURCE, a.clone());
+        index.upsert(SOURCE, b);
+        assert!(walk_chain(&index, SOURCE, &a, 64, 0, 100).is_none());
+
+        // Strictly decreasing zero-tail chain longer than max_nodes must be bounded.
+        let mut index = ScopeIndex::default();
+        index.upsert(SOURCE, entry(128, 0, None, 2, Tier::Dram));
+        index.upsert(SOURCE, entry(129, 1, Some((128, 0)), 0, Tier::Dram));
+        index.upsert(SOURCE, entry(130, 2, Some((129, 1)), 0, Tier::Dram));
+        let tip = entry(131, 3, Some((130, 2)), 0, Tier::Dram);
+        index.upsert(SOURCE, tip.clone());
+        assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 3).is_none());
+        assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 4).is_some());
     }
 }

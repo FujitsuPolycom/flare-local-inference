@@ -677,7 +677,7 @@ fn publish_inner(
     for (index, rank, body) in ranks {
         builder.rank(index, rank, body)?;
     }
-    let manifest = builder.sign(key)?;
+    let signed = builder.sign_envelope(key)?;
     let publisher = crate::runtime_core::Publisher {
         name: request
             .core
@@ -693,8 +693,9 @@ fn publish_inner(
         public_key: request.public_key,
         development: core.publisher.as_ref().is_some_and(|p| p.development),
     };
-    let verified = crate::core::protection::verify(
-        &manifest,
+    let verified = crate::core::protection::verify_with_bodies(
+        &signed.manifest,
+        signed.body_store(),
         std::slice::from_ref(&publisher),
         crate::core::protection::Selection::Deployment {
             deployment: 0,
@@ -712,16 +713,17 @@ fn publish_inner(
             .collect(),
     };
     schema::validate_locations(&set)?;
-    let bytes = primary_bytes(&manifest, &set, &primary)?;
-    match &mut destination {
-        Destination::Directory(root) => write_primary(root, &bytes)?,
-        Destination::Cache(_, staging) => staging.write("model.safetensors", &bytes)?,
-    }
-    metadata_phase.finish(format!("{} metadata bytes", bytes.len()));
+    let primary_nbytes = match &mut destination {
+        Destination::Directory(root) => write_primary(root, &signed, &set, &primary)?,
+        Destination::Cache(_, staging) => {
+            write_primary_to_file(&staging.directory().join("model.safetensors"), &signed, &set, &primary)?
+        }
+    };
+    metadata_phase.finish(format!("{primary_nbytes} metadata bytes"));
     let mut published: Vec<PublishedPayload> = published.into_values().collect();
     published.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(Published {
-        manifest,
+        manifest: signed.manifest,
         payloads: published,
         directory,
     })
@@ -767,16 +769,69 @@ fn staging_name(destination: &Destination<'_>, name: &str) -> PathBuf {
     }
 }
 
-fn write_primary(root: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
+fn write_primary(
+    root: &Path,
+    signed: &crate::core::protection::SignedEnvelope,
+    set: &wire::LocationSet,
+    payloads: &[(String, Vec<u8>)],
+) -> Result<u64, crate::Error> {
     let temporary = root.join(".model.safetensors.tmp");
     if root.join("model.safetensors").exists() {
         return Err(invalid("primary already exists in the export directory"));
     }
-    std::fs::write(&temporary, bytes).map_err(|e| io("write staged primary", e))?;
-    std::fs::hard_link(&temporary, root.join("model.safetensors"))
-        .map_err(|e| io("publish primary", e))?;
+    let result = write_primary_to_file(&temporary, signed, set, payloads);
+    let nbytes = match result {
+        Ok(nbytes) => nbytes,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if let Err(error) = std::fs::hard_link(&temporary, root.join("model.safetensors")) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io("publish primary", error));
+    }
     std::fs::remove_file(&temporary).map_err(|e| io("remove staged primary", e))?;
-    Ok(())
+    Ok(nbytes)
+}
+
+fn write_primary_to_file(
+    path: &Path,
+    signed: &crate::core::protection::SignedEnvelope,
+    set: &wire::LocationSet,
+    payloads: &[(String, Vec<u8>)],
+) -> Result<u64, crate::Error> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io("create staged primary", e))?;
+    let mut writer = ContainerWriter::new(&mut file, container::PAYLOAD_FORMAT)?;
+    writer.add(
+        crate::core::reader::MANIFEST,
+        signed.manifest.len() as u64,
+        Source::Bytes(signed.manifest.clone()),
+    )?;
+    let locations = wire::LocationSet::encode_to_vec(set);
+    writer.add(
+        crate::core::reader::LOCATIONS,
+        locations.len() as u64,
+        Source::Bytes(locations),
+    )?;
+    for (sha256, bytes) in &signed.external_bodies {
+        let name = crate::core::reader::external_body_tensor(sha256);
+        writer.add(&name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+    }
+    for (name, bytes) in payloads {
+        writer.add(name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+    }
+    writer.finish()?;
+    file.sync_all().map_err(|e| io("sync staged primary", e))?;
+    let nbytes = file
+        .metadata()
+        .map_err(|e| io("stat staged primary", e))?
+        .len();
+    Ok(nbytes)
 }
 
 fn hash_file(path: &Path, nbytes: u64) -> Result<PayloadId, crate::Error> {
@@ -942,31 +997,6 @@ impl Destination<'_> {
             Destination::Cache(_, staging) => staging.directory().join(relative).exists(),
         }
     }
-}
-
-fn primary_bytes(
-    manifest: &[u8],
-    set: &wire::LocationSet,
-    payloads: &[(String, Vec<u8>)],
-) -> Result<Vec<u8>, crate::Error> {
-    let mut bytes = Vec::new();
-    let mut writer = ContainerWriter::new(&mut bytes, container::PAYLOAD_FORMAT)?;
-    writer.add(
-        crate::core::reader::MANIFEST,
-        manifest.len() as u64,
-        Source::Bytes(manifest.to_vec()),
-    )?;
-    let locations = wire::LocationSet::encode_to_vec(set);
-    writer.add(
-        crate::core::reader::LOCATIONS,
-        locations.len() as u64,
-        Source::Bytes(locations),
-    )?;
-    for (name, bytes) in payloads {
-        writer.add(name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
-    }
-    writer.finish()?;
-    Ok(bytes)
 }
 
 fn executable_role(kind: wire::ExecutableKind) -> i32 {

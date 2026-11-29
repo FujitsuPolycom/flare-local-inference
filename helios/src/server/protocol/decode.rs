@@ -46,6 +46,33 @@ fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
+    let object = value
+        .as_object()
+        .ok_or("core_parameters must be a JSON object")?;
+    let mut result = crate::model::CoreParameters::new();
+    for (name, value) in object {
+        if name.is_empty() {
+            return Err("core_parameters names must be nonempty".into());
+        }
+        let number = value
+            .as_number()
+            .ok_or_else(|| format!("core_parameters.{name} must be a finite FP32 number"))?;
+        let wide = number
+            .as_f64()
+            .filter(|value| value.is_finite() && value.abs() <= f32::MAX as f64)
+            .ok_or_else(|| format!("core_parameters.{name} must be a finite FP32 number"))?;
+        let narrowed = wide as f32;
+        if !narrowed.is_finite() || (wide != 0. && narrowed == 0.) {
+            return Err(format!("core_parameters.{name} is outside the finite FP32 range").into());
+        }
+        result.insert(
+            name.clone(),
+            crate::model::contract::canonical_core_parameter(narrowed),
+        );
+    }
+    Ok(result)
+}
 fn strings(v: Option<&Value>) -> Result<Vec<String>> {
     match v {
         None | Some(Value::Null) => Ok(vec![]),
@@ -584,6 +611,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
             options.template.insert(key.into(), value.clone());
         }
     }
+    if present(body, "core_parameters") {
+        options.core_parameters = core_parameter_map(&body["core_parameters"])?;
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]
@@ -938,6 +968,50 @@ mod tests {
             let mut message =
                 serde_json::json!({"tool_calls":[{"function":{"arguments":invalid}}]});
             assert!(normalize_tool_arguments(&mut message).is_err());
+        }
+    }
+    #[test]
+    fn core_parameters_decode_consistently_across_all_generation_protocols() {
+        for (protocol, mut body) in [
+            (Protocol::Chat, json!({"messages":[{"role":"user","content":"x"}]})),
+            (Protocol::Completions, json!({"prompt":"x"})),
+            (Protocol::Responses, json!({"input":"x"})),
+            (Protocol::Messages, json!({"max_tokens": 4, "messages":[{"role":"user","content":"x"}]})),
+        ] {
+            body.as_object_mut()
+                .unwrap()
+                .insert("core_parameters".into(), json!({"alpha": 0.5, "zero": -0.0}));
+            let decoded = decode(protocol, body, false).unwrap();
+            assert_eq!(decoded.request.options.core_parameters["alpha"], 0.5);
+            assert_eq!(
+                decoded.request.options.core_parameters["zero"].to_bits(),
+                0.0f32.to_bits()
+            );
+        }
+
+        let chat = |extra: Value| {
+            let mut body = json!({"messages":[{"role":"user","content":"x"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            decode(Protocol::Chat, body, false)
+        };
+        assert!(chat(json!({"core_parameters": null})).unwrap().request.options.core_parameters.is_empty());
+        let boundary: Value =
+            serde_json::from_str("340282346638528859811704183484516925441").unwrap();
+        let decoded = chat(json!({"core_parameters": {"alpha": boundary}})).unwrap();
+        assert_eq!(decoded.request.options.core_parameters["alpha"], f32::MAX);
+        for invalid in [
+            json!({"core_parameters": []}),
+            json!({"core_parameters": 1}),
+            json!({"core_parameters": {"": 0.5}}),
+            json!({"core_parameters": {"alpha": null}}),
+            json!({"core_parameters": {"alpha": true}}),
+            json!({"core_parameters": {"alpha": "0.5"}}),
+            json!({"core_parameters": {"alpha": 1e100}}),
+            json!({"core_parameters": {"alpha": 1e-100}}),
+        ] {
+            assert!(chat(invalid.clone()).is_err(), "{invalid}");
         }
     }
 }

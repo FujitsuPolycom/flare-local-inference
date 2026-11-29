@@ -166,8 +166,8 @@ fn select_verified_deployments(
 > {
     use flare_helios::core::protection;
 
-    let catalog = protection::verify(
-        &metadata.envelope,
+    let catalog = protection::verify_metadata(
+        metadata,
         publishers,
         protection::Selection::Catalog,
     )?;

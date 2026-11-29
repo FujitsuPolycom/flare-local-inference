@@ -707,8 +707,8 @@ impl VerifiedCore {
                     .transpose()?;
                 let profiles = payload_publisher_profiles(publishers)?;
                 let metadata = payload_reader::Metadata::open(path)?;
-                let verified = payload_auth::verify(
-                    &metadata.envelope,
+                let verified = payload_auth::verify_metadata(
+                    &metadata,
                     &profiles,
                     payload_auth::Selection::Catalog,
                 )?;
@@ -734,8 +734,8 @@ impl VerifiedCore {
         }
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
-        let verified = payload_auth::verify(
-            &metadata.envelope,
+        let verified = payload_auth::verify_metadata(
+            &metadata,
             &profiles,
             payload_auth::Selection::Catalog,
         )?;
@@ -2200,7 +2200,7 @@ impl PayloadVerifiedCore {
     ) -> Result<Self> {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
-        let verified = payload_auth::verify(&metadata.envelope, &profiles, selection)?;
+        let verified = payload_auth::verify_metadata(&metadata, &profiles, selection)?;
         let deployment = verified
             .deployment()
             .ok_or_else(|| invalid("catalog verification selects no deployment"))?;

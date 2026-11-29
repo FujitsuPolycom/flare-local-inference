@@ -17,7 +17,7 @@
 use crate::store::TierStore;
 
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -82,6 +82,7 @@ struct Inbound {
     /// Read jobs whose replies are awaited.
     reads: usize,
     disk_started: Option<Instant>,
+    used_disk: bool,
     disk_bytes: u64,
     error: Option<Error>,
     /// The upload from memory slots has been handed to the memory store.
@@ -804,22 +805,17 @@ impl CompositeStore {
     }
 
     fn waiting_spills(&self) -> Vec<PrefixKey> {
-        let mut waiting = BinaryHeap::with_capacity(MAX_SPILLS + 1);
-        for (key, parked) in &self.parked {
-            if !parked.writing
-                && let Some(node) = self.memory.index().node(key)
-            {
-                waiting.push((node.accessed(), *key));
-                if waiting.len() > MAX_SPILLS {
-                    waiting.pop();
-                }
-            }
-        }
-        waiting
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(_, key)| key)
-            .collect()
+        let mut waiting: Vec<(u64, PrefixKey)> = self
+            .parked
+            .iter()
+            .filter_map(|(key, parked)| {
+                (!parked.writing)
+                    .then(|| self.memory.index().node(key).map(|node| (node.accessed(), *key)))
+                    .flatten()
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|&(accessed, _)| accessed);
+        waiting.into_iter().map(|(_, key)| key).collect()
     }
 
     /// Write cold parked records until their slots can cover the demand.
@@ -952,6 +948,7 @@ impl CompositeStore {
             match self.start_read(fetch, key, tail_pages, bucket, row) {
                 Ok(()) => {
                     inbound.disk_started.get_or_insert_with(Instant::now);
+                    inbound.used_disk = true;
                     inbound.nodes[index].state = NodeState::Reading;
                     inbound.reads += 1;
                     self.disk_inbound_rate.started();
@@ -1122,7 +1119,14 @@ impl CompositeStore {
                 // leave it pinned and incomplete.
                 let _ = self.memory.complete_record(&node, false);
             }
-            (Err(error), _) => {
+            (Err(error), position) => {
+                let _ = self.memory.complete_record(&node, false);
+                if let Some(index) = position {
+                    inbound.nodes[index].state = NodeState::Waiting;
+                }
+                if error.is_record_read() {
+                    self.disk.quarantine_corrupt(&node);
+                }
                 inbound.error.get_or_insert(error);
             }
         }
@@ -1149,7 +1153,7 @@ impl CompositeStore {
                 }
                 self.disk.reused(key);
                 self.stats.fetched += 1;
-                let tier = if inbound.disk_started.is_some() {
+                let tier = if inbound.used_disk {
                     crate::Tier::Nvme
                 } else {
                     crate::Tier::Dram
@@ -1268,6 +1272,16 @@ impl HostStore for CompositeStore {
         }
         let short = self.memory.shortfall(needed);
         if short > 0 && short > self.spillable_slots() {
+            if let Some(parent) = &parent
+                && (self.outbound.contains_key(parent) || self.unwritten_ancestor(parent).is_some())
+            {
+                let root = self.unwritten_ancestor(parent).unwrap_or(*parent);
+                if self.parked.get(&root).is_some_and(|p| !p.writing) {
+                    let _ = self.spill(root);
+                }
+                self.stats.store_skipped += 1;
+                return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+            }
             let result = self.disk.store(checkpoint);
             match &result {
                 Ok(outcome) if *outcome != StoreOutcome::Queued => self.stats.store_skipped += 1,
@@ -1386,6 +1400,7 @@ impl HostStore for CompositeStore {
             disk_pinned: Vec::new(),
             reads: 0,
             disk_started: None,
+            used_disk: false,
             disk_bytes: 0,
             error: None,
             uploading: false,
@@ -1609,14 +1624,14 @@ impl HostStore for CompositeStore {
             events.clear();
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.disk.close()?;
-        self.memory.close()?;
+        let disk = self.disk.close();
+        let memory = self.memory.close();
         self.outbound.clear();
         self.parked.clear();
         self.inbound.clear();
         self.jobs.clear();
         self.stale.clear();
-        Ok(())
+        disk.and(memory)
     }
 }
 
@@ -5986,6 +6001,162 @@ mod tests {
         }
         let expected_row: Vec<u8> = (0..4096).map(|j| ((j / 64) % 2) as u8).collect();
         assert_eq!(gpu.rows.lock().unwrap()[&5], expected_row);
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn corrupt_ancestor_v3_page_is_quarantined_and_replaceable() {
+        let Some(directory) = test_directory("v3-quarantine", "1") else {
+            return;
+        };
+        let geometry = vec![rank(PAGE_TOKENS, &[("kv", 4096)], 4096)];
+        let layout = Layout::new(&geometry).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let h = history(10 * PAGE_TOKENS + 2);
+        for p in 0..10u32 {
+            let data: Vec<u8> = (0..4096).map(|j| ((j / 64 + p as usize) % 7) as u8).collect();
+            gpu.pages.lock().unwrap().insert(p, data);
+        }
+        let row_bytes: Vec<u8> = (0..4096).map(|j| ((j / 64) % 5) as u8).collect();
+        gpu.rows.lock().unwrap().insert(0, row_bytes.clone());
+        gpu.rows.lock().unwrap().insert(1, row_bytes);
+
+        let open_store = || {
+            let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+            let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), copier.clone()).unwrap();
+            let guard = crate::testing::directory_lock(&directory).unwrap();
+            let scanned = record::scan(
+                &guard,
+                &IDENTITY,
+                &FINGERPRINT,
+                PAGE_TOKENS,
+                &record::rank_sizes(&geometry),
+            )
+            .unwrap();
+            let disk_copier =
+                crate::testing::SimulatedGpu::shared_with(&geometry, gpu.clone()).unwrap();
+            let disk = DiskStore::new(
+                guard,
+                IDENTITY,
+                FINGERPRINT,
+                1 << 30,
+                geometry.clone(),
+                scanned,
+                Box::new(Staged::new(
+                    Some(pool),
+                    disk_copier,
+                    DiskThread::start("v3-quarantine").unwrap(),
+                )),
+            )
+            .unwrap();
+            CompositeStore::new(memory, disk).unwrap()
+        };
+
+        let mut ids = Ids::new();
+        let c1 = checkpoint(
+            &mut ids,
+            &h,
+            5 * PAGE_TOKENS + 1,
+            None,
+            (0..5).map(crate::PageId).collect(),
+            5,
+            crate::StateSlotId(0),
+        );
+        let c2 = checkpoint(
+            &mut ids,
+            &h,
+            10 * PAGE_TOKENS + 2,
+            Some(c1.key.consumed_tokens),
+            (0..10).map(crate::PageId).collect(),
+            5,
+            crate::StateSlotId(1),
+        );
+
+        let mut store = open_store();
+        for c in [&c1, &c2] {
+            assert_eq!(store.store(c).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, &mut Vec::new(), |s| s.memory.record(&c.key).is_some());
+            store.spill(c.key);
+            poll_until(&mut store, &mut Vec::new(), |s| {
+                s.disk.index().node(&c.key).is_some_and(|n| n.ready)
+            });
+        }
+        let c1_rec = store.disk.record(&c1.key).unwrap().clone();
+        assert!(c1_rec.header.packed.is_none(), "test expects unpacked v3 record");
+        store.close().unwrap();
+        drop(store);
+
+        // Corrupt a page byte inside parent c1's v3 file.
+        let mut c1_bytes = fs::read(&c1_rec.path).unwrap();
+        let page_off = c1_rec.header.page_segment as usize;
+        c1_bytes[page_off + 4] ^= 0xFF;
+        fs::write(&c1_rec.path, &c1_bytes).unwrap();
+
+        let mut store = open_store();
+        let hit = store.lookup(&h, 0, u64::MAX).unwrap();
+        assert_eq!(hit.key, c2.key);
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: c2.key,
+                    pages: (300..310).map(crate::PageId).collect(),
+                    slot: crate::StateSlotId(6),
+                },
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| s.inbound.is_empty());
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StoreEvent::Fetched { result: Err(_), .. })));
+        assert!(store.memory.record(&c1.key).is_none());
+        assert!(
+            store.lookup(&h, 0, u64::MAX).is_none(),
+            "corrupt v3 ancestor c1 must be quarantined from subsequent child lookups"
+        );
+
+        // Recapturing c1 replaces the quarantined disk copy cleanly so c2 restores again.
+        let c1_repair = checkpoint(
+            &mut ids,
+            &h,
+            5 * PAGE_TOKENS + 1,
+            None,
+            (0..5).map(crate::PageId).collect(),
+            5,
+            crate::StateSlotId(0),
+        );
+        assert_eq!(store.store(&c1_repair).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut Vec::new(), |s| {
+            s.disk.index().node(&c1.key).is_some_and(|n| n.ready)
+        });
+        let repaired_hit = store
+            .lookup(&h, 0, u64::MAX)
+            .expect("child c2 must be selectable once v3 ancestor c1 is repaired");
+        assert_eq!(repaired_hit.key, c2.key);
+        store
+            .fetch(
+                repaired_hit,
+                InboundTicket {
+                    key: c2.key,
+                    pages: (400..410).map(crate::PageId).collect(),
+                    slot: crate::StateSlotId(5),
+                },
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| s.inbound.is_empty());
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. })));
+        for p in 0..10u32 {
+            let expected: Vec<u8> = (0..4096)
+                .map(|j| ((j / 64 + p as usize) % 7) as u8)
+                .collect();
+            assert_eq!(gpu.pages.lock().unwrap()[&(400 + p)], expected);
+        }
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();

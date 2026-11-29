@@ -66,8 +66,12 @@ impl SliceLayout {
                 row_offset: row,
                 row_len,
             });
-            page += page_len;
-            row += row_len;
+            page = page
+                .checked_add(page_len)
+                .ok_or_else(|| Error::new("page record size overflow"))?;
+            row = row
+                .checked_add(row_len)
+                .ok_or_else(|| Error::new("row record size overflow"))?;
         }
         if page != geometry.page_record_bytes || row != geometry.row_record_bytes {
             return Err(Error::new(
@@ -197,6 +201,48 @@ impl SliceLayout {
         if row {
             let to = self.row_at(rank, pages) as usize;
             window[to..to + r.row_len as usize].copy_from_slice(&packed[at..]);
+        }
+        Ok(())
+    }
+
+    /// Write packed bytes into rank `rank`'s slices of a shared window buffer
+    /// without forming a mutable reference over other ranks' slices.
+    ///
+    /// # Safety
+    /// `window` must point to `window_len` writable bytes valid for this call,
+    /// and no other thread may read or write rank `rank`'s slices concurrently.
+    pub unsafe fn scatter_disjoint(
+        &self,
+        rank: usize,
+        window: *mut u8,
+        window_len: usize,
+        pages: u32,
+        row: bool,
+        packed: &[u8],
+    ) -> Result<()> {
+        self.check(rank, window_len, pages, row)?;
+        if packed.len() as u64 != self.slice_bytes(rank, pages, row) {
+            return Err(Error::new("a packed slice's length does not fit its pages"));
+        }
+        let r = &self.ranks[rank];
+        let mut at = 0usize;
+        for page in 0..pages {
+            let to = self.page_at(rank, page) as usize;
+            let len = r.page_len as usize;
+            // SAFETY: `check` verified the slice bounds inside `window_len`, and
+            // rank `rank`'s slices are disjoint from every other rank's slices.
+            unsafe {
+                std::ptr::copy_nonoverlapping(packed.as_ptr().add(at), window.add(to), len);
+            }
+            at += len;
+        }
+        if row {
+            let to = self.row_at(rank, pages) as usize;
+            let len = r.row_len as usize;
+            // SAFETY: as above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(packed.as_ptr().add(at), window.add(to), len);
+            }
         }
         Ok(())
     }
@@ -394,5 +440,25 @@ mod tests {
         }
         assert!(layout.slice_sums(3, &bytes, 2, true).is_err());
         assert!(layout.slice_sums(0, &bytes, 1, true).is_err());
+    }
+
+    #[test]
+    fn scatter_disjoint_matches_gather_across_ranks() {
+        let layout = SliceLayout::new(&geometry(3)).unwrap();
+        let expected = window(&layout, 2, true);
+        let mut out = vec![0u8; expected.len()];
+        let base = out.as_mut_ptr();
+        let len = out.len();
+        for rank in 0..3 {
+            let mut packed = vec![0u8; layout.slice_bytes(rank, 2, true) as usize];
+            layout.gather(rank, &expected, 2, true, &mut packed).unwrap();
+            // SAFETY: `out` is valid for `len` bytes and each rank's slices are disjoint.
+            unsafe {
+                layout
+                    .scatter_disjoint(rank, base, len, 2, true, &packed)
+                    .unwrap();
+            }
+        }
+        assert_eq!(out, expected);
     }
 }

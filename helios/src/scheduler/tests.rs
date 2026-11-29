@@ -3799,6 +3799,51 @@ fn growable_request_longer_than_the_pool_finishes_instead_of_yielding() {
 }
 
 #[test]
+fn growable_request_with_shared_prefix_longer_than_pool_finishes_instead_of_preempting() {
+    let mut scheduler = scheduler(2, 4, 4);
+    // First populate a 2-page (128-token) prefix checkpoint in the 4-page pool.
+    let seed_spec = spec(128, 1);
+    let seed_prompt = seed_spec.prompt.clone();
+    let seed = scheduler.admit(seed_spec).unwrap();
+    let mut fence = 1;
+    while scheduler.request(seed).unwrap().phase != RequestPhase::Finishing {
+        sample_round(&mut scheduler, fence);
+        fence += 1;
+        assert!(fence < 100);
+    }
+    let checkpoint = scheduler.finish(seed).unwrap().unwrap();
+
+    // Admit a growable request reusing those 2 shared pages, plus a short prompt extension.
+    let mut prompt = seed_prompt;
+    prompt.extend(std::iter::repeat_n(9u32, 12));
+    let handle = scheduler
+        .admit(RequestSpec {
+            prompt,
+            growable_output: true,
+            ..spec(1, 400)
+        })
+        .unwrap();
+    assert_eq!(scheduler.request(handle).unwrap().prefix(), Some(checkpoint));
+    assert_eq!(scheduler.request(handle).unwrap().shared_pages.len(), 2);
+
+    // Decode until hitting the 4-page (256-token) pool limit. Because shared_pages count toward
+    // held pages, refill_reservations must finish the request early instead of preempting it.
+    while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+        sample_round(&mut scheduler, fence);
+        fence += 1;
+        assert!(fence < 1000, "the request never finished");
+        assert!(
+            !scheduler.request(handle).unwrap().preempted(),
+            "a request at the physical KV pool limit must finish early rather than preempt"
+        );
+    }
+    let request = scheduler.request(handle).unwrap();
+    assert!(!request.preempted());
+    assert!(request.consumed_tokens + 2 > 4 * 64);
+    assert_eq!(scheduler.stats().preemptions, 0);
+}
+
+#[test]
 fn requests_that_cannot_grow_keep_their_reservation_and_are_never_preempted() {
     let mut scheduler = scheduler(2, 8, 4);
     let reserved = scheduler.admit(spec(60, 190)).unwrap();

@@ -14,6 +14,7 @@
 //! packet the manager might still send for it, so nothing lands in a slot after it
 //! is gone.
 //!
+use super::shm::Region;
 pub use crate::shared::rdma::Handshake;
 use std::{io, net::IpAddr, sync::Arc};
 
@@ -31,6 +32,8 @@ mod verbs {
         device: Arc<rdma::Device>,
         mr: *mut ffi::ibv_mr,
         base: u64,
+        // Retained by the device so a quarantined registration keeps its mapping alive.
+        _region: Arc<Region>,
     }
 
     // SAFETY: the registration is immutable and libibverbs allows concurrent use.
@@ -40,18 +43,13 @@ mod verbs {
 
     impl Device {
         /// Register private staging on the device matching the data socket address.
-        ///
-        /// # Safety
-        /// The range must remain mapped at this address until the device is dropped.
-        pub unsafe fn open(
-            base: *mut u8,
-            len: usize,
-            local_address: IpAddr,
-        ) -> io::Result<Arc<Self>> {
+        pub(crate) fn open(region: Arc<Region>, local_address: IpAddr) -> io::Result<Arc<Self>> {
             let device = rdma::Device::open(local_address)?;
             let access = ffi::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0
                 | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0;
-            // SAFETY: the caller keeps the range mapped for this registration's lifetime.
+            let base = region.base() as *mut u8;
+            let len = region.len();
+            // SAFETY: `_region` stays owned by `Device` until after `ibv_dereg_mr` in `Drop`.
             let mr = unsafe { ffi::ibv_reg_mr(device.pd, base.cast(), len, access as i32) };
             if mr.is_null() {
                 return Err(io::Error::last_os_error());
@@ -60,6 +58,7 @@ mod verbs {
                 device,
                 mr,
                 base: base as u64,
+                _region: region,
             }))
         }
     }
@@ -122,10 +121,7 @@ mod absent {
     pub struct Device;
 
     impl Device {
-        /// # Safety
-        ///
-        /// Never registers anything.
-        pub unsafe fn open(_: *mut u8, _: usize, _: IpAddr) -> io::Result<Arc<Self>> {
+        pub(crate) fn open(_: Arc<Region>, _: IpAddr) -> io::Result<Arc<Self>> {
             Err(invalid("this build has no RDMA support"))
         }
     }

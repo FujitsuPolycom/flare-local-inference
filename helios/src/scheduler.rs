@@ -265,9 +265,14 @@ pub struct LiveRequest {
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
     admission_order: u64,
+    core_parameters: crate::model::CoreParameters,
 }
 
 impl LiveRequest {
+    pub fn core_parameters(&self) -> &crate::model::CoreParameters {
+        &self.core_parameters
+    }
+
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
         self.checkpoints.clone()
     }
@@ -596,6 +601,7 @@ struct Slot {
 pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
+    core_parameters: crate::model::CoreParameters,
 }
 
 impl AdmissionPlan {
@@ -875,16 +881,22 @@ impl RequestScheduler {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
-        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return GraphKind::Prefill;
-        }
         let next_stop = cut
             .unwrap_or(request.prompt_tokens)
             .min(request.prefill_limit())
             .min(request.prompt_tokens);
         let end = (request.consumed_tokens as usize).saturating_add(work);
         let window = self.terminal_prefill_window();
-        if end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window) {
+        let needs_terminal =
+            end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
+        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
+            return if request.deferred_prefill && needs_terminal {
+                GraphKind::TerminalPrefill
+            } else {
+                GraphKind::Prefill
+            };
+        }
+        if needs_terminal {
             GraphKind::TerminalPrefill
         } else {
             GraphKind::Prefill
@@ -906,6 +918,12 @@ impl RequestScheduler {
         let remaining = next_stop.saturating_sub(request.consumed_tokens as usize);
         if remaining == 0 {
             return false;
+        }
+        if request.deferred_prefill {
+            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+                return false;
+            };
+            return self.prefill_work_through(request, max_terminal, cut) >= remaining;
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
@@ -1413,7 +1431,9 @@ impl RequestScheduler {
             if self.fits_next_rounds(request) {
                 continue;
             }
-            let held = request.private_pages.len() + request.reserved_pages.len();
+            let held = request.shared_pages.len()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
             let missing = self
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
@@ -1470,13 +1490,21 @@ impl RequestScheduler {
         {
             return Ok(());
         }
+        let rank = RetentionRank {
+            use_epoch: request.checkpoints.demand_epoch,
+            role: RetentionRole::Endpoint,
+            consumed_tokens: request.consumed_tokens,
+        };
+        let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
         self.free_pages.extend(unused);
-        if let Some(snapshot) = self.retain_snapshot()? {
+        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
             request.phase = RequestPhase::Snapshot;
             request.accounting.terminal_since_ns.get_or_insert(now_ns);
+        } else {
+            self.stats.checkpoint_skip_storage += 1;
         }
         Ok(())
     }
@@ -1518,6 +1546,17 @@ impl RequestScheduler {
     /// Validates the request, builds its prefix history, and looks up the GPU
     /// cache without reserving anything.
     pub fn plan_admission(&mut self, spec: &RequestSpec) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters(spec, &[], &Default::default())
+    }
+
+    /// Validates the request and its resolved core parameters, builds its
+    /// salted prefix history, and looks up the GPU cache without reserving anything.
+    pub fn plan_admission_with_core_parameters(
+        &mut self,
+        spec: &RequestSpec,
+        parameters: &[crate::model::contract::CoreParameter],
+        core_parameters: &crate::model::CoreParameters,
+    ) -> Result<AdmissionPlan> {
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
             || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
@@ -1528,14 +1567,25 @@ impl RequestScheduler {
                 .len()
                 .checked_add(spec.max_new_tokens as usize)
                 .is_none_or(|count| count > self.limits.max_sequence_tokens)
+            || crate::model::contract::validate_resolved_core_parameters(
+                parameters,
+                core_parameters,
+            )
+            .is_err()
         {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Invalid,
-                "request requires a nonempty prompt, positive output limit, and bounded total tokens",
+                "request requires a nonempty prompt, positive output limit, bounded total tokens, and resolved core parameters",
             ));
         }
         self.free_slot()?;
-        let mut history = PrefixHistory::new(self.identity);
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,
@@ -1544,7 +1594,11 @@ impl RequestScheduler {
         let lookup = if spec.prompt_logprobs {
             Lookup { checkpoint: None, consumed_tokens: 0, pages: Vec::new(), snapshot: None }
         } else { self.cache.lookup(&history)? };
-        Ok(AdmissionPlan { history, lookup })
+        Ok(AdmissionPlan {
+            history,
+            lookup,
+            core_parameters: core_parameters.clone(),
+        })
     }
 
     /// Recheck GPU residency while retaining a queued request's validated history.
@@ -1553,6 +1607,7 @@ impl RequestScheduler {
         Ok(AdmissionPlan {
             history: plan.history.clone(),
             lookup: self.cache.lookup(&plan.history)?,
+            core_parameters: plan.core_parameters.clone(),
         })
     }
 
@@ -1596,7 +1651,11 @@ impl RequestScheduler {
         inbound: Option<InboundRequest>,
         accounting: Option<CheckpointAccounting>,
     ) -> Result<Admitted> {
-        let AdmissionPlan { history, lookup } = plan;
+        let AdmissionPlan {
+            history,
+            lookup,
+            core_parameters,
+        } = plan;
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let page_tokens = self.capabilities.page_tokens as u64;
@@ -1787,6 +1846,7 @@ impl RequestScheduler {
             growable_output: spec.growable_output,
             preempted: false,
             admission_order: self.admissions,
+            core_parameters,
         });
         self.admissions += 1;
         if let Some(inbound) = &inbound {
@@ -2820,11 +2880,12 @@ impl RequestScheduler {
                 if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
                     request.phase = request.prompt_phase();
                 }
-                if let Some(capture) = request.checkpoint_capture {
-                    if capture.endpoint == endpoint {
-                        let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
-                        captures.push((lane.request, Some(kind), endpoint, request.phase));
-                    }
+                if !request.deferred_prefill
+                    && let Some(capture) = request.checkpoint_capture
+                    && capture.endpoint == endpoint
+                {
+                    let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
+                    captures.push((lane.request, Some(kind), endpoint, request.phase));
                 }
             }
             if request.phase == RequestPhase::Snapshot

@@ -22,7 +22,7 @@ def test_pyproject_declares_preparation_entrypoint_and_cores():
     assert "ignition*" in includes
     assert not any(name.startswith(("flare", "serve")) for name in includes)
     assert pyproject["project"]["dependencies"] == []
-    assert pyproject["project"]["scripts"] == {"ignition": "ignition.__main__:main"}
+    assert pyproject["project"]["scripts"] == {"ignition-core": "ignition.__main__:main"}
 
 
 def test_core_import_has_no_runtime_or_cuda_side_effects():

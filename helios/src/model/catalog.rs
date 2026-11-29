@@ -127,22 +127,66 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             graph.sampling_mode,
         )?;
     }
-    for kind in [
-        GraphKind::Init,
-        GraphKind::Restore,
-        GraphKind::Snapshot,
-        GraphKind::Resume,
-        GraphKind::Decode,
-    ] {
-        if kind == GraphKind::Decode && !config.speculative_widths.is_empty() {
-            continue;
+    let lifecycle_batches: std::collections::BTreeSet<usize> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| {
+            matches!(
+                graph.kind,
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Resume
+            ) && graph.token_capacity == 1
+                && graph.prefill_capacity == 0
+                && graph.sampling_mode == SamplingMode::General
+        })
+        .map(|graph| graph.batch_capacity)
+        .collect();
+    if lifecycle_batches.is_empty() {
+        return Err("prepared model lacks lifecycle graphs".into());
+    }
+    let generation_batches: std::collections::BTreeSet<usize> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| {
+            if config.speculative_widths.is_empty() {
+                graph.kind == GraphKind::Decode
+                    && graph.token_capacity == 1
+                    && graph.prefill_capacity == 0
+                    && graph.sampling_mode == SamplingMode::General
+            } else {
+                graph.kind == GraphKind::Speculative
+            }
+        })
+        .map(|graph| graph.batch_capacity)
+        .collect();
+    if generation_batches.is_empty() {
+        let missing = if config.speculative_widths.is_empty() {
+            "Decode"
+        } else {
+            "speculative"
+        };
+        return Err(format!("prepared model lacks {missing} graph").into());
+    }
+    let required_batches: std::collections::BTreeSet<usize> =
+        lifecycle_batches.union(&generation_batches).copied().collect();
+    for &batch in &required_batches {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+        ] {
+            select(config, manifest, kind, batch, 1, 0, SamplingMode::General)?;
         }
-        if !manifest
-            .graphs
-            .iter()
-            .any(|graph| graph.kind == kind && graph.token_capacity == 1 && graph.prefill_capacity == 0 && graph.sampling_mode == SamplingMode::General)
-        {
-            return Err(format!("prepared model lacks {kind:?} graph").into());
+        if config.speculative_widths.is_empty() {
+            select(
+                config,
+                manifest,
+                GraphKind::Decode,
+                batch,
+                1,
+                0,
+                SamplingMode::General,
+            )?;
         }
     }
     select(
@@ -166,22 +210,30 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         )?;
     }
     if !config.speculative_widths.is_empty() {
-        if !manifest.graphs.iter().any(|graph| {
-            graph.kind == GraphKind::Speculative && graph.token_capacity == 1
-        }) {
-            return Err("prepared model lacks width-one speculative graph".into());
-        }
-        if config.speculative_widths.iter().any(|&width| width > 1)
-            && manifest.graphs.iter().any(|graph| {
+        let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
+        for &batch in &required_batches {
+            if !manifest.graphs.iter().any(|graph| {
                 graph.kind == GraphKind::Speculative
+                    && graph.batch_capacity == batch
                     && graph.token_capacity == 1
-                    && graph.batch_capacity * 2 <= config.speculative_token_capacity
-            })
-            && !manifest.graphs.iter().any(|graph| {
-                graph.kind == GraphKind::Speculative && graph.token_capacity > 1
-            })
-        {
-            return Err("prepared model lacks wider speculative graph".into());
+            }) {
+                return Err(format!(
+                    "prepared model lacks width-one speculative graph for batch {batch}"
+                )
+                .into());
+            }
+            if has_wider_width
+                && batch * 2 <= config.speculative_token_capacity
+                && !manifest.graphs.iter().any(|graph| {
+                    graph.kind == GraphKind::Speculative
+                        && graph.batch_capacity == batch
+                        && graph.token_capacity > 1
+                })
+            {
+                return Err(
+                    format!("prepared model lacks speculative graph for batch {batch}").into(),
+                );
+            }
         }
     }
     Ok(())

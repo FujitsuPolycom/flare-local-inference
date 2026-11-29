@@ -74,32 +74,46 @@ Next == (\E s \in Slots : Admit(state, state', s))
      \/ UnconfirmedDrain(state, state')
      \/ ConfirmedDrain(state, state')
 
-TypeOK == /\ state.submitted \in 0..MaxSubmissions
-          /\ state.completed \in 0..state.submitted
-          /\ state.phase \in [Slots -> {Free, Live, Retiring}]
-          /\ state.generation \in [Slots -> 1..MaxGeneration]
-          /\ state.lastUse \in [Slots -> 0..state.submitted]
-          /\ Len(state.queue) <= 2
+WellTyped(st) ==
+    /\ st.submitted \in 0..MaxSubmissions
+    /\ st.completed \in 0..st.submitted
+    /\ st.phase \in [Slots -> {Free, Live, Retiring}]
+    /\ st.generation \in [Slots -> 1..MaxGeneration]
+    /\ st.lastUse \in [Slots -> 0..st.submitted]
+    /\ Len(st.queue) <= 2
 
-OrderedCompletions ==
-    /\ \A i \in 1..Len(state.queue) :
-        state.completed < state.queue[i].fence
-        /\ state.queue[i].fence <= state.submitted
-    /\ \A i \in 1..(Len(state.queue) - 1) :
-        state.queue[i].fence < state.queue[i + 1].fence
+OrderedCompletionsAt(st) ==
+    /\ \A i \in 1..Len(st.queue) :
+        st.completed < st.queue[i].fence
+        /\ st.queue[i].fence <= st.submitted
+    /\ \A i \in 1..(Len(st.queue) - 1) :
+        st.queue[i].fence < st.queue[i + 1].fence
 
-QueuedReferencesRetainOwnership ==
-    \A i \in 1..Len(state.queue) :
-        \A s \in state.queue[i].members :
-            /\ state.phase[s] # Free
-            /\ state.generation[s] = state.queue[i].generation[s]
-            /\ state.lastUse[s] >= state.queue[i].fence
+QueuedReferencesRetainOwnershipAt(st) ==
+    \A i \in 1..Len(st.queue) :
+        \A s \in st.queue[i].members :
+            /\ st.phase[s] # Free
+            /\ st.generation[s] = st.queue[i].generation[s]
+            /\ st.lastUse[s] >= st.queue[i].fence
 
-RetirementWaitsForCompletion ==
-    \A s \in Slots : state.phase[s] = Retiring => state.lastUse[s] > state.completed
+RetirementWaitsForCompletionAt(st) ==
+    \A s \in Slots : st.phase[s] = Retiring => st.lastUse[s] > st.completed
 
-FeedbackIsExclusive ==
-    \A i \in 1..Len(state.queue) : state.queue[i].barrier = 1 => Len(state.queue) = 1
+FeedbackIsExclusiveAt(st) ==
+    \A i \in 1..Len(st.queue) : st.queue[i].barrier = 1 => Len(st.queue) = 1
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ OrderedCompletionsAt(st)
+    /\ QueuedReferencesRetainOwnershipAt(st)
+    /\ RetirementWaitsForCompletionAt(st)
+    /\ FeedbackIsExclusiveAt(st)
+
+TypeOK == WellTyped(state)
+OrderedCompletions == OrderedCompletionsAt(state)
+QueuedReferencesRetainOwnership == QueuedReferencesRetainOwnershipAt(state)
+RetirementWaitsForCompletion == RetirementWaitsForCompletionAt(state)
+FeedbackIsExclusive == FeedbackIsExclusiveAt(state)
 
 QueueFence(st, i) == IF i <= Len(st.queue) THEN st.queue[i].fence ELSE 0
 QueueMask(st, i) == IF i <= Len(st.queue) THEN Mask(st.queue[i].members) ELSE 0
@@ -122,12 +136,16 @@ Decode(v) ==
         queue |-> IF v[9] = 0 THEN <<>>
                   ELSE IF v[10] = 0 THEN <<entry(1)>> ELSE <<entry(1), entry(2)>>]
 
+ObservedState(v) == Decode(v)
+
 AllowedEdge(edge) ==
     LET before == Decode(edge[1])
         action == edge[2]
         after == Decode(edge[3])
     IN /\ Projection(before) = edge[1]
        /\ Projection(after) = edge[3]
+       /\ ObservedSafe(before)
+       /\ ObservedSafe(after)
        /\ CASE action[1] = 1 -> Admit(before, after, action[2])
          [] action[1] = 2 -> Commit(before, after, action[2], action[3])
          [] action[1] = 3 -> Complete(before, after)

@@ -51,8 +51,9 @@ selene --name pool --root /var/lib/selene --memory 16G --nvme 1T --staging 1G \
   the matching connection mode from the address table above.
 - Keep the key out of the image and mount it read-only
   ([`deploy/compose-network.yaml`](../deploy/compose-network.yaml)).
-  The compose example publishes control port 9200 and data port 9201, and uses the host PID
-  namespace so peer-process checks can see local instances.
+  The Compose example publishes control port 9200 and data port 9201.
+  For PID namespace requirements for local clients using the Unix socket, see
+  [Docker and systemd](../README.md#docker-and-systemd).
 
 A session on this listener has no shared memory. Instance-sourced candidates are
 offered through the manager's relay; the manager's own records are offered as

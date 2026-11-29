@@ -215,6 +215,10 @@ sequenceDiagram
    repository. An explicit `--revision` overrides the suffix; otherwise the
    controller infers the revision from available candidate GPUs, refusing mixed
    hardware unless the operator supplies a revision or narrower node/GPU constraints.
+   Placement matches each candidate GPU's reported revision against the resolved
+   core's signed platform identity (falling back to compute capability only for
+   legacy cores without a device identity), so `--revision` selects the Hub branch
+   without overriding Orbit's platform match.
    The first candidate node with an available selected GPU acquires the pinned
    core into its own Flare model cache. `--filename`, `--offline`, and
    `--tensor-parallel` travel to that node; `--offline` resolves only that
@@ -318,8 +322,9 @@ Orbit allocates GPUs within hosts. A DGX Spark is a node with one
 GPU; a workstation with sixteen RTX PRO 6000 GPUs is a node with sixteen,
 running one agent. The agent reads its GPUs through NVML, loaded dynamically
 like the CUDA driver, without creating a context: index, UUID, name, hardware
-revision (`gb10`, `gb202`, `gb300` from the PCI device id or compute
-capability), memory total and free, and utilization, memory-controller
+revision (a `PLATFORMS` identifier from the PCI device id or compute capability,
+or `sm{major}{minor}` for an unlisted compute capability), memory total and free,
+and utilization, memory-controller
 utilization (the share of the sample period with memory reads or writes),
 temperature, and SM clock where NVML reports them. These utilization values are
 not measurements of bytes per second. Integrated GPUs whose NVML memory query

@@ -119,5 +119,31 @@ LR"xaml(
  <Style x:Key="Caption" TargetType="TextBlock" BasedOn="{StaticResource Secondary}"><Setter Property="FontSize" Value="12"/></Style>
  <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="{ThemeResource SurfaceBrush}"/><Setter Property="Padding" Value="16"/><Setter Property="CornerRadius" Value="4"/><Setter Property="BorderBrush" Value="{ThemeResource StrokeBrush}"/><Setter Property="BorderThickness" Value="1"/></Style>
  <Style x:Key="TextAction" TargetType="Button"><Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="0,7"/><Setter Property="HorizontalAlignment" Value="Left"/></Style>
+ <DataTemplate x:Key="DeleteCoreButton">
+  <Button Content="Delete">
+   <Button.Resources>
+    <ResourceDictionary>
+     <ResourceDictionary.ThemeDictionaries>
+      <ResourceDictionary x:Key="Default">
+       <SolidColorBrush x:Key="ButtonBackground" Color="#A52B36"/>
+       <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#B62F3C"/>
+       <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#86212A"/>
+       <SolidColorBrush x:Key="ButtonForeground" Color="White"/>
+       <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="White"/>
+       <SolidColorBrush x:Key="ButtonForegroundPressed" Color="White"/>
+      </ResourceDictionary>
+      <ResourceDictionary x:Key="HighContrast">
+       <SolidColorBrush x:Key="ButtonBackground" Color="{ThemeResource SystemColorButtonFaceColor}"/>
+       <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}"/>
+       <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}"/>
+       <SolidColorBrush x:Key="ButtonForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
+       <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+       <SolidColorBrush x:Key="ButtonForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+      </ResourceDictionary>
+     </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+   </Button.Resources>
+  </Button>
+ </DataTemplate>
 </ResourceDictionary>
 )xaml";

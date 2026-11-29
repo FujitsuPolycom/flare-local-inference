@@ -1005,7 +1005,7 @@ class SpeculationParameters(ParameterGroup):
         if self.graph_budget is not None:
             entries.append(("speculation.graph_budget", ParameterScope.DEPLOYMENT, int(self.graph_budget)))
         if self.method is not None:
-            entries.append(("speculation.method", ParameterScope.DEPLOYMENT, self.method))
+            entries.append(("speculation.method", ParameterScope.DRAFT_WEIGHT, self.method))
         return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:

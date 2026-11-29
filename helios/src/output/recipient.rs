@@ -334,9 +334,11 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             .iter()
             .filter_map(|t| t.get("function"))
             .find(|f| f["name"] == name);
-        let properties = function
-            .and_then(|f| f.get("parameters"))
-            .and_then(|p| p.get("properties"));
+        let parameters = function.and_then(|f| f.get("parameters"));
+        let properties = parameters.and_then(|p| p.get("properties"));
+        let additional_properties = parameters
+            .and_then(|p| p.get("additionalProperties"))
+            .filter(|v| v.is_object() || v.as_bool() == Some(true));
         let mut args = Map::new();
         loop {
             rest = rest.trim_start();
@@ -357,10 +359,10 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             let (raw, tail) = tail
                 .split_once("</atem:parameter>")
                 .ok_or("unterminated ATEM parameter")?;
-            args.insert(
-                key.clone(),
-                super::chatml::parameter_value(raw, properties.and_then(|p| p.get(&key)))?,
-            );
+            let schema = properties
+                .and_then(|p| p.get(&key))
+                .or(additional_properties);
+            args.insert(key.clone(), super::chatml::parameter_value(raw, schema)?);
             rest = tail;
         }
         calls.push((
@@ -633,5 +635,57 @@ mod tests {
             .err()
             .expect("oversized recipient tool call must fail");
         assert!(error.to_string().contains("1 MiB"), "{error}");
+    }
+
+    #[test]
+    fn atem_unconstrained_schemas_preserve_nested_and_top_level_json_values() {
+        let tools = [json!({
+            "type": "function",
+            "function": {
+                "name": "apply_filters",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": {"type": "string"},
+                                    "value": {}
+                                }
+                            }
+                        },
+                        "payload": {},
+                        "label": {"type": "string"}
+                    },
+                    "additionalProperties": true
+                }
+            }
+        })];
+        let body = concat!(
+            "<atem:function_calls><atem:invoke name=\"apply_filters\">",
+            "<atem:parameter name=\"filters\">",
+            r#"[{"column":"name","value":["user_input"]},{"column":"type","value":["SPAN"]}]"#,
+            "</atem:parameter>",
+            "<atem:parameter name=\"payload\">[\"x\"]</atem:parameter>",
+            "<atem:parameter name=\"label\">[\"keep_string\"]</atem:parameter>",
+            "<atem:parameter name=\"extra\">plain text</atem:parameter>",
+            "</atem:invoke></atem:function_calls>"
+        );
+        let calls = parse_atem(body, &tools).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+            json!({
+                "filters": [
+                    {"column": "name", "value": ["user_input"]},
+                    {"column": "type", "value": ["SPAN"]}
+                ],
+                "payload": ["x"],
+                "label": "[\"keep_string\"]",
+                "extra": "plain text"
+            })
+        );
     }
 }

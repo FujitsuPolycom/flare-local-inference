@@ -489,12 +489,13 @@ impl Agent {
         self.deliver_owed();
         if goodbye && let Some(att) = &self.att {
             let quiesced = drained && self.xfers.is_empty() && !self.quarantined;
-            let _ = att
-                .tx
-                .send(wire::RankClientMessage {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                att.tx.send(wire::RankClientMessage {
                     m: Some(rc::M::Goodbye(wire::RankGoodbye { quiesced })),
-                })
-                .await;
+                }),
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -1560,6 +1561,7 @@ impl Agent {
                 });
                 if !sent {
                     self.release_slot(slot);
+                    self.forget_window(xfer, index);
                     self.fail(xfer, "the data channel is gone".into());
                 }
             }
@@ -1711,6 +1713,8 @@ impl Agent {
             return;
         }
         self.quarantined = true;
+        self.jobs.clear();
+        self.pending.clear();
         let ids: Vec<u64> = self.xfers.keys().copied().collect();
         for xfer in ids {
             if let Some(run) = self.xfers.remove(&xfer) {
@@ -1727,6 +1731,9 @@ impl Agent {
         self.deliver_owed();
         if let Some(att) = &self.att {
             std::mem::forget(att.regions.clone());
+        }
+        if let Some((_, regions)) = self.shared.take() {
+            std::mem::forget(regions);
         }
         if let Some(staging) = self.staging.take() {
             std::mem::forget(staging);
@@ -1842,4 +1849,158 @@ pub(crate) fn jobs_of(
         }
     }
     jobs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::rank::memory_links;
+    use crate::shared::{Geometry, RankPlanes};
+    use crate::testing::{SimulatedGpu, geometry};
+
+    struct Reg;
+    impl crate::Registration for Reg {
+        fn device_address(&self) -> u64 {
+            0
+        }
+    }
+    struct NoopRegistrar;
+    impl HostRegistrar for NoopRegistrar {
+        fn register(&self, _: usize, _: usize, _: usize) -> Result<Box<dyn crate::Registration>> {
+            Ok(Box::new(Reg))
+        }
+        fn map_split(&self, _: &[(usize, i32, usize)]) -> Result<Box<dyn crate::SplitMapping>> {
+            Err("not used".into())
+        }
+    }
+
+    #[test]
+    fn failed_channel_send_releases_staging_slot_once() {
+        let g = geometry(64, &[("kv", 4096)], 4096);
+        let slice_layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            })
+            .unwrap(),
+        );
+        let registrar = Arc::new(NoopRegistrar);
+        let staging = Arc::new(Staging::new(registrar.as_ref(), 0, 2, 4096).unwrap());
+        let taken = staging.take_now().unwrap();
+        assert_eq!(staging.free_slots(), 1);
+        let (_zero, end) = memory_links();
+        let (copier, _gpu) = SimulatedGpu::shared(&[g]).unwrap();
+        let wake = Arc::new(Notify::new());
+        let (channel, rx) = Channel::detached(true);
+        // Drop the receiver so channel.send(...) returns false.
+        drop(rx);
+        let mut agent = Agent {
+            page_tokens: 64,
+            address: PoolAddress::Unix(PathBuf::from("/dev/null")),
+            ca: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: slice_layout,
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 0,
+            copier,
+            registrar,
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: None,
+            wake: wake.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Connecting)),
+            end,
+            agent_nonce: [1; 16],
+            bound: None,
+            att: None,
+            staging: Some(staging.clone()),
+            net_events: net::Events::new(wake),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: None,
+            worker: None,
+        };
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            0,
+            Win {
+                jobs_left: 0,
+                spec: wire::WindowSpec {
+                    index: 0,
+                    region: wire::Region::Staging as i32,
+                    offset: staging.offset(taken),
+                    length: 4096,
+                    record: 0,
+                    first_page: 0,
+                    page_count: 1,
+                    row: false,
+                    packed: None,
+                },
+                slot: Some(taken),
+                persisted: None,
+            },
+        );
+        agent.xfers.insert(
+            1,
+            Xfer {
+                host: false,
+                records: Vec::new(),
+                chain_first: 0,
+                out: true,
+                kind: wire::rank_fence::Kind::Export as i32,
+                fence_id: 1,
+                coverage: Coverage::new(Vec::new()),
+                pages: Vec::new(),
+                slot: None,
+                shared: false,
+                channel: Some(channel),
+                channel_open: false,
+                ended: false,
+                windows,
+                jobs_outstanding: 0,
+                failed: None,
+                cancelled: false,
+                page_bytes: 4096,
+                row_bytes: 4096,
+            },
+        );
+
+        agent.window_drained(1, 0);
+        assert_eq!(
+            staging.free_slots(),
+            2,
+            "failed channel send must release the staging slot immediately"
+        );
+        assert!(
+            !agent.xfers[&1].windows.contains_key(&0),
+            "failed channel send must forget the window so drive() does not double-release the slot"
+        );
+
+        agent.drive(1);
+        assert!(!agent.xfers.contains_key(&1));
+        assert_eq!(
+            staging.free_slots(),
+            2,
+            "drive() must not double-release a slot already released on failed send"
+        );
+    }
 }

@@ -116,6 +116,10 @@ impl Ranking {
     pub fn part_seconds(&self, level: Level, bytes: u64) -> f64 {
         bytes as f64 / self.rates[level.index()].get()
     }
+    pub(crate) fn is_degraded(&self, level: Level) -> bool {
+        let rate = &self.rates[level.index()];
+        rate.get() < rate.seed
+    }
     #[cfg(test)]
     pub(crate) fn for_test(costs: &[(Level, f64)]) -> Self {
         let mut ranking = Self::default();

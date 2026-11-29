@@ -252,7 +252,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                 let (fence, graph, grammar, owned) =
                     receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
                 assert_eq!((fence, graph, grammar), (Fence(7), 0, true));
-                assert!(owned.len() > parts);
+                assert_eq!(owned.len(), 1);
                 let mut offset = 8;
                 for upload in &owned {
                     assert_eq!(upload.buffer, "tokens");
@@ -704,4 +704,132 @@ fn socket_parallel_execution_rejects_persistent_workers() {
         peer_err.to_string().contains("single-rank"),
         "unexpected error: {peer_err}"
     );
+}
+
+#[test]
+fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
+    let mut manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
+    let large_len = (64 << 20) + 4096;
+    let host_offset = manifest.input_frame_bytes;
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "engram_hashes".into(),
+        address: 0x1_0000_0000,
+        nbytes: large_len,
+        dtype: Dtype::Int64,
+        shape: vec![large_len / 8],
+        strides: vec![1],
+    });
+    manifest.graphs[0].input_bindings.push(crate::execution::InputBinding {
+        buffer_name: "engram_hashes".into(),
+        host_offset,
+        nbytes: large_len,
+    });
+    manifest.input_frame_bytes = host_offset + large_len;
+    manifest.validate().unwrap();
+
+    // Build a >64 MiB hash upload, followed by logprob gates/counts/ids (including two adjacent
+    // full/partial rows of logprob_token_ids) so every boundary is exercised.
+    let mut hashes = vec![0u8; large_len];
+    for (i, chunk) in hashes.chunks_exact_mut(8).enumerate() {
+        chunk.copy_from_slice(&(i as i64).to_le_bytes());
+    }
+    let requested: Vec<u8> = [1i32, 1, 0, 0]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let counts: Vec<u8> = [crate::execution::MAX_LOGPROB_TOKEN_IDS as i32, 3, 0, 0]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let slot0_ids: Vec<u8> = (0..crate::execution::MAX_LOGPROB_TOKEN_IDS as i32)
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let slot1_ids: Vec<u8> = [10i32, 20, 30]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let uploads = [
+        Upload { buffer: "engram_hashes", offset: 0, bytes: &hashes },
+        Upload { buffer: "logprob_requested", offset: 0, bytes: &requested },
+        Upload { buffer: "logprob_token_id_counts", offset: 0, bytes: &counts },
+        Upload { buffer: "logprob_token_ids", offset: 0, bytes: &slot0_ids },
+        Upload {
+            buffer: "logprob_token_ids",
+            offset: crate::execution::MAX_LOGPROB_TOKEN_IDS * 4,
+            bytes: &slot1_ids,
+        },
+    ];
+
+    let (client, server) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut tx = Channel::new(client).unwrap();
+    let mut rx = Channel::new(server).unwrap();
+    let rx_manifest = manifest.clone();
+    let receiver = std::thread::spawn(move || {
+        let (tag, bytes) = rx.wait(false).unwrap();
+        receive_prepare(&mut rx, &rx_manifest, tag, bytes).unwrap()
+    });
+    let mut packet_count = 0usize;
+    wire::prepare(&manifest, Fence(1), 0, false, &uploads, |tag, packet| {
+        packet_count += 1;
+        tx.send(tag, packet)
+    })
+    .unwrap();
+    assert!(
+        packet_count >= 2,
+        "test must split uploads across multiple prepare packets"
+    );
+
+    let (fence, graph, grammar, received) = receiver.join().unwrap();
+    assert_eq!((fence, graph, grammar), (Fence(1), 0, false));
+    let received_hashes: Vec<_> = received
+        .iter()
+        .filter(|u| u.buffer == "engram_hashes")
+        .collect();
+    assert_eq!(
+        received_hashes.len(),
+        1,
+        "split >64 MiB upload must coalesce into one contiguous entry"
+    );
+    assert_eq!(received_hashes[0].offset, 0);
+    assert_eq!(received_hashes[0].bytes.len(), large_len);
+    assert_eq!(received_hashes[0].bytes, hashes);
+
+    let borrowed: Vec<_> = received
+        .iter()
+        .map(|u| Upload {
+            buffer: &u.buffer,
+            offset: u.offset,
+            bytes: &u.bytes,
+        })
+        .collect();
+    let mut storage = Vec::new();
+    let resolved =
+        crate::execution::transport::validate_uploads(&manifest, 0, &borrowed, &mut storage)
+            .unwrap();
+    assert_eq!(resolved.logprobs, 0b11);
+    assert_eq!(
+        resolved.logprob_token_ids[0].len(),
+        crate::execution::MAX_LOGPROB_TOKEN_IDS
+    );
+    assert_eq!(resolved.logprob_token_ids[1], vec![10, 20, 30]);
+}
+
+#[test]
+fn speculative_agreement_applies_to_speculative_and_speculative_mixed_graphs() {
+    let mut manifest = crate::execution::tests::manifest();
+    manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
+    manifest.graphs[0].token_capacity = 1;
+    assert!(!uses_speculative_agreement(&manifest.graphs[0]));
+
+    manifest.graphs[0].kind = crate::execution::GraphKind::Mixed;
+    manifest.graphs[0].token_capacity = 1;
+    assert!(!uses_speculative_agreement(&manifest.graphs[0]));
+
+    manifest.graphs[0].kind = crate::execution::GraphKind::Mixed;
+    manifest.graphs[0].token_capacity = 4;
+    assert!(uses_speculative_agreement(&manifest.graphs[0]));
+
+    manifest.graphs[0].kind = crate::execution::GraphKind::Speculative;
+    manifest.graphs[0].token_capacity = 1;
+    assert!(uses_speculative_agreement(&manifest.graphs[0]));
 }

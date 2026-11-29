@@ -212,6 +212,7 @@ impl Fixture {
             conditioned_inputs: vec![],
             conditioning: vec![],
             sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
             max_new_tokens: limit,
             reasoning_cut: None,
             stop_sequences: vec![],
@@ -1994,6 +1995,8 @@ struct FakeStore {
     reject_fetch: bool,
     store_outcomes: VecDeque<flare_selene::StoreOutcome>,
     progress: u64,
+    inbound_in_flight: usize,
+    outbound_in_flight: usize,
     stored: Vec<flare_selene::PublishedCheckpoint>,
     fetched: Vec<(flare_selene::HostHit, flare_selene::InboundTicket)>,
     events: VecDeque<flare_selene::StoreEvent>,
@@ -2034,6 +2037,8 @@ impl FakeStore {
             reject_fetch: false,
             store_outcomes: VecDeque::new(),
             progress: 0,
+            inbound_in_flight: 0,
+            outbound_in_flight: 0,
             stored: Vec::new(),
             fetched: Vec::new(),
             events: VecDeque::new(),
@@ -2180,6 +2185,8 @@ impl flare_selene::HostStore for FakeStore {
     fn stats(&self) -> flare_selene::StoreStats {
         flare_selene::StoreStats {
             progress: self.progress,
+            inbound_in_flight: self.inbound_in_flight,
+            outbound_in_flight: self.outbound_in_flight,
             ..Default::default()
         }
     }
@@ -3268,6 +3275,7 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     begin_pool_lookup(
         &mut worker.scheduler,
         worker.store.as_mut().unwrap().as_mut(),
+        &worker.config.contract.core_parameters,
         &mut incoming,
     );
     incoming.pool_lookup_started =
@@ -3635,6 +3643,32 @@ fn a_pending_pool_lookup_does_not_hold_other_requests() {
     assert!(worker.active[0].is_some());
     assert_eq!(worker.pending.len(), 1);
     assert!(worker.pending[0].pool_lookup.is_some());
+}
+
+#[test]
+fn idle_wait_uses_short_interval_during_active_inbound_restore() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.idle_wait(), Duration::from_millis(2));
+
+    let store = FakeStore::new(None);
+    worker.attach_store(Some(Box::new(store)));
+    assert_eq!(worker.idle_wait(), Duration::from_millis(2));
+
+    // Background outbound writes alone keep the 2 ms idle interval.
+    fake_store(&mut worker).outbound_in_flight = 2;
+    assert_eq!(worker.idle_wait(), Duration::from_millis(2));
+
+    // Active inbound restores use the 50 us handoff wait.
+    fake_store(&mut worker).inbound_in_flight = 1;
+    assert_eq!(worker.idle_wait(), Duration::from_micros(50));
+
+    // Completing the restore returns to the 2 ms idle interval.
+    fake_store(&mut worker).inbound_in_flight = 0;
+    assert_eq!(worker.idle_wait(), Duration::from_millis(2));
 }
 
 fn group_runtime(
@@ -6622,4 +6656,305 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
     worker.service_store().unwrap();
     assert_eq!(fake_store(&mut worker).stored.len(), 2);
     assert_eq!(pins(&worker, second), 1);
+}
+
+fn enable_core_parameter(config: &mut ModelConfig) {
+    config.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+        name: "gain".into(),
+        default_value: 0.,
+        range: Some(crate::model::contract::CoreParameterRange {
+            min: 0.,
+            max: 1.,
+        }),
+    }];
+    for graph in &mut config.contract.graphs {
+        if !matches!(
+            graph.kind,
+            crate::model::contract::GraphOperation::Prefill
+                | crate::model::contract::GraphOperation::TerminalPrefill
+                | crate::model::contract::GraphOperation::ScoredPrefill
+                | crate::model::contract::GraphOperation::Resume
+                | crate::model::contract::GraphOperation::Decode
+                | crate::model::contract::GraphOperation::Speculative
+                | crate::model::contract::GraphOperation::Mixed
+        ) {
+            continue;
+        }
+        let mut binding = crate::model::testing::binding(
+            "request_gain",
+            crate::model::contract::ValueSource::CoreParameter,
+            crate::model::contract::InputIndexing::RequestRow,
+            0,
+            0,
+        );
+        binding.parameter = "gain".into();
+        graph.inputs.push(binding);
+    }
+}
+
+#[test]
+fn core_parameter_pool_lookup_retry_preserves_declared_history_and_value() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    enable_core_parameter(&mut fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![7; 70], 2);
+    incoming.prompt.core_parameters =
+        std::collections::BTreeMap::from([("gain".into(), 0.75)]);
+
+    let mut parameter_history = crate::cache::PrefixHistory::with_core_parameters(
+        fixture.config.identity,
+        [("gain", 0.75)],
+    );
+    parameter_history.append(&incoming.prompt.tokens, &[]).unwrap();
+    let mut default_history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    default_history.append(&incoming.prompt.tokens, &[]).unwrap();
+    assert_ne!(parameter_history.key_at(64), default_history.key_at(64));
+
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(Some(host_hit(&parameter_history, 64)));
+    store.pooled = true;
+    store.refused_lookups = 1;
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(
+        (live.phase, live.reused_prompt_tokens()),
+        (RequestPhase::Inbound, 64)
+    );
+    assert_eq!(live.core_parameters()["gain"], 0.75);
+    let store = fake_store(&mut worker);
+    assert_eq!(store.begun, vec![70, 70]);
+    assert_eq!(store.tickets_seen, vec![true]);
+    assert_eq!(store.fetched.len(), 1);
+}
+
+#[test]
+fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forward_step() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    enable_core_parameter(&mut fixture.config);
+    fixture.config.prepared_sequence_tokens = 4096;
+    fixture.config.limits.max_sequence_tokens = 4096;
+    fixture.config.limits.pages = 6;
+    fixture.config.limits.max_active = 2;
+    let page_tokens = crate::model::scheduler_capabilities(&fixture.config).page_tokens;
+    let budget = (page_tokens * 4) as u32;
+    let data = |count: usize| PromptData {
+        positions: (0..count).map(|position| [position as i64; 3]).collect(),
+        vision_token_indices: vec![-1; count],
+        ..Default::default()
+    };
+    let (sender, receiver) = mpsc::channel();
+    let (mut first, mut first_generation) = fixture.incoming_for(vec![3; 60], budget, data(60));
+    let (mut second, mut second_generation) = fixture.incoming_for(vec![5; 60], budget, data(60));
+    let parameters = std::collections::BTreeMap::from([("gain".into(), 0.75)]);
+    first.prompt.core_parameters = parameters.clone();
+    second.prompt.core_parameters = parameters.clone();
+    sender.send(vec![first, second]).unwrap();
+    let mut worker = fixture.worker_for(receiver);
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    let mut graphs = manifest.graphs;
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = if graph.kind == GraphKind::Snapshot {
+            10
+        } else {
+            1000
+        };
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    let mut sequence = 0;
+    while worker.parked.is_empty() {
+        sequence += 1;
+        assert!(sequence < (page_tokens * 8) as u64);
+        let step = worker.plan(0).unwrap().0.unwrap();
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let sample = match step.kind {
+            GraphKind::Decode | GraphKind::Resume => Some(1),
+            GraphKind::Prefill => {
+                let lane = &step.lanes[0];
+                let live = worker.scheduler.request(lane.request).unwrap();
+                (lane.start_position as usize + lane.tokens == live.prompt_tokens).then_some(1)
+            }
+            _ => None,
+        };
+        let mut frame = completion(&worker, &step, sequence, sample);
+        frame.timing.gpu_ns[0] = Some(if step.kind == GraphKind::Snapshot {
+            10
+        } else {
+            1000
+        });
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        while first_generation.events.try_recv().is_ok() {}
+        while second_generation.events.try_recv().is_ok() {}
+    }
+    let (parked_incoming, _) = worker.parked.front().unwrap();
+    assert_eq!(parked_incoming.prompt.core_parameters, parameters);
+    let parked_tokens = parked_incoming.prompt.tokens.clone();
+
+    let request = RequestSpec {
+        prompt: parked_tokens,
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        host_stops: false,
+        prompt_logprobs: false,
+        growable_output: true,
+    };
+    let running = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .collect::<Vec<_>>();
+    worker.retire(&running).unwrap();
+    assert_eq!(
+        worker
+            .scheduler
+            .plan_admission(&request)
+            .unwrap()
+            .resident_tokens(),
+        0
+    );
+    assert!(
+        worker
+            .scheduler
+            .plan_admission_with_core_parameters(
+                &request,
+                &fixture.config.contract.core_parameters,
+                &parameters,
+            )
+            .unwrap()
+            .resident_tokens()
+            > 0
+    );
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.parked.is_empty());
+    let active = worker.active.iter().flatten().next().unwrap();
+    let readmitted = active.request;
+    assert!(worker.scheduler.request(readmitted).unwrap().reused_prompt_tokens() > 0);
+    sequence += 1;
+    let restore = worker.plan(0).unwrap().0.unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    worker.reserve_and_pack(&restore, Fence(sequence)).unwrap();
+    assert!(
+        !worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .uploads()
+            .iter()
+            .any(|upload| upload.buffer == "request_gain")
+    );
+    let mut frame = completion(&worker, &restore, sequence, None);
+    frame.timing.gpu_ns[0] = Some(1000);
+    worker.complete(restore.kind, frame).unwrap();
+    worker.publish().unwrap();
+
+    sequence += 1;
+    let forward = worker.plan(0).unwrap().0.unwrap();
+    assert!(matches!(
+        forward.kind,
+        GraphKind::Resume | GraphKind::Prefill | GraphKind::Decode
+    ));
+    worker.reserve_and_pack(&forward, Fence(sequence)).unwrap();
+    let upload = worker
+        .inputs
+        .as_ref()
+        .unwrap()
+        .uploads()
+        .into_iter()
+        .find(|upload| {
+            upload.buffer == "request_gain" && upload.offset == readmitted.slot as usize * 4
+        })
+        .unwrap();
+    assert_eq!(upload.bytes, 0.75f32.to_le_bytes());
+}
+
+#[test]
+fn worker_park_clears_stale_pool_plan_and_lookup() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    let withdrawn = store.withdrawn.clone();
+    worker.attach_store(Some(Box::new(store)));
+
+    let (mut incoming, _generation) = fixture.incoming(vec![1, 2], 1);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 2));
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].pool_plan.is_some());
+    assert!(worker.pending[0].pool_lookup.is_some());
+    assert_eq!(
+        worker.pending[0]
+            .pool_plan
+            .as_ref()
+            .unwrap()
+            .history()
+            .token_count(),
+        2
+    );
+
+    // Expire the lookup grace window so the request admits while its pending ticket stays attached.
+    worker.pending[0].pool_lookup_started =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let slot = worker
+        .active
+        .iter()
+        .position(Option::is_some)
+        .expect("request admitted");
+    assert!(
+        worker.active[slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .pool_plan
+            .is_some(),
+        "precondition: pending pool plan survives admission"
+    );
+    assert!(
+        worker.active[slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .pool_lookup
+            .is_some(),
+        "precondition: pending pool lookup survives admission"
+    );
+
+    // Drive the single-token reasoning pass so publish() triggers a forced reasoning cut and
+    // calls Worker::park while the pre-admission pending pool_plan/pool_lookup are still attached.
+    let mut sequence = 0;
+    budget_pass(&mut worker, &mut sequence, &[3]);
+    assert_eq!(worker.parked.len(), 1);
+    let parked_incoming = &worker.parked[0].0;
+    assert_eq!(parked_incoming.prompt.tokens, vec![1, 2, 3, 4]);
+    assert_eq!(
+        parked_incoming
+            .pool_plan
+            .as_ref()
+            .expect("fresh pool plan for extended prompt")
+            .history()
+            .token_count(),
+        4,
+        "parked request must not retain the pre-park 2-token PrefixHistory"
+    );
+    assert_eq!(
+        withdrawn.load(Ordering::Relaxed),
+        1,
+        "stale pre-park lookup ticket must be dropped on park"
+    );
 }

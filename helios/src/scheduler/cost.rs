@@ -262,7 +262,8 @@ impl ActionCosts {
     }
 
     pub fn fresh_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
-        let key = Key { drafts: 0, kind, batch: 1, tokens, prefill: 0, packed: 0 };
+        let batch = self.batches(kind).first().copied()?;
+        let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
         self.entry(key).filter(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
             .map(|estimate| estimate.nanos)
     }
@@ -410,5 +411,38 @@ mod tests {
         reversed.set_measured(&step_for(5, 6, 39), 18_000_000);
         assert_eq!(reversed.packed_round_duration(16, 4), Some(18_000_000));
         assert_eq!(reversed.packed_round_duration(16, 6), Some(18_000_000));
+    }
+
+    #[test]
+    fn fresh_duration_uses_smallest_declared_batch_when_batch_one_is_absent() {
+        let graphs = vec![GraphDescriptor {
+            name: "snapshot-b2".into(),
+            kind: GraphKind::Snapshot,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: 2,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Snapshot,
+            batch_capacity: 2,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), None);
+        costs.set_measured(&step, 750_000);
+        assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), Some(750_000));
     }
 }

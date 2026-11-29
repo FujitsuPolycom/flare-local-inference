@@ -424,6 +424,7 @@ impl Core {
             store: store.map(|commands| StoreHandle {
                 commands,
                 next_connection: 1 << 40,
+                next_transfer: 0,
             }),
             self_tx: events.clone(),
             puts: HashMap::new(),
@@ -655,9 +656,12 @@ impl Core {
         let claim_slots = open.claim_slots.min(limits.max_claims_in_flight);
 
         if let Some(old) = self.instances.get(&instance).and_then(|i| i.current) {
-            // Retain live ranks only when their capabilities still match.
-            self.reconnecting =
-                (self.sessions[&old].offered_codec == offered_codec).then_some((instance, nonce));
+            // Retain live ranks only when capabilities, scope, and rank secret still match.
+            let old_sess = &self.sessions[&old];
+            let compatible = old_sess.offered_codec == offered_codec
+                && old_sess.scope == scope.id
+                && old_sess.ranks == ranks;
+            self.reconnecting = compatible.then_some((instance, nonce));
             self.close_session(
                 old,
                 v2::ClosingReason::ClosingSuperseded,
@@ -680,7 +684,30 @@ impl Core {
         });
         entry.idle_since = None;
         entry.watch(&peer);
+        const MAX_SCOPES: usize = 64;
         let fresh = !self.scopes.contains_key(&scope.id);
+        if fresh && self.scopes.len() >= MAX_SCOPES {
+            let active_scopes: std::collections::HashSet<[u8; 32]> = self
+                .sessions
+                .values()
+                .map(|s| s.scope)
+                .chain(
+                    self.claims
+                        .values()
+                        .filter_map(|c| self.instances.get(&c.key.0).map(|i| i.scope)),
+                )
+                .chain(
+                    self.puts
+                        .keys()
+                        .filter_map(|k| self.instances.get(&k.0).map(|i| i.scope)),
+                )
+                .collect();
+            self.scopes
+                .retain(|id, state| active_scopes.contains(id) || state.index.len() > 0);
+            if self.scopes.len() >= MAX_SCOPES {
+                return refuse(v2::OpenStatus::InvalidScope, self);
+            }
+        }
         self.scopes.entry(scope.id).or_insert_with(|| ScopeState {
             valid: scope.clone(),
             index: ScopeIndex::default(),
@@ -962,11 +989,16 @@ impl Core {
         let mut exited = Vec::new();
         for (key, proc) in &mut self.procs {
             if !proc.exited {
-                if let Some(fd) = &proc.pidfd {
-                    if pidfd_exited(fd) {
-                        proc.exited = true;
-                        exited.push(*key);
-                    }
+                let gone = if let Some(fd) = &proc.pidfd {
+                    pidfd_exited(fd)
+                } else if let Some(pid) = proc.pid {
+                    crate::local::pid_exited(pid)
+                } else {
+                    false
+                };
+                if gone {
+                    proc.exited = true;
+                    exited.push(*key);
                 }
             }
         }

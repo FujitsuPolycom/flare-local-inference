@@ -98,30 +98,49 @@ Step(before, after) ==
     \/ (\E fence \in 0..2 : Complete(before, after, fence))
 Next == Step(state, state')
 
-TypeOK == /\ state.done \in 0..2 /\ state.cursor \in 0..3
-          /\ \A n \in Nodes : /\ S(state, n) \in 0..4 /\ D(state, n) \in 0..1
-             /\ P(state, n) \in 0..(n - 1) /\ O(state, n) \in 0..(n - 1)
-             /\ M(state, n) \in 0..7 /\ R(state, n) \in 0..2 /\ U(state, n) \in 0..2
-             /\ T(state, n) \in 0..2 /\ state.need[n] \in 0..2
-ImmutableDescendantPages == \A n \in Live(state) : Pages(state, n) = Original(state, n)
-DisjointPageOwnership == \A a, b \in Nodes :
-    (a # b /\ S(state, a) \in {1, 2, 3} /\ S(state, b) \in {1, 2, 3})
-    => Bits(M(state, a)) \cap Bits(M(state, b)) = {}
-InheritedLastUse == \A n \in Live(state) : \A page \in Bits(M(state, n)) : U(state, n) >= state.need[page]
-RetirementRetainsReads == \A n \in Nodes : S(state, n) \in {3, 4} =>
-    /\ T(state, n) >= U(state, n)
-    /\ \A page \in Bits(M(state, n)) : T(state, n) >= state.need[page]
-ReclaimAfterCompletion == \A n \in Nodes : S(state, n) = 4 => T(state, n) <= state.done
-PendingParentProtection == \A n \in Live(state) : P(state, n) = 0 \/ P(state, n) \in Live(state)
+WellTyped(st) == /\ st.done \in 0..2 /\ st.cursor \in 0..3
+          /\ \A n \in Nodes : /\ S(st, n) \in 0..4 /\ D(st, n) \in 0..1
+             /\ P(st, n) \in 0..(n - 1) /\ O(st, n) \in 0..(n - 1)
+             /\ M(st, n) \in 0..7 /\ R(st, n) \in 0..2 /\ U(st, n) \in 0..2
+             /\ T(st, n) \in 0..2 /\ st.need[n] \in 0..2
+ImmutableDescendantPagesAt(st) == \A n \in Live(st) : Pages(st, n) = Original(st, n)
+DisjointPageOwnershipAt(st) == \A a, b \in Nodes :
+    (a # b /\ S(st, a) \in {1, 2, 3} /\ S(st, b) \in {1, 2, 3})
+    => Bits(M(st, a)) \cap Bits(M(st, b)) = {}
+InheritedLastUseAt(st) == \A n \in Live(st) : \A page \in Bits(M(st, n)) : U(st, n) >= st.need[page]
+RetirementRetainsReadsAt(st) == \A n \in Nodes : S(st, n) \in {3, 4} =>
+    /\ T(st, n) >= U(st, n)
+    /\ \A page \in Bits(M(st, n)) : T(st, n) >= st.need[page]
+ReclaimAfterCompletionAt(st) == \A n \in Nodes : S(st, n) = 4 => T(st, n) <= st.done
+PendingParentProtectionAt(st) == \A n \in Live(st) : P(st, n) = 0 \/ P(st, n) \in Live(st)
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ ImmutableDescendantPagesAt(st)
+    /\ DisjointPageOwnershipAt(st)
+    /\ InheritedLastUseAt(st)
+    /\ RetirementRetainsReadsAt(st)
+    /\ ReclaimAfterCompletionAt(st)
+    /\ PendingParentProtectionAt(st)
+
+TypeOK == WellTyped(state)
+ImmutableDescendantPages == ImmutableDescendantPagesAt(state)
+DisjointPageOwnership == DisjointPageOwnershipAt(state)
+InheritedLastUse == InheritedLastUseAt(state)
+RetirementRetainsReads == RetirementRetainsReadsAt(state)
+ReclaimAfterCompletion == ReclaimAfterCompletionAt(state)
+PendingParentProtection == PendingParentProtectionAt(state)
 
 Projection(st) == <<st.done, st.cursor>> \o st.need \o st.nodes[1] \o st.nodes[2] \o st.nodes[3]
 Decode(v) == [done |-> v[1], cursor |-> v[2], need |-> SubSeq(v, 3, 5),
               nodes |-> <<SubSeq(v, 6, 13), SubSeq(v, 14, 21), SubSeq(v, 22, 29)>>]
+ObservedState(v) == Decode(v)
 AllowedEdge(edge) ==
     LET before == Decode(edge[1])
         action == edge[2]
         after == Decode(edge[3])
     IN /\ Projection(before) = edge[1] /\ Projection(after) = edge[3]
+       /\ ObservedSafe(before) /\ ObservedSafe(after)
        /\ CASE action[1] = 1 -> Publish(before, after, action[2], action[3])
             [] action[1] = 2 -> Pin(before, after, action[2])
             [] action[1] = 3 -> Unpin(before, after, action[2])

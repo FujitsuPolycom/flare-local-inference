@@ -20,11 +20,20 @@ use super::{
 pub(crate) struct Source {
     #[serde(with = "envelope_base64")]
     envelope: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    external_bodies: Vec<ExternalBodyEntry>,
     publishers: Vec<helios_core::runtime_core::Publisher>,
     #[serde(default)]
     preparation_manifest: Option<serde_json::Value>,
     #[serde(default)]
     rebuild_manifest: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExternalBodyEntry {
+    sha256: String,
+    #[serde(with = "envelope_base64")]
+    bytes: Vec<u8>,
 }
 
 mod envelope_base64 {
@@ -102,8 +111,8 @@ pub(crate) fn open_source(
     })?;
     let metadata = reader::Metadata::open(&root.primary(&entry)?)?;
     let publishers = super::conversion::payload_publishers(&profiles)?;
-    let catalog = protection::verify(
-        &metadata.envelope,
+    let catalog = protection::verify_metadata(
+        &metadata,
         &publishers,
         protection::Selection::Catalog,
     )?;
@@ -112,8 +121,8 @@ pub(crate) fn open_source(
     }
     let mut payloads = BTreeSet::new();
     for deployment in 0..catalog.deployment_count() {
-        let verified = protection::verify(
-            &metadata.envelope,
+        let verified = protection::verify_metadata(
+            &metadata,
             &publishers,
             protection::Selection::Deployment {
                 deployment,
@@ -176,9 +185,20 @@ pub(crate) fn open_source(
             "--reuse-weights requires a cached model version containing weights",
         ));
     }
+    let envelope_wire = protection::envelope(&metadata.envelope)?;
+    let body_store = metadata.body_store();
+    let mut external_bodies = Vec::new();
+    for (sha256, stored_nbytes) in protection::external_body_refs(&envelope_wire)? {
+        let bytes = body_store.read_body(&sha256, stored_nbytes)?;
+        external_bodies.push(ExternalBodyEntry {
+            sha256: helios_core::core::PayloadId::from_bytes(sha256).to_hex(),
+            bytes,
+        });
+    }
     Ok(NativeWeightSource {
         source: Source {
             envelope: metadata.envelope,
+            external_bodies,
             publishers,
             preparation_manifest: None,
             rebuild_manifest: None,
@@ -304,6 +324,20 @@ impl Source {
         )
     }
 
+    fn body_store(&self) -> Result<Option<std::sync::Arc<dyn protection::BodyStore>>> {
+        if self.external_bodies.is_empty() {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(self.external_bodies.len());
+        for entry in &self.external_bodies {
+            let id = helios_core::core::PayloadId::parse(&entry.sha256)?;
+            entries.push((*id.as_bytes(), entry.bytes.clone()));
+        }
+        Ok(Some(std::sync::Arc::new(
+            protection::MemoryBodyStore::from_entries(entries),
+        )))
+    }
+
     #[allow(deprecated)]
     fn deployment(
         &self,
@@ -311,8 +345,10 @@ impl Source {
         output: &RankOutput,
     ) -> Result<protection::VerifiedCore> {
         let expected = expected_preparation(self)?;
-        let shared = protection::verify(
+        let bodies = self.body_store()?;
+        let shared = protection::verify_with_bodies(
             &self.envelope,
+            bodies.clone(),
             &self.publishers,
             protection::Selection::Catalog,
         )?;
@@ -334,8 +370,9 @@ impl Source {
                     "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
                 ));
             }
-            return Ok(protection::verify(
+            return Ok(protection::verify_with_bodies(
                 &self.envelope,
+                bodies,
                 &self.publishers,
                 protection::Selection::Deployment {
                     deployment,
@@ -683,6 +720,7 @@ mod tests {
         for length in [0, 1, 2, 3, 255, 256] {
             let source = Source {
                 envelope: bytes[..length].to_vec(),
+                external_bodies: Vec::new(),
                 publishers: Vec::new(),
                 preparation_manifest: Some(serde_json::json!({"version":1,"recipe":"fixture"})),
                 rebuild_manifest: None,
@@ -704,6 +742,7 @@ mod tests {
     fn source_metadata_uses_standard_padded_base64() {
         let source = Source {
             envelope: vec![0xfb, 0xff],
+            external_bodies: Vec::new(),
             publishers: Vec::new(),
             preparation_manifest: None,
             rebuild_manifest: None,

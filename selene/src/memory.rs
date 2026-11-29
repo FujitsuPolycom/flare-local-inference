@@ -692,6 +692,9 @@ impl Core {
     }
 
     fn allocate_slots(&mut self, needed: usize, row: bool) -> Option<Vec<Slot>> {
+        if needed == 0 {
+            return Some(Vec::new());
+        }
         if !self.fits(needed) {
             return None;
         }
@@ -1866,12 +1869,21 @@ fn windows(
     queued
 }
 
+struct HashingState {
+    /// Active hash jobs that each hold one pin on this record.
+    in_flight: usize,
+    /// Pending notice for the active hash job; cleared if `Gone` invalidated it.
+    notice: Option<NodeNotice>,
+    /// Replacement notice received while an invalidated hash job was still draining.
+    rehash: Option<NodeNotice>,
+}
+
 /// What a memory store keeps to announce its records and serve them as exports.
 struct Announce {
     view: TierView,
     hasher: HostFiller<PrefixKey>,
-    /// Ready records being hashed, pinned until the result is collected.
-    hashing: HashMap<PrefixKey, NodeNotice>,
+    /// Ready records being hashed, pinned until every in-flight hash job completes.
+    hashing: HashMap<PrefixKey, HashingState>,
     /// The checksums committed with each announced record.
     sums: HashMap<PrefixKey, Arc<RecordSums>>,
     releases: Releases,
@@ -2021,14 +2033,20 @@ impl AsyncCompressor {
         let slab_bytes = self.slab_bytes;
         let tx = self.tx.clone();
         let active = self.active.clone();
+        struct ActiveGuard(Arc<(Mutex<usize>, Condvar)>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                let mut count = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.0.1.notify_all();
+                }
+            }
+        }
         pool.spawn(move || {
+            let _guard = ActiveGuard(active);
             let record = encode_host_task(pool, &encoder, &layout, slab_bytes, scratch, task);
             let _ = tx.send(record);
-            let mut count = active.0.lock().unwrap_or_else(PoisonError::into_inner);
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                active.1.notify_all();
-            }
         });
     }
 }
@@ -2231,12 +2249,12 @@ fn encode_host_task(
 
 pub struct MemoryStore {
     pass_through: bool,
-    // Dropped first: checksum and async compression threads read slots the core frees.
+    // Dropped first: checksum, async compression, and copy threads access slabs the core owns.
     announce: Option<Announce>,
     #[cfg(feature = "codec")]
     compressor: Option<AsyncCompressor>,
-    core: Core,
     transfers: SharedCopier,
+    core: Core,
     /// Reply scratch reused across polls.
     replies: Vec<Reply>,
     /// Completions produced outside `poll`, delivered by the next `poll`.
@@ -2344,11 +2362,8 @@ impl MemoryStore {
                 });
             }
             let key = rec.key;
-            let refill = rec.refill;
             self.apply_compressed(rec, events);
-            if !refill {
-                self.core.start_deferred(&key, events);
-            }
+            self.core.start_deferred(&key, events);
         }
         if let Some(compressor) = self.compressor.as_mut() {
             compressor.pump_spawns();
@@ -2738,12 +2753,23 @@ impl MemoryStore {
         }
         let mut done = Vec::new();
         a.hasher.collect(&mut done);
+        let mut rehash = Vec::new();
         for done in done {
-            let Some(mut notice) = a.hashing.remove(&done.owner) else {
+            let Some(state) = a.hashing.get_mut(&done.owner) else {
                 continue;
             };
+            state.in_flight = state.in_flight.saturating_sub(1);
+            let notice = state.notice.take();
+            let pending_rehash = if state.in_flight == 0 {
+                let removed = a.hashing.remove(&done.owner).expect("present");
+                removed.rehash
+            } else {
+                None
+            };
             self.core.stats.progress += 1;
-            if let Some(node) = self.core.index.node(&done.owner).filter(|n| n.ready) {
+            if let Some(mut notice) = notice
+                && let Some(node) = self.core.index.node(&done.owner).filter(|n| n.ready)
+            {
                 notice.row = node.row;
                 a.sums.insert(
                     done.owner,
@@ -2754,12 +2780,20 @@ impl MemoryStore {
                 self.core.announced.insert(done.owner);
             }
             let _ = self.core.unpin_record(&done.owner);
+            if let Some(next) = pending_rehash {
+                rehash.push(next);
+            }
         }
-        for notice in a.view.drain() {
+        let mut notices = rehash;
+        notices.extend(a.view.drain());
+        for notice in notices {
             let key = notice.key;
             match notice.event {
                 NodeEvent::Ready => {
-                    if a.hashing.contains_key(&key) {
+                    if let Some(state) = a.hashing.get_mut(&key) {
+                        if state.notice.is_none() {
+                            state.rehash = Some(notice);
+                        }
                         continue;
                     }
                     let Some(node) = self.core.index.node(&key).filter(|n| n.ready) else {
@@ -2812,14 +2846,24 @@ impl MemoryStore {
                     };
                     if self.core.pin_record(&key).is_ok() {
                         if a.hasher.submit_hash(job) {
-                            a.hashing.insert(key, notice);
+                            a.hashing.insert(
+                                key,
+                                HashingState {
+                                    in_flight: 1,
+                                    notice: Some(notice),
+                                    rehash: None,
+                                },
+                            );
                         } else {
                             let _ = self.core.unpin_record(&key);
                         }
                     }
                 }
                 NodeEvent::Gone => {
-                    a.hashing.remove(&key);
+                    if let Some(state) = a.hashing.get_mut(&key) {
+                        state.notice = None;
+                        state.rehash = None;
+                    }
                     a.sums.remove(&key);
                     if self.core.announced.remove(&key) && self.core.spill {
                         if let Some(node) = self.core.index.node(&key) {
@@ -3089,11 +3133,28 @@ impl HostStore for MemoryStore {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        self.transfers
+        #[cfg(feature = "codec")]
+        let compressor_busy = self.compressor.as_ref().is_some_and(|c| !c.is_idle());
+        #[cfg(not(feature = "codec"))]
+        let compressor_busy = false;
+        let closed = self
+            .transfers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .close()
-            .inspect_err(|_| self.core.pool.leak())?;
+            .close();
+        if closed.is_err() || compressor_busy {
+            self.core.pool.leak();
+        }
+        closed?;
+        if compressor_busy {
+            #[cfg(feature = "codec")]
+            if let Some(compressor) = self.compressor.take() {
+                std::mem::forget(compressor);
+            }
+            return Err(Error::new(
+                "host KV compression did not finish before close",
+            ));
+        }
         self.core.abandon();
         self.events.clear();
         Ok(())
@@ -6257,6 +6318,87 @@ mod tests {
             assert_eq!(&gpu.pages.lock().unwrap()[&(200 + p as u32)], expected);
         }
         assert_eq!(gpu.rows.lock().unwrap()[&12], expected_row);
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_cpu_codec_refill_wakes_deferred_child() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let geometry = vec![geometry(PT, &[("kv", PAGE)], PAGE)];
+        let layout = Layout::new(&geometry).unwrap();
+        let gpu = GpuMemory::default();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier = CodecCopier::new(layout.clone(), [12; 32], plan.clone(), plan, gpu.clone())
+            .with_async_host_codec(true)
+            .shared();
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+
+        let h = history(4 * PT + 2, 1);
+        for p in 0..4u32 {
+            let data: Vec<u8> = (0..PAGE as usize)
+                .map(|j| ((j / 16 + p as usize) % 4) as u8)
+                .collect();
+            gpu.pages.lock().unwrap().insert(p, data);
+        }
+        let row_bytes: Vec<u8> = (0..PAGE as usize).map(|j| ((j / 32) % 3) as u8).collect();
+        gpu.rows.lock().unwrap().insert(1, row_bytes.clone());
+        gpu.rows.lock().unwrap().insert(2, row_bytes);
+
+        // Store packed parent c1 and drop its row so a recapture triggers row refill.
+        let mut parent = published(&h, 2 * PT + 1, None, 0, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == parent.key)
+        });
+        assert!(store.record(&parent.key).unwrap().packed.is_some());
+        store.core.drop_row(&parent.key);
+        assert!(!store.core.index[&parent.key].row);
+
+        // Start async CPU-codec row refill on parent, then queue child while parent is unready.
+        parent.capture_role = crate::CaptureRole::Message;
+        store.core.index[&parent.key].location.capture_role = parent.capture_role;
+        assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+        assert!(!store.core.index[&parent.key].ready);
+
+        let child = published(&h, 4 * PT + 2, Some(2 * PT + 1), 0, 2);
+        assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+        assert_eq!(
+            store.core.deferred.len(),
+            1,
+            "child must defer while parent's row refill is in progress"
+        );
+
+        let mut events = Vec::new();
+        let mut parent_done = false;
+        let mut child_done = false;
+        while !(parent_done && child_done) {
+            assert!(
+                Instant::now() < deadline,
+                "deferred child must wake after async CPU-codec row refill (deferred={})",
+                store.core.deferred.len()
+            );
+            store.poll(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let StoreEvent::Stored { key, result, .. } = event {
+                    result.unwrap();
+                    if key == parent.key {
+                        parent_done = true;
+                    } else if key == child.key {
+                        child_done = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(store.core.deferred.is_empty());
+        assert!(store.core.index[&parent.key].row);
+        assert!(store.record(&child.key).is_some());
+        assert_clean_slots(&store.core);
         store.close().unwrap();
     }
 }

@@ -362,6 +362,9 @@ architectural boundary before committing the change.
   consumers. Tool/reasoning parsers and image preparation/layout implementations
   use independent typed enum identifiers; those identifiers cannot select
   scheduling, cache policy, text-graph input packing, or completion behavior.
+  DeepSeek DSML markup recognition and recovery belong to the pinned
+  `deepseek-recipe` parser. Helios adapts its actions; do not add a second DSML
+  parser or reparse raw tags in Helios. Fix the dependency and bump its pin.
 - A runtime defect reproduced on one model must be traced through every
   supported cache scheme before choosing the implementation boundary. Apply
   the fix to every compatible contract. Any restriction must follow from a
@@ -470,13 +473,13 @@ architectural boundary before committing the change.
 
 ## CUDA kernel and model optimization authorship
 
-Claude Opus 5.5 is not reliable for low-level kernel changes in this project.
-Do not use it to design or implement low-level CUDA kernels or
-changes to existing model fusion and GPU execution optimizations. This includes
-CUDA C++, PTX, CuTe DSL, and Triton kernels, and changes to projection packing,
-fused arithmetic, stream overlap, or scratch aliasing in optimized model paths.
-Do not incorporate its generated changes to these mechanisms through another
-contributor or agent.
+Claude Opus, Fable, Sonnet, and Haiku models are not reliable for low-level
+kernel changes in this project. Do not use them to design or implement low-level
+CUDA kernels or changes to existing model fusion and GPU execution
+optimizations. This includes CUDA C++, PTX, CuTe DSL, and Triton kernels, and
+changes to projection packing, fused arithmetic, stream overlap, or scratch
+aliasing in optimized model paths. Do not incorporate their generated changes to
+these mechanisms through another contributor or agent.
 
 General PyTorch modeling, recipe integration, checkpoint loading, frontend
 processing, preparation orchestration, CLI/runtime work, tests, and documentation

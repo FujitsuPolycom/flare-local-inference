@@ -69,6 +69,24 @@ impl ModelCatalog {
                 .ok()
             })
             .flatten();
+        let core_parameters: Vec<_> = model
+            .contract
+            .core_parameters
+            .iter()
+            .map(|parameter| {
+                let range = parameter.range.map(|range| {
+                    crate::model::contract::CoreParameterRange {
+                        min: crate::model::contract::canonical_core_parameter(range.min),
+                        max: crate::model::contract::canonical_core_parameter(range.max),
+                    }
+                });
+                json!({
+                    "name": &parameter.name,
+                    "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
+                    "range": range,
+                })
+            })
+            .collect();
         // Match vLLM's ModelCard / ModelPermission wire fields while
         // advertising only features supported by this server.
         let card = json!({
@@ -102,6 +120,7 @@ impl ModelCatalog {
                 "sampling_defaults": model.sampling_defaults,
                 "thinking_token_budget": thinking_token_budget,
                 "sampling_ranges": model.sampling_ranges,
+                "core_parameters": core_parameters,
                 "max_images_per_prompt": limits.map_or(0, |l| l.max_images),
                 "max_image_tokens_per_prompt": limits.map_or(0, |l| l.max_image_tokens_per_prompt()),
                 "image_feature_window_tokens": model.contract.vision.features_per_request,
@@ -321,6 +340,37 @@ mod tests {
         assert_eq!(
             text["flare"]["sampling_ranges"],
             json!(model.sampling_ranges)
+        );
+        assert_eq!(text["flare"]["core_parameters"], json!([]));
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "gain".into(),
+                default_value: -0.,
+                range: Some(crate::model::contract::CoreParameterRange {
+                    min: -0.,
+                    max: 1.,
+                }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "residual_gain".into(),
+                default_value: 0.25,
+                range: None,
+            },
+        ];
+        let parameter_card = ModelCatalog::new(&model, &[], None).card;
+        assert_eq!(
+            parameter_card["flare"]["core_parameters"],
+            json!([
+                {"name":"gain","default":0.,"range":{"min":0.,"max":1.}},
+                {"name":"residual_gain","default":0.25,"range":null},
+            ])
+        );
+        assert_eq!(
+            parameter_card["flare"]["core_parameters"][0]["default"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            0.0f64.to_bits()
         );
         assert_eq!(text["flare"]["input_modalities"], json!(["text"]));
         assert_eq!(text["flare"]["output_modalities"], json!(["text"]));

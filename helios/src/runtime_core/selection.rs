@@ -172,8 +172,15 @@ impl LoadOptions {
             _ => return Err(invalid("unknown speculative proposal source")),
         };
         let adaptive = self.adaptive_verification.unwrap_or(captured_fixed.is_none());
+        let speculative_max_batch = execution
+            .graphs
+            .iter()
+            .filter(|g| g.kind == "speculative" && g.batch_capacity >= active as u64)
+            .map(|g| g.batch_capacity)
+            .min()
+            .unwrap_or(active as u64);
         let eligible_widths: BTreeSet<_> = execution.graphs.iter().filter(|graph|
-            graph.kind == "speculative" && graph.batch_capacity <= active.next_power_of_two() as u64
+            graph.kind == "speculative" && graph.batch_capacity <= speculative_max_batch
                 && graph.draft_source == source && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
                 && widths.contains(&(graph.token_capacity as usize))
                 && (graph.token_capacity == 1 || graph.packed_token_capacity <= token_capacity))
@@ -1887,6 +1894,52 @@ mod tests {
                 assert_eq!(configuration["speculative_widths"], serde_json::json!([]));
             }
         }
+    }
+
+    #[test]
+    fn eligible_widths_follow_covering_max_batch_instead_of_next_power_of_two() {
+        // Core declares intermediate bucket 6 alongside 8; selecting max_concurrency=5 retains
+        // batches <= 6 and drops batch 8, so a width present only on batch 8 must not be eligible.
+        let mut core = host_wide_round_core();
+        core.execution.as_mut().unwrap().max_active = 8;
+        let graphs = &mut core.execution.as_mut().unwrap().graphs;
+        let template_spec_w1 = graphs.iter().find(|g| g.kind == "speculative" && g.batch_capacity == 1 && g.token_capacity == 1).unwrap().clone();
+        let template_spec_w8 = graphs.iter().find(|g| g.kind == "speculative" && g.batch_capacity == 1 && g.token_capacity == 8).unwrap().clone();
+        for batch in [6u64, 8] {
+            for kind in ["init", "restore", "snapshot", "resume"] {
+                let mut g = graphs.iter().find(|g| g.kind == kind && g.batch_capacity == 1).unwrap().clone();
+                g.name = format!("{kind}-b{batch}");
+                g.batch_capacity = batch;
+                graphs.push(g);
+            }
+            let mut spec_w1 = template_spec_w1.clone();
+            spec_w1.name = format!("spec-b{batch}-w1");
+            spec_w1.batch_capacity = batch;
+            spec_w1.packed_token_capacity = batch;
+            graphs.push(spec_w1);
+        }
+        // Place wider speculative width 8 ONLY on batch 8 (above max_batch=6 for active=5).
+        graphs.retain(|g| g.kind != "speculative" || g.token_capacity == 1);
+        let mut spec_b8_w8 = template_spec_w8;
+        spec_b8_w8.name = "spec-b8-w8".into();
+        spec_b8_w8.batch_capacity = 8;
+        spec_b8_w8.packed_token_capacity = 64;
+        graphs.push(spec_b8_w8);
+        refresh_graph_resources(&mut core);
+        let mut configuration = serde_json::json!({
+            "speculative_widths": [1, 8],
+            "speculative_token_capacity": 64
+        });
+        let error = LoadOptions {
+            max_concurrency: Some(5),
+            mtp_draft_tokens: Some(5),
+            adaptive_verification: Some(false),
+            ..Default::default()
+        }
+        .select(&mut [core], &mut configuration)
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no captured speculative width fits"), "{error}");
     }
 
 }
