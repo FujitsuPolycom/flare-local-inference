@@ -883,12 +883,16 @@ impl Engine {
         let failed = result.err();
         let restore = claim.restore;
         if let Some(error) = failed {
-            self.fail_restore(
-                restore,
-                Some(id),
-                error,
-                wire::CopyOutcome::CopyErrorOutcome,
-            );
+            let outcome = if error.carried().is_some_and(|cause| {
+                cause
+                    .downcast_ref::<crate::shared::packed::Checksum>()
+                    .is_some()
+            }) {
+                wire::CopyOutcome::CopyChecksum
+            } else {
+                wire::CopyOutcome::CopyErrorOutcome
+            };
+            self.fail_restore(restore, Some(id), error, outcome);
         }
         let done = self
             .requester
@@ -1149,6 +1153,20 @@ impl Engine {
         self.check_restore(id);
     }
 
+    #[cfg(test)]
+    pub(super) fn attach_shared_peer_for_test(&mut self, claim_id: u64, window: u32, rank: usize) {
+        let claim = self.requester.claims.get_mut(&claim_id).unwrap();
+        claim.peers.push(PeerPart {
+            rank,
+            xfer: 99,
+            shared: true,
+            cancelled: false,
+            done: None,
+            quarantined: false,
+        });
+        claim.windows.get_mut(&window).unwrap().peers_left.insert(rank);
+    }
+
     /// Withdraw the claim's copies that were queued but never submitted.
     fn withdraw_queued(&mut self, claim_id: u64) {
         let mut kept = std::collections::VecDeque::new();
@@ -1160,7 +1178,7 @@ impl Engine {
                         c.jobs_outstanding = c.jobs_outstanding.saturating_sub(1);
                         if let Some(w) = c.windows.get_mut(&window) {
                             w.jobs_left = w.jobs_left.saturating_sub(1);
-                            if w.jobs_left == 0 {
+                            if w.jobs_left == 0 && w.peers_left.is_empty() && !w.released {
                                 released.push(window);
                             }
                         }

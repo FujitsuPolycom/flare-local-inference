@@ -1103,7 +1103,7 @@ impl Metrics {
             ),
             (
                 "mixed_grammar_decode_steps_total",
-                "Successful decode submissions containing both grammar-constrained and unconstrained request lanes.",
+                "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
                 &self.mixed_grammar_decode_steps,
             ),
             (

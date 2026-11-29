@@ -489,8 +489,8 @@ pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result
         options.trust_store.as_deref(),
     )?;
     let metadata = reader::Metadata::open(root)?;
-    let verified = protection::verify(
-        &metadata.envelope,
+    let verified = protection::verify_metadata(
+        &metadata,
         &resolved.profiles,
         protection::Selection::Catalog,
     )?;

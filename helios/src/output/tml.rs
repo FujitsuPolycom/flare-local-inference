@@ -43,6 +43,19 @@ pub(crate) const CONTROL_MARKERS: [&str; 14] = [
     TURN_END, BEGIN,
 ];
 
+/// Returns `[<|message_model|>, <|content_text|>]` from validated single-token control markers.
+pub(crate) fn text_frame_opener(control_tokens: &[(u32, String)]) -> Option<[u32; 2]> {
+    let model = control_tokens
+        .iter()
+        .find(|(_, marker)| marker == MODEL)
+        .map(|(id, _)| *id)?;
+    let text = control_tokens
+        .iter()
+        .find(|(_, marker)| marker == TEXT)
+        .map(|(id, _)| *id)?;
+    Some([model, text])
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Body {
     Text,

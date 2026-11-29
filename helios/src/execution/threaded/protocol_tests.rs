@@ -515,3 +515,40 @@ fn rank_coordinator_matches_model_commit_before_blocking_local_collective() {
     assert_eq!(r0.try_recv().unwrap(), (Fence(8), 0));
     drop(failing_senders);
 }
+
+#[test]
+fn completion_deadline_error_reports_graph_and_rank_progress() {
+    use std::time::Duration;
+
+    let mut manifest = manifest();
+    manifest.graphs[0].name = "decode_b4_t1".to_string();
+    manifest.graphs[0].kind = GraphKind::Decode;
+    manifest.graphs[0].batch_capacity = 4;
+    manifest.graphs[0].token_capacity = 1;
+    manifest.graphs[0].packed_token_capacity = 4;
+
+    let mut committed = frame(42, 0, true);
+    committed.committed = true;
+    committed.completions[0] = Some(completion(42, 0));
+    committed.completions[2] = Some(completion(42, 0));
+    let message =
+        format_completion_deadline_error(&committed, &manifest, Duration::from_millis(120_005), 2);
+    assert!(message.starts_with("tensor-parallel graph completion deadline expired:"));
+    assert!(message.contains("graph=decode_b4_t1 (index=0, kind=Decode, batch=4, tokens=1, packed=4)"));
+    assert!(message.contains("fence=42 grammar=true committed=true pending=2 elapsed_ms=120005"));
+    assert!(message.contains("ranks_done=[0, 2] ranks_pending=[1]"));
+    assert!(!message.contains("peers_ready="));
+
+    let mut uncommitted = frame(9, 0, false);
+    uncommitted.ready = vec![true, false];
+    let message =
+        format_completion_deadline_error(&uncommitted, &manifest, Duration::from_secs(121), 1);
+    assert!(message.contains("committed=false pending=1 elapsed_ms=121000"));
+    assert!(message.contains("ranks_done=[] ranks_pending=[0, 1, 2]"));
+    assert!(message.contains("peers_ready=[1] peers_not_ready=[2]"));
+
+    let unknown = frame(7, 99, false);
+    let message =
+        format_completion_deadline_error(&unknown, &manifest, Duration::from_secs(120), 1);
+    assert!(message.contains("graph=<unknown> (index=99)"));
+}

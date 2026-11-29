@@ -32,9 +32,9 @@ rdma = ["flare-selene/rdma"]
 [dependencies]
 rayon = "1.12"
 flare-eos = { path = "../eos" }
-deepseek-recipe = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270", optional = true }
-deepseek-recipe-core = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270", optional = true }
-deepseek-recipe-encoding = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270", optional = true }
+deepseek-recipe = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "70be62f30c64400229fcdb233a7f19a03a5e8ed6", optional = true }
+deepseek-recipe-core = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "70be62f30c64400229fcdb233a7f19a03a5e8ed6", optional = true }
+deepseek-recipe-encoding = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "70be62f30c64400229fcdb233a7f19a03a5e8ed6", optional = true }
 httpdate = { version = "1.0", optional = true }
 futures-util = { version = "0.3", optional = true }
 flate2 = { version = "1", optional = true }

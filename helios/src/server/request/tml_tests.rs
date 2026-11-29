@@ -351,3 +351,66 @@ fn structured_output_grammars_constrain_frames() {
         assert_eq!(accepted, valid, "{text}");
     }
 }
+
+#[test]
+#[ignore = "requires FLARE_INKLING2_TEST_SNAPSHOT with the Inkling 2 tokenizer"]
+fn thinking_budget_prepares_content_headers_cut() {
+    let inkling = Inkling::load(&golden());
+    let model_tok = inkling.frontend.tokenizer().token_to_id("<|message_model|>").unwrap();
+    let text_tok = inkling.frontend.tokenizer().token_to_id("<|content_text|>").unwrap();
+
+    // Plain request injects [<|end_message|>, <|message_model|>, <|content_text|>].
+    let plain = inkling
+        .prepare(json!({
+            "max_tokens": 64,
+            "thinking_token_budget": 16,
+            "messages": [{"role": "user", "content": "Compute 17 * 23."}]
+        }))
+        .unwrap();
+    let cut = plain.prompt.reasoning_cut.as_ref().unwrap();
+    assert_eq!(plain.prompt.max_new_tokens, 16);
+    assert_eq!(cut.close, vec![END_MESSAGE, model_tok, text_tok]);
+    assert_eq!(cut.after, 48);
+
+    // Active tools emit only <|end_message|>.
+    let tools = json!([{"type": "function", "function": {"name": "lookup",
+        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]);
+    let with_tools = inkling
+        .prepare(json!({
+            "max_tokens": 64,
+            "thinking_token_budget": 16,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "Find x"}]
+        }))
+        .unwrap();
+    assert_eq!(
+        with_tools.prompt.reasoning_cut.as_ref().unwrap().close,
+        vec![END_MESSAGE]
+    );
+
+    // Structured output grammar emits only <|end_message|>.
+    let with_grammar = inkling
+        .prepare(json!({
+            "max_tokens": 64,
+            "thinking_token_budget": 16,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": "Return JSON"}]
+        }))
+        .unwrap();
+    assert!(with_grammar.prompt.grammar.is_some());
+    assert_eq!(
+        with_grammar.prompt.reasoning_cut.as_ref().unwrap().close,
+        vec![END_MESSAGE]
+    );
+
+    // Omitted budget leaves reasoning uncapped even when effort=none.
+    let uncapped = inkling
+        .prepare(json!({
+            "max_tokens": 64,
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "Hi"}]
+        }))
+        .unwrap();
+    assert!(uncapped.prompt.reasoning_cut.is_none());
+    assert_eq!(uncapped.prompt.max_new_tokens, 64);
+}

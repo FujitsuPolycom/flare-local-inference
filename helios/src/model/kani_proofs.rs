@@ -79,6 +79,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 prefix_boundary: None,
                 image_tokens: None,
             },
+            core_parameters: Vec::new(),
         },
         identity: [0; 32],
         model_id: String::new(),

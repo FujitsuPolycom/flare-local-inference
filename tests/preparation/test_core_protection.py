@@ -449,8 +449,8 @@ def test_stamped_profiles_verify_signatures_without_conferring_identity(flare, t
     stamp(flare, executable, json.loads(profile.read_text()))
     store = tmp_path / 'trust.toml'
     unknown = launch(flare, path, None, store, *approval(signer))
-    assert unknown.returncode != 0 and 'publish the key in publisher.json' in unknown.stderr
-    assert 'https://huggingface.co/flare-tests/fixture' in unknown.stderr and not store.exists()
+    assert unknown.returncode != 0 and 'unknown core publisher' in unknown.stderr
+    assert not store.exists()
     known = launch(executable, path, None, store, *approval(signer))
     assert 'Publisher:  Example publisher fixture' in known.stderr
     assert 'Identity:   Unverified' in known.stderr and 'Verified via' not in known.stderr
@@ -730,7 +730,7 @@ def test_linked_companions_validate_targets_and_stored_data(native, tmp_path, re
     assert read(native, path, weights=False).returncode == 0
     assert 'stored-data content verification failed' in read(native, path, weights=True).stderr
     target.write_bytes(target.read_bytes()[:-1])
-    assert 'payload length' in read(native, path, weights=False).stderr
+    assert 'safetensors data length differs from model core' in read(native, path, weights=False).stderr
     with pytest.raises(ValueError, match='data length'):
         assert_shard_contents(path, expected)
 

@@ -38,6 +38,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -119,6 +120,30 @@ std::wstring updated_text(std::wstring const& value,bool date_only=false) {
     if(date_only)return std::format(L"{:%Y-%m-%d}",updated);
     return std::format(L"{:%Y-%m-%d %H:%M:%S} UTC",std::chrono::floor<std::chrono::seconds>(updated));
 }
+std::wstring cache_added_date(std::wstring_view version) {
+    auto separator = version.rfind(L'-');
+    if (separator == std::wstring_view::npos) return {};
+    auto digits = [](std::wstring_view value) {
+        return !value.empty() && std::all_of(value.begin(), value.end(), [](wchar_t ch) {
+            return ch >= L'0' && ch <= L'9';
+        });
+    };
+    auto suffix = version.substr(separator + 1);
+    if (!digits(suffix)) return {};
+    if (suffix.size() != 12) {
+        if (suffix.size() > 10 || suffix.front() == L'0' || suffix == L"1") return {};
+        version = version.substr(0, separator);
+        separator = version.rfind(L'-');
+        if (separator == std::wstring_view::npos) return {};
+        suffix = version.substr(separator + 1);
+    }
+    if (suffix.size() != 12 || !digits(suffix) || version.substr(0, separator).find(L"-tp") == std::wstring_view::npos) return {};
+    std::chrono::year_month_day added;
+    std::wistringstream input{std::wstring(suffix.substr(0, 8))};
+    input >> std::chrono::parse(L"%4Y%2m%2d", added);
+    if (input.fail() || !added.ok()) return {};
+    return std::format(L"{:%Y-%m-%d}", added);
+}
 std::wstring state_name(uint32_t state) {
     switch (state) {
     case FLARE_LOADING: return L"Loading";
@@ -143,9 +168,13 @@ struct ModelItem {
     uint32_t rank_count{}, metadata_known{};
     std::wstring revision_updated_at;
     bool published_build_mismatch{};
+    std::string update_commit;
+    std::wstring update_updated_at;
+    std::wstring installed_updated_at;
     bool catalog() const { return (flags & FLARE_MODEL_CATALOG) != 0; }
     bool available() const { return (flags & (FLARE_MODEL_LOCAL | FLARE_MODEL_EXTERNAL)) != 0; }
     bool recommended() const { return (flags & FLARE_MODEL_RECOMMENDED) != 0; }
+    bool previous() const { return (flags & FLARE_MODEL_PREVIOUS) != 0; }
 };
 
 struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
@@ -284,7 +313,10 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         navigation.SelectedItem(navigation.MenuItems().GetAt(0));
         clicked(L"ChooseModelButton", [this] { choose_model(); });
         clicked(L"HomeAllModelsButton",[this]{select_source(false);select_page(1);});
-        clicked(L"RefreshButton", [this] { if(discover_tab_)search_catalog();else accepted(flare_app_refresh(app_)); });
+        clicked(L"RefreshButton", [this] {
+            accepted(flare_app_refresh(app_));
+            if (discover_tab_) search_catalog();
+        });
         clicked(L"StopButton", [this] { stop_serving(); });
         clicked(L"CancelSwitchButton", [this] { if (current_operation_) accepted(flare_app_cancel(app_, current_operation_)); });
         for (auto name : { L"AddModelButton", L"EmptyAddButton", L"AddDirectButton",L"HomeAddButton",L"HomeEmptyAddButton" }) clicked(name, [this] { add_model(); });
@@ -403,10 +435,85 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         accepted(operation);
         if (operation) select_page(2);
     }
-    fire_and_forget activate(std::string model, std::wstring name, bool reload=false) {
+    struct LaunchCheck {
+        uint64_t operation;
+        std::string model;
+        std::wstring name;
+    };
+    void update_model(std::string const& model, std::string const& commit, bool run_after_update=false) {
+        auto operation = flare_app_update_model(app_, model.data(), model.size(), commit.data(), commit.size());
+        accepted(operation);
+        if (operation) {
+            if (run_after_update) update_launch_operation_ = operation;
+            select_page(2);
+        }
+    }
+    Button model_update_button(ModelItem const& model) {
+        Button button;
+        button.Content(box_value(L"Update"));
+        Automation::AutomationProperties::SetName(button, L"Update " + model.name);
+        button.IsEnabled(model.error.empty());
+        if (!model.update_updated_at.empty()) {
+            ToolTipService::SetToolTip(button, box_value(L"Updated " + updated_text(model.update_updated_at) + L" on Hugging Face"));
+        }
+        button.Click([this, id=model.id, commit=model.update_commit](auto const&, auto const&) {
+            update_model(id, commit);
+        });
+        return button;
+    }
+    fire_and_forget confirm_delete_model(ModelItem model, std::wstring directory) {
+        auto lifetime = get_strong();
+        ModalScope modal_scope{modal_open_};
+        if (!modal_scope || closing_) co_return;
+        try {
+            bool selected = (model.flags & FLARE_MODEL_SELECTED) != 0;
+            auto prompt = dialog(L"Delete core version?");
+            auto description = model.name + L"\nVersion " + model.version +
+                L"\n\nFiles shared with other versions stay available.";
+            if (selected) description += L"\n\nDeleting this version also clears the model’s default selection.";
+            prompt.Content(label(description));
+            prompt.PrimaryButtonText(L"Delete");
+            prompt.CloseButtonText(L"Cancel");
+            prompt.DefaultButton(ContentDialogButton::Close);
+            if (co_await prompt.ShowAsync() == ContentDialogResult::Primary && !closing_) {
+                accepted(flare_app_delete_model(app_, model.id.data(), model.id.size(),
+                    reinterpret_cast<uint16_t const*>(directory.data()), directory.size(), selected));
+            }
+        } catch (hresult_error const& error) { show_error(std::wstring(error.message())); }
+    }
+    void activate(std::string model, std::wstring name, bool reload=false) {
+        if (closing_ || modal_open_ || launch_check_) return;
+        update_launch_operation_ = 0;
+        if (!reload) {
+            auto operation = flare_app_check_model_update(app_, model.data(), model.size());
+            accepted(operation);
+            if (operation) launch_check_ = LaunchCheck{operation, std::move(model), std::move(name)};
+            return;
+        }
+        confirm_activation(std::move(model), std::move(name), reload);
+    }
+    fire_and_forget confirm_activation(std::string model, std::wstring name, bool reload=false,
+        std::string commit={}, std::wstring updated_at={}) {
         auto lifetime = get_strong();
         ModalScope modal_scope{modal_open_};if(!modal_scope)co_return;
         try {
+            if (!commit.empty()) {
+                auto prompt = dialog(L"Model update available");
+                auto message = L"An updated core is available for " + name + L".\n\n";
+                message += updated_at.empty() ? L"Hugging Face did not report an update date."
+                    : L"Updated " + updated_text(updated_at) + L" on Hugging Face.";
+                prompt.Content(label(message));
+                prompt.PrimaryButtonText(L"Update and run");
+                prompt.SecondaryButtonText(L"Run installed");
+                prompt.CloseButtonText(L"Cancel");
+                auto choice = co_await prompt.ShowAsync();
+                if (closing_) co_return;
+                if (choice == ContentDialogResult::Primary) {
+                    update_model(model, commit, true);
+                    co_return;
+                }
+                if (choice != ContentDialogResult::Secondary) co_return;
+            }
             if (session_state_ == FLARE_READY) {
                 ContentDialog dialog;
                 dialog.XamlRoot(root_.XamlRoot());
@@ -424,6 +531,33 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             if (operation) { can_change_model_=false;control<Button>(L"ChooseModelButton").IsEnabled(false);pending_model_id_ = model; pending_model_name_ = name; observed_steps_.clear(); select_page(0);render_model_cards();render_home_models(); }
         } catch (hresult_error const& error) { show_error(std::wstring(error.message())); }
     }
+    void continue_model_launch(flare_snapshot const* snapshot) {
+        if (modal_open_) return;
+        if (launch_check_) {
+            flare_model_update_check check{};
+            if (flare_snapshot_model_update_check(snapshot, &check) && check.operation_id == launch_check_->operation) {
+                auto request = std::move(*launch_check_);
+                launch_check_.reset();
+                confirm_activation(std::move(request.model), std::move(request.name), false,
+                    utf8(check.commit), wide(check.updated_at));
+            }
+            return;
+        }
+        if (!update_launch_operation_ || !can_change_model_) return;
+        for (size_t i = 0; i < flare_snapshot_download_count(snapshot); ++i) {
+            flare_download download{};
+            if (!flare_snapshot_download(snapshot, i, &download) || download.operation_id != update_launch_operation_) continue;
+            if (download.state == FLARE_DOWNLOAD_COMPLETE && download.installed_model.length) {
+                update_launch_operation_ = 0;
+                auto id = utf8(download.installed_model);
+                auto model = std::find_if(models_.begin(), models_.end(), [&](auto const& entry) { return entry.id == id; });
+                confirm_activation(std::move(id), model == models_.end() ? wide(download.name) : model->name);
+            } else if (download.state >= FLARE_DOWNLOAD_FAILED) {
+                update_launch_operation_ = 0;
+            }
+            break;
+        }
+    }
     fire_and_forget stop_serving() {
         auto lifetime = get_strong();
         ModalScope modal_scope{modal_open_};if(!modal_scope)co_return;
@@ -435,7 +569,11 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             dialog.PrimaryButtonText(L"Stop serving");
             dialog.CloseButtonText(L"Keep serving");
             dialog.DefaultButton(ContentDialogButton::Close);
-            if (co_await dialog.ShowAsync() == ContentDialogResult::Primary && !closing_) accepted(flare_app_stop(app_));
+            if (co_await dialog.ShowAsync() == ContentDialogResult::Primary && !closing_) {
+                launch_check_.reset();
+                update_launch_operation_ = 0;
+                accepted(flare_app_stop(app_));
+            }
         } catch (hresult_error const& error) { show_error(std::wstring(error.message())); }
     }
 
@@ -631,7 +769,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
     }
     void render_models(flare_snapshot const* snapshot) {
         auto count = flare_snapshot_model_count(snapshot);
-        std::wstring fingerprint = can_change_model_ ? L"enabled;" : L"disabled;";
+        std::wstring fingerprint = model_directory_ + (can_change_model_ ? L";enabled;" : L";disabled;");
         std::vector<ModelItem> models;
         for (size_t i = 0; i < std::min(count, size_t{200}); ++i) {
             flare_model view{};
@@ -641,9 +779,12 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             item.context_tokens=view.context_tokens;item.parameter_count=view.parameter_count;item.revision_bytes=view.revision_bytes;item.rank_count=view.rank_count;item.metadata_known=view.metadata_known;
             item.revision_updated_at=wide(view.revision_updated_at);
             item.published_build_mismatch=view.published_build_mismatch!=0;
+            item.update_commit=utf8(view.update_commit);
+            item.update_updated_at=wide(view.update_updated_at);
+            item.installed_updated_at=wide(view.installed_updated_at);
             for (auto field : { view.id, view.name, view.source, view.version, view.path, view.description, view.error }) fingerprint += std::to_wstring(field.length) + L":" + wide(field);
             for (auto field : { view.author, view.task, view.license, view.quantization, view.hardware, view.revision, view.revision_commit, view.base_model }) fingerprint += std::to_wstring(field.length) + L":" + wide(field);
-            fingerprint+=std::to_wstring(view.revision_updated_at.length)+L":"+wide(view.revision_updated_at);
+            for (auto field : {view.revision_updated_at, view.update_commit, view.update_updated_at, view.installed_updated_at}) fingerprint+=std::to_wstring(field.length)+L":"+wide(field);
             fingerprint+=L"/"+std::to_wstring(view.published_build_mismatch);
             fingerprint += L"/"+std::to_wstring(view.context_tokens)+L"/"+std::to_wstring(view.parameter_count)+L"/"+std::to_wstring(view.revision_bytes)+L"/"+std::to_wstring(view.rank_count)+L"/"+std::to_wstring(view.metadata_known);
             fingerprint += L"/" + std::to_wstring(view.flags) + L"/" + std::to_wstring(view.logical_bytes) + L"/" + std::to_wstring(view.size_known) + L";";
@@ -708,19 +849,46 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             auto hardware=model.hardware;if(model.metadata_known&FLARE_MODEL_RANKS)hardware+=(hardware.empty()?L"":L" · ")+std::to_wstring(model.rank_count)+(model.rank_count==1?L" GPU":L" GPUs");
             if(!hardware.empty())model_fact(facts,model.available()?L"Core target":L"Builds",hardware);
             if(!model.license.empty())model_fact(facts,L"License",model.license);
-            if(!model.revision_updated_at.empty())model_fact(facts,L"Hub updated",updated_text(model.revision_updated_at,true)+L" · "+model.revision);
+            if (!model.catalog() && !model.version.empty()) {
+                model_fact(facts, L"Core version", model.version);
+                if (!model.installed_updated_at.empty()) {
+                    model_fact(facts, L"Hub updated", updated_text(model.installed_updated_at, true));
+                } else if (auto date = cache_added_date(model.version); !date.empty()) {
+                    model_fact(facts, L"Added", date);
+                }
+            } else if (!model.revision_updated_at.empty()) {
+                model_fact(facts, L"Hub updated", updated_text(model.revision_updated_at, true) + L" · " + model.revision);
+            }
             ToolTipService::SetToolTip(facts,box_value(model.available()?L"Context and hardware are recorded in the installed core. Core data counts logical payload bytes; storage and GPU memory use can differ. Loading performs compatibility checks.":L"Metadata reported by the repository. Hub files is the complete revision size, not GPU memory or an exact download estimate."));
             content.Children().Append(facts);
+            if (model.previous()) content.Children().Append(label(L"Previous Version", 12, true));
             if(model.flags&FLARE_MODEL_ACTIVE)content.Children().Append(label(L"● In use",12));
             else if(!model.error.empty())content.Children().Append(label(L"Needs attention",12));
-            else if(model.available())content.Children().Append(label(L"Downloaded",12));
+            else if(model.available() && !model.previous())content.Children().Append(label(L"Downloaded",12));
             StackPanel actions; actions.Orientation(Orientation::Horizontal); actions.Spacing(8);
             Button details; details.Content(box_value(L"Details")); details.Click([this,model](auto const&,auto const&) { model_details(model); }); actions.Children().Append(details);
             Button action; action.Content(box_value(model.flags&FLARE_MODEL_ACTIVE?L"In use":model.available()?L"Run model":L"Download"));
             action.IsEnabled((!model.available()||can_change_model_) && !(model.flags&FLARE_MODEL_ACTIVE) && model.error.empty());
             Automation::AutomationProperties::SetName(action,(model.available()?L"Use ":L"Download ")+model.name);
             action.Click([this,model](auto const&,auto const&) { if(model.available()) activate(model.id,model.name); else download_repository(model.source.empty()?model.name:model.source); });
-            actions.Children().Append(action); content.Children().Append(actions); list.Items().Append(card(content));
+            actions.Children().Append(action);
+            const bool managed = !model.catalog() && (model.flags & FLARE_MODEL_LOCAL) && !model.version.empty();
+            if (!managed && !model.update_commit.empty()) actions.Children().Append(model_update_button(model));
+            content.Children().Append(actions);
+            if (managed) {
+                StackPanel management; management.Orientation(Orientation::Horizontal); management.Spacing(8);
+                if (!model.update_commit.empty()) management.Children().Append(model_update_button(model));
+                auto remove = theme_resources_.Lookup(box_value(L"DeleteCoreButton"))
+                    .as<DataTemplate>().LoadContent().as<Button>();
+                remove.IsEnabled(!(model.flags & FLARE_MODEL_ACTIVE));
+                Automation::AutomationProperties::SetName(remove, L"Delete " + model.name + L" version " + model.version);
+                remove.Click([this, model, directory=model_directory_](auto const&, auto const&) {
+                    confirm_delete_model(model, directory);
+                });
+                management.Children().Append(remove);
+                content.Children().Append(management);
+            }
+            list.Items().Append(card(content));
         }
         text(L"LibrarySummary",discover_tab_?L"Hugging Face · Prepared Flare cores":std::to_wstring(count)+(count==1?L" core on this PC":L" cores on this PC"));
         control<StackPanel>(L"RecommendedSection").Visibility(discover_tab_&&recommended_count?Visibility::Visible:Visibility::Collapsed);
@@ -944,6 +1112,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
                     L"\n\nModel license: " + wide(key.review.license);
                 review_publisher_key(key.review.decision_id, utf8(key.review.fingerprint), utf8(key.review.publisher), content);
             }
+            continue_model_launch(snapshot.get());
         } catch (hresult_error const& error) { show_error(std::wstring(error.message())); }
         catch (std::exception const& error) { show_error(std::wstring(to_hstring(error.what()))); }
     }
@@ -956,6 +1125,8 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
     std::wstring config_, endpoint_, last_error_, model_fingerprint_, page_, model_directory_, active_name_, pending_model_name_, detail_fingerprint_,home_model_fingerprint_;
     std::wstring desktop_launcher_;
     std::string pending_model_id_;
+    std::optional<LaunchCheck> launch_check_;
+    uint64_t update_launch_operation_{};
     std::wstring copied_endpoint_;
     std::chrono::steady_clock::time_point endpoint_copy_until_{};
     std::wstring loading_fingerprint_;

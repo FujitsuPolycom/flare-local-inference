@@ -38,7 +38,14 @@ impl Engine {
     /// The registered slots, made on first use and kept across sessions. A
     /// window never exceeds `max_window_bytes`, except a lone page or row.
     pub(crate) fn net_staging(&mut self, limits: &wire::Limits) -> Result<Arc<Staging>> {
+        let (_, required_bytes) = self.net_shape(limits);
         if let Some(staging) = &self.net {
+            if staging.slot_bytes() < required_bytes {
+                return Err(Error::new(format!(
+                    "the manager's window size ({required_bytes}) exceeds registered staging ({})",
+                    staging.slot_bytes()
+                )));
+            }
             return Ok(staging.clone());
         }
         let (slots, slot_bytes) = self.net_shape(limits);

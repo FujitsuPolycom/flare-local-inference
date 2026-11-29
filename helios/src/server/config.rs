@@ -278,7 +278,7 @@ impl Bootstrap {
         )?;
         let declared = crate::model::declared_control_tokens(&frontend, &model.contract.frontend)?;
         let frontend = frontend.with_controls(declared);
-        if model.max_top_logprobs != 0 { frontend.prepare_token_bytes()?; }
+        frontend.prepare_token_bytes()?;
         if frontend_settings
             .image
             .as_ref()
@@ -659,6 +659,40 @@ mod tests {
                         .contains("thinking_token_budget")
                 );
             }
+        }
+        {
+            let mut tml_tokenizer = tokenizer.clone();
+            tml_tokenizer
+                .add_special_tokens(
+                    crate::output::tml::CONTROL_MARKERS
+                        .iter()
+                        .map(|&s| tokenizers::AddedToken::from(s, true)),
+                )
+                .unwrap();
+            let mut configured = config.clone();
+            configured["frontend"]["prompt_encoder"] = json!(3);
+            configured["thinking_token_budget"] = json!(16);
+            configured["assets"]["tokenizer"] = asset(
+                "tml-budget-tokenizer.json",
+                tml_tokenizer.to_string(false).unwrap().as_bytes(),
+            );
+            configured["model_contract"]["frontend"]["assistant_marker"] = json!("<|message_model|>");
+            configured["model_contract"]["frontend"]["reasoning"] =
+                json!(crate::model::contract::ReasoningParser {
+                    kind: crate::model::contract::ReasoningParserKind::ContentHeaders,
+                    open: "<|content_thinking|>".into(),
+                    close: "<|end_message|>".into(),
+                    wrapping_newlines: 0,
+                    terminal_markers: vec![],
+                });
+            configured["model_contract"]["frontend"]["tools"] =
+                json!(crate::model::contract::ToolParser {
+                    kind: crate::model::contract::ToolParserKind::TmlJson,
+                    wrapping_newlines: 0,
+                    tag_separator: String::new(),
+                });
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(loaded.server.thinking_token_budget, Some(16));
         }
         for (selector, expected) in [
             (1, PromptEncoder::DeepseekV4),

@@ -111,10 +111,13 @@ fn parse_tool_candidate(
         .filter_map(|tool| tool.get("function"))
         .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
     let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
-    let properties = function
-        .and_then(|function| function.get("parameters"))
+    let parameters = function.and_then(|function| function.get("parameters"));
+    let properties = parameters
         .and_then(|parameters| parameters.get("properties"))
         .and_then(Value::as_object);
+    let additional_properties = parameters
+        .and_then(|parameters| parameters.get("additionalProperties"))
+        .filter(|v| v.is_object() || v.as_bool() == Some(true));
     let mut arguments = RawArguments::new();
     loop {
         rest = rest.trim_start();
@@ -132,7 +135,9 @@ fn parse_tool_candidate(
         if parameter.is_empty() || arguments.contains_key(parameter) {
             return Err("tool parameter names must be nonempty and unique".into());
         }
-        let schema = properties.and_then(|properties| properties.get(parameter));
+        let schema = properties
+            .and_then(|properties| properties.get(parameter))
+            .or(additional_properties);
         let Ok(container) = super::tagged::container_parameter(tail, schema.filter(|_| strict))
         else {
             return Ok(None);
@@ -198,9 +203,11 @@ fn parameter_end(text: &str) -> Option<&str> {
 }
 
 pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value {
-    let mut kinds = Vec::new();
-    parameter_types(schema, &mut kinds);
     let parsed = serde_json::from_str::<Value>(raw);
+    let mut kinds = Vec::new();
+    if parameter_types(schema, &mut kinds) {
+        return parsed.unwrap_or_else(|_| Value::String(raw.into()));
+    }
     let mut value = None;
     for kind in [
         "null", "integer", "number", "boolean", "object", "array", "string",
@@ -229,7 +236,8 @@ pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value
                 "false" | "0" => Some(Value::Bool(false)),
                 _ => None,
             },
-            "object" | "array" => parsed.as_ref().ok().cloned(),
+            "object" => parsed.as_ref().ok().filter(|v| v.is_object()).cloned(),
+            "array" => parsed.as_ref().ok().filter(|v| v.is_array()).cloned(),
             "string" => Some(Value::String(raw.into())),
             _ => None,
         };
@@ -246,33 +254,57 @@ pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value
 pub(super) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
     let mut value = scalar_parameter_value(raw, schema);
     if let Some(schema) = schema {
-        match &mut value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    if let Some(property) = schema.get("properties").and_then(|p| p.get(key)) {
-                        let raw = match value {
-                            Value::String(text) => text.clone(),
-                            _ => value.to_string(),
-                        };
-                        *value = parameter_value(&raw, Some(property))?;
-                    }
-                }
-            }
-            Value::Array(items) => {
-                if let Some(item_schema) = schema.get("items").filter(|v| v.is_object()) {
-                    for value in items {
-                        let raw = match value {
-                            Value::String(text) => text.clone(),
-                            _ => value.to_string(),
-                        };
-                        *value = parameter_value(&raw, Some(item_schema))?;
-                    }
-                }
-            }
-            _ => {}
-        }
+        coerce_nested(&mut value, schema, 0);
     }
     Ok(value)
+}
+
+fn coerce_nested(value: &mut Value, schema: &Value, depth: usize) {
+    if depth >= 128 {
+        return;
+    }
+    match value {
+        Value::Object(fields) => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let additional = schema
+                .get("additionalProperties")
+                .filter(|v| v.is_object() || v.as_bool() == Some(true));
+            for (key, child) in fields {
+                if let Some(property) = properties.and_then(|p| p.get(key)).or(additional) {
+                    coerce_nested(child, property, depth + 1);
+                }
+            }
+        }
+        Value::Array(items) => {
+            let prefix = schema.get("prefixItems").and_then(Value::as_array);
+            let item_schema = schema
+                .get("items")
+                .filter(|v| v.is_object() || v.as_bool() == Some(true));
+            for (index, child) in items.iter_mut().enumerate() {
+                if let Some(child_schema) = prefix
+                    .and_then(|p| p.get(index))
+                    .filter(|v| v.is_object() || v.as_bool() == Some(true))
+                    .or(item_schema)
+                {
+                    coerce_nested(child, child_schema, depth + 1);
+                }
+            }
+        }
+        Value::String(text) => {
+            // Inside an already-parsed JSON container, keep quoted strings when
+            // the subschema is unconstrained or allows strings; only coerce
+            // strings for schemas that require a non-string JSON type.
+            let mut kinds = Vec::new();
+            let unconstrained = parameter_types(Some(schema), &mut kinds);
+            if !unconstrained && !kinds.contains(&"string") {
+                *value = scalar_parameter_value(text, Some(schema));
+                if value.is_object() || value.is_array() {
+                    coerce_nested(value, schema, depth + 1);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn integer_value(raw: &str) -> Option<Value> {
@@ -283,36 +315,82 @@ fn integer_value(raw: &str) -> Option<Value> {
         .or_else(|| raw.parse::<u64>().ok().map(Value::from))
 }
 
-pub(super) fn parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) {
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Collects the JSON types permitted by `schema` into `kinds`.
+///
+/// Returns `true` when `schema` is a present, unconstrained JSON Schema (such
+/// as `{}` or `true`) that accepts any JSON value. When `schema` is `None`
+/// (undeclared parameter or tool), pushes `"string"` and returns `false`.
+pub(super) fn parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) -> bool {
+    let Some(schema) = schema else {
+        kinds.push("string");
+        return false;
+    };
+    declared_schema_types(schema, kinds, 0)
+}
+
+fn declared_schema_types<'a>(
+    schema: &'a Value,
+    kinds: &mut Vec<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth >= 128 {
+        return true;
+    }
+    if let Some(allowed) = schema.as_bool() {
+        return allowed;
+    }
+    if !schema.is_object() {
+        return false;
+    }
     let start = kinds.len();
-    if let Some(schema) = schema {
-        match schema.get("type") {
-            Some(Value::String(kind)) => kinds.push(kind),
-            Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
-            _ => {}
+    match schema.get("type") {
+        Some(Value::String(kind)) => kinds.push(kind),
+        Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
+        _ => {}
+    }
+    if let Some(constant) = schema.get("const") {
+        kinds.push(json_type_name(constant));
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        kinds.extend(values.iter().map(|value| json_type_name(value)));
+    }
+    if kinds.len() == start {
+        if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
+            kinds.push("object");
         }
-        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-            kinds.extend(values.iter().map(|value| match value {
-                Value::Null => "null",
-                Value::Bool(_) => "boolean",
-                Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-                Value::Number(_) => "number",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            }));
+        if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
+            kinds.push("array");
         }
-        for key in ["anyOf", "oneOf", "allOf"] {
-            if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-                for branch in branches {
-                    parameter_types(Some(branch), kinds);
+    }
+    let explicit = kinds.len() > start;
+    let mut union_unconstrained = false;
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                if declared_schema_types(branch, kinds, depth + 1) {
+                    union_unconstrained = true;
                 }
             }
         }
     }
-    if kinds.len() == start {
-        kinds.push("string");
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            let _ = declared_schema_types(branch, kinds, depth + 1);
+        }
     }
+    (!explicit && union_unconstrained) || kinds.len() == start
 }
 
 #[cfg(test)]
@@ -1185,5 +1263,118 @@ mod tests {
             }
         }
         assert!(saw_true && saw_false && saw_none);
+    }
+
+    #[test]
+    fn unconstrained_nested_and_top_level_schemas_preserve_json_types() {
+        let apply_filters = json!({
+            "type": "function",
+            "function": {
+                "name": "apply_filters",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": {"type": "string"},
+                                    "operator": {"type": "string"},
+                                    "value": {},
+                                    "type": {"type": "string"}
+                                },
+                                "required": ["column", "operator", "value"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "payload": {},
+                        "described": {"description": "Any JSON value"},
+                        "union_any": {"anyOf": [{"type": "string"}, {}]},
+                        "all_string": {"allOf": [{"description": "code"}, {"type": "string"}]},
+                        "obj_or_str": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+                        "raw_text": {"type": "string"}
+                    },
+                    "additionalProperties": true
+                }
+            }
+        });
+        let call = concat!(
+            "<tool_call>\n<function=apply_filters>\n",
+            "<parameter=filters>\n",
+            r#"[{"column":"name","operator":"any of","value":["user_input"]},{"column":"type","operator":"any of","value":["SPAN"]},{"column":"meta","operator":"eq","value":{"k":1}},{"column":"count","operator":"eq","value":42},{"column":"flag","operator":"eq","value":true},{"column":"empty","operator":"eq","value":null},{"column":"literal","operator":"eq","value":"42"}]"#,
+            "\n</parameter>\n",
+            "<parameter=payload>\n[\"a\",\"b\"]\n</parameter>\n",
+            "<parameter=described>\n{\"x\":true}\n</parameter>\n",
+            "<parameter=union_any>\n[1,2]\n</parameter>\n",
+            "<parameter=all_string>\n[1,2]\n</parameter>\n",
+            "<parameter=obj_or_str>\n3\n</parameter>\n",
+            "<parameter=raw_text>\n[\"stay_string\"]\n</parameter>\n",
+            "<parameter=extra>\n[\"from_additional\"]\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let mut parser = Harness::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![apply_filters],
+            },
+            "untyped".into(),
+        );
+        parser.push(call).unwrap();
+        parser.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            parser.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "filters": [
+                    {"column": "name", "operator": "any of", "value": ["user_input"]},
+                    {"column": "type", "operator": "any of", "value": ["SPAN"]},
+                    {"column": "meta", "operator": "eq", "value": {"k": 1}},
+                    {"column": "count", "operator": "eq", "value": 42},
+                    {"column": "flag", "operator": "eq", "value": true},
+                    {"column": "empty", "operator": "eq", "value": null},
+                    {"column": "literal", "operator": "eq", "value": "42"}
+                ],
+                "payload": ["a", "b"],
+                "described": {"x": true},
+                "union_any": [1, 2],
+                "all_string": "[1,2]",
+                "obj_or_str": "3",
+                "raw_text": "[\"stay_string\"]",
+                "extra": ["from_additional"]
+            })
+        );
+
+        // Plain non-JSON text remains a string under unconstrained schemas,
+        // undeclared parameters remain strings, and typeless container schemas
+        // still coerce typed nested leaves.
+        assert_eq!(
+            parameter_value("plain text", Some(&json!({}))).unwrap(),
+            json!("plain text")
+        );
+        assert_eq!(parameter_value("42", None).unwrap(), json!("42"));
+        assert_eq!(
+            parameter_value(
+                r#"{"items":["3","4"],"const_num":"5","nested":"[{\"n\":\"6\"}]"}"#,
+                Some(&json!({
+                    "properties": {
+                        "items": {"items": {"type": "integer"}},
+                        "const_num": {"const": 5},
+                        "nested": {
+                            "type": "array",
+                            "items": {"properties": {"n": {"type": "integer"}}}
+                        }
+                    }
+                })),
+            )
+            .unwrap(),
+            json!({"items": [3, 4], "const_num": 5, "nested": [{"n": 6}]})
+        );
     }
 }

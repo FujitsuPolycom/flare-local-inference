@@ -178,7 +178,8 @@ writer fills the gaps with tensors whose names carry the reserved prefix
 
 | File | Tensor | Contents |
 | --- | --- | --- |
-| `model.safetensors` | `flare.manifest` | U8-encoded core envelope, signed shared body, deployment bodies, and rank bodies. |
+| `model.safetensors` | `flare.manifest` | U8-encoded core envelope (`ProtectedCore`), signed shared body, and inline or external references to deployment and rank bodies. |
+| `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `DeploymentBody` or `RankBody` records spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame. |
 | `model.safetensors` | `flare.locations` | U8-encoded unsigned physical locations and locally available deployment selections. |
 | `model.safetensors` | `flare.derivations` | Optional U8-encoded bounded byte-copy/fill recipes for reconstructing signed payloads. |
 | `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template` | Referenced frontend payloads; format and interpretation come from signed frontend metadata. |
@@ -251,13 +252,21 @@ form includes its decoded byte length; both forms together are invalid.
 Exporters use compression when it reduces the encoded size. Readers accept
 both forms. Rank signatures authenticate compressed bytes
 before catalog decoding. Decoding requires an exact length, a window no larger
-than 8 MiB, and one complete frame without trailing bytes. Reconstructing a
-rank's inline metadata must fit within 128 MiB; selected ranks together must
-fit within 1 GiB. The signed envelope limit is 128 MiB. Keyless
-container conversion preserves compressed catalogs without decoding them.
-Verification checks the size bounds for all selected ranks before decoding
-any catalog. Consumers decode one catalog at a time; verified rank records
-retain the compressed form.
+than 8 MiB, and one complete frame without trailing bytes. Reconstructing a rank's inline metadata must fit within 128 MiB; selected ranks
+together must fit within 1 GiB. The `flare.manifest` envelope limit is 128 MiB.
+When inlining all deployment and rank bodies would exceed 128 MiB,
+`SignedDeployment.external_body` and `SignedRank.external_body` store those
+bodies in deduplicated `flare.body.<sha256>` tensors inside `model.safetensors`
+as single zstd level-3 frames (window no larger than 8 MiB, stored and decoded
+lengths each bounded by 128 MiB, no trailing bytes). Inline `body` and
+`external_body` are mutually exclusive on a given record. Verification checks
+the 1 GiB aggregate limit across selected ranks before decompressing external
+bodies or compressed weight catalogs, verifies each external body's compressed
+SHA-256 before decompression, and verifies the Ed25519 signature and parent
+commitment over the exact decoded protobuf bytes. Keyless container conversion
+preserves external bodies and compressed catalogs without decoding them.
+Consumers decode one catalog at a time; verified rank records retain the
+compressed form.
 
 An unchanged checkpoint tensor may contribute several affine byte pieces to a
 retained owner, including expert concatenation and scale swizzles:
@@ -432,7 +441,10 @@ not allocator placement. Elided bytes reconstruct as zero through allocation
 initialization. Stable group ordering, overlap resolution, and elision rules are
 part of the packing contract. State bytes and their elision are independent of
 stable weight ordering. Disk payload grouping does not require separate GPU
-allocations for each group.
+allocations for each group. Cached weight capture reads each group's device
+bytes in a single pass, streaming non-zero blocks directly into the cache's
+deterministic 4,096-byte-prefixed companion wrapper (and validating installed
+blobs on disk in a single scan without staging writes under `--no-weights`).
 
 ## Tensor-parallel deployments and materialization
 
@@ -591,10 +603,13 @@ content-addressed complete blobs, resumable `.part` files, quarantined suspect
 bytes, transient adoption copies, per-content transfer locks, and repository
 refs and snapshot hardlinks.
 Blob content is scoped by endpoint and repository so Hub ETags are never shared
-across repositories; revisions of one repository share content. An acquisition
-lease excludes reclamation for the lifetime of every acquisition. The tree is
-separate from the model cache and survives across acquisitions for
-cross-revision reuse.
+across repositories; revisions of one repository share content. Tree-API LFS
+transfers carry each entry's `lfs.oid` SHA-256 digest explicitly so complete
+cached and downloaded LFS blobs are verified by SHA-256; blob adoption locks
+the content key exclusively, never replaces an existing complete blob, and uses
+collectible temporary names. An acquisition lease excludes reclamation for the
+lifetime of every acquisition. The tree is separate from the model cache and
+survives across acquisitions for cross-revision reuse.
 A successful installation reclaims its resolved commit's snapshot entries and
 the consumed complete blobs whose last hardlink they held. Failed partials,
 quarantined suspect bytes, and content referenced by another commit remain.
@@ -622,6 +637,18 @@ Coverage and invertibility are computed from the checked copy extents and
 strides, not asserted by an untrusted flag. Only injective copied regions can be
 inverted; fills cannot recover a source. Composed mappings must cover every
 requested source byte and remain within the same operation and depth bounds.
+
+When required weight or tuned-weight payloads are missing from the cache and
+not satisfied by in-core derivations, acquisition planning also checks
+installed cores for the same model whose `PreparedWeightCatalog` views match
+the target payload's views (by exact view layout or declared checkpoint
+`sources`, prioritizing matching `checkpoint_revision` and skipping conflicting
+non-empty revisions). When installed donor views cover a target weight payload
+completely, workers coalesce contiguous donor byte ranges and zero-elided
+spans, stream them into a deterministic payload wrapper, and publish the
+synthesized blob into `blobs/` only if its SHA-256 equals the target's signed
+`PayloadId`. Incomplete coverage, probe failure on large batches, or any digest
+mismatch falls back to normal remote download without failing acquisition.
 
 Progress reports network bytes, local source reads, materialized bytes,
 verification work, and elapsed acquisition time separately. Performance targets
@@ -750,8 +777,9 @@ A published cache entry is named for its selected deployments:
 `<platform>-tp<N>-<UTC timestamp>`, for example `gb202-tp1-202610170923`.
 An entry containing several TP sizes joins their labels in ascending order,
 without duplicates: `gb202-tp1+tp2-202610170923`.
-The platform is the device identifier recorded by preparation (`ga102`, `gb10`,
-`gb202`, `gb206`, or `gb300`), never an SM architecture name. Downloads use the authenticated device
+The platform is the NVIDIA GPU platform identifier recorded by preparation (for
+example `gb202`, `gb203`, `gb10`, `gb300`, or `ga102`, as listed in
+`PLATFORMS`), never an SM architecture name. Downloads use the authenticated device
 identity; cores without one use `unknown-device`, including union names such
 as `unknown-device-tp1+tp2-202610170923`. The timestamp records entry creation in
 UTC with minute resolution.

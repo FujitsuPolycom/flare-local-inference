@@ -248,6 +248,8 @@ def test_preparation_manifest_resolves_scopes_and_heliopause_round_trip(monkeypa
     assert decoded["speculation.draft_body_quantization"].value.string_value == "mxfp8"
     assert decoded["speculation.has_draft"].scope == proto.PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT
     assert decoded["speculation.has_draft"].value.bool_value is True
+    assert decoded["speculation.method"].scope == proto.PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT
+    assert decoded["speculation.method"].value.string_value == "dflash2"
     assert decoded["online_mxfp8"].scope == proto.PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT
 
     scoped = planning.plan(

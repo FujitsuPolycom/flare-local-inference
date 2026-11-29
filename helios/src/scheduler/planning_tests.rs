@@ -107,7 +107,6 @@ fn ranked_prefix_allocation_matches_greedy_frontiers() {
                         let Some(request) = entry.request.as_mut() else { continue; };
                         if (slot + seed) % 3 != 1 { mask |= 1 << slot; }
                         request.max_new_tokens = request.generated_tokens + 1 + ((slot + seed) % 8) as u32;
-                        request.host_stops = seed == 2 && slot % 7 == 0;
                         request.grammar_constrained = seed == 3 && slot % 11 == 0;
                         request.copy_proposal = Some(speculation::CopyProposal {
                             consumed: request.consumed_tokens, tokens: vec![9; 7], count: (slot + seed) % 8,

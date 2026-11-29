@@ -6,7 +6,7 @@
 
 //! Windows disk readers share a fixed staging and queue budget across workers.
 
-use super::{Aligned, CHUNK, DEPTH, DiskTimings, Fragment, Read, Stats};
+use super::{Aligned, CHUNK, DEPTH, DiskTimings, Fragment, Read, Stats, lane_fanout};
 use crate::{Result, os::ioring::ReadRing};
 use std::{
     fs::File,
@@ -86,14 +86,13 @@ impl Readers {
             address: output.as_mut_ptr() as usize,
             len: output.len(),
         };
-        // Small gathers stay on the existing delivery thread. Large gathers use
-        // scoped helpers; their startup cost is included in measured gather time.
-        if self.lanes.len() == 1 || reads.len() <= DEPTH {
+        // Small gathers that fit inside one lane's queue depth stay on the delivery thread.
+        // Larger gathers fan out across only as many helper lanes as needed.
+        let Some((active_lanes, chunk)) = lane_fanout(reads.len(), self.lanes.len()) else {
             return self.lanes[0].gather(reads, fragments, output, stats);
-        }
-        let chunk = reads.len().div_ceil(self.lanes.len());
+        };
         std::thread::scope(|scope| {
-            let (local, helpers) = self.lanes.split_first_mut().unwrap();
+            let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
             let mut jobs = reads.chunks(chunk);
             let first = jobs.next().unwrap();
             let mut joins = Vec::with_capacity(helpers.len());

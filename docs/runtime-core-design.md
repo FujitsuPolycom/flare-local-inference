@@ -320,6 +320,15 @@ leading bytes, and trailing bytes use positioned I/O where needed. Output files
 retain their exact declared lengths. Direct-I/O errors fail the operation.
 
 Payload publication verifies source bytes and existing cache objects before reuse.
+During core payload assembly, Engram table weight and scale planes resolve across
+up to eight concurrent workers, starting the largest planes first, stopping new
+planes after the first error, and recording cache leases and deployment payloads
+in declared table and shard order. Single-file planes pin their checkpoint range
+directly and share the process-wide read-ahead digest pool (bounded to sixteen
+concurrent read-ahead digests and 1 GiB of buffers across export and verification
+workers); multi-file planes stream-hash their pieces through 4 MiB buffers to
+reuse verified cache objects without staging or materialize uncached planes
+through 4 MiB buffered writes.
 Cache publication checks up to eight payloads concurrently, retaining each
 verified object's file handle and cache lease until its staging link is created.
 Object installation, staging links, and location records remain serialized.
@@ -329,6 +338,9 @@ A cache miss installs an immutable object without replacing existing entries.
 `--no-weights` requires exact cached weight payloads, including tuned weights;
 missing or corrupt required payloads fail publication. Executable and initial-state
 payloads may be installed during this export.
+Temporary uncompressed cubin and graph spans extracted during rank assembly skip
+standalone digests and per-file `fsync` calls because executable sealing
+compresses, hashes, and syncs each rank's archive before publication.
 
 Native stderr rows omit the Flare banner. Rank-zero capture reports storage
 clearing, graph inspection and serialization, module/global capture, storage scans,
@@ -395,12 +407,12 @@ rules:
   and `expert_scale_compression`) that must agree for both core combination and
   cached-weight reuse.
 - `PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT`: draft-model weight semantics
-  (`speculation.has_draft`, resolved `speculation.draft_body_quantization`,
-  `speculation.draft_head_quantization`, and
-  `speculation.markov_head_quantization`) that must agree for core combination
-  and for cached-weight reuse when the export prepares a draft model. With
-  `--reuse-weights --no-mtp`, the export omits draft-weight parameters and
-  reuses target views independently of cached draft settings.
+  (`speculation.has_draft`, `speculation.method`, resolved
+  `speculation.draft_body_quantization`, `speculation.draft_head_quantization`,
+  and `speculation.markov_head_quantization`) that must agree for core
+  combination and for cached-weight reuse when the export prepares a draft
+  model. With `--reuse-weights --no-mtp`, the export omits draft-weight
+  parameters and reuses target views independently of cached draft settings.
 
 Ignition resolves effective defaults and inheritance before export—including
 explicitly recording `online_mxfp8_scope` (`all` when omitted) and DFlash2's
@@ -498,9 +510,11 @@ controllers must speak the same agent protocol version (`PROTOCOL_VERSION` in
 before files are sent.
 Resource classification follows actual consumers in the signed index. Missing,
 overlapping, unclassified, or incorrectly classified spans fail loading. The
-128 MiB metadata limit applies to the complete signed envelope and to each reconstructed rank body.
-The verifier accepts up to 1 GiB of reconstructed metadata across the selected ranks and checks
-the aggregate before decoding compressed weight catalogs. The core
+128 MiB metadata limit applies to `flare.manifest`, to each spilled
+`flare.body.<sha256>` external body record (stored and decoded), and to each
+reconstructed rank body. The verifier accepts up to 1 GiB of reconstructed
+metadata across the selected ranks and checks that aggregate bound before
+decompressing external bodies or compressed weight catalogs. The core
 contains the signing-key fingerprint, not the verification key. Keys come from
 Helios's embedded publisher profiles or explicitly supplied profile files.
 

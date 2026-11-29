@@ -7,8 +7,10 @@
 from types import SimpleNamespace
 
 import flashinfer
+import pytest
 
 from ignition.preparation import aot
+from ignition.preparation.source_identity import source_roots
 
 
 def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidate(tmp_path, monkeypatch):
@@ -27,6 +29,10 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     kernels.mkdir()
     operator = kernels / "operator.py"
     operator.write_text("kernel = 1\n")
+    external = tmp_path / "external_recipes"
+    external.mkdir()
+    recipe = external / "recipe.py"
+    recipe.write_text("recipe = 1\n")
     monkeypatch.setattr(aot, "__file__", str(backend))
     monkeypatch.setattr(flashinfer, "__file__", str(kernels / "__init__.py"))
     monkeypatch.setattr(aot.torch.cuda, "get_device_properties", lambda device:
@@ -44,4 +50,13 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     changed = root()
     assert changed != original
     operator.write_text("kernel = 2\n")
-    assert root() != changed
+    after_kernel = root()
+    assert after_kernel != changed
+    with source_roots((("external_recipes", external),)):
+        with_external = root()
+        assert with_external != after_kernel
+        recipe.write_text("recipe = 2\n")
+        assert root() != with_external
+    with source_roots((("missing", tmp_path / "does_not_exist"),)):
+        with pytest.raises(ValueError, match="does not exist"):
+            root()

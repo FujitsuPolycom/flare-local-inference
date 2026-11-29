@@ -349,6 +349,41 @@ fn complete_calls_reject_empty_names_and_retain_values_that_are_not_json() {
 }
 
 #[test]
+fn malformed_untyped_parameter_tag_does_not_absorb_the_typed_tag() {
+    for spaced in [false, true] {
+        let (open, _, close) = block(spaced);
+        let s = if spaced { " " } else { "" };
+        let text = format!(
+            "{open}\n<｜DSML｜{s}invoke name=\"lookup\">\n\
+             <｜DSML｜{s}parameter name=\"keys\">\n\
+             <｜DSML｜{s}parameter name=\"keys\" string=\"true\">h</｜DSML｜{s}parameter>\n\
+             <｜DSML｜{s}parameter name=\"paneId\" string=\"true\">%23</｜DSML｜{s}parameter>\n\
+             <｜DSML｜{s}parameter name=\"enter\" string=\"false\">false</｜DSML｜{s}parameter>\n\
+             </｜DSML｜{s}invoke>{close}"
+        );
+        for chunks in [
+            vec![text.as_str()],
+            text.char_indices()
+                .map(|(i, c)| &text[i..i + c.len_utf8()])
+                .collect(),
+        ] {
+            let parsed = actual(
+                &chunks,
+                spaced,
+                OutputStart::Content,
+                false,
+                Termination::Eos,
+            )
+            .unwrap();
+            assert_eq!(
+                parsed.arguments(),
+                vec![json!({"keys": "h", "paneId": "%23", "enter": false})]
+            );
+        }
+    }
+}
+
+#[test]
 fn incomplete_calls_do_not_finish_on_eos_and_can_be_cancelled_or_truncated() {
     for spaced in [false, true] {
         let (open, _, _) = block(spaced);

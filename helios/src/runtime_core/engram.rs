@@ -11,6 +11,7 @@ use super::{
 use crate::{
     Result,
     engram::{Index, Plane, Table},
+    execution::GraphKind,
 };
 use std::collections::HashSet;
 
@@ -220,12 +221,7 @@ pub(super) fn decode<F: super::payload::Files>(
             let tokens = execution
                 .graphs
                 .iter()
-                .filter(|g| {
-                    matches!(
-                        g.kind.as_str(),
-                        "prefill" | "terminal_prefill" | "decode" | "speculative" | "mixed"
-                    )
-                })
+                .filter(|g| GraphKind::try_from(g.kind.as_str()).is_ok_and(crate::engram::consumes))
                 .map(|g| g.packed_tokens())
                 .max()
                 .ok_or_else(|| invalid("Engram catalog lacks consumers"))?;
@@ -243,17 +239,19 @@ pub(super) fn decode<F: super::payload::Files>(
                 return Err(invalid("invalid Engram staged head width"));
             }
             table_heads = core_heads;
+            let max_staged_rows = tokens
+                .checked_mul(core_heads as u64)
+                .ok_or_else(|| invalid("Engram staging row count overflow"))?;
             let validate_buffer = |buffer: &wire::Buffer, dtype: &str, rows: u64, columns: u64| {
+                let expected_nbytes = columns
+                    .checked_mul(if dtype == "int64" { 8 } else { 1 })
+                    .and_then(|row_bytes| buffer.shape[0].checked_mul(row_bytes));
                 if buffer.dtype != dtype
                     || buffer.shape.len() != 2
                     || buffer.shape[0] < rows
                     || buffer.shape[1] != columns
                     || buffer.strides != [columns, 1]
-                    || buffer.nbytes
-                        != buffer
-                            .shape[0]
-                            .checked_mul(columns * if dtype == "int64" { 8 } else { 1 })
-                            .unwrap_or(0)
+                    || expected_nbytes != Some(buffer.nbytes)
                 {
                     return Err(invalid("invalid Engram buffer layout"));
                 }
@@ -269,7 +267,7 @@ pub(super) fn decode<F: super::payload::Files>(
                     .iter()
                     .find(|b| &b.name == name)
                     .ok_or_else(|| invalid("rank lacks Engram input buffer"))?;
-                validate_buffer(buffer, dtype, tokens * core_heads as u64, columns)?;
+                validate_buffer(buffer, dtype, max_staged_rows, columns)?;
             }
             let validate_mailbox = |name: &str, min_len: u64, max_len: Option<u64>, label: &str| {
                 let mailbox = execution
@@ -286,32 +284,40 @@ pub(super) fn decode<F: super::payload::Files>(
                     || mailbox.strides != [1]
                     || mailbox.shape[0] < min_len
                     || max_len.is_some_and(|limit| mailbox.shape[0] > limit)
-                    || mailbox.nbytes != mailbox.shape[0] * 8
+                    || mailbox.shape[0].checked_mul(8) != Some(mailbox.nbytes)
                     || !reference.offset.is_multiple_of(8)
                     || !core.allocations.iter().any(|a| {
-                        a.name == reference.allocation && matches!(a.memory, Memory::MappedHost)
+                        a.name == reference.allocation
+                            && matches!(a.memory, Memory::MappedHost)
+                            && reference
+                                .offset
+                                .checked_add(mailbox.nbytes)
+                                .is_some_and(|end| end <= a.nbytes as u64)
                     })
                 {
                     return Err(invalid(format!("invalid mapped {label}")));
                 }
                 Ok(mailbox.shape[0])
             };
-            let max_staged_rows = tokens
-                .checked_mul(core_heads as u64)
-                .ok_or_else(|| invalid("Engram staging row count overflow"))?;
             if gpu {
+                let min_request_len = max_staged_rows
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Engram request mailbox length overflow"))?;
                 validate_mailbox(
                     &table.request_buffer,
-                    max_staged_rows + 1,
+                    min_request_len,
                     None,
                     "n-gram request mailbox",
                 )?;
             }
             if has_prefetch {
+                let max_prefetch_len = max_staged_rows
+                    .checked_add(2)
+                    .ok_or_else(|| invalid("Engram prefetch mailbox length overflow"))?;
                 let len = validate_mailbox(
                     &table.prefetch_buffer,
                     3,
-                    Some(max_staged_rows + 2),
+                    Some(max_prefetch_len),
                     "n-gram prefetch mailbox",
                 )?;
                 let cap = usize::try_from(len - 2)
@@ -321,16 +327,19 @@ pub(super) fn decode<F: super::payload::Files>(
                 }
                 prefetch_max_rows = cap;
             }
-            for graph in execution.graphs.iter().filter(|g| {
-                matches!(
-                    g.kind.as_str(),
-                    "prefill" | "terminal_prefill" | "decode" | "speculative" | "mixed"
-                )
-            }) {
+            for graph in execution
+                .graphs
+                .iter()
+                .filter(|g| GraphKind::try_from(g.kind.as_str()).is_ok_and(crate::engram::consumes))
+            {
+                let needed_bytes = graph
+                    .packed_tokens()
+                    .checked_mul(core_heads as u64)
+                    .and_then(|rows| rows.checked_mul(8));
                 if !gpu
                     && !graph.input_bindings.iter().any(|b| {
                         b.buffer_name == table.hash_buffer
-                            && b.nbytes >= graph.packed_tokens() * core_heads as u64 * 8
+                            && needed_bytes.is_some_and(|need| b.nbytes >= need)
                     })
                 {
                     return Err(invalid("Engram graph lacks hash input binding"));
@@ -706,5 +715,77 @@ mod tests {
         let (cat_a, core_a) = make(100);
         let (_, core_b) = make(200);
         assert!(decode(cat_a, &archive, &[core_a, core_b], 0, 4).is_err());
+    }
+
+    #[test]
+    fn mailbox_validation_rejects_u64_byte_length_overflow_and_allocation_overrun() {
+        let archive = StubFiles::new();
+        // shape[0] = (1 << 61) + 1 wraps `shape[0] * 8` to 8; shape[0] = 1 << 61 wraps to 0.
+        for (bad_shape, wrapped_nbytes) in [((1u64 << 61) + 1, 8u64), (1u64 << 61, 0u64)] {
+            let (catalog, mut core) = decode_fixture(4, 6, true, true);
+            let mailbox = core
+                .execution
+                .as_mut()
+                .unwrap()
+                .buffers
+                .iter_mut()
+                .find(|b| b.name == "engram_1_requests")
+                .unwrap();
+            mailbox.shape = vec![bad_shape];
+            mailbox.nbytes = wrapped_nbytes;
+            assert!(
+                decode(catalog, &archive, &[core], 0, 4).is_err(),
+                "overflowing mailbox shape {bad_shape} must be rejected"
+            );
+        }
+
+        // Valid shape/nbytes that overruns its MappedHost allocation via offset must reject.
+        let (catalog, mut core) = decode_fixture(4, 6, true, true);
+        let mailbox = core
+            .execution
+            .as_mut()
+            .unwrap()
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "engram_1_requests")
+            .unwrap();
+        mailbox.reference.as_mut().unwrap().offset = 8;
+        assert!(decode(catalog, &archive, &[core], 0, 4).is_err());
+    }
+
+    #[test]
+    fn scored_prefill_graphs_participate_in_capacity_and_hash_binding_validation() {
+        let archive = StubFiles::new();
+        // Host-hashed catalog containing only scored_prefill must be accepted when bound...
+        let (catalog, mut core) = decode_fixture(1, 24, false, false);
+        core.execution.as_mut().unwrap().graphs[0].kind = "scored_prefill".into();
+        assert!(decode(catalog, &archive, &[core], 0, 1).is_ok());
+
+        // ...and rejected if the scored_prefill graph lacks its hash input binding.
+        let (catalog, mut missing_binding) = decode_fixture(1, 24, false, false);
+        missing_binding.execution.as_mut().unwrap().graphs[0].kind = "scored_prefill".into();
+        missing_binding.execution.as_mut().unwrap().graphs[0]
+            .input_bindings
+            .clear();
+        assert!(decode(catalog, &archive, &[missing_binding], 0, 1).is_err());
+
+        // A scored_prefill graph wider than decode must increase the required staging capacity.
+        let (gpu_cat, mut gpu_core) = decode_fixture(4, 6, true, true);
+        gpu_core
+            .execution
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::ExecutionGraph {
+                name: "scored_prefill256".into(),
+                kind: "scored_prefill".into(),
+                batch_capacity: 1,
+                token_capacity: 256,
+                packed_token_capacity: 256,
+                input_bindings: vec![],
+                ..Default::default()
+            });
+        // Fixture buffers are sized for 128 tokens, so adding a 256-token scored_prefill must reject.
+        assert!(decode(gpu_cat, &archive, &[gpu_core], 0, 4).is_err());
     }
 }

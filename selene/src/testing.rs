@@ -255,6 +255,15 @@ impl SimulatedGpu {
         let (copier, memory) = Self::new(geometry)?;
         Ok((std::sync::Arc::new(std::sync::Mutex::new(copier)), memory))
     }
+
+    pub fn shared_with(geometry: &[CacheGeometry], memory: GpuMemory) -> Result<crate::SharedCopier> {
+        Ok(std::sync::Arc::new(std::sync::Mutex::new(Self {
+            layout: Layout::new(geometry)?,
+            mapped_rows: true,
+            memory,
+            replies: Vec::new(),
+        })))
+    }
 }
 
 impl PageCopier for SimulatedGpu {

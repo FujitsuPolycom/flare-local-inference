@@ -975,35 +975,121 @@ pub(super) struct InJsonString;
 
 pub(crate) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
     // Tool schemas guide tag-to-JSON conversion; non-strict calls retain invalid values.
-    Ok(match declared_value(raw, schema)? {
-        Some(value) => value,
-        None => serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into())),
+    Ok(match declared_value(raw, schema, 0)? {
+        Declared::Value(value) => value,
+        Declared::Unconstrained | Declared::NoMatch => {
+            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
+        }
     })
 }
 
-fn declared_value(raw: &str, schema: Option<&Value>) -> Result<Option<Value>> {
+enum Declared {
+    Value(Value),
+    Unconstrained,
+    NoMatch,
+}
+
+fn matches_json_kind(value: &Value, kind: &str) -> bool {
+    match kind {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+fn declared_value(raw: &str, schema: Option<&Value>, depth: usize) -> Result<Declared> {
     let Some(schema) = schema else {
-        return Ok(Some(Value::String(raw.into())));
+        return Ok(Declared::Value(Value::String(raw.into())));
     };
+    if depth >= 128 {
+        return Ok(Declared::Unconstrained);
+    }
+    if let Some(allowed) = schema.as_bool() {
+        return Ok(if allowed {
+            Declared::Unconstrained
+        } else {
+            Declared::NoMatch
+        });
+    }
     let types = schema.get("type");
     if types == Some(&Value::String("string".into())) {
-        return Ok(Some(Value::String(raw.into())));
+        return Ok(Declared::Value(Value::String(raw.into())));
     }
     if types.is_none() {
+        if let Some(constant) = schema.get("const") {
+            return Ok(if constant.is_string() {
+                Declared::Value(Value::String(raw.into()))
+            } else {
+                Declared::NoMatch
+            });
+        }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            if !values.is_empty() && values.iter().all(Value::is_string) {
+                return Ok(Declared::Value(Value::String(raw.into())));
+            }
+            return Ok(Declared::NoMatch);
+        }
         for key in ["anyOf", "oneOf"] {
             if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+                let mut string_fallback = None;
+                let mut unconstrained = false;
                 let mut invalid = None;
                 for branch in branches {
-                    match declared_value(raw, Some(branch)) {
-                        Ok(Some(value)) => return Ok(Some(value)),
-                        Ok(None) => {}
+                    match declared_value(raw, Some(branch), depth + 1) {
+                        Ok(Declared::Value(value)) if !value.is_string() => {
+                            return Ok(Declared::Value(value));
+                        }
+                        Ok(Declared::Value(value)) => {
+                            string_fallback.get_or_insert(value);
+                        }
+                        Ok(Declared::Unconstrained) => unconstrained = true,
+                        Ok(Declared::NoMatch) => {}
                         Err(error) => invalid = invalid.or(Some(error)),
                     }
                 }
-                return invalid.map_or(Ok(None), Err);
+                if unconstrained {
+                    return Ok(Declared::Unconstrained);
+                }
+                if let Some(value) = string_fallback {
+                    return Ok(Declared::Value(value));
+                }
+                return invalid.map_or(Ok(Declared::NoMatch), Err);
             }
         }
-        return Ok(Some(Value::String(raw.into())));
+        if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+            let mut string_fallback = None;
+            let mut all_unconstrained = true;
+            let mut invalid = None;
+            for branch in branches {
+                match declared_value(raw, Some(branch), depth + 1) {
+                    Ok(Declared::Value(value)) if !value.is_string() => {
+                        return Ok(Declared::Value(value));
+                    }
+                    Ok(Declared::Value(value)) => {
+                        all_unconstrained = false;
+                        string_fallback.get_or_insert(value);
+                    }
+                    Ok(Declared::Unconstrained) => {}
+                    Ok(Declared::NoMatch) => all_unconstrained = false,
+                    Err(error) => {
+                        all_unconstrained = false;
+                        invalid = invalid.or(Some(error));
+                    }
+                }
+            }
+            if let Some(value) = string_fallback {
+                return Ok(Declared::Value(value));
+            }
+            if all_unconstrained {
+                return Ok(Declared::Unconstrained);
+            }
+            return invalid.map_or(Ok(Declared::NoMatch), Err);
+        }
+        return Ok(Declared::Unconstrained);
     }
     let kinds: Vec<_> = match types {
         Some(Value::String(kind)) => vec![kind.as_str()],
@@ -1011,26 +1097,22 @@ fn declared_value(raw: &str, schema: Option<&Value>) -> Result<Option<Value>> {
         _ => return Err("invalid tool parameter type declaration".into()),
     };
     let parsed: std::result::Result<Value, _> = serde_json::from_str(raw);
+    let mut allow_string = false;
     for kind in kinds {
         if kind == "string" {
-            return Ok(Some(Value::String(raw.into())));
+            allow_string = true;
+            continue;
         }
-        if let Ok(value) = &parsed {
-            let valid = match kind {
-                "null" => value.is_null(),
-                "boolean" => value.is_boolean(),
-                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-                "number" => value.is_number(),
-                "array" => value.is_array(),
-                "object" => value.is_object(),
-                _ => false,
-            };
-            if valid {
-                return Ok(Some(value.clone()));
-            }
+        if let Ok(value) = &parsed
+            && matches_json_kind(value, kind)
+        {
+            return Ok(Declared::Value(value.clone()));
         }
     }
-    Ok(None)
+    if allow_string {
+        return Ok(Declared::Value(Value::String(raw.into())));
+    }
+    Ok(Declared::NoMatch)
 }
 
 #[cfg(kani)]

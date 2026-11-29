@@ -3,8 +3,8 @@
 For environment setup and model-specific launch examples, see
 [model preparation and serving](model-preparation.md).
 
-Flare serves the model architectures its recipes support on NVIDIA SM103, SM120,
-and SM121 GPUs. Recipes declare default checkpoints and supported preparation
+Flare serves the model architectures its recipes support on NVIDIA SM87, SM103,
+SM110, SM120, and SM121 GPUs. Recipes declare default checkpoints and supported preparation
 capacities. The command line selects models, GPUs, concurrency, storage, and
 listeners. The engine derives memory and execution geometry from those choices;
 advanced preparation flags expose the explicit overrides listed below.
@@ -700,9 +700,12 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. The scheduler always considers
-the last eligible message endpoint as a best-effort conversation anchor, even
-when timing estimates are unavailable or the fraction is zero. Earlier messages
+`[server] scheduler_checkpoint_extra_work_fraction`. With a nonzero fraction, the
+scheduler considers the last eligible message endpoint as a best-effort
+conversation anchor even when timing estimates are unavailable; when the fraction
+is zero, an interior message endpoint is used as the anchor only when splitting
+prefill there adds zero predicted prefill work, and otherwise the prompt end acts
+as the anchor. Zero snapshot capacity disables all checkpoint cuts. Earlier messages
 and a distinct prompt end consume the fraction of estimated uncached prefill
 work; a distinct terminal endpoint earns its allowance from completed productive
 decode. Extra work includes snapshot copies and additional prefill caused by
@@ -901,10 +904,14 @@ flare run ORG/MODEL@gb202 --filename model.safetensors --gpus 0,1,2,3
 
 These examples use `ORG/MODEL` as a repository placeholder. Repositories contain
 prepared Flare cores, not source Transformers checkpoints. Hardware variants
-are separate Hugging Face revisions named `ga102`, `gb10`, `gb202`, `gb206`, and `gb300`. Automatic selection
-queries the selected GPUs' PCI device identifiers through NVML without initializing
-CUDA. GB10 selects `gb10`; known GB202 devices, including RTX PRO
-6000 Blackwell, select `gb202`; known GB206 devices, including GeForce RTX 5060 Ti, select `gb206`; GB300 selects `gb300`; known GA102 devices select `ga102`. All selected GPUs must belong to the same family.
+are separate Hugging Face revisions named by NVIDIA GPU platform identifier
+(Ampere `ga100`, `ga102`, `ga103`, `ga104`, `ga106`, `ga107`, `ga10b`;
+Blackwell `gb10`, `gb100`, `gb102`, `gb10b`, `gb112`, `gb120`, `gb202`,
+`gb203`, `gb205`, `gb206`, `gb207`, `gb300`). Automatic selection queries the
+selected GPUs' PCI device identifiers through NVML without initializing CUDA,
+falling back to CUDA compute capability for integrated Tegra GPUs (`ga10b`,
+`gb10b`) that report no PCI ID. All selected GPUs must belong to the same
+platform.
 An unknown identifier or a driver unable to report it requires an explicit
 revision. GPU selection follows `CUDA_VISIBLE_DEVICES` for both commands.
 Revision detection runs in a short-lived process so NVML's worker threads cannot
@@ -915,9 +922,10 @@ An explicit GPU list must match the core's local rank count.
 
 An explicit `--revision` overrides `@revision` and hardware detection. It accepts
 a branch, tag, or commit, and permits downloading on a machine without NVIDIA
-hardware. For `gb10`, `gb202`, and `gb300`, the shared CLI and desktop downloader
-tries the corresponding `-tp1` revision if the initial revision lookup returns
-HTTP 404. Flare downloads from the resolved commit and records it under the
+hardware. For any platform revision beginning with `gb`, the shared CLI and
+desktop downloader tries the corresponding `-tp1` revision if the initial revision
+lookup returns HTTP 404; Ampere (`ga*`) revisions are not retried. Flare
+downloads from the resolved commit and records it under the
 requested revision for offline use. Flare excludes SHA-256 blob filenames and
 `*-data-NN-of-NN.safetensors` companions when selecting the primary; multiple
 primaries require `--filename`. Referenced companions resolve from the primary's
@@ -937,7 +945,7 @@ Both commands accept these download options:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--revision REVISION` | Explicit Hub branch, tag, or commit | Recorded model origin, otherwise detected `ga102`, `gb10`, `gb202`, `gb206`, or `gb300` |
+| `--revision REVISION` | Explicit Hub branch, tag, or commit | Recorded model origin, otherwise detected GPU platform revision |
 | `--filename FILE` | Repository-relative prepared core filename | Sole primary `.safetensors` file |
 | `--cache-dir PATH` | Parent for the shared Hugging Face download transport cache | Flare model cache |
 | `--token-file PATH` | File containing a Hub access token (must exist and be non-empty when passed) | `HF_TOKEN`, then `$HF_TOKEN_PATH` / `$HF_HOME/token` / `~/.cache/huggingface/token` when present, otherwise unauthenticated |
@@ -1884,13 +1892,13 @@ is an error. If the default `cores` directory does not exist and
 moving files. The CLI and desktop use the same resolution.
 
 ```sh
-flare models list [MODEL] [--json]
+flare models list [MODEL] [--json] [--offline]
 flare models inspect CORE|MODEL[@VERSION] [inspection flags]
 flare models download REPOSITORY [download flags]
 flare models select MODEL@VERSION
 flare models remove MODEL@VERSION [--clear-default]
 flare models downloads [--cache-dir PATH] [--json]
-flare models gc [--json] [--downloads [--cache-dir PATH]]
+flare models gc [--prune] [--json] [--downloads [--cache-dir PATH]]
 ```
 
 `flare models download` is an alias for `flare download`, with identical flags,
@@ -1902,11 +1910,23 @@ refuses an entry that any process leases and refuses the selected default unless
 `--clear-default` is given; it never replaces the default with another entry
 silently. `gc` runs the cache's collection pass: it removes abandoned staging
 trees, unreferenced payload objects, and unreferenced logical-resource
-containers under `blobs/legacy/`. It does
-not evict published entries, selected refs, or leased objects. A failed export
-leaves only an abandoned staging tree, which `gc` reclaims; an entry
-published under `models/` is removed only by `models remove`. There is no
+containers under `blobs/legacy/`. Without `--prune`, `gc` does not evict
+published entries, selected refs, or leased objects. A failed export leaves only
+an abandoned staging tree, which `gc` reclaims; an entry published under
+`models/` is removed only by `models remove` or `models gc --prune`. There is no
 automatic reclamation of published entries.
+
+`gc --prune` removes superseded model versions before the collection pass so
+that `gc` reclaims payload objects and legacy containers no longer referenced by
+any remaining entry. Entries whose names follow the timestamped build scheme
+(`<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`) are grouped by model
+and build (`<platform>-tp<N>[+tp<M>...]`) and ordered by timestamp and numeric
+collision ordinal (`-2`, `-3`, ...). Within each `(model, build)` group, the
+newest readable entry is retained and strictly older entries are removed.
+Entries selected as a model's default ref, leased by another process, or named
+outside the timestamped build scheme are preserved, and an unreadable entry
+never displaces a readable entry as the retained anchor. `--prune` never changes
+or clears a model's default ref.
 
 An unlocked staging tree that holds recognizable Hugging Face transport data is
 a resumable download partial, not abandoned export work. `gc` preserves it and
@@ -2022,14 +2042,17 @@ skipped and reported as active. Reclamation:
   per-file lock check; safe inactivity cannot be established. They are reported
   as unverified legacy staging.
 
-`gc --json` adds `preserved_transport_trees` to the ordinary result and, with
-`--downloads`, a `downloads` object containing `present`, `marker`,
-`acquisition_active`, `repository_refs`, `snapshot_files`, `complete_files`, `complete_bytes`,
-`partial_files`, `partial_bytes`, `active_files`, `active_bytes`,
-`quarantined_files`, `quarantined_bytes`, `adopted_files`, `adopted_bytes`,
-`retained`, `legacy_trees`,
-`legacy_bytes`, `legacy_active`, `legacy_unknown_trees`, `legacy_unverified`,
-and `retained_bytes`. Each `retained` entry reports `scope`, `retained_bytes`,
+`gc --json` reports `staging_trees`, `payload_objects`, `legacy_containers`, and
+`preserved_transport_trees`. With `--prune`, it adds a `pruned` object
+containing `removed`, `preserved_default`, `preserved_leased`, and
+`preserved_unrecognized`, each an array of `{model, model_key, version}`
+objects. With `--downloads`, it adds a `downloads` object containing `present`,
+`marker`, `acquisition_active`, `repository_refs`, `snapshot_files`,
+`complete_files`, `complete_bytes`, `partial_files`, `partial_bytes`,
+`active_files`, `active_bytes`, `quarantined_files`, `quarantined_bytes`,
+`adopted_files`, `adopted_bytes`, `retained`, `legacy_trees`, `legacy_bytes`,
+`legacy_active`, `legacy_unknown_trees`, `legacy_unverified`, and
+`retained_bytes`. Each `retained` entry reports `scope`, `retained_bytes`,
 `active_files`, and `active_bytes`.
 
 Inspection is a read-only snapshot: a transfer that starts after a missing lock
@@ -2071,6 +2094,12 @@ tensor-parallel size and serving capacities, and distinct storage figures:
 
 `list` metadata is explicitly unverified: it decodes the manifest to report
 identity, deployments, and capacities without claiming authentication.
+For downloaded versions with acquisition records, `list` checks Hugging Face
+revision metadata. It reports `installed_updated_at` for the installed commit
+and `update_available` for the tracked revision. An available update also has
+`update_commit` and `update_updated_at` when the Hub reports a date. A matching
+deployment already in the cache suppresses the offer. `--offline` skips Hub
+lookups. Dates and uncompleted update checks are reported as unavailable.
 `inspect` resolves `MODEL[@VERSION]` to the selected version while holding its
 lease and then runs the normal core inspection path, so
 `--json`, `--unverified`, `--publisher-keys`, `--trust-store`, `--rank`,

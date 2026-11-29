@@ -733,11 +733,11 @@ async fn send_windows(
                         .write(conn)
                         .await?;
                     for (at, u) in parts {
-                        // The granted extent is held until this handler has fenced.
+                        // SAFETY: the granted extent stays immutable until this handler fences.
                         let data = unsafe {
                             inner
                                 .regions
-                                .bytes(window.region, window.offset + at, u.stored_length)?
+                                .bytes_read(window.region, window.offset + at, u.stored_length)?
                         };
                         conn.write_all(data).await?;
                     }
@@ -780,7 +780,7 @@ async fn send_windows(
                 None => unsafe {
                     inner
                         .regions
-                        .bytes(window.region, window.offset, window.shape.length)?
+                        .bytes_read(window.region, window.offset, window.shape.length)?
                 },
                 Some((layout, rank)) => {
                     let (pages, row) = (window.shape.page_count, window.shape.row);
@@ -789,7 +789,7 @@ async fn send_windows(
                     }
                     // SAFETY: as above, over the whole window the slice lies in.
                     let whole = unsafe {
-                        inner.regions.bytes(
+                        inner.regions.bytes_read(
                             window.region,
                             window.offset,
                             layout.window_bytes(pages, row),
@@ -931,16 +931,14 @@ async fn receive_windows(
                         reader.read_exact(&mut packed),
                     )
                     .await?;
-                    // SAFETY: as above, over the whole window the slice lies in.
-                    let whole = unsafe {
-                        inner.regions.bytes(
-                            grant.region,
-                            grant.offset,
-                            layout.window_bytes(pages, row),
-                        )?
-                    };
-                    layout
-                        .scatter(*rank, whole, pages, row, &packed)
+                    let (base, len) = inner.regions.ptr_mut(
+                        grant.region,
+                        grant.offset,
+                        layout.window_bytes(pages, row),
+                    )?;
+                    // SAFETY: the put owns the granted window until fenced, and each rank
+                    // writes only its own disjoint slices within `base..base + len`.
+                    unsafe { layout.scatter_disjoint(*rank, base, len, pages, row, &packed) }
                         .map_err(|error| invalid(error.to_string()))?;
                 }
             }

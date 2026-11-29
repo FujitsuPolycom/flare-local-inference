@@ -21,7 +21,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// What a rank-0 session says about its instance.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Ranks {
     pub world: u32,
     pub secret: [u8; 32],
@@ -227,7 +227,7 @@ impl Core {
                         return;
                     }
                 };
-                self.agent_fence(proc, fence.kind, fence.id, party);
+                self.agent_fence_by_id(Some(aid), proc, fence.kind, fence.id, party);
             }
         }
     }

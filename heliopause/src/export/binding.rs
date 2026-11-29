@@ -1041,7 +1041,11 @@ pub(crate) fn serving_metadata(
     server
         .entry("speculative_proposal_source")
         .or_insert("mtp".into());
-    index.contract = Some(message("ServingContract", &server.into())?);
+    let contract: super::wire::ServingContract = message("ServingContract", &server.into())?;
+    if let Some(model_contract) = contract.model_contract.as_ref() {
+        helios_core::runtime_core::validate_core_parameters(model_contract)?;
+    }
+    index.contract = Some(contract);
     Ok(assets.clone())
 }
 
@@ -1560,6 +1564,77 @@ mod asset_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn serving_metadata_round_trips_and_validates_core_parameters() {
+        let base_server = |core_parameters: serde_json::Value| {
+            serde_json::json!({
+                "model_id": "test/model",
+                "identity": "test/model",
+                "max_sequence_tokens": 128,
+                "prefill_chunk_size": 64,
+                "pages": 4,
+                "state_rows": 4,
+                "page_tokens": 64,
+                "assets": {"tokenizer": {"path": "/tmp/tok.json", "sha256": "00"}},
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "frontend": {"prompt_encoder": 1, "eos_token_ids": [2]},
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 100,
+                    "input_vocabulary": 100,
+                    "core_parameters": core_parameters,
+                    "graphs": [{
+                        "graph": "decode",
+                        "kind": 5,
+                        "inputs": [{
+                            "buffer": "request_gain",
+                            "source": 43,
+                            "indexing": 3,
+                            "value_offset": 0,
+                            "padding": 0,
+                            "tensor": "",
+                            "parameter": "gain"
+                        }],
+                        "state_rows_per_request": 1
+                    }]
+                }
+            })
+        };
+        let mut index = super::super::wire::ModelIndex::default();
+        super::serving_metadata(
+            &mut index,
+            &base_server(serde_json::json!([
+                {"name": "gain", "default_value": 0.5, "range": {"min": 0.0, "max": 1.0}},
+                {"name": "offset", "default_value": 0.0}
+            ])),
+        )
+        .unwrap();
+        let contract = index.contract.unwrap().model_contract.unwrap();
+        assert_eq!(contract.core_parameters.len(), 2);
+        assert_eq!(contract.core_parameters[0].name, "gain");
+        assert_eq!(contract.core_parameters[0].default_value, Some(0.5));
+        assert_eq!(contract.core_parameters[1].range, None);
+        assert_eq!(contract.graphs[0].inputs[0].source, 43);
+        assert_eq!(contract.graphs[0].inputs[0].parameter, "gain");
+
+        for invalid in [
+            serde_json::json!([{"name": "gain"}]),
+            serde_json::json!([{"name": "", "default_value": 0.0}]),
+            serde_json::json!([{"name": "gain", "default_value": 2.0, "range": {"min": 0.0, "max": 1.0}}]),
+            serde_json::json!([
+                {"name": "gain", "default_value": 0.0},
+                {"name": "gain", "default_value": 0.5}
+            ]),
+        ] {
+            let mut bad = super::super::wire::ModelIndex::default();
+            assert!(super::serving_metadata(&mut bad, &base_server(invalid)).is_err());
+        }
     }
 }
 

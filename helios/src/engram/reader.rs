@@ -34,6 +34,21 @@ const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 16;
 const PREFETCH_DISTANCE: usize = 8;
 
+/// Returns `(active_lanes, reads_per_lane)` when a read batch exceeds one lane's queue depth.
+/// Each worker owns `DEPTH / lanes` slots, so fanning out once `reads > lane_depth` preserves
+/// full multi-worker queue depth for batches up to `DEPTH` reads.
+fn lane_fanout(reads: usize, lanes: usize) -> Option<(usize, usize)> {
+    if lanes <= 1 {
+        return None;
+    }
+    let lane_depth = DEPTH / lanes;
+    if reads <= lane_depth {
+        return None;
+    }
+    let active_lanes = reads.div_ceil(lane_depth).min(lanes);
+    Some((active_lanes, reads.div_ceil(active_lanes)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Plane {
     pub file: usize,
@@ -105,32 +120,78 @@ struct ResidentMapping {
 
 #[cfg(unix)]
 impl ResidentMapping {
-    fn new(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
-        let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+    #[cfg(target_os = "linux")]
+    fn open_readonly_view(file: &File) -> std::io::Result<File> {
+        File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+
+    fn map_fd(fd: std::os::fd::RawFd, nbytes: usize, protection: i32) -> std::io::Result<usize> {
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 nbytes,
                 protection,
                 libc::MAP_SHARED,
-                file.as_raw_fd(),
+                fd,
                 0,
             )
         };
         if address == libc::MAP_FAILED {
-            return Err(format!(
-                "map resident embedding table: {}",
-                std::io::Error::last_os_error()
-            )
-            .into());
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(address as usize)
         }
-        let mapping = Self {
-            address: address as usize,
-            nbytes,
+    }
+
+    fn new(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
+        let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+        // Linux kernels prior to 6.7 refuse `MAP_SHARED | PROT_READ` on a write-sealed
+        // memfd through an `O_RDWR` descriptor because the VMA retains `VM_MAYWRITE`.
+        // Reopening `/proc/self/fd/<fd>` read-only yields a file description without
+        // write permission so the mapping succeeds on every kernel while referencing
+        // the same sealed backing pages.
+        #[cfg(target_os = "linux")]
+        let (readonly_view, reopen_error) = if !writable {
+            match Self::open_readonly_view(file) {
+                Ok(ro) => (Some(ro), None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, None)
         };
+        #[cfg(target_os = "linux")]
+        let map_fd = readonly_view
+            .as_ref()
+            .map_or(file.as_raw_fd(), |ro| ro.as_raw_fd());
+        #[cfg(not(target_os = "linux"))]
+        let map_fd = file.as_raw_fd();
+
+        let address = Self::map_fd(map_fd, nbytes, protection).map_err(|error| {
+            #[cfg(target_os = "linux")]
+            if !writable && error.raw_os_error() == Some(libc::EPERM) {
+                return match &reopen_error {
+                    Some(reopen) => format!(
+                        "map resident embedding table: {error} (/proc/self/fd reopen failed: {reopen}; kernels older than 6.7 require a read-only fd to map a write-sealed memfd)"
+                    ),
+                    None => format!(
+                        "map resident embedding table: {error} (kernels older than 6.7 require /proc/self/fd to map a write-sealed memfd read-only)"
+                    ),
+                };
+            }
+            format!("map resident embedding table: {error}")
+        })?;
+        let mapping = Self { address, nbytes };
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
-        if !writable && unsafe { libc::madvise(address, nbytes, libc::MADV_POPULATE_READ) } != 0 {
+        if !writable
+            && unsafe {
+                libc::madvise(
+                    address as *mut libc::c_void,
+                    nbytes,
+                    libc::MADV_POPULATE_READ,
+                )
+            } != 0
+        {
             let error = std::io::Error::last_os_error();
             return Err(format!("populate resident embedding page tables: {error}").into());
         }
@@ -390,6 +451,16 @@ impl UnixOutput {
                 fragment.nbytes,
             );
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixLane {
+    fn drop(&mut self) {
+        // Synchronously release registered fixed-buffer memlock accounting before
+        // closing the ring fd so teardown does not queue locked pages behind
+        // deferred io_uring exit work under RLIMIT_MEMLOCK.
+        let _ = self.ring.submitter().unregister_buffers();
     }
 }
 
@@ -746,14 +817,11 @@ impl DiskReader {
                 address: output.as_mut_ptr() as usize,
                 len: output.len(),
             };
-            if self.lanes.len() == 1 || self.reads.len() <= DEPTH {
-                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats)?;
-            } else {
-                let chunk = self.reads.len().div_ceil(self.lanes.len());
+            if let Some((active_lanes, chunk)) = lane_fanout(self.reads.len(), self.lanes.len()) {
                 let fragments = &self.fragments;
                 let stats = &self.stats;
                 std::thread::scope(|scope| {
-                    let (local, helpers) = self.lanes.split_first_mut().unwrap();
+                    let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
                     let mut jobs = self.reads.chunks(chunk);
                     let first = jobs.next().unwrap();
                     let mut joins = Vec::with_capacity(helpers.len());
@@ -778,6 +846,8 @@ impl DiskReader {
                     }
                     result
                 })?;
+            } else {
+                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats)?;
             }
         }
         #[cfg(windows)]
@@ -825,6 +895,7 @@ struct CachedReader {
     miss_groups: Vec<(usize, usize)>,
     hit_groups: Vec<(usize, usize, usize)>,
     miss_output: Vec<u8>,
+    pending_commit: Option<[usize; 2]>,
     max_rows: usize,
 }
 
@@ -950,18 +1021,32 @@ impl CachedReader {
             miss_groups,
             hit_groups,
             miss_output,
+            pending_commit: None,
             max_rows,
         })
     }
 
-    fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+    fn clear_pending_commit(&mut self) {
+        self.pending_commit = None;
+        self.miss_ids.clear();
+    }
+
+    /// Populate `output` from cached hits and direct-I/O misses without inserting
+    /// misses into the row cache yet. Returns `true` when [`Self::commit_misses`]
+    /// must insert the fetched misses after the caller signals the consumer.
+    fn gather_into_output(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+    ) -> Result<bool> {
+        self.clear_pending_commit();
         if ids.len() > self.max_rows {
             return Err("embedding gather exceeds the row cache workspace capacity".into());
         }
         let [weights, scales] = planes.map(|plane| plane.row_bytes);
         let scale_base = ids.len() * weights;
         self.requests.clear();
-        self.miss_ids.clear();
         self.miss_groups.clear();
         self.hit_groups.clear();
         for (row, &id) in ids.iter().enumerate() {
@@ -1002,16 +1087,18 @@ impl CachedReader {
             .misses
             .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
         if self.miss_ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let count = self.miss_ids.len();
-        self.disk.gather(
+        if let Err(error) = self.disk.gather(
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
-        )?;
-        for (index, (&id, &(begin, end))) in self.miss_ids.iter().zip(&self.miss_groups).enumerate()
-        {
+        ) {
+            self.clear_pending_commit();
+            return Err(error);
+        }
+        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
             let w = &self.miss_output[index * weights..(index + 1) * weights];
             let s = &self.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
@@ -1020,63 +1107,34 @@ impl CachedReader {
                 output[scale_base + row * scales..scale_base + (row + 1) * scales]
                     .copy_from_slice(s);
             }
-            // Only complete successful disk gathers enter the immutable cache.
-            let inserted = self.cache.insert(id, w, s);
-            self.disk
-                .stats
-                .resident_rows
-                .fetch_add(u64::from(inserted.added), Ordering::Relaxed);
-            self.disk
-                .stats
-                .evictions
-                .fetch_add(u64::from(inserted.evicted), Ordering::Relaxed);
         }
-        Ok(())
+        self.pending_commit = Some([weights, scales]);
+        Ok(true)
     }
 
-    fn warm(&mut self, planes: &[Plane; 2], ids: &[i64]) -> Result<usize> {
-        let [weights, scales] = planes.map(|plane| plane.row_bytes);
-        let limit = planes[0].nbytes / weights;
-        let ids = &ids[..ids.len().min(self.max_rows)];
-        self.miss_ids.clear();
-        for &id in ids {
-            if id >= 0 && (id as usize) < limit {
-                self.miss_ids.push(id);
-            }
-        }
-        if self.miss_ids.is_empty() {
-            return Ok(0);
-        }
-        self.miss_ids.sort_unstable();
-        self.miss_ids.dedup();
-        let mut misses = 0usize;
-        for index in 0..self.miss_ids.len() {
-            let id = self.miss_ids[index];
-            if !self.cache.pin_if_present(id) {
-                self.miss_ids[misses] = id;
-                misses += 1;
-            }
-        }
-        self.miss_ids.truncate(misses);
-        if self.miss_ids.is_empty() {
-            return Ok(0);
-        }
+    /// Insert misses fetched by the preceding successful [`Self::gather_into_output`]
+    /// into the row cache after the staging frame has been signaled.
+    fn commit_misses(&mut self) {
+        let Some([weights, scales]) = self.pending_commit.take() else {
+            self.miss_ids.clear();
+            return;
+        };
         let count = self.miss_ids.len();
-        self.disk.gather(
-            planes,
-            &self.miss_ids,
-            &mut self.miss_output[..count * (weights + scales)],
-        )?;
+        if count == 0 {
+            return;
+        }
         let mut added = 0u64;
         let mut evicted = 0u64;
         for (index, &id) in self.miss_ids.iter().enumerate() {
             let w = &self.miss_output[index * weights..(index + 1) * weights];
             let s = &self.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
-            let inserted = self.cache.insert_advisory(id, w, s);
+            // Only complete successful disk gathers enter the immutable cache.
+            let inserted = self.cache.insert(id, w, s);
             added += u64::from(inserted.added);
             evicted += u64::from(inserted.evicted);
         }
+        self.miss_ids.clear();
         self.disk
             .stats
             .resident_rows
@@ -1085,7 +1143,72 @@ impl CachedReader {
             .stats
             .evictions
             .fetch_add(evicted, Ordering::Relaxed);
-        Ok(count)
+    }
+
+    fn warm(&mut self, planes: &[Plane; 2], ids: &[i64]) -> Result<usize> {
+        self.clear_pending_commit();
+        let [weights, scales] = planes.map(|plane| plane.row_bytes);
+        let limit = planes[0].nbytes / weights;
+        let mut total_loaded = 0usize;
+        for chunk in ids.chunks(self.max_rows) {
+            self.miss_ids.clear();
+            for &id in chunk {
+                if id >= 0 && (id as usize) < limit {
+                    self.miss_ids.push(id);
+                }
+            }
+            if self.miss_ids.is_empty() {
+                continue;
+            }
+            self.miss_ids.sort_unstable();
+            self.miss_ids.dedup();
+            let mut misses = 0usize;
+            for index in 0..self.miss_ids.len() {
+                let id = self.miss_ids[index];
+                if !self.cache.pin_if_present(id) {
+                    self.miss_ids[misses] = id;
+                    misses += 1;
+                }
+            }
+            self.miss_ids.truncate(misses);
+            if self.miss_ids.is_empty() {
+                continue;
+            }
+            let count = self.miss_ids.len();
+            if let Err(error) = self.disk.gather(
+                planes,
+                &self.miss_ids,
+                &mut self.miss_output[..count * (weights + scales)],
+            ) {
+                self.miss_ids.clear();
+                return Err(error);
+            }
+            let mut added = 0u64;
+            let mut evicted = 0u64;
+            for (index, &id) in self.miss_ids.iter().enumerate() {
+                let w = &self.miss_output[index * weights..(index + 1) * weights];
+                let s = &self.miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                let inserted = self.cache.insert_advisory(id, w, s);
+                added += u64::from(inserted.added);
+                evicted += u64::from(inserted.evicted);
+            }
+            self.miss_ids.clear();
+            self.disk
+                .stats
+                .resident_rows
+                .fetch_add(added, Ordering::Relaxed);
+            self.disk
+                .stats
+                .evictions
+                .fetch_add(evicted, Ordering::Relaxed);
+            self.disk
+                .stats
+                .prefetch_rows_loaded
+                .fetch_add(count as u64, Ordering::Relaxed);
+            total_loaded += count;
+        }
+        Ok(total_loaded)
     }
 }
 
@@ -1205,7 +1328,24 @@ impl Reader {
             stats,
         }
     }
+    #[cfg(test)]
     pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+        if self.gather_into_output(planes, ids, output)? {
+            self.commit_misses();
+        }
+        Ok(())
+    }
+
+    /// Gather rows into `output` without inserting row-cache misses yet.
+    /// Records pre-signal staging duration in `flare_engram_gather_nanoseconds_total`;
+    /// call [`Self::commit_misses`] after signaling the consumer when this returns `Ok(true)`.
+    pub fn gather_into_output(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+    ) -> Result<bool> {
+        self.clear_pending_commit();
         if output.len() != ids.len() * planes.iter().map(|p| p.row_bytes).sum::<usize>() {
             return Err("Engram staging size differs from row count".into());
         }
@@ -1219,15 +1359,15 @@ impl Reader {
         }
         let begin = Instant::now();
         let result = match &mut self.data {
-            Data::Disk(reader) => reader.gather(planes, ids, output),
-            Data::Cached(reader) => reader.gather(planes, ids, output),
+            Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
+            Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
             Data::Ram(data) => {
                 let mut base = 0;
                 for (plane, data) in planes.iter().zip(data) {
                     gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
                     base += ids.len() * plane.row_bytes;
                 }
-                Ok(())
+                Ok(false)
             }
         };
         self.stats.gathers.fetch_add(1, Ordering::Relaxed);
@@ -1244,16 +1384,32 @@ impl Reader {
             return Ok(0);
         };
         match reader.warm(planes, ids) {
-            Ok(loaded) => {
-                self.stats
-                    .prefetch_rows_loaded
-                    .fetch_add(loaded as u64, Ordering::Relaxed);
-                Ok(loaded)
-            }
+            Ok(loaded) => Ok(loaded),
             Err(error) => {
                 self.stats.prefetch_errors.fetch_add(1, Ordering::Relaxed);
                 Err(error)
             }
+        }
+    }
+
+    pub fn clear_pending_commit(&mut self) {
+        if let Data::Cached(reader) = &mut self.data {
+            reader.clear_pending_commit();
+        }
+    }
+
+    /// Insert misses fetched by the preceding successful [`Self::gather_into_output`]
+    /// into the host row cache without adding to `flare_engram_gather_nanoseconds_total`.
+    pub fn commit_misses(&mut self) {
+        if let Data::Cached(reader) = &mut self.data {
+            reader.commit_misses();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn truncate_cache_payload_for_test(&mut self) {
+        if let Data::Cached(reader) = &mut self.data {
+            reader.cache.truncate_payload_for_test();
         }
     }
 }
@@ -2123,5 +2279,173 @@ mod tests {
         reader.gather(&planes, &ids, &mut still_warm).unwrap();
         assert_eq!(still_warm, expected);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn advisory_warm_chunks_ids_exceeding_workspace_max_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-warm-chunked-{}.bin",
+            std::process::id()
+        ));
+        let rows = 64;
+        let first = 4096;
+        let second = first + rows * 80;
+        let bytes: Vec<u8> = (0..second + rows * 10)
+            .map(|i| (i * 29 + i / 61) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: first as u64,
+                nbytes: rows * 80,
+                row_bytes: 80,
+            },
+            Plane {
+                file: 0,
+                offset: second as u64,
+                nbytes: rows * 10,
+                row_bytes: 10,
+            },
+        ];
+        let stats = Arc::new(Stats::default());
+        // Workspace max_rows = 8, but warm receives 24 unique IDs (3 workspace chunks).
+        let mut reader = Reader::open(&path, &planes, false, 128 << 10, 8, stats.clone()).unwrap();
+        let ids: Vec<i64> = (0..24).collect();
+        let loaded = reader.warm(&planes, &ids).unwrap();
+        assert_eq!(loaded, 24);
+        assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 24);
+        let reads_after_warm = stats.disk_reads.load(Ordering::Relaxed);
+        for chunk in ids.chunks(8) {
+            let mut output = vec![0u8; chunk.len() * 90];
+            reader.gather(&planes, chunk, &mut output).unwrap();
+        }
+        // Every chunk after the first 8 rows must hit the cache with zero extra disk reads.
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads_after_warm);
+        assert_eq!(stats.hits.load(Ordering::Relaxed), 24);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lane_fanout_scales_workers_from_per_lane_depth() {
+        assert_eq!(lane_fanout(0, 1), None);
+        assert_eq!(lane_fanout(256, 1), None);
+        assert_eq!(lane_fanout(64, 2), None);
+        assert_eq!(lane_fanout(65, 2), Some((2, 33)));
+        assert_eq!(lane_fanout(32, 4), None);
+        assert_eq!(lane_fanout(33, 4), Some((2, 17)));
+        assert_eq!(lane_fanout(65, 4), Some((3, 22)));
+        assert_eq!(lane_fanout(128, 4), Some((4, 32)));
+        assert_eq!(lane_fanout(16, 8), None);
+        assert_eq!(lane_fanout(17, 8), Some((2, 9)));
+        assert_eq!(lane_fanout(80, 8), Some((5, 16)));
+        assert_eq!(lane_fanout(256, 8), Some((8, 32)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_disk_reader_fans_out_when_reads_exceed_single_lane_depth_below_total_depth() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-qd-fanout-{}.bin",
+            std::process::id()
+        ));
+        let rows = 28000;
+        let first = 4096;
+        let second = first + rows * 256;
+        let bytes: Vec<u8> = (0..second + rows * 8)
+            .map(|i| (i * 17 + i / 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: first as u64,
+                nbytes: rows * 256,
+                row_bytes: 256,
+            },
+            Plane {
+                file: 0,
+                offset: second as u64,
+                nbytes: rows * 8,
+                row_bytes: 8,
+            },
+        ];
+        // Stride 300 rows = 76.8 KiB (> 64 KiB CHUNK). With resident scales, 80 IDs
+        // produce 80 reads: above lane_depth = 32 (workers = 4) and 16 (workers = 8),
+        // yet <= DEPTH (128).
+        let ids: Vec<i64> = (0..80).map(|i| (i * 300) as i64).collect();
+        let mut expected = Vec::with_capacity(ids.len() * 264);
+        for plane in &planes {
+            for &id in &ids {
+                let start = plane.offset as usize + id as usize * plane.row_bytes;
+                expected.extend_from_slice(&bytes[start..start + plane.row_bytes]);
+            }
+        }
+        let files = [Arc::new(open_file(&path).unwrap())];
+        for workers in [2, 4, 8] {
+            let stats = Arc::new(Stats::default());
+            let mut reader = Reader::from_files(
+                &files,
+                &planes,
+                false,
+                0,
+                ids.len(),
+                stats.clone(),
+                workers,
+                true,
+            )
+            .unwrap();
+            let mut actual = vec![0xA5u8; expected.len()];
+            reader.gather(&planes, &ids, &mut actual).unwrap();
+            assert_eq!(actual, expected, "worker count {workers} corrupted rows");
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 80);
+            // Helper lanes must have executed reads (their slot_read table was populated).
+            if let Data::Disk(disk) = &reader.data {
+                let used_lanes = disk
+                    .lanes
+                    .iter()
+                    .filter(|lane| lane.slot_read.iter().any(|&idx| idx > 0))
+                    .count();
+                let lane_depth = DEPTH / workers;
+                let expected_lanes = 80usize.div_ceil(lane_depth).min(workers);
+                assert_eq!(
+                    used_lanes, expected_lanes,
+                    "workers={workers} should fan out across {expected_lanes} lanes for 80 reads"
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sealed_resident_readonly_mapping_drops_write_capability_via_proc_reopen() {
+        let file = unsealed_resident_file();
+        {
+            let writable = ResidentMapping::new(&file, BLOCK, true).unwrap();
+            unsafe { std::ptr::write_bytes(writable.address as *mut u8, 0x5C, BLOCK) };
+        }
+        seal_resident(&file).unwrap();
+
+        let ro = ResidentMapping::open_readonly_view(&file).unwrap();
+        let flags = unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+
+        let mapping = ResidentMapping::new(&file, BLOCK, false).unwrap();
+        let slice = unsafe { std::slice::from_raw_parts(mapping.address as *const u8, BLOCK) };
+        assert_eq!(slice, &[0x5C; BLOCK]);
+        // Without VM_MAYWRITE, upgrading the mapping to PROT_WRITE fails with EACCES.
+        let rc = unsafe {
+            libc::mprotect(
+                mapping.address as *mut libc::c_void,
+                BLOCK,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES)
+        );
     }
 }

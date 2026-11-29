@@ -308,8 +308,7 @@ impl RequestScheduler {
         if request.pending > 0
             && !(request.phase == RequestPhase::Decode
                 && request.pending < 2
-                && !request.grammar_constrained
-                && !request.host_stops)
+                && !request.grammar_constrained)
         {
             return false;
         }
@@ -999,7 +998,6 @@ impl RequestScheduler {
             || bits(selected).any(|slot| {
                 let r = self.slots[slot].request.as_ref().unwrap();
                 r.grammar_constrained
-                    || r.host_stops
                     || (kind.is_prefill()
                         && (r.consumed_tokens + self.prefill_work(r, capacity) as u64
                             == r.prompt_tokens as u64
@@ -1257,6 +1255,7 @@ impl RequestScheduler {
                         let work = self.prefill_work_through(request, candidate.capacity, cut);
                         if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
                             != GraphKind::Prefill
+                            || self.prefill_requires_terminal_completion(request, cut)
                         {
                             return false;
                         }
@@ -1302,7 +1301,9 @@ impl RequestScheduler {
             let cut = self.checkpoint_cut(request);
             let actual_work = self.prefill_work_through(request, capacity, cut);
             let kind_changed = candidate.kind != GraphKind::Mixed
-                && self.resolve_prefill_kind(request, capacity, actual_work, cut) != candidate.kind;
+                && (self.resolve_prefill_kind(request, capacity, actual_work, cut) != candidate.kind
+                    || (candidate.kind == GraphKind::Prefill
+                        && self.prefill_requires_terminal_completion(request, cut)));
             if actual_work != work || kind_changed {
                 if let Some(resized) =
                     self.resize_prefill(candidate, request, cut, values, age_price)
@@ -1343,7 +1344,13 @@ impl RequestScheduler {
             let prefill = catalog.filter(|&capacity| capacity >= work).min()?;
             (candidate.kind, candidate.capacity, prefill, work)
         } else {
-            let catalog = self.prefill_catalog(request.prefill_kind());
+            let catalog = if !request.prompt_logprobs
+                && self.prefill_requires_terminal_completion(request, cut)
+            {
+                &self.terminal_prefill_catalog
+            } else {
+                self.prefill_catalog(request.prefill_kind())
+            };
             let work = self.prefill_work_through(request, *catalog.last()?, cut);
             let capacity = *catalog.iter().find(|&&capacity| capacity >= work)?;
             let kind = self.resolve_prefill_kind(request, capacity, work, cut);

@@ -64,39 +64,54 @@ Next == (\E a, b \in 0..Width : Commit(state, state', <<a, b>>))
      \/ (\E a, b \in 0..Width : Complete(state, state', <<a, b>>))
      \/ Reject(state, state')
 
-TypeOK ==
-    /\ state[6][1] \in 0..MaxSubmissions
-    /\ state[6][2] \in 0..state[6][1]
-    /\ state[6][1] - state[6][2] = QueueLength(state)
-    /\ \A s \in Lanes(state) :
-        /\ state[s + 1][1] \in PromptTokens..Geometry(state)[2]
-        /\ state[s + 1][2] \in 1..Geometry(state)[3]
-        /\ state[s + 1][3] \in state[s + 1][1]..Geometry(state)[2]
-        /\ state[s + 1][4] \in 1..(CeilPages(Geometry(state)[2], Geometry(state)[1]) + Geometry(state)[8])
+WellTyped(st) ==
+    /\ st[6][1] \in 0..MaxSubmissions
+    /\ st[6][2] \in 0..st[6][1]
+    /\ st[6][1] - st[6][2] = QueueLength(st)
+    /\ \A s \in Lanes(st) :
+        /\ st[s + 1][1] \in 1..Geometry(st)[2]
+        /\ st[s + 1][2] \in 1..Geometry(st)[3]
+        /\ st[s + 1][3] \in st[s + 1][1]..Geometry(st)[2]
+        /\ st[s + 1][4] \in 1..(CeilPages(Geometry(st)[2], Geometry(st)[1]) + Geometry(st)[8])
 
-PendingUsesPhysicalCapacity ==
-    \A s \in Lanes(state) : state[s + 1][3] = state[s + 1][1]
-        + Min(state[4][s], Geometry(state)[7]) + Min(state[5][s], Geometry(state)[7])
+PendingUsesPhysicalCapacityAt(st) ==
+    \A s \in Lanes(st) : st[s + 1][3] = st[s + 1][1]
+        + Min(st[4][s], Geometry(st)[7]) + Min(st[5][s], Geometry(st)[7])
 
-OutputAndContextBounded ==
-    \A s \in Lanes(state) :
-        /\ state[s + 1][2] + Pending(state, s) <= Geometry(state)[3]
-        /\ state[s + 1][3] <= Geometry(state)[2]
+OutputAndContextBoundedAt(st) ==
+    \A s \in Lanes(st) :
+        /\ st[s + 1][2] + Pending(st, s) <= Geometry(st)[3]
+        /\ st[s + 1][3] <= Geometry(st)[2]
 
-FullLaneStorageRetained ==
-    \A s \in Lanes(state) :
-        LET last == IF state[5] # Zero THEN state[5][s] ELSE state[4][s]
-            through == state[s + 1][3] + last - Advance(state, last)
-        IN state[s + 1][4] >= CeilPages(through, Geometry(state)[1]) + Geometry(state)[8]
+FullLaneStorageRetainedAt(st) ==
+    \A s \in Lanes(st) :
+        LET last == IF st[5] # Zero THEN st[5][s] ELSE st[4][s]
+            through == st[s + 1][3] + last - Advance(st, last)
+        IN st[s + 1][4] >= CeilPages(through, Geometry(st)[1]) + Geometry(st)[8]
+
+ObservedSafe(st) ==
+    /\ WellTyped(st)
+    /\ PendingUsesPhysicalCapacityAt(st)
+    /\ OutputAndContextBoundedAt(st)
+    /\ FullLaneStorageRetainedAt(st)
+
+TypeOK == WellTyped(state)
+PendingUsesPhysicalCapacity == PendingUsesPhysicalCapacityAt(state)
+OutputAndContextBounded == OutputAndContextBoundedAt(state)
+FullLaneStorageRetained == FullLaneStorageRetainedAt(state)
+
+ObservedState(v) == v
 
 AllowedEdge(edge) ==
     LET before == edge[1]
         action == edge[2]
         after == edge[3]
-    IN CASE action[1] = 1 -> Commit(before, after, <<action[2], action[3]>>)
-         [] action[1] = 2 -> Complete(before, after, <<action[2], action[3]>>)
-         [] action[1] = 3 -> Reject(before, after)
-         [] OTHER -> FALSE
+    IN /\ ObservedSafe(before)
+       /\ ObservedSafe(after)
+       /\ CASE action[1] = 1 -> Commit(before, after, <<action[2], action[3]>>)
+            [] action[1] = 2 -> Complete(before, after, <<action[2], action[3]>>)
+            [] action[1] = 3 -> Reject(before, after)
+            [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state
 =============================================================================

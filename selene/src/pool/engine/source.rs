@@ -54,6 +54,8 @@ struct Export {
     deadline: Instant,
     /// The PinAck went out already (a refusal at the deadline).
     answered: bool,
+    /// PinAck(Refused) went out after a partial peer open; skip ExportEnd once peers drain.
+    refused_on_open: bool,
     cancelled: bool,
     failed: bool,
     lost: bool,
@@ -146,6 +148,7 @@ impl Engine {
             reserved: request.reserved_bytes,
             deadline,
             answered: false,
+            refused_on_open: false,
             cancelled: false,
             failed: false,
             lost: false,
@@ -325,9 +328,23 @@ impl Engine {
             };
             if let Err(why) = opened {
                 eprintln!("warning: export {id} refused: {why}");
-                self.cancel_outbound_peers(super::ranks::XferOwner::Export(id));
-                self.source.exports.remove(&id);
                 self.pin_refused(id, wire::ClaimReason::SourceBusy);
+                let has_opened_peers = self
+                    .source
+                    .exports
+                    .get(&id)
+                    .is_some_and(|run| !run.out.peers.parts.is_empty());
+                if has_opened_peers {
+                    if let Some(run) = self.source.exports.get_mut(&id) {
+                        run.phase = Phase::Pinned;
+                        run.pin = Some(pin);
+                        run.cancelled = true;
+                        run.refused_on_open = true;
+                    }
+                    self.drive_export(id);
+                    return;
+                }
+                self.source.exports.remove(&id);
                 return release(self, pin);
             }
         }
@@ -766,17 +783,20 @@ impl Engine {
             wire::ExportEndStatus::ExportReleased
         };
         let run = self.source.exports.remove(&id).expect("present");
+        let refused_on_open = run.refused_on_open;
         if matches!(run.pin, Some(Pin::Gpu(_))) {
             self.event(PoolEvent::ExportEnded {
                 export: ExportId(id),
             });
         }
         drop(run);
-        self.emit(Out::ExportEnd(wire::ExportEnd {
-            export_id: id,
-            status: status as i32,
-            fence: wire::FenceOutcome::Drained as i32,
-        }));
+        if !refused_on_open {
+            self.emit(Out::ExportEnd(wire::ExportEnd {
+                export_id: id,
+                status: status as i32,
+                fence: wire::FenceOutcome::Drained as i32,
+            }));
+        }
     }
 
     /// Collect finished host fills and answer export requests the worker

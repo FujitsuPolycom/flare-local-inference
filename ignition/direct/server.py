@@ -108,6 +108,16 @@ def _sampling(body, defaults):
         top_k=integer("top_k", int(defaults.get("top_k", -1))))
 
 
+def _core_parameters(body, layout):
+    """Resolve the declared core parameters a request body names without mutating body."""
+    raw = body.get("core_parameters")
+    if raw is None:
+        return layout.resolve_core_parameters({})
+    if not isinstance(raw, dict):
+        raise AdmissionError("core_parameters must be a JSON object")
+    return layout.resolve_core_parameters(raw)
+
+
 class DirectServer:
     """Own the scheduler, the rank-zero step runner and the HTTP listener for one prepared model."""
 
@@ -122,6 +132,16 @@ class DirectServer:
         self.frontend = _Frontend(model.server_config)
         self.defaults = model.server_config.get("sampling_defaults", {})
         self.served_names = tuple(served_names)
+        core_parameters = [
+            {"name": parameter["name"], "default": parameter["default_value"],
+             "range": parameter.get("range")}
+            for parameter in self.layout.core_parameters
+        ]
+        self.model_cards = [
+            {"id": name, "object": "model", "owned_by": "flare",
+             "flare": {"core_parameters": core_parameters}}
+            for name in self.served_names
+        ]
         self.inbox = queue.Queue()
         self.identities = iter(range(1, 1 << 62))
         self.lock = threading.Lock()
@@ -159,8 +179,7 @@ class DirectServer:
                 if self.path == "/health":
                     self._send(503 if server.failure else 200, {"status": "failed" if server.failure else "ok"})
                 elif self.path == "/v1/models":
-                    self._send(200, {"object": "list", "data": [
-                        {"id": name, "object": "model", "owned_by": "flare"} for name in server.served_names]})
+                    self._send(200, {"object": "list", "data": server.model_cards})
                 elif self.path == "/metrics":
                     self._send(200, server.metrics().encode(), "text/plain; version=0.0.4")
                 else:
@@ -186,14 +205,17 @@ class DirectServer:
                 raise AdmissionError("direct diagnostic serving answers non-streaming requests only")
             if body.get("n", 1) != 1:
                 raise AdmissionError("direct diagnostic serving returns one choice")
+            core_parameters = _core_parameters(body, self.layout)
             prompt, rendered = self.frontend.render(body)
             limit = body.get("max_completion_tokens", body.get("max_tokens"))
             if limit is None:
                 limit = min(_DEFAULT_OUTPUT_LIMIT, self.layout.context - len(prompt))
             if isinstance(limit, bool) or not isinstance(limit, int):
                 raise AdmissionError("the output limit must be an integer")
-            request = Request(next(self.identities), prompt, limit, _sampling(body, self.defaults),
-                              ignore_eos=bool(body.get("ignore_eos", False)))
+            request = Request(
+                next(self.identities), prompt, limit, _sampling(body, self.defaults),
+                ignore_eos=bool(body.get("ignore_eos", False)),
+                core_parameters=core_parameters)
             self.scheduler.validate(request)
         except (AdmissionError, ValueError, TypeError) as error:
             return 400, {"error": {"message": str(error), "type": "invalid_request_error"}}

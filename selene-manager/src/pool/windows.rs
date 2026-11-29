@@ -51,19 +51,29 @@ pub fn plan(
         if shape.pages == 0 && !shape.row {
             return None;
         }
-        let mut offset = 0;
+        shape.first_page.checked_add(shape.pages)?;
+        let mut offset = 0u32;
         while offset < shape.pages {
             let count = per_window.min(shape.pages - offset);
             let finishes = offset + count == shape.pages;
-            let with_row =
-                finishes && shape.row && count as u64 * page_bytes + row_bytes <= max_window_bytes;
+            let pages_bytes = u64::from(count).checked_mul(page_bytes)?;
+            let with_row = finishes
+                && shape.row
+                && pages_bytes
+                    .checked_add(row_bytes)
+                    .is_some_and(|total| total <= max_window_bytes);
+            let length = if with_row {
+                pages_bytes.checked_add(row_bytes)?
+            } else {
+                pages_bytes
+            };
             windows.push(PlannedWindow {
-                index: windows.len() as u32,
+                index: u32::try_from(windows.len()).ok()?,
                 record: record as u32,
-                first_page: shape.first_page + offset,
+                first_page: shape.first_page.checked_add(offset)?,
                 page_count: count,
                 row: with_row,
-                length: u64::from(count) * page_bytes + if with_row { row_bytes } else { 0 },
+                length,
             });
             offset += count;
         }
@@ -73,9 +83,9 @@ pub fn plan(
                 .is_none_or(|window| window.record != record as u32 || !window.row)
         {
             windows.push(PlannedWindow {
-                index: windows.len() as u32,
+                index: u32::try_from(windows.len()).ok()?,
                 record: record as u32,
-                first_page: shape.first_page + shape.pages,
+                first_page: shape.first_page.checked_add(shape.pages)?,
                 page_count: 0,
                 row: true,
                 length: row_bytes,
@@ -182,5 +192,20 @@ mod tests {
         assert!(plan(&[], PAGE, ROW, PAGE).is_none());
         assert!(plan(&[record(0, 0, false)], PAGE, ROW, PAGE).is_none());
         assert!(plan(&[record(0, 1, true), record(0, 1, false)], PAGE, ROW, PAGE).is_none());
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    #[test]
+    fn plan_rejects_first_page_u32_overflow() {
+        let shapes = [RecordShape {
+            first_page: u32::MAX,
+            pages: 2,
+            row: true,
+        }];
+        assert!(plan(&shapes, 4096, 4096, 65536).is_none());
     }
 }

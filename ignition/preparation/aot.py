@@ -450,6 +450,52 @@ class StorageBackend(SerializableCallable):
         finally:
             _INVOCATIONS.reset(token)
 
+    def retire_after_capture(self):
+        """Release graph-binding metadata after capture while keeping loaded CUDA kernel owners alive."""
+        if getattr(self, "_retired_after_capture", False):
+            return
+        artifact = getattr(self, "artifact", None)
+        graph = getattr(artifact, "_flare_graph", None)
+        if getattr(self, "_cuda_allocation_sizes", None) is None and graph is not None:
+            self._cuda_allocation_sizes = tuple(
+                int(size) for device, size in getattr(graph, "_flare_pool_sizes", ()) if device == "cuda"
+            )
+        self._bound = None
+        self.inputs = ()
+        self.signature = ()
+        self.invocations = ()
+        self._serialized_artifact = None
+        if graph is not None:
+            import ctypes
+            from torch._inductor.runtime.triton_heuristics import CachingAutotuner, StaticTritonCompileResult
+            from .inductor_tuning import _kernel_globals
+
+            try:
+                module_globals = _kernel_globals(graph)
+            except RuntimeError:
+                module_globals = None
+            if module_globals is not None:
+                retained = []
+                for value in module_globals.values():
+                    if isinstance(value, CachingAutotuner):
+                        for result in getattr(value, "compile_results", ()):
+                            if isinstance(result, StaticTritonCompileResult):
+                                kernel = result.kernel
+                                if getattr(kernel, "cubin_raw", None) is not None:
+                                    kernel.cubin_raw = None
+                                retained.append(kernel)
+                            else:
+                                retained.append(result)
+                    elif isinstance(value, ctypes.CDLL) or (
+                        not isinstance(value, type)
+                        and type(value).__module__.startswith("torch._inductor.codecache")
+                    ):
+                        retained.append(value)
+                self._retained_kernels = tuple(retained)
+                graph.current_callable = None
+                self.artifact = None
+        self._retired_after_capture = True
+
     @classmethod
     def serialize_compile_artifacts(cls, fn):
         with _artifact_kernel_table():
@@ -609,14 +655,42 @@ class BoundForward:
         return released
 
     def retire_after_capture(self):
-        """Release Python guards after capture while retaining graph execution resources."""
+        """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
         if isinstance(self.artifact, _GuardedForwardCall):
-            self.artifact = _CapturedForwardResources(self.artifact.backend)
+            backend = self.artifact.backend
+            retire = getattr(backend, "retire_after_capture", None)
+            if retire is not None:
+                retire()
+            self.artifact = _CapturedForwardResources(backend)
             # Guard retirement runs per captured or trial forward while the full model
             # catalog stays live. Collect young temporaries here (escalating to
             # generation 2 only under low host RAM) and scan the full heap once at the
             # phase boundary.
             release_unused(generation=0)
+
+
+@dataclass
+class DeferredCompiledForward:
+    """Disk-backed handle for a frozen compiled forward materialized on demand for capture."""
+
+    cache: "ForwardCache"
+    owner: object
+    path: Path
+    cache_hit: bool
+    capture_allocation_sizes: tuple[int, ...]
+    before_run: object = None
+    execution_identity: str | None = None
+
+    def prepare_capture(self):
+        return 0
+
+    def materialize_for_capture(self):
+        with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
+            bound = self.cache._load(self.owner, self.path, required=True, before_run=self.before_run)
+        bound.cache_hit = self.cache_hit
+        bound.execution_identity = self.execution_identity
+        bound.prepare_capture()
+        return bound
 
 
 def _completed(pending):
@@ -759,6 +833,15 @@ class ForwardCache:
                     continue
                 key.update(str(path.relative_to(source)).encode())
                 key.update(path.read_bytes())
+        from .source_identity import _EXTRA_ROOTS
+
+        for label, extra_root in _EXTRA_ROOTS.get():
+            extra_root = Path(extra_root).resolve()
+            if not extra_root.is_dir():
+                raise ValueError(f"bound source root {label!r} does not exist: {extra_root}")
+            for path in sorted(extra_root.rglob('*.py')):
+                rel = f'{label}/{path.relative_to(extra_root).as_posix()}'.encode()
+                key.update(b'\0' + rel + b'\0' + hashlib.sha256(path.read_bytes()).digest())
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
         self.root = root / 'forwards' / key.hexdigest()
 
@@ -806,30 +889,35 @@ class ForwardCache:
                 lock.release()
 
     def prepare_many(self, functions, signatures, *, progress=None, coordinator=None, materialize=None,
-                     warmup=nullcontext, before_run=None):
+                     warmup=nullcontext, before_run=None, stream=False, _locked=False):
         """Trace and compile in workers, then bind and warm on the owning rank.
 
         ``before_run`` restores mutable input state before every parent-rank
         binding check and warmup; worker compilation uses tensor metadata.
+        When ``stream`` is true, each warmed forward is saved to the cache and
+        returned as a ``DeferredCompiledForward`` instead of retaining every
+        compiled graph, guard tree, and CUDA module in host memory at once.
         """
         # Compiler workers own parallel compilation; artifact binding needs no second worker pool.
-        with self._publication_lock(coordinator), torch._inductor.config.patch(compile_threads=1):
+        lock = nullcontext() if _locked else self._publication_lock(coordinator)
+        with lock, torch._inductor.config.patch(compile_threads=1):
             return self._prepare_many(functions, signatures, progress=progress,
                                       coordinator=coordinator, materialize=materialize, warmup=warmup,
-                                      before_run=before_run)
+                                      before_run=before_run, stream=stream)
 
     def _prepare_many(self, functions, signatures, *, progress, coordinator, materialize, warmup,
-                      before_run):
+                      before_run, stream=False):
         from ignition.progress import phase
         from .compile_pool import CompilePool
         from .inductor_tuning import InductorSelections
 
         if coordinator is not None:
             return self._prepare_ranks(functions, signatures, coordinator, progress=progress,
-                                       materialize=materialize, warmup=warmup, before_run=before_run)
+                                       materialize=materialize, warmup=warmup, before_run=before_run,
+                                       stream=stream)
         selections = InductorSelections(self.device, lock_gpu_clocks=self.lock_gpu_clocks,
                                         source_identity=self.root.name)
-        compiled, loaded, paths, pending = {}, {}, {}, []
+        compiled, loaded, cached_hits, sizes_cache, paths, pending = {}, {}, set(), {}, {}, []
         with phase(progress, "Compile model forwards", total=len(functions)) as stage, CompilePool(self.device,
                 headroom_bytes=self.headroom_bytes, options=self.options, compile_workers=self.compile_workers) as compiler:
             def finish():
@@ -839,7 +927,13 @@ class ForwardCache:
                         if bound.pending is not None:
                             bound.pending.result()
                         elif materialize is None and bound.cache_hit:
-                            loaded[name] = bound
+                            if stream:
+                                cached_hits.add(name)
+                                sizes_cache[name] = bound.capture_allocation_sizes
+                                bound = None
+                                release_unused(generation=0)
+                            else:
+                                loaded[name] = bound
                         paths[name] = path
                 except Exception as error:
                     raise RuntimeError(f"failed to prepare compiled forward {name}") from error
@@ -861,6 +955,7 @@ class ForwardCache:
         if len(functions) > 1:
             sizes = {
                 name: (loaded[name].capture_allocation_sizes if name in loaded
+                       else sizes_cache[name] if name in sizes_cache
                        else self._allocation_sizes(paths[name]))
                 for name in functions
             }
@@ -870,6 +965,7 @@ class ForwardCache:
         with phase(progress, "Warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
+                call_before_run = None if before_run is None else (lambda name=name: before_run(name))
                 try:
                     with _guard_code_cache(self.root / 'guards'):
                         if name in loaded:
@@ -877,20 +973,36 @@ class ForwardCache:
                         else:
                             try:
                                 bound = self._load(forward, paths[name], required=True,
-                                                   before_run=None if before_run is None else lambda name=name: before_run(name))
+                                                   before_run=call_before_run)
                             except BindingMismatch:
                                 if materialize is None:
                                     raise
                                 bound = BoundForward(aot_forward(forward, options=self.options), forward, False)
                             else:
-                                if materialize is None:
+                                if materialize is None and name not in cached_hits:
                                     bound.cache_hit = False
-                        compiled[name] = self._warm(bound, paths[name], name=name, progress=None,
-                                                   selections=selections, warmup=warmup,
-                                                   before_run=None if before_run is None else lambda name=name: before_run(name))
-                        compiled[name].prepare_capture()
-                        selections.release(compiled[name])
-                        release_unused(generation=0)
+                        warmed = self._warm(bound, paths[name], name=name, progress=None,
+                                            selections=selections, warmup=warmup,
+                                            before_run=call_before_run)
+                        if stream:
+                            compiled[name] = DeferredCompiledForward(
+                                cache=self,
+                                owner=forward,
+                                path=paths[name],
+                                cache_hit=warmed.cache_hit,
+                                capture_allocation_sizes=warmed.capture_allocation_sizes,
+                                before_run=call_before_run,
+                                execution_identity=warmed.execution_identity,
+                            )
+                            selections.release(warmed)
+                            del bound, warmed
+                            release_unused(generation=0)
+                        else:
+                            warmed.prepare_capture()
+                            selections.release(warmed)
+                            compiled[name] = warmed
+                            del bound, warmed
+                            release_unused(generation=0)
                 except Exception as error:
                     if materialize is None:
                         raise RuntimeError(f"failed to prepare compiled forward {name}") from error
@@ -900,7 +1012,7 @@ class ForwardCache:
         return compiled
 
     def _prepare_ranks(self, functions, signatures, coordinator, *, progress, materialize, warmup,
-                       before_run):
+                       before_run, stream=False):
         """Compile the catalog for a rank group, then bind and warm it on every rank.
 
         Compiled forwards serve every rank, so the catalog compiles once: each forward variant a
@@ -934,7 +1046,7 @@ class ForwardCache:
             # the catalog. Ranks on one host share its cache, so a rank lends forwards it cannot restore, whether
             # missing or bound differently by another launch, to ranks whose compilers would otherwise finish
             # first; the borrower compiles the owner's metadata.
-            restored, missing = {}, []
+            restored, sizes_cache, missing = {}, {}, []
             try:
                 for index, (name, variant, forward) in enumerate(work):
                     with _guard_code_cache(self.root / 'guards'):
@@ -943,6 +1055,11 @@ class ForwardCache:
                                                     before_run=None if before_run is None else lambda name=name: before_run(name))
                     if bound is None:
                         missing.append(index)
+                    elif stream:
+                        sizes_cache[name] = bound.capture_allocation_sizes
+                        restored[index] = None, path
+                        bound = None
+                        release_unused(generation=0)
                     else:
                         restored[index] = bound, path
             except Exception as failure:
@@ -1017,7 +1134,7 @@ class ForwardCache:
                     name, variant, bound, path = _completed(pending)
                     if bound.pending is not None:
                         bound.pending.result()
-                    elif materialize is None:
+                    elif materialize is None and not stream:
                         # Restored and bound to this rank's own forward already.
                         selected[name] = bound
                     if name is not None:
@@ -1030,6 +1147,10 @@ class ForwardCache:
                         continue
                     if index in restored:
                         bound, path = restored[index]
+                        if stream:
+                            paths[name, variant] = str(path), False
+                            stage.update(advance=1)
+                            continue
                     else:
                         path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
                         bound = BoundForward(None, forward, False, compiler.submit(forward, path))
@@ -1078,6 +1199,7 @@ class ForwardCache:
                 materialize()
             sizes = {
                 name: (selected[name].capture_allocation_sizes if name in selected
+                       else sizes_cache[name] if name in sizes_cache
                        else self._allocation_sizes(paths[name, getattr(forward, "compilation_variant", "shared")][0]))
                 for name, forward in functions.items()
             }
@@ -1094,15 +1216,19 @@ class ForwardCache:
         with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
+                variant = getattr(forward, "compilation_variant", "shared")
+                call_before_run = None if before_run is None else (lambda name=name: before_run(name))
                 failure = None
+                bound = None
                 try:
-                    if name not in selected:
-                        path, compiled = paths[name, getattr(forward, "compilation_variant", "shared")]
+                    if name in selected:
+                        bound = selected.pop(name)
+                    else:
+                        path, compiled = paths[name, variant]
                         with _guard_code_cache(self.root / 'guards'):
-                            selected[name] = self._load(forward, Path(path), required=True,
-                                before_run=None if before_run is None else lambda name=name: before_run(name))
-                        selected[name].cache_hit = not compiled
-                    bound = selected[name]
+                            bound = self._load(forward, Path(path), required=True,
+                                               before_run=call_before_run)
+                        bound.cache_hit = not compiled
                     selections.register(bound)
                 except Exception as error:
                     import traceback
@@ -1112,27 +1238,44 @@ class ForwardCache:
                 selections._check(failure)
                 coordinator.barrier(f"compiled warmup {name}", ranks)
                 try:
-                    selections.warm(bound, warmup,
-                                    before_run=None if before_run is None else lambda name=name: before_run(name))
+                    selections.warm(bound, warmup, before_run=call_before_run)
                 except Exception as error:
                     error.add_note(f"Warming compiled forward {name!r}")
                     raise
                 failure = None
                 try:
                     selections.freeze(bound)
-                    variant = getattr(forward, 'compilation_variant', 'shared')
+                    path, _ = paths[name, variant]
                     if compilers[name, variant] == share:
-                        path, _ = paths[name, variant]
                         bound.artifact.save_compiled_function(path)
                         published.append(path)
-                    released += bound.prepare_capture()
-                    selections.release(bound)
-                    release_unused(generation=0)
+                    if stream:
+                        selected[name] = DeferredCompiledForward(
+                            cache=self,
+                            owner=forward,
+                            path=Path(path),
+                            cache_hit=bound.cache_hit,
+                            capture_allocation_sizes=bound.capture_allocation_sizes,
+                            before_run=call_before_run,
+                            execution_identity=bound.execution_identity,
+                        )
+                        selections.release(bound)
+                        bound = None
+                        release_unused(generation=0)
+                    else:
+                        released += bound.prepare_capture()
+                        selections.release(bound)
+                        selected[name] = bound
+                        bound = None
+                        release_unused(generation=0)
                 except Exception as error:
                     failure = f"{name}: {type(error).__name__}: {error}"
                 selections._check(failure)
                 stage.update(advance=1)
-            stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
+            if stream:
+                stage.update("streamed frozen artifacts to cache; loaded one forward at a time")
+            else:
+                stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
         release_unused()
         if coordinator.spans_hosts:
             _share_artifacts(selections._gather(published), group, ranks)

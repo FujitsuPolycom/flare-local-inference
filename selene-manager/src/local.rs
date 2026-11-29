@@ -425,7 +425,10 @@ impl Local {
             let before = prior.holders.len() + prior.pid_zero_holders.len();
             let instance = &self.instance;
             prior.holders.retain(|pid, pidfd| {
-                let gone = pidfd.as_ref().is_some_and(pidfd_exited);
+                let gone = match pidfd.as_ref() {
+                    Some(fd) => pidfd_exited(fd),
+                    None => pid_exited(*pid),
+                };
                 if gone {
                     eprintln!(
                         "selene: instance '{instance}': process {pid} of the previous run exited"
@@ -768,16 +771,29 @@ impl Prior {
     }
 }
 
-/// A missing descriptor is not proof of exit unless pidfd_open returned ESRCH.
+/// A missing descriptor is not proof of exit unless pidfd_open (or kill(pid, 0)) returned ESRCH.
 pub(crate) fn watch_pid(pid: u32) -> (Option<OwnedFd>, bool) {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) } as i32;
-    if fd >= 0 {
-        return (Some(unsafe { OwnedFd::from_raw_fd(fd) }), false);
+    loop {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) } as i32;
+        if fd >= 0 {
+            return (Some(unsafe { OwnedFd::from_raw_fd(fd) }), false);
+        }
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::EINTR) {
+            continue;
+        }
+        return (None, err == Some(libc::ESRCH) || pid_exited(pid));
     }
-    (
-        None,
-        io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
-    )
+}
+
+/// Fallback liveness probe when a pidfd could not be opened (for example EMFILE/ENOSYS).
+pub(crate) fn pid_exited(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only checks process existence and sends no signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 pub(crate) fn pidfd_exited(pidfd: &OwnedFd) -> bool {

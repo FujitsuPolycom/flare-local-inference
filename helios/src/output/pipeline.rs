@@ -23,6 +23,23 @@ pub struct OutputConfig {
     pub control_tokens: Vec<(u32, String)>,
 }
 
+impl OutputConfig {
+    /// Follow-on control tokens that open a model text frame after a forced
+    /// reasoning close, when the output format requires them and no tools are active.
+    pub(crate) fn reasoning_close_tail(&self) -> Vec<u32> {
+        if self.syntax.reasoning.as_ref().map(|r| r.kind)
+            == Some(ReasoningParserKind::ContentHeaders)
+            && self.content.tools.is_empty()
+        {
+            super::tml::text_frame_opener(&self.control_tokens)
+                .map(|tokens| tokens.to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 pub enum OutputPipeline {
     FunctionTags(TaggedOutput<super::chatml::FunctionTags<true>>),
     CompactFunctionTags(TaggedOutput<super::chatml::FunctionTags<false>>),

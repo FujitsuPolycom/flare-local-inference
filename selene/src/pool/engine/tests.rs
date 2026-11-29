@@ -1569,6 +1569,85 @@ fn a_copy_that_never_drains_quarantines_the_pin_and_the_regions() {
 }
 
 #[test]
+fn mid_session_quarantine_retains_active_session_and_attachment_regions() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.engine.attachment = Some(super::super::shm::Attachment::Shm {
+        shared: wire::SharedMemory::default(),
+        regions: rig.regions.clone(),
+    });
+    let weak = Arc::downgrade(&rig.regions);
+    let regions = rig.regions.clone();
+    rig.engine.quarantine();
+    assert!(rig.engine.quarantined());
+    drop(rig);
+    drop(regions);
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined SHM regions must remain mapped after the engine drops"
+    );
+}
+
+#[test]
+fn late_or_rejected_put_accept_always_emits_fence_ack_drained() {
+    let mut rig = Rig::new();
+    rig.open();
+    // Late PutAccept for a put already removed locally (cancelled/timed out in Phase::Begun).
+    let out = rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 777,
+        first_page: 0,
+        record_bytes: 4096,
+        ..Default::default()
+    }));
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(
+        fences[0].subject,
+        Some(wire::fence_ack::Subject::PutId(777))
+    );
+    assert_eq!(fences[0].outcome, wire::FenceOutcome::Drained as i32);
+
+    // Raw put that receives `accept.packed = true` fails cleanly AND emits FenceAck(Drained).
+    let _ = rig.command(Command::Put {
+        id: 888,
+        request: host_put(None),
+    });
+    let out = rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 888,
+        first_page: 0,
+        record_bytes: record_len(3),
+        packed: true,
+        ..Default::default()
+    }));
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(
+        fences[0].subject,
+        Some(wire::fence_ack::Subject::PutId(888))
+    );
+    assert_eq!(fences[0].outcome, wire::FenceOutcome::Drained as i32);
+}
+
+#[test]
+fn session_lost_preserves_unsent_fence_messages_for_next_session() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.engine.emit(Out::FenceAck(wire::FenceAck {
+        subject: Some(wire::fence_ack::Subject::PutId(42)),
+        outcome: wire::FenceOutcome::Drained as i32,
+    }));
+    rig.engine.session_lost(rig.now);
+    let out = rig.open_session(Some(rig.regions.clone()));
+    let fences = pick!(out, FenceAck);
+    assert!(
+        fences
+            .iter()
+            .any(|f| f.subject == Some(wire::fence_ack::Subject::PutId(42))),
+        "unsent fence-class messages must survive session loss in owed"
+    );
+}
+
+#[test]
 fn a_failed_d2h_fails_the_fill_and_ends_the_export_after_the_drain() {
     let mut rig = Rig::new();
     rig.open();
@@ -2117,4 +2196,51 @@ fn put_accept_below_homogeneous_suffix_boundary_cancels_as_permanent_refusal() {
         )),
         "forced mixed root must surface as permanent Refused(Invalid), got {events:?}"
     );
+}
+
+#[test]
+fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
+    let mut rig = Rig::new();
+    rig.open();
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Submit window 0 so the copier has work in flight, then mark the copier queue full so
+    // window 1's copy job stays queued in `self.pending`.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 1, false, 0),
+        1,
+    )));
+    rig.copier.lock().unwrap().reject = true;
+    let out = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 0, 1, 1, false, PAGE),
+        2,
+    )));
+    assert!(pick!(out, WindowReleased).is_empty());
+    // Attach a shared peer rank 1 still DMAing window 1 alongside rank 0's queued job.
+    rig.engine.attach_shared_peer_for_test(1, 1, 1);
+    assert!(
+        !rig.engine.pending.is_empty(),
+        "rank 0 job for window 1 must be queued so withdraw_queued exercises its release path"
+    );
+
+    // Expire the restore deadline so fail_restore -> withdraw_queued runs while peer rank 1
+    // still holds window 1 in `peers_left`.
+    let out = rig.tick(Duration::from_secs(600));
+    assert!(
+        pick!(out, WindowReleased).is_empty(),
+        "withdraw_queued must not emit WindowReleased while a peer rank is still DMAing"
+    );
+
+    // Once peer rank 1 finishes draining, window 1 is released.
+    rig.engine.on_peer_done(1, 1, Ok(()), false);
+    let out = rig.engine.take_out();
+    let released = pick!(out, WindowReleased);
+    assert_eq!(released.len(), 1);
+    assert_eq!((released[0].claim_id, released[0].index), (1, 1));
 }

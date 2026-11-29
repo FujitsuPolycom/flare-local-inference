@@ -163,6 +163,8 @@ Decode(v) ==
              sent |-> v[first + 3], received |-> v[first + 4], queued |-> v[first + 5],
              terminal |-> v[first + 6], cancelled |-> v[first + 7]]]]
 
+ObservedState(v) == Decode(v)
+
 AllowedEdge(edge) ==
     LET before == Decode(edge[1])
         action == edge[2]

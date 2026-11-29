@@ -56,6 +56,457 @@ pub(super) fn config() -> ModelConfig {
     }
 }
 
+fn bind_text_forward_core_parameters(
+    contract: &mut PreparedContract,
+    bindings: &[(&str, &str)],
+    indexing: InputIndexing,
+) {
+    for graph in &mut contract.graphs {
+        if !matches!(
+            graph.kind,
+            GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Resume
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed
+        ) {
+            continue;
+        }
+        for &(buffer, parameter) in bindings {
+            let mut binding =
+                testing::binding(buffer, ValueSource::CoreParameter, indexing, 0, 0);
+            binding.parameter = parameter.into();
+            graph.inputs.push(binding);
+        }
+    }
+}
+
+#[test]
+fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
+    let mut config = config();
+    config.contract.core_parameters = vec![
+        CoreParameter {
+            name: "gain".into(),
+            default_value: 0.,
+            range: Some(CoreParameterRange { min: 0., max: 1. }),
+        },
+        CoreParameter {
+            name: "offset".into(),
+            default_value: 0.25,
+            range: None,
+        },
+    ];
+    bind_text_forward_core_parameters(
+        &mut config.contract,
+        &[("request_gain", "gain"), ("request_offset", "offset")],
+        InputIndexing::RequestRow,
+    );
+    let manifest = manifest(&config);
+    assert_eq!(
+        manifest.buffer("admission_parameters").unwrap().shape,
+        [config.limits.request_capacity(), 6]
+    );
+    let requested = std::collections::BTreeMap::from([("gain".into(), 3.)]);
+    let resolved = config.contract.resolve_core_parameters(&requested).unwrap();
+    assert_eq!(
+        resolved,
+        std::collections::BTreeMap::from([("gain".into(), 1.), ("offset".into(), 0.25)])
+    );
+    let mut unknown = requested.clone();
+    unknown.insert("unknown".into(), 1.);
+    assert!(config.contract.resolve_core_parameters(&unknown).is_err());
+
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&manifest.graphs).unwrap();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![7; 4],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+    };
+    // Unified validation rejects out-of-range and non-canonical -0.0 values in plan_admission_with_core_parameters.
+    let out_of_range =
+        std::collections::BTreeMap::from([("gain".into(), 2.), ("offset".into(), 0.25)]);
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &out_of_range)
+            .is_err()
+    );
+    let neg_zero =
+        std::collections::BTreeMap::from([("gain".into(), -0.0f32), ("offset".into(), 0.25)]);
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &neg_zero)
+            .is_err()
+    );
+
+    let plan = scheduler
+        .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &resolved)
+        .unwrap();
+    let handle = scheduler.admit_planned(spec, plan, None).unwrap().handle;
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: resolved,
+        max_new_tokens: 2,
+        prompt: vec![7; 4],
+        data: PromptData {
+            positions: (0..4).map(|position| [position; 3]).collect(),
+            vision_token_indices: vec![-1; 4],
+            ..Default::default()
+        },
+        grammar_mask: None,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let init = scheduler.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    scheduler.commit(&init, Fence(1)).unwrap();
+    pack_inputs(&mut inputs, &config, &scheduler, &init, &admissions).unwrap();
+    assert!(
+        !inputs
+            .uploads()
+            .iter()
+            .any(|upload| upload.buffer == "request_gain")
+    );
+    let mut initialized = vec![CompletionRecord::default(); config.limits.request_capacity()];
+    initialized[handle.slot as usize] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: 1,
+        status: 1,
+        token_id: -1,
+        ..Default::default()
+    };
+    scheduler
+        .complete(Fence(1), &initialized, Default::default())
+        .unwrap();
+
+    let prefill = scheduler.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    scheduler.commit(&prefill, Fence(2)).unwrap();
+    pack_inputs(&mut inputs, &config, &scheduler, &prefill, &admissions).unwrap();
+    let uploads = inputs.uploads();
+    for (buffer, expected) in [("request_gain", 1.0f32), ("request_offset", 0.25f32)] {
+        let upload = uploads.iter().find(|upload| upload.buffer == buffer).unwrap();
+        assert_eq!(upload.offset, 0);
+        assert_eq!(upload.bytes, expected.to_le_bytes());
+    }
+
+    config.contract.validate(&manifest).unwrap();
+    let mut wrong_type = manifest.clone();
+    wrong_type
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .dtype = crate::execution::Dtype::Int32;
+    assert!(config.contract.validate(&wrong_type).is_err());
+
+    let mut wrong_width = manifest.clone();
+    wrong_width
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .shape
+        .push(2);
+    assert!(config.contract.validate(&wrong_width).is_err());
+
+    let mut no_row_dimension = manifest.clone();
+    no_row_dimension
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .shape = vec![];
+    assert!(config.contract.validate(&no_row_dimension).is_err());
+
+    let mut short_buffer = manifest.clone();
+    short_buffer
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "request_gain")
+        .unwrap()
+        .shape[0] -= 1;
+    assert!(config.contract.validate(&short_buffer).is_err());
+
+    // Omitting a core-parameter binding from even one selected text forward graph is rejected.
+    let mut missing_on_decode = config.contract.clone();
+    missing_on_decode
+        .graphs
+        .iter_mut()
+        .find(|graph| graph.kind == GraphOperation::Decode)
+        .unwrap()
+        .inputs
+        .retain(|input| input.parameter != "gain");
+    let error = missing_on_decode
+        .validate(&manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("every selected text forward graph"), "{error}");
+
+    // Binding a core parameter on a non-forward graph (Init, Restore, Snapshot, Vision) is rejected.
+    for forbidden in [
+        GraphOperation::Init,
+        GraphOperation::Restore,
+        GraphOperation::Snapshot,
+    ] {
+        let mut on_maintenance = config.clone();
+        let target = on_maintenance
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|graph| graph.kind == forbidden)
+            .unwrap();
+        let mut binding = testing::binding(
+            "request_gain",
+            ValueSource::CoreParameter,
+            InputIndexing::RequestRow,
+            0,
+            0,
+        );
+        binding.parameter = "gain".into();
+        target.inputs.push(binding);
+        let maintenance_manifest = self::manifest(&on_maintenance);
+        let error = on_maintenance
+            .contract
+            .validate(&maintenance_manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("text forward graphs"), "{forbidden:?}: {error}");
+    }
+
+    // Binding a core parameter on a Vision graph is rejected at load time (never deferred to pack_vision).
+    let mut on_vision = config.clone();
+    let mut vision_binding = testing::binding(
+        "request_gain",
+        ValueSource::CoreParameter,
+        InputIndexing::RequestRow,
+        0,
+        0,
+    );
+    vision_binding.parameter = "gain".into();
+    on_vision.contract.graphs.push(GraphContract {
+        graph: "vision-1-1".into(),
+        kind: GraphOperation::Vision,
+        inputs: vec![vision_binding],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+    });
+    let mut vision_manifest = manifest.clone();
+    vision_manifest.graphs.push(crate::execution::GraphDescriptor {
+        name: "vision-1-1".into(),
+        kind: GraphKind::Vision,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        sampling_mode: crate::execution::SamplingMode::General,
+        handle: 0,
+        input_bindings: vec![crate::execution::InputBinding {
+            buffer_name: "request_gain".into(),
+            host_offset: 0,
+            nbytes: config.limits.request_capacity() * 4,
+        }],
+        tuned_bindings: vec![],
+        estimated_duration_ns: 1000,
+    });
+    let error = on_vision
+        .contract
+        .validate(&vision_manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("text forward graphs"), "{error}");
+
+    let mut duplicate = config.contract.clone();
+    duplicate
+        .core_parameters
+        .push(duplicate.core_parameters[0].clone());
+    assert!(duplicate.validate(&manifest).is_err());
+
+    let mut non_core_parameter = config.contract.clone();
+    non_core_parameter.graphs.iter_mut().for_each(|graph| {
+        if let Some(binding) = graph.inputs.first_mut() {
+            binding.parameter = "undeclared".into();
+        }
+    });
+    assert!(non_core_parameter.validate(&manifest).is_err());
+}
+
+#[test]
+fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
+    let mut config = config();
+    config.contract.core_parameters = vec![CoreParameter {
+        name: "gain".into(),
+        default_value: 0.25,
+        range: None,
+    }];
+    bind_text_forward_core_parameters(
+        &mut config.contract,
+        &[("request_gain", "gain")],
+        InputIndexing::SubmissionRow,
+    );
+    let manifest = manifest(&config);
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&manifest.graphs).unwrap();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![7; 4],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+    };
+    let requests = [0.125f32, 0.25, 0.5, 0.75]
+        .into_iter()
+        .map(|gain| {
+            let parameters = std::collections::BTreeMap::from([("gain".into(), gain)]);
+            let plan = scheduler
+                .plan_admission_with_core_parameters(
+                    &spec,
+                    &config.contract.core_parameters,
+                    &parameters,
+                )
+                .unwrap();
+            let handle = scheduler
+                .admit_planned(spec.clone(), plan, None)
+                .unwrap()
+                .handle;
+            assert_eq!(scheduler.request(handle).unwrap().core_parameters(), &parameters);
+            (handle, parameters)
+        })
+        .collect::<Vec<_>>();
+    for index in [0, 2] {
+        scheduler.cancel(requests[index].0).unwrap();
+    }
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    for index in [1, 3] {
+        let handle = requests[index].0;
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: requests[index].1.clone(),
+            max_new_tokens: 2,
+            prompt: vec![7; 4],
+            data: PromptData {
+                positions: (0..4).map(|position| [position; 3]).collect(),
+                vision_token_indices: vec![-1; 4],
+                ..Default::default()
+            },
+            grammar_mask: None,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+    }
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Decode,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: None,
+        requires_feedback: true,
+        lanes: [3, 1]
+            .map(|index| crate::scheduler::ScheduledLane {
+                request: requests[index].0,
+                start_position: 0,
+                tokens: 1,
+            })
+            .into(),
+    };
+
+    for indexing in [
+        InputIndexing::SubmissionRow,
+        InputIndexing::ActiveRow,
+        InputIndexing::RequestRow,
+    ] {
+        let mut indexed_config = config.clone();
+        for graph in &mut indexed_config.contract.graphs {
+            if let Some(binding) = graph
+                .inputs
+                .iter_mut()
+                .find(|binding| binding.buffer == "request_gain")
+            {
+                binding.indexing = indexing;
+            }
+        }
+        let mut inputs = Inputs::new(&indexed_config, &manifest).unwrap();
+        admissions[3]
+            .as_mut()
+            .unwrap()
+            .core_parameters
+            .insert("gain".into(), 0.5);
+        assert!(
+            pack_inputs(&mut inputs, &indexed_config, &scheduler, &step, &admissions).is_err()
+        );
+        admissions[3]
+            .as_mut()
+            .unwrap()
+            .core_parameters
+            .insert("gain".into(), 0.75);
+        pack_inputs(&mut inputs, &indexed_config, &scheduler, &step, &admissions).unwrap();
+
+        let uploads = inputs
+            .uploads()
+            .into_iter()
+            .filter(|upload| upload.buffer == "request_gain")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            uploads.len(),
+            if indexing == InputIndexing::SubmissionRow {
+                1
+            } else {
+                2
+            }
+        );
+        let mut actual = vec![0xa5; config.limits.request_capacity() * 4];
+        for upload in uploads {
+            let end = upload.offset + upload.bytes.len();
+            actual[upload.offset..end].copy_from_slice(upload.bytes);
+        }
+        let mut expected = vec![0xa5; actual.len()];
+        let destinations = match indexing {
+            InputIndexing::SubmissionRow => {
+                expected.fill(0);
+                [0, 1]
+            }
+            InputIndexing::ActiveRow => [0, 1],
+            InputIndexing::RequestRow => [3, 1],
+            InputIndexing::Scalar | InputIndexing::PackedToken => unreachable!(),
+        };
+        for (destination, value) in destinations.into_iter().zip([0.75f32, 0.25]) {
+            expected[destination * 4..(destination + 1) * 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(actual, expected, "{indexing:?}");
+    }
+}
+
 #[test]
 fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics() {
     let config = config();
@@ -75,7 +526,6 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -88,6 +538,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             temperature: 1.,
             ..Default::default()
         },
+        core_parameters: Default::default(),
         max_new_tokens: 4,
         prompt: vec![7; 65],
         data: PromptData {
@@ -223,7 +674,6 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -232,6 +682,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
     admissions[handle.slot as usize] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
         max_new_tokens: 4,
         data: PromptData {
             positions: prompt.iter().map(|&token| [token as i64; 3]).collect(),
@@ -535,7 +986,6 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: true,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -547,6 +997,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             seed: u64::MAX,
             ..Default::default()
         },
+        core_parameters: Default::default(),
         max_new_tokens: 4,
         prompt: vec![7; 65],
         data: PromptData {
@@ -672,7 +1123,6 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
                     conditioning: vec![],
                     max_new_tokens: 16,
                     grammar_constrained: slot == 2,
-                    host_stops: false,
                     prompt_logprobs: false,
                     growable_output: false,
                 })
@@ -704,6 +1154,7 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
     admissions[2] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
         max_new_tokens: 16,
         prompt: vec![7; 65],
         data: PromptData {
@@ -909,7 +1360,6 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     conditioning: vec![],
                     max_new_tokens: 16,
                     grammar_constrained: false,
-                    host_stops: false,
                     prompt_logprobs: false,
                     growable_output: false,
                 })
@@ -917,6 +1367,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
             admissions[h.slot as usize] = Some(Admission {
                 handle: h,
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 16,
                 prompt,
                 data: PromptData {
@@ -1122,7 +1573,6 @@ fn state_transfer_and_resume_upload_fixture() {
                 conditioning: vec![],
                 max_new_tokens: 2,
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
                 growable_output: false,
             })
@@ -1131,6 +1581,7 @@ fn state_transfer_and_resume_upload_fixture() {
         admissions[handle.slot as usize] = Some(Admission {
             handle,
             sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
             max_new_tokens: 2,
             prompt,
             data: PromptData {
@@ -1341,7 +1792,6 @@ fn grammar_packing_fixture() -> (
                 conditioning: vec![],
                 max_new_tokens: 512,
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
                 growable_output: false,
             })
@@ -1349,6 +1799,7 @@ fn grammar_packing_fixture() -> (
         admissions.push(Some(Admission {
             handle,
             sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
             max_new_tokens: 512,
             prompt: vec![7; 66],
             data: PromptData::default(),
@@ -1574,7 +2025,6 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: true,
         })
@@ -1587,6 +2037,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
     admissions[handle.slot as usize] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
         max_new_tokens: 1,
         prompt: vec![7; 4],
         data: PromptData {
@@ -1685,9 +2136,10 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
-                max_new_tokens: 64, grammar_constrained: false, host_stops: false, prompt_logprobs: false, growable_output: false }).unwrap();
+                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 64, prompt: vec![7; 64], data: PromptData {
                     positions: (0..64).map(|position| [position; 3]).collect(),
                     vision_token_indices: vec![-1; 64], ..Default::default()
@@ -1942,7 +2394,6 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 conditioning: vec![],
                 max_new_tokens: 16,
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
                 growable_output: false,
             })
@@ -1950,6 +2401,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         admissions[h.slot as usize] = Some(Admission {
             handle: h,
             sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
             max_new_tokens: 16,
             prompt,
             data: PromptData {

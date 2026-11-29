@@ -317,7 +317,7 @@ pub fn join_rank_zero(
         if offered != token
             || !(1..world).contains(&rank)
             || links[rank - 1].is_some()
-            || address.ip() != remote[rank - 1].ip()
+            || address.ip().to_canonical() != remote[rank - 1].ip().to_canonical()
             || Some(peer_layout) != layout.as_ref().map(|layout| layout.as_slice())
         {
             continue;
@@ -329,7 +329,20 @@ pub fn join_rank_zero(
         .iter_mut()
         .map(|link| decode_summary(&link.expect(SUMMARY, REPLY_TIMEOUT)?))
         .collect::<Result<Vec<_>>>()?;
-    let agreed = agree(&prepared.scanned, &summaries)?;
+    let compression = prepared
+        .geometry
+        .first()
+        .map(|rank| rank.placement)
+        .unwrap_or_default();
+    let readable: Vec<_> = prepared
+        .scanned
+        .iter()
+        .filter(|record| {
+            record.header.packed.is_none() || compression != super::KvCompression::Off
+        })
+        .cloned()
+        .collect();
+    let agreed = agree(&readable, &summaries)?;
     let frame = encode_agreed(&agreed);
     for link in &mut links {
         link.send(&frame)?;
@@ -419,7 +432,15 @@ pub fn join_peer(
             "rank {rank} selected different lossless KV compression settings; configure the same mode on every rank"
         )));
     }
-    let limit = zero_limit.min(limit);
+    let limit = records[1..]
+        .iter()
+        .filter_map(|record| {
+            record
+                .get(17..25)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_le_bytes)
+        })
+        .fold(zero_limit.min(limit), u64::min);
     let connected = TcpStream::connect_timeout(
         &address
             .parse()

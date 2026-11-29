@@ -472,18 +472,24 @@ impl GpuPlan {
             return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
         }
 
-        // Reuse per-thread scratch buffers up to `MAX_RETAINED_DECODE_SCRATCH` to avoid
-        // per-page allocation churn while releasing oversized row buffers immediately on exit.
-        CPU_DECODE_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            struct TrimGuard<'a>(&'a mut CpuDecodeScratch);
-            impl Drop for TrimGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.trim();
-                }
+        // Take per-thread scratch out of the RefCell so re-entrant decode on a rayon
+        // worker thread cannot double-borrow, then trim and return it on exit.
+        let scratch = CPU_DECODE_SCRATCH.with(|cell| cell.take());
+        struct ReturnGuard {
+            scratch: CpuDecodeScratch,
+        }
+        impl Drop for ReturnGuard {
+            fn drop(&mut self) {
+                self.scratch.trim();
+                let returned = std::mem::take(&mut self.scratch);
+                CPU_DECODE_SCRATCH.with(|cell| {
+                    *cell.borrow_mut() = returned;
+                });
             }
-            let guard = TrimGuard(&mut *scratch);
-            let scratch = &mut *guard.0;
+        }
+        let mut guard = ReturnGuard { scratch };
+        {
+            let scratch = &mut guard.scratch;
             let pkt: &[u8] = if chunks.len() == 1 {
                 chunks[0]
             } else {
@@ -654,7 +660,7 @@ impl GpuPlan {
                 return Err(Error::new(ErrorKind::InvalidData, Checksum::Original));
             }
             Ok(())
-        })
+        }
     }
 }
 

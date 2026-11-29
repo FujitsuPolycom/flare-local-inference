@@ -347,7 +347,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
             crate::proto::v2::Encryption::Plaintext
         },
         transports: pool_transports(&config),
-        channel,
+        channel: channel.clone(),
         regions: Some(regions.clone()),
         held: store.held_flag(),
     };
@@ -456,6 +456,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                 Some(tokio::spawn(async move {
                     let mut streams = TcpListenerStream::new(listener);
                     let (accepted, incoming) = mpsc::channel(64);
+                    let handshake_permits = Arc::new(tokio::sync::Semaphore::new(64));
                     let mut handshakes = tokio::task::JoinSet::new();
                     let accept = async move {
                         while let Some(stream) = streams.next().await {
@@ -471,15 +472,27 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                                     continue;
                                 }
                             };
+                            let Ok(permit) = handshake_permits.clone().acquire_owned().await else {
+                                break;
+                            };
                             let (tls, accepted) = (tls.clone(), accepted.clone());
                             handshakes.spawn(async move {
+                                let _permit = permit;
                                 let conn = match tls {
-                                    Some(config) => tokio_rustls::TlsAcceptor::from(config)
-                                        .accept(stream)
-                                        .await
-                                        .map(|stream| {
-                                            Box::new(stream) as Box<dyn crate::data::channel::Conn>
-                                        }),
+                                    Some(config) => match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        tokio_rustls::TlsAcceptor::from(config).accept(stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(stream)) => Ok(Box::new(stream)
+                                            as Box<dyn crate::data::channel::Conn>),
+                                        Ok(Err(error)) => Err(error),
+                                        Err(_) => Err(io::Error::new(
+                                            io::ErrorKind::TimedOut,
+                                            "TLS handshake timed out",
+                                        )),
+                                    },
                                     None => {
                                         Ok(Box::new(stream) as Box<dyn crate::data::channel::Conn>)
                                     }
@@ -537,6 +550,9 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         // A local-server error must not leave the network listener waiting for a stop that no
         // signal will set.
         serve_stop.notify_one();
+        if let Some(hub) = &channel {
+            hub.shutdown();
+        }
         pool_task.abort();
         if let Some(task) = network_task {
             let _ = task.await;

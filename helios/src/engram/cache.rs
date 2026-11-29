@@ -255,6 +255,11 @@ impl RowCache {
         row[..weights.len()].copy_from_slice(weights);
         row[weights.len()..].copy_from_slice(scales);
     }
+
+    #[cfg(test)]
+    pub(super) fn truncate_payload_for_test(&mut self) {
+        self.payload.clear();
+    }
 }
 
 #[cfg(test)]

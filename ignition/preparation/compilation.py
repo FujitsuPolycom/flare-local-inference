@@ -423,6 +423,25 @@ def _lower_storage(module):
                     'profiler::_record_function_enter', 'profiler::_record_function_enter_new',
                     'profiler::_record_function_exit')):
             graph.erase_node(node)
+    # Keep element extractions adjacent to immutable multi-output aten producers so
+    # snapshots of fresh tuple elements precede any later mutation of their inputs.
+    extraction_anchors = {}
+    for node in list(graph.nodes):
+        if (node.op == 'call_function' and isinstance(node.target, torch._ops.OpOverload)
+                and node.target.namespace == 'aten' and not node.target._schema.is_mutable
+                and not isinstance(node.meta.get('val'), torch.Tensor)):
+            extraction_anchors[node] = node
+        elif (node.op == 'call_function' and node.target is operator.getitem
+              and len(node.args) == 2 and not node.kwargs
+              and isinstance(node.args[0], torch.fx.Node) and isinstance(node.args[1], int)
+              and node.args[0] in extraction_anchors):
+            source = node.args[0]
+            anchor = extraction_anchors[source]
+            if anchor.next is not node:
+                anchor.append(node)
+            extraction_anchors[source] = node
+            if not isinstance(node.meta.get('val'), torch.Tensor):
+                extraction_anchors[node] = node
     originals = list(graph.nodes)
     bases = {}
     keys = {}
@@ -508,7 +527,10 @@ def _lower_storage(module):
         if node in keys and keys[node] in regions:
             accesses[node] = {keys[node]}
         else:
-            accesses[node] = set().union(*(accesses[arg] for arg in node.all_input_nodes))
+            deps = set().union(*(accesses[arg] for arg in node.all_input_nodes))
+            if node in keys:
+                deps.add(keys[node])
+            accesses[node] = deps
     positions = {node: index for index, node in enumerate(originals)}
     last_write = {keys[arg]: positions[node] for node in originals for arg in mutations.get(node, ())}
 
@@ -694,8 +716,9 @@ def _reads_across_mutations(nodes, keys, mutations):
     last_use = {node: max((positions[user] for user in node.users), default=-1) for node in nodes}
     # Inductor can inline an expression into a later consumer after its input was overwritten.
     for node in reversed(nodes):
-        if (isinstance(node.target, torch._ops.OpOverload)
-                and node.target.namespace == 'aten' and not node.target._schema.is_mutable):
+        if ((isinstance(node.target, torch._ops.OpOverload)
+             and node.target.namespace == 'aten' and not node.target._schema.is_mutable)
+                or node.target is operator.getitem):
             for operand in node.all_input_nodes:
                 last_use[operand] = max(last_use[operand], last_use[node])
     mutations = {node: {keys[operand] for operand in operands}
@@ -703,6 +726,7 @@ def _reads_across_mutations(nodes, keys, mutations):
     mutable = set().union(*mutations.values()) if mutations else set()
     live, fresh, required = {}, set(), {}
     fresh_by_storage = {}
+    pure_inputs = {}
     expires = [[] for _ in range(len(nodes) + 1)]
 
     def forget(value, pending):
@@ -729,10 +753,25 @@ def _reads_across_mutations(nodes, keys, mutations):
             pending = live.pop(value, None)
             if pending:
                 forget(value, pending)
-        if (node in keys and node.op == 'call_function'
-                and isinstance(node.target, torch._ops.OpOverload) and node.target.namespace == 'aten'):
-            if keys[node] not in {keys[arg] for arg in operands if arg in keys}:
-                fresh.add(node)
+        if (node.op == 'call_function' and isinstance(node.target, torch._ops.OpOverload)
+                and node.target.namespace == 'aten'):
+            if node in keys:
+                if keys[node] not in {keys[arg] for arg in operands if arg in keys}:
+                    fresh.add(node)
+                live[node] = reads
+            elif not node.target._schema.is_mutable:
+                pure_inputs[node] = {keys[arg] for arg in operands if arg in keys}
+                live[node] = reads
+            else:
+                continue
+        elif (node.op == 'call_function' and node.target is operator.getitem
+              and node.args and node.args[0] in pure_inputs):
+            source_keys = pure_inputs[node.args[0]]
+            if node in keys:
+                if keys[node] not in source_keys:
+                    fresh.add(node)
+            else:
+                pure_inputs[node] = source_keys
             live[node] = reads
         elif node in keys and keys[node] in mutable:
             live[node] = {keys[node]}

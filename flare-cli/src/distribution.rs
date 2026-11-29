@@ -1016,6 +1016,15 @@ impl Source {
         specifications: Vec<Vec<FileSpec>>,
         streams: usize,
     ) -> Result<Self, Failure> {
+        Self::start_with_timeouts(files, specifications, streams, IO_TIMEOUT, TIMEOUT)
+    }
+    fn start_with_timeouts(
+        files: Vec<Vec<Arc<File>>>,
+        specifications: Vec<Vec<FileSpec>>,
+        streams: usize,
+        io_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Result<Self, Failure> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -1024,6 +1033,8 @@ impl Source {
         let (stop, held) = (stopping.clone(), channels.clone());
         let worker = thread::spawn(move || {
             let slots = Mutex::new(std::collections::HashSet::new());
+            let capacity = (files.len() - 1) * streams;
+            let mut listener = Some(listener);
             thread::scope(|scope| -> Result<(), Failure> {
                 let mut workers = Vec::new();
                 let (sender, receiver) = std::sync::mpsc::channel();
@@ -1033,18 +1044,30 @@ impl Source {
                         error = Some(e);
                         break;
                     }
-                    match listener.accept() {
+                    let Some(active_listener) = listener.as_ref() else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    match active_listener.accept() {
                         Ok((socket, _)) => {
-                            if workers.len() >= (files.len() - 1) * streams {
-                                error = Some("core source channel capacity exceeded".into());
-                                break;
+                            // Stop listening once every expected (rank, stream) channel is
+                            // accepted so stray loopback probes cannot disrupt live transfers.
+                            if workers.len() + 1 >= capacity {
+                                listener = None;
                             }
                             held.add(&socket)?;
                             let (files, specs, slots, sender) =
                                 (&files, &specifications, &slots, sender.clone());
                             workers.push(scope.spawn(move || {
-                                let _ =
-                                    sender.send(serve_source(socket, files, specs, streams, slots));
+                                let _ = sender.send(serve_source(
+                                    socket,
+                                    files,
+                                    specs,
+                                    streams,
+                                    slots,
+                                    io_timeout,
+                                    idle_timeout,
+                                ));
                             }));
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1056,6 +1079,7 @@ impl Source {
                         }
                     }
                 }
+                listener = None;
                 held.stop();
                 for worker in workers {
                     worker.join().map_err(|_| "core source panicked")?;
@@ -1099,8 +1123,10 @@ fn serve_source(
     specs: &[Vec<FileSpec>],
     streams: usize,
     slots: &Mutex<std::collections::HashSet<(usize, usize)>>,
+    io_timeout: Duration,
+    idle_timeout: Duration,
 ) -> Result<(), Failure> {
-    configure(&socket, IO_TIMEOUT)?;
+    configure(&socket, io_timeout)?;
     let mut bytes = [0; 8];
     socket.read_exact(&mut bytes)?;
     let rank = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
@@ -1113,7 +1139,7 @@ fn serve_source(
         return Err("invalid or duplicate core source channel".into());
     }
     // Receivers hash and publish each file before reusing channels for the next request.
-    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_read_timeout(Some(idle_timeout))?;
     loop {
         // EOF between requests is normal: a receiver closes its channels before the final barrier.
         if socket.peek(&mut [0])? == 0 {
@@ -1370,13 +1396,30 @@ mod tests {
             }];
             2
         ];
-        let source = Source::start(files, specs, 1).unwrap();
+        let io_timeout = Duration::from_millis(200);
+        let idle_timeout = Duration::from_secs(5);
+        let source = Source::start_with_timeouts(
+            files.clone(),
+            specs.clone(),
+            1,
+            io_timeout,
+            idle_timeout,
+        )
+        .unwrap();
         let mut socket = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
-        configure(&socket, IO_TIMEOUT).unwrap();
+        configure(&socket, idle_timeout).unwrap();
         socket.write_all(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         for request in 0..2 {
             if request == 1 {
-                thread::sleep(IO_TIMEOUT + Duration::from_secs(10));
+                // Once all expected channels connect, Source closes its listener so stray
+                // loopback probes are refused instead of aborting active transfers.
+                assert!(
+                    TcpStream::connect(("127.0.0.1", source.port)).is_err(),
+                    "listener must close once all expected channels are connected"
+                );
+                // Exceed io_timeout between file requests to verify serve_source switched to
+                // idle_timeout after the channel handshake.
+                thread::sleep(io_timeout + Duration::from_millis(250));
             }
             write(
                 &mut socket,
@@ -1393,6 +1436,16 @@ mod tests {
         }
         socket.shutdown(Shutdown::Both).unwrap();
         source.finish().unwrap();
+
+        // Confirm io_timeout still bounds an idle channel that never sends its handshake.
+        let handshake_source =
+            Source::start_with_timeouts(files, specs, 1, io_timeout, idle_timeout).unwrap();
+        let _stalled = TcpStream::connect(("127.0.0.1", handshake_source.port)).unwrap();
+        thread::sleep(io_timeout + Duration::from_millis(150));
+        assert!(
+            handshake_source.finish().is_err(),
+            "channel stalling before handshake must fail at io_timeout"
+        );
     }
 
     #[test]

@@ -42,6 +42,7 @@ The additional `flare` object reports prepared and selected serving metadata:
 | `sampling_defaults` | Prepared seed, temperature, filters, and penalties used for omitted request fields |
 | `thinking_token_budget` | Operator default reasoning-token cap for conversational requests; null when unset |
 | `sampling_ranges` | Inclusive `{min, max}` bounds for distribution parameters; null fixes a parameter at its prepared default; seed is request-controlled |
+| `core_parameters` | Ordered per-request FP32 parameters declared by the model core; each entry contains `name`, `default`, and an optional inclusive `range` with `min` and `max` |
 | `max_images_per_prompt` | Context-derived upper bound on image count; image sizes, framing, text, output, and HTTP body size further constrain admission; zero for text-only cores |
 | `max_image_tokens_per_prompt` | Context-derived upper bound on image tokens across the entire conversation; text, framing, and output also occupy context; zero for text-only cores |
 | `image_feature_window_tokens` | Prepared feature storage per active image request; chunked prefill reuses this storage across windows, so it does not limit total conversation image tokens |
@@ -454,7 +455,9 @@ DeepSeek reasoning and both DSML tool syntaxes use the pinned official
 `deepseek-recipe` state machine. Helios adapts its actions into the same neutral
 events, validates nonempty tool names and JSON objects with nonempty, unique
 argument names, and publishes each call when its arguments complete. A parameter
-marked `string="false"` keeps its JSON type if its text decodes as one value
+tag that closes before its string attribute is discarded, so the following
+well-formed parameter is parsed normally. A parameter marked `string="false"`
+keeps its JSON type if its text decodes as one value
 inside the argument object. If decoding fails, Helios retains the original
 text as a JSON string. This includes valid JSON exceeding 126 levels of array
 or object nesting within the parameter. The combined size of the UTF-8 tool
@@ -745,6 +748,24 @@ request-controlled and uses its prepared default when omitted. Sampling defaults
 and ranges come from the model author's recommendations declared in the recipe,
 except for DeepSeek V4.1's repetition-penalty range based on measured use.
 
+Every generation protocol accepts an optional top-level `core_parameters` JSON
+object whose keys name FP32 parameters declared by the loaded model core
+(and advertised under `flare.core_parameters` in `/v1/models`). Omitting
+`core_parameters` or setting it to `null` uses prepared defaults for all
+declared parameters. Non-object values, empty or undeclared names, booleans,
+non-numeric values, non-finite numbers, values whose magnitude exceeds
+`f32::MAX`, and nonzero values that underflow to FP32 zero return HTTP 400.
+
+An omitted declared parameter uses its prepared default. A declaration with an
+inclusive `range` clamps finite FP32 request values to `[min, max]`; a
+declaration without a range accepts any finite FP32 value. Resolution
+canonicalizes `-0.0` to `+0.0`. Declared core parameters are bound
+independently of the six-column sampling layout. Prefix-cache identity hashes
+every declared effective parameter in declaration order (length-prefixed name
+and canonical FP32 bits) into the prefix root, so requests with different
+resolved values cannot share checkpoints. For cores without declared core
+parameters, the prefix root hashes only the domain tag and core identity.
+
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values
 across each card's task or mode presets, including intermediate values and
@@ -793,17 +814,24 @@ constraint. Violations return HTTP 400.
 Responses, and Messages. It caps generated reasoning tokens from the start of
 this request's output. At the cap, if reasoning is unambiguously open, output
 capacity remains, and any grammar allows it, Flare emits the prepared reasoning
-close token and continues with the remaining output limit. The forced close
-counts as a generated token within that limit; forced tokens are omitted from
-logprobs. No transition text is inserted.
+close token and continues with the remaining output limit. For all reasoning
+formats, any incomplete multi-byte UTF-8 tail tokens at a forced cut boundary are
+trimmed from the re-prefilled continuation context before the close token is
+appended. For TMLv0 content-header reasoning (`ContentHeaders`), when no tools or
+grammar are active and output capacity remains beyond the frame opener, Flare also
+emits the silent `<|message_model|><|content_text|>` control tokens after
+`<|end_message|>` so continuation enters a text frame directly; when tools or a
+grammar are active, only `<|end_message|>` is emitted. Forced close tokens count
+as generated tokens within the output limit and are omitted from logprobs. No
+transition text is inserted.
 If reasoning closed earlier, a tool opener is still undecided, or the grammar
 disallows the close, generation continues without an injected token.
 EOS, user stops, and errors terminate normally without continuation.
 
 The budget requires prepared reasoning syntax with a single-token close delimiter
-when output starts in reasoning. Unsupported formats and raw Completions
-return HTTP 400 naming `thinking_token_budget`. When output starts in content,
-the budget is accepted without a cut.
+when output starts in reasoning or a content-header frame. Unsupported formats and
+raw Completions return HTTP 400 naming `thinking_token_budget`. When output starts
+in content, the budget is accepted without a cut.
 
 `[server] thinking_token_budget = N` sets a default for Chat Completions, Responses,
 and Messages requests that omit a budget, including when the request field is null.

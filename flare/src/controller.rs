@@ -10,9 +10,11 @@ use crate::{
     application::{
         AuthorizedModel, ModelStore, Source, TrustAcceptance, TrustOptions, TrustReview,
     },
+    hub::{HubOrigin, HubRevision, HubRevisionKey, InstalledHubCore, RevisionClient, update_notice},
     settings::{Settings, RuntimeIdentity},
 };
 pub use crate::settings::RuntimeSettings;
+pub use crate::hub::ModelUpdateNotice;
 use flare_helios::{
     core::{cache::Entry, progress::{AcquisitionPhase, AcquisitionProgress}},
     runtime_core::NativeModel,
@@ -30,7 +32,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[repr(u32)]
@@ -50,12 +52,15 @@ pub enum SessionState {
 #[derive(Clone, Debug)]
 pub enum Command {
     InspectModel(String),
+    DeleteModel { id: String, directory: PathBuf, clear_default: bool },
     RemoveReference(String),
     LocateReference { id: String, path: PathBuf },
     Refresh,
     Discover(String),
     OpenModel(PathBuf),
     Download(String),
+    CheckModelUpdate(String),
+    UpdateModel { id: String, commit: String },
     ClearFailedDownloads,
     Activate(String),
     Stop,
@@ -101,6 +106,18 @@ pub struct ModelView {
     pub logical_bytes: Option<u64>,
     pub flags: u32,
     pub metadata: ModelMetadata,
+    pub update: Option<ModelUpdateNotice>,
+    pub installed_updated_at: String,
+}
+
+const MODEL_SELECTED: u32 = 64;
+const MODEL_PREVIOUS: u32 = 128;
+const MODEL_HOME: u32 = 256;
+
+#[derive(Clone, Debug)]
+pub struct ModelUpdateCheck {
+    pub operation_id: u64,
+    pub update: Option<ModelUpdateNotice>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct DownloadView {
@@ -167,6 +184,7 @@ pub struct PublisherKeyView {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub model_update_check: Option<ModelUpdateCheck>,
     pub runtime_settings: RuntimeSettings,
     pub runtime_settings_pending_reload: bool,
     pub has_api_key: bool,
@@ -252,11 +270,22 @@ struct Persistent {
 struct SavedDownload {
     #[serde(default)]
     installed_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update: Option<SavedUpdate>,
     id: u64,
     source: String,
     directory: PathBuf,
     state: u32,
     error: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedUpdate {
+    model: String,
+    revision: String,
+    filename: Option<String>,
+    sizes: Vec<u32>,
+    commit: String,
 }
 impl Persistent {
     fn load(path: &Path) -> Result<Self, String> {
@@ -1170,6 +1199,28 @@ struct Worker {
     download_sender: Option<mpsc::SyncSender<DownloadJob>>,
     download_done: mpsc::Receiver<DownloadEvent>,
     download_thread: Option<JoinHandle<()>>,
+    hub_cores: HashMap<String, InstalledHubCore>,
+    hub_revisions: HashMap<HubRevisionKey, (Instant, Arc<HubRevision>)>,
+    update_scan: Option<UpdateScan>,
+    update_scan_requested: bool,
+}
+
+struct UpdateScan {
+    worker: JoinHandle<()>,
+    revisions: mpsc::Receiver<(HubRevisionKey, Instant, HubRevision)>,
+}
+
+impl InstalledHubCore {
+    fn new(entry: &crate::application::LibraryEntry, origin: HubOrigin) -> Self {
+        Self {
+            model: entry.model_key.clone(),
+            origin,
+            ready_sizes: ready_deployments(entry)
+                .filter_map(|deployment| deployment["tensor_parallel"].as_u64())
+                .filter_map(|size| u32::try_from(size).ok())
+                .collect(),
+        }
+    }
 }
 
 impl Worker {
@@ -1197,9 +1248,15 @@ impl Worker {
                                 return Err("Acquisition cancelled".into());
                             }
                             let mut options = job.settings.hub.clone();
-                            let (_, revision) = crate::hub::repository(&job.saved.source)
-                                .map_err(|e| e.to_string())?;
-                            if options.revision.is_none() && revision.is_none() {
+                            if let Some(update) = &job.saved.update {
+                                options.core_cache = Some(job.saved.directory.clone());
+                                options.revision = Some(update.revision.clone());
+                                options.filename = update.filename.clone();
+                                options.tensor_parallel = update.sizes.clone();
+                            } else if options.revision.is_none()
+                                && crate::hub::repository(&job.saved.source)
+                                    .map_err(|e| e.to_string())?.1.is_none()
+                            {
                                 options.revision = Some(
                                     crate::hardware::detect(1)
                                         .map_err(|e| e.to_string())?
@@ -1220,6 +1277,18 @@ impl Worker {
                                     .clone(),
                             );
                             let acquire = |profiles: &[_]| {
+                                if let Some(update) = &job.saved.update {
+                                    return crate::hub::acquire_update(
+                                        &job.saved.source,
+                                        &options,
+                                        &job.settings.publisher_keys,
+                                        job.settings.trust_store.as_deref(),
+                                        profiles,
+                                        &update.model,
+                                        &update.commit,
+                                        job.progress.clone(),
+                                    );
+                                }
                                 store.acquire(
                                     &job.saved.source,
                                     &options,
@@ -1290,6 +1359,10 @@ impl Worker {
             download_sender,
             download_done,
             download_thread,
+            hub_cores: HashMap::new(),
+            hub_revisions: HashMap::new(),
+            update_scan: None,
+            update_scan_requested: false,
         }
     }
     fn state(&self, state: SessionState, detail: impl Into<String>) {
@@ -1312,6 +1385,7 @@ impl Worker {
     fn run(&mut self, receiver: mpsc::Receiver<Envelope>) {
         while !self.shared.closing.load(Ordering::Acquire) {
             self.collect_downloads();
+            self.collect_update_checks();
             if self
                 .pending_key
                 .as_ref()
@@ -1421,8 +1495,14 @@ impl Worker {
                 });
                 Ok(())
             }
-            Command::Refresh => self.refresh(),
+            Command::Refresh => {
+                self.update_scan_requested = true;
+                self.refresh()
+            }
             Command::InspectModel(target) => self.inspect_model(id, &target),
+            Command::DeleteModel { id, directory, clear_default } => {
+                self.delete_model(&id, &directory, clear_default)
+            }
             Command::RemoveReference(target) => self.remove_reference(&target),
             Command::LocateReference { id, path } => self.locate_reference(&id, path),
             Command::Discover(query) => {
@@ -1504,8 +1584,13 @@ impl Worker {
                 self.begin_review(id, model, name, source)
             }
             Command::Download(source) => {
-                self.queue_download(id, source, self.settings.model_directory.clone())
+                self.queue_download(id, source, self.settings.model_directory.clone(), None)
             }
+            Command::CheckModelUpdate(model) => {
+                self.check_model_update(id, &model);
+                Ok(())
+            }
+            Command::UpdateModel { id: model, commit } => self.queue_update(id, &model, &commit),
             Command::ClearFailedDownloads => self.clear_failed_downloads(),
             Command::ImportPublisherKey {
                 decision,
@@ -1540,7 +1625,7 @@ impl Worker {
                 if !matches!(saved.state, FAILED | CANCELLED | PAUSED) {
                     return Err("Only interrupted acquisitions can resume".into());
                 }
-                self.queue_download(previous, saved.source, saved.directory)
+                self.queue_download(previous, saved.source, saved.directory, saved.update)
             }
             Command::Stop => {
                 self.clear_review();
@@ -1667,6 +1752,36 @@ fn local_model_name(entry: &crate::application::LibraryEntry) -> String {
     recommendations::local_name(name, &entry.hub_repositories)
 }
 
+fn version_order(version: &str) -> Option<(&str, (&str, u32))> {
+    flare_helios::core::naming::parse_version(version)
+        .map(|parsed| (parsed.build, parsed.order()))
+}
+
+fn home_versions(entries: &[crate::application::LibraryEntry]) -> HashMap<&str, &str> {
+    fn priority(entry: &crate::application::LibraryEntry) -> (bool, Option<(&str, u32)>, bool) {
+        (
+            entry.error.is_none(),
+            version_order(&entry.version).map(|(_, order)| order),
+            entry.selected,
+        )
+    }
+    let mut newest = HashMap::<&str, &crate::application::LibraryEntry>::new();
+    for entry in entries {
+        let current = newest.entry(&entry.model_key).or_insert(entry);
+        if priority(entry) > priority(current)
+            || (priority(entry) == priority(current) && entry.version > current.version)
+        {
+            *current = entry;
+        }
+    }
+    newest.into_iter().map(|(model, entry)| (model, entry.version.as_str())).collect()
+}
+
+fn ready_deployments(entry: &crate::application::LibraryEntry) -> impl Iterator<Item = &serde_json::Value> {
+    entry.metadata.as_ref().and_then(|metadata| metadata["deployments"].as_array())
+        .into_iter().flatten().filter(|deployment| deployment["ready"].as_bool() == Some(true))
+}
+
 fn local_model_metadata(entry: &crate::application::LibraryEntry) -> ModelMetadata {
     let mut result = ModelMetadata {
         author: entry.hub_repositories.first()
@@ -1676,22 +1791,19 @@ fn local_model_metadata(entry: &crate::application::LibraryEntry) -> ModelMetada
     };
     if let Some(metadata) = &entry.metadata {
         result.hardware = metadata["hardware_identity"].as_str().unwrap_or_default().to_ascii_uppercase();
-        if let Some(deployments) = metadata["deployments"].as_array() {
-            let ready: Vec<_> = deployments.iter()
-                .filter(|deployment| deployment["ready"].as_bool() == Some(true)).collect();
-            let single_gpu: Vec<_> = ready.iter().copied()
-                .filter(|deployment| deployment["tensor_parallel"].as_u64() == Some(1))
-                .collect();
-            let selected = match single_gpu.as_slice() {
-                [deployment] => Some(*deployment),
-                [] if ready.len() == 1 => ready.first().copied(),
-                _ => None,
-            };
-            if let Some(deployment) = selected {
-                result.context_tokens = deployment["max_sequence_tokens"].as_u64().filter(|value| *value > 0);
-                result.rank_count = deployment["tensor_parallel"].as_u64()
-                    .and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0);
-            }
+        let ready: Vec<_> = ready_deployments(entry).collect();
+        let single_gpu: Vec<_> = ready.iter().copied()
+            .filter(|deployment| deployment["tensor_parallel"].as_u64() == Some(1))
+            .collect();
+        let selected = match single_gpu.as_slice() {
+            [deployment] => Some(*deployment),
+            [] if ready.len() == 1 => ready.first().copied(),
+            _ => None,
+        };
+        if let Some(deployment) = selected {
+            result.context_tokens = deployment["max_sequence_tokens"].as_u64().filter(|value| *value > 0);
+            result.rank_count = deployment["tensor_parallel"].as_u64()
+                .and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0);
         }
     }
     result
@@ -1748,6 +1860,39 @@ fn catalog_with_library(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn cache_versions_order_numeric_collisions_within_each_build() {
+        let (build, first) = version_order("gb10-tp1-202611282212").unwrap();
+        let (second_build, second) = version_order("gb10-tp1-202611282212-2").unwrap();
+        let (tenth_build, tenth) = version_order("gb10-tp1-202611282212-10").unwrap();
+        assert_eq!((build, second_build, tenth_build), ("gb10-tp1", "gb10-tp1", "gb10-tp1"));
+        assert!(first < second && second < tenth);
+        assert!(tenth < version_order("gb10-tp1-202611282213").unwrap().1);
+        assert_ne!(build, version_order("gb10-tp1+tp2-202611282213").unwrap().0);
+        assert!(version_order("custom-core").is_none());
+    }
+
+    #[test]
+    fn home_uses_the_newest_readable_version_of_each_model() {
+        let entry = |model: &str, version: &str, selected, error: Option<String>| crate::application::LibraryEntry {
+            model: model.into(), model_key: model.into(), version: version.into(), selected, leased: false,
+            verification: crate::application::VerificationState::Unverified,
+            hub_repositories: Vec::new(), metadata: None, error,
+        };
+        let entries = [
+            entry("example", "gb10-tp1-202611282212-2", true, None),
+            entry("example", "gb202-tp1-202611282211", false, None),
+            entry("example", "gb10-tp1-202611282212-10", false, None),
+            entry("example", "gb10-tp1-202611292212", false, Some("unreadable".into())),
+            entry("another", "gb10-tp1-202611282210", true, None),
+        ];
+        let versions = home_versions(&entries);
+        assert_eq!(versions, HashMap::from([
+            ("example", "gb10-tp1-202611282212-10"),
+            ("another", "gb10-tp1-202611282210"),
+        ]));
+    }
 
     #[test]
     fn local_card_names_use_an_unambiguous_acquisition_repository() {
@@ -1949,6 +2094,7 @@ mod tests {
             external: vec![external.clone()],
             downloads: vec![SavedDownload {
                 installed_model: String::new(),
+                update: None,
                 id: 17,
                 source: "publisher/model@gb10".into(),
                 directory: directory.path().join("models"),
@@ -1983,6 +2129,7 @@ mod tests {
             extra: serde_json::from_value(serde_json::json!({"retained_preference": 7})).unwrap(),
             downloads: states.iter().enumerate().map(|(index, state)| SavedDownload {
                 installed_model: String::new(),
+                update: None,
                 id: index as u64 + 1,
                 source: format!("publisher/model-{index}@gb10"),
                 directory: data.clone(),
@@ -2046,6 +2193,7 @@ mod tests {
         let saved = Persistent {
             downloads: vec![SavedDownload {
                 installed_model: String::new(),
+                update: None,
                 id: 1,
                 source: "publisher/model@gb10".into(),
                 directory: directory.path().join("models"),
@@ -2119,6 +2267,7 @@ mod tests {
         Persistent {
             downloads: vec![SavedDownload {
                 id: 19,
+                update: None,
                 source: "example/model@revision".into(),
                 directory: directory.path().join("models"),
                 state: COMPLETE,
@@ -2276,20 +2425,51 @@ impl Worker {
         let store =
             ModelStore::open(self.settings.model_directory.clone()).map_err(|e| e.to_string())?;
         let entries = store.inventory().map_err(|e| e.to_string())?;
+        let home = home_versions(&entries);
+        let mut newest = HashMap::new();
+        for entry in entries.iter().filter(|entry| entry.error.is_none()) {
+            if let Some((build, order)) = version_order(&entry.version) {
+                let newest_order = newest.entry((entry.model_key.as_str(), build)).or_insert(order);
+                *newest_order = (*newest_order).max(order);
+            }
+        }
         let mut models = Vec::new();
         let mut sources = HashMap::new();
+        let mut hub_cores = HashMap::new();
         for entry in &entries {
             let id = format!("local:{}@{}", entry.model_key, entry.version);
             let source = Source::LocalModel {
                 model: entry.model_key.clone(),
                 version: Some(entry.version.clone()),
             };
-            let path = store
-                .resolve(&source)
-                .ok()
+            let resolved = store.resolve(&source).ok();
+            let path = resolved.as_ref()
                 .and_then(|r| r.path.canonicalize().ok())
                 .map(|path| path.display().to_string())
                 .unwrap_or_default();
+            if !path.is_empty() && !self.settings.hub.offline && !entry.hub_repositories.is_empty() {
+                if let Some(origin) = resolved.as_ref().and_then(|r| r.lease.as_ref())
+                    .and_then(|lease| store.hub_origin(lease).ok().flatten())
+                {
+                    hub_cores.insert(id.clone(), InstalledHubCore::new(entry, origin));
+                }
+            }
+            let previous = version_order(&entry.version).is_some_and(|(build, order)| {
+                newest.get(&(entry.model_key.as_str(), build)).is_some_and(|latest| order < *latest)
+            });
+            let mut flags = 1;
+            if entry.selected {
+                flags |= MODEL_SELECTED;
+            }
+            if previous {
+                flags |= MODEL_PREVIOUS;
+            }
+            if home.get(entry.model_key.as_str()) == Some(&entry.version.as_str()) {
+                flags |= MODEL_HOME;
+            }
+            if recommendations::is_recommended(&entry.hub_repositories) {
+                flags |= recommendations::RECOMMENDED;
+            }
             models.push(ModelView {
                 id: id.clone(),
                 name: local_model_name(entry),
@@ -2306,8 +2486,10 @@ impl Worker {
                     .metadata
                     .as_ref()
                     .and_then(|m| m["logical_bytes"].as_u64()),
-                flags: 1 | if recommendations::is_recommended(&entry.hub_repositories) { recommendations::RECOMMENDED } else { 0 },
+                flags,
                 metadata: local_model_metadata(entry),
+                update: None,
+                installed_updated_at: String::new(),
             });
             sources.insert(id, source);
         }
@@ -2350,6 +2532,15 @@ impl Worker {
         );
         models.extend(catalog);
         self.sources = sources;
+        self.update_scan_requested |= self.hub_cores != hub_cores;
+        self.hub_cores = hub_cores;
+        self.hub_revisions.retain(|(repository, revision), _| {
+            self.hub_cores.values().map(|core| &core.origin).any(|origin| {
+                &origin.repository == repository
+                    && (&origin.revision == revision || origin.commit.eq_ignore_ascii_case(revision))
+            })
+        });
+        self.attach_hub_metadata(&mut models);
         let visible_downloads: HashMap<_, _> = self.persistent.downloads.iter().map(|saved| {
             (saved.id, visible_download_model(saved, &self.settings.model_directory, &self.sources))
         }).collect();
@@ -2362,6 +2553,132 @@ impl Worker {
             }
         });
         Ok(())
+    }
+
+    fn attach_hub_metadata(&self, models: &mut [ModelView]) {
+        for model in models {
+            let Some(core) = self.hub_cores.get(&model.id) else { continue; };
+            let origin = &core.origin;
+            let head = self.hub_revisions.get(&(origin.repository.clone(), origin.revision.clone()))
+                .map(|(_, revision)| revision.as_ref());
+            model.update = head.filter(|_| origin.tracks_revision())
+                .and_then(|revision| update_notice(core, revision, self.hub_cores.values()));
+            model.installed_updated_at = self.hub_revisions
+                .get(&(origin.repository.clone(), origin.commit.to_ascii_lowercase()))
+                .and_then(|(_, revision)| revision.date_at(&origin.commit))
+                .or_else(|| head.and_then(|revision| revision.date_at(&origin.commit)))
+                .unwrap_or_default()
+                .into();
+        }
+    }
+
+    fn record_hub_revision(&mut self, key: HubRevisionKey, checked_at: Instant, revision: HubRevision) {
+        let revision = Arc::new(revision);
+        let commit_key = (key.0.clone(), revision.commit().to_ascii_lowercase());
+        if revision.updated_at.is_some() {
+            self.hub_revisions.insert(commit_key.clone(), (checked_at, Arc::clone(&revision)));
+        }
+        if key != commit_key && self.hub_revisions.get(&key)
+            .is_none_or(|(previous, _)| *previous <= checked_at)
+        {
+            self.hub_revisions.insert(key, (checked_at, revision));
+        }
+    }
+
+    fn collect_update_checks(&mut self) {
+        if let Some(scan) = &self.update_scan {
+            let finished = scan.worker.is_finished();
+            let mut changed = false;
+            let results: Vec<_> = scan.revisions.try_iter().collect();
+            for (key, checked_at, revision) in results {
+                if self.hub_cores.values().map(|core| &core.origin).any(|origin| {
+                    origin.repository == key.0
+                        && (origin.revision == key.1 || origin.commit.eq_ignore_ascii_case(&key.1))
+                }) {
+                    self.record_hub_revision(key, checked_at, revision);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.shared.update(|s| self.attach_hub_metadata(&mut s.view.models));
+            }
+            if finished {
+                let _ = self.update_scan.take().unwrap().worker.join();
+            }
+        }
+        if self.update_scan.is_some() || !std::mem::take(&mut self.update_scan_requested) {
+            return;
+        }
+        let origins = self.hub_cores.values().map(|core| &core.origin);
+        let branches: std::collections::BTreeSet<_> = origins.clone()
+            .filter(|origin| origin.tracks_revision())
+            .map(|origin| (origin.repository.clone(), origin.revision.clone()))
+            .collect();
+        let commits: std::collections::BTreeSet<_> = origins
+            .map(|origin| (origin.repository.clone(), origin.commit.to_ascii_lowercase()))
+            .filter(|key| !self.hub_revisions.contains_key(key))
+            .collect();
+        if branches.is_empty() && commits.is_empty() {
+            return;
+        }
+        let (sender, revisions) = mpsc::channel();
+        let shared = self.shared.clone();
+        let options = self.settings.hub.clone();
+        if let Ok(worker) = thread::Builder::new().name("flare-model-updates".into()).spawn(move || {
+            let Ok(client) = RevisionClient::new(&options) else { return; };
+            client.scan_revisions(branches, commits, || shared.closing.load(Ordering::Acquire),
+                |key, checked_at, revision| sender.send((key, checked_at, revision)).is_ok());
+        }) {
+            self.update_scan = Some(UpdateScan { worker, revisions });
+        }
+    }
+
+    fn check_model_update(&mut self, operation_id: u64, model: &str) {
+        let update = self.hub_cores.get(model).filter(|core| core.origin.tracks_revision()).and_then(|core| {
+            let origin = &core.origin;
+            let client = RevisionClient::new(&self.settings.hub).ok()?;
+            let checked_at = Instant::now();
+            let revision = client.revision(&origin.repository, &origin.revision).ok()?;
+            let notice = update_notice(core, &revision, self.hub_cores.values());
+            Some(((origin.repository.clone(), origin.revision.clone()), checked_at, revision, notice))
+        }).and_then(|(key, checked_at, revision, notice)| {
+            self.record_hub_revision(key, checked_at, revision);
+            notice
+        });
+        self.shared.update(|s| {
+            self.attach_hub_metadata(&mut s.view.models);
+            s.view.model_update_check = Some(ModelUpdateCheck { operation_id, update });
+        });
+    }
+
+    fn queue_update(&mut self, operation: u64, id: &str, commit: &str) -> Result<(), String> {
+        let core = self.hub_cores.get(id).filter(|core| core.origin.tracks_revision())
+            .ok_or("This core has no update source")?;
+        let origin = &core.origin;
+        let confirmed = self.hub_revisions
+            .get(&(origin.repository.clone(), origin.revision.clone()))
+            .is_some_and(|(_, remote)| {
+                remote.commit() == commit && update_notice(core, remote, self.hub_cores.values()).is_some()
+            });
+        if !confirmed {
+            return Err("The available update changed. Refresh the model list and try again.".into());
+        }
+        let Some(Source::LocalModel { model, .. }) = self.sources.get(id) else {
+            return Err("The core is no longer in the local library".into());
+        };
+        let update = SavedUpdate {
+            model: model.clone(),
+            revision: origin.revision.clone(),
+            filename: origin.filename.clone(),
+            sizes: origin.sizes.clone(),
+            commit: commit.into(),
+        };
+        self.queue_download(
+            operation,
+            origin.repository.clone(),
+            self.settings.model_directory.clone(),
+            Some(update),
+        )
     }
     fn clear_review(&mut self) {
         if let Some(pending) = self.pending.take() {
@@ -2672,12 +2989,19 @@ impl Worker {
         id: u64,
         source: String,
         directory: PathBuf,
+        update: Option<SavedUpdate>,
     ) -> Result<(), String> {
         crate::hub::repository(&source).map_err(|e| e.to_string())?;
         let sender = self
             .download_sender
             .as_ref()
             .ok_or("The acquisition worker is unavailable")?;
+        if update.is_some() && self.persistent.downloads.iter().any(|download| {
+            matches!(download.state, QUEUED | RUNNING) && download.directory == directory
+                && download.source == source && download.update == update
+        }) {
+            return Err("This update is already downloading".into());
+        }
         if self
             .persistent
             .downloads
@@ -2690,6 +3014,7 @@ impl Worker {
         }
         let saved = SavedDownload {
             installed_model: String::new(),
+            update,
             id,
             source: source.clone(),
             directory,
@@ -2917,6 +3242,9 @@ impl Worker {
             let _ = worker.join();
         }
         self.collect_downloads();
+        if let Some(scan) = self.update_scan.take() {
+            let _ = scan.worker.join();
+        }
         while !self.shared.preview.is_closed() {
             thread::sleep(Duration::from_millis(5));
         }
@@ -3019,6 +3347,26 @@ impl Worker {
             );
         };
         Ok(path.clone())
+    }
+    fn delete_model(&mut self, id: &str, directory: &Path, clear_default: bool) -> Result<(), String> {
+        if directory != self.settings.model_directory {
+            return Err("The library directory changed. Select the core again.".into());
+        }
+        let Some(Source::LocalModel { model, version: Some(version) }) = self.sources.get(id) else {
+            return Err("Select a managed core version from the library".into());
+        };
+        let store = ModelStore::open(self.settings.model_directory.clone())
+            .map_err(|error| error.to_string())?;
+        let removal = store.remove(model, version, clear_default).map_err(|error| error.to_string());
+        if removal.is_ok() {
+            self.shared.update(|state| {
+                if state.view.model_detail.as_ref().is_some_and(|detail| detail.id == id) {
+                    state.view.model_detail = None;
+                }
+            });
+        }
+        let refreshed = self.refresh();
+        removal.and(refreshed)
     }
     fn remove_reference(&mut self, id: &str) -> Result<(), String> {
         let path = self.external_reference(id)?;
@@ -3134,6 +3482,7 @@ mod download_root_tests {
         let id = "local:model-key@same-version";
         let saved = SavedDownload {
             installed_model: id.into(),
+            update: None,
             id: 7,
             source: "publisher/model".into(),
             directory: root_a.clone(),
@@ -3175,6 +3524,111 @@ mod download_root_workflow_tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[test]
+    fn deleting_a_previous_version_preserves_shared_data_and_the_selected_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _, publisher, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let directory = temp.path().join("library");
+        let root = Root::open(&directory).unwrap();
+        let metadata = reader::Metadata::open(&core).unwrap();
+        let selections = crate::cache_support::select_deployments(
+            &metadata, std::slice::from_ref(&publisher), &[1],
+        ).unwrap();
+        let source = || CoreSource::open(&core, std::slice::from_ref(&publisher), selections[0])
+            .unwrap().union(std::slice::from_ref(&publisher), &selections).unwrap();
+        let model = flare_helios::core::cache::model_key("owner/offline").unwrap();
+        let older_version = "gb10-tp1-202611282212-2";
+        let newer_version = "gb10-tp1-202611282212-10";
+        let older = root.install_core_staged(source(), &model, older_version).unwrap();
+        let newer = root.install_core(source(), &model, newer_version).unwrap();
+        let older_id = format!("local:{model}@{older_version}");
+        let newer_id = format!("local:{model}@{newer_version}");
+        let blobs: Vec<_> = std::fs::read_dir(directory.join("blobs")).unwrap()
+            .map(|entry| entry.unwrap().path()).filter(|path| path.is_file()).collect();
+        assert!(!blobs.is_empty());
+        let config = temp.path().join("config.toml");
+        std::fs::write(&config, format!(
+            "[paths]\ncore_cache='{}'\n", directory.display().to_string().replace('\\', "/"),
+        )).unwrap();
+        let app = Controller::new(Some(config)).unwrap();
+        let initial = wait(&app, |view| view.models.iter().any(|item| item.id == older_id));
+        let old_view = initial.models.iter().find(|item| item.id == older_id).unwrap();
+        let new_view = initial.models.iter().find(|item| item.id == newer_id).unwrap();
+        assert_ne!(old_view.flags & MODEL_PREVIOUS, 0);
+        assert_eq!(new_view.flags & (MODEL_PREVIOUS | MODEL_SELECTED), MODEL_SELECTED);
+        let selected_directory = PathBuf::from(initial.model_directory);
+        app.submit(Command::DeleteModel {
+            id: older_id.clone(), directory: temp.path().join("another-library"), clear_default: false,
+        }).unwrap();
+        wait(&app, |view| view.error.contains("library directory changed"));
+        app.submit(Command::DeleteModel {
+            id: older_id.clone(), directory: selected_directory.clone(), clear_default: false,
+        }).unwrap();
+        wait(&app, |view| view.error.contains("leased"));
+        assert!(older.directory().is_dir());
+        drop(older);
+
+        app.submit(Command::DeleteModel {
+            id: older_id.clone(), directory: selected_directory, clear_default: false,
+        }).unwrap();
+        let after = wait(&app, |view| !view.models.iter().any(|item| item.id == older_id));
+        assert!(after.error.is_empty());
+        assert!(after.models.iter().any(|item| item.id == newer_id));
+        assert!(root.entry(&model, older_version).is_err());
+        assert_eq!(root.ref_entry(&model).unwrap().as_deref(), Some(newer_version));
+        root.collect().unwrap();
+        assert!(blobs.iter().all(|path| path.is_file()));
+        root.check_ready_installed(&newer, &source()).unwrap();
+        app.close();
+    }
+
+    #[test]
+    fn installed_hub_revision_clears_the_update_offer_on_retained_cores() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _, publisher, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let path = temp.path().join("library");
+        let root = Root::open(&path).unwrap();
+        let store = ModelStore::open(path).unwrap();
+        let model = "owner_2Foffline";
+        let repository = "publisher/prepared";
+        let metadata = reader::Metadata::open(&core).unwrap();
+        let envelope = *flare_helios::core::PayloadId::of(&metadata.envelope).as_bytes();
+        let selections = crate::cache_support::select_deployments(
+            &metadata, std::slice::from_ref(&publisher), &[1],
+        ).unwrap();
+        let install = |version: &str, revision: &str, commit: &str, filename: &str| {
+            let source = CoreSource::open(&core, std::slice::from_ref(&publisher), selections[0])
+                .unwrap().union(std::slice::from_ref(&publisher), &selections).unwrap();
+            let entry = root.install_core_staged(source, model, version).unwrap();
+            let selector = serde_json::json!(["huggingface", repository, revision, filename, [1]]);
+            root.publish_entry_source(&selector.to_string(), commit, &entry, envelope).unwrap();
+            let inventory = store.inventory().unwrap();
+            let row = inventory.iter().find(|row| row.version == version).unwrap();
+            assert!(row.error.is_none());
+            InstalledHubCore::new(row, store.hub_origin(&entry).unwrap().unwrap())
+        };
+        let old_commit = "a".repeat(40);
+        let new_commit = "b".repeat(40);
+        let older = install("older", "gb10", &old_commit, "model.safetensors");
+        let head: HubRevision = serde_json::from_value(serde_json::json!({
+            "sha": new_commit,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        })).unwrap();
+        let offered = update_notice(&older, &head, [&older].into_iter()).unwrap();
+        assert_eq!(offered.commit, new_commit);
+
+        let other_file = install("other-file", &new_commit, &new_commit, "other.safetensors");
+        assert!(update_notice(&older, &head, [&older, &other_file].into_iter()).is_some());
+        let newest = install("newest", &new_commit, &new_commit, "model.safetensors");
+        assert_eq!(newest.ready_sizes, [1]);
+        assert!(update_notice(&older, &head, [&older, &newest].into_iter()).is_none());
+
+        let mut incomplete = newest;
+        incomplete.ready_sizes.clear();
+        assert!(update_notice(&older, &head, [&older, &incomplete].into_iter()).is_some());
+    }
+
     #[test]
     fn library_switch_hides_a_completed_choice_on_id_collision_and_restores_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -3214,6 +3668,7 @@ mod download_root_workflow_tests {
         Persistent {
             downloads: vec![SavedDownload {
                 installed_model: selected.clone(),
+                update: None,
                 id: 17,
                 source: "publisher/model".into(),
                 directory: root_a.clone(),

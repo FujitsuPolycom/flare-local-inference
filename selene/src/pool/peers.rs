@@ -193,7 +193,10 @@ pub fn pool_peer(
         return Ok(None);
     };
     let records = receive()?;
-    let mut reader = Reader(&records[0]);
+    let first = records
+        .first()
+        .ok_or_else(|| invalid("empty pool rank rendezvous response"))?;
+    let mut reader = Reader(first);
     let token = reader.take(16)?;
     let address: SocketAddr = reader
         .text()?

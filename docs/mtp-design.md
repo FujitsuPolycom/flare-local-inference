@@ -431,15 +431,25 @@ finish. Ordinary decode uses the same two-frame completion contract.
 Copy-only grammar rounds clone tentative native grammar states and upload a
 mask for each copied prefix, including the target bonus position. Rust advances
 the committed grammar with only the accepted tokens. MTP proposals are generated
-on the device; grammar-constrained MTP requests use width one until the runtime
-can provide valid masks for those conditional prefixes. Host-evaluated custom
-stops also use width one. Graphs consume GPU-owned pending tokens; host
-acknowledgments govern publication and reuse of the resulting continuation.
-Prefix publication cannot include unacknowledged continuation tokens. One grammar mask reused across draft positions is invalid. Such rounds
-remain single in-flight until the native grammar state and uploaded masks are ready.
-Multi-token custom stops similarly require ordered matching across token and
-round boundaries, retaining candidate checkpoints until the selected stopping
-prefix is known.
+on the device; grammar-constrained MTP requests use width one because the
+runtime does not provide valid masks for those device-generated conditional
+prefixes. One grammar mask reused across draft positions is invalid.
+Grammar-constrained and copy-only rounds require a step-level feedback barrier
+across the executor window until the native grammar state and uploaded masks or
+copy proposals are ready.
+
+Host-evaluated custom stops (stop strings and stop token sequences) participate
+in multi-token speculative rounds and two-frame executor pipelining without a
+feedback barrier. On completion, the runtime inspects each accepted burst in
+token order, halts on the first matching stop sequence or stop string,
+suppresses trailing burst tokens, subtracts those skipped tokens from the
+completion's reported generated-token count, and cancels the request. Any
+already-queued second frame drains cleanly without emitting further output or
+publishing a terminal snapshot before releasing the slot's resources. Graphs
+consume GPU-owned pending tokens; host acknowledgments govern publication and
+reuse of the resulting continuation. Prefix publication cannot include
+unacknowledged continuation tokens.
+
 The tool/schema union grammar described in the
 [core design](core-design.md#integration-and-remaining-work) must use the same
 candidate-mask mechanism. Grammar acceptance tests require at least one accepted

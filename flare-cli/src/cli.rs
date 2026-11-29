@@ -146,6 +146,10 @@ pub struct CacheList {
     /// Print the listing as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// List the cache without checking Hugging Face for revision dates or updates.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +183,10 @@ pub struct CacheDownloads {
 
 #[derive(Debug, Args)]
 pub struct CacheGc {
+    /// Remove non-latest model versions per build before collecting unused storage.
+    #[arg(long)]
+    pub prune: bool,
+
     /// Print the cleanup results as JSON.
     #[arg(long)]
     pub json: bool,
@@ -199,7 +207,7 @@ pub struct CacheGc {
 
 #[derive(Debug, Args, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HubOptions {
-    /// Hub revision; uses the model origin when cached, otherwise detects ga102, gb10, gb202, gb206, or gb300.
+    /// Hub revision; uses the model origin when cached, otherwise detects the GPU's platform.
     #[arg(long, value_name = "REVISION", help_heading = "Download options")]
     pub revision: Option<String>,
 
@@ -2429,6 +2437,7 @@ mod cache_cli_tests {
             "/cache",
             "list",
             "--json",
+            "--offline",
         ]);
         assert_eq!(
             list.core_cache.as_deref(),
@@ -2438,6 +2447,7 @@ mod cache_cli_tests {
             CacheCommand::List(CacheList {
                 model: None,
                 json: true,
+                offline: true,
             }) => {}
             other => panic!("unexpected list command: {other:?}"),
         }
@@ -2493,6 +2503,7 @@ mod cache_cli_tests {
             "flare",
             "models",
             "gc",
+            "--prune",
             "--json",
             "--downloads",
             "--cache-dir",
@@ -2500,12 +2511,22 @@ mod cache_cli_tests {
         ]);
         match gc.command {
             CacheCommand::Gc(CacheGc {
+                prune: true,
                 json: true,
                 downloads: true,
                 cache_dir: Some(cache_dir),
             }) => assert_eq!(cache_dir, PathBuf::from("/downloads")),
             other => panic!("unexpected gc command: {other:?}"),
         }
+        assert!(matches!(
+            parse(&["flare", "models", "gc"]).command,
+            CacheCommand::Gc(CacheGc {
+                prune: false,
+                json: false,
+                downloads: false,
+                cache_dir: None,
+            })
+        ));
         assert!(
             Cli::try_parse_from(["flare", "models", "gc", "--cache-dir", "/downloads"]).is_err(),
             "download cache selection requires --downloads"

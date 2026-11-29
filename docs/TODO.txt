@@ -258,9 +258,7 @@
     selene/src/shared/identity.rs), "replaced atomically" for superseded
     sessions, the size check ordering relative to pinning, GENERATION_CHANGED
     as a claim reason, and the BUDGET refusal advancing a record to the next
-    tier. Publish the metrics port in
-    selene-manager/deploy/compose-network.yaml, which binds --metrics to the
-    container's loopback.
+    tier.
 
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 on four DGX Sparks:
     other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
@@ -352,3 +350,6 @@
     on SM103 GPUs alongside --row-shard-prefill. Close each target when
     tensor-parallel export with replicated attention weights and native flare
     run serving pass on that hardware and transport.
+
+[ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
+    in ignition/components/state.py row kernels.

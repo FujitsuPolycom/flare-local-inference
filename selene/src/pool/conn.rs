@@ -216,6 +216,7 @@ async fn shutdown(engine: &mut Engine, link: &Link) -> Result<()> {
     if engine.quiet() && !engine.quarantined() {
         Ok(())
     } else {
+        engine.quarantine();
         Err(Error::new(
             "the pool could not drain its transfers at close",
         ))
@@ -573,6 +574,7 @@ pub(crate) fn dial(
     let host = address
         .rsplit_once(':')
         .map_or(address, |(host, _)| host)
+        .trim_matches(['[', ']'])
         .to_string();
     Arc::new(net::Tcp {
         host,
@@ -834,10 +836,21 @@ async fn run_session(
     let mut closing = false;
     let mut close_started = None;
     let mut said_goodbye = false;
+    let mut pending_out = std::collections::VecDeque::new();
+    let mut stalled_since: Option<Instant> = None;
+    let mut next_tick = tokio::time::Instant::now() + BUSY_TICK;
     loop {
         let now = Instant::now();
-        if !flush(engine, &tx) {
-            break;
+        pending_out.extend(engine.take_out());
+        match drain_out(&mut pending_out, &tx) {
+            DrainOut::Closed => break,
+            DrainOut::Drained => stalled_since = None,
+            DrainOut::Full => {
+                let since = *stalled_since.get_or_insert(now);
+                if now.duration_since(since) > CLOSE_TIMEOUT {
+                    break;
+                }
+            }
         }
         if link.stop.load(Ordering::SeqCst) && !closing {
             closing = true;
@@ -848,17 +861,25 @@ async fn run_session(
         if close_started.is_some_and(|started| now.duration_since(started) > CLOSE_TIMEOUT) {
             break;
         }
-        if closing && engine.quiet() {
+        if closing && engine.quiet() && pending_out.is_empty() {
             engine.goodbye();
-            flush(engine, &tx);
+            pending_out.extend(engine.take_out());
+            let _ = drain_out(&mut pending_out, &tx);
             said_goodbye = true;
             break;
         }
-        if engine.pump(now) {
+        // Leave headroom in `tx` for control/fence traffic before pumping bulk resync chunks.
+        let can_flow = pending_out.is_empty() && tx.capacity() > 64;
+        if engine.pump_flow(now, can_flow) {
             tokio::task::yield_now().await;
             continue;
         }
         let tick = if engine.busy() { BUSY_TICK } else { IDLE_TICK };
+        let capped = tokio::time::Instant::now() + tick;
+        if next_tick > capped {
+            next_tick = capped;
+        }
+        let need_permit = !pending_out.is_empty() || tx.capacity() <= 64;
         tokio::select! {
             message = stream.message() => match message {
                 Ok(Some(message)) => {
@@ -873,13 +894,33 @@ async fn run_session(
                 }
                 Ok(None) | Err(_) => break,
             },
+            permit = tx.reserve(), if need_permit => {
+                let Ok(permit) = permit else {
+                    break;
+                };
+                if let Some(msg) = pending_out.pop_front() {
+                    permit.send(msg);
+                    stalled_since = None;
+                }
+            }
             _ = link.wake.notified() => {
                 let now = Instant::now();
                 for command in engine.shared.take_commands() {
                     engine.command(now, command);
                 }
             }
-            _ = tokio::time::sleep(tick) => engine.tick(Instant::now()),
+            _ = tokio::time::sleep_until(next_tick) => {
+                engine.tick(Instant::now());
+                let next = if engine.busy() { BUSY_TICK } else { IDLE_TICK };
+                next_tick = tokio::time::Instant::now() + next;
+            }
+        }
+    }
+    // Return any unsent queued messages to the engine so `session_lost` can preserve
+    // fence-class messages in `owed` for the next session.
+    for msg in pending_out {
+        if let Some(m) = msg.m {
+            engine.emit(m);
         }
     }
     drop(tx);
@@ -894,14 +935,31 @@ async fn run_session(
     engine.session_lost(Instant::now());
 }
 
-/// Send what the engine queued. `false` if the manager is not reading.
-fn flush(engine: &mut Engine, tx: &mpsc::Sender<wire::ClientMessage>) -> bool {
-    for message in engine.take_out() {
-        if tx.try_send(message).is_err() {
-            return false;
+enum DrainOut {
+    Drained,
+    Full,
+    Closed,
+}
+
+/// Send queued outbound frames without dropping the session on transient channel pressure.
+fn drain_out(
+    pending: &mut std::collections::VecDeque<wire::ClientMessage>,
+    tx: &mpsc::Sender<wire::ClientMessage>,
+) -> DrainOut {
+    while let Some(message) = pending.pop_front() {
+        match tx.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(message)) => {
+                pending.push_front(message);
+                return DrainOut::Full;
+            }
+            Err(mpsc::error::TrySendError::Closed(message)) => {
+                pending.push_front(message);
+                return DrainOut::Closed;
+            }
         }
     }
-    true
+    DrainOut::Drained
 }
 
 #[cfg(test)]

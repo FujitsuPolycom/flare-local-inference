@@ -12,7 +12,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = []
 
 [project.scripts]
-ignition = "ignition.__main__:main"
+ignition-core = "ignition.__main__:main"
 
 [project.optional-dependencies]
 test = ["pytest>=9,<10", "tiktoken>=0.12,<1"]

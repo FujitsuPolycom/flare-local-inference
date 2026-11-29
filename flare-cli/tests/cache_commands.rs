@@ -34,9 +34,25 @@ struct Fixture {
 
 /// Publish one deployment core and install it as one cache entry.
 fn install(scratch: &Path, core_id: u8, payload: &[u8], entry_suffix: &str) -> Fixture {
-    let source = scratch.join(format!("source-{entry_suffix}"));
+    install_named(
+        scratch,
+        core_id,
+        payload,
+        &format!("version-{entry_suffix}"),
+        true,
+    )
+}
+
+fn install_named(
+    scratch: &Path,
+    core_id: u8,
+    payload: &[u8],
+    version: &str,
+    select: bool,
+) -> Fixture {
+    let source = scratch.join(format!("source-{version}"));
     std::fs::create_dir_all(&source).unwrap();
-    let raw = scratch.join(format!("weights-{entry_suffix}.bin"));
+    let raw = scratch.join(format!("weights-{version}.bin"));
     std::fs::write(&raw, payload).unwrap();
     let graph = scratch.join("graph.bin");
     std::fs::write(&graph, b"graph-bytes").unwrap();
@@ -164,11 +180,14 @@ fn install(scratch: &Path, core_id: u8, payload: &[u8], entry_suffix: &str) -> F
     )
     .unwrap();
     let model = cache::model_key("namespaced/model").unwrap();
-    let entry = format!("version-{entry_suffix}");
     let store = cache::Root::open(&cache).unwrap();
     let source = cache::CoreSource::new(metadata, verified).unwrap();
-    let entry = store.install_core(source, &model, &entry).unwrap();
-    store.publish_entry(&entry).unwrap();
+    let entry = if select {
+        store.install_core(source, &model, version).unwrap()
+    } else {
+        store.install_core_staged(source, &model, version).unwrap()
+    };
+    drop(entry);
     Fixture {
         _scratch: tempfile::tempdir().unwrap(),
         cache,
@@ -477,4 +496,286 @@ fn inspect_aliases_accept_versions_and_core_paths() {
     for document in &documents[1..] {
         assert_eq!(document, &documents[0]);
     }
+}
+
+#[test]
+fn gc_prune_removes_non_latest_versions_per_build_and_collects_their_objects() {
+    let scratch = tempfile::tempdir().unwrap();
+    let shared = b"shared payload bytes across latest builds";
+    let old_tp1_a = b"old tp1 unique payload a";
+    let old_tp1_b = b"old tp1 unique payload b";
+    let old_tp4 = b"old tp4 unique payload";
+    let custom = b"custom pinned payload";
+
+    let first = install_named(
+        scratch.path(),
+        1,
+        old_tp1_a,
+        "gb202-tp1-202611281000",
+        false,
+    );
+    install_named(
+        scratch.path(),
+        2,
+        old_tp1_b,
+        "gb202-tp1-202611281000-2",
+        false,
+    );
+    install_named(
+        scratch.path(),
+        3,
+        shared,
+        "gb202-tp1-202611281000-10",
+        true,
+    );
+    install_named(
+        scratch.path(),
+        4,
+        old_tp4,
+        "gb202-tp4-202611271000",
+        false,
+    );
+    install_named(
+        scratch.path(),
+        5,
+        shared,
+        "gb202-tp4-202611280900",
+        false,
+    );
+    install_named(scratch.path(), 6, custom, "custom-pin", false);
+
+    let cache_path = first.cache.to_str().unwrap();
+
+    // Without --prune, gc leaves published entries intact and omits the pruned section.
+    let ordinary = flare(&["models", "gc", "--json", "--core-cache", cache_path]);
+    assert!(
+        ordinary.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&ordinary.stderr)
+    );
+    let ordinary_report: serde_json::Value = serde_json::from_slice(&ordinary.stdout).unwrap();
+    assert!(ordinary_report.get("pruned").is_none(), "{ordinary_report}");
+    assert_eq!(ordinary_report["payload_objects"], 0, "{ordinary_report}");
+
+    let pruned = flare(&[
+        "models",
+        "gc",
+        "--prune",
+        "--json",
+        "--core-cache",
+        cache_path,
+    ]);
+    assert!(
+        pruned.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&pruned.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&pruned.stdout).unwrap();
+    let removed: Vec<&str> = report["pruned"]["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            assert_eq!(item["model"], "namespaced/model");
+            assert_eq!(item["model_key"], first.model);
+            item["version"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        vec![
+            "gb202-tp1-202611281000",
+            "gb202-tp1-202611281000-2",
+            "gb202-tp4-202611271000",
+        ]
+    );
+    assert!(report["pruned"]["preserved_default"].as_array().unwrap().is_empty());
+    assert!(report["pruned"]["preserved_leased"].as_array().unwrap().is_empty());
+    let unrecognized: Vec<&str> = report["pruned"]["preserved_unrecognized"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(unrecognized, vec!["custom-pin"]);
+    // Unique payloads from the three pruned versions are reclaimed in the same gc pass.
+    assert!(
+        report["payload_objects"].as_u64().unwrap() >= 3,
+        "expected unshared payloads of pruned entries to be collected: {report}"
+    );
+
+    let store = cache::Root::open(&first.cache).unwrap();
+    assert!(store.payload(PayloadId::of(old_tp1_a)).unwrap().is_none());
+    assert!(store.payload(PayloadId::of(old_tp1_b)).unwrap().is_none());
+    assert!(store.payload(PayloadId::of(old_tp4)).unwrap().is_none());
+    assert!(store.payload(PayloadId::of(shared)).unwrap().is_some());
+    assert!(store.payload(PayloadId::of(custom)).unwrap().is_some());
+
+    let listing = flare(&["models", "list", "--json", "--core-cache", cache_path]);
+    assert!(listing.status.success());
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    let kept: Vec<&str> = listing["models"][0]["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|version| version["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kept,
+        vec![
+            "custom-pin",
+            "gb202-tp1-202611281000-10",
+            "gb202-tp4-202611280900",
+        ]
+    );
+    assert_eq!(listing["models"][0]["default"], "gb202-tp1-202611281000-10");
+}
+
+#[test]
+fn gc_prune_preserves_selected_default_and_leased_versions_and_reports_them() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oldest = b"oldest removable payload";
+    let pinned_default = b"pinned default payload";
+    let leased_payload = b"leased version payload";
+    let newest = b"newest version payload";
+
+    let first = install_named(
+        scratch.path(),
+        1,
+        oldest,
+        "gb202-tp1-202611270900",
+        false,
+    );
+    install_named(
+        scratch.path(),
+        2,
+        pinned_default,
+        "gb202-tp1-202611281000",
+        true,
+    );
+    install_named(
+        scratch.path(),
+        3,
+        leased_payload,
+        "gb202-tp1-202611281000-2",
+        false,
+    );
+    install_named(
+        scratch.path(),
+        4,
+        newest,
+        "gb202-tp1-202611281000-10",
+        false,
+    );
+
+    let cache_path = first.cache.to_str().unwrap();
+    let store = cache::Root::open(&first.cache).unwrap();
+    let lease = store
+        .entry(&first.model, "gb202-tp1-202611281000-2")
+        .unwrap();
+
+    let output = flare(&[
+        "models",
+        "gc",
+        "--prune",
+        "--json",
+        "--core-cache",
+        cache_path,
+    ]);
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["pruned"]["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["version"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["gb202-tp1-202611270900"]
+    );
+    assert_eq!(
+        report["pruned"]["preserved_default"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["version"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["gb202-tp1-202611281000"]
+    );
+    assert_eq!(
+        report["pruned"]["preserved_leased"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["version"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["gb202-tp1-202611281000-2"]
+    );
+    assert_eq!(
+        store.ref_entry(&first.model).unwrap().as_deref(),
+        Some("gb202-tp1-202611281000")
+    );
+
+    // Human-readable output reports preserved defaults and leased entries without failing.
+    let plain = flare(&[
+        "models",
+        "gc",
+        "--prune",
+        "--plain",
+        "--core-cache",
+        cache_path,
+    ]);
+    assert!(
+        plain.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let text = String::from_utf8_lossy(&plain.stdout);
+    assert!(text.contains("Pruned model versions"), "{text}");
+    assert!(text.contains("Preserved defaults"), "{text}");
+    assert!(
+        text.contains("namespaced/model@gb202-tp1-202611281000"),
+        "{text}"
+    );
+    assert!(text.contains("Preserved in use"), "{text}");
+    assert!(
+        text.contains("namespaced/model@gb202-tp1-202611281000-2"),
+        "{text}"
+    );
+    assert!(text.contains("Nothing to reclaim."), "{text}");
+
+    // Once the lease drops, a second --prune removes the previously leased version and frees its payload.
+    drop(lease);
+    let after = flare(&[
+        "models",
+        "gc",
+        "--prune",
+        "--json",
+        "--core-cache",
+        cache_path,
+    ]);
+    assert!(
+        after.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    let after_report: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(
+        after_report["pruned"]["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["version"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["gb202-tp1-202611281000-2"]
+    );
+    assert!(after_report["pruned"]["preserved_leased"].as_array().unwrap().is_empty());
+    assert!(after_report["payload_objects"].as_u64().unwrap() >= 1);
+    assert!(store.payload(PayloadId::of(leased_payload)).unwrap().is_none());
+    assert!(store.payload(PayloadId::of(pinned_default)).unwrap().is_some());
+    assert!(store.payload(PayloadId::of(newest)).unwrap().is_some());
 }

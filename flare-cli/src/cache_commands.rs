@@ -171,20 +171,25 @@ fn list_entries(
             .collect(),
     };
     let mut documents = Vec::new();
+    let mut hub_cores = Vec::new();
+    let mut hub_rows = Vec::new();
     for (model, identity) in models {
         let default = root.ref_entry(&model)?;
         let versions = root.versions(&model)?;
         let mut entries = Vec::new();
         for version in versions {
             let selected = default.as_deref() == Some(version.as_str());
-            let report = (|| -> Result<(bool, flare_helios::core::cache::EntrySummary, Usage), Box<dyn std::error::Error>> {
+            let report = (|| -> Result<_, Box<dyn std::error::Error>> {
                 let leased = root.is_leased(&model, &version)?;
                 let entry = root.entry(&model, &version)?;
                 let summary = root.summarize_entry(&entry)?;
                 let usage = usage(entry.directory())?;
-                Ok((leased, summary, usage))
+                let ready_sizes = summary.deployments.iter().filter(|deployment| deployment.ready)
+                    .map(|deployment| deployment.tensor_parallel).collect();
+                let hub_core = flare::hub::InstalledHubCore::read(root, &entry, ready_sizes).ok().flatten();
+                Ok((leased, summary, usage, hub_core))
             })();
-            let (leased, summary, usage) = match report {
+            let (leased, summary, usage, hub_core) = match report {
                 Ok(values) => values,
                 Err(error) => {
                     // One unreadable entry must not hide the rest of the cache.
@@ -220,6 +225,10 @@ fn list_entries(
             } else {
                 (physical, None)
             };
+            if let Some(hub_core) = hub_core {
+                hub_rows.push((documents.len(), entries.len()));
+                hub_cores.push(hub_core);
+            }
             entries.push(serde_json::json!({
                 "model": identity,
                 "model_key": model,
@@ -258,6 +267,15 @@ fn list_entries(
             "default": default,
             "versions": entries,
         }));
+    }
+    let options = flare::options::HubOptions { offline: list.offline, ..Default::default() };
+    for ((model, version), report) in hub_rows.into_iter().zip(flare::hub::check_core_updates(&options, &hub_cores)) {
+        let row = &mut documents[model]["versions"][version];
+        row["installed_updated_at"] = serde_json::json!(report.installed_updated_at);
+        row["update_available"] = serde_json::json!(report.update_available);
+        row["update_commit"] = serde_json::json!(report.update.as_ref().map(|update| &update.commit));
+        row["update_updated_at"] = serde_json::json!(report.update.as_ref()
+            .map(|update| update.updated_at.as_str()).filter(|date| !date.is_empty()));
     }
     let document = serde_json::json!({
         "cache": root.path().display().to_string(),
@@ -335,6 +353,22 @@ fn render_list(document: &Value, mut output: Canvas) -> String {
                 output.row("Error", &text(error));
                 output.note("");
                 continue;
+            }
+            if let Some(installed) = entry.get("installed_updated_at") {
+                let date = |value: &Value| {
+                    if value.is_null() { "unavailable".into() } else { text(value) }
+                };
+                output.row("Last updated", &date(installed));
+                let available = entry["update_available"].as_bool();
+                let availability = match available {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unavailable",
+                };
+                output.row("Update available", availability);
+                if available == Some(true) {
+                    output.row("Update date", &date(&entry["update_updated_at"]));
+                }
             }
             output.row(
                 "Format",
@@ -446,7 +480,66 @@ fn remove_entry(
     Ok(())
 }
 
+fn pruned_entry_json(entry: &cache::PrunedVersion) -> Value {
+    let identity = cache::model_identity(&entry.model_key)
+        .unwrap_or_else(|_| entry.model_key.clone());
+    serde_json::json!({
+        "model": identity,
+        "model_key": entry.model_key,
+        "version": entry.version,
+    })
+}
+
+fn pruned_entry_label(entry: &cache::PrunedVersion) -> String {
+    let identity = cache::model_identity(&entry.model_key)
+        .unwrap_or_else(|_| entry.model_key.clone());
+    text(&Value::String(format!("{identity}@{}", entry.version)))
+}
+
+fn render_pruned(pruned: &cache::Pruned, output: &mut Canvas) {
+    output.heading("Pruned model versions");
+    output.row(
+        "Removed versions",
+        &thousands(pruned.removed.len() as u64),
+    );
+    for entry in &pruned.removed {
+        output.row("Removed", &pruned_entry_label(entry));
+    }
+    if !pruned.preserved_default.is_empty() {
+        output.row(
+            "Preserved defaults",
+            &thousands(pruned.preserved_default.len() as u64),
+        );
+        for entry in &pruned.preserved_default {
+            output.row("Default", &pruned_entry_label(entry));
+        }
+    }
+    if !pruned.preserved_leased.is_empty() {
+        output.row(
+            "Preserved in use",
+            &thousands(pruned.preserved_leased.len() as u64),
+        );
+        for entry in &pruned.preserved_leased {
+            output.row("In use", &pruned_entry_label(entry));
+        }
+    }
+    if !pruned.preserved_unrecognized.is_empty() {
+        output.row(
+            "Preserved unrecognized",
+            &thousands(pruned.preserved_unrecognized.len() as u64),
+        );
+        for entry in &pruned.preserved_unrecognized {
+            output.row("Unrecognized", &pruned_entry_label(entry));
+        }
+    }
+}
+
 fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let pruned = if gc.prune {
+        Some(root.prune_versions()?)
+    } else {
+        None
+    };
     let collected = root.collect()?;
     let parent = gc.cache_dir.as_deref().unwrap_or(root.path());
     let reclaimed = if gc.downloads {
@@ -461,12 +554,23 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
             "legacy_containers": collected.legacy,
             "preserved_transport_trees": collected.preserved_transport,
         });
+        if let Some(pruned) = &pruned {
+            document["pruned"] = serde_json::json!({
+                "removed": pruned.removed.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+                "preserved_default": pruned.preserved_default.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+                "preserved_leased": pruned.preserved_leased.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+                "preserved_unrecognized": pruned.preserved_unrecognized.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+            });
+        }
         if let Some(reclaimed) = &reclaimed {
             document["downloads"] = serde_json::to_value(reclaimed)?;
         }
         println!("{document}");
     } else {
         let mut output = Canvas::terminal(plain);
+        if let Some(pruned) = &pruned {
+            render_pruned(pruned, &mut output);
+        }
         output.heading("Unused model storage freed");
         output.row(
             "Temporary directories",
@@ -494,6 +598,7 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
         if collected.staging == 0
             && collected.objects == 0
             && collected.legacy == 0
+            && pruned.as_ref().is_none_or(|pruned| pruned.removed.is_empty())
             && reclaimed.as_ref().is_none_or(|reclaimed| {
                 reclaimed.complete_files == 0
                     && reclaimed.partial_files == 0

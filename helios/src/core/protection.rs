@@ -24,8 +24,10 @@ use crate::Result;
 use crate::runtime_core::Publisher;
 use prost::Message;
 use ring::{digest, signature};
-use std::collections::BTreeSet;
-use std::io::{self, BufRead, Read, Write};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, Cursor, Read, Write};
+use std::sync::Arc;
 
 /// Compressed chunk size shared with executable resource records.
 pub const CHUNK: usize = schema::MAX_CHUNK;
@@ -304,9 +306,270 @@ pub(crate) fn publisher_authorized(publishers: &[Publisher], expected: &Publishe
     Ok(resolved == expected)
 }
 
+/// Pinned reader for SHA-256-referenced external metadata body tensors stored
+/// alongside `flare.manifest` in the primary core container.
+pub trait BodyStore: Send + Sync {
+    fn read_body(&self, sha256: &[u8; 32], stored_nbytes: u64) -> Result<Vec<u8>>;
+}
+
+/// In-memory `BodyStore`, used to self-verify freshly signed envelopes before
+/// writing the primary container and in unit tests.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryBodyStore {
+    bodies: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+impl MemoryBodyStore {
+    pub fn from_entries(entries: impl IntoIterator<Item = ([u8; 32], Vec<u8>)>) -> Self {
+        Self {
+            bodies: entries.into_iter().collect(),
+        }
+    }
+}
+
+impl BodyStore for MemoryBodyStore {
+    fn read_body(&self, sha256: &[u8; 32], stored_nbytes: u64) -> Result<Vec<u8>> {
+        if stored_nbytes == 0 || stored_nbytes > schema::MAX_BODY as u64 {
+            return Err(invalid("external metadata body length exceeds its limit"));
+        }
+        let bytes = self
+            .bodies
+            .get(sha256)
+            .ok_or_else(|| invalid("missing external metadata body tensor"))?;
+        if bytes.len() as u64 != stored_nbytes {
+            return Err(invalid(
+                "external metadata body tensor length differs from its declaration",
+            ));
+        }
+        Ok(bytes.clone())
+    }
+}
+
+/// Output of signing an envelope: the bounded `flare.manifest` bytes plus any
+/// external zstd-compressed metadata body tensors referenced by SHA-256.
+#[derive(Clone, Debug)]
+pub struct SignedEnvelope {
+    pub manifest: Vec<u8>,
+    /// Deduplicated, deterministically sorted `(sha256, zstd_frame_bytes)` records
+    /// written as `flare.body.<sha256>` tensors in the primary container.
+    pub external_bodies: Vec<([u8; 32], Vec<u8>)>,
+}
+
+impl SignedEnvelope {
+    /// Build an in-memory `BodyStore` when external body tensors are present.
+    pub fn body_store(&self) -> Option<Arc<dyn BodyStore>> {
+        if self.external_bodies.is_empty() {
+            None
+        } else {
+            Some(Arc::new(MemoryBodyStore::from_entries(
+                self.external_bodies.clone(),
+            )))
+        }
+    }
+}
+
+fn validate_external_body(
+    external: &wire::ExternalBody,
+    what: &str,
+) -> Result<([u8; 32], u64, u64)> {
+    let digest: [u8; 32] = external
+        .sha256
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid(format!("malformed external {what} digest")))?;
+    if external.stored_nbytes == 0
+        || external.stored_nbytes > schema::MAX_BODY as u64
+        || external.decoded_nbytes == 0
+        || external.decoded_nbytes > schema::MAX_BODY as u64
+    {
+        return Err(invalid(format!("invalid external {what} length")));
+    }
+    Ok((digest, external.stored_nbytes, external.decoded_nbytes))
+}
+
+fn declared_body_nbytes(
+    inline: &[u8],
+    external: Option<&wire::ExternalBody>,
+    what: &str,
+) -> Result<u64> {
+    match (!inline.is_empty(), external) {
+        (true, Some(_)) => Err(invalid(format!(
+            "malformed signed {what}: both inline and external bodies present"
+        ))),
+        (false, None) => Err(invalid(format!("malformed signed {what}: missing body"))),
+        (true, None) => {
+            if inline.len() > schema::MAX_BODY {
+                return Err(invalid(format!("malformed signed {what}")));
+            }
+            Ok(inline.len() as u64)
+        }
+        (false, Some(ext)) => {
+            let (_, _, decoded_nbytes) = validate_external_body(ext, what)?;
+            Ok(decoded_nbytes)
+        }
+    }
+}
+
+fn compress_external_body(raw: &[u8], what: &str) -> Result<(wire::ExternalBody, [u8; 32], Vec<u8>)> {
+    if raw.is_empty() || raw.len() > schema::MAX_BODY {
+        return Err(invalid(format!("invalid {what} length for external body")));
+    }
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), COMPRESSION_LEVEL)
+        .map_err(|error| invalid(format!("create {what} compressor: {error}")))?;
+    encoder
+        .window_log(WINDOW_LOG)
+        .map_err(|error| invalid(format!("set {what} compressor window: {error}")))?;
+    encoder
+        .set_pledged_src_size(Some(raw.len() as u64))
+        .map_err(|error| invalid(format!("set {what} decoded length: {error}")))?;
+    encoder
+        .include_checksum(true)
+        .map_err(|error| invalid(format!("enable {what} checksum: {error}")))?;
+    encoder
+        .include_contentsize(true)
+        .map_err(|error| invalid(format!("enable {what} content size: {error}")))?;
+    encoder
+        .write_all(raw)
+        .map_err(|error| invalid(format!("compress {what}: {error}")))?;
+    let stored = encoder
+        .finish()
+        .map_err(|error| invalid(format!("finish {what} compression: {error}")))?;
+    if stored.is_empty() || stored.len() > schema::MAX_BODY {
+        return Err(invalid(format!(
+            "compressed external {what} exceeds its limit"
+        )));
+    }
+    let digest = sha256(&stored);
+    let record = wire::ExternalBody {
+        sha256: digest.to_vec(),
+        stored_nbytes: stored.len() as u64,
+        decoded_nbytes: raw.len() as u64,
+    };
+    Ok((record, digest, stored))
+}
+
+fn decompress_external_body(
+    external: &wire::ExternalBody,
+    store: Option<&dyn BodyStore>,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let (expected, stored_nbytes, decoded_nbytes) = validate_external_body(external, what)?;
+    let store = store.ok_or_else(|| {
+        invalid(format!(
+            "external {what} requires its primary core container"
+        ))
+    })?;
+    let stored = store.read_body(&expected, stored_nbytes)?;
+    if stored.len() as u64 != stored_nbytes {
+        return Err(invalid(format!(
+            "external {what} stored length differs from its declaration"
+        )));
+    }
+    if sha256(&stored) != expected {
+        return Err(invalid(format!(
+            "external {what} compressed bytes differ from their SHA-256 digest"
+        )));
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(Cursor::new(stored.as_slice()))
+        .map_err(|error| invalid(format!("create external {what} decompressor: {error}")))?
+        .single_frame();
+    decoder
+        .window_log_max(WINDOW_LOG)
+        .map_err(|error| invalid(format!("set external {what} decoder window: {error}")))?;
+    let mut decoded = vec![0u8; decoded_nbytes as usize];
+    decoder
+        .read_exact(&mut decoded)
+        .map_err(|error| invalid(format!("decode external {what}: {error}")))?;
+    let mut extra = [0u8; 1];
+    if decoder
+        .read(&mut extra)
+        .map_err(|error| invalid(format!("finish external {what}: {error}")))?
+        != 0
+    {
+        return Err(invalid(format!(
+            "external {what} decoded length differs from its declaration"
+        )));
+    }
+    if decoder.finish().position() != stored.len() as u64 {
+        return Err(invalid(format!(
+            "compressed external {what} has trailing bytes"
+        )));
+    }
+    Ok(decoded)
+}
+
+fn resolve_body<'a>(
+    inline: &'a [u8],
+    external: Option<&wire::ExternalBody>,
+    store: Option<&dyn BodyStore>,
+    what: &str,
+) -> Result<Cow<'a, [u8]>> {
+    let _ = declared_body_nbytes(inline, external, what)?;
+    match external {
+        None => Ok(Cow::Borrowed(inline)),
+        Some(ext) => decompress_external_body(ext, store, what).map(Cow::Owned),
+    }
+}
+
+/// Read the exact serialized `DeploymentBody` bytes for one `SignedDeployment`,
+/// supporting both inline v2 records and SHA-256-referenced external zstd records.
+pub fn read_deployment_body<'a>(
+    signed: &'a wire::SignedDeployment,
+    bodies: Option<&dyn BodyStore>,
+) -> Result<Cow<'a, [u8]>> {
+    resolve_body(
+        &signed.body,
+        signed.external_body.as_ref(),
+        bodies,
+        "deployment body",
+    )
+}
+
+/// Read the exact serialized `RankBody` bytes for one `SignedRank`,
+/// supporting both inline v2 records and SHA-256-referenced external zstd records.
+pub fn read_rank_body<'a>(
+    signed: &'a wire::SignedRank,
+    bodies: Option<&dyn BodyStore>,
+) -> Result<Cow<'a, [u8]>> {
+    resolve_body(
+        &signed.body,
+        signed.external_body.as_ref(),
+        bodies,
+        "rank body",
+    )
+}
+
+/// Collect unique validated `(sha256, stored_nbytes)` external body references
+/// declared in `envelope`. Rejects conflicting lengths for the same SHA-256.
+pub fn external_body_refs(envelope: &wire::ProtectedCore) -> Result<Vec<([u8; 32], u64)>> {
+    let mut refs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    let mut record = |ext: &wire::ExternalBody, what: &str| -> Result<()> {
+        let (digest, stored_nbytes, _) = validate_external_body(ext, what)?;
+        if let Some(&previous) = refs.get(&digest)
+            && previous != stored_nbytes
+        {
+            return Err(invalid("conflicting stored lengths for external metadata body"));
+        }
+        refs.insert(digest, stored_nbytes);
+        Ok(())
+    };
+    for signed in &envelope.deployments {
+        if let Some(ext) = &signed.external_body {
+            record(ext, "deployment body")?;
+        }
+    }
+    for signed in &envelope.ranks {
+        if let Some(ext) = &signed.external_body {
+            record(ext, "rank body")?;
+        }
+    }
+    Ok(refs.into_iter().collect())
+}
+
 /// A core whose shared body and selected deployment bodies are authenticated.
 pub struct VerifiedCore {
     envelope: wire::ProtectedCore,
+    bodies: Option<Arc<dyn BodyStore>>,
     core: wire::CoreBody,
     catalog: schema::Catalog,
     publisher: Publisher,
@@ -353,8 +616,9 @@ impl VerifiedCore {
             .get(index)
             .ok_or_else(|| invalid("deployment is outside the core"))?
             .clone();
-        let body = signed_deployment(&self.envelope, index)?;
-        check_commitment(&commitment.body_digest, body, "deployment body")?;
+        let signed = signed_deployment_entry(&self.envelope, index)?;
+        let body = read_deployment_body(signed, self.bodies.as_deref())?;
+        check_commitment(&commitment.body_digest, &body, "deployment body")?;
         verify_signature(
             &self.publisher.public_key,
             &signature_message(
@@ -363,12 +627,12 @@ impl VerifiedCore {
                 KIND_DEPLOYMENT,
                 index as u32,
                 0,
-                body,
+                &body,
             ),
-            signed_deployment_signature(&self.envelope, index)?,
+            &signed.signature,
         )?;
-        let decoded =
-            wire::DeploymentBody::decode(body).map_err(|_| invalid("invalid deployment body"))?;
+        let decoded = wire::DeploymentBody::decode(body.as_ref())
+            .map_err(|_| invalid("invalid deployment body"))?;
         let mut catalog = self.catalog.clone();
         schema::validate_deployment(&decoded, &mut catalog)?;
         if decoded.deployment_id != commitment.deployment_id {
@@ -412,6 +676,7 @@ impl VerifiedCore {
         let mut catalog = self.catalog;
         let (deployment, ranks) = verify_deployment_bodies(
             &self.envelope,
+            self.bodies.as_deref(),
             &self.core,
             &self.publisher,
             &mut catalog,
@@ -421,6 +686,7 @@ impl VerifiedCore {
         )?;
         Ok(VerifiedCore {
             envelope: self.envelope,
+            bodies: self.bodies,
             core: self.core,
             catalog,
             publisher: self.publisher,
@@ -467,6 +733,7 @@ impl VerifiedCore {
         let mut catalog = self.catalog.clone();
         let (deployment, ranks) = verify_deployment_bodies(
             &self.envelope,
+            self.bodies.as_deref(),
             &self.core,
             &self.publisher,
             &mut catalog,
@@ -476,6 +743,7 @@ impl VerifiedCore {
         )?;
         Ok(VerifiedCore {
             envelope: self.envelope.clone(),
+            bodies: self.bodies.clone(),
             core: self.core.clone(),
             catalog,
             publisher: self.publisher.clone(),
@@ -564,9 +832,36 @@ impl VerifiedCore {
     }
 }
 
-/// Authenticate the shared body and the selected deployment and rank bodies.
+/// Authenticate the shared body and the selected deployment and rank bodies
+/// from an inline `ProtectedCore` envelope.
 pub fn verify(
     bytes: &[u8],
+    publishers: &[Publisher],
+    selection: Selection,
+) -> Result<VerifiedCore> {
+    verify_with_bodies(bytes, None, publishers, selection)
+}
+
+/// Authenticate a payload core's opened primary metadata, resolving any
+/// external zstd-compressed body tensors from the pinned primary container.
+pub fn verify_metadata(
+    metadata: &super::reader::Metadata,
+    publishers: &[Publisher],
+    selection: Selection,
+) -> Result<VerifiedCore> {
+    verify_with_bodies(
+        &metadata.envelope,
+        Some(metadata.body_store()),
+        publishers,
+        selection,
+    )
+}
+
+/// Authenticate the shared body and the selected deployment and rank bodies,
+/// using `bodies` when signed deployment or rank bodies are stored externally.
+pub fn verify_with_bodies(
+    bytes: &[u8],
+    bodies: Option<Arc<dyn BodyStore>>,
     publishers: &[Publisher],
     selection: Selection,
 ) -> Result<VerifiedCore> {
@@ -625,6 +920,7 @@ pub fn verify(
     {
         let (decoded, verified_ranks) = verify_deployment_bodies(
             &envelope,
+            bodies.as_deref(),
             &core,
             &publisher,
             &mut catalog,
@@ -638,6 +934,7 @@ pub fn verify(
 
     Ok(VerifiedCore {
         envelope,
+        bodies,
         core,
         catalog,
         publisher,
@@ -653,6 +950,7 @@ const MAX_RANK_VALIDATE_WORKERS: usize = 8;
 
 fn verify_deployment_bodies(
     envelope: &wire::ProtectedCore,
+    bodies: Option<&dyn BodyStore>,
     core: &wire::CoreBody,
     publisher: &Publisher,
     catalog: &mut schema::Catalog,
@@ -670,8 +968,9 @@ fn verify_deployment_bodies(
         .get(index)
         .ok_or_else(|| invalid("selected deployment is outside the core"))?
         .clone();
-    let body = signed_deployment(envelope, index)?;
-    check_commitment(&commitment.body_digest, body, "deployment body")?;
+    let signed_dep = signed_deployment_entry(envelope, index)?;
+    let body = read_deployment_body(signed_dep, bodies)?;
+    check_commitment(&commitment.body_digest, &body, "deployment body")?;
     verify_signature(
         &publisher.public_key,
         &signature_message(
@@ -680,12 +979,12 @@ fn verify_deployment_bodies(
             KIND_DEPLOYMENT,
             index as u32,
             0,
-            body,
+            &body,
         ),
-        signed_deployment_signature(envelope, index)?,
+        &signed_dep.signature,
     )?;
-    let decoded =
-        wire::DeploymentBody::decode(body).map_err(|_| invalid("invalid deployment body"))?;
+    let decoded = wire::DeploymentBody::decode(body.as_ref())
+        .map_err(|_| invalid("invalid deployment body"))?;
     let count = schema::validate_deployment(&decoded, catalog)?;
     if decoded.deployment_id != commitment.deployment_id {
         return Err(invalid("deployment body disagrees with its commitment"));
@@ -699,6 +998,23 @@ fn verify_deployment_bodies(
         }
         None => (0..count).collect(),
     };
+    // Preflight declared selected rank body sizes against the aggregate budget
+    // before decompressing any external rank body tensors.
+    let mut declared_selected_nbytes = 0u64;
+    for &rank_id in &selected {
+        let signed = signed_rank_entry(envelope, index, rank_id)?;
+        let declared =
+            declared_body_nbytes(&signed.body, signed.external_body.as_ref(), "rank body")?;
+        declared_selected_nbytes = declared_selected_nbytes
+            .checked_add(declared)
+            .ok_or_else(|| invalid("selected rank metadata length overflow"))?;
+        if declared_selected_nbytes > schema::MAX_SELECTED_RANK_METADATA {
+            return Err(invalid(format!(
+                "selected rank metadata exceeds its limit through rank {rank_id}: {declared_selected_nbytes} bytes, maximum {}",
+                schema::MAX_SELECTED_RANK_METADATA
+            )));
+        }
+    }
     let parallelism = std::thread::available_parallelism().map_or(1, |workers| workers.get());
 
     // Phase 1: authenticate every selected rank commitment, signature, wire body, and
@@ -709,8 +1025,8 @@ fn verify_deployment_bodies(
             .get(rank_id as usize)
             .ok_or_else(|| invalid("selected rank is outside the deployment"))?;
         let signed = signed_rank_entry(envelope, index, rank_id)?;
-        let body = signed.body.as_slice();
-        check_commitment(&rank_commitment.body_digest, body, "rank body")?;
+        let body = read_rank_body(signed, bodies)?;
+        check_commitment(&rank_commitment.body_digest, &body, "rank body")?;
         verify_signature(
             &publisher.public_key,
             &signature_message(
@@ -719,12 +1035,12 @@ fn verify_deployment_bodies(
                 KIND_RANK,
                 index as u32,
                 rank_id,
-                body,
+                &body,
             ),
             &signed.signature,
         )?;
-        let decoded_rank =
-            wire::RankBody::decode(body).map_err(|_| invalid("invalid rank body"))?;
+        let decoded_rank = wire::RankBody::decode(body.as_ref())
+            .map_err(|_| invalid("invalid rank body"))?;
         if decoded_rank.rank != rank_id || decoded_rank.deployment_id != decoded.deployment_id {
             return Err(invalid("rank body disagrees with its deployment"));
         }
@@ -840,16 +1156,6 @@ fn verify_deployment_bodies(
     Ok((decoded, ranks))
 }
 
-fn signed_deployment_signature(envelope: &wire::ProtectedCore, index: usize) -> Result<&[u8]> {
-    let signed = signed_deployment_entry(envelope, index)?;
-    Ok(&signed.signature)
-}
-
-fn signed_deployment(envelope: &wire::ProtectedCore, index: usize) -> Result<&[u8]> {
-    let signed = signed_deployment_entry(envelope, index)?;
-    Ok(&signed.body)
-}
-
 fn signed_deployment_entry(
     envelope: &wire::ProtectedCore,
     index: usize,
@@ -865,9 +1171,14 @@ fn signed_deployment_entry(
         found = Some(signed);
     }
     let signed = found.ok_or_else(|| invalid("missing signed deployment body"))?;
-    if signed.body.len() > schema::MAX_BODY || signed.signature.len() != 64 {
+    if signed.signature.len() != 64 {
         return Err(invalid("malformed signed deployment body"));
     }
+    let _ = declared_body_nbytes(
+        &signed.body,
+        signed.external_body.as_ref(),
+        "deployment body",
+    )?;
     Ok(signed)
 }
 
@@ -887,9 +1198,10 @@ fn signed_rank_entry<'a>(
         found = Some(signed);
     }
     let signed = found.ok_or_else(|| invalid("missing signed rank body"))?;
-    if signed.body.len() > schema::MAX_BODY || signed.signature.len() != 64 {
+    if signed.signature.len() != 64 {
         return Err(invalid("malformed signed rank body"));
     }
+    let _ = declared_body_nbytes(&signed.body, signed.external_body.as_ref(), "rank body")?;
     Ok(signed)
 }
 
@@ -1022,6 +1334,7 @@ pub struct EnvelopeBuilder {
     core_body: Vec<u8>,
     deployments: Vec<(u32, Vec<u8>)>,
     ranks: Vec<(u32, u32, Vec<u8>)>,
+    inline_limit: usize,
 }
 
 impl EnvelopeBuilder {
@@ -1035,30 +1348,57 @@ impl EnvelopeBuilder {
             core_body,
             deployments: Vec::new(),
             ranks: Vec::new(),
+            inline_limit: schema::MAX_ENVELOPE,
         })
     }
+
+    /// Cap the inline `flare.manifest` size before spilling signed deployment
+    /// and rank bodies into external SHA-256-referenced zstd tensors. Clamped
+    /// to `schema::MAX_ENVELOPE`.
+    pub fn with_inline_limit(mut self, limit: usize) -> Self {
+        self.inline_limit = limit.min(schema::MAX_ENVELOPE);
+        self
+    }
+
     pub fn deployment(&mut self, index: u32, body: Vec<u8>) -> Result<&mut Self> {
-        if body.len() > schema::MAX_BODY {
+        if body.is_empty() || body.len() > schema::MAX_BODY {
             return Err(invalid("deployment body exceeds its limit"));
         }
         self.deployments.push((index, body));
         Ok(self)
     }
+
     pub fn rank(&mut self, deployment: u32, rank: u32, body: Vec<u8>) -> Result<&mut Self> {
-        if body.len() > schema::MAX_BODY {
+        if body.is_empty() || body.len() > schema::MAX_BODY {
             return Err(invalid("rank body exceeds its limit"));
         }
         self.ranks.push((deployment, rank, body));
         Ok(self)
     }
-    /// Sign every body and serialize the envelope. The signer fingerprint, not the verification
-    /// key, is what the envelope carries.
+
+    /// Sign every body and serialize an inline envelope. Fails if the envelope
+    /// exceeds the inline limit and requires external body tensors; callers
+    /// writing a core primary should use [`Self::sign_envelope`].
     pub fn sign(self, key: &signature::Ed25519KeyPair) -> Result<Vec<u8>> {
+        let signed = self.sign_envelope(key)?;
+        if !signed.external_bodies.is_empty() {
+            return Err(invalid(
+                "core envelope exceeds its inline limit and requires external body tensors",
+            ));
+        }
+        Ok(signed.manifest)
+    }
+
+    /// Sign every body and serialize the envelope. When the inline `ProtectedCore`
+    /// would exceed the inline limit (128 MiB by default), signed deployment and
+    /// rank bodies are stored as separate SHA-256-referenced zstd records while
+    /// preserving the exact Ed25519 signatures over their uncompressed bytes.
+    pub fn sign_envelope(self, key: &signature::Ed25519KeyPair) -> Result<SignedEnvelope> {
         let signer = fingerprint(&self.public_key);
         let sign = |body: BodyKind, bytes: &[u8]| -> Result<Vec<u8>> {
             sign_body(key, &self.core_id, &self.public_key, body, bytes)
         };
-        let envelope = wire::ProtectedCore {
+        let mut envelope = wire::ProtectedCore {
             version: schema::FORMAT_VERSION,
             core_id: self.core_id.to_vec(),
             signer: signer.to_vec(),
@@ -1072,6 +1412,7 @@ impl EnvelopeBuilder {
                         index,
                         signature: sign(BodyKind::Deployment(index), &body)?,
                         body,
+                        external_body: None,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -1084,11 +1425,79 @@ impl EnvelopeBuilder {
                         rank,
                         signature: sign(BodyKind::Rank { deployment, rank }, &body)?,
                         body,
+                        external_body: None,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
         };
-        Ok(wire::ProtectedCore::encode_to_vec(&envelope))
+        if envelope.encoded_len() <= self.inline_limit {
+            return Ok(SignedEnvelope {
+                manifest: wire::ProtectedCore::encode_to_vec(&envelope),
+                external_bodies: Vec::new(),
+            });
+        }
+        let mut external_map: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        for signed in &mut envelope.deployments {
+            let (record, digest, stored) = compress_external_body(&signed.body, "deployment body")?;
+            signed.body.clear();
+            signed.external_body = Some(record);
+            external_map.entry(digest).or_insert(stored);
+        }
+        let parallelism = std::thread::available_parallelism()
+            .map_or(1, |workers| workers.get())
+            .min(MAX_RANK_AUTH_WORKERS)
+            .min(envelope.ranks.len().max(1));
+        let compressed_ranks: Vec<Result<(wire::ExternalBody, [u8; 32], Vec<u8>)>> =
+            if parallelism <= 1 {
+                envelope
+                    .ranks
+                    .iter()
+                    .map(|signed| compress_external_body(&signed.body, "rank body"))
+                    .collect()
+            } else {
+                use std::sync::{
+                    Mutex,
+                    atomic::{AtomicUsize, Ordering},
+                };
+                let cursor = AtomicUsize::new(0);
+                let slots: Mutex<Vec<Option<Result<(wire::ExternalBody, [u8; 32], Vec<u8>)>>>> =
+                    Mutex::new((0..envelope.ranks.len()).map(|_| None).collect());
+                std::thread::scope(|scope| {
+                    for _ in 0..parallelism {
+                        let cursor = &cursor;
+                        let slots = &slots;
+                        let ranks = &envelope.ranks;
+                        scope.spawn(move || loop {
+                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                            let Some(signed) = ranks.get(pos) else {
+                                break;
+                            };
+                            let outcome = compress_external_body(&signed.body, "rank body");
+                            slots.lock().expect("rank compress mutex")[pos] = Some(outcome);
+                        });
+                    }
+                });
+                slots
+                    .into_inner()
+                    .expect("rank compress mutex")
+                    .into_iter()
+                    .map(|slot| slot.expect("every rank must produce a compression result"))
+                    .collect()
+            };
+        for (signed, outcome) in envelope.ranks.iter_mut().zip(compressed_ranks) {
+            let (record, digest, stored) = outcome?;
+            signed.body.clear();
+            signed.external_body = Some(record);
+            external_map.entry(digest).or_insert(stored);
+        }
+        let manifest = wire::ProtectedCore::encode_to_vec(&envelope);
+        if manifest.len() > schema::MAX_ENVELOPE {
+            return Err(invalid("core envelope exceeds its limit"));
+        }
+        Ok(SignedEnvelope {
+            manifest,
+            external_bodies: external_map.into_iter().collect(),
+        })
     }
 }
 
@@ -2379,5 +2788,392 @@ mod tests {
         );
 
         assert!(verify(&fixture.envelope, &[original.clone(), original], Selection::Catalog).is_ok());
+    }
+
+    #[test]
+    fn external_body_spills_and_round_trips_through_container_conversion_and_cache() {
+        let fixture = fixture();
+        let inline_env = envelope(&fixture.envelope).unwrap();
+        let mut builder = EnvelopeBuilder::new(
+            inline_env.core_body.clone(),
+            fixture.publishers[0].public_key,
+            fixture.core_id,
+        )
+        .unwrap()
+        .with_inline_limit(1);
+        for dep in &inline_env.deployments {
+            builder.deployment(dep.index, dep.body.clone()).unwrap();
+        }
+        for rank in &inline_env.ranks {
+            builder
+                .rank(rank.deployment, rank.rank, rank.body.clone())
+                .unwrap();
+        }
+        let signed = builder.sign_envelope(&fixture.signing_key).unwrap();
+        assert!(!signed.external_bodies.is_empty());
+        assert!(signed.manifest.len() <= schema::MAX_ENVELOPE);
+        let spilled_env = envelope(&signed.manifest).unwrap();
+        assert!(
+            spilled_env
+                .deployments
+                .iter()
+                .all(|d| d.body.is_empty() && d.external_body.is_some())
+        );
+        assert!(
+            spilled_env
+                .ranks
+                .iter()
+                .all(|r| r.body.is_empty() && r.external_body.is_some())
+        );
+
+        // Claim::read and Selection::Catalog work without external bodies.
+        let claim = Claim::read(&signed.manifest).unwrap();
+        assert_eq!(claim.namespace, "example");
+        assert!(verify(&signed.manifest, &fixture.publishers, Selection::Catalog).is_ok());
+        assert!(
+            verify(
+                &signed.manifest,
+                &fixture.publishers,
+                Selection::Deployment {
+                    deployment: 0,
+                    rank: None,
+                },
+            )
+            .is_err(),
+            "external bodies must fail without a BodyStore"
+        );
+
+        // Full verification with BodyStore works through catalog promotion and single-rank selection.
+        let catalog = verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            &fixture.publishers,
+            Selection::Catalog,
+        )
+        .unwrap();
+        let dep = catalog.deployment_body(0).unwrap();
+        assert_eq!(dep.deployment_id, "sm120-tp2");
+        let full = catalog.into_deployment(0, None).unwrap();
+        assert_eq!(full.ranks().len(), 2);
+        let auth = full.authorize("example").unwrap();
+        assert_eq!(auth.verified().signature_count(), 4);
+
+        let rank1_only = verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            &fixture.publishers,
+            Selection::Deployment {
+                deployment: 0,
+                rank: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(rank1_only.ranks().len(), 1);
+        assert_eq!(rank1_only.ranks()[0].rank, 1);
+
+        // Write a real primary container with external body tensors and verify through Metadata::open.
+        let dir = std::env::temp_dir().join(format!(
+            "flare-external-body-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary_path = dir.join("model.safetensors");
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![],
+            available_deployments: vec!["sm120-tp2".into()],
+        }
+        .encode_to_vec();
+        {
+            let file = std::fs::File::create(&primary_path).unwrap();
+            let mut writer =
+                crate::core::container::Writer::new(file, crate::core::container::PAYLOAD_FORMAT)
+                    .unwrap();
+            writer
+                .add(
+                    crate::core::reader::MANIFEST,
+                    signed.manifest.len() as u64,
+                    crate::core::container::Source::Bytes(signed.manifest.clone()),
+                )
+                .unwrap();
+            writer
+                .add(
+                    crate::core::reader::LOCATIONS,
+                    locations.len() as u64,
+                    crate::core::container::Source::Bytes(locations),
+                )
+                .unwrap();
+            for (digest, bytes) in &signed.external_bodies {
+                let name = crate::core::reader::external_body_tensor(digest);
+                writer
+                    .add(
+                        &name,
+                        bytes.len() as u64,
+                        crate::core::container::Source::Bytes(bytes.clone()),
+                    )
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let metadata = crate::core::reader::Metadata::open(&primary_path).unwrap();
+        let verified = verify_metadata(
+            &metadata,
+            &fixture.publishers,
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.ranks().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_body_rejects_tampering_dual_body_trailing_bytes_and_over_budget() {
+        let fixture = fixture();
+        let inline_env = envelope(&fixture.envelope).unwrap();
+        let mut builder = EnvelopeBuilder::new(
+            inline_env.core_body.clone(),
+            fixture.publishers[0].public_key,
+            fixture.core_id,
+        )
+        .unwrap()
+        .with_inline_limit(1);
+        for dep in &inline_env.deployments {
+            builder.deployment(dep.index, dep.body.clone()).unwrap();
+        }
+        for rank in &inline_env.ranks {
+            builder
+                .rank(rank.deployment, rank.rank, rank.body.clone())
+                .unwrap();
+        }
+        let signed = builder.sign_envelope(&fixture.signing_key).unwrap();
+        let sel = Selection::Deployment {
+            deployment: 0,
+            rank: None,
+        };
+
+        // 1. Tampered external body bytes (SHA-256 mismatch before decompression).
+        let mut bad_entries = signed.external_bodies.clone();
+        bad_entries[0].1[0] ^= 0xff;
+        let bad_store: Arc<dyn BodyStore> = Arc::new(MemoryBodyStore::from_entries(bad_entries));
+        let err = verify_with_bodies(&signed.manifest, Some(bad_store), &fixture.publishers, sel)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("SHA-256"), "{err}");
+
+        // 2. Trailing bytes appended to zstd frame (with updated digest/stored_nbytes).
+        let mut env_trailing = envelope(&signed.manifest).unwrap();
+        let rank_ext = env_trailing.ranks[0].external_body.as_mut().unwrap();
+        let orig_sha: [u8; 32] = rank_ext.sha256.as_slice().try_into().unwrap();
+        let mut trailing_bytes = signed
+            .external_bodies
+            .iter()
+            .find(|(d, _)| *d == orig_sha)
+            .unwrap()
+            .1
+            .clone();
+        trailing_bytes.push(0x42);
+        let trailing_sha = sha256(&trailing_bytes);
+        rank_ext.sha256 = trailing_sha.to_vec();
+        rank_ext.stored_nbytes = trailing_bytes.len() as u64;
+        let mut trailing_entries = signed.external_bodies.clone();
+        trailing_entries.push((trailing_sha, trailing_bytes));
+        let trailing_store: Arc<dyn BodyStore> =
+            Arc::new(MemoryBodyStore::from_entries(trailing_entries));
+        let err = verify_with_bodies(
+            &env_trailing.encode_to_vec(),
+            Some(trailing_store),
+            &fixture.publishers,
+            sel,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("trailing bytes"), "{err}");
+
+        // 3. Dual inline + external body rejected.
+        let mut env_dual = envelope(&signed.manifest).unwrap();
+        env_dual.ranks[0].body = inline_env.ranks[0].body.clone();
+        let err = verify_with_bodies(
+            &env_dual.encode_to_vec(),
+            signed.body_store(),
+            &fixture.publishers,
+            sel,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("both inline and external"), "{err}");
+
+        // 4. Empty body without external_body rejected.
+        let mut env_missing = envelope(&signed.manifest).unwrap();
+        env_missing.ranks[0].external_body = None;
+        let err = verify_with_bodies(
+            &env_missing.encode_to_vec(),
+            signed.body_store(),
+            &fixture.publishers,
+            sel,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("missing body"), "{err}");
+
+        // 5. Aggregate decoded_nbytes > MAX_SELECTED_RANK_METADATA rejected before reading rank bodies.
+        struct RejectRankReads {
+            dep_digest: [u8; 32],
+            dep_bytes: Vec<u8>,
+        }
+        impl BodyStore for RejectRankReads {
+            fn read_body(&self, sha256: &[u8; 32], _stored_nbytes: u64) -> Result<Vec<u8>> {
+                if *sha256 == self.dep_digest {
+                    return Ok(self.dep_bytes.clone());
+                }
+                panic!("rank body must not be read when declared aggregate exceeds 1 GiB");
+            }
+        }
+        let mut big_env = envelope(&signed.manifest).unwrap();
+        // Create 9 ranks each claiming 128 MiB decoded (= 1152 MiB > 1 GiB) in a deployment.
+        let mut big_dep = wire::DeploymentBody::decode(inline_env.deployments[0].body.as_slice()).unwrap();
+        big_dep.tensor_parallel = 9;
+        big_dep.ranks = (0..9)
+            .map(|r| wire::RankCommitment {
+                rank: r,
+                body_digest: vec![r as u8; 32],
+            })
+            .collect();
+        let big_dep_raw = big_dep.encode_to_vec();
+        let (big_dep_ext, big_dep_sha, big_dep_stored) =
+            compress_external_body(&big_dep_raw, "deployment body").unwrap();
+        let mut big_core = wire::CoreBody::decode(inline_env.core_body.as_slice()).unwrap();
+        big_core.deployments[0].body_digest = sha256(&big_dep_raw).to_vec();
+        let big_core_raw = big_core.encode_to_vec();
+        big_env.core_signature = sign_body(
+            &fixture.signing_key,
+            &fixture.core_id,
+            &fixture.publishers[0].public_key,
+            BodyKind::Core,
+            &big_core_raw,
+        )
+        .unwrap();
+        big_env.core_body = big_core_raw;
+        big_env.deployments[0].signature = sign_body(
+            &fixture.signing_key,
+            &fixture.core_id,
+            &fixture.publishers[0].public_key,
+            BodyKind::Deployment(0),
+            &big_dep_raw,
+        )
+        .unwrap();
+        big_env.deployments[0].body.clear();
+        big_env.deployments[0].external_body = Some(big_dep_ext);
+        big_env.ranks = (0..9)
+            .map(|r| wire::SignedRank {
+                deployment: 0,
+                rank: r,
+                body: Vec::new(),
+                signature: vec![0u8; 64],
+                external_body: Some(wire::ExternalBody {
+                    sha256: vec![r as u8; 32],
+                    stored_nbytes: 64,
+                    decoded_nbytes: schema::MAX_BODY as u64,
+                }),
+            })
+            .collect();
+        let store: Arc<dyn BodyStore> = Arc::new(RejectRankReads {
+            dep_digest: big_dep_sha,
+            dep_bytes: big_dep_stored,
+        });
+        let err = verify_with_bodies(
+            &big_env.encode_to_vec(),
+            Some(store),
+            &fixture.publishers,
+            sel,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("exceeds its limit"), "{err}");
+    }
+
+    #[test]
+    fn external_body_supports_aggregate_rank_metadata_above_128_mib_under_default_limit() {
+        let fixture = fixture();
+        let inline_env = envelope(&fixture.envelope).unwrap();
+        let mut core = wire::CoreBody::decode(inline_env.core_body.as_slice()).unwrap();
+        let mut dep =
+            wire::DeploymentBody::decode(inline_env.deployments[0].body.as_slice()).unwrap();
+        let base_rank = wire::RankBody::decode(inline_env.ranks[0].body.as_slice()).unwrap();
+
+        // Build 3 ranks each ~46 MiB serialized (~138 MiB total > 128 MiB MAX_ENVELOPE,
+        // each well under 128 MiB MAX_BODY and total under 1 GiB MAX_SELECTED_RANK_METADATA).
+        let rank_count = 3u32;
+        let large_symbol = "k".repeat(46 << 20);
+        let mut rank_bytes = Vec::with_capacity(rank_count as usize);
+        dep.tensor_parallel = rank_count;
+        dep.ranks.clear();
+        let (cubin_stored, cubin_compressed) = fixture_executable();
+        for r in 0..rank_count {
+            let mut body = base_rank.clone();
+            body.rank = r;
+            body.resources[0].resource_id = 100 + r as u64 * 16;
+            body.resources.push(wire::ExecutableResource {
+                resource_id: 100 + r as u64 * 16 + 1,
+                kind: wire::ExecutableKind::Cubin as i32,
+                stored: Some(slice(1, 0, cubin_stored.len() as u64)),
+                decoded_nbytes: FIXTURE_EXECUTABLE.len() as u64,
+                chunk_nbytes: CHUNK as u32,
+                chunk_sha256: cubin_compressed.chunk_sha256.clone(),
+            });
+            body.modules.push(wire::Module {
+                name: "m0".into(),
+                cubin: 1,
+                globals: vec![],
+            });
+            body.functions.push(wire::Function {
+                module: "m0".into(),
+                symbol: format!("sym_{r}_{large_symbol}"),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            });
+            let encoded = body.encode_to_vec();
+            assert!(encoded.len() > 45 << 20);
+            assert!(encoded.len() < schema::MAX_BODY);
+            dep.ranks.push(wire::RankCommitment {
+                rank: r,
+                body_digest: sha256(&encoded).to_vec(),
+            });
+            rank_bytes.push((r, encoded));
+        }
+        let dep_bytes = dep.encode_to_vec();
+        core.deployments[0].body_digest = sha256(&dep_bytes).to_vec();
+        let core_bytes = core.encode_to_vec();
+
+        // Use the production default inline limit (MAX_ENVELOPE = 128 MiB).
+        let mut builder =
+            EnvelopeBuilder::new(core_bytes, fixture.publishers[0].public_key, fixture.core_id)
+                .unwrap();
+        builder.deployment(0, dep_bytes).unwrap();
+        for (r, bytes) in rank_bytes {
+            builder.rank(0, r, bytes).unwrap();
+        }
+        let signed = builder.sign_envelope(&fixture.signing_key).unwrap();
+        assert!(
+            signed.manifest.len() < 1 << 20,
+            "manifest should stay compact after spilling, got {} bytes",
+            signed.manifest.len()
+        );
+        assert_eq!(signed.external_bodies.len(), 1 + rank_count as usize);
+
+        let verified = verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            &fixture.publishers,
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.ranks().len(), rank_count as usize);
     }
 }

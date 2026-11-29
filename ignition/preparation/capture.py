@@ -4,14 +4,14 @@
 
 """Compile prepared model forwards and capture CUDA graphs for their shapes."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from time import monotonic
 
 import torch
 
 from ignition.progress import graph_catalog, phase
 
-from .aot import ForwardCache, allocation_order
+from .aot import DeferredCompiledForward, ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .host_memory import release_unused
@@ -113,99 +113,118 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     warm = _warmup_stream(device)
     _seed_warmup_workspaces(warm, device)
-    if compile_decoder:
-        cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
-                             headroom_bytes=getattr(session, "headroom_bytes", 0),
-                             options=compile_options,
-                             compile_workers=getattr(session, "requested_compile_workers", None),
-                             lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
-        forwards = {name: function for name, function in functions.items()
-                    if name in names and signatures[name].kind in compile_kinds}
-        warm.wait_stream(torch.cuda.current_stream(device))
-        warm.wait_stream(stream)
-        retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()
-        with retention, warmup_wait(collective, coordinator):
-            with torch.cuda.stream(warm):
-                compiled = cache.prepare_many(forwards, signatures, progress=progress,
-                                              coordinator=coordinator, materialize=materialize, warmup=warmup,
-                                              before_run=before_run)
-            warm.synchronize()
-        with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
-            released, counted = 0, set()
-            for forward in compiled.values():
-                artifact = id(getattr(forward, "artifact", forward))
-                size = forward.prepare_capture()
-                if artifact not in counted:
-                    released += size
-                    counted.add(artifact)
-                stage.update(advance=1)
-            stage.update(f"{released >> 20} MiB; guards and kernel owners retained")
-        release_unused()
-    elif materialize is not None:
-        materialize()
-    with phase(progress, "Warm serving graphs", total=len(names)) as stage:
-        for name in names:
-            function = functions[name]
-            if coordinator is not None:
-                coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+    with ExitStack() as capture_scope:
+        if compile_decoder:
+            cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
+                                 headroom_bytes=getattr(session, "headroom_bytes", 0),
+                                 options=compile_options,
+                                 compile_workers=getattr(session, "requested_compile_workers", None),
+                                 lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
+            forwards = {name: function for name, function in functions.items()
+                        if name in names and signatures[name].kind in compile_kinds}
+            stream_compiled = not retain_forwards
+            hold_lock = stream_compiled and bool(forwards) and hasattr(cache, "_publication_lock")
+            if hold_lock:
+                capture_scope.enter_context(cache._publication_lock(coordinator))
             warm.wait_stream(torch.cuda.current_stream(device))
             warm.wait_stream(stream)
-            with warmup(), torch.cuda.stream(warm):
-                if before_run is not None:
-                    before_run(name)
-                if name not in compiled:
-                    function()
-            warm.synchronize()
-            stage.update(advance=1)
-    stream.wait_stream(warm)
-    ordered_names = _capture_order(names, compiled, coordinator)
-    retired = False
-    with phase(progress, label, total=len(names)) as stage:
-        for name in ordered_names:
-            function = compiled.get(name, functions[name])
-            if coordinator is not None:
-                coordinator.barrier(f"capture {name}", coordinator.ranks)
-            started = monotonic()
-            stream.wait_stream(torch.cuda.current_stream(device))
-            exporting = retain_graphs and warmup_storage is not None
-            graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-            communication = nullcontext() if collective is None else collective.capture(stream=stream)
-            def memory_detail():
-                free, total = torch.cuda.mem_get_info(device)
-                allocated = torch.cuda.memory_allocated(device)
-                reserved = torch.cuda.memory_reserved(device)
-                return (f"{free / (1 << 20):.0f} MiB free, "
-                        f"{allocated / (1 << 20):.0f} MiB allocated, "
-                        f"{reserved / (1 << 20):.0f} MiB reserved, "
-                        f"{(total - free - reserved) / (1 << 20):.0f} MiB outside PyTorch")
-
-            try:
-                if progress is not None:
-                    progress(f"capturing {name}: {memory_detail()}")
-                if before_run is not None:
-                    warm.wait_stream(stream)
-                    with torch.cuda.stream(warm):
+            retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()
+            with retention, warmup_wait(collective, coordinator):
+                with torch.cuda.stream(warm):
+                    prepare_kwargs = dict(progress=progress, coordinator=coordinator,
+                                          materialize=materialize, warmup=warmup, before_run=before_run)
+                    if stream_compiled:
+                        prepare_kwargs["stream"] = True
+                    if hold_lock:
+                        prepare_kwargs["_locked"] = True
+                    compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
+                warm.synchronize()
+            with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
+                released, counted = 0, set()
+                for forward in compiled.values():
+                    artifact = id(getattr(forward, "artifact", forward))
+                    size = forward.prepare_capture()
+                    if artifact not in counted:
+                        released += size
+                        counted.add(artifact)
+                    stage.update(advance=1)
+                stage.update(f"{released >> 20} MiB; guards and kernel owners retained")
+            release_unused()
+        elif materialize is not None:
+            materialize()
+        with phase(progress, "Warm serving graphs", total=len(names)) as stage:
+            for name in names:
+                function = functions[name]
+                if coordinator is not None:
+                    coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                warm.wait_stream(torch.cuda.current_stream(device))
+                warm.wait_stream(stream)
+                with warmup(), torch.cuda.stream(warm):
+                    if before_run is not None:
                         before_run(name)
-                    stream.wait_stream(warm)
-                with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
-                    function()
-                if exporting:
-                    graph = record_export_graph(graph, warmup_storage, owners=(function,))
-                elif retain_graphs:
+                    if name not in compiled:
+                        function()
+                warm.synchronize()
+                stage.update(advance=1)
+        stream.wait_stream(warm)
+        ordered_names = _capture_order(names, compiled, coordinator)
+        retired = False
+        with phase(progress, label, total=len(names)) as stage:
+            for name in ordered_names:
+                function = compiled.get(name, functions[name])
+                if isinstance(function, DeferredCompiledForward):
+                    if before_run is not None:
+                        warm.wait_stream(stream)
+                        with torch.cuda.stream(warm):
+                            function = function.materialize_for_capture()
+                        stream.wait_stream(warm)
+                    else:
+                        function = function.materialize_for_capture()
+                if coordinator is not None:
+                    coordinator.barrier(f"capture {name}", coordinator.ranks)
+                started = monotonic()
+                stream.wait_stream(torch.cuda.current_stream(device))
+                exporting = retain_graphs and warmup_storage is not None
+                graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
+                communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                def memory_detail():
+                    free, total = torch.cuda.mem_get_info(device)
+                    allocated = torch.cuda.memory_allocated(device)
+                    reserved = torch.cuda.memory_reserved(device)
+                    return (f"{free / (1 << 20):.0f} MiB free, "
+                            f"{allocated / (1 << 20):.0f} MiB allocated, "
+                            f"{reserved / (1 << 20):.0f} MiB reserved, "
+                            f"{(total - free - reserved) / (1 << 20):.0f} MiB outside PyTorch")
+
+                try:
                     if progress is not None:
-                        progress(f"instantiating {name}: {memory_detail()}")
-                    instantiate_graph(graph)
-            except Exception as error:
-                error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
-                raise
-            if name in compiled and not retain_forwards:
-                function.retire_after_capture()
-                retired = True
-            graphs[name] = graph
-            stage.update(advance=1)
-            if progress is not None:
-                cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
-                progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
+                        progress(f"capturing {name}: {memory_detail()}")
+                    if before_run is not None:
+                        warm.wait_stream(stream)
+                        with torch.cuda.stream(warm):
+                            before_run(name)
+                        stream.wait_stream(warm)
+                    with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                        function()
+                    if exporting:
+                        graph = record_export_graph(graph, warmup_storage, owners=(function,))
+                    elif retain_graphs:
+                        if progress is not None:
+                            progress(f"instantiating {name}: {memory_detail()}")
+                        instantiate_graph(graph)
+                except Exception as error:
+                    error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
+                    raise
+                if name in compiled and not retain_forwards:
+                    function.retire_after_capture()
+                    compiled[name] = function
+                    retired = True
+                graphs[name] = graph
+                stage.update(advance=1)
+                if progress is not None:
+                    cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
+                    progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
+                del function
     if retired:
         release_unused()
     torch.cuda.synchronize(device)

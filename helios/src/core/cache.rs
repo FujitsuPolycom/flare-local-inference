@@ -657,6 +657,18 @@ impl Root {
         limits: &derivation::Limits,
         progress: Option<&progress::AcquisitionProgress>,
     ) -> Result<AcquisitionPlan<'a>> {
+        self.plan_acquisition_for_model(source, limits, None, progress)
+    }
+
+    /// Resolve acquisition work with an optional caller-chosen cache model key
+    /// so local slice synthesis can discover donor cores installed under that key.
+    pub fn plan_acquisition_for_model<'a>(
+        &self,
+        source: CoreSource<'a>,
+        limits: &derivation::Limits,
+        caller_model_key: Option<&str>,
+        progress: Option<&progress::AcquisitionProgress>,
+    ) -> Result<AcquisitionPlan<'a>> {
         let progress = progress.cloned();
         let placed: BTreeMap<Vec<u8>, (String, String)> = source
             .metadata
@@ -738,8 +750,8 @@ impl Root {
                     if selected_indices.contains(&index) {
                         continue;
                     }
-                    let Ok(alternative) = protection::verify(
-                        &source.metadata.envelope,
+                    let Ok(alternative) = protection::verify_metadata(
+                        &source.metadata,
                         std::slice::from_ref(&publisher),
                         protection::Selection::Deployment { deployment: index, rank: None },
                     ) else {
@@ -1058,7 +1070,7 @@ impl Root {
             }
         }
         let mut available = BTreeMap::new();
-        let pins = if needed_available.is_empty() {
+        let mut pins = if needed_available.is_empty() {
             None
         } else {
             let pins = PlanPins::new(self)?;
@@ -1069,6 +1081,29 @@ impl Root {
             Some(pins)
         };
         drop(publication);
+        let synthesized = super::synthesis::synthesize_remote_payloads(
+            self,
+            &source,
+            caller_model_key,
+            &remote,
+            &required,
+            progress.as_ref(),
+        )?;
+        if !synthesized.is_empty() {
+            let pin_set = match pins.as_ref() {
+                Some(existing) => existing,
+                None => {
+                    pins = Some(PlanPins::new(self)?);
+                    pins.as_ref().unwrap()
+                }
+            };
+            for object in synthesized {
+                let identity = object.id();
+                let pinned = pin_set.pin(identity, object.path())?;
+                available.insert(identity, pinned);
+                remote.remove(identity.as_bytes().as_slice());
+            }
+        }
         Ok(AcquisitionPlan {
             source,
             required,
@@ -1578,7 +1613,11 @@ impl Root {
     /// Inspect a cached blob's container framing and payload length without holding
     /// its data descriptor or per-blob lock open. Callers must hold `publication`
     /// shared so collection cannot remove the blob before it is pinned.
-    fn cached_blob_path(&self, id: PayloadId, expected_length: u64) -> Result<Option<PathBuf>> {
+    pub(crate) fn cached_blob_path(
+        &self,
+        id: PayloadId,
+        expected_length: u64,
+    ) -> Result<Option<PathBuf>> {
         #[cfg(test)]
         PAYLOAD_OPENS.with(|count| count.set(count.get() + 1));
         let path = self.root.join("blobs").join(id.file_name());
@@ -1639,6 +1678,106 @@ impl Root {
             slice: Slice::new(file, 0, length)?,
             _guard: Arc::new(guard),
         }))
+    }
+
+    /// Return an installed payload object after verifying its length and SHA-256
+    /// digest on disk, without re-reading or re-hashing a caller-provided stream.
+    /// Used when the caller already computed `declared` and `length` in a prior
+    /// pass (such as `--no-weights` export) and wants to validate the cached blob
+    /// without transferring the source bytes a second time.
+    pub fn verified_payload(
+        &self,
+        declared: PayloadId,
+        length: u64,
+    ) -> Result<Option<PayloadObject>> {
+        let Some(object) = self.payload(declared)? else {
+            return Ok(None);
+        };
+        validate_hit(&object, declared, length, None)?;
+        Ok(Some(object))
+    }
+
+    /// Stream an unknown-length payload directly into its deterministic companion
+    /// wrapper in a single pass, computing its SHA-256 and byte length as bytes
+    /// arrive.
+    ///
+    /// Returns `Ok(None)` when the closure writes zero bytes. On a cache hit, the
+    /// temporary file is discarded and the installed blob is verified and returned.
+    /// On a cache miss, the exact 4,096-byte safetensors companion header is
+    /// written at offset 0 and the already-hashed, synced wrapper is hardlinked
+    /// directly into `blobs/` without re-reading the source or re-hashing the file.
+    pub fn capture_streaming_payload<F>(
+        &self,
+        write_body: F,
+    ) -> Result<Option<(PayloadObject, u64)>>
+    where
+        F: FnOnce(&mut StreamingPayloadWriter) -> Result<()>,
+    {
+        use std::io::{Seek, SeekFrom, Write as _};
+
+        let transaction = Transaction::begin(self)?;
+        let staged = transaction.staging_file("wrapped")?;
+        let staged_result = (|| -> Result<Option<(Option<PayloadObject>, PayloadId, u64)>> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged)
+                .map_err(failure)?;
+            let placeholder = [0u8; crate::core::container::ALIGNMENT as usize];
+            file.write_all(&placeholder).map_err(failure)?;
+            let mut writer = StreamingPayloadWriter {
+                output: io::BufWriter::with_capacity(crate::core::container::IO_CHUNK, file),
+                digest: DigestContext::new(&SHA256),
+                length: 0,
+            };
+            write_body(&mut writer)?;
+            writer.output.flush().map_err(failure)?;
+            let mut file = writer
+                .output
+                .into_inner()
+                .map_err(|error| failure(error.into_error()))?;
+            let length = writer.length;
+            if length == 0 {
+                drop(file);
+                let _ = fs::remove_file(&staged);
+                return Ok(None);
+            }
+            let id = PayloadId::from_digest(writer.digest.finish());
+            if let Some(existing) = self.payload(id)? {
+                drop(file);
+                let _ = fs::remove_file(&staged);
+                validate_hit(&existing, id, length, None)?;
+                return Ok(Some((Some(existing), id, length)));
+            }
+            let prefix = crate::core::container::companion_prefix(length)?;
+            if prefix.len() as u64 != crate::core::container::ALIGNMENT {
+                return Err(format!(
+                    "companion prefix length {} differs from alignment {}",
+                    prefix.len(),
+                    crate::core::container::ALIGNMENT
+                )
+                .into());
+            }
+            file.seek(SeekFrom::Start(0)).map_err(failure)?;
+            file.write_all(&prefix).map_err(failure)?;
+            file.sync_all().map_err(failure)?;
+            drop(file);
+            Ok(Some((None, id, length)))
+        })();
+        let Some((existing, id, length)) = (match staged_result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = fs::remove_file(&staged);
+                return Err(error);
+            }
+        }) else {
+            return Ok(None);
+        };
+        if let Some(object) = existing {
+            return Ok(Some((object, length)));
+        }
+        let object = self.publish_verified_payload(&transaction, &staged, id, length)?;
+        Ok(Some((object, length)))
     }
 
     /// Ensure one payload object exists under a declared identity.
@@ -2116,6 +2255,21 @@ impl Root {
             }
             &opened
         };
+        let envelope = protection::envelope(&installed.envelope)?;
+        for (sha256, stored_nbytes) in protection::external_body_refs(&envelope)? {
+            let tensor_name = reader::external_body_tensor(&sha256);
+            let slice = installed.primary().tensor(&tensor_name)?;
+            if slice.len() != stored_nbytes {
+                return Err(format!(
+                    "cached entry external body {tensor_name} has {} bytes, expected {stored_nbytes}",
+                    slice.len()
+                )
+                .into());
+            }
+            if verify {
+                verify_slice(&slice, PayloadId::from_bytes(sha256), progress)?;
+            }
+        }
         let mut required: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         for verified in &source.verified {
             for id in reader::required_payloads(verified)? {
@@ -2274,6 +2428,25 @@ impl Root {
         let entry = self.entry(model, &entry)?;
         drop(coordination);
         Ok(Some(entry))
+    }
+
+    /// Lease one published entry without blocking on exclusive locks.
+    pub(crate) fn try_entry(&self, model: &str, entry: &str) -> Result<Option<Entry>> {
+        validate_name(model, "model key")?;
+        validate_name(entry, "entry id")?;
+        let Some(lease) = Lock::try_shared(self.entry_lock(model, entry))? else {
+            return Ok(None);
+        };
+        let directory = self.root.join("models").join(model).join(entry);
+        if !directory.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(Entry {
+            model: model.to_owned(),
+            id: entry.to_owned(),
+            directory,
+            _lease: lease,
+        }))
     }
 
     /// Lease one published entry without consulting the ref.
@@ -2560,8 +2733,10 @@ impl Root {
             .map(String::as_str)
             .collect();
         let mut deployments = Vec::new();
+        let body_store = metadata.body_store();
         for signed in &envelope.deployments {
-            let body = crate::core::schema::wire::DeploymentBody::decode(signed.body.as_slice())
+            let raw = protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
+            let body = crate::core::schema::wire::DeploymentBody::decode(raw.as_ref())
                 .map_err(|error| {
                     crate::error::Error::from(format!("invalid deployment body: {error}"))
                 })?;
@@ -2570,8 +2745,10 @@ impl Root {
             }
             for rank in &envelope.ranks {
                 if rank.deployment == signed.index {
-                    if let Ok(rank_body) =
-                        crate::core::schema::wire::RankBody::decode(rank.body.as_slice())
+                    if let Ok(raw_rank) =
+                        protection::read_rank_body(rank, Some(body_store.as_ref()))
+                        && let Ok(rank_body) =
+                            crate::core::schema::wire::RankBody::decode(raw_rank.as_ref())
                     {
                         // Rank payloads carry exported weights, graphs, and state.
                         for payload in &rank_body.payloads {
@@ -2846,6 +3023,108 @@ impl Root {
         Ok(())
     }
 
+    /// Remove published entries that are strictly older than a readable entry of
+    /// the same `(model, build)`, preserving each model's selected default,
+    /// leased entries, and entries whose names do not follow the timestamped
+    /// build naming scheme.
+    pub fn prune_versions(&self) -> Result<Pruned> {
+        let mut pruned = Pruned::default();
+        for model in self.models()? {
+            let _publication = Lock::shared(self.publication_lock())?;
+            let _coordination = Lock::exclusive(self.lock_path("models", &model))?;
+            let selected = self.ref_entry(&model)?;
+            let versions = self.versions(&model)?;
+            let mut by_build: BTreeMap<&str, Vec<(&str, (&str, u32))>> = BTreeMap::new();
+            for version in &versions {
+                let directory = self.root.join("models").join(&model).join(version);
+                if !directory.is_dir() {
+                    continue;
+                }
+                match super::naming::parse_version(version) {
+                    Some(parsed) => {
+                        by_build
+                            .entry(parsed.build)
+                            .or_default()
+                            .push((version.as_str(), parsed.order()));
+                    }
+                    None => {
+                        pruned.preserved_unrecognized.push(PrunedVersion {
+                            model_key: model.clone(),
+                            version: version.clone(),
+                        });
+                    }
+                }
+            }
+            let mut removed_any = false;
+            for entries in by_build.values_mut() {
+                if entries.len() < 2 {
+                    continue;
+                }
+                // Check newest candidates first so an unreadable newer entry cannot
+                // displace the newest readable version of this build.
+                entries.sort_by(|left, right| right.1.cmp(&left.1));
+                let mut anchor = None;
+                for (index, (version, _)) in entries[..entries.len() - 1].iter().enumerate() {
+                    if self.is_readable_entry(&model, version)? {
+                        anchor = Some(index);
+                        break;
+                    }
+                }
+                let Some(anchor) = anchor else {
+                    continue;
+                };
+                for &(version, _) in &entries[anchor + 1..] {
+                    if selected.as_deref() == Some(version) {
+                        pruned.preserved_default.push(PrunedVersion {
+                            model_key: model.clone(),
+                            version: version.to_owned(),
+                        });
+                        continue;
+                    }
+                    let Some(_lease) = Lock::try_exclusive(self.entry_lock(&model, version))?
+                    else {
+                        pruned.preserved_leased.push(PrunedVersion {
+                            model_key: model.clone(),
+                            version: version.to_owned(),
+                        });
+                        continue;
+                    };
+                    let directory = self.root.join("models").join(&model).join(version);
+                    if !directory.is_dir() {
+                        continue;
+                    }
+                    remove_tree(&directory)?;
+                    self.remove_origin(&model, version)?;
+                    removed_any = true;
+                    pruned.removed.push(PrunedVersion {
+                        model_key: model.clone(),
+                        version: version.to_owned(),
+                    });
+                }
+            }
+            if removed_any {
+                syncdir(&self.root.join("models").join(&model))?;
+            }
+        }
+        pruned.sort();
+        Ok(pruned)
+    }
+
+    fn is_readable_entry(&self, model: &str, entry: &str) -> Result<bool> {
+        let directory = self.root.join("models").join(model).join(entry);
+        if !directory.is_dir() {
+            return Ok(false);
+        }
+        let lease = Lock::shared(self.entry_lock(model, entry))?;
+        let leased = Entry {
+            model: model.to_owned(),
+            id: entry.to_owned(),
+            directory,
+            _lease: lease,
+        };
+        Ok(self.summarize_entry(&leased).is_ok())
+    }
+
     /// Reclaim abandoned staging work and objects no published entry or live
     /// staging tree references, under exclusive publication coordination.
     pub fn collect(&self) -> Result<Collected> {
@@ -2998,7 +3277,7 @@ impl Root {
     /// hashed during staging, so re-reading the entire blob is skipped. A race
     /// against an existing blob still verifies the existing object inside
     /// `install_payload`.
-    fn publish_verified_payload(
+    pub(crate) fn publish_verified_payload(
         &self,
         transaction: &Transaction,
         staged: &Path,
@@ -3164,14 +3443,14 @@ impl Root {
 }
 
 /// One transaction's stable lock and working-file namespace.
-struct Transaction {
+pub(crate) struct Transaction {
     root: PathBuf,
     token: String,
     _lease: Lock,
 }
 
 impl Transaction {
-    fn begin(root: &Root) -> Result<Self> {
+    pub(crate) fn begin(root: &Root) -> Result<Self> {
         let token = token();
         let lease = Lock::exclusive(root.lock_path("staging", &token))?;
         Ok(Self {
@@ -3181,7 +3460,7 @@ impl Transaction {
         })
     }
 
-    fn staging_file(&self, directory: &str) -> Result<PathBuf> {
+    pub(crate) fn staging_file(&self, directory: &str) -> Result<PathBuf> {
         let path = self.root.join("staging").join(directory).join(&self.token);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(failure)?;
@@ -3204,6 +3483,32 @@ impl<R: Read> Read for ProgressReader<R> {
             progress.record_verification_bytes(count as u64);
         }
         Ok(count)
+    }
+}
+
+/// Incremental writer passed to [`Root::capture_streaming_payload`].
+pub struct StreamingPayloadWriter {
+    output: io::BufWriter<File>,
+    digest: DigestContext,
+    length: u64,
+}
+
+impl StreamingPayloadWriter {
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.length = self
+            .length
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| "streaming payload length overflow".to_string())?;
+        self.digest.update(bytes);
+        self.output.write_all(bytes).map_err(failure)
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
     }
 }
 
@@ -3286,7 +3591,7 @@ impl<'a> CoreSource<'a> {
         selection: protection::Selection,
     ) -> Result<Self> {
         let metadata = reader::Metadata::open(path)?;
-        let verified = protection::verify(&metadata.envelope, publishers, selection)?;
+        let verified = protection::verify_metadata(&metadata, publishers, selection)?;
         if !verified.is_executable() {
             return Err("installation requires a selected prepared deployment".into());
         }
@@ -3403,7 +3708,7 @@ impl<'a> CoreSource<'a> {
             };
             let verified = match reused {
                 Some(verified) => verified,
-                None => protection::verify(&self.metadata.envelope, publishers, *selection)?,
+                None => protection::verify_metadata(&self.metadata, publishers, *selection)?,
             };
             let deployment = verified
                 .deployment()
@@ -3454,6 +3759,26 @@ fn write_primary(
     let mut writer = Writer::new(&mut file, crate::core::container::PAYLOAD_FORMAT)?;
     let manifest = metadata.primary().tensor(reader::MANIFEST)?;
     writer.add(reader::MANIFEST, manifest.len(), Source::Slice(manifest))?;
+    let envelope = protection::envelope(&metadata.envelope)?;
+    for (sha256, stored_nbytes) in protection::external_body_refs(&envelope)? {
+        let name = reader::external_body_tensor(&sha256);
+        let tensor = metadata.primary().tensor(&name)?;
+        if tensor.len() != stored_nbytes {
+            return Err(format!(
+                "external metadata body {name} has {} bytes, expected {stored_nbytes}",
+                tensor.len()
+            )
+            .into());
+        }
+        let declared = PayloadId::from_bytes(sha256);
+        if tensor.digest_with(progress)? != declared {
+            return Err(format!(
+                "external metadata body {name} bytes differ from their SHA-256 digest"
+            )
+            .into());
+        }
+        writer.add(&name, stored_nbytes, Source::Slice(tensor))?;
+    }
     let encoded = wire::LocationSet {
         version: metadata.locations.version,
         locations,
@@ -3827,6 +4152,35 @@ pub struct Collected {
     pub preserved_transport: usize,
 }
 
+/// One cache entry reported by [`Root::prune_versions`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PrunedVersion {
+    pub model_key: String,
+    pub version: String,
+}
+
+/// Results for one [`Root::prune_versions`] pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Superseded versions removed from the cache.
+    pub removed: Vec<PrunedVersion>,
+    /// Superseded versions kept because they are selected as a model's default.
+    pub preserved_default: Vec<PrunedVersion>,
+    /// Superseded versions kept because another process holds a lease on them.
+    pub preserved_leased: Vec<PrunedVersion>,
+    /// Versions kept because their names do not match the timestamped build scheme.
+    pub preserved_unrecognized: Vec<PrunedVersion>,
+}
+
+impl Pruned {
+    fn sort(&mut self) {
+        self.removed.sort();
+        self.preserved_default.sort();
+        self.preserved_leased.sort();
+        self.preserved_unrecognized.sort();
+    }
+}
+
 /// Process-owned file lock; dropping the descriptor releases it.
 #[allow(dead_code)]
 struct Lock(File);
@@ -3852,6 +4206,15 @@ impl Lock {
         #[cfg(windows)]
         unlock(&self.0).map_err(failure)?;
         Ok(self)
+    }
+
+    fn try_shared(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        let file = open_lock(path.as_ref())?;
+        match lock(&file, false, false) {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(failure(error)),
+        }
     }
 
     fn try_exclusive(path: impl AsRef<Path>) -> Result<Option<Self>> {
@@ -8129,6 +8492,300 @@ mod tests {
         drop(entry);
     }
 
+    fn install_version(
+        root: &Root,
+        scratch: &Path,
+        model: &str,
+        version: &str,
+        payload: &[u8],
+        select: bool,
+    ) -> PayloadId {
+        let id = PayloadId::of(payload);
+        let dir = scratch.join(format!("src-{model}-{version}"));
+        let publisher = publish_fixture(&dir, &[("weights", payload)], &[(id, 0)]);
+        let source = core_source(&dir, &publisher);
+        if select {
+            root.install_core(source, model, version).unwrap();
+        } else {
+            root.install_core_staged(source, model, version).unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn prune_versions_keeps_latest_per_build_and_reclaims_only_unshared_objects() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = model_key("owner/example").unwrap();
+
+        let shared = b"shared-weight-payload-bytes";
+        let old_tp1_a = b"old-tp1-a-unique-payload";
+        let old_tp1_b = b"old-tp1-b-unique-payload";
+        let old_tp4 = b"old-tp4-unique-payload";
+        let custom_payload = b"custom-unique-payload";
+
+        let id_old_tp1_a = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000",
+            old_tp1_a,
+            false,
+        );
+        let id_old_tp1_b = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-2",
+            old_tp1_b,
+            false,
+        );
+        let id_shared = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-10",
+            shared,
+            true,
+        );
+        let id_old_tp4 = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp4-202611271000",
+            old_tp4,
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp4-202611280900",
+            shared,
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb10-tp1-202611200000",
+            shared,
+            false,
+        );
+        let id_custom = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "custom-version",
+            custom_payload,
+            false,
+        );
+
+        let old_entry = root.entry(&model, "gb202-tp1-202611281000").unwrap();
+        let kept_entry = root.entry(&model, "gb202-tp1-202611281000-10").unwrap();
+        root.publish_entry_source("sel-old", "commit-old", &old_entry, [1u8; 32])
+            .unwrap();
+        root.publish_entry_source("sel-kept", "commit-kept", &kept_entry, [2u8; 32])
+            .unwrap();
+        let old_origin = root.origin_path(&model, "gb202-tp1-202611281000");
+        assert!(old_origin.is_file());
+        drop(old_entry);
+        drop(kept_entry);
+
+        let pruned = root.prune_versions().unwrap();
+        assert_eq!(
+            pruned.removed,
+            vec![
+                PrunedVersion {
+                    model_key: model.clone(),
+                    version: "gb202-tp1-202611281000".into(),
+                },
+                PrunedVersion {
+                    model_key: model.clone(),
+                    version: "gb202-tp1-202611281000-2".into(),
+                },
+                PrunedVersion {
+                    model_key: model.clone(),
+                    version: "gb202-tp4-202611271000".into(),
+                },
+            ]
+        );
+        assert!(pruned.preserved_default.is_empty());
+        assert!(pruned.preserved_leased.is_empty());
+        assert_eq!(
+            pruned.preserved_unrecognized,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "custom-version".into(),
+            }]
+        );
+        assert!(!old_origin.exists(), "pruned entry origin must be removed");
+        let kept_entry = root.entry(&model, "gb202-tp1-202611281000-10").unwrap();
+        assert!(root.entry_source(&kept_entry).unwrap().is_some());
+        drop(kept_entry);
+
+        assert_eq!(
+            root.versions(&model).unwrap(),
+            vec![
+                "custom-version".to_string(),
+                "gb10-tp1-202611200000".to_string(),
+                "gb202-tp1-202611281000-10".to_string(),
+                "gb202-tp4-202611280900".to_string(),
+            ]
+        );
+
+        let collected = root.collect().unwrap();
+        assert_eq!(collected.objects, 3);
+        assert!(root.payload(id_old_tp1_a).unwrap().is_none());
+        assert!(root.payload(id_old_tp1_b).unwrap().is_none());
+        assert!(root.payload(id_old_tp4).unwrap().is_none());
+        assert!(root.payload(id_shared).unwrap().is_some());
+        assert!(root.payload(id_custom).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_versions_preserves_selected_default_and_leased_entries() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = model_key("owner/pinned").unwrap();
+
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611270900",
+            b"oldest-bytes",
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000",
+            b"selected-default-bytes",
+            true,
+        );
+        let id_leased = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-2",
+            b"leased-bytes",
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-10",
+            b"newest-bytes",
+            false,
+        );
+
+        let lease = root.entry(&model, "gb202-tp1-202611281000-2").unwrap();
+        let first = root.prune_versions().unwrap();
+        assert_eq!(
+            first.removed,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611270900".into(),
+            }]
+        );
+        assert_eq!(
+            first.preserved_default,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000".into(),
+            }]
+        );
+        assert_eq!(
+            first.preserved_leased,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000-2".into(),
+            }]
+        );
+        assert_eq!(
+            root.ref_entry(&model).unwrap().as_deref(),
+            Some("gb202-tp1-202611281000")
+        );
+
+        drop(lease);
+        let second = root.prune_versions().unwrap();
+        assert_eq!(
+            second.removed,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000-2".into(),
+            }]
+        );
+        assert_eq!(
+            second.preserved_default,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000".into(),
+            }]
+        );
+        assert!(second.preserved_leased.is_empty());
+        assert_eq!(root.collect().unwrap().objects, 2);
+        assert!(root.payload(id_leased).unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_versions_never_lets_unreadable_entries_displace_a_readable_anchor() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = model_key("owner/corrupt").unwrap();
+
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611271000",
+            b"old-readable",
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000",
+            b"newest-readable",
+            false,
+        );
+        for broken in [
+            "gb202-tp1-202611291000",
+            "gb10-tp1-202611271000",
+            "gb10-tp1-202611281000",
+        ] {
+            let mut staging = root.stage(&model, broken).unwrap();
+            staging.write("model.safetensors", b"not a valid core").unwrap();
+            drop(staging.commit().unwrap());
+        }
+
+        let pruned = root.prune_versions().unwrap();
+        assert_eq!(
+            pruned.removed,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611271000".into(),
+            }]
+        );
+        assert_eq!(
+            root.versions(&model).unwrap(),
+            vec![
+                "gb10-tp1-202611271000".to_string(),
+                "gb10-tp1-202611281000".to_string(),
+                "gb202-tp1-202611281000".to_string(),
+                "gb202-tp1-202611291000".to_string(),
+            ]
+        );
+        assert_eq!(
+            root.ref_entry(&model).unwrap(),
+            None,
+            "pruning without a default ref must not create one"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8741,6 +9398,106 @@ mod selection_tests {
         // A second signed container makes discovery ambiguous rather than picking one.
         fs::write(entry.directory().join("other.safetensors"), &bytes).unwrap();
         assert!(root.primary(&entry).is_err(), "ambiguous primaries must be rejected");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn capture_streaming_payload_handles_miss_hit_empty_corruption_and_error() {
+        let (path, root) = scratch();
+
+        // Zero-length stream produces no blob and leaves no staging files.
+        let empty = root.capture_streaming_payload(|_| Ok(())).unwrap();
+        assert!(empty.is_none());
+
+        // Cold miss writes once, computes SHA-256, backfills the 4,096-byte header, and publishes.
+        let body: Vec<u8> = (0usize..(131_072 + 17))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let expected_id = PayloadId::of(&body);
+        let (first, first_len) = root
+            .capture_streaming_payload(|writer| {
+                for chunk in body.chunks(4096) {
+                    writer.write_all(chunk)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .expect("non-empty payload must publish");
+        assert_eq!(first.id(), expected_id);
+        assert_eq!(first_len, body.len() as u64);
+        assert_eq!(first.length(), body.len() as u64);
+        let mut stored = vec![0u8; body.len()];
+        first.slice().read_at(0, &mut stored).unwrap();
+        assert_eq!(stored, body);
+        #[cfg(unix)]
+        let first_inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(first.path()).unwrap().ino()
+        };
+
+        // verified_payload returns the installed object on exact match, None on miss, and errors on mismatch.
+        assert!(root
+            .verified_payload(PayloadId::of(b"absent"), 6)
+            .unwrap()
+            .is_none());
+        let verified = root
+            .verified_payload(expected_id, body.len() as u64)
+            .unwrap()
+            .expect("installed blob must verify");
+        assert_eq!(verified.id(), expected_id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(verified.path()).unwrap().ino(), first_inode);
+        }
+        assert!(root
+            .verified_payload(expected_id, body.len() as u64 - 1)
+            .is_err());
+
+        // Warm hit returns the existing immutable inode without replacing it.
+        let (second, second_len) = root
+            .capture_streaming_payload(|writer| writer.write_all(&body))
+            .unwrap()
+            .expect("hit must return existing object");
+        assert_eq!(second.id(), expected_id);
+        assert_eq!(second_len, body.len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(second.path()).unwrap().ino(), first_inode);
+        }
+
+        // Callback error cleans up the temporary file and does not publish.
+        let err = match root.capture_streaming_payload(|writer| {
+            writer.write_all(b"partial")?;
+            Err("simulated capture failure".into())
+        }) {
+            Err(error) => error,
+            Ok(_) => panic!("expected callback failure"),
+        };
+        assert!(err.to_string().contains("simulated capture failure"));
+        assert!(root
+            .payload(PayloadId::of(b"partial"))
+            .unwrap()
+            .is_none());
+
+        // Corrupted installed blob is rejected by both verified_payload and capture_streaming_payload.
+        let blob_path = first.path().to_path_buf();
+        drop((first, verified, second));
+        let mut perms = fs::metadata(&blob_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&blob_path, perms).unwrap();
+        let mut raw = fs::read(&blob_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&blob_path, &raw).unwrap();
+        assert!(root
+            .verified_payload(expected_id, body.len() as u64)
+            .is_err());
+        assert!(root
+            .capture_streaming_payload(|writer| writer.write_all(&body))
+            .is_err());
         let _ = fs::remove_dir_all(path);
     }
 }

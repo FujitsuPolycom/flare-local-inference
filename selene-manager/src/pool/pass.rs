@@ -171,7 +171,7 @@ fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
 pub fn run(job: PassJob) -> Result<PassOut, PassError> {
     let length = job.layout.window_bytes(job.pages, job.row);
     // SAFETY: the pool retains this window unchanged until the pass completes.
-    let window = unsafe { job.regions.bytes(job.region, job.offset, length) }
+    let window = unsafe { job.regions.bytes_read(job.region, job.offset, length) }
         .map_err(|error| PassError::Io(error.to_string()))?;
     compute(&job, window)
 }

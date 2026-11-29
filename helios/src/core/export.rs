@@ -677,7 +677,7 @@ fn publish_inner(
     for (index, rank, body) in ranks {
         builder.rank(index, rank, body)?;
     }
-    let manifest = builder.sign(key)?;
+    let signed = builder.sign_envelope(key)?;
     let publisher = crate::runtime_core::Publisher {
         name: request
             .core
@@ -693,8 +693,9 @@ fn publish_inner(
         public_key: request.public_key,
         development: core.publisher.as_ref().is_some_and(|p| p.development),
     };
-    let verified = crate::core::protection::verify(
-        &manifest,
+    let verified = crate::core::protection::verify_with_bodies(
+        &signed.manifest,
+        signed.body_store(),
         std::slice::from_ref(&publisher),
         crate::core::protection::Selection::Deployment {
             deployment: 0,
@@ -712,16 +713,17 @@ fn publish_inner(
             .collect(),
     };
     schema::validate_locations(&set)?;
-    let bytes = primary_bytes(&manifest, &set, &primary)?;
-    match &mut destination {
-        Destination::Directory(root) => write_primary(root, &bytes)?,
-        Destination::Cache(_, staging) => staging.write("model.safetensors", &bytes)?,
-    }
-    metadata_phase.finish(format!("{} metadata bytes", bytes.len()));
+    let primary_nbytes = match &mut destination {
+        Destination::Directory(root) => write_primary(root, &signed, &set, &primary)?,
+        Destination::Cache(_, staging) => {
+            write_primary_to_file(&staging.directory().join("model.safetensors"), &signed, &set, &primary)?
+        }
+    };
+    metadata_phase.finish(format!("{primary_nbytes} metadata bytes"));
     let mut published: Vec<PublishedPayload> = published.into_values().collect();
     published.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(Published {
-        manifest,
+        manifest: signed.manifest,
         payloads: published,
         directory,
     })
@@ -767,16 +769,69 @@ fn staging_name(destination: &Destination<'_>, name: &str) -> PathBuf {
     }
 }
 
-fn write_primary(root: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
+fn write_primary(
+    root: &Path,
+    signed: &crate::core::protection::SignedEnvelope,
+    set: &wire::LocationSet,
+    payloads: &[(String, Vec<u8>)],
+) -> Result<u64, crate::Error> {
     let temporary = root.join(".model.safetensors.tmp");
     if root.join("model.safetensors").exists() {
         return Err(invalid("primary already exists in the export directory"));
     }
-    std::fs::write(&temporary, bytes).map_err(|e| io("write staged primary", e))?;
-    std::fs::hard_link(&temporary, root.join("model.safetensors"))
-        .map_err(|e| io("publish primary", e))?;
+    let result = write_primary_to_file(&temporary, signed, set, payloads);
+    let nbytes = match result {
+        Ok(nbytes) => nbytes,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if let Err(error) = std::fs::hard_link(&temporary, root.join("model.safetensors")) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io("publish primary", error));
+    }
     std::fs::remove_file(&temporary).map_err(|e| io("remove staged primary", e))?;
-    Ok(())
+    Ok(nbytes)
+}
+
+fn write_primary_to_file(
+    path: &Path,
+    signed: &crate::core::protection::SignedEnvelope,
+    set: &wire::LocationSet,
+    payloads: &[(String, Vec<u8>)],
+) -> Result<u64, crate::Error> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io("create staged primary", e))?;
+    let mut writer = ContainerWriter::new(&mut file, container::PAYLOAD_FORMAT)?;
+    writer.add(
+        crate::core::reader::MANIFEST,
+        signed.manifest.len() as u64,
+        Source::Bytes(signed.manifest.clone()),
+    )?;
+    let locations = wire::LocationSet::encode_to_vec(set);
+    writer.add(
+        crate::core::reader::LOCATIONS,
+        locations.len() as u64,
+        Source::Bytes(locations),
+    )?;
+    for (sha256, bytes) in &signed.external_bodies {
+        let name = crate::core::reader::external_body_tensor(sha256);
+        writer.add(&name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+    }
+    for (name, bytes) in payloads {
+        writer.add(name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+    }
+    writer.finish()?;
+    file.sync_all().map_err(|e| io("sync staged primary", e))?;
+    let nbytes = file
+        .metadata()
+        .map_err(|e| io("stat staged primary", e))?
+        .len();
+    Ok(nbytes)
 }
 
 fn hash_file(path: &Path, nbytes: u64) -> Result<PayloadId, crate::Error> {
@@ -944,31 +999,6 @@ impl Destination<'_> {
     }
 }
 
-fn primary_bytes(
-    manifest: &[u8],
-    set: &wire::LocationSet,
-    payloads: &[(String, Vec<u8>)],
-) -> Result<Vec<u8>, crate::Error> {
-    let mut bytes = Vec::new();
-    let mut writer = ContainerWriter::new(&mut bytes, container::PAYLOAD_FORMAT)?;
-    writer.add(
-        crate::core::reader::MANIFEST,
-        manifest.len() as u64,
-        Source::Bytes(manifest.to_vec()),
-    )?;
-    let locations = wire::LocationSet::encode_to_vec(set);
-    writer.add(
-        crate::core::reader::LOCATIONS,
-        locations.len() as u64,
-        Source::Bytes(locations),
-    )?;
-    for (name, bytes) in payloads {
-        writer.add(name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
-    }
-    writer.finish()?;
-    Ok(bytes)
-}
-
 fn executable_role(kind: wire::ExecutableKind) -> i32 {
     match kind {
         wire::ExecutableKind::Cubin => wire::PayloadRole::Kernels as i32,
@@ -1035,8 +1065,110 @@ fn data_result(total: u64, reused: u64) -> String {
     }
 }
 
-/// Concurrent payload checks or directory installations in one publication phase.
-const MAX_PAYLOAD_INSTALL_WORKERS: usize = 8;
+/// Maximum concurrent payload workers in one assembly or publication phase.
+pub const MAX_PAYLOAD_INSTALL_WORKERS: usize = 8;
+
+/// Execute `work(index)` across up to `max_workers` scoped threads ordered by
+/// descending `weight(index)`, returning outputs in `0..len` declared order.
+///
+/// Scheduling stops after the first worker error, panic, or thread-spawn failure
+/// so remaining queued items do not start. Single-item inputs execute inline
+/// without spawning threads.
+pub fn run_payload_workers<T, E>(
+    len: usize,
+    max_workers: usize,
+    weight: impl Fn(usize) -> u64,
+    work: impl Fn(usize) -> std::result::Result<T, E> + Sync,
+    on_spawn_error: impl FnOnce(std::io::Error) -> E,
+    on_panic: impl Fn() -> E + Sync,
+) -> std::result::Result<Vec<T>, E>
+where
+    T: Send,
+    E: Send,
+{
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |available| available.get())
+        .min(max_workers.max(1))
+        .min(len)
+        .max(1);
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(weight(index)));
+    if workers == 1 {
+        let mut results: Vec<Option<T>> = (0..len).map(|_| None).collect();
+        for index in order {
+            let run_one = std::panic::AssertUnwindSafe(|| work(index));
+            let value = std::panic::catch_unwind(run_one).unwrap_or_else(|_| Err(on_panic()))?;
+            results[index] = Some(value);
+        }
+        return Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every payload item visited"))
+            .collect());
+    }
+
+    let cursor = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..len).map(|_| None).collect());
+    let failure: Mutex<Option<E>> = Mutex::new(None);
+    let mut spawn_error = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || loop {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(&index) = order.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let run_one = std::panic::AssertUnwindSafe(|| work(index));
+                let outcome = std::panic::catch_unwind(run_one).unwrap_or_else(|_| Err(on_panic()));
+                match outcome {
+                    Ok(value) => {
+                        results.lock().expect("payload worker result mutex")[index] = Some(value);
+                    }
+                    Err(error) => {
+                        stopped.store(true, Ordering::Release);
+                        failure
+                            .lock()
+                            .expect("payload worker failure mutex")
+                            .get_or_insert(error);
+                        break;
+                    }
+                }
+            });
+            if let Err(error) = worker {
+                stopped.store(true, Ordering::Release);
+                spawn_error = Some(error);
+                break;
+            }
+        }
+    });
+
+    if let Some(error) = spawn_error {
+        return Err(on_spawn_error(error));
+    }
+    if let Some(error) = failure.into_inner().expect("payload worker failure mutex") {
+        return Err(error);
+    }
+    Ok(results
+        .into_inner()
+        .expect("payload worker result mutex")
+        .into_iter()
+        .map(|slot| slot.expect("every payload worker item must record a result"))
+        .collect())
+}
 
 /// Install or re-verify one data phase's payloads and record their locations
 /// in listed order. Returns the cached weight bytes linked without hashing.
@@ -1085,48 +1217,24 @@ fn install_phase_payloads(
         .iter()
         .map(|payload| located.insert(payload.id, ()).is_none())
         .collect();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |workers| workers.get())
-        .min(MAX_PAYLOAD_INSTALL_WORKERS)
-        .min(payloads.len())
-        .max(1);
-    let cursor = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(
-        (0..payloads.len())
-            .map(|_| None)
-            .collect::<Vec<Option<Result<(), crate::Error>>>>(),
-    );
-    let mut spawn_error = None;
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, || loop {
-                let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(payload) = payloads.get(index) else {
-                    break;
-                };
-                phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
-                let result = if installs[index] {
-                    install_directory_payload(root, payload)
-                } else {
-                    verify_payload_source(payload).map(|_| ())
-                };
-                if result.is_ok() {
-                    phase.advance_bytes(payload.nbytes());
-                }
-                results.lock().expect("payload installation result mutex")[index] = Some(result);
-            });
-            if let Err(error) = worker {
-                spawn_error = Some(error);
-                break;
+    run_payload_workers(
+        payloads.len(),
+        MAX_PAYLOAD_INSTALL_WORKERS,
+        |index| payloads[index].nbytes(),
+        |index| {
+            let payload = &payloads[index];
+            phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
+            if installs[index] {
+                install_directory_payload(root, payload)?;
+            } else {
+                verify_payload_source(payload)?;
             }
-        }
-    });
-    if let Some(error) = spawn_error {
-        return Err(invalid(format!("spawn payload installer: {error}")));
-    }
-    for result in results.into_inner().expect("payload installation result mutex") {
-        result.expect("every payload installation worker must record a result")?;
-    }
+            phase.advance_bytes(payload.nbytes());
+            Ok(())
+        },
+        |error| invalid(format!("spawn payload installer: {error}")),
+        || invalid("payload installer worker panicked"),
+    )?;
     for (payload, install) in payloads.iter().zip(installs) {
         if install {
             locations.push(wire::PayloadLocation {
@@ -1163,85 +1271,48 @@ fn install_cache_phase_payloads(
     phase: &crate::startup::Phase,
 ) -> Result<u64, crate::Error> {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     let mut seen: std::collections::BTreeSet<_> = located.keys().copied().collect();
     let installs: Vec<_> = payloads
         .iter()
         .map(|payload| seen.insert(payload.id))
         .collect();
-    let mut order: Vec<usize> = (0..payloads.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(payloads[index].nbytes()));
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |workers| workers.get())
-        .min(MAX_PAYLOAD_INSTALL_WORKERS)
-        .min(payloads.len())
-        .max(1);
     let staging = Mutex::new(staging);
     let reused_bytes = AtomicU64::new(0);
-    let cursor = AtomicUsize::new(0);
-    let failure: Mutex<Option<crate::Error>> = Mutex::new(None);
-    let publish = |index: usize| -> Result<(), crate::Error> {
-        let payload = &payloads[index];
-        phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
-        let object = match reused_weight(payload, weights)? {
-            Some(object) => {
-                reused_bytes.fetch_add(payload.nbytes(), Ordering::Relaxed);
-                installs[index].then(|| object.clone())
-            }
-            None => {
-                verify_payload_source(payload)?;
-                if installs[index] {
-                    Some(resolve_cache_object(root, payload, no_weights && is_weight(payload))?)
-                } else {
-                    None
+    run_payload_workers(
+        payloads.len(),
+        MAX_PAYLOAD_INSTALL_WORKERS,
+        |index| payloads[index].nbytes(),
+        |index| {
+            let payload = &payloads[index];
+            phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
+            let object = match reused_weight(payload, weights)? {
+                Some(object) => {
+                    reused_bytes.fetch_add(payload.nbytes(), Ordering::Relaxed);
+                    installs[index].then(|| object.clone())
                 }
-            }
-        };
-        if let Some(object) = object {
-            staging
-                .lock()
-                .map_err(|_| invalid("cache staging lock poisoned"))?
-                .link(&object, &payload.relative)?;
-        }
-        phase.advance_bytes(payload.nbytes());
-        Ok(())
-    };
-    let mut spawn_error = None;
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, || loop {
-                if failure.lock().expect("cache payload worker mutex").is_some() {
-                    break;
+                None => {
+                    verify_payload_source(payload)?;
+                    if installs[index] {
+                        Some(resolve_cache_object(root, payload, no_weights && is_weight(payload))?)
+                    } else {
+                        None
+                    }
                 }
-                let Some(&index) = order.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
-                    break;
-                };
-                // A panic stops new payloads like any other error.
-                let publish_one = std::panic::AssertUnwindSafe(|| publish(index));
-                let result = std::panic::catch_unwind(publish_one)
-                    .unwrap_or_else(|_| Err(invalid("cache payload worker panicked")));
-                if let Err(error) = result {
-                    failure.lock().expect("cache payload worker mutex").get_or_insert(error);
-                    break;
-                }
-            });
-            if let Err(error) = worker {
-                failure
+            };
+            if let Some(object) = object {
+                staging
                     .lock()
-                    .expect("cache payload worker mutex")
-                    .get_or_insert(invalid("cache payload worker stopped"));
-                spawn_error = Some(error);
-                break;
+                    .map_err(|_| invalid("cache staging lock poisoned"))?
+                    .link(&object, &payload.relative)?;
             }
-        }
-    });
-    if let Some(error) = spawn_error {
-        return Err(invalid(format!("spawn cache payload worker: {error}")));
-    }
-    if let Some(error) = failure.into_inner().expect("cache payload worker mutex") {
-        return Err(error);
-    }
+            phase.advance_bytes(payload.nbytes());
+            Ok(())
+        },
+        |error| invalid(format!("spawn cache payload worker: {error}")),
+        || invalid("cache payload worker panicked"),
+    )?;
     for (payload, install) in payloads.iter().zip(installs) {
         if install {
             locations.push(wire::PayloadLocation {
@@ -3142,5 +3213,124 @@ mod tests {
             sources: vec![part],
         }];
         assert!(assemble(&output, &ranks).is_err());
+    }
+
+    #[test]
+    fn run_payload_workers_orders_handles_errors_and_catches_panics() {
+        use std::sync::Mutex;
+
+        let empty = run_payload_workers::<usize, String>(
+            0,
+            MAX_PAYLOAD_INSTALL_WORKERS,
+            |_| 0,
+            |index| Ok(index),
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Single-worker path: visits items largest-first, returns declared order,
+        // halts on first error, and converts panics through on_panic.
+        let weights = [10u64, 40, 20, 30];
+        let visited = Mutex::new(Vec::new());
+        let outputs = run_payload_workers::<usize, String>(
+            weights.len(),
+            1,
+            |index| weights[index],
+            |index| {
+                visited.lock().unwrap().push(index);
+                Ok(index * 10)
+            },
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap();
+        assert_eq!(*visited.lock().unwrap(), vec![1, 3, 2, 0]);
+        assert_eq!(outputs, vec![0, 10, 20, 30]);
+
+        let visited_before_err = Mutex::new(Vec::new());
+        let err = run_payload_workers::<usize, String>(
+            weights.len(),
+            1,
+            |index| weights[index],
+            |index| {
+                visited_before_err.lock().unwrap().push(index);
+                if index == 3 {
+                    return Err("failed at 3".to_string());
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "failed at 3");
+        assert_eq!(*visited_before_err.lock().unwrap(), vec![1, 3]);
+
+        let visited_before_panic = Mutex::new(Vec::new());
+        let panic_err = run_payload_workers::<usize, String>(
+            weights.len(),
+            1,
+            |index| weights[index],
+            |index| {
+                visited_before_panic.lock().unwrap().push(index);
+                if index == 3 {
+                    panic!("simulated single-worker panic");
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "worker panicked".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(panic_err, "worker panicked");
+        assert_eq!(*visited_before_panic.lock().unwrap(), vec![1, 3]);
+
+        // Multi-worker path: restores declared 0..len output order and handles
+        // both errors and panics without unwinding.
+        let multi_weights = [1u64, 8, 2, 7, 3, 6, 4, 5];
+        let multi_out = run_payload_workers::<usize, String>(
+            multi_weights.len(),
+            4,
+            |index| multi_weights[index],
+            |index| Ok(index + 100),
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap();
+        assert_eq!(multi_out, (100..108).collect::<Vec<_>>());
+
+        let multi_err = run_payload_workers::<usize, String>(
+            multi_weights.len(),
+            4,
+            |index| multi_weights[index],
+            |index| {
+                if index == 1 {
+                    return Err("multi failure".to_string());
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(multi_err, "multi failure");
+
+        let multi_panic = run_payload_workers::<usize, String>(
+            multi_weights.len(),
+            4,
+            |index| multi_weights[index],
+            |index| {
+                if index == 1 {
+                    panic!("simulated multi-worker panic");
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "multi panic caught".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(multi_panic, "multi panic caught");
     }
 }

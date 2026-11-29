@@ -7,9 +7,10 @@
 //! Download prepared cores from hardware-specific Hugging Face revisions.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hf_hub::{
@@ -312,6 +313,7 @@ fn download_with_token_at(
         trust_store,
         supplied_profiles,
         None,
+        None,
         true,
         counters,
     )
@@ -328,6 +330,7 @@ fn download_for_model_at(
     trust_store: Option<&std::path::Path>,
     supplied_profiles: &[flare_helios::runtime_core::Publisher],
     expected_model: Option<&str>,
+    update_commit: Option<&str>,
     select_default: bool,
     counters: Option<flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<flare_helios::core::cache::Entry> {
@@ -425,12 +428,18 @@ fn download_for_model_at(
         check_cancel(Some(&report.progress))?;
 
         report.progress.set_phase(AcquisitionPhase::Checking);
+        let target = update_commit.map(|commit| {
+            Repo::with_revision(id.to_owned(), RepoType::Model, commit.to_owned())
+        });
         let (pinned, filename) = resolve_primary_target(
             &api,
-            &repo,
+            target.as_ref().unwrap_or(&repo),
             options.filename.as_deref(),
             Some(&report.progress),
         )?;
+        if update_commit.is_some_and(|commit| commit != pinned.revision()) {
+            return Err("Hugging Face did not resolve the requested update commit".into());
+        }
         if let Some((entry, expected_envelope, resolved_sizes)) = warm_entry_for_commit(
             &model_root,
             id,
@@ -504,8 +513,8 @@ fn download_for_model_at(
             if let Some(expected) = expected_model.filter(|_| !legacy) {
                 use flare_helios::core::{cache, protection, reader};
                 let metadata = reader::Metadata::open(&primary)?;
-                let catalog = protection::verify(
-                    &metadata.envelope,
+                let catalog = protection::verify_metadata(
+                    &metadata,
                     &publishers,
                     protection::Selection::Catalog,
                 )?;
@@ -1132,20 +1141,23 @@ fn fetch_tree_identities(
             if entry.kind != "file" || entry.path.is_empty() {
                 continue;
             }
-            let (etag, size) = match (entry.lfs, entry.size) {
+            let (etag, size, sha256) = match (entry.lfs, entry.size) {
                 (Some(lfs), _) => {
                     let oid = lfs.oid.trim().trim_matches('"').to_owned();
                     if oid.is_empty() {
                         continue;
                     }
-                    (oid, lfs.size)
+                    // Git-LFS object IDs are authoritative SHA-256 digests of the
+                    // stored file bytes, carried bare without a `sha256:` prefix.
+                    let sha256 = parse_sha256_hex(oid.strip_prefix("sha256:").unwrap_or(&oid));
+                    (oid, lfs.size, sha256)
                 }
                 (None, Some(size)) => {
                     let oid = entry.oid.trim().trim_matches('"').to_owned();
                     if oid.is_empty() {
                         continue;
                     }
-                    (oid, size)
+                    (oid, size, None)
                 }
                 _ => continue,
             };
@@ -1158,6 +1170,7 @@ fn fetch_tree_identities(
                     commit: commit.to_owned(),
                     etag,
                     size,
+                    sha256,
                 },
             );
         }
@@ -1296,7 +1309,7 @@ fn pending_network_from_identities(
         if std::fs::symlink_metadata(transport.blob(&folder, &key))
             .is_ok_and(|info| info.is_file() && info.len() == size)
         {
-            if content_digest(identity.etag()).is_some() {
+            if identity.sha256().is_some() {
                 settled = false;
                 saved = 0;
             } else {
@@ -1308,7 +1321,7 @@ fn pending_network_from_identities(
             saved = info.len().min(size);
         }
         if saved < size
-            && cached_identity(identity.etag()).is_some()
+            && (identity.sha256().is_some() || cached_identity(identity.etag()).is_some())
             && transport.hub_cache.as_ref().is_some_and(|hub_cache| {
                 std::fs::metadata(
                     hub_cache
@@ -1555,6 +1568,12 @@ impl Transport {
             return 0;
         };
         let destination = self.blob(folder, key);
+        // Serialize with any concurrent transfer or adoption of the same content
+        // so an existing complete blob is never overwritten and crash orphans stay
+        // reclaimable under `<key>.lock`.
+        let Ok(Some(_destination_lock)) = try_lock_exclusive(&self.lock(folder, key)) else {
+            return 0;
+        };
         if destination.exists() {
             return 0;
         }
@@ -1564,7 +1583,7 @@ impl Transport {
         if std::fs::create_dir_all(parent).is_err() {
             return 0;
         }
-        if publish_copy(source, &destination).is_err() {
+        if publish_copy(source, &destination, key, false).is_err() {
             return 0;
         }
         let _ = sync_directory(parent);
@@ -1598,7 +1617,7 @@ impl Transport {
         if std::fs::create_dir_all(parent).is_err() {
             return 0;
         }
-        if publish_copy(source, &destination).is_err() {
+        if publish_copy(source, &destination, key, true).is_err() {
             return 0;
         }
         let _ = sync_directory(parent);
@@ -1606,23 +1625,20 @@ impl Transport {
     }
 }
 
-/// Copy `source` into a uniquely named temporary file and publish it at
-/// `destination` without ever replacing existing content there. The legacy
-/// source is only read.
-fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
+/// Copy `source` into a uniquely named temporary file (`<parent>/.<key>.adopt-<pid>-<n>`)
+/// and publish it at `destination`. When `replace` is false, an existing destination
+/// is never overwritten; when `replace` is true, an existing resumable partial is
+/// replaced atomically under `<key>.lock`. The legacy source is only read.
+fn publish_copy(source: &Path, destination: &Path, key: &str, replace: bool) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = destination.parent() else {
         return Err("published file has no parent directory".into());
     };
-    let name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let mut temporary = None;
     for _ in 0..64 {
         let candidate = parent.join(format!(
-            ".adopt-{}-{}-{name}",
+            ".{key}.adopt-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1632,8 +1648,16 @@ fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
             .open(&candidate)
         {
             Ok(mut file) => {
-                std::io::copy(&mut std::fs::File::open(source)?, &mut file)?;
-                file.sync_all()?;
+                let copied = (|| -> Result<()> {
+                    std::io::copy(&mut std::fs::File::open(source)?, &mut file)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(error) = copied {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
                 temporary = Some(candidate);
                 break;
             }
@@ -1644,11 +1668,12 @@ fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
     let Some(temporary) = temporary else {
         return Err("cannot allocate an adoption temporary file".into());
     };
-    // Hardlinking publishes only when no destination exists. When a shorter
-    // destination is already resumable, replace it atomically under its lock.
+    // Hardlinking publishes only when no destination exists. When `replace` is true
+    // (replacing a shorter resumable partial under `<key>.lock`), fall back to
+    // atomic rename; otherwise reject without overwriting existing content.
     match std::fs::hard_link(&temporary, destination) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && replace => {
             if let Err(error) = std::fs::rename(&temporary, destination) {
                 let _ = std::fs::remove_file(&temporary);
                 return Err(error.into());
@@ -1725,12 +1750,8 @@ fn blob_key(etag: &str) -> Result<String> {
     Ok(key)
 }
 
-/// SHA-256 the Hub publishes for a file, when its ETag states one explicitly.
-///
-/// A bare 64-hex ETag is opaque: without the `sha256:` prefix it is not an
-/// authoritative content identity, so no digest is assumed.
-fn content_digest(etag: &str) -> Option<[u8; 32]> {
-    let hex = etag.strip_prefix("sha256:")?;
+/// Parse a bare 64-character lowercase/uppercase hex SHA-256 digest.
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -1740,6 +1761,15 @@ fn content_digest(etag: &str) -> Option<[u8; 32]> {
         digest[index] = u8::from_str_radix(text, 16).ok()?;
     }
     Some(digest)
+}
+
+/// SHA-256 the Hub publishes for a file, when its ETag states one explicitly.
+///
+/// A bare 64-hex ETag is opaque: without the `sha256:` prefix it is not an
+/// authoritative content identity, so no digest is assumed.
+fn content_digest(etag: &str) -> Option<[u8; 32]> {
+    let hex = etag.strip_prefix("sha256:")?;
+    parse_sha256_hex(hex)
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
@@ -1866,16 +1896,20 @@ fn source_selector(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct HubOrigin {
-    repository: String,
-    revision: String,
-    commit: String,
-    filename: Option<String>,
-    sizes: Vec<u32>,
+pub(crate) struct HubOrigin {
+    pub repository: String,
+    pub revision: String,
+    pub commit: String,
+    pub filename: Option<String>,
+    pub sizes: Vec<u32>,
     expected_envelope: [u8; 32],
 }
 
 impl HubOrigin {
+    pub fn tracks_revision(&self) -> bool {
+        !self.revision.eq_ignore_ascii_case(&self.commit)
+    }
+
     fn from_reference(reference: &flare_helios::core::cache::SourceRef) -> Result<Self> {
         let (provider, repository_id, revision, filename, sizes): (
             String,
@@ -1908,13 +1942,34 @@ impl HubOrigin {
     }
 }
 
-fn entry_origin(
+pub(crate) fn entry_origin(
     store: &flare_helios::core::cache::Root,
     entry: &flare_helios::core::cache::Entry,
 ) -> Result<Option<HubOrigin>> {
     if let Some(reference) = store.entry_source(entry)? {
         return HubOrigin::from_reference(&reference).map(Some);
     }
+    let origin = recover_entry_origin(store, entry)?;
+    if let Some(origin) = &origin {
+        store.publish_entry_source(
+            &source_selector(
+                &origin.repository,
+                &origin.revision,
+                origin.filename.as_deref(),
+                &origin.sizes,
+            ),
+            &origin.commit,
+            entry,
+            origin.expected_envelope,
+        )?;
+    }
+    Ok(origin)
+}
+
+fn recover_entry_origin(
+    store: &flare_helios::core::cache::Root,
+    entry: &flare_helios::core::cache::Entry,
+) -> Result<Option<HubOrigin>> {
     // Source selectors can recover an origin only when they identify one acquisition unambiguously.
     let mut origins = std::collections::BTreeSet::new();
     for reference in store.entry_source_refs(entry)? {
@@ -1941,21 +1996,211 @@ fn entry_origin(
     if origins.len() > 1 {
         return Err("model version has multiple recorded Hugging Face origins; download the intended source explicitly to record its origin".into());
     }
-    let origin = origins.into_iter().next();
-    if let Some(origin) = &origin {
-        store.publish_entry_source(
-            &source_selector(
-                &origin.repository,
-                &origin.revision,
-                origin.filename.as_deref(),
-                &origin.sizes,
-            ),
-            &origin.commit,
-            entry,
-            origin.expected_envelope,
-        )?;
+    Ok(origins.into_iter().next())
+}
+
+pub(crate) type HubRevisionKey = (String, String);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstalledHubCore {
+    pub(crate) model: String,
+    pub(crate) origin: HubOrigin,
+    pub(crate) ready_sizes: Vec<u32>,
+}
+
+impl InstalledHubCore {
+    /// Read cached acquisition provenance for an inventory entry.
+    pub fn read(
+        store: &flare_helios::core::cache::Root,
+        entry: &flare_helios::core::cache::Entry,
+        ready_sizes: Vec<u32>,
+    ) -> Result<Option<Self>> {
+        let origin = match store.entry_source(entry)? {
+            Some(reference) => Some(HubOrigin::from_reference(&reference)?),
+            None => recover_entry_origin(store, entry)?,
+        };
+        Ok(origin.map(|origin| Self { model: entry.model().into(), origin, ready_sizes }))
     }
-    Ok(origin)
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelUpdateNotice {
+    pub commit: String,
+    pub updated_at: String,
+}
+
+pub(crate) fn update_notice<'a>(
+    core: &InstalledHubCore,
+    revision: &HubRevision,
+    mut installed: impl Iterator<Item = &'a InstalledHubCore>,
+) -> Option<ModelUpdateNotice> {
+    let filename = revision.updated_filename(&core.origin)?;
+    let already_installed = installed.any(|candidate| {
+        candidate.model == core.model
+            && candidate.origin.repository.eq_ignore_ascii_case(&core.origin.repository)
+            && candidate.origin.commit.eq_ignore_ascii_case(revision.commit())
+            && candidate.origin.filename.as_deref() == Some(filename.as_str())
+            && core.origin.sizes.iter().all(|size| candidate.ready_sizes.contains(size))
+    });
+    (!already_installed).then(|| ModelUpdateNotice {
+        commit: revision.commit().into(),
+        updated_at: revision.updated_at.clone().unwrap_or_default(),
+    })
+}
+
+#[derive(Debug)]
+pub struct CoreUpdateReport {
+    pub installed_updated_at: Option<String>,
+    pub update_available: Option<bool>,
+    pub update: Option<ModelUpdateNotice>,
+}
+
+/// Resolve dates and update availability for installed cores without downloading model data.
+pub fn check_core_updates(options: &HubOptions, installed: &[InstalledHubCore]) -> Vec<CoreUpdateReport> {
+    let client = if options.offline || installed.is_empty() {
+        None
+    } else {
+        RevisionClient::new(options).ok()
+    };
+    core_update_reports(client.as_ref(), installed)
+}
+
+fn core_update_reports(client: Option<&RevisionClient>, installed: &[InstalledHubCore]) -> Vec<CoreUpdateReport> {
+    let mut revisions = HashMap::new();
+    let mut dates = HashMap::new();
+    if let Some(client) = client {
+        let branches = installed.iter().map(|core| &core.origin).filter(|origin| origin.tracks_revision())
+            .map(|origin| (origin.repository.clone(), origin.revision.clone())).collect();
+        let commits = installed.iter().map(|core| &core.origin)
+            .map(|origin| (origin.repository.clone(), origin.commit.to_ascii_lowercase())).collect();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        client.scan_revisions(branches, commits, || Instant::now() >= deadline, |key, _, revision| {
+            if let Some(date) = &revision.updated_at {
+                dates.insert((key.0.clone(), revision.commit().to_ascii_lowercase()), date.clone());
+            }
+            revisions.insert(key, revision);
+            true
+        });
+    }
+    installed.iter().map(|core| {
+        let origin = &core.origin;
+        let head = revisions.get(&(origin.repository.clone(), origin.revision.clone()));
+        let (update_available, update) = if origin.tracks_revision() {
+            let update = head.and_then(|revision| update_notice(core, revision, installed.iter()));
+            (head.map(|_| update.is_some()), update)
+        } else {
+            (Some(false), None)
+        };
+        CoreUpdateReport {
+            installed_updated_at: dates.get(&(origin.repository.clone(), origin.commit.to_ascii_lowercase())).cloned(),
+            update_available,
+            update,
+        }
+    }).collect()
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(crate) struct HubRevision {
+    #[serde(flatten)]
+    info: RepoInfo,
+    #[serde(rename = "lastModified")]
+    pub updated_at: Option<String>,
+}
+
+impl HubRevision {
+    pub fn commit(&self) -> &str {
+        &self.info.sha
+    }
+
+    pub fn date_at(&self, commit: &str) -> Option<&str> {
+        self.updated_at.as_deref().filter(|_| self.commit().eq_ignore_ascii_case(commit))
+    }
+
+    pub fn updated_filename(&self, origin: &HubOrigin) -> Option<String> {
+        if self.commit().eq_ignore_ascii_case(&origin.commit) {
+            return None;
+        }
+        let filename = choose_file(
+            self.info.siblings.iter().map(|file| file.rfilename.clone()),
+            origin.filename.as_deref(),
+        ).ok()?;
+        self.info.siblings.iter().any(|file| file.rfilename == filename).then_some(filename)
+    }
+}
+
+pub(crate) struct RevisionClient {
+    agent: ureq::Agent,
+    token: Option<String>,
+    endpoint: String,
+}
+
+impl RevisionClient {
+    pub fn new(options: &HubOptions) -> Result<Self> {
+        Ok(Self::at("https://huggingface.co", token(options)?))
+    }
+
+    fn at(endpoint: &str, token: Option<String>) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(4)))
+            .max_redirects(0)
+            .build()
+            .into();
+        Self { agent, token, endpoint: endpoint.into() }
+    }
+
+    pub fn revision(&self, repository: &str, revision: &str) -> Result<HubRevision> {
+        let get = |revision: &str| -> std::result::Result<_, ureq::Error> {
+            let encoded: String = url::form_urlencoded::byte_serialize(revision.as_bytes()).collect();
+            let mut request = self.agent.get(format!(
+                "{}/api/models/{repository}/revision/{encoded}", self.endpoint
+            ));
+            if let Some(token) = &self.token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            request.call()?.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
+        };
+        let body = match get(revision) {
+            Err(ureq::Error::StatusCode(404)) if tp1_revision_alias(revision) => {
+                get(&format!("{revision}-tp1"))?
+            }
+            result => result?,
+        };
+        let mut remote: HubRevision = serde_json::from_str(&body)?;
+        validate_commit(remote.commit())?;
+        remote.updated_at = remote.updated_at.filter(|date| !date.is_empty() && date.len() <= 64);
+        Ok(remote)
+    }
+
+    pub(crate) fn scan_revisions(
+        &self,
+        branches: BTreeSet<HubRevisionKey>,
+        commits: BTreeSet<HubRevisionKey>,
+        stopped: impl Fn() -> bool,
+        mut publish: impl FnMut(HubRevisionKey, Instant, HubRevision) -> bool,
+    ) {
+        let mut dated_commits = BTreeSet::new();
+        let lookups = branches.into_iter().map(|key| (key, false))
+            .chain(commits.into_iter().map(|key| (key, true)));
+        for (key, pinned) in lookups {
+            if stopped() {
+                break;
+            }
+            if pinned && dated_commits.contains(&key) {
+                continue;
+            }
+            let checked_at = Instant::now();
+            let Ok(remote) = self.revision(&key.0, &key.1) else { continue; };
+            if pinned && !remote.commit().eq_ignore_ascii_case(&key.1) {
+                continue;
+            }
+            if remote.updated_at.is_some() {
+                dated_commits.insert((key.0.clone(), remote.commit().to_ascii_lowercase()));
+            }
+            if !publish(key, checked_at, remote) {
+                break;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2072,6 +2317,7 @@ fn refresh_model_at(
         trust_store,
         supplied_profiles,
         Some(entry.model()),
+        None,
         true,
         None,
     )
@@ -2804,7 +3050,12 @@ fn plan_payload_acquisition<'a>(
 
         let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes)?;
         let staging = store.stage_named(&model_key, &candidate)?;
-        let plan = store.plan_acquisition_with(source, &derivation::Limits::default(), progress)?;
+        let plan = store.plan_acquisition_for_model(
+            source,
+            &derivation::Limits::default(),
+            Some(&model_key),
+            progress,
+        )?;
         Ok(PayloadAcquisition::Planned { plan, staging })
     })();
     if let Some(tree) = cleanup {
@@ -3135,6 +3386,17 @@ fn fetch_primary(
     fetch_primary_with_progress(api, transport, repo, requested, None, None)
 }
 
+fn tp1_revision_alias(revision: &str) -> bool {
+    revision.starts_with("gb") && flare_helios::core::naming::PLATFORMS.contains(&revision)
+}
+
+fn validate_commit(commit: &str) -> Result<()> {
+    if commit.len() != 40 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Hugging Face returned an invalid commit ID".into());
+    }
+    Ok(())
+}
+
 fn resolve_revision(
     api: &Api,
     repo: &Repo,
@@ -3145,8 +3407,7 @@ fn resolve_revision(
     let info = match with_transient_retry(|| api.repo(repo.clone()).info()) {
         Err(ApiError::RequestError(error))
             if matches!(error.as_ref(), ureq::Error::StatusCode(404))
-                && revision.starts_with("gb")
-                && flare_helios::core::naming::PLATFORMS.contains(&revision) =>
+                && tp1_revision_alias(revision) =>
         {
             check_cancel(progress)?;
             let alias = format!("{revision}-tp1");
@@ -3156,10 +3417,31 @@ fn resolve_revision(
         }
         result => result?,
     };
-    if info.sha.len() != 40 || !info.sha.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Hugging Face returned an invalid commit ID".into());
-    }
+    validate_commit(&info.sha)?;
     Ok(info)
+}
+
+#[derive(Debug)]
+struct RevisionLookupError {
+    repository: String,
+    revision: String,
+    source: Box<dyn std::error::Error>,
+}
+
+impl std::fmt::Display for RevisionLookupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "cannot resolve {}@{}: {}",
+            self.repository, self.revision, self.source
+        )
+    }
+}
+
+impl std::error::Error for RevisionLookupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 fn resolve_primary_target(
@@ -3168,7 +3450,21 @@ fn resolve_primary_target(
     requested: Option<&str>,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<(Repo, String)> {
-    let info = resolve_revision(api, repo, progress)?;
+    let info = resolve_revision(api, repo, progress).map_err(|source| {
+        if matches!(
+            source.downcast_ref::<ApiError>(),
+            Some(ApiError::RequestError(error))
+                if matches!(error.as_ref(), ureq::Error::StatusCode(404))
+        ) {
+            Box::new(RevisionLookupError {
+                repository: repo.url(),
+                revision: repo.revision().to_owned(),
+                source,
+            })
+        } else {
+            source
+        }
+    })?;
     let filename = choose_file(
         info.siblings.into_iter().map(|file| file.rfilename),
         requested,
@@ -3568,7 +3864,7 @@ fn fetch_file_with_identity_and_streams(
             // A stated SHA-256 identity is checked before the bytes are reused,
             // so a size-correct but corrupt transport file cannot poison an
             // install. Opaque identities are checked by signed validation.
-            if let Some(digest) = content_digest(metadata.etag())
+            if let Some(digest) = metadata.sha256()
                 && !blob_matches(&blob, metadata.size(), digest, progress)?
             {
                 quarantine(&blob)?;
@@ -3593,7 +3889,13 @@ fn fetch_file_with_identity_and_streams(
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let adopted = match (cached_identity(metadata.etag()), &transport.hub_cache) {
+            let adopted = match (
+                metadata
+                    .sha256()
+                    .map(CachedIdentity::Sha256)
+                    .or_else(|| cached_identity(metadata.etag())),
+                &transport.hub_cache,
+            ) {
                 (Some(identity), Some(hub_cache)) => adopt_hub_file(
                     hub_cache,
                     &folder,
@@ -5004,6 +5306,9 @@ struct FileIdentity {
     commit: String,
     etag: String,
     size: u64,
+    /// Authoritative SHA-256 of the file bytes when stated explicitly by the
+    /// Hub (Git-LFS `lfs.oid` from the tree API or a `sha256:`-prefixed ETag).
+    sha256: Option<[u8; 32]>,
 }
 
 impl FileIdentity {
@@ -5017,6 +5322,10 @@ impl FileIdentity {
 
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn sha256(&self) -> Option<[u8; 32]> {
+        self.sha256
     }
 }
 
@@ -5129,6 +5438,7 @@ fn file_identity_with_agent(
             {
                 return Ok(FileIdentity {
                     commit: commit.clone(),
+                    sha256: content_digest(etag),
                     etag: etag.clone(),
                     size,
                 });
@@ -5156,7 +5466,13 @@ fn file_identity_with_agent(
                 "Hugging Face returned an incomplete file identity",
             ));
         };
-        return Ok(FileIdentity { commit, etag, size });
+        let sha256 = content_digest(&etag);
+        return Ok(FileIdentity {
+            commit,
+            etag,
+            size,
+            sha256,
+        });
     }
     unreachable!("the bounded redirect loop returns or errors")
 }
@@ -5348,7 +5664,7 @@ fn transfer_blob_with_streams(
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let size = metadata.size();
-    let expected = content_digest(metadata.etag());
+    let expected = metadata.sha256();
     if std::fs::symlink_metadata(part).is_ok_and(|info| info.len() > size) {
         let quarantined = quarantine(part)?;
         log::info!(
@@ -5793,6 +6109,122 @@ pub(crate) mod tests {
         worker.join().unwrap();
         assert_eq!(selected.id(), original);
         assert!(store.evict(selected.model(), selected.id()).is_err());
+    }
+
+    #[test]
+    fn core_update_reports_use_the_date_of_each_commit_and_suppress_installed_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, entry, _, _) = origin_fixture(temp.path());
+        let mut older = InstalledHubCore::read(&store, &entry, vec![1]).unwrap().unwrap();
+        let mut current = older.clone();
+        older.origin.commit = "a".repeat(40);
+        current.origin.revision = COMMIT.into();
+        let installed_date = "2026-10-22T08:30:00.000Z";
+        let update_date = "2026-11-05T18:06:29.000Z";
+        let response = |commit: &str, date: &str| publisher_response(serde_json::json!({
+            "sha": commit,
+            "lastModified": date,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        }).to_string().as_bytes());
+        let routes = HubRoutes::default()
+            .document("/api/models/publisher/prepared/revision/gb10", response(COMMIT, update_date))
+            .document(format!("/api/models/publisher/prepared/revision/{}", older.origin.commit),
+                response(&older.origin.commit, installed_date));
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let client = RevisionClient::at(&endpoint, None);
+
+        let only_older = core_update_reports(Some(&client), std::slice::from_ref(&older));
+        assert_eq!(only_older[0].installed_updated_at.as_deref(), Some(installed_date));
+        assert_eq!(only_older[0].update_available, Some(true));
+        let notice = only_older[0].update.as_ref().unwrap();
+        assert_eq!(notice.commit, COMMIT);
+        assert_eq!(notice.updated_at, update_date);
+
+        let both = core_update_reports(Some(&client), &[older.clone(), current]);
+        assert_eq!(both[0].installed_updated_at.as_deref(), Some(installed_date));
+        assert_eq!(both[0].update_available, Some(false));
+        assert!(both[0].update.is_none());
+        assert_eq!(both[1].installed_updated_at.as_deref(), Some(update_date));
+        assert_eq!(both[1].update_available, Some(false));
+        let offline = check_core_updates(&HubOptions { offline: true, ..Default::default() }, &[older]);
+        assert!(offline[0].update_available.is_none() && offline[0].installed_updated_at.is_none());
+        worker.join().unwrap();
+        assert!(log.lock().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn desktop_update_checks_the_acquisition_branch_and_installs_the_reported_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, old, publisher, mut options) = origin_fixture(&temp.path().join("original"));
+        let mut origin = entry_origin(&store, &old).unwrap().unwrap();
+        origin.commit = "a".repeat(40);
+        let selector = source_selector(
+            &origin.repository, &origin.revision, origin.filename.as_deref(), &origin.sizes,
+        );
+        store.publish_entry_source(&selector, &origin.commit, &old, origin.expected_envelope)
+            .unwrap();
+
+        let (core, _, updated_publisher, _) = signed_payload_fixture(&temp.path().join("updated"));
+        let date = "2026-11-05T18:06:29.000Z";
+        let body = serde_json::json!({
+            "sha": COMMIT,
+            "lastModified": date,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        }).to_string();
+        let branch = "/api/models/publisher/prepared/revision/gb10";
+        let alias = "/api/models/publisher/prepared/revision/gb10-tp1";
+        let installed_date = "2026-10-22T08:30:00.000Z";
+        let installed = serde_json::json!({
+            "sha": origin.commit,
+            "lastModified": installed_date,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        }).to_string();
+        let routes = core_routes(&core, &origin.repository, COMMIT)
+            .document(branch, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+            .document(alias, publisher_response(body.as_bytes()))
+            .document(format!("/api/models/publisher/prepared/revision/{}", origin.commit), publisher_response(installed.as_bytes()))
+            .document("/api/models/publisher/prepared/revision/without-core", metadata_response_with(&["README.md"]));
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let client = RevisionClient::at(&endpoint, None);
+        let remote = client.revision(&origin.repository, &origin.revision).unwrap();
+        assert_eq!(remote.updated_filename(&origin).as_deref(), Some("model.safetensors"));
+        assert_eq!(remote.updated_at.as_deref(), Some(date));
+        assert_eq!(remote.date_at(&origin.commit), None);
+        let existing = client.revision(&origin.repository, &origin.commit).unwrap();
+        assert_eq!(existing.date_at(&origin.commit), Some(installed_date));
+        assert_eq!(existing.date_at(remote.commit()), None);
+        assert!(client.revision(&origin.repository, "without-core").unwrap().updated_filename(&origin).is_none());
+        assert!(log.lock().unwrap().files.is_empty());
+        assert_eq!(store.resolve(old.model()).unwrap().unwrap().id(), old.id());
+
+        options.revision = Some(origin.revision.clone());
+        options.filename = origin.filename.clone();
+        options.tensor_parallel = origin.sizes.clone();
+        let installed = download_for_model_at(
+            &endpoint,
+            &origin.repository,
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            &[publisher, updated_publisher],
+            Some(old.model()),
+            Some(remote.commit()),
+            true,
+            None,
+        ).unwrap();
+        worker.join().unwrap();
+
+        assert_ne!(installed.id(), old.id());
+        assert_eq!(store.resolve(old.model()).unwrap().unwrap().id(), installed.id());
+        let installed_origin = entry_origin(&store, &installed).unwrap().unwrap();
+        assert_eq!(installed_origin.revision, origin.revision);
+        assert_eq!(installed_origin.commit, remote.commit());
+        assert!(remote.updated_filename(&installed_origin).is_none());
+        assert_eq!(entry_origin(&store, &old).unwrap(), Some(origin));
+        assert_eq!(log.lock().unwrap().documents[alias], 1);
+        assert_eq!(log.lock().unwrap().documents[branch], 1);
     }
 
     #[test]
@@ -8231,6 +8663,9 @@ pub(crate) mod tests {
                 .to_string();
             worker.join().unwrap();
             assert!(error.contains(&status.to_string()), "{error}");
+            if status == 404 {
+                assert!(error.contains(&format!("owner/model@{revision}")), "{error}");
+            }
             assert_eq!(log.lock().unwrap().documents[&route], 1);
         }
     }
@@ -10642,6 +11077,7 @@ pub(crate) mod tests {
             None,
             std::slice::from_ref(&publisher),
             None,
+            None,
             true,
             None,
         )
@@ -12592,6 +13028,7 @@ pub(crate) mod tests {
             None,
             std::slice::from_ref(&publisher),
             None,
+            None,
             false,
             Some(progress.clone()),
         )
@@ -12619,6 +13056,7 @@ pub(crate) mod tests {
         progress.request_cancel();
         let metadata = FileIdentity {
             commit: COMMIT.into(),
+            sha256: content_digest(&etag),
             etag,
             size: bytes.len() as u64,
         };
@@ -12735,14 +13173,213 @@ pub(crate) mod tests {
         let a = planned.identities[0].as_ref().unwrap();
         assert_eq!(a.etag(), lfs_oid);
         assert_eq!(a.size(), lfs_body.len() as u64);
+        assert_eq!(a.sha256(), parse_sha256_hex(&lfs_oid));
         let b = planned.identities[1].as_ref().unwrap();
         assert_eq!(b.etag(), git_oid);
         assert_eq!(b.size(), git_body.len() as u64);
+        assert_eq!(b.sha256(), None);
         let c = planned.identities[2].as_ref().unwrap();
         assert_eq!(c.etag(), fallback_etag);
         assert_eq!(c.size(), fallback_body.len() as u64);
+        assert_eq!(c.sha256(), None);
         let expected_total = (lfs_body.len() + git_body.len() + fallback_body.len()) as u64;
         assert_eq!(planned.pending.unwrap().total, Some(expected_total));
+    }
+
+    #[test]
+    fn tree_api_lfs_verifies_downloaded_and_cached_blobs_by_sha256() {
+        let (_temp, transport) = transport_fixture();
+        let pinned = Repo::with_revision("owner/model".into(), RepoType::Model, COMMIT.into());
+        let folder = pinned.folder_name();
+        let primary = transport
+            .snapshot_dir(&folder, COMMIT)
+            .join("model.safetensors");
+        let good_body = vec![0x5Au8; 4096];
+        let mut corrupt_body = good_body.clone();
+        corrupt_body[123] ^= 0xff;
+        let lfs_oid = sha256_hex(&good_body);
+        let key = blob_key(&lfs_oid).unwrap();
+
+        let tree_json = serde_json::json!([
+            {
+                "type": "file",
+                "path": "weights/layer-000.safetensors",
+                "oid": "1111111111111111111111111111111111111111",
+                "size": good_body.len(),
+                "lfs": {
+                    "oid": lfs_oid,
+                    "size": good_body.len()
+                }
+            }
+        ])
+        .to_string();
+        let tree_path = format!("/api/models/owner/model/tree/{COMMIT}?recursive=true&limit=1000");
+        let tree_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tree_json}",
+            tree_json.len()
+        )
+        .into_bytes();
+
+        // Seed a size-correct but corrupt transport blob; tree-API LFS SHA-256
+        // must detect the mismatch, quarantine it, and re-download good bytes.
+        let blob_path = transport.blob(&folder, &key);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        std::fs::write(&blob_path, &corrupt_body).unwrap();
+
+        let routes = HubRoutes::default()
+            .document(tree_path.clone(), tree_response.clone())
+            .file(
+                format!("/owner/model/resolve/{COMMIT}/weights/layer-000.safetensors"),
+                MockFile::new(&lfs_oid, good_body.clone()),
+            );
+        let (endpoint, worker, _log) = mock_hub_counted(routes);
+        let api = transport_api(endpoint);
+        let names = vec!["weights/layer-000.safetensors".to_owned()];
+        let planned = plan_dependency_download(
+            &api,
+            &transport,
+            &pinned,
+            &primary,
+            &names,
+            None,
+            None,
+        )
+        .unwrap();
+        // Because the LFS blob has an authoritative SHA-256, planning must not
+        // treat the unverified local blob as settled zero network bytes.
+        assert_eq!(planned.pending.as_ref().unwrap().total, None);
+        assert_eq!(planned.pending.as_ref().unwrap().bound, good_body.len() as u64);
+
+        fetch_dependencies_parallel(
+            &api,
+            &transport,
+            &pinned,
+            &primary,
+            &names,
+            &planned.identities,
+            None,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(std::fs::read(&blob_path).unwrap(), good_body);
+        assert_eq!(
+            std::fs::read(
+                transport
+                    .snapshot_dir(&folder, COMMIT)
+                    .join("weights/layer-000.safetensors")
+            )
+            .unwrap(),
+            good_body
+        );
+
+        // A freshly downloaded stream whose bytes disagree with the tree-API
+        // LFS SHA-256 must be rejected and quarantined rather than installed.
+        let (_temp2, transport2) = transport_fixture();
+        let primary2 = transport2
+            .snapshot_dir(&folder, COMMIT)
+            .join("model.safetensors");
+        let bad_routes = HubRoutes::default()
+            .document(tree_path, tree_response)
+            .file(
+                format!("/owner/model/resolve/{COMMIT}/weights/layer-000.safetensors"),
+                MockFile::new(&lfs_oid, corrupt_body),
+            );
+        let (bad_endpoint, bad_worker, _bad_log) = mock_hub_counted(bad_routes);
+        let bad_api = transport_api(bad_endpoint);
+        let bad_planned = plan_dependency_download(
+            &bad_api,
+            &transport2,
+            &pinned,
+            &primary2,
+            &names,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = fetch_dependencies_parallel(
+            &bad_api,
+            &transport2,
+            &pinned,
+            &primary2,
+            &names,
+            &bad_planned.identities,
+            None,
+            None,
+        )
+        .unwrap_err();
+        bad_worker.join().unwrap();
+        assert!(
+            err.to_string().contains("does not match"),
+            "expected SHA-256 mismatch error, got: {err}"
+        );
+        assert!(!transport2.blob(&folder, &key).exists());
+    }
+
+    #[test]
+    fn adopt_complete_locks_preserves_existing_blob_and_uses_collectible_temp_name() {
+        let (_temp, transport) = transport_fixture();
+        let folder = retry_folder();
+        let key = "abc123";
+        let source_dir = _temp.path().join("legacy");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source_a = source_dir.join("a");
+        let source_b = source_dir.join("b");
+        std::fs::write(&source_a, b"first-complete-blob").unwrap();
+        std::fs::write(&source_b, b"replacement-must-not-overwrite").unwrap();
+
+        // While the content lock is held exclusively, adopt_complete skips safely.
+        let held_lock = content_lock(&transport.lock(&folder, key)).unwrap();
+        assert_eq!(transport.adopt_complete(&folder, key, &source_a), 0);
+        assert!(!transport.blob(&folder, key).exists());
+        drop(held_lock);
+
+        // Once unlocked, adopt_complete publishes the blob.
+        assert_eq!(
+            transport.adopt_complete(&folder, key, &source_a),
+            b"first-complete-blob".len() as u64
+        );
+        let destination = transport.blob(&folder, key);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first-complete-blob");
+
+        // publish_copy with replace=false refuses to overwrite an existing destination
+        // and leaves no temporary file behind.
+        assert!(publish_copy(&source_b, &destination, key, false).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first-complete-blob");
+        let entries: Vec<String> = std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.contains(".adopt-")),
+            "unexpected leftover adoption temp file: {entries:?}"
+        );
+
+        // publish_copy with replace=true replaces a shorter partial cleanly.
+        let part = transport.part(&folder, key);
+        std::fs::write(&part, b"short").unwrap();
+        publish_copy(&source_b, &part, key, true).unwrap();
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            b"replacement-must-not-overwrite"
+        );
+
+        // A crash orphan matching publish_copy's naming scheme `.<key>.adopt-<pid>-<n>`
+        // is recognized and reclaimed by download_cache.rs.
+        let orphan = destination
+            .parent()
+            .unwrap()
+            .join(format!(".{key}.adopt-{}-99", std::process::id()));
+        std::fs::write(&orphan, b"crash-orphan").unwrap();
+        drop(transport);
+        let reclaimed = crate::download_cache::reclaim(_temp.path(), _temp.path()).unwrap();
+        assert!(
+            !orphan.exists(),
+            "crash orphan matching publish_copy format must be collected"
+        );
+        assert_eq!(reclaimed.adopted_files, 1);
+        assert_eq!(reclaimed.adopted_bytes, b"crash-orphan".len() as u64);
     }
 
     #[test]
@@ -13262,21 +13899,25 @@ pub(crate) mod tests {
         let identities = vec![
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&shared_etag),
                 etag: shared_etag.clone(),
                 size: shared_body.len() as u64,
             }),
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&shared_etag),
                 etag: shared_etag.clone(),
                 size: shared_body.len() as u64,
             }),
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&other_a_etag),
                 etag: other_a_etag.clone(),
                 size: other_a.len() as u64,
             }),
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&other_b_etag),
                 etag: other_b_etag.clone(),
                 size: other_b.len() as u64,
             }),
@@ -13325,6 +13966,7 @@ pub(crate) mod tests {
             fail_names.push(name);
             fail_ids.push(Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&etag),
                 etag,
                 size: 100,
             }));
@@ -13343,12 +13985,14 @@ pub(crate) mod tests {
             commit: COMMIT.into(),
             etag: "missing-etag".into(),
             size: 50,
+            sha256: None,
         }));
         fail_names.push("weights/queued.safetensors".to_owned());
         fail_ids.push(Some(FileIdentity {
             commit: COMMIT.into(),
             etag: "queued-etag".into(),
             size: 10,
+            sha256: None,
         }));
         let (fail_endpoint, fail_worker, fail_log) = mock_hub_counted(fail_routes);
         let fail_api = transport_api(fail_endpoint);
@@ -13513,6 +14157,338 @@ pub(crate) mod tests {
             "migrating mid-chunk must not lose or double-count delivered bytes"
         );
     }
+
+    #[test]
+    fn download_synthesizes_shifted_weight_layer_locally_without_fetching_it() {
+        use flare_helios::core::{PayloadId, cache, container, export, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Synth Test".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+
+        let make_view = |name: &str, offset: u64, nbytes: u64, tensor: &str| {
+            wire::PreparedWeightView {
+                name: name.into(),
+                group: "layer-000".into(),
+                dtype: "bfloat16".into(),
+                element_bytes: 2,
+                shape: vec![nbytes / 2],
+                stride: vec![1],
+                layout_type: "dense".into(),
+                allocation: 0,
+                offset,
+                nbytes,
+                packing: None,
+                sources: vec![wire::WeightSource {
+                    tensor: tensor.into(),
+                    ranges: vec![wire::TensorRange {
+                        begin: 0,
+                        end: nbytes / 2,
+                    }],
+                    concatenation_axis: 0,
+                    pieces: vec![],
+                    piece_encoding: String::new(),
+                }],
+                padding: vec![],
+                statistics_domain: String::new(),
+            }
+        };
+
+        let build_core = |name: &str,
+                          core_seed: u8,
+                          graph_tag: &[u8],
+                          weights: &[u8],
+                          views: Vec<wire::PreparedWeightView>| {
+            let root = temp.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let raw = temp.path().join(format!("{name}-weights.bin"));
+            std::fs::write(&raw, weights).unwrap();
+            let graph = temp.path().join(format!("{name}-graph.bin"));
+            std::fs::write(&graph, graph_tag).unwrap();
+            let id = PayloadId::of(weights);
+            let contract = flare_helios::runtime_core::wire::ServingContract {
+                model_id: "synth-model".into(),
+                identity: "synth-model-sm120".into(),
+                max_sequence_tokens: 8,
+                prefill_chunk_size: 1,
+                pages: 1,
+                state_rows: 1,
+                page_tokens: 1,
+                model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                    vocabulary: 8,
+                    graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                        graph: "decode".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: "gb10-tp1".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: weights.len() as u64,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                prepared_weights: Some(wire::PreparedWeightCatalog {
+                    version: 1,
+                    views,
+                    unavailable: vec![],
+                }),
+                ..Default::default()
+            };
+            let request = export::PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "owner/synth-model".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                    sampling_defaults: Some(
+                        flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                    ),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "local-development".into(),
+                        official_source: "local-development".into(),
+                        development: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![export::PublishDeployment {
+                    payloads: vec![],
+                    body: wire::DeploymentBody {
+                        deployment_id: "gb10-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(contract),
+                        preparation: Some(flare_helios::runtime_core::wire::PreparationManifest {
+                            checkpoint_revision: "rev-1".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ranks: vec![export::PublishRank {
+                        body: rank,
+                        payloads: vec![export::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-000.safetensors".into(),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
+                                0,
+                                weights.len() as u64,
+                            )
+                            .unwrap(),
+                            id,
+                        }],
+                        resources: vec![export::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: graph,
+                            nbytes: graph_tag.len() as u64,
+                        }],
+                    }],
+                }],
+                core_id: [core_seed; 32],
+                public_key,
+                accepted: "local-development".into(),
+                no_weights: false,
+            };
+            export::publish(&request, &key, export::Destination::Directory(&root)).unwrap();
+            (root, id)
+        };
+
+        let routes_at = |root: &Path, repo: &str, rev: &str, commit: &str| {
+            let files = core_files(root);
+            let names: Vec<&str> = files.iter().map(String::as_str).collect();
+            let mut routes = HubRoutes::default().document(
+                format!("/api/models/{repo}/revision/{rev}"),
+                revision_response_with(commit, &names),
+            );
+            for file in files {
+                let body = std::fs::read(root.join(&file)).unwrap();
+                let etag = format!("{:x}", Sha256::digest(&body));
+                routes = routes.file(
+                    format!("/{repo}/resolve/{commit}/{file}"),
+                    MockFile::new(&etag, body).at_commit(commit),
+                );
+            }
+            routes
+        };
+
+        let a: Vec<u8> = (0..4096).map(|i| ((i * 5 + 1) & 0xff) as u8).collect();
+        let removed: Vec<u8> = vec![0xcd; 2048];
+        let b: Vec<u8> = (0..4096).map(|i| ((i * 11 + 7) & 0xff) as u8).collect();
+
+        // v1: [A | REMOVED | B]
+        let mut v1_weights = Vec::new();
+        v1_weights.extend_from_slice(&a);
+        v1_weights.extend_from_slice(&removed);
+        v1_weights.extend_from_slice(&b);
+        let (v1_dir, _) = build_core(
+            "v1",
+            1,
+            b"graph-v1",
+            &v1_weights,
+            vec![
+                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
+                make_view("layer.0.removed", 4096, 2048, "model.layers.0.removed"),
+                make_view("layer.0.b", 6144, 4096, "model.layers.0.b"),
+            ],
+        );
+
+        let options = HubOptions {
+            core_cache: Some(cache_dir.clone()),
+            cache_dir: Some(temp.path().join("downloads")),
+            ..Default::default()
+        };
+        let commit_v1 = "1111111111111111111111111111111111111111";
+        let (endpoint, worker, log_v1) =
+            mock_hub_counted(routes_at(&v1_dir, "owner/synth-model", "main", commit_v1));
+        download_with_token_at(
+            &endpoint,
+            "owner/synth-model@main",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert!(
+            log_v1
+                .lock()
+                .unwrap()
+                .files
+                .keys()
+                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
+            "cold download must fetch layer-000 over HTTP"
+        );
+
+        // v2: [A | B] (middle tensor removed; different PayloadId, same checkpoint_revision)
+        let mut v2_weights = Vec::new();
+        v2_weights.extend_from_slice(&a);
+        v2_weights.extend_from_slice(&b);
+        let (v2_dir, v2_id) = build_core(
+            "v2",
+            2,
+            b"graph-v2",
+            &v2_weights,
+            vec![
+                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
+                make_view("layer.0.b", 4096, 4096, "model.layers.0.b"),
+            ],
+        );
+        let commit_v2 = "2222222222222222222222222222222222222222";
+        let (endpoint, worker, log_v2) =
+            mock_hub_counted(routes_at(&v2_dir, "owner/synth-model", "main", commit_v2));
+        download_with_token_at(
+            &endpoint,
+            "owner/synth-model@main",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let fetched_v2 = log_v2.lock().unwrap().files.clone();
+        assert!(
+            !fetched_v2
+                .keys()
+                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
+            "shifted weight layer must be synthesized locally without HTTP fetch, got {fetched_v2:?}"
+        );
+        let store = cache::Root::open(&cache_dir).unwrap();
+        let blob = store
+            .verified_payload(v2_id, v2_weights.len() as u64)
+            .unwrap()
+            .expect("synthesized layer blob must exist and verify in cache");
+        let mut stored = vec![0u8; v2_weights.len()];
+        blob.slice().read_at(0, &mut stored).unwrap();
+        assert_eq!(stored, v2_weights);
+
+        // v3: weight bytes mutated -> synthesis SHA-256 mismatch -> falls back to HTTP download!
+        let mut v3_weights = v2_weights.clone();
+        v3_weights[123] ^= 0xff;
+        let (v3_dir, v3_id) = build_core(
+            "v3",
+            3,
+            b"graph-v3",
+            &v3_weights,
+            vec![
+                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
+                make_view("layer.0.b", 4096, 4096, "model.layers.0.b"),
+            ],
+        );
+        let commit_v3 = "3333333333333333333333333333333333333333";
+        let (endpoint, worker, log_v3) =
+            mock_hub_counted(routes_at(&v3_dir, "owner/synth-model", "main", commit_v3));
+        download_with_token_at(
+            &endpoint,
+            "owner/synth-model@main",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let fetched_v3 = log_v3.lock().unwrap().files.clone();
+        assert!(
+            fetched_v3
+                .keys()
+                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
+            "modified weight bytes must fall back to HTTP fetch, got {fetched_v3:?}"
+        );
+        assert!(
+            store
+                .verified_payload(v3_id, v3_weights.len() as u64)
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 /// Install a Hugging Face core without changing the selected local version.
@@ -13540,7 +14516,39 @@ pub fn acquire_watched(
         trust_store,
         supplied_profiles,
         None,
+        None,
         false,
+        Some(progress),
+    )
+}
+
+/// Install the exact commit presented by the desktop update check.
+pub(crate) fn acquire_update(
+    source: &str,
+    options: &HubOptions,
+    publisher_keys: &[PathBuf],
+    trust_store: Option<&Path>,
+    profiles: &[flare_helios::runtime_core::Publisher],
+    model: &str,
+    commit: &str,
+    progress: flare_helios::core::progress::AcquisitionProgress,
+) -> Result<flare_helios::core::cache::Entry> {
+    if options.offline {
+        return Err("Model updates require an online connection".into());
+    }
+    validate_commit(commit)?;
+    download_for_model_at(
+        "https://huggingface.co",
+        source,
+        options,
+        1,
+        token(options)?,
+        publisher_keys,
+        trust_store,
+        profiles,
+        Some(model),
+        Some(commit),
+        true,
         Some(progress),
     )
 }

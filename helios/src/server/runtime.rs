@@ -34,6 +34,7 @@ pub struct Prompt {
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
+    pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
     pub stop_sequences: Vec<Vec<u32>>,
@@ -48,20 +49,19 @@ pub struct Prompt {
 
 #[derive(Clone)]
 pub struct ReasoningCut {
-    pub close: u32,
+    /// Forced token sequence emitted when reasoning is still open at the cap
+    /// (the contract's close token, optionally followed by silent text-frame
+    /// opener control tokens such as TMLv0 `<|message_model|><|content_text|>`).
+    pub close: Vec<u32>,
     /// Output tokens available after the budget pass.
     pub after: u32,
     pub output: Option<crate::output::OutputConfig>,
 }
 
 impl Prompt {
-    fn has_host_stops(&self) -> bool {
-        !self.stop_sequences.is_empty() || !self.stop_strings.is_empty()
-    }
-
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
-        // optional observation. A reasoning cut's forced token is part of `after`.
+        // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
@@ -250,7 +250,6 @@ impl Incoming {
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.prompt.grammar.is_some(),
-            host_stops: self.prompt.has_host_stops(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
         }
@@ -408,6 +407,52 @@ fn continuation_seed(seed: u64, generated: u32) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     value ^ (value >> 31)
+}
+
+/// Drops trailing generated tokens (at indices `>= prompt_tokens`) that form an
+/// incomplete multi-byte UTF-8 suffix (`Utf8Error::error_len().is_none()`).
+/// Valid characters—including a legitimately generated literal U+FFFD—are preserved.
+fn trim_incomplete_utf8_tail(
+    frontend: &crate::frontend::Frontend,
+    tokens: &mut Vec<u32>,
+    prompt_tokens: usize,
+) {
+    if tokens.len() <= prompt_tokens {
+        return;
+    }
+    // A UTF-8 character is at most 4 bytes, so an incomplete suffix spans at most 3 bytes.
+    let window_start = tokens.len().saturating_sub(8).max(prompt_tokens);
+    let mut raw = Vec::new();
+    let mut token_ends = Vec::with_capacity(tokens.len() - window_start);
+    for &token in &tokens[window_start..] {
+        let Ok(bytes) = frontend.token_bytes(token) else {
+            return;
+        };
+        raw.extend_from_slice(bytes);
+        token_ends.push(raw.len());
+    }
+    let mut pos = 0;
+    let mut incomplete_start = None;
+    while pos < raw.len() {
+        match std::str::from_utf8(&raw[pos..]) {
+            Ok(_) => break,
+            Err(error) => {
+                pos += error.valid_up_to();
+                match error.error_len() {
+                    Some(len) => pos += len,
+                    None => {
+                        incomplete_start = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(start) = incomplete_start
+        && let Some(offset) = token_ends.iter().position(|&end| end > start)
+    {
+        tokens.truncate(window_start + offset);
+    }
 }
 
 /// The output state of a preempted request whose history waits for readmission.
@@ -689,9 +734,7 @@ impl ModelRuntime {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
-                        if let Some(warning) =
-                            prepared.intake_warning(worker_config.limits.max_active)
-                        {
+                        if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
                         crate::offload::open(prepared, gpu_cubins)
@@ -1195,6 +1238,14 @@ impl<'a> Worker<'a> {
     }
 
     fn idle_wait(&self) -> std::time::Duration {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.scheduler.stats().inbound_waiting > 0
+        {
+            return std::time::Duration::from_micros(50);
+        }
         let now = std::time::Instant::now();
         if self
             .pending
@@ -1235,7 +1286,12 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
-            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+            begin_pool_lookup(
+                &mut self.scheduler,
+                store.as_mut(),
+                &self.config.contract.core_parameters,
+                incoming,
+            );
         }
     }
 
@@ -1371,7 +1427,12 @@ impl<'a> Worker<'a> {
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
-                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                    begin_pool_lookup(
+                        &mut self.scheduler,
+                        store.as_mut(),
+                        &self.config.contract.core_parameters,
+                        incoming,
+                    );
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
@@ -1415,7 +1476,12 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if let Some(store) = self.store.as_mut().filter(|store| store.pooled()) {
-                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming);
+                begin_pool_lookup(
+                    &mut self.scheduler,
+                    store.as_mut(),
+                    &self.config.contract.core_parameters,
+                    &mut incoming,
+                );
             }
             if incoming.awaits_pool(std::time::Instant::now()) {
                 match parked {
@@ -1439,6 +1505,8 @@ impl<'a> Worker<'a> {
                     store.as_mut(),
                     incoming.pool_lookup.as_ref(),
                     spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
                     incoming.pool_plan.as_ref(),
                     checkpoint_accounting,
                     self.prefill_rate,
@@ -1452,7 +1520,13 @@ impl<'a> Worker<'a> {
                     handle
                 })
             } else {
-                admit_with_checkpoint_accounting(&mut self.scheduler, spec, checkpoint_accounting)
+                admit_with_checkpoint_accounting(
+                    &mut self.scheduler,
+                    spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
+                    checkpoint_accounting,
+                )
             };
             let handle = match admission {
                 Ok(handle) => handle,
@@ -1761,6 +1835,10 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
+        for token in &generated {
+            burst_counts[token.request.slot as usize] += 1;
+        }
         let mut stopped = Vec::new();
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
         for token in generated {
@@ -1837,6 +1915,7 @@ impl<'a> Worker<'a> {
                 if stop {
                     self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                     let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
                     request
                         .incoming
                         .emit(GenerationEvent::Finished {
@@ -1845,7 +1924,7 @@ impl<'a> Worker<'a> {
                                 .prompt_tokens
                                 .unwrap_or(live.prompt_tokens),
                             generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens,
+                                + live.generated_tokens.saturating_sub(skipped),
                             reused_prompt_tokens: request
                                 .carried
                                 .reused_prompt_tokens
@@ -1913,34 +1992,42 @@ impl<'a> Worker<'a> {
                                 }))
                         {
                             let cut = request.incoming.prompt.reasoning_cut.take().unwrap();
-                            let close_allowed = request
-                                .incoming
-                                .prompt
-                                .grammar
-                                .as_ref()
-                                .is_none_or(|grammar| grammar.allows(cut.close));
+                            let close_allowed = !cut.close.is_empty()
+                                && request.incoming.prompt.grammar.as_ref().is_none_or(
+                                    |grammar| cut.close.len() == 1 && grammar.allows(cut.close[0]),
+                                );
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
-                            let abandon = forced
-                                && match request
-                                    .close_reasoning(cut.close, &self.config.eos_token_ids)
-                                {
-                                    Ok(stopped) => {
-                                        budget_stop = stopped;
-                                        false
+                            let mut injected = Vec::new();
+                            let mut abandon = false;
+                            if forced {
+                                for token in cut.close {
+                                    match request.close_reasoning(token, &self.config.eos_token_ids)
+                                    {
+                                        Ok(stopped) => {
+                                            injected.push(token);
+                                            if stopped {
+                                                budget_stop = true;
+                                                break;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            request.incoming.fail(error);
+                                            abandon = true;
+                                            break;
+                                        }
                                     }
-                                    Err(error) => {
-                                        request.incoming.fail(error);
-                                        true
-                                    }
-                                };
+                                }
+                            }
                             if forced && !abandon {
-                                self.scheduler
-                                    .record_decoded_token(request.request, cut.close)?;
+                                for &token in &injected {
+                                    self.scheduler
+                                        .record_decoded_token(request.request, token)?;
+                                }
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, 1, 0, 0, 0, 0);
+                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
@@ -1952,13 +2039,9 @@ impl<'a> Worker<'a> {
                                 progress = true;
                                 continue;
                             }
-                            let remaining = cut.after - u32::from(forced);
+                            let remaining = cut.after.saturating_sub(injected.len() as u32);
                             if remaining > 0 && !budget_stop {
-                                let appended = if forced {
-                                    std::slice::from_ref(&cut.close)
-                                } else {
-                                    &[]
-                                };
+                                let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
                                 progress = true;
                                 continue;
@@ -2074,6 +2157,9 @@ impl<'a> Worker<'a> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let mut tokens = live.tokens().to_vec();
+        if !appended.is_empty() {
+            trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
+        }
         tokens.extend_from_slice(appended);
         let decoded_sequence = live.decoded_sequence;
         let (generated, prompt_tokens, reused) = (
@@ -2090,6 +2176,11 @@ impl<'a> Worker<'a> {
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
         incoming.readmitted = true;
+        incoming.blocked = None;
+        incoming.pool_lookup = None;
+        incoming.pool_lookup_started = None;
+        incoming.pool_plan = None;
+        incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
@@ -2148,7 +2239,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let proposal = prepare_copy_proposal(
-                    self.scheduler.history_proposal(live.tokens(), if live.host_stops() { 0 } else { copy_capacity }),
+                    self.scheduler.history_proposal(live.tokens(), copy_capacity),
                     live.consumed_tokens,
                     request.incoming.prompt.grammar.as_ref(),
                     &self.config.eos_token_ids,
@@ -2714,6 +2805,7 @@ fn serve_export(
 fn begin_pool_lookup(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
     incoming: &mut Incoming,
 ) {
     if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
@@ -2727,7 +2819,11 @@ fn begin_pool_lookup(
     }
     let plan = match incoming.pool_plan.as_ref() {
         Some(plan) => scheduler.refresh_admission_plan(plan),
-        None => scheduler.plan_admission(&incoming.spec()),
+        None => scheduler.plan_admission_with_core_parameters(
+            &incoming.spec(),
+            core_parameter_defs,
+            &incoming.prompt.core_parameters,
+        ),
     };
     let Ok(plan) = plan else {
         return;
@@ -2745,9 +2841,15 @@ fn begin_pool_lookup(
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission(&spec)?;
+    let plan = scheduler.plan_admission_with_core_parameters(
+        &spec,
+        core_parameter_defs,
+        core_parameters,
+    )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -2758,6 +2860,8 @@ fn admit_with_host_store(
     store: &mut dyn flare_selene::HostStore,
     pool_lookup: Option<&flare_selene::pool::LookupTicket>,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     queued_plan: Option<&crate::scheduler::AdmissionPlan>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     prefill_rate: f64,
@@ -2766,7 +2870,11 @@ fn admit_with_host_store(
 ) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
     let plan = match queued_plan {
         Some(plan) => scheduler.refresh_admission_plan(plan)?,
-        None => scheduler.plan_admission(&spec)?,
+        None => scheduler.plan_admission_with_core_parameters(
+            &spec,
+            core_parameter_defs,
+            core_parameters,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -2814,7 +2922,13 @@ fn admit_with_host_store(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(scheduler, spec, accounting.clone())?;
+                let handle = admit_with_checkpoint_accounting(
+                    scheduler,
+                    spec,
+                    core_parameter_defs,
+                    core_parameters,
+                    accounting.clone(),
+                )?;
                 scheduler.record_host_lookup();
                 return Ok((handle, Some(LookupOutcome::CapacityRejected)));
             }
@@ -2830,8 +2944,14 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(scheduler, spec, Some(admitted_accounting))
-                .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
+            return admit_with_checkpoint_accounting(
+                scheduler,
+                spec,
+                core_parameter_defs,
+                core_parameters,
+                Some(admitted_accounting),
+            )
+            .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
         }
         Ok((admitted.handle, Some(LookupOutcome::Admitted)))
     })();
@@ -2974,6 +3094,7 @@ mod tests {
                     top_k: 1,
                     ..Default::default()
                 },
+                core_parameters: Default::default(),
                 max_new_tokens: 16,
                 prompt: vec![7],
                 data: PromptData {
@@ -3152,7 +3273,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 20,
             grammar_constrained,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         };
@@ -3229,6 +3349,7 @@ mod tests {
                 conditioned_inputs: vec![],
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 stop_sequences: vec![],
@@ -3278,7 +3399,11 @@ mod tests {
         prompt.max_new_tokens = 1_000_000;
         assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
         assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
-        prompt.reasoning_cut = Some(ReasoningCut { close: 8, after: 20, output: None });
+        prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![8],
+            after: 20,
+            output: None,
+        });
         prompt.prompt_logprobs = true;
         assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;
@@ -3416,7 +3541,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         }
@@ -3563,6 +3687,7 @@ mod tests {
             admissions[handle.slot as usize] = Some(Admission {
                 handle,
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 prompt: vec![0],
                 data: PromptData {
@@ -3722,17 +3847,6 @@ mod tests {
         assert!(matches!(error, Error::Execution(ExecutionError::State(_))));
         assert!(scheduler.request(first).is_err());
         assert!(scheduler.request(second).is_ok());
-    }
-
-    #[test]
-    fn string_and_token_stops_both_require_the_host_stop_scheduler_barrier() {
-        let (mut incoming, _) = stream(4);
-        assert!(!incoming.prompt.has_host_stops());
-        incoming.prompt.stop_strings.push("END".into());
-        assert!(incoming.prompt.has_host_stops());
-        incoming.prompt.stop_strings.clear();
-        incoming.prompt.stop_sequences.push(vec![1, 2]);
-        assert!(incoming.prompt.has_host_stops());
     }
 
     #[test]
@@ -3944,7 +4058,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         };

@@ -49,6 +49,16 @@ pub fn plans_and_profile(
     if revision != REVISION_CPU && revision != REVISION_GPU {
         return Err(Error::other("unsupported codec layout revision"));
     }
+    for field in &g.codec_fields {
+        let known =
+            field.buffer == g.row.name || g.planes.iter().any(|plane| plane.name == field.buffer);
+        if !known {
+            return Err(Error::other(format!(
+                "codec field references unknown buffer {}",
+                field.buffer
+            )));
+        }
+    }
     let mut hash = Blake2b::<blake2::digest::consts::U32>::new();
     hash.update(revision.as_bytes());
     hash.update(g.page_tokens.to_le_bytes());

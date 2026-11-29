@@ -330,6 +330,9 @@ pub(super) fn prepare_validated_inference(
     }
     let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
+    let core_parameters = config
+        .contract
+        .resolve_core_parameters(&opts.core_parameters)?;
     let stop_sequences = opts.token_stops.clone();
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
@@ -378,9 +381,16 @@ pub(super) fn prepare_validated_inference(
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;
                 let after = max_new_tokens - budget;
+                let mut tokens = vec![close];
+                if grammar.is_none() {
+                    let tail = output.reasoning_close_tail();
+                    if !tail.is_empty() && tokens.len() + tail.len() < after as usize {
+                        tokens.extend(tail);
+                    }
+                }
                 max_new_tokens = budget;
                 ReasoningCut {
-                    close,
+                    close: tokens,
                     after,
                     output: Some(output.clone()),
                 }
@@ -403,6 +413,7 @@ pub(super) fn prepare_validated_inference(
             conditioned_inputs,
             conditioning,
             sampling,
+            core_parameters,
             max_new_tokens,
             reasoning_cut,
             stop_sequences,
@@ -530,13 +541,17 @@ pub(super) fn thinking_budget_close(
     config: &ModelConfig,
     start: crate::output::tagged::OutputStart,
 ) -> Result<Option<u32>> {
+    use crate::model::contract::ReasoningParserKind;
     use crate::output::tagged::OutputStart;
-    if !matches!(start, OutputStart::Reasoning | OutputStart::Content) {
-        return Ok(None);
-    }
     let Some(syntax) = &config.contract.frontend.reasoning else {
         return Ok(None);
     };
+    let supported_start = matches!(start, OutputStart::Reasoning | OutputStart::Content)
+        || (matches!(start, OutputStart::RecipientFrame | OutputStart::RecipientHeader)
+            && syntax.kind == ReasoningParserKind::ContentHeaders);
+    if !supported_start {
+        return Ok(None);
+    }
     let close = frontend.encode(&syntax.close, false)?;
     Ok(match close.as_slice() {
         [close] => Some(*close),

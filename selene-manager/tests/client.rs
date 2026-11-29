@@ -100,6 +100,24 @@ fn moved(manager: &Manager, carrier: &str) -> (u64, u64) {
     (value("windows"), value("bytes"))
 }
 
+/// Wait briefly for the manager's post-flush channel counter increment to become visible after a
+/// client finishes reading a window over TCP/TLS/RDMA.
+fn wait_moved(
+    manager: &Manager,
+    carrier: &str,
+    min_windows: u64,
+    min_bytes: u64,
+) -> (u64, u64) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let current = moved(manager, carrier);
+        if (current.0 >= min_windows && current.1 >= min_bytes) || Instant::now() >= deadline {
+            return current;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn remote(manager: &Manager) -> Option<(PoolAddress, Option<PathBuf>)> {
     let port = manager.config.listen?.port();
     let ca = manager.config.tls_cert.clone();
@@ -2671,11 +2689,12 @@ fn put_then_restore(manager: &Manager, carrier: &str) {
     requester.client.close().unwrap();
     // RDMA writes restore windows; uploads use the stream.
     let copies = if carrier == "rdma" { 2 } else { 3 };
-    let (windows, bytes) = moved(manager, carrier);
+    let expected_bytes = copies * (5 * PAGE + ROW) as u64;
+    let (windows, bytes) = wait_moved(manager, carrier, copies, expected_bytes);
     assert!(windows >= copies, "{carrier}: {windows} windows");
-    assert_eq!(bytes, copies * (5 * PAGE + ROW) as u64, "{carrier}");
+    assert_eq!(bytes, expected_bytes, "{carrier}");
     if carrier == "rdma" {
-        let (windows, bytes) = moved(manager, "stream");
+        let (windows, bytes) = wait_moved(manager, "stream", 1, (5 * PAGE + ROW) as u64);
         assert!(windows >= 1, "stream: {windows} windows");
         assert_eq!(bytes, (5 * PAGE + ROW) as u64);
     } else {
@@ -2884,7 +2903,7 @@ fn a_host_record_is_relayed_between_two_instances_on_other_hosts_over_tcp() {
     let manager = network_manager(false);
     // Two windows of a 4 MiB manager window each way.
     relay_host_record(&manager, false, false, 700);
-    let (windows, bytes) = moved(&manager, "stream");
+    let (windows, bytes) = wait_moved(&manager, "stream", 4, 2 * (700 * PAGE + ROW) as u64);
     assert!(windows >= 4, "{windows} windows crossed the manager twice");
     assert!(bytes >= 2 * (700 * PAGE + ROW) as u64, "{bytes} bytes");
 }
@@ -2894,10 +2913,10 @@ fn a_host_record_is_relayed_between_two_instances_on_other_hosts_over_tcp() {
 fn a_host_record_is_relayed_between_two_instances_on_other_hosts_over_rdma() {
     let manager = network_manager_with(false, true);
     relay_host_record(&manager, false, false, 700);
-    let (windows, bytes) = moved(&manager, "rdma");
+    let (windows, bytes) = wait_moved(&manager, "rdma", 4, (700 * PAGE + ROW) as u64);
     assert!(windows >= 4, "{windows} windows crossed the manager twice");
     assert_eq!(bytes, (700 * PAGE + ROW) as u64);
-    let (windows, bytes) = moved(&manager, "stream");
+    let (windows, bytes) = wait_moved(&manager, "stream", 4, (700 * PAGE + ROW) as u64);
     assert!(windows >= 4, "{windows} upload windows crossed the manager");
     assert_eq!(bytes, (700 * PAGE + ROW) as u64);
 }
@@ -2919,7 +2938,7 @@ fn a_tls_manager_relays_between_unix_and_tls_clients() {
 fn a_remote_instance_serves_an_instance_on_the_managers_host() {
     let manager = network_manager(false);
     relay_host_record(&manager, false, true, 700);
-    let (windows, _) = moved(&manager, "stream");
+    let (windows, _) = wait_moved(&manager, "stream", 2, 0);
     assert!(windows >= 2, "{windows} windows came in from the source");
 }
 
@@ -2927,7 +2946,7 @@ fn a_remote_instance_serves_an_instance_on_the_managers_host() {
 fn an_instance_on_the_managers_host_serves_a_remote_instance() {
     let manager = network_manager(false);
     relay_host_record(&manager, true, false, 700);
-    let (windows, _) = moved(&manager, "stream");
+    let (windows, _) = wait_moved(&manager, "stream", 2, 0);
     assert!(windows >= 2, "{windows} windows went out to the requester");
 }
 
@@ -3203,13 +3222,15 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                 }
                 let preparation = prepare_with_inputs(
                     &options,
-                    std::path::Path::new("unused"),
                     [7; 32],
                     geometry.clone(),
                     vec![(0, 0)],
-                    8,
-                    0,
-                    None,
+                    PrepareInputs {
+                        max_active: 8,
+                        input_staging: 0,
+                        shard: None,
+                        integrated: false,
+                    },
                     registrar.as_ref(),
                 )
                 .unwrap();
@@ -3409,7 +3430,7 @@ fn prepared_pool_store(
     warm_slots: usize,
     drain: Duration,
 ) -> (Box<dyn HostStore>, GpuMemory, GpuMemory) {
-    use flare_selene::offload::{PrefixCacheOffload, Startup, open, prepare};
+    use flare_selene::offload::{PrefixCacheOffload, PrepareInputs, Startup, open, prepare_with_inputs};
     use flare_selene::pool::{Budget, PoolBuilder, PoolOptions};
 
     let mut geometry = geo();
@@ -3432,7 +3453,20 @@ fn prepared_pool_store(
         peers: None,
         disk: false,
     }, Arc::new(OkRegistrar), Ok).unwrap();
-    let prepared = prepare(&options, "unused".as_ref(), [7; 32], geometry, vec![(0, 0)], &OkRegistrar).unwrap();
+    let prepared = prepare_with_inputs(
+        &options,
+        [7; 32],
+        geometry,
+        vec![(0, 0)],
+        PrepareInputs {
+            max_active: 1,
+            input_staging: 0,
+            shard: None,
+            integrated: false,
+        },
+        &OkRegistrar,
+    )
+    .unwrap();
     let factory = Copiers::default();
     startup.attach(prepared, &factory).unwrap();
     let mut store = open(startup.binding(0).unwrap().take().unwrap(), &factory).unwrap();

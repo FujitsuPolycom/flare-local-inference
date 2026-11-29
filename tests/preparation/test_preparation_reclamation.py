@@ -253,3 +253,212 @@ def test_race_compositions_rejects_mismatched_race_session(monkeypatch, field, b
             race_session=mismatched,
         )
     assert prepared == []
+
+
+def test_storage_backend_retire_after_capture_strips_metadata_and_retains_kernels(monkeypatch):
+    import gc
+    import weakref
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner, StaticTritonCompileResult
+
+    class DummyKernel:
+        def __init__(self):
+            self.cubin_raw = b"cubin-bytes"
+
+    kernel = DummyKernel()
+    result = StaticTritonCompileResult.__new__(StaticTritonCompileResult)
+    result.kernel = kernel
+    tuner = CachingAutotuner.__new__(CachingAutotuner)
+    tuner.compile_results = [result]
+
+    module_holder = {"triton_poi_0": tuner, "extra_metadata": bytearray(1024)}
+    tuner_ref = weakref.ref(tuner)
+    kernel_ref = weakref.ref(kernel)
+
+    graph = SimpleNamespace(
+        _flare_pool_sizes=(("cuda", 4096), ("cpu", 128)),
+        current_callable=lambda: module_holder,
+    )
+    artifact = SimpleNamespace(_flare_graph=graph)
+    backend = aot.StorageBackend.__new__(aot.StorageBackend)
+    backend.artifact = artifact
+    backend.inputs = [object()]
+    backend.signature = (int,)
+    backend.invocations = [object()]
+    backend._bound = ((), [object()])
+    backend._serialized_artifact = b"serialized"
+    backend._cuda_allocation_sizes = None
+
+    monkeypatch.setattr("ignition.preparation.inductor_tuning._kernel_globals", lambda g: module_holder)
+
+    backend.retire_after_capture()
+    assert backend._cuda_allocation_sizes == (4096,)
+    assert backend.inputs == ()
+    assert backend.signature == ()
+    assert backend.invocations == ()
+    assert backend._bound is None
+    assert backend._serialized_artifact is None
+    assert backend.artifact is None
+    assert graph.current_callable is None
+    assert backend._retained_kernels == (kernel,)
+    assert kernel.cubin_raw is None
+
+    # Drop local refs to verify the tuner and module dict are collectible while kernel stays alive.
+    del tuner, result, module_holder, kernel, artifact, graph
+    gc.collect()
+    assert tuner_ref() is None
+    assert kernel_ref() is not None
+
+
+def test_prepare_many_stream_releases_warmed_forwards_and_capture_materializes_one_at_a_time(
+    tmp_path, monkeypatch
+):
+    import gc
+    import weakref
+    from concurrent.futures import Future
+    from types import MappingProxyType
+    from ignition.preparation import compile_pool, inductor_tuning
+
+    monkeypatch.setattr(aot, "release_unused", lambda *, generation=2: gc.collect())
+    monkeypatch.setattr(capture, "release_unused", lambda *, generation=2: gc.collect())
+
+    sizes = {"small": (16,), "large": (64,), "medium": (32,)}
+    warmed_refs = []
+
+    class Pool:
+        workers = 2
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, owner, path):
+            path.write_bytes(b"compiled")
+            future = Future()
+            future.set_result(None)
+            return future
+
+    class Selections:
+        def __init__(self, *args, **kwargs):
+            self.active = {}
+
+        def release(self, bound):
+            self.active.pop(id(bound), None)
+
+    def make_bound(name, *, cache_hit):
+        backend = aot.StorageBackend.__new__(aot.StorageBackend)
+        backend._cuda_allocation_sizes = sizes[name]
+        backend.artifact = None
+        backend.inputs = [name]
+        backend.signature = (int,)
+        backend.invocations = []
+        backend._bound = None
+        backend._serialized_artifact = None
+        guarded = aot._GuardedForwardCall(
+            function=lambda owner, name=name: captured_order.append(name),
+            guards=SimpleNamespace(check=lambda args: True),
+            backend=backend,
+        )
+        bound = aot.BoundForward(guarded, SimpleNamespace(name=name), cache_hit)
+        bound.execution_identity = f"exec-{name}"
+        return bound
+
+    live_unretired = []
+    peak_live = [0]
+    captured_order = []
+
+    class TrackingBound(aot.BoundForward):
+        def retire_after_capture(self):
+            live_unretired.remove(self.owner.name)
+            super().retire_after_capture()
+
+    def fake_restore(self, forward, *, name, signature, deferred=False, report=None, before_run=None):
+        path = tmp_path / f"{name}.bin"
+        if name == "small":
+            path.write_bytes(b"cached")
+            return make_bound(name, cache_hit=True), path
+        return None, path
+
+    def fake_load(self, forward, path, *, required=False, before_run=None):
+        bound = make_bound(forward.name, cache_hit=True)
+        tracked = TrackingBound(bound.artifact, forward, bound.cache_hit, execution_identity=bound.execution_identity)
+        if phase_flag["capturing"]:
+            live_unretired.append(forward.name)
+            peak_live[0] = max(peak_live[0], len(live_unretired))
+        return tracked
+
+    def fake_warm(self, bound, path, *, name, **kwargs):
+        # Every previously warmed forward must already be collected when streaming.
+        gc.collect()
+        assert all(ref() is None for ref in warmed_refs), "previous warmed forward was retained in RAM"
+        warmed_refs.append(weakref.ref(bound))
+        return bound
+
+    phase_flag = {"capturing": False}
+    monkeypatch.setattr(compile_pool, "CompilePool", Pool)
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", Selections)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda path: nullcontext())
+    monkeypatch.setattr(aot.ForwardCache, "_restore", fake_restore)
+    monkeypatch.setattr(aot.ForwardCache, "_load", fake_load)
+    monkeypatch.setattr(aot.ForwardCache, "_warm", fake_warm)
+    monkeypatch.setattr(aot.ForwardCache, "_allocation_sizes", lambda self, path: sizes[Path(path).stem])
+    monkeypatch.setattr(aot.ForwardCache, "_path", lambda self, forward, *, name, signature: tmp_path / f"{name}.bin")
+
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root, cache.device, cache.headroom_bytes = tmp_path, "cpu", 0
+    cache.options, cache.compile_workers, cache.lock_gpu_clocks = MappingProxyType({}), 2, False
+    functions = {name: SimpleNamespace(name=name) for name in ("small", "large", "medium")}
+    signatures = {name: SimpleNamespace(kind="decode") for name in functions}
+
+    deferred_map = cache._prepare_many(
+        functions, signatures, progress=None, coordinator=None,
+        materialize=None, warmup=nullcontext, before_run=None, stream=True,
+    )
+    gc.collect()
+    assert all(ref() is None for ref in warmed_refs), "streamed prepare_many must not retain warmed forwards"
+    assert all(isinstance(item, aot.DeferredCompiledForward) for item in deferred_map.values())
+    assert deferred_map["small"].cache_hit is True
+    assert deferred_map["large"].cache_hit is False
+    assert deferred_map["medium"].cache_hit is False
+    assert deferred_map["large"].capture_allocation_sizes == (64,)
+
+    # Now drive capture_forwards with these DeferredCompiledForwards and verify peak_live == 1.
+    stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: None)
+    monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+    monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(capture.torch.cuda, "stream", lambda value: nullcontext())
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: "graph")
+    monkeypatch.setattr(capture.torch.cuda, "graph", lambda graph, **kwargs: nullcontext())
+    monkeypatch.setattr(capture.torch.distributed, "is_initialized", lambda: False)
+
+    seen_stream_flags = []
+
+    class StreamingCache:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_many(self, funcs, sigs, **kwargs):
+            seen_stream_flags.append(kwargs.get("stream", False))
+            phase_flag["capturing"] = True
+            return dict(deferred_map)
+
+    monkeypatch.setattr(capture, "ForwardCache", StreamingCache)
+    session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext, autotune=False)
+    graphs, compiled = capture.capture_forwards(
+        functions, signatures, session=session, device="cuda:0", stream=stream, pool=None,
+    )
+    assert seen_stream_flags == [True]
+    assert set(graphs) == {"small", "large", "medium"}
+    assert captured_order == ["large", "medium", "small"]
+    assert peak_live[0] == 1, f"expected at most 1 live forward during capture, saw {peak_live[0]}"
+    assert live_unretired == []
+    assert all(isinstance(item.artifact, aot._CapturedForwardResources) for item in compiled.values())
+    assert compiled["small"].cache_hit is True
+    assert compiled["large"].cache_hit is False
+    assert compiled["large"].capture_allocation_sizes == (64,)

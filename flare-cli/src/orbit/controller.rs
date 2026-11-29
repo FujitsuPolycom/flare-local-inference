@@ -2140,6 +2140,25 @@ fn mirrored_ranges(header: &Value, size: u64, start: u64) -> Result<Vec<(u64, u6
             if ranges.is_empty() {
                 return Err("not a Flare core".into());
             }
+            if let Some(map) = header.as_object() {
+                let mut external_total = 0u64;
+                for name in map.keys() {
+                    if name.starts_with(flare_helios::core::reader::EXTERNAL_BODY_PREFIX)
+                        && let Some(range) = bounded(name)?
+                    {
+                        if range.1 > flare_helios::core::schema::MAX_BODY as u64 {
+                            return Err(format!("{name} external body exceeds its limit"));
+                        }
+                        external_total = external_total
+                            .checked_add(range.1)
+                            .ok_or("external metadata body length overflow")?;
+                        if external_total > flare_helios::core::schema::MAX_SELECTED_RANK_METADATA {
+                            return Err("external metadata bodies exceed budget".into());
+                        }
+                        ranges.push(range);
+                    }
+                }
+            }
             Ok(ranges)
         }
         _ => Err("not a Flare core".into()),
@@ -2290,8 +2309,9 @@ fn describe(
         .ok_or("the core path names no file")?
         .to_owned();
     let cluster = runtime_core::core_cluster(authorized);
+    let hardware = authorized.identity().map_err(|e| e.to_string())?.hardware;
     let needs = CoreNeeds {
-        revision: super::gpu::capability_revision(first.architecture[0], first.architecture[1]),
+        revision: super::gpu::core_revision(&hardware, first.architecture[0], first.architecture[1]),
         multi_host: cluster.is_some(),
         rank_bytes: rank_needs.iter().map(|r| r.device_bytes).collect(),
         reserve_bytes: runtime_core::reserve_bytes(authorized),
@@ -3263,10 +3283,14 @@ mod tests {
             "flare.manifest": {"dtype": "U8", "shape": [10], "data_offsets": [0, 10]},
             "flare.locations": {"dtype": "U8", "shape": [20], "data_offsets": [10, 30]},
             "flare.derivations": {"dtype": "U8", "shape": [5], "data_offsets": [30, 35]},
+            "flare.body.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+                "dtype": "U8", "shape": [15], "data_offsets": [35, 50]
+            },
+            "weights.layer-000": {"dtype": "U8", "shape": [100], "data_offsets": [50, 150]},
         });
         assert_eq!(
             mirrored_ranges(&payload, 1000, 8).unwrap(),
-            vec![(8, 10), (18, 20), (38, 5)]
+            vec![(8, 10), (18, 20), (38, 5), (43, 15)]
         );
 
         let packed = json!({

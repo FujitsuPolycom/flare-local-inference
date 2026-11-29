@@ -60,7 +60,7 @@ contract_enum!(ValueSource {
     GrammarEnabled = 30, CopyTokenIds = 31, CopyTokenCount = 32,
     CopyConsumedTokens = 33, CopyGeneration = 34, CopyGrammarMask = 35,
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
-    PromptLookaheadToken = 41, PromptLookaheadLength = 42,
+    PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -107,6 +107,37 @@ pub struct PreparedContract {
     pub cache: CacheContract,
     pub graphs: Vec<GraphContract>,
     pub frontend: FrontendContract,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub core_parameters: Vec<CoreParameter>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct CoreParameterRange {
+    pub min: f32,
+    pub max: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct CoreParameter {
+    pub name: String,
+    pub default_value: f32,
+    pub range: Option<CoreParameterRange>,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +231,8 @@ pub struct ValueBinding {
     pub value_offset: i64,
     pub padding: i64,
     pub tensor: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub parameter: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,12 +417,122 @@ impl ImageTokenLayout {
     }
 }
 
+pub fn canonical_core_parameter(value: f32) -> f32 {
+    if value == 0. { 0. } else { value }
+}
+
+pub(crate) fn is_text_forward_graph(kind: GraphKind) -> bool {
+    matches!(
+        kind,
+        GraphKind::Prefill
+            | GraphKind::TerminalPrefill
+            | GraphKind::ScoredPrefill
+            | GraphKind::Resume
+            | GraphKind::Decode
+            | GraphKind::Speculative
+            | GraphKind::Mixed
+    )
+}
+
+impl CoreParameter {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty()
+            || !self.default_value.is_finite()
+            || self.range.is_some_and(|range| {
+                !range.min.is_finite()
+                    || !range.max.is_finite()
+                    || range.min > range.max
+                    || !(range.min..=range.max).contains(&self.default_value)
+            })
+        {
+            return Err("invalid core-parameter declaration".into());
+        }
+        Ok(())
+    }
+
+    pub fn resolve_value(&self, requested: Option<f32>) -> Result<f32> {
+        let mut value = requested.unwrap_or(self.default_value);
+        if !value.is_finite() {
+            return Err("core_parameters values must be finite FP32 numbers".into());
+        }
+        if let Some(range) = self.range {
+            value = value.clamp(range.min, range.max);
+        }
+        Ok(canonical_core_parameter(value))
+    }
+
+    pub fn validate_value(&self, value: f32) -> bool {
+        value.is_finite()
+            && value.to_bits() == canonical_core_parameter(value).to_bits()
+            && self
+                .range
+                .is_none_or(|range| value >= range.min && value <= range.max)
+    }
+}
+
+pub fn validate_core_parameter_declarations(parameters: &[CoreParameter]) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for parameter in parameters {
+        parameter.validate()?;
+        if !names.insert(parameter.name.as_str()) {
+            return Err("duplicate core-parameter declaration".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_resolved_core_parameters(
+    parameters: &[CoreParameter],
+    values: &crate::model::CoreParameters,
+) -> Result<()> {
+    if values.len() != parameters.len()
+        || parameters.iter().any(|parameter| {
+            values
+                .get(&parameter.name)
+                .is_none_or(|&value| !parameter.validate_value(value))
+        })
+    {
+        return Err("core_parameters does not match the model core's resolved parameters".into());
+    }
+    Ok(())
+}
+
 impl PreparedContract {
     pub fn graph(&self, name: &str) -> Result<&GraphContract> {
         self.graphs
             .iter()
             .find(|g| g.graph == name)
             .ok_or_else(|| format!("graph {name} has no semantic contract").into())
+    }
+
+    pub fn core_parameter(&self, name: &str) -> Option<&CoreParameter> {
+        self.core_parameters
+            .iter()
+            .find(|parameter| parameter.name == name)
+    }
+
+    pub fn resolve_core_parameters(
+        &self,
+        requested: &crate::model::CoreParameters,
+    ) -> Result<crate::model::CoreParameters> {
+        if requested
+            .keys()
+            .any(|name| self.core_parameter(name).is_none())
+        {
+            return Err(
+                "core_parameters contains a parameter not declared by the model core".into(),
+            );
+        }
+        let mut resolved = crate::model::CoreParameters::new();
+        for parameter in &self.core_parameters {
+            let value = parameter.resolve_value(requested.get(&parameter.name).copied())?;
+            resolved.insert(parameter.name.clone(), value);
+        }
+        Ok(resolved)
+    }
+
+    pub fn validate_core_parameters(&self, values: &crate::model::CoreParameters) -> Result<()> {
+        validate_resolved_core_parameters(&self.core_parameters, values)
     }
 
     pub fn validate(&self, manifest: &ExecutionManifest) -> Result<()> {
@@ -405,6 +548,8 @@ impl PreparedContract {
             return Err("invalid prepared model contract vocabulary or geometry".into());
         }
         self.vision.validate()?;
+        validate_core_parameter_declarations(&self.core_parameters)?;
+        let mut saw_text_forward = false;
         self.frontend.validate()?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
@@ -517,6 +662,9 @@ impl PreparedContract {
                     return Err("prompt lookahead requires paired packed lookahead_token_ids and int32 submission-row lookahead_query_lengths bindings".into());
                 }
             }
+            let text_forward = is_text_forward_graph(descriptor.kind);
+            saw_text_forward |= text_forward;
+            let mut graph_parameters = std::collections::HashSet::new();
             let mut destinations = std::collections::HashSet::new();
             for input in &graph.inputs {
                 if !destinations.insert(&input.buffer)
@@ -542,6 +690,41 @@ impl PreparedContract {
                 {
                     return Err("host input bindings require contiguous prepared storage".into());
                 }
+                let core_parameter = input.source == ValueSource::CoreParameter;
+                if core_parameter == input.parameter.is_empty() {
+                    return Err("invalid core-parameter graph binding".into());
+                }
+                if core_parameter {
+                    if !text_forward {
+                        return Err(
+                            "core-parameter bindings belong only to text forward graphs".into(),
+                        );
+                    }
+                    if self.core_parameter(&input.parameter).is_none()
+                        || buffer.dtype != crate::execution::Dtype::Float32
+                        || buffer.shape.is_empty()
+                        || buffer.shape[0] < manifest.request_capacity()
+                        || buffer.shape[1..].iter().any(|&extent| extent != 1)
+                        || !matches!(
+                            input.indexing,
+                            InputIndexing::SubmissionRow
+                                | InputIndexing::RequestRow
+                                | InputIndexing::ActiveRow
+                        )
+                        || input.value_offset != 0
+                        || input.padding != 0
+                        || !input.tensor.is_empty()
+                    {
+                        return Err("invalid core-parameter graph binding".into());
+                    }
+                    graph_parameters.insert(input.parameter.as_str());
+                }
+            }
+            if text_forward && graph_parameters.len() != self.core_parameters.len() {
+                return Err(
+                    "every selected text forward graph must bind every declared core parameter"
+                        .into(),
+                );
             }
             let prefix: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::SpeculativePrefixLimit).collect();
             let query: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::QueryLength).collect();
@@ -641,6 +824,11 @@ impl PreparedContract {
             {
                 return Err("decode graph must declare its pending token source".into());
             }
+        }
+        if !self.core_parameters.is_empty() && !saw_text_forward {
+            return Err(
+                "declared core parameters require at least one selected text forward graph".into(),
+            );
         }
         Ok(())
     }

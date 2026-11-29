@@ -46,6 +46,33 @@ fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
+    let object = value
+        .as_object()
+        .ok_or("core_parameters must be a JSON object")?;
+    let mut result = crate::model::CoreParameters::new();
+    for (name, value) in object {
+        if name.is_empty() {
+            return Err("core_parameters names must be nonempty".into());
+        }
+        let number = value
+            .as_number()
+            .ok_or_else(|| format!("core_parameters.{name} must be a finite FP32 number"))?;
+        let wide = number
+            .as_f64()
+            .filter(|value| value.is_finite() && value.abs() <= f32::MAX as f64)
+            .ok_or_else(|| format!("core_parameters.{name} must be a finite FP32 number"))?;
+        let narrowed = wide as f32;
+        if !narrowed.is_finite() || (wide != 0. && narrowed == 0.) {
+            return Err(format!("core_parameters.{name} is outside the finite FP32 range").into());
+        }
+        result.insert(
+            name.clone(),
+            crate::model::contract::canonical_core_parameter(narrowed),
+        );
+    }
+    Ok(result)
+}
 fn strings(v: Option<&Value>) -> Result<Vec<String>> {
     match v {
         None | Some(Value::Null) => Ok(vec![]),
@@ -584,6 +611,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
             options.template.insert(key.into(), value.clone());
         }
     }
+    if present(body, "core_parameters") {
+        options.core_parameters = core_parameter_map(&body["core_parameters"])?;
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]
@@ -938,6 +968,50 @@ mod tests {
             let mut message =
                 serde_json::json!({"tool_calls":[{"function":{"arguments":invalid}}]});
             assert!(normalize_tool_arguments(&mut message).is_err());
+        }
+    }
+    #[test]
+    fn core_parameters_decode_consistently_across_all_generation_protocols() {
+        for (protocol, mut body) in [
+            (Protocol::Chat, json!({"messages":[{"role":"user","content":"x"}]})),
+            (Protocol::Completions, json!({"prompt":"x"})),
+            (Protocol::Responses, json!({"input":"x"})),
+            (Protocol::Messages, json!({"max_tokens": 4, "messages":[{"role":"user","content":"x"}]})),
+        ] {
+            body.as_object_mut()
+                .unwrap()
+                .insert("core_parameters".into(), json!({"alpha": 0.5, "zero": -0.0}));
+            let decoded = decode(protocol, body, false).unwrap();
+            assert_eq!(decoded.request.options.core_parameters["alpha"], 0.5);
+            assert_eq!(
+                decoded.request.options.core_parameters["zero"].to_bits(),
+                0.0f32.to_bits()
+            );
+        }
+
+        let chat = |extra: Value| {
+            let mut body = json!({"messages":[{"role":"user","content":"x"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            decode(Protocol::Chat, body, false)
+        };
+        assert!(chat(json!({"core_parameters": null})).unwrap().request.options.core_parameters.is_empty());
+        let boundary: Value =
+            serde_json::from_str("340282346638528859811704183484516925441").unwrap();
+        let decoded = chat(json!({"core_parameters": {"alpha": boundary}})).unwrap();
+        assert_eq!(decoded.request.options.core_parameters["alpha"], f32::MAX);
+        for invalid in [
+            json!({"core_parameters": []}),
+            json!({"core_parameters": 1}),
+            json!({"core_parameters": {"": 0.5}}),
+            json!({"core_parameters": {"alpha": null}}),
+            json!({"core_parameters": {"alpha": true}}),
+            json!({"core_parameters": {"alpha": "0.5"}}),
+            json!({"core_parameters": {"alpha": 1e100}}),
+            json!({"core_parameters": {"alpha": 1e-100}}),
+        ] {
+            assert!(chat(invalid.clone()).is_err(), "{invalid}");
         }
     }
 }
@@ -1763,7 +1837,7 @@ mod native_prompt_tests {
                     (budget < 32).then_some(16)
                 );
                 if let Some(cut) = prepared.prompt.reasoning_cut {
-                    assert_eq!(frontend.encode("</think>", false).unwrap(), vec![cut.close]);
+                    assert_eq!(frontend.encode("</think>", false).unwrap(), cut.close);
                 }
             }
         }
@@ -1953,5 +2027,169 @@ mod native_prompt_tests {
                 crate::output::tagged::OutputStart::Reasoning
             );
         }
+    }
+
+    #[test]
+    fn tml_content_headers_thinking_budget_prepares_close_and_optional_text_frame_tail() {
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocabulary = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id as u32))
+            .collect::<tokenizers::models::bpe::Vocab>();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocabulary, vec![])
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens(
+                crate::output::tml::CONTROL_MARKERS
+                    .iter()
+                    .map(|&s| AddedToken::from(s, true)),
+            )
+            .unwrap();
+        let eos = tokenizer
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let end_message = tokenizer.token_to_id("<|end_message|>").unwrap();
+        let model_tok = tokenizer.token_to_id("<|message_model|>").unwrap();
+        let text_tok = tokenizer.token_to_id("<|content_text|>").unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "flare-tml-budget-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let settings: FrontendSettings = serde_json::from_value(json!({
+            "tokenizer": {},
+            "eos_token_ids": [eos],
+            "prompt_encoder": i32::from(PromptEncoder::TmlV0),
+        }))
+        .unwrap();
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: None,
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        config.eos_token_ids = vec![eos];
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+        let prepare = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        // Omitting thinking_token_budget (including effort=none / enable_thinking=false) leaves output uncapped.
+        for body in [
+            json!({"max_tokens": 32, "messages": [{"role": "user", "content": "Hi"}]}),
+            json!({"max_tokens": 32, "reasoning_effort": "none", "messages": [{"role": "user", "content": "Hi"}]}),
+            json!({"max_tokens": 32, "chat_template_kwargs": {"enable_thinking": false}, "messages": [{"role": "user", "content": "Hi"}]}),
+        ] {
+            let prepared = prepare(Protocol::Chat, body);
+            assert!(prepared.prompt.reasoning_cut.is_none());
+            assert_eq!(prepared.prompt.max_new_tokens, 32);
+        }
+
+        // Plain Chat request with after >= 4 attaches close=[<|end_message|>, <|message_model|>, <|content_text|>].
+        let prepared = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        let cut = prepared.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(prepared.prompt.max_new_tokens, 16);
+        assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
+        assert_eq!(cut.after, 16);
+
+        // Tight remaining capacity (after <= 3) emits only <|end_message|> so a partial frame header is never injected.
+        for budget in [29u32, 30, 31] {
+            let prepared = prepare(
+                Protocol::Chat,
+                json!({"max_tokens": 32, "thinking_token_budget": budget, "messages": [{"role": "user", "content": "Hi"}]}),
+            );
+            let cut = prepared.prompt.reasoning_cut.as_ref().unwrap();
+            assert_eq!(cut.close, vec![end_message], "budget={budget}");
+            assert_eq!(cut.after, 32 - budget);
+        }
+
+        // Active tools emit only <|end_message|> so tool frames stay valid; tool_choice=none restores the text frame opener.
+        let tools = json!([{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]);
+        let with_tools = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "tools": tools, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        let cut = with_tools.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(cut.close, vec![end_message]);
+
+        let tools_disabled = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "tools": tools, "tool_choice": "none", "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        assert_eq!(
+            tools_disabled.prompt.reasoning_cut.as_ref().unwrap().close,
+            vec![end_message, model_tok, text_tok]
+        );
+
+        // Structured output grammar emits only <|end_message|>.
+        let with_grammar = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        assert!(with_grammar.prompt.grammar.is_some());
+        assert_eq!(
+            with_grammar.prompt.reasoning_cut.as_ref().unwrap().close,
+            vec![end_message]
+        );
+
+        // Messages thinking.budget_tokens arms the same ContentHeaders cut.
+        let messages = prepare(
+            Protocol::Messages,
+            json!({"max_tokens": 32, "thinking": {"type": "enabled", "budget_tokens": 16}, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        let cut = messages.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
+        assert_eq!(cut.after, 16);
     }
 }

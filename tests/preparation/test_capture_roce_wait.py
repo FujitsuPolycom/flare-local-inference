@@ -24,6 +24,8 @@ def test_compiled_warmup_widens_the_roce_wait_and_capture_keeps_the_serving_wait
     runtime.capture = capture_scope
     forward = lambda: None
     forward.prepare_capture = lambda: 0
+    forward.capture_allocation_sizes = ()
+    forward.retire_after_capture = lambda: None
 
     class Cache:
         def __init__(self, **kwargs):
@@ -33,8 +35,9 @@ def test_compiled_warmup_widens_the_roce_wait_and_capture_keeps_the_serving_wait
             waits.append(("warm", runtime.spin_limit))
             return functions
 
-    coordinator = SimpleNamespace(spans_hosts=True, ranks=(0, 1), barrier=lambda name, ranks: None)
+    coordinator = SimpleNamespace(spans_hosts=True, ranks=(0, 1), group=None, barrier=lambda name, ranks: None)
     monkeypatch.setattr(capture, "ForwardCache", Cache)
+    monkeypatch.setattr(capture.torch.distributed, "all_gather_object", lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)))
     monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)

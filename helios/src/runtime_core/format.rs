@@ -864,4 +864,17 @@ mod tests {
         value.allocations[0].data_spans = vec![[0, 4000]];
         assert!(value.validate().is_err());
     }
+
+    #[test]
+    fn graph_instantiation_flags_accept_auto_free_and_node_priority_only() {
+        let mut value = core();
+        for flags in [0, 1, 8, 9] {
+            value.graphs[0].flags = flags;
+            assert!(value.validate().is_ok(), "flags={flags}");
+        }
+        for flags in [2, 4, 16, u64::MAX] {
+            value.graphs[0].flags = flags;
+            assert!(value.validate().is_err(), "flags={flags}");
+        }
+    }
 }
