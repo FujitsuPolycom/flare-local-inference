@@ -1,11 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preserve Triton's cooperative launch ABI in static Inductor launchers."""
+"""Preserve Triton's cooperative launch ABI and shallow autotuner snapshots in static Inductor launchers."""
 
+from collections import defaultdict
+import copy
 from functools import cached_property
+import inspect
+
+from ignition.errors import PreparationError
 
 from . import _replace
+
+
+def _clone_tuner_shell(tuner):
+    saved = type(tuner).__new__(type(tuner))
+    saved.__dict__.update(tuner.__dict__)
+    if getattr(tuner, "fn", None) is not None:
+        saved.fn = copy.copy(tuner.fn)
+        if hasattr(saved.fn, "create_binder"):
+            saved.fn.device_caches = defaultdict(saved.fn.create_binder)
+        if hasattr(saved.fn, "kernel"):
+            saved.fn.kernel = None
+    return saved
 
 
 def _cooperative_launcher(self):
@@ -56,6 +73,12 @@ def replacements():
         CachingAutotuner,
         StaticTritonCompileResult,
     )
+    from triton.runtime import JITFunction
+
+    jit_init_source = inspect.getsource(JITFunction.__init__)
+    if ("self.device_caches = defaultdict(self.create_binder)" not in jit_init_source
+            or "self.kernel = None" not in jit_init_source):
+        raise PreparationError("runtime patch context is missing or ambiguous in triton.runtime.JITFunction.__init__")
 
     initialize = _replace(StaticallyLaunchedTritonKernel.__init__, (
         (
@@ -103,6 +126,26 @@ def replacements():
             '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
         ),
     ), allow_applied=True)
+    snapshot_for_pickle = _replace(CachingAutotuner.prepare_for_pickle, (
+        (
+            '    old_values = (\n'
+            '        self.fn.fn,\n'
+            '        self.fn.__globals__,\n'
+            '        self.fn.used_global_vals,\n'
+            '        self.fn.repr,\n'
+            '        self.launchers,\n'
+            '        getattr(self.fn, "_hash_lock", None),\n'
+            '        self.benchmark_failure_reasons,\n'
+            '    )\n',
+            '    from ignition.runtime_patches.static_triton import _clone_tuner_shell\n'
+            '    self = _clone_tuner_shell(self)\n',
+        ),
+        (
+            '    return old_values',
+            '    self._reload_kernel = None\n'
+            '    return self',
+        ),
+    ), allow_applied=True)
     can_launch = _replace(StaticTritonCompileResult.can_statically_launch, (
         ('@staticmethod\n', ''),
         (
@@ -142,6 +185,7 @@ def replacements():
         (StaticallyLaunchedCudaKernel, '_run_cooperative', _run_cooperative),
         (StaticallyLaunchedCudaKernel, '__getstate__', _cuda_getstate),
         (CachingAutotuner, '_build_fast_launcher', fast_launcher),
+        (CachingAutotuner, '_flare_snapshot_for_pickle', snapshot_for_pickle),
         (StaticTritonCompileResult, 'can_statically_launch', staticmethod(can_launch)),
         (StaticTritonCompileResult, 'reload_cubin_path', reload_path),
     ]

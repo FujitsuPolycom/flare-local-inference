@@ -357,14 +357,23 @@ Preparation-time search ends before graph handoff.
   finishes, before ranks exchange completion results. Ranks on one host share its cache directory;
   ranks on other hosts receive the artifacts they lack. Every rank loads the same
   artifacts, binds its tensors and native handles, and participates in ordered
-  warmup and local capture. Inductor's first owner-process warmup may tune the
-  same generated kernel independently on several ranks. At each complete-forward
-  boundary, ranks adopt one measured selection and compiled kernel for each exact
-  generated source and candidate contract, with only the CUDA ordinal normalized.
-  The first canonical selection remains authoritative across the complete catalog.
-  A second warmup verifies the frozen selections before capture; cached artifacts
-  retain those selections on single-rank and tensor-parallel reloads. No selection
-  exchange occurs inside a forward or a native collective. Keep shard offsets and native handles in runtime
+  warmup and local capture. When each rank occupies a separate host, unresolved
+  generated kernels held by multiple ranks benchmark on one round-robin owning
+  rank while peer hosts execute a spill-checked, runtime-validated static
+  launcher without timing trials; when multiple ranks share a host chassis,
+  co-located GPUs benchmark in lockstep so shared-chassis power, thermals, and
+  busy-spin PCIe collectives do not perturb trial timings, and reconcile to the
+  lowest holding rank's selection. At each complete-forward boundary, ranks
+  adopt the canonical owning rank's measured selection and compiled kernel for
+  each exact generated source and candidate contract, with only the CUDA ordinal
+  normalized. The first canonical selection remains authoritative across the
+  complete catalog. Forwards with unresolved kernels
+  run a tuning warmup followed by a frozen verification warmup before capture;
+  restored frozen forwards and forwards whose kernels already hold canonical
+  selections run only the frozen verification warmup, and unchanged restored
+  artifacts skip redundant cache writes. Cached artifacts retain frozen
+  selections on single-rank and tensor-parallel reloads. No selection exchange
+  occurs inside a forward or a native collective. Keep shard offsets and native handles in runtime
   bindings when they do not change the computation. For distinct rank behavior,
   select a variant key through `compilation_variant` on each rank. Every
   selected variant must compile before collective warmup; ranks must not retrace
