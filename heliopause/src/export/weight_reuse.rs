@@ -98,6 +98,462 @@ fn export_reuse_weights(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReusableWeightSummary {
+    pub(crate) total_bytes: u64,
+    pub(crate) engram_bytes: u64,
+    pub(crate) rank_payloads: BTreeMap<u32, Vec<(String, u64)>>,
+}
+
+#[pyfunction]
+#[pyo3(signature = (cache, model, world_size, architecture, preparation_manifest, profiles, rank=None))]
+fn export_verified_reusable_weight_bytes(
+    py: Python<'_>,
+    cache: String,
+    model: String,
+    world_size: usize,
+    architecture: Vec<i32>,
+    preparation_manifest: String,
+    profiles: String,
+    rank: Option<u32>,
+) -> PyResult<u64> {
+    py.detach(|| {
+        verified_reusable_weight_bytes(
+            std::path::Path::new(&cache),
+            &model,
+            world_size,
+            &architecture,
+            &preparation_manifest,
+            &profiles,
+            rank,
+        )
+    })
+    .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (cache, model, world_size, architecture, preparation_manifest, profiles, rank=None))]
+fn export_verified_reusable_weight_summary(
+    py: Python<'_>,
+    cache: String,
+    model: String,
+    world_size: usize,
+    architecture: Vec<i32>,
+    preparation_manifest: String,
+    profiles: String,
+    rank: Option<u32>,
+) -> PyResult<String> {
+    let summary = py
+        .detach(|| {
+            verified_reusable_weight_summary(
+                std::path::Path::new(&cache),
+                &model,
+                world_size,
+                &architecture,
+                &preparation_manifest,
+                &profiles,
+                rank,
+            )
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    serde_json::to_string(&summary).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+#[pyfunction]
+fn export_verified_planned_blob_bytes(
+    py: Python<'_>,
+    cache: String,
+    planned_payloads: Vec<(String, u64)>,
+) -> PyResult<u64> {
+    py.detach(|| verified_planned_blob_bytes(std::path::Path::new(&cache), &planned_payloads))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+pub(crate) fn verified_planned_blob_bytes(
+    cache: &std::path::Path,
+    planned_payloads: &[(String, u64)],
+) -> Result<u64> {
+    if planned_payloads.is_empty() || !cache.join("blobs").is_dir() {
+        return Ok(0);
+    }
+    let root = cache::Root::open(cache)?;
+    let mut seen_ids = BTreeSet::new();
+    let mut total = 0u64;
+    for (raw_id, declared_nbytes) in planned_payloads {
+        if *declared_nbytes == 0 {
+            continue;
+        }
+        let Ok(id) = helios_core::core::PayloadId::parse(raw_id.trim()) else {
+            continue;
+        };
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let Ok(Some(object)) = root.payload(id) else {
+            continue;
+        };
+        if object.length() == *declared_nbytes {
+            total = total.saturating_add(*declared_nbytes);
+        }
+    }
+    Ok(total)
+}
+
+fn is_target_layer_group(group: &str) -> bool {
+    group
+        .strip_prefix("layer-")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn scoped_parameters(
+    manifest: &super::wire::PreparationManifest,
+    scope: i32,
+) -> Vec<(&str, Option<&super::wire::PreparationValue>)> {
+    manifest
+        .parameters
+        .iter()
+        .filter(|p| p.scope == scope)
+        .map(|p| (p.key.as_str(), p.value.as_ref()))
+        .collect()
+}
+
+fn non_layer_weight_scope_differs(
+    previous: &super::wire::PreparationManifest,
+    expected: &super::wire::PreparationManifest,
+) -> bool {
+    let draft_scope = super::wire::PreparationParameterScope::DraftWeight as i32;
+    let combine_scope = super::wire::PreparationParameterScope::Combine as i32;
+    if scoped_parameters(previous, draft_scope) != scoped_parameters(expected, draft_scope)
+        || scoped_parameters(previous, combine_scope) != scoped_parameters(expected, combine_scope)
+    {
+        return true;
+    }
+    for key in [
+        "speculation.method",
+        "speculation.vocabulary_parallel_sampling",
+    ] {
+        let prev_value = previous
+            .parameters
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| &p.value);
+        let exp_value = expected
+            .parameters
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| &p.value);
+        if prev_value != exp_value {
+            return true;
+        }
+    }
+    false
+}
+
+fn pure_target_layer_payload_ids(rank: &pwire::RankBody) -> BTreeSet<Vec<u8>> {
+    let Ok(Some(catalog)) = helios_core::core::prepared_weights::catalog(rank) else {
+        return BTreeSet::new();
+    };
+    let mut layer_ranges: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut non_layer_ranges: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    for view in &catalog.views {
+        let Some(allocation) = rank.allocations.get(view.allocation as usize) else {
+            return BTreeSet::new();
+        };
+        let Some(end) = view.offset.checked_add(view.nbytes) else {
+            return BTreeSet::new();
+        };
+        if is_target_layer_group(&view.group) {
+            layer_ranges
+                .entry(allocation.name.as_str())
+                .or_default()
+                .push((view.offset, end));
+        } else {
+            non_layer_ranges
+                .entry(allocation.name.as_str())
+                .or_default()
+                .push((view.offset, end));
+        }
+    }
+    for ranges in layer_ranges.values_mut() {
+        *ranges = super::reachability::merge_ranges(std::mem::take(ranges));
+    }
+    let mut candidate_ids = BTreeSet::new();
+    let mut poisoned_ids = BTreeSet::new();
+    for initializer in &rank.initializers {
+        let Some(source) = initializer.source.as_ref() else {
+            continue;
+        };
+        if source.role != pwire::PayloadRole::Weights as i32 {
+            continue;
+        }
+        let Some(slice) = source.slice.as_ref() else {
+            continue;
+        };
+        let start = initializer.destination_offset;
+        let Some(end) = start.checked_add(slice.nbytes) else {
+            poisoned_ids.insert(slice.payload_id.clone());
+            continue;
+        };
+        let covered_by_layers = layer_ranges
+            .get(initializer.allocation.as_str())
+            .is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|&(r_start, r_end)| r_start <= start && end <= r_end)
+            });
+        let overlaps_non_layer = non_layer_ranges
+            .get(initializer.allocation.as_str())
+            .is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|&(r_start, r_end)| start < r_end && r_start < end)
+            });
+        if covered_by_layers && !overlaps_non_layer {
+            candidate_ids.insert(slice.payload_id.clone());
+        } else {
+            poisoned_ids.insert(slice.payload_id.clone());
+        }
+    }
+    for id in &poisoned_ids {
+        candidate_ids.remove(id);
+    }
+    candidate_ids
+}
+
+pub(crate) fn verified_reusable_weight_bytes(
+    cache: &std::path::Path,
+    model: &str,
+    world_size: usize,
+    architecture: &[i32],
+    preparation_manifest_json: &str,
+    profiles: &str,
+    rank: Option<u32>,
+) -> Result<u64> {
+    Ok(verified_reusable_weight_summary(
+        cache,
+        model,
+        world_size,
+        architecture,
+        preparation_manifest_json,
+        profiles,
+        rank,
+    )?
+    .total_bytes)
+}
+
+#[allow(deprecated)]
+pub(crate) fn verified_reusable_weight_summary(
+    cache: &std::path::Path,
+    model: &str,
+    world_size: usize,
+    architecture: &[i32],
+    preparation_manifest_json: &str,
+    profiles: &str,
+    rank_filter: Option<u32>,
+) -> Result<ReusableWeightSummary> {
+    if world_size == 0 {
+        return Err(invalid("world_size must be positive"));
+    }
+    if architecture.is_empty() {
+        return Err(invalid("architecture must be non-empty"));
+    }
+    if let Some(target_rank) = rank_filter
+        && target_rank as usize >= world_size
+    {
+        return Err(invalid("rank index exceeds world_size"));
+    }
+    let publishers = super::conversion::payload_publishers(profiles)?;
+    let manifest_value: serde_json::Value = serde_json::from_str(preparation_manifest_json)?;
+    let expected: super::wire::PreparationManifest =
+        super::binding::message("PreparationManifest", &manifest_value)?;
+    helios_core::runtime_core::validate_preparation_manifest(&expected)?;
+    let model_key = cache::model_key(model)?;
+
+    if publishers.is_empty() || !cache.join("models").join(&model_key).is_dir() {
+        return Ok(ReusableWeightSummary::default());
+    }
+    let root = cache::Root::open(cache)?;
+    let mut entry_ids = Vec::new();
+    if let Some(default_id) = root.ref_entry(&model_key)? {
+        entry_ids.push(default_id);
+    }
+    for version in root.versions(&model_key)? {
+        if !entry_ids.contains(&version) {
+            entry_ids.push(version);
+        }
+    }
+
+    let mut best = ReusableWeightSummary::default();
+    for entry_id in entry_ids {
+        let Ok(entry) = root.entry(&model_key, &entry_id) else {
+            continue;
+        };
+        let Ok(primary) = root.primary(&entry) else {
+            continue;
+        };
+        let Ok(metadata) = reader::Metadata::open(&primary) else {
+            continue;
+        };
+        let Ok(catalog) = protection::verify(
+            &metadata.envelope,
+            &publishers,
+            protection::Selection::Catalog,
+        ) else {
+            continue;
+        };
+        if catalog.core().model_identity != model {
+            continue;
+        }
+
+        for deployment in 0..catalog.deployment_count() {
+            let Ok(body) = catalog.deployment_body(deployment) else {
+                continue;
+            };
+            if body.tensor_parallel as usize != world_size || body.architecture != architecture {
+                continue;
+            }
+            let Ok(Some(previous)) = helios_core::runtime_core::resolve_preparation(
+                body.preparation.as_ref(),
+                body.rebuild.as_ref(),
+            ) else {
+                continue;
+            };
+            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected)
+            {
+                continue;
+            }
+            let Ok(verified) = protection::verify(
+                &metadata.envelope,
+                &publishers,
+                protection::Selection::Deployment {
+                    deployment,
+                    rank: rank_filter,
+                },
+            ) else {
+                continue;
+            };
+
+            let restrict_to_target_layers =
+                non_layer_weight_scope_differs(previous.as_ref(), &expected);
+            let mut verified_ids = BTreeSet::new();
+            let mut total_bytes = 0u64;
+            let mut engram_bytes = 0u64;
+            let mut rank_payloads: BTreeMap<u32, Vec<(String, u64)>> = BTreeMap::new();
+            let mut rank_seen: BTreeMap<u32, BTreeSet<helios_core::core::PayloadId>> =
+                BTreeMap::new();
+
+            for rank_body in verified.ranks() {
+                if rank_filter.is_some_and(|target| rank_body.rank != target) {
+                    continue;
+                }
+                let allowed_layer_ids =
+                    restrict_to_target_layers.then(|| pure_target_layer_payload_ids(rank_body));
+                for initializer in &rank_body.initializers {
+                    let Some(source) = initializer.source.as_ref() else {
+                        continue;
+                    };
+                    // Only non-tuned stable weight payloads retain deterministic
+                    // content-addressed digests on a fresh export without `--reuse-weights`.
+                    if source.role != pwire::PayloadRole::Weights as i32 {
+                        continue;
+                    }
+                    let Some(slice) = source.slice.as_ref() else {
+                        continue;
+                    };
+                    if let Some(allowed) = &allowed_layer_ids
+                        && !allowed.contains(&slice.payload_id)
+                    {
+                        continue;
+                    }
+                    let Ok(raw_id): std::result::Result<[u8; 32], _> =
+                        slice.payload_id.as_slice().try_into()
+                    else {
+                        continue;
+                    };
+                    let Ok(declared_len) = verified.catalog().length(&slice.payload_id) else {
+                        continue;
+                    };
+                    let id = helios_core::core::PayloadId::from_bytes(raw_id);
+                    if rank_seen.entry(rank_body.rank).or_default().insert(id) {
+                        rank_payloads
+                            .entry(rank_body.rank)
+                            .or_default()
+                            .push((id.to_hex(), declared_len));
+                    }
+                    if verified_ids.insert(id)
+                        && let Ok(Some(object)) = root.payload(id)
+                        && object.length() == declared_len
+                    {
+                        total_bytes = total_bytes.saturating_add(declared_len);
+                    }
+                }
+            }
+
+            if let Some(engram) = verified.deployment().and_then(|dep| dep.engram.as_ref()) {
+                let mut record_engram_use = |owner_rank: Option<u32>, source: &pwire::PayloadUse| {
+                    if source.role != pwire::PayloadRole::Weights as i32 {
+                        return;
+                    }
+                    let Some(slice) = source.slice.as_ref() else {
+                        return;
+                    };
+                    let Ok(raw_id): std::result::Result<[u8; 32], _> =
+                        slice.payload_id.as_slice().try_into()
+                    else {
+                        return;
+                    };
+                    let Ok(declared_len) = verified.catalog().length(&slice.payload_id) else {
+                        return;
+                    };
+                    let id = helios_core::core::PayloadId::from_bytes(raw_id);
+                    if let Some(r) = owner_rank
+                        && rank_seen.entry(r).or_default().insert(id)
+                    {
+                        rank_payloads
+                            .entry(r)
+                            .or_default()
+                            .push((id.to_hex(), declared_len));
+                    }
+                    if verified_ids.insert(id)
+                        && let Ok(Some(object)) = root.payload(id)
+                        && object.length() == declared_len
+                    {
+                        total_bytes = total_bytes.saturating_add(declared_len);
+                        engram_bytes = engram_bytes.saturating_add(declared_len);
+                    }
+                };
+                for table in &engram.tables {
+                    if rank_filter.is_none() {
+                        for source in table.weights.iter().chain(table.scales.iter()) {
+                            record_engram_use(None, source);
+                        }
+                    }
+                    for shard in &table.shards {
+                        if rank_filter.is_none_or(|target| shard.rank == target) {
+                            for source in shard.weights.iter().chain(shard.scales.iter()) {
+                                record_engram_use(Some(shard.rank), source);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let candidate = ReusableWeightSummary {
+                total_bytes,
+                engram_bytes,
+                rank_payloads,
+            };
+            if candidate.total_bytes > best.total_bytes
+                || (candidate.total_bytes == best.total_bytes
+                    && candidate.rank_payloads.len() > best.rank_payloads.len())
+            {
+                best = candidate;
+            }
+        }
+    }
+    Ok(best)
+}
+
 pub(crate) fn open_source(
     cache: &std::path::Path,
     model: &str,
@@ -634,13 +1090,33 @@ fn map_groups(
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(export_reuse_weights, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        export_verified_reusable_weight_bytes,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        export_verified_reusable_weight_summary,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        export_verified_planned_blob_bytes,
+        module
+    )?)?;
     module.add_class::<NativeWeightSource>()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Source;
+    use super::{
+        Source, verified_planned_blob_bytes, verified_reusable_weight_bytes,
+        verified_reusable_weight_summary,
+    };
+    use crate::export::{
+        FilePart, FileSource, RankOutput, WeightPayloadGroup, WeightPayloadSourceSpan,
+        WeightPayloadSources, WeightPayloadView, core::publish_payload, protection, wire,
+    };
+    use helios_core::core::PayloadId;
     use helios_core::runtime_core::{
         compatible_for_weight_reuse, from_legacy_rebuild_manifest,
         wire::{RebuildManifest, RebuildSpeculation},
@@ -769,5 +1245,856 @@ mod tests {
                 "{metadata}"
             );
         }
+    }
+
+    fn test_publisher() -> (protection::Publisher, String) {
+        let signer = protection::Publisher::from_seed(
+            &[13u8; 32],
+            "local-development".into(),
+            "local-development".into(),
+            true,
+            None,
+        )
+        .unwrap();
+        let profiles = serde_json::to_string(&[serde_json::json!({
+            "name": "local-development",
+            "namespace": signer.namespace,
+            "public_key": signer.public_key(),
+            "development": true,
+        })])
+        .unwrap();
+        (signer, profiles)
+    }
+
+    fn manifest_json(
+        repo: &str,
+        revision: &str,
+        local_checkpoint: bool,
+        has_draft: bool,
+        language_model_only: bool,
+        speculation_method: Option<&str>,
+    ) -> (wire::PreparationManifest, String) {
+        let mut params = vec![
+            serde_json::json!({
+                "key": "language_model_only",
+                "scope": "PREPARATION_PARAMETER_SCOPE_COMBINE",
+                "value": {"bool_value": language_model_only},
+            }),
+            serde_json::json!({
+                "key": "online_mxfp8",
+                "scope": "PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT",
+                "value": {"bool_value": false},
+            }),
+        ];
+        if has_draft {
+            params.push(serde_json::json!({
+                "key": "speculation.has_draft",
+                "scope": "PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT",
+                "value": {"bool_value": true},
+            }));
+        }
+        if let Some(method) = speculation_method {
+            params.push(serde_json::json!({
+                "key": "speculation.method",
+                "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT",
+                "value": {"string_value": method},
+            }));
+        }
+        let value = serde_json::json!({
+            "version": 1,
+            "recipe": "fixture_model",
+            "source_identity": "src-1",
+            "checkpoint_repository": repo,
+            "checkpoint_revision": revision,
+            "local_checkpoint": local_checkpoint,
+            "reproduction_args": ["ignition", "export", "fixture-300b"],
+            "parameters": params,
+        });
+        let proto_manifest: wire::PreparationManifest =
+            crate::export::binding::message("PreparationManifest", &value).unwrap();
+        (proto_manifest, serde_json::to_string(&value).unwrap())
+    }
+
+    fn build_rank_output(
+        src_dir: &std::path::Path,
+        rank: usize,
+        model_id: &str,
+        architecture: &[i32],
+        preparation: Option<wire::PreparationManifest>,
+        layer_bytes: &[u8],
+        misc_bytes: &[u8],
+        engram_bytes: Option<&[u8]>,
+    ) -> RankOutput {
+        let rank_dir = src_dir.join(format!("rank-{rank}"));
+        std::fs::create_dir_all(&rank_dir).unwrap();
+        let mut storage = Vec::with_capacity(layer_bytes.len() + misc_bytes.len());
+        storage.extend_from_slice(layer_bytes);
+        storage.extend_from_slice(misc_bytes);
+        let cubin = b"cubin-bytes".to_vec();
+        let graph = b"graph-bytes".to_vec();
+        std::fs::write(rank_dir.join("storage.bin"), &storage).unwrap();
+        std::fs::write(rank_dir.join("cubin.bin"), &cubin).unwrap();
+        std::fs::write(rank_dir.join("graph.bin"), &graph).unwrap();
+
+        let mut bundle = wire::BundleIndex {
+            architecture: architecture.to_vec(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: storage.len() as u64,
+                alignment: 256,
+                file: Some("storage.bin".into()),
+                data_spans: vec![wire::Span {
+                    offset: 0,
+                    nbytes: storage.len() as u64,
+                    filename: String::new(),
+                }],
+                address: Some(0x1000),
+                ..Default::default()
+            }],
+            modules: vec![wire::Module {
+                name: "kernel".into(),
+                file: "cubin.bin".into(),
+                globals: vec![],
+            }],
+            functions: vec![wire::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                ..Default::default()
+            }],
+            graphs: vec![wire::GraphIndex {
+                name: "decode".into(),
+                resource: "graph.bin".into(),
+                node_count: 1,
+                functions: vec![0],
+                ..Default::default()
+            }],
+            rebuild_weights: Some(wire::RebuildWeights {
+                version: 1,
+                tensors: vec![
+                    wire::RebuildTensor {
+                        name: "weights.layers[0].w".into(),
+                        dtype: "uint8".into(),
+                        element_bytes: 1,
+                        shape: vec![layer_bytes.len() as u64],
+                        stride: vec![1],
+                        layout_type: "Tensor".into(),
+                        storage: Some(wire::Reference {
+                            allocation: "device-0".into(),
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    wire::RebuildTensor {
+                        name: "draft.head.w".into(),
+                        dtype: "uint8".into(),
+                        element_bytes: 1,
+                        shape: vec![misc_bytes.len() as u64],
+                        stride: vec![1],
+                        layout_type: "Tensor".into(),
+                        storage: Some(wire::Reference {
+                            allocation: "device-0".into(),
+                            offset: layer_bytes.len() as u64,
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        };
+        bundle.resources.insert(
+            "storage.bin".into(),
+            wire::Span {
+                offset: 0,
+                nbytes: storage.len() as u64,
+                filename: String::new(),
+            },
+        );
+        let cubin_off = (storage.len() as u64).next_multiple_of(4096).max(4096);
+        let graph_off = cubin_off + 4096;
+        bundle.resources.insert(
+            "cubin.bin".into(),
+            wire::Span {
+                offset: cubin_off,
+                nbytes: cubin.len() as u64,
+                filename: String::new(),
+            },
+        );
+        bundle.resources.insert(
+            "graph.bin".into(),
+            wire::Span {
+                offset: graph_off,
+                nbytes: graph.len() as u64,
+                filename: String::new(),
+            },
+        );
+        let mut payload = vec![
+            FilePart {
+                offset: 0,
+                source: FileSource {
+                    path: rank_dir.join("storage.bin"),
+                    offset: 0,
+                    nbytes: storage.len() as u64,
+                },
+            },
+            FilePart {
+                offset: cubin_off,
+                source: FileSource {
+                    path: rank_dir.join("cubin.bin"),
+                    offset: 0,
+                    nbytes: cubin.len() as u64,
+                },
+            },
+            FilePart {
+                offset: graph_off,
+                source: FileSource {
+                    path: rank_dir.join("graph.bin"),
+                    offset: 0,
+                    nbytes: graph.len() as u64,
+                },
+            },
+        ];
+        let engram_proto = engram_bytes.map(|eb| {
+            assert_eq!(eb.len() % 80, 0);
+            let rows = (eb.len() / 80) as u64;
+            let scales = vec![1u8; (rows as usize) * 10];
+            let engram_off = graph_off + 4096;
+            let scale_off = engram_off + (eb.len() as u64).next_multiple_of(4096).max(4096);
+            std::fs::write(rank_dir.join("engram-w.bin"), eb).unwrap();
+            std::fs::write(rank_dir.join("engram-s.bin"), &scales).unwrap();
+            payload.push(FilePart {
+                offset: engram_off,
+                source: FileSource {
+                    path: rank_dir.join("engram-w.bin"),
+                    offset: 0,
+                    nbytes: eb.len() as u64,
+                },
+            });
+            payload.push(FilePart {
+                offset: scale_off,
+                source: FileSource {
+                    path: rank_dir.join("engram-s.bin"),
+                    offset: 0,
+                    nbytes: scales.len() as u64,
+                },
+            });
+            wire::Engram {
+                token_map: vec![],
+                pad_token_id: 1,
+                compressed_vocabulary: 100,
+                tables: vec![wire::EngramTable {
+                    layer: 1,
+                    rows,
+                    embedding_width: 160,
+                    scale_block: 16,
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::EosXorModulo as i32,
+                        ..Default::default()
+                    }),
+                    weight_buffer: "weights".into(),
+                    scale_buffer: "scales".into(),
+                    hash_buffer: "hashes".into(),
+                    request_buffer: "requests".into(),
+                    ready_event: "ready".into(),
+                    encoding: wire::engram_table::Encoding::Nvfp4E4m3Global as i32,
+                    global_scale: 1.0,
+                    weights: Some(wire::Span {
+                        offset: engram_off,
+                        nbytes: eb.len() as u64,
+                        filename: String::new(),
+                    }),
+                    scales: Some(wire::Span {
+                        offset: scale_off,
+                        nbytes: scales.len() as u64,
+                        filename: String::new(),
+                    }),
+                    ..Default::default()
+                }],
+            }
+        });
+        let weight_payload = Some(WeightPayloadSources {
+            groups: vec![
+                WeightPayloadGroup {
+                    name: "layer-000".into(),
+                    storage: "stable".into(),
+                    nbytes: layer_bytes.len() as u64,
+                    spans: vec![WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source_offset: 0,
+                        nbytes: layer_bytes.len() as u64,
+                    }],
+                    payload_id: Vec::new(),
+                },
+                WeightPayloadGroup {
+                    name: "misc".into(),
+                    storage: "stable".into(),
+                    nbytes: misc_bytes.len() as u64,
+                    spans: vec![WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: layer_bytes.len() as u64,
+                        source_offset: layer_bytes.len() as u64,
+                        nbytes: misc_bytes.len() as u64,
+                    }],
+                    payload_id: Vec::new(),
+                },
+            ],
+            initial_state: WeightPayloadGroup {
+                name: "initial-state".into(),
+                storage: "state".into(),
+                ..Default::default()
+            },
+            views: vec![
+                WeightPayloadView {
+                    name: "weights.layers[0].w".into(),
+                    group: "layer-000".into(),
+                    storage: "stable".into(),
+                    sources: vec![],
+                    packing: String::new(),
+                    packing_parameters: None,
+                    statistics_domain: String::new(),
+                },
+                WeightPayloadView {
+                    name: "draft.head.w".into(),
+                    group: "misc".into(),
+                    storage: "stable".into(),
+                    sources: vec![],
+                    packing: String::new(),
+                    packing_parameters: None,
+                    statistics_domain: String::new(),
+                },
+            ],
+            cached: vec![],
+            engram: None,
+        });
+        RankOutput {
+            hardware: Some("gb10".into()),
+            payload_leases: Default::default(),
+            index: wire::ModelIndex {
+                version: 4,
+                ranks: vec![bundle],
+                contract: if rank == 0 {
+                    Some(wire::ServingContract {
+                        model_id: model_id.into(),
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                },
+                frontend: (rank == 0).then(Default::default),
+                sampling_defaults: (rank == 0).then(Default::default),
+                preparation: if rank == 0 { preparation } else { None },
+                engram: if rank == 0 { engram_proto } else { None },
+                ..Default::default()
+            },
+            payload,
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: None,
+            weight_payload,
+        }
+    }
+
+    #[test]
+    fn verified_reusable_weights_scan_non_default_entries_filter_no_mtp_draft_and_validate_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cores");
+        let (signer, profiles) = test_publisher();
+        let model_id = "org/Fixture-Model";
+        let rev = "1bae0e1088993b9b82de08f59de5be5a34e42170";
+        let (tp4_manifest, tp4_manifest_json) =
+            manifest_json(model_id, rev, false, true, false, Some("method_a"));
+        let (_, no_mtp_manifest_json) =
+            manifest_json(model_id, rev, false, false, false, None);
+        let (_, lmo_manifest_json) =
+            manifest_json(model_id, rev, false, true, true, Some("method_a"));
+        let (_, other_method_json) =
+            manifest_json(model_id, rev, false, true, false, Some("method_b"));
+        let (_, wrong_rev_json) =
+            manifest_json(model_id, "ffff", false, true, false, Some("method_a"));
+
+        // 1. Publish a TP2 core (with Engram) first, then publish a TP1 core so refs/<model>
+        // points to TP1 rather than TP2.
+        let r0_layer = vec![0x21u8; 4096];
+        let r0_misc = vec![0x22u8; 1024];
+        let r1_layer = vec![0x31u8; 4096];
+        let r1_misc = vec![0x32u8; 1024];
+        let engram_w = vec![0x41u8; 1600];
+        let tp2_src = dir.path().join("tp2-src");
+        let rank0 = build_rank_output(
+            &tp2_src,
+            0,
+            model_id,
+            &[12, 1],
+            Some(tp4_manifest.clone()),
+            &r0_layer,
+            &r0_misc,
+            Some(&engram_w),
+        );
+        let rank1 = build_rank_output(
+            &tp2_src,
+            1,
+            model_id,
+            &[12, 1],
+            None,
+            &r1_layer,
+            &r1_misc,
+            None,
+        );
+        publish_payload(
+            std::path::Path::new(""),
+            &[rank0, rank1],
+            vec![],
+            None,
+            &signer,
+            Some(cache.clone()),
+            false,
+            "directory",
+        )
+        .unwrap();
+
+        // Publish TP1 afterwards so `refs/<model_key>` points to TP1!
+        let tp1_src = dir.path().join("tp1-src");
+        let tp1_rank0 = build_rank_output(
+            &tp1_src,
+            0,
+            model_id,
+            &[12, 1],
+            Some(tp4_manifest),
+            &vec![0x99u8; 2048],
+            &vec![0x98u8; 512],
+            None,
+        );
+        publish_payload(
+            std::path::Path::new(""),
+            &[tp1_rank0],
+            vec![],
+            None,
+            &signer,
+            Some(cache.clone()),
+            false,
+            "directory",
+        )
+        .unwrap();
+
+        // Full TP2 re-export still finds the non-default TP2 entry:
+        // 2 * (4096 layer + 1024 misc) + (1600 engram_w + 200 engram_s) = 12,040 bytes.
+        let summary = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            2,
+            &[12, 1],
+            &tp4_manifest_json,
+            &profiles,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.total_bytes, 12_040);
+        assert_eq!(summary.engram_bytes, 1_800);
+        assert_eq!(summary.rank_payloads.get(&0).unwrap().len(), 2);
+        assert_eq!(summary.rank_payloads.get(&1).unwrap().len(), 2);
+        assert!(
+            summary
+                .rank_payloads
+                .get(&1)
+                .unwrap()
+                .contains(&(PayloadId::of(&r1_layer).to_hex(), 4096))
+        );
+
+        // Per-rank queries cover each rank's device weights (and any sharded Engram planes
+        // owned by that rank); unsharded Engram planes are deployment-scoped (`rank = None`).
+        let rank0_summary = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            2,
+            &[12, 1],
+            &tp4_manifest_json,
+            &profiles,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(rank0_summary.total_bytes, 5_120);
+        assert_eq!(rank0_summary.engram_bytes, 0);
+        assert_eq!(rank0_summary.rank_payloads.get(&0).unwrap().len(), 2);
+
+        let peer1_bytes = verified_reusable_weight_bytes(
+            &cache,
+            model_id,
+            2,
+            &[12, 1],
+            &tp4_manifest_json,
+            &profiles,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(peer1_bytes, 5_120);
+
+        // `--no-mtp`, `--language-model-only`, and differing `speculation.method` against
+        // the target+draft core credit only pure `layer-000` payloads (2 * 4096 = 8192)
+        // plus Engram (1800) = 9,992, excluding `misc`/draft payloads.
+        for subset_json in [
+            &no_mtp_manifest_json,
+            &lmo_manifest_json,
+            &other_method_json,
+        ] {
+            let subset = verified_reusable_weight_summary(
+                &cache,
+                model_id,
+                2,
+                &[12, 1],
+                subset_json,
+                &profiles,
+                None,
+            )
+            .unwrap();
+            assert_eq!(subset.total_bytes, 9_992);
+            assert_eq!(subset.engram_bytes, 1_800);
+            assert_eq!(subset.rank_payloads.get(&1).unwrap().len(), 1);
+            assert_eq!(
+                subset.rank_payloads.get(&1).unwrap()[0],
+                (PayloadId::of(&r1_layer).to_hex(), 4096)
+            );
+        }
+
+        // Mismatched revision or architecture returns 0.
+        assert_eq!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                2,
+                &[12, 1],
+                &wrong_rev_json,
+                &profiles,
+                None,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                2,
+                &[12, 0],
+                &tp4_manifest_json,
+                &profiles,
+                None,
+            )
+            .unwrap(),
+            0
+        );
+
+        // Local-checkpoint provenance (`local_checkpoint: true, checkpoint_revision: ""`) matches cleanly.
+        let local_id = "my-local-checkpoint";
+        let (local_manifest, local_json) =
+            manifest_json("/srv/models/my-local-checkpoint", "", true, false, false, None);
+        let local_src = dir.path().join("local-src");
+        let local_rank0 = build_rank_output(
+            &local_src,
+            0,
+            local_id,
+            &[12, 1],
+            Some(local_manifest),
+            &vec![0x55u8; 3072],
+            &vec![0x56u8; 512],
+            None,
+        );
+        publish_payload(
+            std::path::Path::new(""),
+            &[local_rank0],
+            vec![],
+            None,
+            &signer,
+            Some(cache.clone()),
+            false,
+            "directory",
+        )
+        .unwrap();
+        assert_eq!(
+            verified_reusable_weight_bytes(
+                &cache,
+                local_id,
+                1,
+                &[12, 1],
+                &local_json,
+                &profiles,
+                None,
+            )
+            .unwrap(),
+            3_584
+        );
+
+        // Invalid inputs fail loudly rather than returning Ok(0).
+        assert!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                0,
+                &[12, 1],
+                &tp4_manifest_json,
+                &profiles,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                2,
+                &[],
+                &tp4_manifest_json,
+                &profiles,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verified_reusable_weight_bytes(
+                &cache,
+                "",
+                2,
+                &[12, 1],
+                &tp4_manifest_json,
+                &profiles,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                2,
+                &[12, 1],
+                &tp4_manifest_json,
+                &profiles,
+                Some(2),
+            )
+            .is_err()
+        );
+        assert!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                2,
+                &[12, 1],
+                "not-json",
+                &profiles,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verified_reusable_weight_bytes(
+                &cache,
+                model_id,
+                2,
+                &[12, 1],
+                &tp4_manifest_json,
+                "not-json",
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verified_reusable_weights_reject_untrusted_signatures_and_missing_or_truncated_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cores");
+        let (signer, profiles) = test_publisher();
+        let untrusted_signer = protection::Publisher::from_seed(
+            &[99u8; 32],
+            "local-development".into(),
+            "local-development".into(),
+            true,
+            None,
+        )
+        .unwrap();
+        let untrusted_profiles = serde_json::to_string(&[serde_json::json!({
+            "name": "local-development",
+            "namespace": untrusted_signer.namespace,
+            "public_key": untrusted_signer.public_key(),
+            "development": true,
+        })])
+        .unwrap();
+
+        let model_id = "org/Fixture-Security";
+        let rev = "2cbe0e1088993b9b82de08f59de5be5a34e42171";
+        let (manifest, manifest_json_str) =
+            manifest_json(model_id, rev, false, true, false, None);
+
+        let layer_bytes = vec![0x61u8; 4096];
+        let misc_bytes = vec![0x62u8; 1024];
+        let engram_w = vec![0x63u8; 1600];
+        let engram_s_len = (engram_w.len() / 80) * 10;
+        let src_dir = dir.path().join("src");
+        let rank0 = build_rank_output(
+            &src_dir,
+            0,
+            model_id,
+            &[12, 1],
+            Some(manifest),
+            &layer_bytes,
+            &misc_bytes,
+            Some(&engram_w),
+        );
+        publish_payload(
+            std::path::Path::new(""),
+            &[rank0],
+            vec![],
+            None,
+            &signer,
+            Some(cache.clone()),
+            false,
+            "directory",
+        )
+        .unwrap();
+
+        // Trusted publisher credits all four blobs: 4096 + 1024 + 1600 + 200 = 6,920 bytes.
+        let baseline = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            1,
+            &[12, 1],
+            &manifest_json_str,
+            &profiles,
+            None,
+        )
+        .unwrap();
+        assert_eq!(baseline.total_bytes, 6_920);
+        assert_eq!(baseline.engram_bytes, (engram_w.len() + engram_s_len) as u64);
+
+        // Untrusted publisher profile rejects the signed envelope and returns 0 reusable bytes.
+        let untrusted = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            1,
+            &[12, 1],
+            &manifest_json_str,
+            &untrusted_profiles,
+            None,
+        )
+        .unwrap();
+        assert_eq!(untrusted.total_bytes, 0);
+        assert_eq!(untrusted.engram_bytes, 0);
+        assert!(untrusted.rank_payloads.is_empty());
+
+        let blobs_dir = cache.join("blobs");
+        let make_writable = |path: &std::path::Path| {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        // Truncating the `layer-000` companion blob by 1 byte drops its 4,096-byte credit cleanly.
+        let layer_blob = blobs_dir.join(PayloadId::of(&layer_bytes).file_name());
+        make_writable(&layer_blob);
+        let original_layer_blob = std::fs::read(&layer_blob).unwrap();
+        std::fs::write(
+            &layer_blob,
+            &original_layer_blob[..original_layer_blob.len() - 1],
+        )
+        .unwrap();
+        let after_truncate = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            1,
+            &[12, 1],
+            &manifest_json_str,
+            &profiles,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after_truncate.total_bytes, 6_920 - layer_bytes.len() as u64);
+        assert_eq!(
+            after_truncate.engram_bytes,
+            (engram_w.len() + engram_s_len) as u64
+        );
+
+        // Overwriting the `misc` companion blob with invalid non-safetensors bytes drops its credit.
+        let misc_blob = blobs_dir.join(PayloadId::of(&misc_bytes).file_name());
+        make_writable(&misc_blob);
+        let corrupt_len = std::fs::metadata(&misc_blob).unwrap().len() as usize;
+        std::fs::write(&misc_blob, vec![0xffu8; corrupt_len]).unwrap();
+        let after_corrupt = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            1,
+            &[12, 1],
+            &manifest_json_str,
+            &profiles,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            after_corrupt.total_bytes,
+            6_920 - layer_bytes.len() as u64 - misc_bytes.len() as u64
+        );
+        assert_eq!(
+            after_corrupt.engram_bytes,
+            (engram_w.len() + engram_s_len) as u64
+        );
+
+        // Removing the Engram weight companion blob drops its credit from both totals.
+        let engram_w_blob = blobs_dir.join(PayloadId::of(&engram_w).file_name());
+        std::fs::remove_file(&engram_w_blob).unwrap();
+        let after_remove = verified_reusable_weight_summary(
+            &cache,
+            model_id,
+            1,
+            &[12, 1],
+            &manifest_json_str,
+            &profiles,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after_remove.total_bytes, engram_s_len as u64);
+        assert_eq!(after_remove.engram_bytes, engram_s_len as u64);
+
+        // Planned companion verification (`verified_planned_blob_bytes`) matches the same
+        // container-framing and exact-length contract: intact companions receive credit,
+        // while 1-byte truncated, non-safetensors garbage, wrong-length, or missing blobs
+        // receive 0 credit, and a non-existent cache directory is not created.
+        let uninitialized_cache = dir.path().join("uninitialized-peer");
+        let layer_hex = PayloadId::of(&layer_bytes).to_hex();
+        let misc_hex = PayloadId::of(&misc_bytes).to_hex();
+        let engram_s_id = {
+            let scales = vec![1u8; engram_s_len];
+            PayloadId::of(&scales).to_hex()
+        };
+        assert_eq!(
+            verified_planned_blob_bytes(
+                &uninitialized_cache,
+                &[(engram_s_id.clone(), engram_s_len as u64)],
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!uninitialized_cache.exists());
+        assert_eq!(
+            verified_planned_blob_bytes(
+                &cache,
+                &[
+                    (layer_hex.clone(), layer_bytes.len() as u64),
+                    (misc_hex.clone(), misc_bytes.len() as u64),
+                    (engram_s_id.clone(), engram_s_len as u64),
+                    (engram_s_id.clone(), engram_s_len as u64),
+                ],
+            )
+            .unwrap(),
+            engram_s_len as u64
+        );
+        assert_eq!(
+            verified_planned_blob_bytes(
+                &cache,
+                &[(engram_s_id, (engram_s_len as u64) + 1)],
+            )
+            .unwrap(),
+            0
+        );
     }
 }

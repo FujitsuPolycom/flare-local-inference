@@ -187,6 +187,7 @@ def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_b
                    scale_compressed_device_bytes={encoding: round(size * scale)
                        for encoding, size in qualified.scale_compressed_device_bytes.items()},
                    mapped_host_bytes=round(qualified.mapped_host_bytes * scale),
+                   offloaded_host_bytes=round(qualified.offloaded_host_bytes * scale),
                    expansion_bytes=round(qualified.expansion_bytes * scale))
 
 
