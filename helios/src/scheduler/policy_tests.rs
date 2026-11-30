@@ -6930,3 +6930,183 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
     let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, true), 8);
     assert!((opt - expected_opt).abs() < 1e-12, "opt={opt} != expected={expected_opt}");
 }
+
+#[test]
+fn concurrency_aware_adaptive_verification_alpha_validation_and_monotonic_trajectory() {
+    let default_policy = PolicyConfig::default();
+    assert_eq!(default_policy.adaptive_verification_alpha_high, None);
+    assert_eq!(default_policy.adaptive_verification_alpha_low_concurrency, 8);
+    assert_eq!(default_policy.adaptive_verification_alpha_high_concurrency, 12);
+    for concurrency in [0, 1, 4, 8, 10, 12, 16, 32] {
+        assert_eq!(default_policy.effective_adaptive_verification_alpha(concurrency), 1.0);
+    }
+
+    for invalid in [
+        PolicyConfig { adaptive_verification_alpha_high: Some(0.0), ..PolicyConfig::default() },
+        PolicyConfig { adaptive_verification_alpha_high: Some(-0.5), ..PolicyConfig::default() },
+        PolicyConfig { adaptive_verification_alpha_high: Some(f64::NAN), ..PolicyConfig::default() },
+        PolicyConfig { adaptive_verification_alpha_high: Some(f64::INFINITY), ..PolicyConfig::default() },
+        PolicyConfig {
+            adaptive_verification_alpha_high: Some(1.5),
+            adaptive_verification_alpha_low_concurrency: 0,
+            ..PolicyConfig::default()
+        },
+        PolicyConfig {
+            adaptive_verification_alpha_high: Some(1.5),
+            adaptive_verification_alpha_low_concurrency: 12,
+            adaptive_verification_alpha_high_concurrency: 12,
+            ..PolicyConfig::default()
+        },
+        PolicyConfig {
+            adaptive_verification_alpha_high: Some(1.5),
+            adaptive_verification_alpha_low_concurrency: 16,
+            adaptive_verification_alpha_high_concurrency: 8,
+            ..PolicyConfig::default()
+        },
+    ] {
+        assert!(engine(1, false).configure_policy(invalid).is_err());
+    }
+
+    let tighten = PolicyConfig {
+        adaptive_verification_alpha: 1.0,
+        adaptive_verification_alpha_high: Some(1.5),
+        adaptive_verification_alpha_low_concurrency: 8,
+        adaptive_verification_alpha_high_concurrency: 12,
+        ..PolicyConfig::default()
+    };
+    let tightening_samples: Vec<_> = [1, 4, 8, 9, 10, 11, 12, 16]
+        .into_iter()
+        .map(|c| tighten.effective_adaptive_verification_alpha(c))
+        .collect();
+    let expected_tightening = [1.0, 1.0, 1.0, 1.125, 1.25, 1.375, 1.5, 1.5];
+    for (actual, expected) in tightening_samples.iter().zip(expected_tightening) {
+        assert!((actual - expected).abs() < 1e-12, "actual={actual} expected={expected}");
+    }
+    assert!(tightening_samples.windows(2).all(|w| w[0] <= w[1]));
+
+    let widen = PolicyConfig {
+        adaptive_verification_alpha: 1.0,
+        adaptive_verification_alpha_high: Some(0.70),
+        adaptive_verification_alpha_low_concurrency: 8,
+        adaptive_verification_alpha_high_concurrency: 12,
+        ..PolicyConfig::default()
+    };
+    let widening_samples: Vec<_> = [1, 4, 8, 9, 10, 11, 12, 16]
+        .into_iter()
+        .map(|c| widen.effective_adaptive_verification_alpha(c))
+        .collect();
+    let expected_widening = [1.0, 1.0, 1.0, 0.925, 0.85, 0.775, 0.70, 0.70];
+    for (actual, expected) in widening_samples.iter().zip(expected_widening) {
+        assert!((actual - expected).abs() < 1e-12, "actual={actual} expected={expected}");
+    }
+    assert!(widening_samples.windows(2).all(|w| w[0] >= w[1]));
+}
+
+#[test]
+fn concurrency_aware_alpha_tracks_live_decodes_and_leaves_fixed_width_unchanged() {
+    let dynamic_policy = PolicyConfig {
+        adaptive_verification_alpha: 1.0,
+        adaptive_verification_alpha_high: Some(1.6),
+        adaptive_verification_alpha_low_concurrency: 4,
+        adaptive_verification_alpha_high_concurrency: 8,
+        ..PolicyConfig::default()
+    };
+
+    let mut adaptive = engine(16, true);
+    adaptive.configure_policy(dynamic_policy).unwrap();
+    // Non-decode requests (Initialize/Prefill) must not count toward active decode concurrency.
+    let init_handle = add(&mut adaptive, 100, 64, 128);
+    assert_eq!(adaptive.request(init_handle).unwrap().phase, RequestPhase::Initialize);
+    assert_eq!(adaptive.active_decode_concurrency(), 0);
+    assert_eq!(adaptive.effective_adaptive_verification_alpha(), 1.0);
+
+    for c in 1..=12usize {
+        let handle = add(&mut adaptive, c as u32, 64, 128);
+        let request = adaptive.request_mut(handle).unwrap();
+        request.phase = RequestPhase::Decode;
+        request.consumed_tokens = 64;
+        request.scheduled_consumed = 64;
+        request.generated_tokens = 1;
+        assert_eq!(adaptive.active_decode_concurrency(), c);
+        assert!(
+            (adaptive.effective_adaptive_verification_alpha()
+                - dynamic_policy.effective_adaptive_verification_alpha(c))
+            .abs()
+                < 1e-12
+        );
+    }
+
+    let mut fixed = engine(16, true);
+    fixed.fixed_speculative_width(Some(8)).unwrap();
+    fixed.configure_policy(dynamic_policy).unwrap();
+    fixed_host_requests(&mut fixed, &[128; 12]);
+    assert_eq!(fixed.active_decode_concurrency(), 12);
+    assert_eq!(fixed.effective_adaptive_verification_alpha(), 1.0);
+}
+
+#[test]
+fn concurrency_aware_alpha_shifts_selected_width_at_high_concurrency() {
+    let survival: [f32; 15] = [
+        0.674, 0.477, 0.396, 0.329, 0.260, 0.235, 0.108,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let make_scheduler = |policy: PolicyConfig, count: usize| {
+        let mut s = engine(16, true);
+        s.configure_policy(policy).unwrap();
+        let tails = vec![128u32; count];
+        let handles = fixed_host_requests(&mut s, &tails);
+        for &handle in &handles {
+            let profile = &mut s.request_mut(handle).unwrap().acceptance;
+            *profile = Default::default();
+            for _ in 0..128 {
+                profile.observe(1, 7, 0, true, Some(&survival));
+            }
+        }
+        // Populate realistic decode/speculative step latencies across every registered batch
+        // (1, 2, 4, 6, 8, 12, 16) so no un-overridden batch bucket short-circuits width selection.
+        for &(b, w, us) in &[
+            (1, 1, 5_020u64), (1, 2, 5_550), (1, 4, 6_250), (1, 8, 7_200),
+            (2, 1, 5_200), (2, 2, 5_850), (2, 4, 6_750), (2, 8, 7_890),
+            (4, 1, 5_650), (4, 2, 6_500), (4, 4, 7_850), (4, 8, 9_890),
+            (6, 1, 6_150), (6, 2, 7_250), (6, 4, 9_100), (6, 8, 12_520),
+            (8, 1, 6_650), (8, 2, 8_050), (8, 4, 10_450), (8, 8, 15_090),
+            (12, 1, 7_700), (12, 2, 9_800), (12, 4, 13_600), (12, 8, 21_800),
+            (16, 1, 8_800), (16, 2, 11_600), (16, 4, 16_900), (16, 8, 29_200),
+        ] {
+            set_cost(&mut s, GraphKind::Speculative, b, w, us * 1_000);
+        }
+        for &(b, us) in &[
+            (1, 5_020u64), (2, 5_200), (4, 5_650), (6, 6_150), (8, 6_650), (12, 7_700), (16, 8_800),
+        ] {
+            set_cost(&mut s, GraphKind::Decode, b, 1, us * 1_000);
+        }
+        s
+    };
+
+    // Constant alpha=1.0 vs dynamic alpha 1.0 -> 1.5 across C=8..12:
+    // At C=4 both use alpha=1.0 and select width=8; at C=16 dynamic alpha=1.5 tightens
+    // from width=4 to width=2.
+    let constant_100 = PolicyConfig {
+        adaptive_verification_alpha: 1.0,
+        ..PolicyConfig::throughput()
+    };
+    let dynamic_tighten = PolicyConfig {
+        adaptive_verification_alpha: 1.0,
+        adaptive_verification_alpha_high: Some(1.50),
+        adaptive_verification_alpha_low_concurrency: 8,
+        adaptive_verification_alpha_high_concurrency: 12,
+        ..PolicyConfig::throughput()
+    };
+
+    let c4_const = make_scheduler(constant_100, 4).plan().unwrap();
+    let c4_dyn = make_scheduler(dynamic_tighten, 4).plan().unwrap();
+    assert_eq!(c4_const.token_capacity, 8);
+    assert_eq!(c4_dyn.token_capacity, 8);
+
+    let c16_const = make_scheduler(constant_100, 16).plan().unwrap();
+    let c16_dyn = make_scheduler(dynamic_tighten, 16).plan().unwrap();
+    assert_eq!(c16_const.origin, PlanOrigin::Ordinary);
+    assert_eq!(c16_dyn.origin, PlanOrigin::Ordinary);
+    assert_eq!(c16_const.token_capacity, 4);
+    assert_eq!(c16_dyn.token_capacity, 2);
+}

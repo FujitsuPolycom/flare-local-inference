@@ -17,7 +17,10 @@ mod sharing;
 mod utility;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
-pub use policy::{PolicyConfig, RequestAccounting};
+pub use policy::{
+    DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_HIGH_CONCURRENCY,
+    DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_LOW_CONCURRENCY, PolicyConfig, RequestAccounting,
+};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;

@@ -176,10 +176,13 @@ class LearningScheduler:
 
     def _actions(self, views: list[View], costs: dict[str, float | None],
                  *, filter_unknown_padding: bool = True) -> list[Action]:
+        decoding = sum(not view.remaining_prefill for view in views)
+        alpha = self.utility.config.effective_adaptive_verification_alpha(decoding)
         graphs = tuple(self._graph(g, costs[g.name]) for g in self.catalog)
         actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
                              self._unknown_lane_value(lane) if costs[graph.name] is None
-                             else self.utility.action_lane_value(lane, graph))
+                             else self.utility.action_lane_value(lane, graph),
+                             alpha=alpha)
         if not filter_unknown_padding:
             return actions
         result = []
@@ -528,6 +531,8 @@ class LearningScheduler:
         return selected, policy, draws
 
     def _cohort_actions(self, views, costs, incumbent):
+        decoding = sum(not view.remaining_prefill for view in views)
+        alpha = self.utility.config.effective_adaptive_verification_alpha(decoding)
         protected = {lane.name for lane in incumbent.lanes if not lane.prefill}
         prefills = [view for view in views if view.remaining_prefill]
         for spec in self.catalog:
@@ -537,7 +542,11 @@ class LearningScheduler:
                 for view in views:
                     if not view.remaining_prefill:
                         width = min(graph.width, view.output_budget)
-                        lane = Lane(view.name, 0, width, expected_output(view.acceptance, width), view.weight)
+                        lane = Lane(
+                            view.name, 0, width,
+                            expected_output(view.acceptance, width, alpha=alpha),
+                            view.weight,
+                        )
                         rows.append((view, lane))
                 rows.sort(key=lambda row: (-self.utility.action_lane_value(row[1], graph),
                                           row[0].last_service_ms, row[0].name))
@@ -548,7 +557,8 @@ class LearningScheduler:
             for count in range(max(0, size - len(other)), min(size, len(same)) + 1):
                 cohort = [*same[:count], *other[:size - count], *prefills]
                 yield from candidates(cohort, (graph,), self.value,
-                                      lane_value=self.utility.action_lane_value)
+                                      lane_value=self.utility.action_lane_value,
+                                      alpha=alpha)
 
     def _best_by_graph(self, views, costs, clocks, *, admissible=None,
                        cohort_reference=None, harm_first=None):

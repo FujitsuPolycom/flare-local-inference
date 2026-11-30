@@ -11,6 +11,9 @@ use super::{
     *,
 };
 
+pub const DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_LOW_CONCURRENCY: usize = 8;
+pub const DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_HIGH_CONCURRENCY: usize = 12;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PolicyConfig {
     pub output_token_value: f64,
@@ -22,6 +25,9 @@ pub struct PolicyConfig {
     pub adaptation_ms: f64,
     pub estimate_ttl_ns: u64,
     pub adaptive_verification_alpha: f64,
+    pub adaptive_verification_alpha_high: Option<f64>,
+    pub adaptive_verification_alpha_low_concurrency: usize,
+    pub adaptive_verification_alpha_high_concurrency: usize,
     pub checkpoint_extra_work_fraction: f64,
     pub coalescing_horizon_tokens: f64,
 }
@@ -39,6 +45,11 @@ impl Default for PolicyConfig {
             estimate_ttl_ns: 30_000_000_000,
             checkpoint_extra_work_fraction: 0.05,
             adaptive_verification_alpha: 1.0,
+            adaptive_verification_alpha_high: None,
+            adaptive_verification_alpha_low_concurrency:
+                DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_LOW_CONCURRENCY,
+            adaptive_verification_alpha_high_concurrency:
+                DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_HIGH_CONCURRENCY,
             coalescing_horizon_tokens: 64.0,
         }
     }
@@ -49,6 +60,31 @@ impl PolicyConfig {
     /// the frequency of output bursts or their age separately.
     pub fn throughput() -> Self {
         Self { delivery_fairness: 0.0, decode_age_price: 0.0, ..Self::default() }
+    }
+
+    /// Effective prefix-survival exponent for `active_decodes` live decode requests.
+    /// Returns `adaptive_verification_alpha` unchanged when
+    /// `adaptive_verification_alpha_high` is unset; otherwise linearly interpolates
+    /// between `adaptive_verification_alpha` at `<= low_concurrency` and
+    /// `adaptive_verification_alpha_high` at `>= high_concurrency`.
+    pub fn effective_adaptive_verification_alpha(&self, active_decodes: usize) -> f64 {
+        let low = self.adaptive_verification_alpha;
+        let Some(high) = self.adaptive_verification_alpha_high else {
+            return low;
+        };
+        if !low.is_finite() || !high.is_finite() {
+            return low;
+        }
+        let c_low = self.adaptive_verification_alpha_low_concurrency;
+        let c_high = self.adaptive_verification_alpha_high_concurrency;
+        if active_decodes <= c_low || c_high <= c_low {
+            return low;
+        }
+        if active_decodes >= c_high {
+            return high;
+        }
+        let progress = (active_decodes - c_low) as f64 / (c_high - c_low) as f64;
+        (low + progress * (high - low)).clamp(low.min(high), low.max(high))
     }
 }
 
@@ -213,6 +249,18 @@ impl RequestScheduler {
         }
         if !policy.adaptive_verification_alpha.is_finite() || policy.adaptive_verification_alpha <= 0.0 {
             return Err("adaptive verification alpha must be finite and greater than zero".into());
+        }
+        if policy.adaptive_verification_alpha_high.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("adaptive verification alpha high must be finite and greater than zero".into());
+        }
+        if policy.adaptive_verification_alpha_low_concurrency == 0
+            || policy.adaptive_verification_alpha_high_concurrency
+                <= policy.adaptive_verification_alpha_low_concurrency
+        {
+            return Err(
+                "adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high"
+                    .into(),
+            );
         }
         if !policy.output_token_value.is_finite()
             || policy.output_token_value <= 0.0

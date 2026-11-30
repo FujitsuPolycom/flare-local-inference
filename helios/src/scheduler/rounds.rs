@@ -557,12 +557,13 @@ impl RequestScheduler {
         for slot in bits(mask) { lengths[slot] = 1; }
         let remaining = packed.saturating_sub(mask.count_ones() as usize);
         if remaining == 0 { return lengths; }
+        let alpha = self.effective_adaptive_verification_alpha();
         let probabilities: [Vec<f64>; REQUEST_LANES] = std::array::from_fn(|slot| {
             if mask & (1 << slot) == 0 { return Vec::new(); }
             let request = self.slots[slot].request.as_ref().unwrap();
             if gpu { self.speculative_curve(request, optimistic) }
             else { request.acceptance.curve(request.generated_tokens, optimistic)
-                .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha) * values[slot].output_token).collect() }
+                .into_iter().map(|probability| probability.powf(alpha) * values[slot].output_token).collect() }
         });
         let mut positions = Vec::new();
         for slot in bits(mask) {
@@ -579,13 +580,14 @@ impl RequestScheduler {
 
     pub(super) fn host_prefix_ranking(&self, available: &[usize], drafts: usize, width: usize,
         values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> HostPrefixRanking {
+        let alpha = self.effective_adaptive_verification_alpha();
         let mut probabilities = vec![vec![0.0; self.capabilities.completion_token_capacity - 1]; REQUEST_LANES];
         let mut scores = Vec::new();
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
             let limit = self.speculative_tokens(request, width.min(drafts + 1));
             probabilities[slot] = request.acceptance.curve(request.generated_tokens, optimistic)
-                .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha)).collect();
+                .into_iter().map(|probability| probability.powf(alpha)).collect();
             for position in 0..limit.saturating_sub(1) {
                 scores.push((probabilities[slot][position] * values[slot].output_token, position, slot));
             }
@@ -621,9 +623,29 @@ impl RequestScheduler {
         forecast_tokens(&self.powered_curve(request, optimistic), width)
     }
 
-    /// Prefix survival raised to the adaptive verification exponent.
+    /// Live decode-phase requests used to evaluate concurrency-aware adaptive verification alpha.
+    pub(super) fn active_decode_concurrency(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.request.as_ref())
+            .filter(|request| request.phase == RequestPhase::Decode)
+            .count()
+    }
+
+    /// Effective prefix-survival exponent for the current decode concurrency.
+    /// Fixed-width verification keeps the base exponent unchanged.
+    pub(super) fn effective_adaptive_verification_alpha(&self) -> f64 {
+        if self.speculative_fixed_width.is_some() {
+            return self.policy.adaptive_verification_alpha;
+        }
+        self.policy
+            .effective_adaptive_verification_alpha(self.active_decode_concurrency())
+    }
+
+    /// Prefix survival raised to the effective adaptive verification exponent.
     pub(super) fn powered_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
-        self.speculative_curve(request, optimistic).into_iter().map(|p| p.powf(self.policy.adaptive_verification_alpha)).collect()
+        let alpha = self.effective_adaptive_verification_alpha();
+        self.speculative_curve(request, optimistic).into_iter().map(|p| p.powf(alpha)).collect()
     }
 
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
@@ -823,6 +845,7 @@ impl RequestScheduler {
 
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
+        let alpha = self.effective_adaptive_verification_alpha();
         let available: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, entry)| {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
@@ -846,8 +869,8 @@ impl RequestScheduler {
                         let expected = f64::from(length != 0) + request.acceptance.curve(
                             request.generated_tokens, false)[..length.saturating_sub(1)]
                             .iter().map(|&probability| {
-                                if self.policy.adaptive_verification_alpha == 1.0 { probability }
-                                else { probability.powf(self.policy.adaptive_verification_alpha) }
+                                if alpha == 1.0 { probability }
+                                else { probability.powf(alpha) }
                             }).sum::<f64>();
                         (slot, length, expected)
                     }).collect::<Vec<_>>()
@@ -961,7 +984,7 @@ impl RequestScheduler {
                         }
                         let effective_draft = if lanes >= 2 && draft_budget > 0 && draft_budget < total_ceiling_drafts {
                             let surplus = surplus_table.as_ref().map_or(1.0, |t|
-                                t.factor(lanes, draft_budget, self.policy.adaptive_verification_alpha));
+                                t.factor(lanes, draft_budget, alpha));
                             (draft_value * surplus).min(draft_cap)
                         } else {
                             draft_value

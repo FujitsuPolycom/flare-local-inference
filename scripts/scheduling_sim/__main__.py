@@ -26,6 +26,10 @@ def main():
     parser.add_argument("--adaptation-ms", type=float)
     parser.add_argument("--age-price", type=float)
     parser.add_argument("--rate-history", choices=("exponential", "cumulative", "service"))
+    parser.add_argument("--adaptive-verification-alpha", type=float)
+    parser.add_argument("--adaptive-verification-alpha-high", type=float)
+    parser.add_argument("--adaptive-verification-alpha-low-concurrency", type=int)
+    parser.add_argument("--adaptive-verification-alpha-high-concurrency", type=int)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--catalog", type=Path, help="JSON array of Graph fields, durations in ms")
     parser.add_argument("--seed", type=int, default=0)
@@ -33,11 +37,49 @@ def main():
     parser.add_argument("--output", type=Path, help="summary.csv, requests.csv, and trace.jsonl")
     args = parser.parse_args()
     preferences = (args.token_fairness, args.delivery_fairness, args.adaptation_ms, args.age_price)
+    alpha_flags = (
+        args.adaptive_verification_alpha,
+        args.adaptive_verification_alpha_high,
+        args.adaptive_verification_alpha_low_concurrency,
+        args.adaptive_verification_alpha_high_concurrency,
+    )
     if args.policy == "utility" and any(v is None for v in preferences):
         parser.error("utility requires --token-fairness, --delivery-fairness, --adaptation-ms, and --age-price")
-    if args.policy == "value" and (any(v is not None for v in preferences) or args.rate_history is not None):
-        parser.error("fairness and age preferences require --policy utility")
-    config = UtilityConfig(*preferences, rate_history=args.rate_history or "exponential") if args.policy == "utility" else None
+    if args.policy == "value" and (
+        any(v is not None for v in preferences)
+        or args.rate_history is not None
+        or any(v is not None for v in alpha_flags)
+    ):
+        parser.error("fairness, age, and adaptive verification alpha preferences require --policy utility")
+    if (
+        args.adaptive_verification_alpha_low_concurrency is not None
+        or args.adaptive_verification_alpha_high_concurrency is not None
+    ) and args.adaptive_verification_alpha_high is None:
+        parser.error(
+            "adaptive verification alpha concurrency thresholds require --adaptive-verification-alpha-high"
+        )
+    config = (
+        UtilityConfig(
+            *preferences,
+            rate_history=args.rate_history or "exponential",
+            adaptive_verification_alpha=(
+                1.0 if args.adaptive_verification_alpha is None else args.adaptive_verification_alpha
+            ),
+            adaptive_verification_alpha_high=args.adaptive_verification_alpha_high,
+            adaptive_verification_alpha_low_concurrency=(
+                8
+                if args.adaptive_verification_alpha_low_concurrency is None
+                else args.adaptive_verification_alpha_low_concurrency
+            ),
+            adaptive_verification_alpha_high_concurrency=(
+                12
+                if args.adaptive_verification_alpha_high_concurrency is None
+                else args.adaptive_verification_alpha_high_concurrency
+            ),
+        )
+        if args.policy == "utility"
+        else None
+    )
     graphs = tuple(Graph(**row) for row in json.loads(args.catalog.read_text())) if args.catalog else catalog(mixed=args.mixed)
     values = [Value(float(v)) for v in args.decode_values.split(",")]
     selected = cases if args.workload == "all" else {args.workload: cases[args.workload]}

@@ -328,6 +328,37 @@ impl Bootstrap {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
         }
+        if let Some(value) = object.get("mtp_adaptive_verification_alpha_high") {
+            scheduling_policy.adaptive_verification_alpha_high = Some(
+                value.as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or("adaptive verification alpha high must be finite and greater than zero")?,
+            );
+        }
+        let has_low_concurrency = object.contains_key("mtp_adaptive_verification_alpha_low_concurrency");
+        let has_high_concurrency = object.contains_key("mtp_adaptive_verification_alpha_high_concurrency");
+        if (has_low_concurrency || has_high_concurrency)
+            && scheduling_policy.adaptive_verification_alpha_high.is_none()
+        {
+            return Err("adaptive verification alpha concurrency thresholds require mtp_adaptive_verification_alpha_high".into());
+        }
+        if let Some(value) = object.get("mtp_adaptive_verification_alpha_low_concurrency") {
+            scheduling_policy.adaptive_verification_alpha_low_concurrency = value.as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or("adaptive verification alpha low concurrency must be a positive integer")?;
+        }
+        if let Some(value) = object.get("mtp_adaptive_verification_alpha_high_concurrency") {
+            scheduling_policy.adaptive_verification_alpha_high_concurrency = value.as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or("adaptive verification alpha high concurrency must be a positive integer")?;
+        }
+        if scheduling_policy.adaptive_verification_alpha_high_concurrency
+            <= scheduling_policy.adaptive_verification_alpha_low_concurrency
+        {
+            return Err("adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high".into());
+        }
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -765,6 +796,39 @@ mod tests {
                 configured["mtp_adaptive_verification_alpha"] = invalid;
                 assert!(Bootstrap::load(&configured.to_string(), &manifest).err().unwrap()
                     .to_string().contains("adaptive verification alpha"));
+            }
+            let mut dynamic = legacy.clone();
+            dynamic["scheduler_policy"] = preference.into();
+            assert_eq!(defaults.server.scheduling_policy.adaptive_verification_alpha_high, None);
+            assert_eq!(defaults.server.scheduling_policy.adaptive_verification_alpha_low_concurrency, 8);
+            assert_eq!(defaults.server.scheduling_policy.adaptive_verification_alpha_high_concurrency, 12);
+            dynamic["mtp_adaptive_verification_alpha"] = 1.0.into();
+            dynamic["mtp_adaptive_verification_alpha_high"] = 1.5.into();
+            dynamic["mtp_adaptive_verification_alpha_low_concurrency"] = 4.into();
+            dynamic["mtp_adaptive_verification_alpha_high_concurrency"] = 10.into();
+            let loaded_dynamic = Bootstrap::load(&dynamic.to_string(), &manifest).unwrap();
+            assert_eq!(loaded_dynamic.server.scheduling_policy.adaptive_verification_alpha, 1.0);
+            assert_eq!(loaded_dynamic.server.scheduling_policy.adaptive_verification_alpha_high, Some(1.5));
+            assert_eq!(loaded_dynamic.server.scheduling_policy.adaptive_verification_alpha_low_concurrency, 4);
+            assert_eq!(loaded_dynamic.server.scheduling_policy.adaptive_verification_alpha_high_concurrency, 10);
+            for invalid_high in [json!(0), json!(-0.5), json!("NaN"), json!(null)] {
+                let mut bad = dynamic.clone();
+                bad["mtp_adaptive_verification_alpha_high"] = invalid_high;
+                assert!(Bootstrap::load(&bad.to_string(), &manifest).is_err());
+            }
+            for (low, high) in [(0, 12), (8, 8), (12, 8)] {
+                let mut bad = dynamic.clone();
+                bad["mtp_adaptive_verification_alpha_low_concurrency"] = low.into();
+                bad["mtp_adaptive_verification_alpha_high_concurrency"] = high.into();
+                assert!(Bootstrap::load(&bad.to_string(), &manifest).is_err());
+            }
+            for (key, value) in [
+                ("mtp_adaptive_verification_alpha_low_concurrency", 4),
+                ("mtp_adaptive_verification_alpha_high_concurrency", 16),
+            ] {
+                let mut missing_high = legacy.clone();
+                missing_high[key] = value.into();
+                assert!(Bootstrap::load(&missing_high.to_string(), &manifest).is_err());
             }
         }
         assert_eq!(

@@ -20,6 +20,10 @@ class UtilityConfig:
     age_price: float = 0.0
     rate_history: str = "exponential"
     coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
+    adaptive_verification_alpha: float = 1.0
+    adaptive_verification_alpha_high: float | None = None
+    adaptive_verification_alpha_low_concurrency: int = 8
+    adaptive_verification_alpha_high_concurrency: int = 12
 
     def __post_init__(self):
         if any(not isfinite(v) or v < 0 for v in (
@@ -33,6 +37,40 @@ class UtilityConfig:
             raise ValueError("price adaptation time must be positive and finite")
         if self.rate_history not in ("exponential", "cumulative", "service"):
             raise ValueError("rate history must be exponential, cumulative, or service")
+        if not isfinite(self.adaptive_verification_alpha) or self.adaptive_verification_alpha <= 0:
+            raise ValueError("adaptive verification alpha must be positive and finite")
+        if self.adaptive_verification_alpha_high is not None and (
+            not isfinite(self.adaptive_verification_alpha_high)
+            or self.adaptive_verification_alpha_high <= 0
+        ):
+            raise ValueError("adaptive verification alpha high must be positive and finite")
+        if (
+            not isinstance(self.adaptive_verification_alpha_low_concurrency, int)
+            or isinstance(self.adaptive_verification_alpha_low_concurrency, bool)
+            or not isinstance(self.adaptive_verification_alpha_high_concurrency, int)
+            or isinstance(self.adaptive_verification_alpha_high_concurrency, bool)
+            or self.adaptive_verification_alpha_low_concurrency < 1
+            or self.adaptive_verification_alpha_high_concurrency
+            <= self.adaptive_verification_alpha_low_concurrency
+        ):
+            raise ValueError(
+                "adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high"
+            )
+
+    def effective_adaptive_verification_alpha(self, active_decodes: int) -> float:
+        low = self.adaptive_verification_alpha
+        high = self.adaptive_verification_alpha_high
+        if high is None:
+            return low
+        c_low = self.adaptive_verification_alpha_low_concurrency
+        c_high = self.adaptive_verification_alpha_high_concurrency
+        if active_decodes <= c_low:
+            return low
+        if active_decodes >= c_high:
+            return high
+        progress = (active_decodes - c_low) / (c_high - c_low)
+        interpolated = low + progress * (high - low)
+        return max(min(low, high), min(max(low, high), interpolated))
 
 
 @dataclass
@@ -148,13 +186,14 @@ class UtilityScheduler:
         self.ages.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
         decoding = sum(not view.remaining_prefill for view in views)
+        alpha = self.config.effective_adaptive_verification_alpha(decoding)
         reference = min(
             ((graph.duration_ms / min(decoding, graph.decode_capacity), -min(decoding, graph.decode_capacity))
              for graph in measured if decoding and graph.decode_capacity),
             default=None,
         )
         for view in views:
-            actions = candidates([view], catalog, self.value)
+            actions = candidates([view], catalog, self.value, alpha=alpha)
             if not actions:
                 raise ValueError("the prepared catalog cannot advance a live request")
             observed = [a for a in actions if known_graphs is None or a.graph.name in known_graphs]
@@ -199,7 +238,7 @@ class UtilityScheduler:
                     for graph in decode_graphs:
                         served = min(n_streams, graph.decode_capacity)
                         mean_out = sum(
-                            min(v.output_budget, expected_output(v.acceptance, graph.width))
+                            min(v.output_budget, expected_output(v.acceptance, graph.width, alpha=alpha))
                             for v in decoders
                         ) / k
                         best = max(best, served * mean_out / graph.duration_ms)
@@ -278,8 +317,10 @@ class UtilityScheduler:
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:
         self.prepare(views, catalog, now_ms)
+        decoding = sum(not view.remaining_prefill for view in views)
+        alpha = self.config.effective_adaptive_verification_alpha(decoding)
         clocks = {v.name: v.last_service_ms for v in views}
-        actions = candidates(views, catalog, self.value, lane_value=self.action_lane_value)
+        actions = candidates(views, catalog, self.value, lane_value=self.action_lane_value, alpha=alpha)
         return min(actions, key=lambda a: (
             -self.score(a), a.graph.duration_ms, min(clocks[lane.name] for lane in a.lanes),
             a.graph.prefill_capacity + a.graph.decode_capacity * a.graph.width,
