@@ -639,9 +639,9 @@ then rebased onto the live addresses and validated, and the server starts
 from this reconstructed contract. `flare run CORE` in
 `flare-cli/src/main.rs` starts the shared server directly from the typed contract.
 
-When a single-rank core declares an entry in `Execution.persistent_workers`
-(repeated field 8; at most one entry is currently accepted, and multi-rank or
-multi-host cluster cores declaring a persistent worker are rejected),
+When a local core declares an entry in `Execution.persistent_workers` on rank 0
+(repeated field 8; at most one entry is accepted, and peer ranks or multi-host
+cluster cores declaring a persistent worker are rejected),
 `NativeResources` resolves the CUDA driver Green Context entrypoints optionally
 at driver load (failing load explicitly only when a core requires them on an
 unsupported driver), retains the device's primary context, partitions device

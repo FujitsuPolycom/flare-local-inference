@@ -222,7 +222,6 @@ impl LoadOptions {
         }
         let selected_token_capacity = verification_token_limit.map_or(token_capacity, |budget| token_capacity.min(budget as u64));
         let widths: Vec<_> = widths.into_iter().filter(|_| enabled).collect();
-        let multi_rank = cores.len() > 1;
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
         for (rank, core) in cores.iter_mut().enumerate() {
@@ -283,9 +282,9 @@ impl LoadOptions {
             if execution.persistent_workers.len() > 1 {
                 return Err(invalid("at most one persistent worker is supported per rank"));
             }
-            if !execution.persistent_workers.is_empty() && multi_rank {
+            if !execution.persistent_workers.is_empty() && rank > 0 {
                 return Err(invalid(
-                    "persistent workers are only supported on single-rank cores",
+                    "persistent workers are only supported on rank 0",
                 ));
             }
             for worker in &execution.persistent_workers {
@@ -648,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_graphs_retain_persistent_worker_and_reject_multi_rank_or_multiple_workers() {
+    fn selected_graphs_retain_rank0_persistent_worker_and_reject_peer_or_multiple_workers() {
         let worker_core = || {
             let mut core = core();
             let function = core.graphs.last().unwrap().functions[0];
@@ -695,17 +694,30 @@ mod tests {
             8
         );
 
-        // Multi-rank persistent-worker cores must fail selection explicitly.
-        let mut multi = [worker_core(), worker_core()];
-        let multi_err = LoadOptions {
+        // Rank-0 persistent worker with a plain peer rank is allowed on local multi-rank cores.
+        let mut local_multi = [worker_core(), core()];
+        LoadOptions {
             max_concurrency: Some(1),
             mtp_draft_tokens: Some(0),
             ..Default::default()
         }
-        .select(&mut multi, &mut config())
-        .unwrap_err()
-        .to_string();
-        assert!(multi_err.contains("single-rank"), "{multi_err}");
+        .select(&mut local_multi, &mut config())
+        .unwrap();
+        assert!(local_multi[0].graphs.iter().any(|g| g.name == "worker_loop"));
+        assert!(local_multi[1].execution.as_ref().unwrap().persistent_workers.is_empty());
+
+        // Peer-rank persistent-worker cores must fail selection explicitly.
+        for mut multi in [[worker_core(), worker_core()], [core(), worker_core()]] {
+            let multi_err = LoadOptions {
+                max_concurrency: Some(1),
+                mtp_draft_tokens: Some(0),
+                ..Default::default()
+            }
+            .select(&mut multi, &mut config())
+            .unwrap_err()
+            .to_string();
+            assert!(multi_err.contains("rank 0"), "{multi_err}");
+        }
 
         // Multiple persistent workers on one rank must fail selection explicitly.
         let mut two_workers = [worker_core()];

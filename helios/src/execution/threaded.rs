@@ -629,11 +629,9 @@ impl ThreadedExecutor {
         if ranks.is_empty() {
             return Err(invalid("tensor parallelism requires at least two ranks"));
         }
-        if !manifest.persistent_workers.is_empty()
-            || ranks.iter().any(|rank| !rank.persistent_workers.is_empty())
-        {
+        if ranks.iter().any(|rank| !rank.persistent_workers.is_empty()) {
             return Err(invalid(
-                "persistent workers are only supported on single-rank cores",
+                "persistent workers are only supported on rank 0 of a local core",
             ));
         }
         for rank in &ranks {
@@ -1294,16 +1292,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
     }
-    if a.persistent_workers.len() != b.persistent_workers.len()
-        || a.persistent_workers
-            .iter()
-            .zip(&b.persistent_workers)
-            .any(|(a, b)| {
-                a.worker_sm_count != b.worker_sm_count
-                    || a.graph != b.graph
-                    || a.metrics_count != b.metrics_count
-            })
-    {
+    if !b.persistent_workers.is_empty() {
         return false;
     }
     a.completion_token_capacity == b.completion_token_capacity
@@ -1640,6 +1629,28 @@ mod tests {
                 assert!(!same_layout(&ranks[0], &bad));
             }
         }
+    }
+
+    #[test]
+    fn rank_layout_permits_persistent_worker_only_on_rank_zero() {
+        let mut root = super::super::tests::manifest();
+        let peer = root.clone();
+        root.persistent_workers = vec![crate::execution::PersistentWorkerDescriptor {
+            worker_sm_count: 8,
+            graph: "worker_loop".into(),
+            handle: 0x1234,
+            stop_flag_allocation: "worker_ctrl".into(),
+            stop_flag_offset: 0,
+            stop_flag_address: 0x2000_0000_0000,
+            metrics_allocation: None,
+            metrics_offset: 0,
+            metrics_address: 0,
+            metrics_count: 0,
+            control: None,
+        }];
+        assert!(same_layout(&root, &peer));
+        assert!(!same_layout(&peer, &root));
+        assert!(!same_layout(&root, &root));
     }
 
     #[test]
