@@ -356,6 +356,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(floor) = args.scheduler_decode_rate_floor {
+        config["scheduler_decode_rate_floor_tok_s"] = floor.into();
+    }
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }

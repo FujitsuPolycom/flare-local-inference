@@ -233,6 +233,58 @@ amortization across uncached prompt tokens. The surplus is valued at intrinsic
 vanishes when active decode capacity is already saturated or when a queued
 prefiller cannot enter decode (`max_new_tokens == 1`).
 
+When both decoding streams and queued prefillers are active and
+`decode_rate_floor_tok_s` is positive (default `20.0` under `balanced`, `0.0`
+under `throughput`), Helios applies a cohort-level mixed-load floor derived
+solely from measured `ActionCosts` and existing `ServicePrice` state:
+
+- From the throughput-optimal measured decode or speculative graph for the
+  active `K` decoders (duration `T_opt`, batch capacity `B_opt`, cohort-mean
+  expected output `o_bar`), Helios computes `T_step = T_opt / min(1, B_opt / K)`,
+  solo per-stream ceiling `R_solo = o_bar / T_step`, self-calibrated floor
+  `r_floor = min(decode_rate_floor_tok_s / 1000, 0.72 * R_solo)`, and cadence
+  guard budget `B_guard = min(max(2.5 * T_step, o_bar / r_floor), 4.5 * T_step)`.
+- Using the cohort lower-quartile (`p25`) smoothed token rate
+  `x_ref = p25_i exp(-log_inverse_rate_i)` and maximum output age
+  `u_max = max_i(A_i) / B_guard`, Helios computes one uniform attenuation scalar
+  `phi_cohort` in `(0, 1]` across all active decoders (`1 / (1 + 3 * (h - 1)^2)`
+  for `h = x_ref / r_floor > 1`, restored to `1.0` when `h <= 1` or `u_max > 0.8`)
+  and adds `ln(phi_cohort)` to every active decoder's token and delivery fairness
+  logs before scaling. Keeping `phi_cohort <= 1.0` yields GPU time to waiting
+  prefills when decoders have rate surplus without amplifying heterogeneous
+  per-lane fairness above `1.0`, preventing stochastic speculative-acceptance
+  noise from fracturing decode batches.
+- When `decode_age_price > 0`, Helios keeps linear decode-age waiting intact and
+  adds two additive overshoot terms (both subtracted from candidate scores and
+  refunded identically to served lanes):
+  1. The analytical cubic overshoot integral
+     `0.6 * B_guard^2 * (max(0, (A + T) / B_guard - 1)^4 - max(0, A / B_guard - 1)^4) / 4`
+     above `B_guard`.
+  2. When above-floor relaxation is active (`headroom = 1 - phi_cohort > 0`), a
+     rate-floor fairness clawback
+     `2 * headroom * (unattenuated_tok_rate + unattenuated_del_rate) * (max(0, A + T - T_floor) - max(0, A - T_floor))`
+     above the per-round floor period `T_floor = o_bar / r_floor`, preventing
+     above-floor decode attenuation from admitting multi-hundred-millisecond
+     prefill bursts or back-to-back chunk chains that violate `r_floor` while
+     leaving shorter prefills within `T_floor` unaffected.
+- When pure-prefill (or fallback mixed-prefill) durations are measured
+  (`T_prefill_max > 0`, using `slope_per_pos * capacity` if a context-scaled
+  pure predictor has zero intercept) and the decode cohort has rate headroom
+  (`headroom = max(0, 1 - phi_cohort) > 0`), each queued prefiller receives a
+  strictly bounded, headroom-gated aged shortest-remaining-time credit
+  `output_token_value * 8 * headroom * (1 + a) / ((1 + T_min(rem) / T_prefill_max + a) * T_prefill_max)`
+  with `a = min(wait_ms / (4 * T_prefill_max), 1e6)^2` folded into its
+  telescoping `T_min` potential rate. Because the priority fraction stays
+  strictly inside `(0, 1]` and `headroom` vanishes whenever `phi_cohort == 1.0`
+  (`h <= 1` or `u_max > 0.8`), short prompts and residual tails outrank fresh
+  long prompts, aged heavy prompts overtake newly arrived short prompts at a
+  finite crossover time, and prefill aging never overwhelms the decode cadence
+  guard.
+
+When `decode_rate_floor_tok_s` is zero, or when either active decoders or queued
+prefillers are absent, all three mixed-load terms vanish identically and
+stationary pure-decode proportional fairness is unchanged.
+
 Only decoding requests have a delivery coordinate or output-age cost. Normalized
 service prices follow the entropy-dual update in `scheduling-utility.md`. When a
 prefilling request's maximum feasible token rate changes between chunks (for
@@ -692,6 +744,7 @@ Defaults specify these preferences:
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates in speculative selection scores |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
+| `decode_rate_floor_tok_s` | 20 | Target per-stream decode-rate floor (tok/s) for mixed-load cohort QoS (`0` under `throughput`) |
 
 These weights express a throughput/cadence tradeoff. They are not graph timing
 measurements or latency guarantees. Setting fairness or age coefficients to zero
@@ -708,6 +761,11 @@ removes terminal service value under throughput policy. These coefficients are
 preferences, not latency bounds. `--mtp-adaptive-verification-alpha` sets
 `adaptive_verification_alpha`; it must be finite and greater than zero, and
 [the CLI design](cli-design.md) describes its effect.
+`--scheduler-decode-rate-floor` (and `[server] scheduler_decode_rate_floor_tok_s`)
+overrides `decode_rate_floor_tok_s` after preset selection; values must be
+finite and nonnegative, and `0` disables mixed-load cohort rate-floor
+attenuation, cubic overshoot guarding, and aged shortest-remaining-time prefill
+ordering.
 
 ## Mixed execution contract
 

@@ -1908,6 +1908,7 @@ fn throughput_only(s: &mut RequestScheduler) {
         delivery_fairness: 0.0,
         decode_age_price: 0.0,
         coalescing_horizon_tokens: 0.0,
+        decode_rate_floor_tok_s: 0.0,
         ..Default::default()
     })
     .unwrap();
@@ -5032,6 +5033,11 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
         input_bindings: vec![],
     });
     s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig {
+        decode_rate_floor_tok_s: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
 
     // 1. prompt_logprobs requests exclude fast Mixed durations (1 ms) and price only ScoredPrefill (20 ms).
     let scored = s
@@ -6686,6 +6692,7 @@ fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
         s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
         s.configure_policy(PolicyConfig {
             coalescing_horizon_tokens,
+            decode_rate_floor_tok_s: 0.0,
             ..Default::default()
         })
         .unwrap();
@@ -8392,4 +8399,818 @@ fn coalescing_scope_cache_zero_intercept_context_scaled_no_order_poisoning() {
     // CachedModelState::None (only zero-intercept Prefill(1024) measured).
     run_case(true);
     run_case(false);
+}
+
+#[test]
+fn cohort_shadow_qos_config_validation_and_policy_defaults() {
+    assert_eq!(PolicyConfig::default().decode_rate_floor_tok_s, 20.0);
+    assert_eq!(PolicyConfig::throughput().decode_rate_floor_tok_s, 0.0);
+    for invalid in [-1.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            engine(2, false)
+                .configure_policy(PolicyConfig {
+                    decode_rate_floor_tok_s: invalid,
+                    ..Default::default()
+                })
+                .is_err(),
+            "expected invalid decode_rate_floor_tok_s={invalid} to fail"
+        );
+    }
+    for valid in [0.0, 15.5, 20.0, 40.0] {
+        assert!(
+            engine(2, false)
+                .configure_policy(PolicyConfig {
+                    decode_rate_floor_tok_s: valid,
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn cohort_shadow_qos_bit_identical_when_disabled_or_pure_decode() {
+    let build = |floor: f64| {
+        let mut s = interactive_engine(8, false);
+        s.configure_policy(PolicyConfig {
+            decode_rate_floor_tok_s: floor,
+            ..Default::default()
+        })
+        .unwrap();
+        s
+    };
+    // 1. 220 stationary pure-decode steps (prefillers == 0): floor=20.0 is bit-for-bit identical to floor=0.0.
+    let mut s_qos = build(20.0);
+    let mut s_base = build(0.0);
+    let d_qos: Vec<_> = (1..=6).map(|id| add(&mut s_qos, id, 64, 300)).collect();
+    let d_base: Vec<_> = (1..=6).map(|id| add(&mut s_base, id, 64, 300)).collect();
+    ready(&mut s_qos, &d_qos);
+    ready(&mut s_base, &d_base);
+    for step_idx in 0..220 {
+        assert!(s_qos.cohort_qos_state(0).is_none());
+        let (vq, aq, sq) = s_qos.lane_values(0);
+        let (vb, ab, sb) = s_base.lane_values(0);
+        assert_eq!(aq.to_bits(), ab.to_bits(), "step {step_idx} age_price mismatch");
+        assert_eq!(sq.to_bits(), sb.to_bits(), "step {step_idx} scale mismatch");
+        for slot in 0..8 {
+            assert_eq!(vq[slot].output_token.to_bits(), vb[slot].output_token.to_bits());
+            assert_eq!(vq[slot].delivery.to_bits(), vb[slot].delivery.to_bits());
+            assert_eq!(vq[slot].guard_budget_ms.to_bits(), 0.0_f64.to_bits());
+        }
+        let pq = s_qos.select_plan().unwrap();
+        let pb = s_base.select_plan().unwrap();
+        assert_eq!(pq.step.kind, pb.step.kind);
+        assert_eq!(pq.step.batch_capacity, pb.step.batch_capacity);
+        assert_eq!(pq.step.lanes.len(), pb.step.lanes.len());
+        assert_eq!(
+            pq.selection_value_rate().to_bits(),
+            pb.selection_value_rate().to_bits(),
+            "step {step_idx} score mismatch"
+        );
+        let f = Fence(s_qos.submitted.0 + 1);
+        s_qos.commit(&pq, f).unwrap();
+        s_base.commit(&pb, f).unwrap();
+        complete(&mut s_qos, &pq, f, 0, false);
+        complete(&mut s_base, &pb, f, 0, false);
+    }
+
+    // 2. Under throughput policy (floor == 0.0) with mixed decoders + prefillers, qos is inactive.
+    let mut tp = interactive_engine(8, false);
+    tp.configure_policy(PolicyConfig::throughput()).unwrap();
+    let td: Vec<_> = (1..=4).map(|id| add(&mut tp, id, 64, 200)).collect();
+    ready(&mut tp, &td);
+    let tp_p = add(&mut tp, 5, 512, 200);
+    initialize(&mut tp, tp_p);
+    assert!(tp.cohort_qos_state(0).is_none());
+    let (vtp, _, _) = tp.lane_values(0);
+    assert!(vtp.iter().all(|v| v.guard_budget_ms == 0.0));
+}
+
+#[test]
+fn cohort_shadow_qos_self_calibrates_sm120_vs_gb10_and_handles_cold_start() {
+    // 1. SM120-like speculative catalog: B=16, W=4, T_opt=15.6 ms, E[out]=2.62 ->
+    //    R_solo = 2.62 / 15.6 = 0.16795 tok/ms (167.95 tok/s),
+    //    r_floor = min(0.020, 0.72 * 0.16795) = 0.020 tok/ms (20.0 tok/s),
+    //    B_guard = min(max(2.5*15.6=39, 2.62/0.020=131), 4.5*15.6=70.2) = 70.2 ms.
+    let mut sm120 = interactive_engine(32, true);
+    sm120.enable_speculation(&[1, 2, 4]).unwrap();
+    let mut graphs = super::tests::duration_graphs(32);
+    for g in &mut graphs {
+        if g.kind == GraphKind::Speculative {
+            g.estimated_duration_ns = match (g.batch_capacity, g.token_capacity) {
+                (16, 4) => 15_600_000,
+                (b, w) => (40 + b as u64 * 4 + w as u64 * 5) * MS,
+            };
+        }
+    }
+    sm120.measured_graph_durations(&graphs).unwrap();
+    let decs: Vec<_> = (1..=16).map(|id| add(&mut sm120, id, 64, 200)).collect();
+    ready(&mut sm120, &decs);
+    let mut sm_pop = vec![0.0f32; 15];
+    sm_pop[0] = 0.80;
+    sm_pop[1] = 0.52;
+    sm_pop[2] = 0.30;
+    for &h in &decs {
+        sm120.request_mut(h).unwrap().acceptance =
+            super::speculation::AcceptanceProfile::seeded(16, &sm_pop);
+    }
+    let pre = add(&mut sm120, 17, 512, 200);
+    initialize(&mut sm120, pre);
+    let qos = sm120.cohort_qos_state(0).expect("SM120 cohort_qos_state");
+    assert!((qos.r_floor_tok_ms - 0.020).abs() < 1e-9, "r_floor={}", qos.r_floor_tok_ms);
+    assert!((qos.guard_budget_ms - 70.2).abs() < 1e-6, "b_guard={}", qos.guard_budget_ms);
+
+    // 2. 4x GB10-like speculative catalog: B=12, W=4, T_opt=108 ms, E[out]=2.50 ->
+    //    R_solo = 2.50 / 108 = 0.023148 tok/ms (23.15 tok/s),
+    //    r_floor = min(0.020, 0.72 * 0.023148) = 0.016667 tok/ms (16.67 tok/s),
+    //    B_guard = min(max(2.5*108=270, 2.50/0.016667=150), 4.5*108=486) = 270.0 ms.
+    let mut gb10 = interactive_engine(16, true);
+    gb10.enable_speculation(&[1, 2, 4]).unwrap();
+    let mut g_gb10 = super::tests::duration_graphs(16);
+    for g in &mut g_gb10 {
+        if g.kind == GraphKind::Speculative {
+            g.estimated_duration_ns = match (g.batch_capacity, g.token_capacity) {
+                (12, 4) => 108 * MS,
+                (b, w) => (250 + b as u64 * 20 + w as u64 * 30) * MS,
+            };
+        }
+    }
+    gb10.measured_graph_durations(&g_gb10).unwrap();
+    let gdecs: Vec<_> = (1..=12).map(|id| add(&mut gb10, id, 64, 200)).collect();
+    ready(&mut gb10, &gdecs);
+    let mut gb_pop = vec![0.0f32; 15];
+    gb_pop[0] = 0.75;
+    gb_pop[1] = 0.50;
+    gb_pop[2] = 0.25;
+    for &h in &gdecs {
+        gb10.request_mut(h).unwrap().acceptance =
+            super::speculation::AcceptanceProfile::seeded(16, &gb_pop);
+    }
+    let gpre = add(&mut gb10, 13, 512, 200);
+    initialize(&mut gb10, gpre);
+    let gqos = gb10.cohort_qos_state(0).expect("GB10 cohort_qos_state");
+    let expected_r_floor = 0.72 * (2.50 / 108.0);
+    assert!(
+        (gqos.r_floor_tok_ms - expected_r_floor).abs() < 1e-4,
+        "gb10 r_floor={} vs expected={expected_r_floor}",
+        gqos.r_floor_tok_ms
+    );
+    assert!(
+        (gqos.guard_budget_ms - 270.0).abs() < 1e-4,
+        "gb10 b_guard={} vs expected=270.0",
+        gqos.guard_budget_ms
+    );
+
+    // 3. Cold-start unmeasured decode & prefill catalogs fall back cleanly without NaN/Inf.
+    let mut cold = interactive_engine(4, false);
+    let mut cgraphs = super::tests::duration_graphs(4);
+    for g in &mut cgraphs {
+        if g.kind == GraphKind::Decode || g.kind.is_prefill() {
+            g.estimated_duration_ns = 0;
+        }
+    }
+    cold.measured_graph_durations(&cgraphs).unwrap();
+    let cd = add(&mut cold, 1, 64, 100);
+    ready(&mut cold, &[cd]);
+    let cp = add(&mut cold, 2, 128, 100);
+    initialize(&mut cold, cp);
+    assert!(cold.cohort_qos_state(0).is_none());
+    let (cv, cage, cscale) = cold.lane_values(0);
+    assert!(cage.is_finite() && cscale.is_finite());
+    assert!(cv.iter().all(|v| v.prefill_token.is_finite() && v.output_token.is_finite() && v.coalesce_per_ms.is_finite()));
+}
+
+#[test]
+fn cohort_shadow_qos_uniform_scalar_prevents_decode_batch_fracturing() {
+    // 8 active decoders with heterogeneous rates (one freshly dipped, seven fast) plus a waiting prefill:
+    // uniform phi_cohort keeps all 8 decoders batched in Decode(8) instead of cherry-picking the dipped lane.
+    let mut s = interactive_engine(16, false);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Decode, 2, 1, 11 * MS);
+    set_cost(&mut s, GraphKind::Decode, 4, 1, 12 * MS);
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 14 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 30 * MS);
+    let decs: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 200)).collect();
+    ready(&mut s, &decs);
+    // 1. Single-lane stochastic dip (1 of 8 at 12 tok/s, 7 of 8 at 90 tok/s):
+    //    p25 cohort rate stays at 90 tok/s > r_floor so phi_cohort stays attenuated (< 1.0).
+    for (idx, &h) in decs.iter().enumerate() {
+        let rate = if idx == 7 { 0.012 } else { 0.090 };
+        let req = s.request_mut(h).unwrap();
+        req.accounting.service.tokens = Some(super::utility::ServicePrice::initial(rate));
+        req.accounting.service.prefill_rate = None;
+    }
+    let p = add(&mut s, 9, 512, 200);
+    initialize(&mut s, p);
+
+    let qos_single_dip = s.cohort_qos_state(0).expect("qos active");
+    assert!(
+        qos_single_dip.phi_cohort < 1.0,
+        "single-lane stochastic dip must not defeat p25 attenuation: {}",
+        qos_single_dip.phi_cohort
+    );
+
+    // 2. Cohort lower-quartile dip (3 of 8 at 12 tok/s < 20 tok/s floor):
+    //    phi_cohort restores cleanly to 1.0 (never > 1.0) and keeps all 8 decoders batched together.
+    for (idx, &h) in decs.iter().enumerate() {
+        let rate = if idx >= 5 { 0.012 } else { 0.090 };
+        let req = s.request_mut(h).unwrap();
+        req.accounting.service.tokens = Some(super::utility::ServicePrice::initial(rate));
+        req.accounting.service.prefill_rate = None;
+    }
+    let qos = s.cohort_qos_state(0).expect("qos active");
+    assert!(
+        (qos.phi_cohort - 1.0).abs() < 1e-12,
+        "lower-quartile rate below floor must restore full fairness (phi=1.0) without amplifying heterogeneous per-lane fairness: {}",
+        qos.phi_cohort
+    );
+
+    // Every active decoder must get identical phi_cohort scaling (no per-lane distortion).
+    let plan = s.phase_plan(GraphKind::Decode, None);
+    assert_eq!(plan.kind, GraphKind::Decode);
+    assert_eq!(plan.batch_capacity, 8);
+    assert_eq!(
+        plan.lanes.len(),
+        8,
+        "uniform cohort scalar must batch all 8 decoders together without fracturing"
+    );
+}
+
+#[test]
+fn cohort_shadow_qos_aged_smith_rule_orders_short_first_and_prevents_heavy_starvation() {
+    let template = super::tests::scheduler(16, 128, 16);
+    let mut s = RequestScheduler::new(
+        [23; 32],
+        SchedulerLimits {
+            max_active: 16,
+            request_slots: 16,
+            max_sequence_tokens: 70_000,
+            prefill_chunk_size: 16_384,
+            pages: 8192,
+            snapshots: 16,
+        },
+        template.capabilities.clone(),
+    )
+    .unwrap();
+    let caps = [128usize, 512, 1024, 2048, 4096, 8192, 16_384];
+    s.prefill_graphs(&caps).unwrap();
+    let mut graphs = super::tests::duration_graphs(16);
+    graphs.retain(|g| !g.kind.is_prefill() || caps.contains(&g.token_capacity));
+    graphs.push(crate::execution::GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        name: "prefill-16384".into(),
+        kind: GraphKind::Prefill,
+        sampling_mode: SamplingMode::General,
+        handle: 999,
+        batch_capacity: 1,
+        token_capacity: 16_384,
+        prefill_capacity: 0,
+        estimated_duration_ns: 228 * MS,
+        input_bindings: vec![],
+    });
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 18 * MS,
+            (GraphKind::Prefill, _, 512) => g.estimated_duration_ns = 29 * MS,
+            (GraphKind::Prefill, _, 1024) => g.estimated_duration_ns = 39 * MS,
+            (GraphKind::Prefill, _, 2048) => g.estimated_duration_ns = 54 * MS,
+            (GraphKind::Prefill, _, 4096) => g.estimated_duration_ns = 83 * MS,
+            (GraphKind::Prefill, _, 8192) => g.estimated_duration_ns = 135 * MS,
+            (GraphKind::Prefill, _, 16_384) => g.estimated_duration_ns = 228 * MS,
+            (GraphKind::Decode, b, _) => g.estimated_duration_ns = (10 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+
+    // Saturated decode batch (12 active decoders, Decode(12) fastest per-stream) so coalescing vanishes
+    // and bounded aged-SRPT crossover matches exact t_cross = 4 * 228 * sqrt(912 / 29 - 1) = 5,032 ms.
+    set_cost(&mut s, GraphKind::Decode, 12, 1, 15 * MS);
+    set_cost(&mut s, GraphKind::Decode, 16, 1, 40 * MS);
+    let decs: Vec<_> = (1..=12).map(|id| add(&mut s, id, 128, 200)).collect();
+    ready(&mut s, &decs);
+    for &d in &decs {
+        s.request_mut(d).unwrap().accounting.service.tokens =
+            Some(super::utility::ServicePrice::initial(0.10));
+        s.request_mut(d).unwrap().accounting.service.prefill_rate = None;
+    }
+
+    // 1. Fresh 64K heavy prompt vs fresh 450-token short turn: bounded aged SRPT orders short first
+    //    (priority ratio = (1 + 912/228) / (1 + 29/228) = 4.436x).
+    let heavy = add(&mut s, 13, 65_536, 128);
+    let short = add(&mut s, 14, 450, 128);
+    initialize(&mut s, heavy);
+    initialize(&mut s, short);
+    let (v_fresh, _, _) = s.lane_values(0);
+    assert!(
+        v_fresh[short.slot as usize].coalesce_per_ms
+            > v_fresh[heavy.slot as usize].coalesce_per_ms * 4.0,
+        "fresh short SRPT rate must exceed fresh 64K heavy by >4x: short={}, heavy={}",
+        v_fresh[short.slot as usize].coalesce_per_ms,
+        v_fresh[heavy.slot as usize].coalesce_per_ms
+    );
+    let first_pick = s.phase_plan(GraphKind::Prefill, None);
+    assert_eq!(
+        first_pick.lanes[0].request, short,
+        "fresh short prompt must outrank fresh 64K heavy prompt under bounded aged SRPT"
+    );
+
+    // 2. Past the exact crossover (t = 12 s > 5.032 s), the aged 64K heavy prompt overtakes newly
+    //    arrived short prompts in SRPT priority while remaining strictly bounded below the ceiling
+    //    (8 * output_token_value / T_prefill_max), even after extreme waiting.
+    let crossover_ns = s.now_ns + 12_000 * MS;
+    s.advance_to(crossover_ns).unwrap();
+    for &d in &decs {
+        s.request_mut(d).unwrap().accounting.last_output_ns = Some(crossover_ns);
+    }
+    s.cancel(short).unwrap();
+    let fresh_short = add(&mut s, 15, 450, 128);
+    initialize(&mut s, fresh_short);
+    assert!(s.request(fresh_short).unwrap().accounting.arrival_ns >= crossover_ns);
+    assert!(s.request(heavy).unwrap().accounting.arrival_ns < crossover_ns);
+    let (v_aged, _, scale_aged) = s.lane_values(0);
+    let ceiling_unscaled = s.policy.output_token_value * 8.0 / 228.0;
+    assert!(
+        v_aged[heavy.slot as usize].coalesce_per_ms
+            > v_aged[fresh_short.slot as usize].coalesce_per_ms,
+        "aged 64K heavy prompt SRPT rate must exceed fresh 450-tok arrival after crossover"
+    );
+    assert!(
+        v_aged[heavy.slot as usize].coalesce_per_ms <= ceiling_unscaled * scale_aged * (1.0 + 1e-9),
+        "aged SRPT rate must remain strictly bounded below ceiling"
+    );
+
+    // Against an equal-chunk fresh prefiller (16K tokens), the aged heavy prompt wins phase selection.
+    s.cancel(fresh_short).unwrap();
+    let fresh_chunk = add(&mut s, 16, 16_384, 128);
+    initialize(&mut s, fresh_chunk);
+    let aged_pick = s.phase_plan(GraphKind::Prefill, None);
+    assert_eq!(
+        aged_pick.lanes[0].request, heavy,
+        "bounded aging must break starvation and advance aged heavy prompt over fresh full-chunk arrivals"
+    );
+
+    // 3. Even after 1,000,000 ms wait, SRPT remains strictly bounded and drops to 0.0 whenever
+    //    any decoder exceeds 0.8 * B_guard (headroom = 1 - phi_cohort == 0).
+    let extreme_ns = crossover_ns + 1_000_000 * MS;
+    s.advance_to(extreme_ns).unwrap();
+    for &d in &decs {
+        s.request_mut(d).unwrap().accounting.last_output_ns = Some(extreme_ns);
+    }
+    let (v_extreme, _, scale_extreme) = s.lane_values(0);
+    assert!(
+        v_extreme[heavy.slot as usize].coalesce_per_ms
+            <= ceiling_unscaled * scale_extreme * (1.0 + 1e-9),
+        "extreme wait_ms must stay strictly bounded by ceiling (no quadratic explosion)"
+    );
+    let qos = s.cohort_qos_state(0).expect("qos active");
+    let over_escape_ns = ((0.85 * qos.guard_budget_ms) * 1e6) as u64;
+    s.request_mut(decs[0]).unwrap().accounting.last_output_ns =
+        Some(extreme_ns.saturating_sub(over_escape_ns));
+    let (v_guarded, _, _) = s.lane_values(0);
+    assert_eq!(
+        v_guarded[heavy.slot as usize].coalesce_per_ms, 0.0,
+        "SRPT credit must vanish when u_max > 0.8 restores phi_cohort = 1.0"
+    );
+}
+
+#[test]
+fn cohort_shadow_qos_age_escape_large_cohort_and_max_prefill_ms_boundaries() {
+    // 1. u_max > 0.8 age-escape boundary: age < 0.8 * B_guard preserves phi_cohort < 1.0 and
+    //    active headroom; age > 0.8 * B_guard restores phi_cohort == 1.0 and zeroes SRPT.
+    let mut s = interactive_engine(16, false);
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 14 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 30 * MS);
+    let decs: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 200)).collect();
+    ready(&mut s, &decs);
+    for &h in &decs {
+        let req = s.request_mut(h).unwrap();
+        req.accounting.service.tokens = Some(super::utility::ServicePrice::initial(0.10));
+        req.accounting.service.prefill_rate = None;
+    }
+    let p = add(&mut s, 9, 512, 200);
+    initialize(&mut s, p);
+    let base_qos = s.cohort_qos_state(0).expect("qos active");
+    assert!(base_qos.phi_cohort < 1.0);
+    let b_guard_ms = base_qos.guard_budget_ms;
+    let now_ns = s.now_ns + 500 * MS;
+    s.advance_to(now_ns).unwrap();
+    for &h in &decs {
+        s.request_mut(h).unwrap().accounting.last_output_ns = Some(now_ns);
+    }
+    // At 0.75 * B_guard (< 0.8): phi_cohort remains attenuated (< 1.0).
+    let age_below_ns = ((0.75 * b_guard_ms) * 1e6) as u64;
+    s.request_mut(decs[0]).unwrap().accounting.last_output_ns = Some(now_ns - age_below_ns);
+    let qos_below = s.cohort_qos_state(0).expect("qos active below 0.8*B_guard");
+    assert!(
+        qos_below.phi_cohort < 1.0,
+        "u_max = 0.75 must keep phi_cohort attenuated: {}",
+        qos_below.phi_cohort
+    );
+    // At 0.85 * B_guard (> 0.8): age-escape valve restores phi_cohort == 1.0.
+    let age_above_ns = ((0.85 * b_guard_ms) * 1e6) as u64;
+    s.request_mut(decs[0]).unwrap().accounting.last_output_ns = Some(now_ns - age_above_ns);
+    let qos_above = s.cohort_qos_state(0).expect("qos active above 0.8*B_guard");
+    assert!(
+        (qos_above.phi_cohort - 1.0).abs() < 1e-12,
+        "u_max = 0.85 must trigger age-escape and restore phi_cohort = 1.0: {}",
+        qos_above.phi_cohort
+    );
+
+    // 2. Large cohort (rate_count = 40 > 32) p25 boundary over stack [f64; REQUEST_LANES].
+    let template = super::tests::scheduler(48, 128, 48);
+    let mut big = RequestScheduler::new(
+        [29; 32],
+        SchedulerLimits {
+            max_active: 48,
+            request_slots: 48,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 512,
+            pages: 4096,
+            snapshots: 8,
+        },
+        template.capabilities.clone(),
+    )
+    .unwrap();
+    big.prefill_graphs(&[512]).unwrap();
+    let mut big_graphs = super::tests::duration_graphs(48);
+    big_graphs.retain(|g| !g.kind.is_prefill() || g.token_capacity == 512);
+    for g in &mut big_graphs {
+        if g.kind == GraphKind::Prefill {
+            g.estimated_duration_ns = 30 * MS;
+        } else if g.kind == GraphKind::Decode {
+            g.estimated_duration_ns = (12 + g.batch_capacity as u64) * MS;
+        }
+    }
+    big.measured_graph_durations(&big_graphs).unwrap();
+    let big_decs: Vec<_> = (1..=40).map(|id| add(&mut big, id, 64, 200)).collect();
+    ready(&mut big, &big_decs);
+    let big_p = add(&mut big, 41, 512, 200);
+    initialize(&mut big, big_p);
+    let set_dipped = |sched: &mut RequestScheduler, dipped: usize| {
+        let now = sched.now_ns;
+        for (idx, &h) in big_decs.iter().enumerate() {
+            let req = sched.request_mut(h).unwrap();
+            req.accounting.last_output_ns = Some(now);
+            let rate = if idx < dipped { 0.010 } else { 0.090 };
+            req.accounting.service.tokens = Some(super::utility::ServicePrice::initial(rate));
+            req.accounting.service.prefill_rate = None;
+        }
+    };
+    set_dipped(&mut big, 10); // index 40/4 = 10 is fast (0.090) -> phi < 1.0
+    assert!(
+        big.cohort_qos_state(0).expect("40-lane qos").phi_cohort < 1.0,
+        "10/40 dipped lanes must keep p25 above floor"
+    );
+    set_dipped(&mut big, 11); // index 40/4 = 10 is dipped (0.010) -> phi == 1.0
+    assert!(
+        (big.cohort_qos_state(0).expect("40-lane qos").phi_cohort - 1.0).abs() < 1e-12,
+        "11/40 dipped lanes must drop p25 below floor and restore phi = 1.0"
+    );
+
+    // 3. Zero-intercept context-scaled pure predictor still produces positive max_prefill_ms()
+    //    and active bounded SRPT (does not silently disable SRPT).
+    let tmpl_zi = super::tests::scheduler(8, 128, 16);
+    let mut zi = RequestScheduler::new(
+        [35; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 65_536,
+            prefill_chunk_size: 1024,
+            pages: 8192,
+            snapshots: 4,
+        },
+        tmpl_zi.capabilities.clone(),
+    )
+    .unwrap();
+    zi.prefill_graphs(&[1024]).unwrap();
+    let mut zi_graphs = super::tests::duration_graphs(8);
+    zi_graphs.retain(|g| !g.kind.is_prefill() || g.token_capacity == 1024);
+    for g in &mut zi_graphs {
+        if g.kind == GraphKind::Prefill {
+            g.estimated_duration_ns = 0;
+        } else if g.kind == GraphKind::Decode {
+            g.estimated_duration_ns = (10 + g.batch_capacity as u64) * MS;
+        }
+    }
+    zi.measured_graph_durations(&zi_graphs).unwrap();
+    let zi_decs: Vec<_> = (1..=4).map(|id| add(&mut zi, id, 128, 200)).collect();
+    ready(&mut zi, &zi_decs);
+    zi.costs = super::tests::measured_costs(&zi_graphs);
+    zi.costs.advance_to(zi.now_ns, zi.policy.estimate_ttl_ns);
+    for &(pos, ns) in &[(4096u64, 10 * MS), (32_768u64, 80 * MS)] {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        zi.observe_execution(
+            &ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Prefill,
+                batch_capacity: 1,
+                token_capacity: 1024,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: RequestHandle { slot: 0, generation: 1 },
+                    start_position: pos,
+                    tokens: 1024,
+                }],
+                requires_feedback: true,
+            },
+            crate::execution::ExecutionTiming {
+                gpu_ns,
+                wall_ns: ns,
+                queued: false,
+                readiness: None,
+            },
+        );
+    }
+    for &h in &zi_decs {
+        let req = zi.request_mut(h).unwrap();
+        req.accounting.service.tokens = Some(super::utility::ServicePrice::initial(0.10));
+        req.accounting.service.prefill_rate = None;
+    }
+    let zi_p = add(&mut zi, 5, 8192, 128);
+    initialize(&mut zi, zi_p);
+    zi.request_mut(zi_p).unwrap().admission_reused_tokens = 4096;
+    let tmax_zi = zi.max_prefill_ms();
+    assert!(
+        tmax_zi > 2.0 && tmax_zi < 3.0,
+        "zero-intercept context-scaled predictor (10ms@4096 -> slope 2.44us/tok * 1024 = 2.5ms) must yield positive max_prefill_ms: {}",
+        tmax_zi
+    );
+    let (v_zi, _, _) = zi.lane_values(0);
+    assert!(
+        v_zi[zi_p.slot as usize].coalesce_per_ms > 0.0,
+        "zero-intercept context-scaled predictor must keep bounded SRPT active"
+    );
+
+    // 4. Pure prefill duration takes priority over slower mixed graph duration in max_prefill_ms().
+    let mixed_s = mixed_engine(16, false, &[(4, 1, 512, 95 * MS)]);
+    assert!(
+        (mixed_s.max_prefill_ms() - 66.0).abs() < 1e-9,
+        "pure prefill-4096 duration (66ms) must take priority over slower mixed duration (95ms): {}",
+        mixed_s.max_prefill_ms()
+    );
+}
+
+#[test]
+fn cohort_shadow_qos_long_prompt_select_plan_bounds_cost_lookups() {
+    // 16 queued 1M prompts + 2 active decoders under balanced default (decode_rate_floor_tok_s = 20.0):
+    // verify ENTRY_LOOKUPS stays O(|catalog|) with zero O(N) lookup blowup.
+    let prompt_tokens = 1_000_000usize;
+    let template = super::tests::scheduler(18, 128, 16);
+    let prefill_caps = [128usize, 256, 512, 1024, 2048, 4096];
+    let mixed_shapes = [
+        (2usize, 1usize, 128usize),
+        (2, 1, 256),
+        (2, 1, 512),
+        (2, 1, 1024),
+        (4, 1, 128),
+        (4, 1, 256),
+        (4, 1, 512),
+        (4, 1, 1024),
+    ];
+    let mut graphs = super::tests::duration_graphs(18);
+    graphs.retain(|g| !g.kind.is_prefill() || prefill_caps.contains(&g.token_capacity));
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, cap) => {
+                g.estimated_duration_ns = (10 + cap as u64 / 64) * MS;
+            }
+            (GraphKind::Decode, b, _) => g.estimated_duration_ns = (12 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    for (idx, &(b, w, p)) in mixed_shapes.iter().enumerate() {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("mixed-{b}-{w}-{p}"),
+            kind: GraphKind::Mixed,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 700 + idx,
+            batch_capacity: b,
+            token_capacity: w,
+            packed_token_capacity: 0,
+            prefill_capacity: p,
+            estimated_duration_ns: (20 + p as u64 / 64 + b as u64) * MS,
+            input_bindings: vec![],
+        });
+    }
+    let build = |floor: f64| {
+        let mut sched = RequestScheduler::new(
+            [29; 32],
+            SchedulerLimits {
+                max_active: 18,
+                request_slots: 18,
+                max_sequence_tokens: prompt_tokens + 512,
+                prefill_chunk_size: 4096,
+                pages: 300_000,
+                snapshots: 4,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        sched.prefill_graphs(&prefill_caps).unwrap();
+        sched.mixed_graphs(&mixed_shapes).unwrap();
+        sched.measured_graph_durations(&graphs).unwrap();
+        sched
+            .configure_policy(PolicyConfig {
+                decode_rate_floor_tok_s: floor,
+                ..Default::default()
+            })
+            .unwrap();
+        let d0 = add(&mut sched, 1, 128, 200);
+        let d1 = add(&mut sched, 2, 128, 200);
+        ready(&mut sched, &[d0, d1]);
+        for id in 3..=18 {
+            let h = add(&mut sched, id, prompt_tokens, 200);
+            initialize(&mut sched, h);
+        }
+        sched
+    };
+    let s_base = build(0.0);
+    super::cost::ENTRY_LOOKUPS.set(0);
+    let _ = s_base.select_plan();
+    let base_lookups = super::cost::ENTRY_LOOKUPS.get();
+
+    let s_qos = build(20.0);
+    super::cost::ENTRY_LOOKUPS.set(0);
+    let plan = s_qos.select_plan().expect("qos 16x1M select_plan");
+    let qos_lookups = super::cost::ENTRY_LOOKUPS.get();
+    let extra = qos_lookups.saturating_sub(base_lookups);
+    let catalog_bound = s_qos.costs.batches(GraphKind::Decode).len() + prefill_caps.len() * 3 + mixed_shapes.len() + 24;
+    assert!(
+        extra <= catalog_bound,
+        "16x1M Cohort-Shadow-QoS extra ENTRY_LOOKUPS={extra} exceeded catalog bound {catalog_bound} (base={base_lookups}, qos={qos_lookups}, plan={:?})",
+        plan.step.kind
+    );
+}
+
+#[test]
+fn cohort_shadow_qos_floor_budget_clawback_guards_above_floor_burst_prefills() {
+    // Model above-floor WLB with physically consistent rates: 6 healthy decoders
+    // (b=8 -> 25ms, o_bar = 1 -> r_solo = 40 tok/s, r_floor = 20 tok/s, T_floor = 50ms, B_guard = 112.5ms)
+    // facing a 4K burst prefill (720ms >> T_floor) and back-to-back 2K chunk chaining (220ms)
+    // at age = 0.70 * B_guard (still below 0.80 so phi_cohort stays relaxed), plus a starved
+    // WLA cohort (12 tok/s < 20 tok/s -> phi_cohort == 1.0 and zero clawback).
+    let template = super::tests::scheduler(16, 128, 8);
+    let build = |floor: f64, include_mid_chunks: bool| {
+        let caps: Vec<usize> = if include_mid_chunks {
+            vec![128, 1024, 2048, 4096]
+        } else {
+            vec![128, 4096]
+        };
+        let mut sched = RequestScheduler::new(
+            [41; 32],
+            SchedulerLimits {
+                max_active: 16,
+                request_slots: 16,
+                max_sequence_tokens: 32768,
+                prefill_chunk_size: 4096,
+                pages: 65536,
+                snapshots: 4,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        sched.prefill_graphs(&caps).unwrap();
+        let mut graphs = super::tests::duration_graphs(16);
+        graphs.retain(|g| !g.kind.is_prefill() || caps.contains(&g.token_capacity));
+        for g in &mut graphs {
+            match (g.kind, g.batch_capacity, g.token_capacity) {
+                (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 35 * MS,
+                (GraphKind::Prefill, _, 1024) => g.estimated_duration_ns = 150 * MS,
+                (GraphKind::Prefill, _, 2048) => g.estimated_duration_ns = 220 * MS,
+                (GraphKind::Prefill, _, 4096) => g.estimated_duration_ns = 720 * MS,
+                (GraphKind::Decode, b, _) => g.estimated_duration_ns = (17 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        sched.measured_graph_durations(&graphs).unwrap();
+        sched
+            .configure_policy(PolicyConfig {
+                decode_rate_floor_tok_s: floor,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut decoders = Vec::new();
+        for id in 1..=6u32 {
+            let h = add(&mut sched, id, 128, 200);
+            decoders.push(h);
+        }
+        ready(&mut sched, &decoders);
+        let now = sched.now_ns;
+        for &h in &decoders {
+            let req = sched.request_mut(h).unwrap();
+            // Physically consistent healthy 38 tok/s decoder cohort (~1.9x the 20 tok/s floor).
+            req.accounting.service.tokens = Some(utility::ServicePrice::initial(0.038));
+            req.accounting.service.deliveries = Some(utility::ServicePrice::initial(1.0));
+            req.accounting.service.prefill_rate = None;
+            req.accounting.last_output_ns = Some(now);
+        }
+        let burst = add(&mut sched, 100, 4096, 48);
+        initialize(&mut sched, burst);
+        // Simulate a burst prefiller whose fairness price built up over ~400ms while decoders ran.
+        {
+            let req = sched.request_mut(burst).unwrap();
+            let mut p = utility::ServicePrice::initial(4096.0 / 720.0 / 7.0);
+            p.observe(400.0, 0.0, 4096.0 / 720.0, 100.0);
+            req.accounting.service.tokens = Some(p);
+        }
+        (sched, decoders, burst)
+    };
+
+    // 1. Verify floor_budget_ms (T_floor = 1 / 0.020 = 50ms) and relaxed_fairness_per_ms populate cleanly.
+    let (mut s_qos, decoders, _) = build(20.0, false);
+    let qos = s_qos.cohort_qos_state(0).expect("above-floor cohort QoS active");
+    assert!(qos.phi_cohort < 0.5, "expected relaxed phi_cohort above floor, got {}", qos.phi_cohort);
+    assert!(
+        (qos.floor_budget_ms - 50.0).abs() < 1e-6,
+        "expected T_floor = 50.0ms, got {}",
+        qos.floor_budget_ms
+    );
+    let (vals, age_p, _) = s_qos.lane_values(0);
+    for &h in &decoders {
+        let lv = vals[h.slot as usize];
+        assert!((lv.floor_budget_ms - qos.floor_budget_ms).abs() < 1e-9);
+        assert!(lv.relaxed_fairness_per_ms > 0.0);
+    }
+
+    // 2. A 720ms (4096-token) burst prefill (14.4x T_floor) must lose strictly to decode.
+    let mut cands = Vec::new();
+    s_qos.candidates(&mut cands, &vals, age_p);
+    let best_4096 = cands
+        .iter()
+        .filter(|c| c.kind.is_prefill() && c.capacity == 4096)
+        .map(|c| c.rate)
+        .max_by(|a, b| a.compare(*b))
+        .expect("4096 prefill candidate present");
+    let best_decode = cands
+        .iter()
+        .filter(|c| matches!(c.kind, GraphKind::Decode | GraphKind::Speculative))
+        .map(|c| c.rate)
+        .max_by(|a, b| a.compare(*b))
+        .expect("decode candidate present");
+    assert!(
+        best_decode.compare(best_4096).is_gt(),
+        "decode ({:.4}) must strictly beat 720ms 4096-token prefill ({:.4}) under floor-budget clawback",
+        best_decode.score,
+        best_4096.score
+    );
+
+    // 3. After one prefill (age = 0.70 * B_guard = 79ms, below 0.80 so phi_cohort stays relaxed),
+    //    chaining a 220ms (2048-token) chunk past T_floor must yield to decode.
+    let (mut s_chain, decoders_c, _) = build(20.0, true);
+    let qos_c = s_chain.cohort_qos_state(0).expect("chain cohort QoS");
+    let age_chain_ms = (0.70 * qos_c.guard_budget_ms).round() as u64;
+    s_chain.now_ns += age_chain_ms * MS;
+    for &h in &decoders_c {
+        s_chain.request_mut(h).unwrap().accounting.last_output_ns =
+            Some(s_chain.now_ns - age_chain_ms * MS);
+    }
+    let qos_c_aged = s_chain.cohort_qos_state(0).expect("aged chain cohort QoS");
+    assert!(
+        qos_c_aged.phi_cohort < 0.5,
+        "at 0.70 * B_guard phi_cohort stays relaxed so floor-budget clawback guards chaining"
+    );
+    let (vals_c, age_pc, _) = s_chain.lane_values(0);
+    let mut cands_c = Vec::new();
+    s_chain.candidates(&mut cands_c, &vals_c, age_pc);
+    let best_2048_c = cands_c
+        .iter()
+        .filter(|c| c.kind.is_prefill() && c.capacity == 2048)
+        .map(|c| c.rate)
+        .max_by(|a, b| a.compare(*b))
+        .expect("2048 prefill candidate present");
+    let best_decode_c = cands_c
+        .iter()
+        .filter(|c| matches!(c.kind, GraphKind::Decode | GraphKind::Speculative))
+        .map(|c| c.rate)
+        .max_by(|a, b| a.compare(*b))
+        .expect("decode candidate present");
+    assert!(
+        best_decode_c.compare(best_2048_c).is_gt(),
+        "decode ({:.4}) must strictly beat chained 220ms 2048-token prefill ({:.4}) past T_floor",
+        best_decode_c.score,
+        best_2048_c.score
+    );
+
+    // 4. Below-floor starved cohort (WLA regime: 12 tok/s < 20 tok/s floor) has phi == 1.0 and zero clawback.
+    for &h in &decoders {
+        s_qos.request_mut(h).unwrap().accounting.service.tokens =
+            Some(utility::ServicePrice::initial(0.012));
+    }
+    let qos_starved = s_qos.cohort_qos_state(0).expect("starved cohort QoS");
+    assert!((qos_starved.phi_cohort - 1.0).abs() < 1e-12);
+    let (vals_starved, _, _) = s_qos.lane_values(0);
+    for &h in &decoders {
+        assert_eq!(vals_starved[h.slot as usize].relaxed_fairness_per_ms, 0.0);
+        assert_eq!(vals_starved[h.slot as usize].floor_budget_ms, 0.0);
+    }
 }

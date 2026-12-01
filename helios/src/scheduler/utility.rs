@@ -24,6 +24,11 @@ impl ServicePrice {
         coefficient.ln() + self.log_inverse_rate
     }
 
+    /// Smoothed physical service rate (`exp(-log_inverse_rate)`), in units per ms.
+    pub fn rate_per_ms(&self) -> f64 {
+        (-self.log_inverse_rate).exp()
+    }
+
     /// Rescales a stored physical price when a request's feasible rate changes
     /// across prefill chunks, preserving its normalized GPU-time share `p * m`.
     pub fn rebase(&mut self, previous_rate: f64, current_rate: f64) {
@@ -76,6 +81,48 @@ impl ServicePrice {
 /// Values share one positive scaling factor across all candidates in a plan.
 /// `delivery` is a served-time fairness price (value per served millisecond);
 /// `reference_delivery_ms` is the expected excluded wait per served round `sigma_i`.
+/// Analytical integral of the cubic overshoot guard over `[start_age_ms, end_age_ms]`:
+/// `0.6 * B^2 * (max(0, end/B - 1)^4 - max(0, start/B - 1)^4) / 4`.
+#[inline]
+pub(super) fn cubic_overshoot_integral(
+    start_age_ms: f64,
+    end_age_ms: f64,
+    guard_budget_ms: f64,
+) -> f64 {
+    if !guard_budget_ms.is_finite() || guard_budget_ms <= 0.0 || end_age_ms <= start_age_ms {
+        return 0.0;
+    }
+    let u0 = (start_age_ms / guard_budget_ms - 1.0).max(0.0);
+    let u1 = (end_age_ms / guard_budget_ms - 1.0).max(0.0);
+    if u1 <= u0 {
+        return 0.0;
+    }
+    let integral = 0.6 * guard_budget_ms * guard_budget_ms * (u1.powi(4) - u0.powi(4)) / 4.0;
+    if integral.is_finite() { integral } else { 0.0 }
+}
+
+/// Milliseconds of `[start_age_ms, end_age_ms]` spent past `budget_ms`:
+/// `max(0, end - budget) - max(0, start - budget)`.
+#[inline]
+pub(super) fn linear_overshoot_ms(
+    start_age_ms: f64,
+    end_age_ms: f64,
+    budget_ms: f64,
+) -> f64 {
+    if !start_age_ms.is_finite()
+        || !end_age_ms.is_finite()
+        || !budget_ms.is_finite()
+        || budget_ms <= 0.0
+        || end_age_ms <= start_age_ms
+    {
+        return 0.0;
+    }
+    let o0 = (start_age_ms - budget_ms).max(0.0);
+    let o1 = (end_age_ms - budget_ms).max(0.0);
+    let ms = o1 - o0;
+    if ms.is_finite() && ms > 0.0 { ms } else { 0.0 }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LaneValue {
     pub prefill_token: f64,
@@ -87,6 +134,9 @@ pub(super) struct LaneValue {
     pub age_price: f64,
     pub age_ms: f64,
     pub reference_delivery_ms: f64,
+    pub guard_budget_ms: f64,
+    pub floor_budget_ms: f64,
+    pub relaxed_fairness_per_ms: f64,
 }
 
 impl LaneValue {
@@ -125,6 +175,23 @@ impl LaneValue {
             value += self.age_price
                 * service_ms
                 * (self.age_ms + (horizon_ms + preceding_ms) / 2.0);
+            if self.guard_budget_ms > 0.0 {
+                value += self.age_price
+                    * cubic_overshoot_integral(
+                        self.age_ms + preceding_ms,
+                        self.age_ms + horizon_ms,
+                        self.guard_budget_ms,
+                    );
+            }
+            if self.floor_budget_ms > 0.0 && self.relaxed_fairness_per_ms > 0.0 {
+                value += 2.0
+                    * self.relaxed_fairness_per_ms
+                    * linear_overshoot_ms(
+                        self.age_ms + preceding_ms,
+                        self.age_ms + horizon_ms,
+                        self.floor_budget_ms,
+                    );
+            }
         }
         value
     }
@@ -160,6 +227,39 @@ impl ValueRate {
                 expected_value / duration_ms - decode_age_price * duration_ms / 2.0
             },
         }
+    }
+
+    pub fn score_with<const N: usize>(
+        duration_ns: u64,
+        expected_value: f64,
+        decode_age_price: f64,
+        values: &[LaneValue; N],
+    ) -> Self {
+        if duration_ns == 0 {
+            return Self::new(0, expected_value, decode_age_price);
+        }
+        let duration_ms = duration_ns as f64 / 1e6;
+        let mut overshoot = 0.0;
+        for value in values {
+            if value.guard_budget_ms > 0.0 && value.age_price > 0.0 {
+                overshoot += value.age_price
+                    * cubic_overshoot_integral(
+                        value.age_ms,
+                        value.age_ms + duration_ms,
+                        value.guard_budget_ms,
+                    );
+            }
+            if value.floor_budget_ms > 0.0 && value.relaxed_fairness_per_ms > 0.0 {
+                overshoot += 2.0
+                    * value.relaxed_fairness_per_ms
+                    * linear_overshoot_ms(
+                        value.age_ms,
+                        value.age_ms + duration_ms,
+                        value.floor_budget_ms,
+                    );
+            }
+        }
+        Self::new(duration_ns, expected_value - overshoot, decode_age_price)
     }
 
     pub fn compare(self, other: Self) -> std::cmp::Ordering {
@@ -485,5 +585,148 @@ mod tests {
             }
         }
         assert!(best_two_stage_cohort::<16>(&[], &[(0, 1.0)], &[], 1, 1, 1).is_none());
+    }
+
+    #[test]
+    fn service_price_rate_per_ms_tracks_smoothed_physical_rate() {
+        let mut price = ServicePrice::initial(0.10);
+        assert!((price.rate_per_ms() - 0.10).abs() < 1e-12);
+        price.observe(20.0, 2.0, 0.2, 100.0);
+        assert!((price.rate_per_ms() - 0.10).abs() < 1e-12);
+        price.observe(500.0, 0.0, 0.2, 100.0);
+        assert!(price.rate_per_ms() < 0.05 && price.rate_per_ms() > 0.0);
+    }
+
+    #[test]
+    fn cubic_overshoot_guard_is_monotone_finite_and_refunded_for_served_lanes() {
+        let b = 70.2;
+        // Below B_guard, cubic overshoot vanishes identically.
+        assert_eq!(cubic_overshoot_integral(0.0, 70.2, b), 0.0);
+        assert_eq!(cubic_overshoot_integral(10.0, 50.0, b), 0.0);
+        assert_eq!(cubic_overshoot_integral(100.0, 100.0, b), 0.0);
+        assert_eq!(cubic_overshoot_integral(100.0, 150.0, 0.0), 0.0);
+        assert_eq!(cubic_overshoot_integral(100.0, 150.0, f64::NAN), 0.0);
+
+        // Above B_guard, matches exact analytical formula and grows strictly monotonically.
+        let i1 = cubic_overshoot_integral(0.0, 140.4, b);
+        let expected_i1 = 0.6 * b * b * 1.0_f64.powi(4) / 4.0;
+        assert!((i1 - expected_i1).abs() < 1e-12, "i1={i1}, expected={expected_i1}");
+        let i2 = cubic_overshoot_integral(0.0, 210.6, b);
+        assert!(i2 > i1 && i2.is_finite());
+
+        // Additive across contiguous sub-intervals [a, m] + [m, c] == [a, c].
+        let part1 = cubic_overshoot_integral(50.0, 110.0, b);
+        let part2 = cubic_overshoot_integral(110.0, 180.0, b);
+        let whole = cubic_overshoot_integral(50.0, 180.0, b);
+        assert!((part1 + part2 - whole).abs() < 1e-9);
+
+        // Single-stage served lane gets exact refund cancelling ValueRate::score_with penalty;
+        // excluded lane retains full overshoot penalty.
+        let mut values = [LaneValue::default(); 2];
+        values[0] = LaneValue {
+            output_token: 64.0,
+            delivery: 4.0,
+            age_price: 0.1,
+            age_ms: 80.0,
+            reference_delivery_ms: 20.0,
+            guard_budget_ms: b,
+            ..Default::default()
+        };
+        let dur_ns = 100_000_000u64; // 100 ms -> age 80..180 ms
+        let dur_ms = 100.0;
+        let expected_overshoot = 0.1 * cubic_overshoot_integral(80.0, 180.0, b);
+        assert!(expected_overshoot > 0.0);
+
+        // Excluded candidate (prefill lane 1 only): score_with subtracts overshoot / dur_ms.
+        let excl_guarded = ValueRate::score_with(dur_ns, 500.0, 0.1, &values).score;
+        let excl_linear = ValueRate::new(dur_ns, 500.0, 0.1).score;
+        assert!(
+            ((excl_linear - excl_guarded) - expected_overshoot / dur_ms).abs() < 1e-12,
+            "excluded penalty mismatch"
+        );
+
+        // Served lane 0: decode_within refunds exact overshoot so net score equals unguarded linear score.
+        let mut linear_lane = values[0];
+        linear_lane.guard_budget_ms = 0.0;
+        let served_guarded = ValueRate::score_with(dur_ns, values[0].decode(2.0, dur_ms), 0.1, &values).score;
+        let served_linear = ValueRate::new(dur_ns, linear_lane.decode(2.0, dur_ms), 0.1).score;
+        assert!(
+            (served_guarded - served_linear).abs() < 1e-12,
+            "served_guarded={served_guarded} != served_linear={served_linear}"
+        );
+
+        // Two-stage sequence [0, 40ms] wait + [40ms, 100ms] decode refunds only [40ms, 100ms].
+        let two_stage_guarded = ValueRate::score_with(
+            dur_ns,
+            values[0].decode_within(2.0, 40.0, dur_ms),
+            0.1,
+            &values,
+        ).score;
+        let two_stage_linear = ValueRate::new(
+            dur_ns,
+            linear_lane.decode_within(2.0, 40.0, dur_ms),
+            0.1,
+        ).score;
+        let wait_only = 0.1 * cubic_overshoot_integral(80.0, 120.0, b);
+        assert!(
+            ((two_stage_linear - two_stage_guarded) - wait_only / dur_ms).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn linear_overshoot_clawback_is_additive_finite_and_refunded_for_served_lanes() {
+        let t_floor = 220.0;
+        assert_eq!(linear_overshoot_ms(0.0, 220.0, t_floor), 0.0);
+        assert_eq!(linear_overshoot_ms(50.0, 180.0, t_floor), 0.0);
+        assert_eq!(linear_overshoot_ms(250.0, 250.0, t_floor), 0.0);
+        assert_eq!(linear_overshoot_ms(0.0, 300.0, 0.0), 0.0);
+        assert_eq!(linear_overshoot_ms(f64::NAN, 300.0, t_floor), 0.0);
+        assert_eq!(linear_overshoot_ms(0.0, f64::INFINITY, t_floor), 0.0);
+
+        assert!((linear_overshoot_ms(0.0, 370.0, t_floor) - 150.0).abs() < 1e-12);
+        let p1 = linear_overshoot_ms(100.0, 260.0, t_floor);
+        let p2 = linear_overshoot_ms(260.0, 440.0, t_floor);
+        let whole = linear_overshoot_ms(100.0, 440.0, t_floor);
+        assert!((p1 + p2 - whole).abs() < 1e-12);
+
+        let mut values = [LaneValue::default(); 2];
+        values[0] = LaneValue {
+            output_token: 64.0,
+            delivery: 4.0,
+            age_price: 0.1,
+            age_ms: 150.0,
+            reference_delivery_ms: 20.0,
+            floor_budget_ms: t_floor,
+            relaxed_fairness_per_ms: 12.5,
+            ..Default::default()
+        };
+        let dur_ns = 200_000_000u64; // 200ms -> age 150..350ms, overshoot = 130ms
+        let dur_ms = 200.0;
+        let expected_clawback = 2.0 * 12.5 * 130.0;
+
+        let excl_claw = ValueRate::score_with(dur_ns, 5000.0, 0.1, &values).score;
+        let excl_base = ValueRate::new(dur_ns, 5000.0, 0.1).score;
+        assert!(((excl_base - excl_claw) - expected_clawback / dur_ms).abs() < 1e-12);
+
+        let mut plain_lane = values[0];
+        plain_lane.floor_budget_ms = 0.0;
+        plain_lane.relaxed_fairness_per_ms = 0.0;
+        let served_claw =
+            ValueRate::score_with(dur_ns, values[0].decode(4.0, dur_ms), 0.1, &values).score;
+        let served_plain = ValueRate::new(dur_ns, plain_lane.decode(4.0, dur_ms), 0.1).score;
+        assert!((served_claw - served_plain).abs() < 1e-12);
+
+        // Two-stage: wait [150, 260ms] (40ms overshoot), serve [260, 350ms] (90ms refunded).
+        let two_claw = ValueRate::score_with(
+            dur_ns,
+            values[0].decode_within(4.0, 110.0, dur_ms),
+            0.1,
+            &values,
+        )
+        .score;
+        let two_plain =
+            ValueRate::new(dur_ns, plain_lane.decode_within(4.0, 110.0, dur_ms), 0.1).score;
+        let wait_only = 2.0 * 12.5 * 40.0;
+        assert!(((two_plain - two_claw) - wait_only / dur_ms).abs() < 1e-12);
     }
 }

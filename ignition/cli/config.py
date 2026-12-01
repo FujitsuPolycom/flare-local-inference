@@ -22,7 +22,8 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "thinking_token_budget": int,
-               "scheduler_checkpoint_extra_work_fraction": (int, float)},
+               "scheduler_checkpoint_extra_work_fraction": (int, float),
+               "scheduler_decode_rate_floor_tok_s": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
@@ -37,6 +38,7 @@ _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "",
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
+    "server.scheduler_decode_rate_floor_tok_s": None,
     "memory.reserve": "0",
     "preparation.compile_workers": 0,
     "preparation.autotune_effort": "default",
@@ -115,6 +117,8 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
+            if key == "scheduler_decode_rate_floor_tok_s" and not (value >= 0 and math.isfinite(value)):
+                raise UsageError(f"{path}: {key} in [{section}] must be finite and nonnegative")
             if key in ("drain_on_shutdown", "max_age"):
                 text = value.strip()
                 if text in (("", "on", "off", "0") if key == "drain_on_shutdown" else ("", "off")):

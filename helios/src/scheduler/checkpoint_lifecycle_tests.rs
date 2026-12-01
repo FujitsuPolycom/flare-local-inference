@@ -612,6 +612,7 @@ fn zero_budget_interior_anchor_drift_and_mixed_shift_match_lifecycle_model() {
     mixed_scheduler
         .configure_policy(PolicyConfig {
             checkpoint_extra_work_fraction: 0.0,
+            decode_rate_floor_tok_s: 0.0,
             ..Default::default()
         })
         .unwrap();

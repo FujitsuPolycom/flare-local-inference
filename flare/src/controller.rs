@@ -2880,6 +2880,9 @@ impl Worker {
         if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
             config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
         }
+        if let Some(floor) = self.settings.scheduler_decode_rate_floor_tok_s {
+            config["scheduler_decode_rate_floor_tok_s"] = floor.into();
+        }
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {

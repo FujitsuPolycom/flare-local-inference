@@ -546,6 +546,7 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            scheduler_decode_rate_floor: None,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -653,6 +654,10 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Cohort decode-rate floor in tokens/s under mixed decode+prefill load [default: 20 for balanced, 0 for throughput].
+    #[arg(long, value_name = "TOK_S", value_parser = scheduler_coefficient, help_heading = "Serving options")]
+    pub scheduler_decode_rate_floor: Option<f64>,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -699,6 +704,9 @@ impl OrbitRun {
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
+        if let Some(floor) = self.scheduler_decode_rate_floor {
+            options.extend(["--scheduler-decode-rate-floor".into(), floor.to_string()]);
+        }
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
@@ -729,6 +737,7 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            scheduler_decode_rate_floor: self.scheduler_decode_rate_floor,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -857,6 +866,10 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    /// Cohort decode-rate floor in tokens/s under mixed decode+prefill load [default: 20 for balanced, 0 for throughput].
+    #[arg(long, value_name = "TOK_S", value_parser = scheduler_coefficient, help_heading = "Serving options")]
+    pub scheduler_decode_rate_floor: Option<f64>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1375,6 +1388,8 @@ mod tests {
                     "0",
                     "--scheduler-checkpoint-extra-work-fraction",
                     "0",
+                    "--scheduler-decode-rate-floor",
+                    "25",
                     "--mtp-adaptive-verification-alpha",
                     "1.0",
                     "--kv-cache-limit",
@@ -1414,6 +1429,8 @@ mod tests {
                 "2".into(),
                 "--scheduler-checkpoint-extra-work-fraction".into(),
                 "0.25".into(),
+                "--scheduler-decode-rate-floor".into(),
+                "12.5".into(),
                 "--mtp-adaptive-verification-alpha".into(),
                 "0.5".into(),
                 "--kv-cache-limit".into(),
@@ -1429,6 +1446,8 @@ mod tests {
             assert_eq!(effective.port, if explicit { 8000 } else { 8001 });
             assert_eq!(effective.scheduler_checkpoint_extra_work_fraction, Some(if explicit { 0.0 } else { 0.25 }));
             assert_eq!(orbit.run_args().scheduler_checkpoint_extra_work_fraction, orbit.scheduler_checkpoint_extra_work_fraction);
+            assert_eq!(effective.scheduler_decode_rate_floor, Some(if explicit { 25.0 } else { 12.5 }));
+            assert_eq!(orbit.run_args().scheduler_decode_rate_floor, orbit.scheduler_decode_rate_floor);
             assert_eq!(
                 effective.scheduler_terminal_value,
                 Some(if explicit { 256.0 } else { 512.0 })
@@ -1481,9 +1500,11 @@ mod tests {
         let defaults = run(&["flare", "run", "model"]);
         assert_eq!(defaults.scheduler_terminal_value, None);
         assert_eq!(defaults.scheduler_terminal_age_price, None);
+        assert_eq!(defaults.scheduler_decode_rate_floor, None);
         for flag in [
             "--scheduler-terminal-value",
             "--scheduler-terminal-age-price",
+            "--scheduler-decode-rate-floor",
         ] {
             for value in ["0", "0.5", "256", "1024"] {
                 assert!(Cli::try_parse_from(["flare", "run", "model", flag, value]).is_ok());
