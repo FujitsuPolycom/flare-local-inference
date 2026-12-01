@@ -70,6 +70,9 @@ impl Configuration {
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
+                if run.scheduler_decode_rate_floor.is_none() {
+                    run.scheduler_decode_rate_floor = self.server.scheduler_decode_rate_floor_tok_s;
+                }
                 let serving = &mut run.serving;
                 if serving.memory_limit.is_none() {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
@@ -223,6 +226,22 @@ mod tests {
         }
         for invalid in ["-0.01", "1.01", "nan", "inf", "'0.05'", "true"] {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={invalid}");
+            assert!(Configuration::parse(&text).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_rate_floor_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        assert_eq!(configured("", &args, &[]).1.scheduler_decode_rate_floor, None);
+        for floor in [0.0, 15.5, 20.0, 35.0] {
+            let text = format!("[server]\nscheduler_decode_rate_floor_tok_s={floor}");
+            assert_eq!(configured(&text, &args, &[]).1.scheduler_decode_rate_floor, Some(floor));
+            let explicit = ["flare", "run", "model.safetensors", "--scheduler-decode-rate-floor", "0"];
+            assert_eq!(configured(&text, &explicit, &[]).1.scheduler_decode_rate_floor, Some(0.0));
+        }
+        for invalid in ["-0.01", "-20", "nan", "inf", "'20'", "true"] {
+            let text = format!("[server]\nscheduler_decode_rate_floor_tok_s={invalid}");
             assert!(Configuration::parse(&text).is_err());
         }
     }

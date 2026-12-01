@@ -10,6 +10,42 @@ from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
 
 COALESCING_HORIZON_TOKENS = 64.0
+DEFAULT_DECODE_RATE_FLOOR_TOK_S = 20.0
+
+
+def cubic_overshoot_integral(start_age_ms: float, end_age_ms: float, guard_budget_ms: float) -> float:
+    if not isfinite(guard_budget_ms) or guard_budget_ms <= 0.0 or end_age_ms <= start_age_ms:
+        return 0.0
+    u0 = max(0.0, start_age_ms / guard_budget_ms - 1.0)
+    u1 = max(0.0, end_age_ms / guard_budget_ms - 1.0)
+    if u1 <= u0:
+        return 0.0
+    try:
+        val = 0.6 * guard_budget_ms * guard_budget_ms * (u1**4 - u0**4) / 4.0
+    except OverflowError:
+        return 0.0
+    return val if isfinite(val) else 0.0
+
+
+def linear_overshoot_ms(start_age_ms: float, end_age_ms: float, budget_ms: float) -> float:
+    if (not isfinite(start_age_ms) or not isfinite(end_age_ms) or not isfinite(budget_ms)
+            or budget_ms <= 0.0 or end_age_ms <= start_age_ms):
+        return 0.0
+    o0 = max(0.0, start_age_ms - budget_ms)
+    o1 = max(0.0, end_age_ms - budget_ms)
+    ms = o1 - o0
+    return ms if isfinite(ms) and ms > 0.0 else 0.0
+
+
+def _log_add_exp(a: float, b: float) -> float:
+    if isfinite(a) and isfinite(b):
+        m = max(a, b)
+        return m + log(exp(a - m) + exp(b - m))
+    if isfinite(a):
+        return a
+    if isfinite(b):
+        return b
+    return float("-inf")
 
 
 @dataclass(frozen=True)
@@ -20,6 +56,7 @@ class UtilityConfig:
     age_price: float = 0.0
     rate_history: str = "exponential"
     coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
+    decode_rate_floor_tok_s: float = 0.0
 
     def __post_init__(self):
         if any(not isfinite(v) or v < 0 for v in (
@@ -27,12 +64,21 @@ class UtilityConfig:
             self.delivery_fairness,
             self.age_price,
             self.coalescing_horizon_tokens,
+            self.decode_rate_floor_tok_s,
         )):
             raise ValueError("fairness values must be finite and nonnegative")
         if not isfinite(self.adaptation_ms) or self.adaptation_ms <= 0:
             raise ValueError("price adaptation time must be positive and finite")
         if self.rate_history not in ("exponential", "cumulative", "service"):
             raise ValueError("rate history must be exponential, cumulative, or service")
+
+    @classmethod
+    def balanced(cls, decode_rate_floor_tok_s: float = DEFAULT_DECODE_RATE_FLOOR_TOK_S) -> "UtilityConfig":
+        return cls(16, 4, 100, 0.1, "service", COALESCING_HORIZON_TOKENS, decode_rate_floor_tok_s)
+
+    @classmethod
+    def throughput(cls) -> "UtilityConfig":
+        return cls(16, 0, 100, 0.0, "service", COALESCING_HORIZON_TOKENS, 0.0)
 
 
 @dataclass
@@ -55,6 +101,9 @@ class ServicePrice:
     @property
     def log_price(self) -> float:
         return log(self.coefficient) - self.log_fraction if self.coefficient else float("-inf")
+
+    def rate_per_ms(self) -> float:
+        return exp(self.log_fraction + log(self.maximum_rate))
 
     def value(self, service: float, log_scale: float) -> float:
         return exp(self.log_price - log(self.maximum_rate) - log_scale) * service
@@ -138,6 +187,13 @@ class UtilityScheduler:
         self._prefill_dp: tuple[float, ...] = ()
         self._remaining_prefill: dict[str, int] = {}
         self._initial_prefill: dict[str, int] = {}
+        self._arrival_ms: dict[str, float] = {}
+        self._active_decoders: set[str] = set()
+        self._decode_phi_log: float = 0.0
+        self._guard_budget_ms: float = 0.0
+        self._floor_budget_ms: float = 0.0
+        self._relaxed_fairness_per_ms: dict[str, float] = {}
+        self._last_qos_state: tuple[float, float, float] | None = None
         self._mask_unknown_prices = False
 
     _MAX_DP_STEPS = 512
@@ -233,9 +289,18 @@ class UtilityScheduler:
         self._coalesce_before_ms.clear()
         self._remaining_prefill = {v.name: v.remaining_prefill for v in views}
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
+        self._arrival_ms = {name: ts for name, ts in self._arrival_ms.items() if name in names}
+        self._active_decoders.clear()
+        self._decode_phi_log = 0.0
+        self._guard_budget_ms = 0.0
+        self._floor_budget_ms = 0.0
+        self._relaxed_fairness_per_ms.clear()
+        self._last_qos_state = None
         for view in views:
             if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
                 self._initial_prefill[view.name] = view.remaining_prefill
+            if view.name not in self._arrival_ms:
+                self._arrival_ms[view.name] = min(now_ms, view.last_service_ms)
         self._mask_unknown_prices = mask_unknown_prices
         self.ages.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
@@ -281,29 +346,37 @@ class UtilityScheduler:
         self._set_prefill_model(measured)
         raw_coalesce_token: dict[str, float] = {}
         raw_coalesce_time: dict[str, float] = {}
+        raw_relaxed_log: dict[str, float] = {}
         decoders = [v for v in views if not v.remaining_prefill]
-        prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
-        if decoders and prefillers and self.config.coalescing_horizon_tokens > 0:
+        all_prefillers = [v for v in views if v.remaining_prefill > 0]
+        prefillers = [v for v in all_prefillers if v.output_budget > 1]
+        coalesce_enabled = self.config.coalescing_horizon_tokens > 0
+        qos_enabled = self.config.decode_rate_floor_tok_s > 0.0
+        if decoders and all_prefillers and (coalesce_enabled or qos_enabled):
             decode_graphs = [g for g in measured if g.decode_capacity > 0 and not g.prefill_capacity]
             k = len(decoders)
             q = len(prefillers)
             if decode_graphs:
-                def best_decode_rate(n_streams: int) -> float:
-                    best = 0.0
+                def best_decode_stats(n_streams: int) -> tuple[float, float, float, int]:
+                    best_rate, best_ms, best_out, best_batch = 0.0, 0.0, 1.0, 1
                     for graph in decode_graphs:
                         served = min(n_streams, graph.decode_capacity)
                         mean_out = sum(
                             min(v.output_budget, expected_output(v.acceptance, graph.width))
                             for v in decoders
                         ) / k
-                        best = max(best, served * mean_out / graph.duration_ms)
-                    return best
+                        rate = served * mean_out / graph.duration_ms
+                        if rate > best_rate:
+                            best_rate, best_ms, best_out, best_batch = (
+                                rate, graph.duration_ms, mean_out, graph.decode_capacity,
+                            )
+                    return best_rate, best_ms, best_out, best_batch
 
-                base_rate = best_decode_rate(k)
+                base_rate, t_opt, o_bar, b_opt = best_decode_stats(k)
                 best_surplus_per_horizon = 0.0
-                if base_rate > 0:
+                if coalesce_enabled and base_rate > 0 and q > 0:
                     for added in range(1, q + 1):
-                        next_rate = best_decode_rate(k + added)
+                        next_rate = best_decode_stats(k + added)[0]
                         if next_rate > base_rate:
                             multiplier = ((k + added) / added) * (1.0 - base_rate / next_rate)
                             best_surplus_per_horizon = max(
@@ -333,18 +406,116 @@ class UtilityScheduler:
                                 )
                             else:
                                 raw_coalesce_token[view.name] = unlock_value / initial_prefill
+                if qos_enabled and base_rate > 0 and t_opt > 0:
+                    eff_share = min(1.0, b_opt / k)
+                    t_step = t_opt / eff_share
+                    r_solo = o_bar / t_step
+                    r_floor = min(self.config.decode_rate_floor_tok_s / 1000.0, 0.72 * r_solo)
+                    if isfinite(r_floor) and r_floor > 0.0:
+                        b_guard = min(max(2.5 * t_step, o_bar / r_floor), 4.5 * t_step)
+                        rates_i = [
+                            self.prices[v.name].tokens.rate_per_ms()
+                            for v in decoders
+                            if self.prices[v.name].tokens is not None
+                            and (not mask_unknown_prices or v.name in self._token_normalizers)
+                        ]
+                        if isfinite(b_guard) and b_guard > 0.0 and rates_i:
+                            rates_sorted = sorted(rates_i)
+                            x_ref = rates_sorted[len(rates_sorted) // 4]
+                            h = x_ref / r_floor
+                            if h > 1.0:
+                                phi_rate = 1.0 / (1.0 + 3.0 * (h - 1.0) ** 2)
+                            else:
+                                phi_rate = 1.0
+                            max_age = max(
+                                (self.ages[v.name][0] for v in decoders if v.name in self.ages),
+                                default=0.0,
+                            )
+                            u_max = max_age / b_guard
+                            phi_cohort = 1.0 if u_max > 0.8 else max(min(phi_rate, 1.0), 1e-12)
+                            self._active_decoders = {v.name for v in decoders}
+                            self._decode_phi_log = log(phi_cohort)
+                            self._last_qos_state = (r_floor, b_guard, phi_cohort)
+                            headroom = max(0.0, 1.0 - phi_cohort)
+                            floor_budget_ms = o_bar / r_floor
+                            if self.config.age_price > 0.0:
+                                self._guard_budget_ms = b_guard
+                                if headroom > 0.0 and isfinite(floor_budget_ms) and floor_budget_ms > 0.0:
+                                    self._floor_budget_ms = floor_budget_ms
+                                    for dec in decoders:
+                                        if dec.name not in self.ages:
+                                            continue
+                                        dec_prices = self.prices[dec.name]
+                                        tok_log = float("-inf")
+                                        if (dec_prices.tokens is not None
+                                                and (not mask_unknown_prices or dec.name in self._token_normalizers)
+                                                and isfinite(r_solo) and r_solo > 0.0):
+                                            tok_log = (
+                                                dec_prices.tokens.log_price
+                                                - log(dec_prices.tokens.maximum_rate)
+                                                + log(r_solo)
+                                            )
+                                        del_log = float("-inf")
+                                        if (dec_prices.deliveries is not None
+                                                and (not mask_unknown_prices or dec.name in self._delivery_normalizers)):
+                                            del_log = (
+                                                dec_prices.deliveries.log_price
+                                                - log(dec_prices.deliveries.maximum_rate)
+                                            )
+                                        sum_log = _log_add_exp(tok_log, del_log)
+                                        if isfinite(sum_log):
+                                            raw_relaxed_log[dec.name] = log(headroom) + sum_log
+                            pure_prefill_ms = [
+                                g.duration_ms
+                                for g in measured
+                                if g.prefill_capacity > 0 and not g.decode_capacity and g.duration_ms > 0
+                            ]
+                            t_prefill_max = max(pure_prefill_ms) if pure_prefill_ms else max(
+                                (g.duration_ms for g in measured if g.prefill_capacity > 0 and g.duration_ms > 0),
+                                default=0.0,
+                            )
+                            if headroom > 0.0 and t_prefill_max > 0.0:
+                                for view in all_prefillers:
+                                    rem_ms = self._coalesce_before_ms.get(view.name)
+                                    if rem_ms is None:
+                                        rem_ms = self._min_prefill_time_ms(view.remaining_prefill)
+                                    if isfinite(rem_ms) and rem_ms > 0.0:
+                                        wait_ms = max(0.0, now_ms - self._arrival_ms.get(view.name, now_ms))
+                                        age_ratio = min(wait_ms / (4.0 * t_prefill_max), 1e6)
+                                        age_sq = age_ratio * age_ratio
+                                        priority = (1.0 + age_sq) / (1.0 + rem_ms / t_prefill_max + age_sq)
+                                        srpt_per_ms = (
+                                            view.weight
+                                            * self.value.decode_value
+                                            * 8.0
+                                            * headroom
+                                            * priority
+                                            / t_prefill_max
+                                        )
+                                        if isfinite(srpt_per_ms) and srpt_per_ms > 0.0:
+                                            raw_coalesce_time[view.name] = (
+                                                raw_coalesce_time.get(view.name, 0.0) + srpt_per_ms
+                                            )
+                                            self._coalesce_before_ms[view.name] = rem_ms
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
                              *(log(value) for value in raw_coalesce_token.values() if value > 0),
                              *(log(value) for value in raw_coalesce_time.values() if value > 0),
-                             *(price.log_price - log(price.maximum_rate)
-                                    for row in self.prices.values()
+                             *(val for val in raw_relaxed_log.values() if isfinite(val)),
+                             *(price.log_price
+                               + (self._decode_phi_log if name in self._active_decoders else 0.0)
+                               - log(price.maximum_rate)
+                                    for name, row in self.prices.items()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
         unit = exp(-self.log_scale)
         if raw_coalesce_token:
             self._coalesce_token = {name: unit * value for name, value in raw_coalesce_token.items()}
         if raw_coalesce_time:
             self._coalesce_per_ms = {name: unit * value for name, value in raw_coalesce_time.items()}
+        if raw_relaxed_log:
+            self._relaxed_fairness_per_ms = {
+                name: exp(val - self.log_scale) for name, val in raw_relaxed_log.items()
+            }
 
     def lane_value(self, lane: Lane) -> float:
         prices = self.prices[lane.name]
@@ -362,7 +533,8 @@ class UtilityScheduler:
             elif lane.name in self._coalesce_token:
                 work += self._coalesce_token[lane.name] * lane.prefill
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
-            work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
+            phi_shift = self._decode_phi_log if lane.name in self._active_decoders else 0.0
+            work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale - phi_shift)
         return work
 
     def score(self, action: Action, *, preceding_ms: float = 0.0) -> float:
@@ -374,6 +546,20 @@ class UtilityScheduler:
         reward = sum(self.action_lane_value(lane, graph, preceding_ms=preceding_ms) for lane in action.lanes)
         reward -= (exp(-self.log_scale) * self.config.age_price * duration * duration / 2
                    * sum(w for _, _, w in self.ages.values()))
+        if self._guard_budget_ms > 0.0 and self.config.age_price > 0.0:
+            overshoot = sum(
+                weight * cubic_overshoot_integral(age, age + duration, self._guard_budget_ms)
+                for age, _, weight in self.ages.values()
+            )
+            reward -= exp(-self.log_scale) * self.config.age_price * overshoot
+        if self._floor_budget_ms > 0.0 and self._relaxed_fairness_per_ms:
+            clawback = sum(
+                2.0 * self._relaxed_fairness_per_ms[name]
+                * linear_overshoot_ms(age, age + duration, self._floor_budget_ms)
+                for name, (age, _, _) in self.ages.items()
+                if name in self._relaxed_fairness_per_ms
+            )
+            reward -= clawback
         return reward / duration
 
     def action_lane_value(self, lane: Lane, graph: Graph, *, preceding_ms: float = 0.0) -> float:
@@ -383,11 +569,25 @@ class UtilityScheduler:
         prices = self.prices[lane.name]
         if prices.deliveries is not None and lane.expected_output > 0 and service > 0 and (
                 not self._mask_unknown_prices or lane.name in self._delivery_normalizers):
-            reward += prices.deliveries.value(service, self.log_scale)
+            phi_shift = self._decode_phi_log if lane.name in self._active_decoders else 0.0
+            reward += prices.deliveries.value(service, self.log_scale - phi_shift)
         if lane.name in self.ages and lane.expected_output > 0:
             age, excluded_wait, weight = self.ages[lane.name]
+            overshoot_refund = (
+                cubic_overshoot_integral(age + preceding_ms, age + horizon, self._guard_budget_ms)
+                if self._guard_budget_ms > 0.0 and service > 0.0
+                else 0.0
+            )
             reward += exp(-self.log_scale) * self.config.age_price * weight * (
-                excluded_wait * (age + horizon) + service * (age + (horizon + preceding_ms) / 2))
+                excluded_wait * (age + horizon)
+                + service * (age + (horizon + preceding_ms) / 2)
+                + overshoot_refund
+            )
+            if self._floor_budget_ms > 0.0 and service > 0.0 and lane.name in self._relaxed_fairness_per_ms:
+                reward += (
+                    2.0 * self._relaxed_fairness_per_ms[lane.name]
+                    * linear_overshoot_ms(age + preceding_ms, age + horizon, self._floor_budget_ms)
+                )
         return reward
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:

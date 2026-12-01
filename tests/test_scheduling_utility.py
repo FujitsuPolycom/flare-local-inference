@@ -718,3 +718,305 @@ def test_coalescing_coarse_dp_downward_quantization_prevents_phantom_slicing():
             assert math.isclose(sched._min_prefill_time_ms(1), 10.0, rel_tol=1e-12)
             assert math.isclose(sched._min_prefill_time_ms(5), 10.5, rel_tol=1e-12)
             assert math.isclose(sched._min_prefill_time_ms(100), 100.0, rel_tol=1e-12)
+
+
+def test_cohort_shadow_qos_validation_and_pure_decode_bit_identity():
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            UtilityConfig(16, 4, 100, 0.1, "service", 64.0, bad)
+    assert UtilityConfig.balanced().decode_rate_floor_tok_s == 20.0
+    assert UtilityConfig.throughput().decode_rate_floor_tok_s == 0.0
+
+    # 200 stationary pure-decode steps (prefillers == 0): balanced QoS is bit-for-bit identical to floor=0.
+    requests = [
+        Request(f"d{i}", 0, 5000, max_new_tokens=5000, weight=1.0 + 0.25 * (i % 3),
+                acceptance=(0.7, 0.5, 0.3, 0.2, 0.1, 0.0, 0.0))
+        for i in range(6)
+    ]
+    g = catalog()
+    r_qos = run(requests, g, Value(64), scheduler=UtilityScheduler(Value(64), UtilityConfig.balanced()), horizon_ms=4000)
+    r_base = run(requests, g, Value(64), scheduler=UtilityScheduler(Value(64), UtilityConfig.balanced(0.0)), horizon_ms=4000)
+    assert len(r_qos.trace) >= 100
+    assert r_qos.trace == r_base.trace
+    assert r_qos.summary == r_base.summary
+
+
+def test_cohort_shadow_qos_self_calibration_overshoot_and_anti_starvation():
+    from scripts.scheduling_sim.utility import cubic_overshoot_integral
+    from scripts.scheduling_sim.model import Action, Lane
+
+    # 1. SM120 vs 4x GB10 self-calibration.
+    sm120_graphs = (
+        Graph("prefill-512", 29.0, prefill_capacity=512),
+        Graph("prefill-16384", 228.0, prefill_capacity=16384),
+        Graph("spec-b16-w4", 15.6, decode_capacity=16, width=4),
+    )
+    # Survival [0.80, 0.52, 0.30] => conditional [0.80, 0.52/0.80, 0.30/0.52] => E[out]=2.62.
+    acc_sm120 = (0.80, 0.52 / 0.80, 0.30 / 0.52)
+    sched_sm = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    views_sm = [*(View(f"d{i}", 0, 200, acc_sm120) for i in range(16)), View("p0", 512, 200, acc_sm120)]
+    sched_sm.prepare(views_sm, sm120_graphs)
+    r_floor, b_guard, _ = sched_sm._last_qos_state
+    assert math.isclose(r_floor, 0.020, rel_tol=1e-9)
+    assert math.isclose(b_guard, 70.2, rel_tol=1e-6)
+
+    gb10_graphs = (
+        Graph("prefill-512", 98.0, prefill_capacity=512),
+        Graph("prefill-16384", 1302.0, prefill_capacity=16384),
+        Graph("spec-b12-w4", 108.0, decode_capacity=12, width=4),
+    )
+    # Survival [0.75, 0.50, 0.25] => E[out]=2.50.
+    acc_gb10 = (0.75, 0.50 / 0.75, 0.25 / 0.50)
+    sched_gb = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    views_gb = [*(View(f"d{i}", 0, 200, acc_gb10) for i in range(12)), View("p0", 512, 200, acc_gb10)]
+    sched_gb.prepare(views_gb, gb10_graphs)
+    r_floor_gb, b_guard_gb, _ = sched_gb._last_qos_state
+    assert math.isclose(r_floor_gb, 0.72 * (2.50 / 108.0), rel_tol=1e-6)
+    assert math.isclose(b_guard_gb, 270.0, rel_tol=1e-6)
+
+    # 2. Cubic overshoot guard sign, overflow safety, & cancellation.
+    assert cubic_overshoot_integral(0.0, 70.2, 70.2) == 0.0
+    assert cubic_overshoot_integral(0.0, 1e80, 1.0) == 0.0
+    assert math.isclose(cubic_overshoot_integral(0.0, 140.4, 70.2), 0.6 * 70.2 * 70.2 / 4.0, rel_tol=1e-12)
+    # Served decode action cancels cubic overshoot, excluded prefill pays it.
+    sched_sm.prepare(views_sm, sm120_graphs, now_ms=100.0)
+    prefill_act = Action(sm120_graphs[1], (Lane("p0", 512, 1, 1.0, 1.0),))
+    s_guarded = sched_sm.score(prefill_act)
+    sched_sm._guard_budget_ms = 0.0
+    s_linear = sched_sm.score(prefill_act)
+    assert s_guarded < s_linear
+
+    # 3. Bounded headroom-gated aged SRPT orders short ahead of heavy when fresh (~4.44x ratio),
+    #    breaks starvation past exact crossover t_cross = 4 * 228 * sqrt(912 / 29 - 1) = 5,032 ms,
+    #    stays strictly bounded even at extreme wait, and vanishes when u_max > 0.8.
+    from scripts.scheduling_sim.utility import ServicePrice
+    sched_srpt = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    decs_sat = [View(f"d{i}", 0, 200, acc_sm120, last_service_ms=0.0) for i in range(16)]
+    views_fresh = [
+        *decs_sat,
+        View("heavy", 65536, 128, acc_sm120, last_service_ms=0.0),
+        View("short", 450, 128, acc_sm120, last_service_ms=0.0),
+    ]
+    sched_srpt.prepare(views_fresh, sm120_graphs, now_ms=0.0)
+    for i in range(16):
+        sched_srpt.prices[f"d{i}"].tokens = ServicePrice(16.0, 0.10, 0.0)
+    sched_srpt.prepare(views_fresh, sm120_graphs, now_ms=0.0)
+    assert sched_srpt._coalesce_per_ms["short"] > sched_srpt._coalesce_per_ms["heavy"] * 4.0
+    # Advance to t = 6000ms (> 5,032ms crossover) with fresh short arriving at t = 6000ms while heavy arrived at t = 0ms.
+    views_aged = [
+        *(View(f"d{i}", 0, 200, acc_sm120, last_service_ms=6000.0) for i in range(16)),
+        View("heavy", 65536, 128, acc_sm120, last_service_ms=0.0),
+        View("short_new", 450, 128, acc_sm120, last_service_ms=6000.0),
+    ]
+    sched_srpt.prepare(views_aged, sm120_graphs, now_ms=6000.0)
+    assert sched_srpt._coalesce_per_ms["heavy"] > sched_srpt._coalesce_per_ms["short_new"]
+    # Even at extreme wait (1e9 ms), SRPT credit stays strictly below 8 * decode_value / T_prefill_max.
+    views_extreme = [
+        *(View(f"d{i}", 0, 200, acc_sm120, last_service_ms=1e9) for i in range(16)),
+        View("heavy", 65536, 128, acc_sm120, last_service_ms=0.0),
+    ]
+    sched_srpt.prepare(views_extreme, sm120_graphs, now_ms=1e9)
+    unscaled_heavy = sched_srpt._coalesce_per_ms["heavy"] * math.exp(sched_srpt.log_scale)
+    assert unscaled_heavy <= (64.0 * 8.0 / 228.0) * (1.0 + 1e-9)
+
+
+def test_cohort_shadow_qos_p25_age_escape_large_cohort_mixed_tmax_and_cli():
+    from scripts.scheduling_sim.utility import ServicePrice
+    from scripts.scheduling_sim.__main__ import main as sim_main
+
+    # 1. Python p25 vs min: 1/8 dipped stays attenuated (< 1.0); 3/8 dipped restores 1.0.
+    graphs = (
+        Graph("prefill-512", 30.0, prefill_capacity=512),
+        Graph("decode-b8-w1", 14.0, decode_capacity=8, width=1),
+    )
+    sched = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    decs = [View(f"d{i}", 0, 200, (), last_service_ms=0.0) for i in range(8)]
+    views = [*decs, View("p0", 512, 200, (), last_service_ms=0.0)]
+    sched.prepare(views, graphs, now_ms=0.0)
+    for i in range(8):
+        rate = 0.012 if i == 7 else 0.090
+        sched.prices[f"d{i}"].tokens = ServicePrice(16.0, rate, 0.0)
+    sched.prepare(views, graphs, now_ms=0.0)
+    _, b_guard, phi_one_dip = sched._last_qos_state
+    assert phi_one_dip < 1.0, f"1/8 dipped lane must stay attenuated by p25: {phi_one_dip}"
+
+    for i in range(8):
+        rate = 0.012 if i >= 5 else 0.090
+        sched.prices[f"d{i}"].tokens = ServicePrice(16.0, rate, 0.0)
+    sched.prepare(views, graphs, now_ms=0.0)
+    _, _, phi_three_dip = sched._last_qos_state
+    assert math.isclose(phi_three_dip, 1.0, rel_tol=1e-12)
+
+    # 2. u_max > 0.8 age-escape valve: 0.75 * b_guard stays attenuated (< 1.0) with active SRPT;
+    #    0.85 * b_guard restores phi_cohort == 1.0 and zeroes SRPT.
+    for i in range(8):
+        sched.prices[f"d{i}"].tokens = ServicePrice(16.0, 0.090, 0.0)
+    now_ms = 500.0
+    views_below = [
+        View("d0", 0, 200, (), last_service_ms=now_ms - 0.75 * b_guard),
+        *(View(f"d{i}", 0, 200, (), last_service_ms=now_ms) for i in range(1, 8)),
+        View("p0", 512, 200, (), last_service_ms=now_ms),
+    ]
+    sched.prepare(views_below, graphs, now_ms=now_ms)
+    assert sched._last_qos_state[2] < 1.0
+    assert sched._coalesce_per_ms.get("p0", 0.0) > 0.0
+
+    views_above = [
+        View("d0", 0, 200, (), last_service_ms=now_ms - 0.85 * b_guard),
+        *(View(f"d{i}", 0, 200, (), last_service_ms=now_ms) for i in range(1, 8)),
+        View("p0", 512, 200, (), last_service_ms=now_ms),
+    ]
+    sched.prepare(views_above, graphs, now_ms=now_ms)
+    assert math.isclose(sched._last_qos_state[2], 1.0, rel_tol=1e-12)
+    assert sched._coalesce_per_ms.get("p0", 0.0) == 0.0
+
+    # 3. Large cohort (40 active decoders > 32) p25 indexing boundary.
+    big_graphs = (
+        Graph("prefill-512", 30.0, prefill_capacity=512),
+        Graph("decode-b40-w1", 52.0, decode_capacity=40, width=1),
+    )
+    sched_big = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    big_views = [*(View(f"d{i}", 0, 200, (), last_service_ms=0.0) for i in range(40)), View("p0", 512, 200, (), last_service_ms=0.0)]
+    sched_big.prepare(big_views, big_graphs, now_ms=0.0)
+    for i in range(40):
+        rate = 0.010 if i < 10 else 0.090
+        sched_big.prices[f"d{i}"].tokens = ServicePrice(16.0, rate, 0.0)
+    sched_big.prepare(big_views, big_graphs, now_ms=0.0)
+    assert sched_big._last_qos_state[2] < 1.0
+    sched_big.prices["d10"].tokens = ServicePrice(16.0, 0.010, 0.0)
+    sched_big.prepare(big_views, big_graphs, now_ms=0.0)
+    assert math.isclose(sched_big._last_qos_state[2], 1.0, rel_tol=1e-12)
+
+    # 4. Mixed-catalog t_prefill_max uses pure prefill graphs (66.0 ms) before mixed graphs (95.8 ms),
+    #    matching Rust ResolvedPrefillCatalog::max_prefill_ms(), and falls back to mixed when pure absent.
+    mixed_cat = catalog(mixed=True)
+    sched_m = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    sat_decs = [View(f"d{i}", 0, 200, (1.0,) * 7, last_service_ms=1000.0) for i in range(16)]
+    p_view = View("p0", 4096, 128, (), last_service_ms=0.0)
+    sched_m.prepare([*sat_decs, p_view], mixed_cat, now_ms=1000.0)
+    for i in range(16):
+        sched_m.prices[f"d{i}"].tokens = ServicePrice(16.0, 0.20, 0.0)
+    sched_m.prepare([*sat_decs, p_view], mixed_cat, now_ms=1000.0)
+    phi_m = sched_m._last_qos_state[2]
+    t_pure = 66.0
+    ar = 1000.0 / (4.0 * t_pure)
+    a2 = ar * ar
+    expected_srpt = 64.0 * 8.0 * (1.0 - phi_m) * ((1.0 + a2) / (1.0 + (66.0 / t_pure) + a2)) / t_pure
+    actual_srpt = sched_m._coalesce_per_ms["p0"] * math.exp(sched_m.log_scale)
+    assert math.isclose(actual_srpt, expected_srpt, rel_tol=1e-9), (
+        f"mixed catalog must use pure t_prefill_max=66.0ms (expected {expected_srpt}, got {actual_srpt})"
+    )
+    # Fallback when no pure prefill graphs exist: uses mixed prefill duration (95.8 ms).
+    mixed_only = tuple(g for g in mixed_cat if not (g.prefill_capacity > 0 and g.decode_capacity == 0))
+    sched_mo = UtilityScheduler(Value(64), UtilityConfig.balanced())
+    sched_mo.prepare([*sat_decs, p_view], mixed_only, now_ms=1000.0)
+    for i in range(16):
+        sched_mo.prices[f"d{i}"].tokens = ServicePrice(16.0, 0.20, 0.0)
+    sched_mo.prepare([*sat_decs, p_view], mixed_only, now_ms=1000.0)
+    assert sched_mo._coalesce_per_ms.get("p0", 0.0) > 0.0
+
+    # 5. CLI rejects --policy value --decode-rate-floor.
+    import sys
+    old_argv = sys.argv
+    try:
+        sys.argv = ["scheduling_sim", "--decode-values", "64", "--policy", "value", "--decode-rate-floor", "20"]
+        with pytest.raises(SystemExit) as excinfo:
+            sim_main()
+        assert excinfo.value.code == 2
+    finally:
+        sys.argv = old_argv
+
+
+def test_cohort_shadow_qos_floor_budget_clawback_blocks_wlb_overshoot_and_chaining():
+    from scripts.scheduling_sim.utility import linear_overshoot_ms
+
+    # 1. linear_overshoot_ms edge cases and interval additivity.
+    assert linear_overshoot_ms(0.0, 200.0, 200.0) == 0.0
+    assert linear_overshoot_ms(100.0, 100.0, 50.0) == 0.0
+    assert linear_overshoot_ms(0.0, 100.0, 0.0) == 0.0
+    assert linear_overshoot_ms(float("nan"), 100.0, 50.0) == 0.0
+    assert math.isclose(linear_overshoot_ms(0.0, 350.0, 200.0), 150.0, rel_tol=1e-12)
+    assert math.isclose(
+        linear_overshoot_ms(100.0, 250.0, 200.0) + linear_overshoot_ms(250.0, 420.0, 200.0),
+        linear_overshoot_ms(100.0, 420.0, 200.0),
+        rel_tol=1e-12,
+    )
+
+    # 2. Above-floor GB10-like WLB regime: 6 healthy decoders (~43 tok/s, T_floor ~ 239ms)
+    #    facing a 4.5K burst prefill (720ms) vs decode (110ms) and back-to-back chaining.
+    cat_720 = (
+        Graph("prefill-4500", 720.0, prefill_capacity=4500),
+        Graph("prefill-16384", 1700.0, prefill_capacity=16384),
+        Graph("decode-b8-w8", 110.0, decode_capacity=8, width=8),
+    )
+    acc = (0.90, 0.88, 0.85, 0.80, 0.75, 0.70, 0.65)
+    from scripts.scheduling_sim.model import expected_output
+    e_out = expected_output(acc, 8)
+
+    def warm_and_eval(cat, floor_tok_s, wait_ms, age_ms):
+        sc = UtilityScheduler(Value(64.0), UtilityConfig.balanced(decode_rate_floor_tok_s=floor_tok_s))
+        now = 2000.0
+        warm = [View(f"bg{i}", 0, 160, acc, 1.0, now - 110.0) for i in range(6)]
+        for _ in range(25):
+            act = sc.choose(warm, cat, now)
+            sc.observe(
+                act.graph.duration_ms,
+                [{"request": l.name, "prefill": l.prefill, "emitted": l.expected_output} for l in act.lanes],
+            )
+            now += act.graph.duration_ms
+            warm = [View(f"bg{i}", 0, 160, acc, 1.0, now) for i in range(6)]
+        p_arr = now
+        mix = [View(f"bg{i}", 0, 160, acc, 1.0, now) for i in range(6)] + [View("long0", 4500, 48, acc, 1.0, p_arr)]
+        sc.prepare(mix, cat, now)
+        for _ in range(int(wait_ms // 110.0)):
+            sc.observe(110.0, [{"request": f"bg{i}", "prefill": 0, "emitted": e_out} for i in range(6)])
+            now += 110.0
+        eval_views = [View(f"bg{i}", 0, 160, acc, 1.0, now - age_ms) for i in range(6)] + [
+            View("long0", 4500, 48, acc, 1.0, p_arr)
+        ]
+        act = sc.choose(eval_views, cat, now)
+        return sc, act
+
+    # At wait=1600ms, the 720ms burst prefill (~3x T_floor) is blocked in favor of decode
+    # while relaxed_fairness_per_ms is positive and floor_budget_ms matches o_bar / r_floor.
+    sc_qos, act_qos = warm_and_eval(cat_720, 20.0, wait_ms=1600.0, age_ms=0.0)
+    assert sc_qos._last_qos_state is not None
+    r_floor, _, phi = sc_qos._last_qos_state
+    assert phi < 0.5
+    assert math.isclose(sc_qos._floor_budget_ms, e_out / r_floor, rel_tol=1e-6)
+    assert all(sc_qos._relaxed_fairness_per_ms.get(f"bg{i}", 0.0) > 0.0 for i in range(6))
+    assert act_qos.graph.name == "decode-b8-w8", (
+        f"720ms burst prefill must not preempt healthy decoders past T_floor: chose {act_qos.graph.name}"
+    )
+
+    # Multi-bucket catalog: after 1 prefill (age=210ms), a 2nd 230ms chunk pushing age to 440ms (> T_floor)
+    # is blocked in favor of decode, whereas at age=0 a chunk fitting inside T_floor is still allowed.
+    cat_multi = (
+        Graph("prefill-1024", 150.0, prefill_capacity=1024),
+        Graph("prefill-2048", 230.0, prefill_capacity=2048),
+        Graph("prefill-4096", 480.0, prefill_capacity=4096),
+        Graph("prefill-6144", 720.0, prefill_capacity=6144),
+        Graph("prefill-16384", 1700.0, prefill_capacity=16384),
+        Graph("decode-b8-w8", 110.0, decode_capacity=8, width=8),
+    )
+    _, act_fit = warm_and_eval(cat_multi, 20.0, wait_ms=1500.0, age_ms=0.0)
+    assert act_fit.graph.name == "prefill-2048", (
+        f"chunk within T_floor (230ms <= 238ms) should remain eligible at age=0: chose {act_fit.graph.name}"
+    )
+    _, act_chain = warm_and_eval(cat_multi, 20.0, wait_ms=1500.0, age_ms=210.0)
+    assert act_chain.graph.name == "decode-b8-w8", (
+        f"back-to-back 2nd chunk chaining past T_floor must yield to decode: chose {act_chain.graph.name}"
+    )
+
+    # 3. Below-floor starved cohort (WLA regime): phi_cohort == 1.0 -> zero clawback state.
+    sc_starved = UtilityScheduler(Value(64.0), UtilityConfig.balanced(decode_rate_floor_tok_s=20.0))
+    starved_views = [View(f"bg{i}", 0, 160, acc, 1.0, 2000.0) for i in range(6)] + [
+        View("heavy", 24800, 48, acc, 1.0, 2000.0)
+    ]
+    sc_starved.prepare(starved_views, cat_multi, 2000.0)
+    for _ in range(10):
+        sc_starved.observe(500.0, [])
+    sc_starved.prepare(starved_views, cat_multi, 7000.0)
+    assert sc_starved._last_qos_state is not None
+    assert math.isclose(sc_starved._last_qos_state[2], 1.0, rel_tol=1e-12)
+    assert not sc_starved._relaxed_fairness_per_ms

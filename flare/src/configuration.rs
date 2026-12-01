@@ -31,6 +31,7 @@ pub struct Server {
     pub api_key: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub scheduler_decode_rate_floor_tok_s: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -81,6 +82,10 @@ impl Configuration {
         if configuration.server.scheduler_checkpoint_extra_work_fraction.is_some_and(|value|
             !value.is_finite() || !(0.0..=1.0).contains(&value)) {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
+        }
+        if configuration.server.scheduler_decode_rate_floor_tok_s.is_some_and(|value|
+            !value.is_finite() || value < 0.0) {
+            return Err("server.scheduler_decode_rate_floor_tok_s must be finite and nonnegative".into());
         }
         size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
         size(

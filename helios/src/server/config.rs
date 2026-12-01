@@ -311,6 +311,7 @@ impl Bootstrap {
         for (name, coefficient) in [
             ("scheduler_terminal_value", &mut scheduling_policy.terminal_value),
             ("scheduler_terminal_age_price", &mut scheduling_policy.terminal_age_price),
+            ("scheduler_decode_rate_floor_tok_s", &mut scheduling_policy.decode_rate_floor_tok_s),
         ] {
             if let Some(value) = object.get(name) {
                 *coefficient = value.as_f64()
@@ -730,6 +731,21 @@ mod tests {
             assert_eq!(defaults.server.scheduling_policy.terminal_value, 256.0);
             assert_eq!(defaults.server.scheduling_policy.terminal_age_price, 1.0);
             assert_eq!(defaults.server.scheduling_policy.checkpoint_extra_work_fraction, 0.05);
+            assert_eq!(
+                defaults.server.scheduling_policy.decode_rate_floor_tok_s,
+                if preference == "balanced" { 20.0 } else { 0.0 }
+            );
+            for floor in [0.0, 15.5, 30.0] {
+                let mut overrides = configured.clone();
+                overrides["scheduler_decode_rate_floor_tok_s"] = floor.into();
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(loaded.server.scheduling_policy.decode_rate_floor_tok_s, floor);
+            }
+            for invalid in [json!(-1), json!("NaN"), json!(null)] {
+                let mut overrides = configured.clone();
+                overrides["scheduler_decode_rate_floor_tok_s"] = invalid;
+                assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_decode_rate_floor_tok_s"));
+            }
             for fraction in [0.0, 0.05, 1.0] {
                 let mut overrides = configured.clone();
                 overrides["scheduler_checkpoint_extra_work_fraction"] = fraction.into();

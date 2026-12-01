@@ -29,6 +29,7 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub scheduler_decode_rate_floor_tok_s: Option<f64>,
     pub prefix_cache: PrefixCacheOffload,
     pub model_concurrency: std::collections::HashMap<String, usize>,
 }
@@ -69,6 +70,21 @@ mod tests {
             let configuration = Configuration::parse(&text).unwrap();
             let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
             assert_eq!(settings.scheduler_checkpoint_extra_work_fraction, fraction);
+        }
+    }
+    #[test]
+    fn decode_rate_floor_reaches_application_settings_and_rejects_invalid() {
+        for floor in [None, Some(0.0), Some(20.0), Some(35.5)] {
+            let text = floor
+                .map(|value| format!("[server]\nscheduler_decode_rate_floor_tok_s={value}"))
+                .unwrap_or_default();
+            let configuration = Configuration::parse(&text).unwrap();
+            let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.scheduler_decode_rate_floor_tok_s, floor);
+        }
+        for invalid in ["-1", "-0.01", "nan", "inf", "'20'", "true"] {
+            let text = format!("[server]\nscheduler_decode_rate_floor_tok_s={invalid}");
+            assert!(Configuration::parse(&text).is_err(), "expected invalid floor {invalid}");
         }
     }
 
@@ -207,6 +223,7 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            scheduler_decode_rate_floor_tok_s: configuration.server.scheduler_decode_rate_floor_tok_s,
             prefix_cache,
             model_concurrency,
         })

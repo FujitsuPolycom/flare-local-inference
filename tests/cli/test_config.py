@@ -231,3 +231,17 @@ def test_checkpoint_extra_work_fraction_configuration(tmp_path, value):
 def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, value):
     with pytest.raises(UsageError, match="scheduler_checkpoint_extra_work_fraction"):
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
+
+
+@pytest.mark.parametrize("value", [0, 15.5, 20, 40.0])
+def test_decode_rate_floor_configuration(tmp_path, value):
+    key = "server.scheduler_decode_rate_floor_tok_s"
+    configuration = load(tmp_path, f"[server]\nscheduler_decode_rate_floor_tok_s = {value}\n")
+    assert configuration.get(key) == Setting(value, "[server]")
+    assert configuration.get(key, 0) == Setting(0, "flag")
+
+
+@pytest.mark.parametrize("value", ["-0.01", "-20", "nan", "inf", "true", '"20"'])
+def test_decode_rate_floor_rejects_invalid_configuration(tmp_path, value):
+    with pytest.raises(UsageError, match="scheduler_decode_rate_floor_tok_s"):
+        load(tmp_path, f"[server]\nscheduler_decode_rate_floor_tok_s = {value}\n")

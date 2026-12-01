@@ -708,6 +708,17 @@ decode. Extra work includes snapshot copies and additional prefill caused by
 splitting chunks. Snapshot storage remains globally shared and reclaimable for
 mandatory execution. This option requires no core re-export.
 
+`--scheduler-decode-rate-floor TOK_S` sets the target per-stream decode-rate
+floor (tokens/s) used for mixed decode and prefill scheduling. The default is
+`20` under `--scheduler-policy balanced` and `0` under
+`--scheduler-policy throughput`; values must be finite and nonnegative, and `0`
+disables cohort rate-floor attenuation, the cubic overshoot guard, and aged
+shortest-remaining-prefill ordering. It overrides
+`[server] scheduler_decode_rate_floor_tok_s`. The effective floor is bounded by
+`0.72` times the loaded core's measured per-stream solo decode rate so slower
+hardware retains headroom for prefill without hardcoded GPU constants. This
+option requires no core re-export.
+
 `flare run CORE` loads an exported file and reads host defaults from
 `~/.config/flare/config.toml` using its Rust configuration reader. `--config PATH`
 selects another file. Explicit flags override configuration values. `CORE` accepts a
@@ -1333,7 +1344,7 @@ An absent default file supplies no overrides; an explicitly selected missing
 file or an invalid runtime setting is an error. Help does not read the file.
 
 Native `flare run` applies `[server] host`, `port`, `api_key`, `thinking_token_budget`,
-and `scheduler_checkpoint_extra_work_fraction`,
+`scheduler_checkpoint_extra_work_fraction`, and `scheduler_decode_rate_floor_tok_s`,
 `[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
 use `[paths] core_cache`. Flags override these defaults, including explicit
@@ -1364,6 +1375,7 @@ port = 8000
 api_key = ""                      # Empty: no authentication.
 # thinking_token_budget = 1536    # Optional default reasoning-token cap.
 # scheduler_checkpoint_extra_work_fraction = 0.05  # Fraction of productive work for extra captures.
+# scheduler_decode_rate_floor_tok_s = 20.0         # Target per-stream decode-rate floor (tok/s) under mixed load; 0 disables.
 
 [defaults]
 model = "qwen3.8-flash"

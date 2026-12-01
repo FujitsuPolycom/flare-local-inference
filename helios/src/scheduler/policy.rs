@@ -24,6 +24,7 @@ pub struct PolicyConfig {
     pub adaptive_verification_alpha: f64,
     pub checkpoint_extra_work_fraction: f64,
     pub coalescing_horizon_tokens: f64,
+    pub decode_rate_floor_tok_s: f64,
 }
 
 impl Default for PolicyConfig {
@@ -40,6 +41,7 @@ impl Default for PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             adaptive_verification_alpha: 1.0,
             coalescing_horizon_tokens: 64.0,
+            decode_rate_floor_tok_s: 20.0,
         }
     }
 }
@@ -48,7 +50,12 @@ impl PolicyConfig {
     /// Prefer token throughput with token-service fairness, without pricing
     /// the frequency of output bursts or their age separately.
     pub fn throughput() -> Self {
-        Self { delivery_fairness: 0.0, decode_age_price: 0.0, ..Self::default() }
+        Self {
+            delivery_fairness: 0.0,
+            decode_age_price: 0.0,
+            decode_rate_floor_tok_s: 0.0,
+            ..Self::default()
+        }
     }
 }
 
@@ -126,6 +133,37 @@ pub(super) struct ResolvedPrefillCatalog {
 }
 
 impl ResolvedPrefillCatalog {
+    fn max_prefill_ms(&self) -> f64 {
+        let mut max_ms = 0.0f64;
+        for entry in &self.pure[..self.pure_len] {
+            for pred in [entry.prefill, entry.terminal].into_iter().flatten() {
+                let aff = pred.full_chunk_affine();
+                let intercept_ms = aff.intercept_ns.max(0.0) / 1e6;
+                let ms = if intercept_ms > 0.0 {
+                    intercept_ms
+                } else {
+                    let slope_ms = aff.slope_per_pos_ns.max(0.0) / 1e6;
+                    if slope_ms > 0.0 {
+                        slope_ms * entry.capacity as f64
+                    } else {
+                        0.0
+                    }
+                };
+                if ms.is_finite() && ms > max_ms {
+                    max_ms = ms;
+                }
+            }
+        }
+        if max_ms == 0.0 {
+            for &(_, ms) in &self.mixed[..self.mixed_len] {
+                if ms.is_finite() && ms > max_ms {
+                    max_ms = ms;
+                }
+            }
+        }
+        max_ms
+    }
+
     /// Returns true if any relevant measured predictor in the catalog has a
     /// positive context-position slope, independent of any specific `ref_pos`.
     fn has_context_scaling(&self, requires_terminal: bool) -> bool {
@@ -147,6 +185,31 @@ impl ResolvedPrefillCatalog {
             }
         }
         false
+    }
+}
+
+/// Hardware-self-calibrating cohort QoS state active only under mixed
+/// decode + prefill load when `decode_rate_floor_tok_s > 0`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CohortQosState {
+    #[cfg(test)]
+    pub r_floor_tok_ms: f64,
+    pub r_solo_tok_ms: f64,
+    pub floor_budget_ms: f64,
+    pub guard_budget_ms: f64,
+    pub phi_cohort: f64,
+}
+
+#[inline]
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => {
+            let m = a.max(b);
+            m + ((a - m).exp() + (b - m).exp()).ln()
+        }
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => f64::NEG_INFINITY,
     }
 }
 
@@ -721,6 +784,7 @@ impl RequestScheduler {
                 policy.terminal_value,
                 policy.terminal_age_price,
                 policy.coalescing_horizon_tokens,
+                policy.decode_rate_floor_tok_s,
             ]
             .into_iter()
             .any(|v| !v.is_finite() || v < 0.0)
@@ -1125,6 +1189,31 @@ impl RequestScheduler {
         .unwrap_or(0.0)
     }
 
+    /// Returns the maximum measured pure-prefill chunk duration in milliseconds,
+    /// falling back to mixed prefill durations only when no pure prefill
+    /// predictor has a positive duration.
+    pub(super) fn max_prefill_ms(&self) -> f64 {
+        let active = {
+            let cache = self.coalescing_catalog.borrow();
+            if cache.active && cache.catalog_valid {
+                return cache.catalog.max_prefill_ms();
+            }
+            cache.active
+        };
+        if active {
+            let mut cache_guard = self.coalescing_catalog.borrow_mut();
+            let cache = &mut **cache_guard;
+            if !cache.catalog_valid {
+                self.populate_prefill_catalog(&mut cache.catalog);
+                cache.catalog_valid = true;
+            }
+            return cache.catalog.max_prefill_ms();
+        }
+        let mut catalog = ResolvedPrefillCatalog::default();
+        self.populate_prefill_catalog(&mut catalog);
+        catalog.max_prefill_ms()
+    }
+
     /// Unscaled coalescing continuation values (in log form) pricing the
     /// steady-state decode-batch efficiency gain (`K -> K + m`) unlocked over a
     /// bounded cohort-averaged output horizon when queued prefills join an
@@ -1143,28 +1232,49 @@ impl RequestScheduler {
     pub(super) fn coalescing_prefill_log_bonus(
         &self,
     ) -> ([f64; REQUEST_LANES], [f64; REQUEST_LANES]) {
-        let (token_bonus_log, time_bonus_log, _) = self.coalescing_prefill_terms();
+        let (token_bonus_log, time_bonus_log, _, _, _, _) = self.mixed_load_terms(
+            0,
+            &[None; REQUEST_LANES],
+            &[LaneValue::default(); REQUEST_LANES],
+            false,
+        );
         (token_bonus_log, time_bonus_log)
     }
 
-    fn coalescing_prefill_terms(
+    #[cfg(test)]
+    pub(super) fn cohort_qos_state(&self, window_ns: u64) -> Option<CohortQosState> {
+        let (_, _, _, qos) = self.lane_values_with_qos(window_ns);
+        qos
+    }
+
+    fn mixed_load_terms(
         &self,
+        window_ns: u64,
+        decoder_rates: &[Option<f64>; REQUEST_LANES],
+        values: &[LaneValue; REQUEST_LANES],
+        include_qos: bool,
     ) -> (
         [f64; REQUEST_LANES],
         [f64; REQUEST_LANES],
         [f64; REQUEST_LANES],
+        Option<CohortQosState>,
+        [usize; REQUEST_LANES],
+        usize,
     ) {
         let mut token_bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
         let mut time_bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
         let mut before_ms = [0.0f64; REQUEST_LANES];
-        if self.policy.coalescing_horizon_tokens <= 0.0 {
-            return (token_bonus_log, time_bonus_log, before_ms);
-        }
         let mut decoder_slots = [0usize; REQUEST_LANES];
+        let coalesce_enabled = self.policy.coalescing_horizon_tokens > 0.0;
+        let qos_enabled = include_qos && self.policy.decode_rate_floor_tok_s > 0.0;
+        if !coalesce_enabled && !qos_enabled {
+            return (token_bonus_log, time_bonus_log, before_ms, None, decoder_slots, 0);
+        }
         let mut decoder_rem = [0usize; REQUEST_LANES];
         let mut decoder_count = 0usize;
         let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
         let mut prefiller_count = 0usize;
+        let mut decode_bound_prefillers = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
                 .request
@@ -1194,13 +1304,16 @@ impl RequestScheduler {
                     .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
                     .saturating_sub(1);
                 if post_prefill > 0 {
+                    decode_bound_prefillers += 1;
+                }
+                if post_prefill > 0 || qos_enabled {
                     prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
                     prefiller_count += 1;
                 }
             }
         }
         if decoder_count == 0 || prefiller_count == 0 {
-            return (token_bonus_log, time_bonus_log, before_ms);
+            return (token_bonus_log, time_bonus_log, before_ms, None, decoder_slots, decoder_count);
         }
         let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
         let mut decoder_curves: Vec<Vec<f64>> = Vec::new();
@@ -1239,6 +1352,8 @@ impl RequestScheduler {
         };
         let mut decode_shapes = [(0usize, 0.0f64); REQUEST_LANES];
         let mut decode_shape_len = 0usize;
+        let mut spec_shapes: Vec<(usize, usize, f64)> = Vec::new();
+        let mut saw_packed = false;
         if self.speculative_widths.is_empty() {
             for &batch in self.costs.batches(GraphKind::Decode) {
                 if decode_shape_len < REQUEST_LANES
@@ -1248,18 +1363,34 @@ impl RequestScheduler {
                     decode_shape_len += 1;
                 }
             }
+        } else {
+            saw_packed = self.costs.packed_round_shapes().next().is_some();
+            if !saw_packed {
+                for &(batch, ref widths) in &self.speculative_catalog {
+                    for &width in widths {
+                        if let Some(ns) = self
+                            .costs
+                            .duration(GraphKind::Speculative, batch, width)
+                            .filter(|&n| n > 0)
+                        {
+                            spec_shapes.push((batch, width, ns as f64 / 1e6));
+                        }
+                    }
+                }
+            }
         }
-        let best_decode_rate = |n_streams: usize| -> f64 {
-            let mut best = 0.0f64;
+        let best_decode_stats = |n_streams: usize| -> (f64, f64, f64, usize) {
+            let mut best = (0.0f64, 0.0f64, 1.0f64, 1usize);
             if self.speculative_widths.is_empty() {
                 for &(batch, ms) in &decode_shapes[..decode_shape_len] {
-                    let served = n_streams.min(batch) as f64;
-                    best = best.max(served / ms);
+                    let served = n_streams.min(batch);
+                    let rate = served as f64 / ms;
+                    if rate > best.0 {
+                        best = (rate, ms, 1.0, batch);
+                    }
                 }
-            } else {
-                let mut saw_packed = false;
+            } else if saw_packed {
                 for shape in self.costs.packed_round_shapes() {
-                    saw_packed = true;
                     if shape.nanos == 0
                         || shape.batch > self.limits.request_slots
                         || !self.speculative_widths_for(shape.batch).contains(&shape.width)
@@ -1276,86 +1407,223 @@ impl RequestScheduler {
                     let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
                     let mean_out = mean_capped_output(eff_width);
                     let ms = shape.nanos as f64 / 1e6;
-                    best = best.max(served as f64 * mean_out / ms);
+                    let rate = served as f64 * mean_out / ms;
+                    if rate > best.0 {
+                        best = (rate, ms, mean_out, shape.batch);
+                    }
                 }
-                if !saw_packed {
-                    for &(batch, ref widths) in &self.speculative_catalog {
-                        for &width in widths {
-                            if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
-                                let served = n_streams.min(batch);
-                                let mean_out = mean_capped_output(width as f64);
-                                let ms = ns as f64 / 1e6;
-                                best = best.max(served as f64 * mean_out / ms);
-                            }
-                        }
+            } else {
+                for &(batch, width, ms) in &spec_shapes {
+                    let served = n_streams.min(batch);
+                    let mean_out = mean_capped_output(width as f64);
+                    let rate = served as f64 * mean_out / ms;
+                    if rate > best.0 {
+                        best = (rate, ms, mean_out, batch);
                     }
                 }
             }
             best
         };
-        let base_rate = best_decode_rate(decoder_count);
-        if base_rate <= 0.0 {
-            return (token_bonus_log, time_bonus_log, before_ms);
+        let (base_rate, t_opt, o_bar, b_opt) = best_decode_stats(decoder_count);
+        if base_rate <= 0.0 || !t_opt.is_finite() || t_opt <= 0.0 {
+            return (token_bonus_log, time_bonus_log, before_ms, None, decoder_slots, decoder_count);
         }
         let mut best_surplus_per_horizon = 0.0f64;
-        for added in 1..=prefiller_count {
-            let next_rate = best_decode_rate(decoder_count + added);
-            if next_rate > base_rate {
-                let total = (decoder_count + added) as f64;
-                let multiplier = (total / added as f64) * (1.0 - base_rate / next_rate);
-                // Value the unlocked batch-efficiency throughput surplus at intrinsic
-                // `output_token_value` so coalescing never amplifies low-rate fairness
-                // prices into starving active decoders during long prefills.
-                best_surplus_per_horizon =
-                    best_surplus_per_horizon.max(self.policy.output_token_value * multiplier);
+        if coalesce_enabled {
+            for added in 1..=decode_bound_prefillers {
+                let next_rate = best_decode_stats(decoder_count + added).0;
+                if next_rate > base_rate {
+                    let total = (decoder_count + added) as f64;
+                    let multiplier = (total / added as f64) * (1.0 - base_rate / next_rate);
+                    // Value the unlocked batch-efficiency throughput surplus at intrinsic
+                    // `output_token_value` so coalescing never amplifies low-rate fairness
+                    // prices into starving active decoders during long prefills.
+                    best_surplus_per_horizon =
+                        best_surplus_per_horizon.max(self.policy.output_token_value * multiplier);
+                }
             }
         }
-        if best_surplus_per_horizon <= 0.0 {
-            return (token_bonus_log, time_bonus_log, before_ms);
-        }
-        for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
-            let prefill_horizon = self
-                .policy
-                .coalescing_horizon_tokens
-                .min(post_prefill as f64);
-            let horizon: f64 = decoder_rem[..decoder_count]
-                .iter()
-                .map(|&rem| prefill_horizon.min(rem as f64))
-                .sum::<f64>()
-                / decoder_count as f64;
-            if horizon > 0.0 {
-                let unlock_value = best_surplus_per_horizon * horizon;
-                let r = self.slots[slot].request.as_ref().unwrap();
-                let rem = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
-                if let Some((init_ms, rem_ms)) = self
-                    .with_prefill_model(r, |model, fixed_dp| {
-                        let init_ms = model.min_time_ms_with_dp(initial_prefill, fixed_dp)?;
-                        let rem_ms = if rem == initial_prefill {
-                            init_ms
-                        } else {
-                            model.min_time_ms_with_dp(rem, fixed_dp).unwrap_or(0.0)
-                        };
-                        Some((init_ms, rem_ms))
-                    })
-                    .flatten()
-                {
-                    let per_ms = unlock_value / init_ms;
-                    if per_ms.is_finite() && per_ms > 0.0 {
-                        time_bonus_log[slot] = per_ms.ln();
-                        before_ms[slot] = rem_ms;
+        let cohort_qos = if qos_enabled {
+            let eff_share = (b_opt.min(decoder_count) as f64 / decoder_count as f64).min(1.0);
+            let t_step = t_opt / eff_share;
+            let r_solo = o_bar / t_step;
+            let r_floor = (self.policy.decode_rate_floor_tok_s / 1000.0).min(0.72 * r_solo);
+            if r_floor.is_finite() && r_floor > 0.0 {
+                let b_guard = (2.5 * t_step).max(o_bar / r_floor).min(4.5 * t_step);
+                let mut rates = [0.0f64; REQUEST_LANES];
+                let mut rate_count = 0usize;
+                let mut max_age_ms = 0.0f64;
+                for &slot in &decoder_slots[..decoder_count] {
+                    if let Some(rate) = decoder_rates[slot]
+                        && rate.is_finite()
+                        && rate >= 0.0
+                    {
+                        rates[rate_count] = rate;
+                        rate_count += 1;
                     }
+                    if values[slot].age_ms.is_finite() {
+                        max_age_ms = max_age_ms.max(values[slot].age_ms);
+                    }
+                }
+                let x_ref = if rate_count > 0 {
+                    rates[..rate_count].sort_unstable_by(f64::total_cmp);
+                    rates[rate_count / 4]
                 } else {
+                    f64::INFINITY
+                };
+                if b_guard.is_finite() && b_guard > 0.0 && x_ref.is_finite() {
+                    let h = x_ref / r_floor;
+                    let phi_rate = if h > 1.0 {
+                        1.0 / (1.0 + 3.0 * (h - 1.0).powi(2))
+                    } else {
+                        1.0
+                    };
+                    let u_max = max_age_ms / b_guard;
+                    let phi_cohort = if u_max > 0.8 {
+                        1.0
+                    } else {
+                        phi_rate.clamp(1e-12, 1.0)
+                    };
+                    let floor_budget_ms = o_bar / r_floor;
+                    Some(CohortQosState {
+                        #[cfg(test)]
+                        r_floor_tok_ms: r_floor,
+                        r_solo_tok_ms: r_solo,
+                        floor_budget_ms: if floor_budget_ms.is_finite() && floor_budget_ms > 0.0 {
+                            floor_budget_ms
+                        } else {
+                            0.0
+                        },
+                        guard_budget_ms: b_guard,
+                        phi_cohort,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if best_surplus_per_horizon <= 0.0 && cohort_qos.is_none() {
+            return (token_bonus_log, time_bonus_log, before_ms, cohort_qos, decoder_slots, decoder_count);
+        }
+        let headroom = cohort_qos
+            .map(|qos| (1.0 - qos.phi_cohort).max(0.0))
+            .unwrap_or(0.0);
+        let t_prefill_max = if headroom > 0.0 {
+            self.max_prefill_ms()
+        } else {
+            0.0
+        };
+        let plan_now_ns = self.now_ns.saturating_add(window_ns);
+        for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
+            let r = self.slots[slot].request.as_ref().unwrap();
+            let rem = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+            let want_coal = best_surplus_per_horizon > 0.0 && post_prefill > 0;
+            let want_srpt = headroom > 0.0 && t_prefill_max > 0.0 && rem > 0;
+            let horizon = if want_coal {
+                let prefill_horizon = self
+                    .policy
+                    .coalescing_horizon_tokens
+                    .min(post_prefill as f64);
+                decoder_rem[..decoder_count]
+                    .iter()
+                    .map(|&drem| prefill_horizon.min(drem as f64))
+                    .sum::<f64>()
+                    / decoder_count as f64
+            } else {
+                0.0
+            };
+            let need_init = horizon > 0.0;
+            let mut coal_per_ms = 0.0f64;
+            let mut srpt_per_ms = 0.0f64;
+            let mut rem_ms_cached: Option<f64> = None;
+            if need_init || want_srpt {
+                let times = self.with_prefill_model(r, |model, fixed_dp| {
+                    let init_ms = if need_init {
+                        model.min_time_ms_with_dp(initial_prefill, fixed_dp)
+                    } else {
+                        None
+                    };
+                    let rem_ms = if rem == initial_prefill && init_ms.is_some() {
+                        init_ms
+                    } else if init_ms.is_some() || want_srpt {
+                        model.min_time_ms_with_dp(rem, fixed_dp)
+                    } else {
+                        None
+                    };
+                    (init_ms, rem_ms)
+                });
+                if let Some((init_ms, rem_ms)) = times {
+                    if let Some(init_ms) = init_ms {
+                        let unlock_value = best_surplus_per_horizon * horizon;
+                        let per_ms = unlock_value / init_ms;
+                        if per_ms.is_finite() && per_ms > 0.0 {
+                            coal_per_ms = per_ms;
+                            rem_ms_cached = rem_ms;
+                        }
+                    } else if need_init {
+                        let unlock_value = best_surplus_per_horizon * horizon;
+                        let per_token = unlock_value / initial_prefill as f64;
+                        if per_token.is_finite() && per_token > 0.0 {
+                            token_bonus_log[slot] = per_token.ln();
+                        }
+                    }
+                    if want_srpt
+                        && let Some(rem_ms) = rem_ms
+                        && rem_ms.is_finite()
+                        && rem_ms > 0.0
+                    {
+                        rem_ms_cached = Some(rem_ms);
+                        let wait_ms =
+                            plan_now_ns.saturating_sub(r.accounting.arrival_ns) as f64 / 1e6;
+                        let age_ratio = (wait_ms / (4.0 * t_prefill_max)).min(1e6);
+                        let age_sq = age_ratio * age_ratio;
+                        let priority = (1.0 + age_sq) / (1.0 + rem_ms / t_prefill_max + age_sq);
+                        let per_ms = self.policy.output_token_value
+                            * 8.0
+                            * headroom
+                            * priority
+                            / t_prefill_max;
+                        if per_ms.is_finite() && per_ms > 0.0 {
+                            srpt_per_ms = per_ms;
+                        }
+                    }
+                } else if need_init {
+                    let unlock_value = best_surplus_per_horizon * horizon;
                     let per_token = unlock_value / initial_prefill as f64;
                     if per_token.is_finite() && per_token > 0.0 {
                         token_bonus_log[slot] = per_token.ln();
                     }
                 }
             }
+            let total_per_ms = coal_per_ms + srpt_per_ms;
+            if total_per_ms.is_finite() && total_per_ms > 0.0 {
+                time_bonus_log[slot] = total_per_ms.ln();
+                before_ms[slot] = rem_ms_cached.unwrap_or(0.0);
+            }
         }
-        (token_bonus_log, time_bonus_log, before_ms)
+        (
+            token_bonus_log,
+            time_bonus_log,
+            before_ms,
+            cohort_qos,
+            decoder_slots,
+            decoder_count,
+        )
     }
 
     pub(super) fn lane_values(&self, window_ns: u64) -> ([LaneValue; REQUEST_LANES], f64, f64) {
+        let (values, age_price, scale, _) = self.lane_values_with_qos(window_ns);
+        (values, age_price, scale)
+    }
+
+    fn lane_values_with_qos(
+        &self,
+        window_ns: u64,
+    ) -> ([LaneValue; REQUEST_LANES], f64, f64, Option<CohortQosState>) {
         let mut values = [LaneValue::default(); REQUEST_LANES];
         let count = self
             .slots
@@ -1366,8 +1634,7 @@ impl RequestScheduler {
             .max(1);
         let mut token_log = [f64::NEG_INFINITY; REQUEST_LANES];
         let mut delivery_log = token_log;
-        let (coalesce_token_log, coalesce_time_log, coalesce_before_ms) =
-            self.coalescing_prefill_terms();
+        let mut decoder_rates = [None; REQUEST_LANES];
         let rates: [_; REQUEST_LANES] = std::array::from_fn(|slot| {
             self.slots
                 .get(slot)
@@ -1377,11 +1644,6 @@ impl RequestScheduler {
                 .unwrap_or_default()
         });
         let references = self.delivery_references(&rates.map(|(_, d)| d));
-        let mut scale = 0.0f64
-            .max(self.policy.output_token_value.ln())
-            .max(self.policy.decode_age_price.ln())
-            .max(self.policy.terminal_value.ln())
-            .max(self.policy.terminal_age_price.ln());
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
                 .request
@@ -1414,6 +1676,9 @@ impl RequestScheduler {
                         price.rebase_upward(previous, rate);
                     }
                 }
+                if r.consumed_tokens >= r.prompt_tokens as u64 && r.generated_tokens > 0 {
+                    decoder_rates[slot] = Some(price.rate_per_ms());
+                }
                 token_log[slot] = price.log_price(self.policy.token_fairness);
             }
             if let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
@@ -1431,11 +1696,62 @@ impl RequestScheduler {
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns)
                     .saturating_sub(last_delivery) as f64 / 1e6;
             }
+        }
+        let (
+            coalesce_token_log,
+            coalesce_time_log,
+            coalesce_before_ms,
+            cohort_qos,
+            decoder_slots,
+            decoder_count,
+        ) = self.mixed_load_terms(window_ns, &decoder_rates, &values, true);
+        let mut relaxed_fairness_log = [f64::NEG_INFINITY; REQUEST_LANES];
+        if let Some(qos) = cohort_qos {
+            let phi_log = qos.phi_cohort.ln();
+            let headroom = (1.0 - qos.phi_cohort).max(0.0);
+            for &slot in &decoder_slots[..decoder_count] {
+                if headroom > 0.0
+                    && qos.floor_budget_ms > 0.0
+                    && self.policy.decode_age_price > 0.0
+                    && values[slot].age_price > 0.0
+                {
+                    let tok_log = if token_log[slot].is_finite()
+                        && qos.r_solo_tok_ms.is_finite()
+                        && qos.r_solo_tok_ms > 0.0
+                    {
+                        token_log[slot] + qos.r_solo_tok_ms.ln()
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    let sum_log = log_add_exp(tok_log, delivery_log[slot]);
+                    if sum_log.is_finite() {
+                        relaxed_fairness_log[slot] = headroom.ln() + sum_log;
+                        values[slot].floor_budget_ms = qos.floor_budget_ms;
+                    }
+                }
+                if token_log[slot].is_finite() {
+                    token_log[slot] += phi_log;
+                }
+                if delivery_log[slot].is_finite() {
+                    delivery_log[slot] += phi_log;
+                }
+                if self.policy.decode_age_price > 0.0 && values[slot].age_price > 0.0 {
+                    values[slot].guard_budget_ms = qos.guard_budget_ms;
+                }
+            }
+        }
+        let mut scale = 0.0f64
+            .max(self.policy.output_token_value.ln())
+            .max(self.policy.decode_age_price.ln())
+            .max(self.policy.terminal_value.ln())
+            .max(self.policy.terminal_age_price.ln());
+        for slot in 0..REQUEST_LANES {
             scale = scale
                 .max(token_log[slot])
                 .max(delivery_log[slot])
                 .max(coalesce_token_log[slot])
-                .max(coalesce_time_log[slot]);
+                .max(coalesce_time_log[slot])
+                .max(relaxed_fairness_log[slot]);
         }
         let unit = (-scale).exp();
         let mut age_price = 0.0;
@@ -1447,11 +1763,12 @@ impl RequestScheduler {
             value.output_token =
                 self.policy.output_token_value * unit + (token_log[slot] - scale).exp();
             value.delivery = (delivery_log[slot] - scale).exp();
+            value.relaxed_fairness_per_ms = (relaxed_fairness_log[slot] - scale).exp();
             value.terminal *= unit;
             value.age_price *= unit;
             age_price += value.age_price;
         }
-        (values, age_price, scale)
+        (values, age_price, scale, cohort_qos)
     }
 
     fn next_progress(&self, r: &LiveRequest, value: LaneValue) -> Option<(u64, f64)> {
@@ -1754,7 +2071,7 @@ impl RequestScheduler {
                                 .sum::<f64>();
                         }
                     }
-                    let rate = ValueRate::new(horizon, value, age_price);
+                    let rate = ValueRate::score_with(horizon, value, age_price, values);
                     if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
                         best = Some((fill(selected), rate));
                     }
@@ -1871,7 +2188,7 @@ impl RequestScheduler {
                         selected |= 1 << slot;
                     }
                 }
-                let rate = ValueRate::new(horizon, value, age_price);
+                let rate = ValueRate::score_with(horizon, value, age_price, values);
                 if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
                     best = Some((fill(selected), rate));
                 }
@@ -1919,7 +2236,7 @@ impl RequestScheduler {
                 .filter(|(s, _)| selected & (1 << s) != 0)
                 .map(|(_, v)| v)
                 .sum();
-            let rate = ValueRate::new(duration_ns, immediate, age_price);
+            let rate = ValueRate::score_with(duration_ns, immediate, age_price, values);
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
                 best = Some((fill(selected), rate));
             }
@@ -2049,7 +2366,7 @@ impl RequestScheduler {
                 }
                 let slot_ns = predictor.map_or(0, |p| p.predict(work, r.scheduled_consumed));
                 let expected = self.lane_value_for_tokens(r, kind, work, slot_ns, values[slot]);
-                let rate = ValueRate::new(slot_ns, expected, age_price);
+                let rate = ValueRate::score_with(slot_ns, expected, age_price, values);
                 if winner.is_none_or(|(best_slot, _, _, best_rate)| {
                     match rate.compare(best_rate) {
                         std::cmp::Ordering::Greater => true,
@@ -2127,7 +2444,7 @@ impl RequestScheduler {
                 values,
                 age_price,
             )
-            .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
+            .unwrap_or_else(|| (selected, ValueRate::score_with(duration_ns, expected, age_price, values)));
         output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
             kind,
             mask: selected,
@@ -2298,7 +2615,7 @@ impl RequestScheduler {
                     prefill_slot: prompt.map(|(s, _)| s),
                     work: 0,
                     duration_ns,
-                    rate: ValueRate::new(duration_ns, expected, age_price),
+                    rate: ValueRate::score_with(duration_ns, expected, age_price, values),
                     feedback: true,
                 });
             }
@@ -2474,10 +2791,11 @@ impl RequestScheduler {
                     candidate.capacity, duration_ns, values[slot])
             }).sum::<f64>();
         }
-        candidate.rate = ValueRate::new(
+        candidate.rate = ValueRate::score_with(
             duration_ns,
             expected,
             age_price,
+            values,
         );
         Some(candidate)
     }

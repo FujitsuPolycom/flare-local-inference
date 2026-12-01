@@ -437,6 +437,9 @@ def debug_serve(args) -> int:
     options = _server_options(configuration, model, plan)
     options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
     options["scheduler_checkpoint_extra_work_fraction"] = configuration.get("server.scheduler_checkpoint_extra_work_fraction").value
+    decode_rate_floor = configuration.get("server.scheduler_decode_rate_floor_tok_s").value
+    if decode_rate_floor is not None:
+        options["scheduler_decode_rate_floor_tok_s"] = decode_rate_floor
     print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
     preparation_options = {}
     storage = None

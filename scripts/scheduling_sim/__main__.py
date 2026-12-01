@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--delivery-fairness", type=float)
     parser.add_argument("--adaptation-ms", type=float)
     parser.add_argument("--age-price", type=float)
+    parser.add_argument("--decode-rate-floor", type=float)
     parser.add_argument("--rate-history", choices=("exponential", "cumulative", "service"))
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--catalog", type=Path, help="JSON array of Graph fields, durations in ms")
@@ -35,9 +36,21 @@ def main():
     preferences = (args.token_fairness, args.delivery_fairness, args.adaptation_ms, args.age_price)
     if args.policy == "utility" and any(v is None for v in preferences):
         parser.error("utility requires --token-fairness, --delivery-fairness, --adaptation-ms, and --age-price")
-    if args.policy == "value" and (any(v is not None for v in preferences) or args.rate_history is not None):
+    if args.policy == "value" and (
+        any(v is not None for v in preferences)
+        or args.rate_history is not None
+        or args.decode_rate_floor is not None
+    ):
         parser.error("fairness and age preferences require --policy utility")
-    config = UtilityConfig(*preferences, rate_history=args.rate_history or "exponential") if args.policy == "utility" else None
+    config = (
+        UtilityConfig(
+            *preferences,
+            rate_history=args.rate_history or "exponential",
+            decode_rate_floor_tok_s=0.0 if args.decode_rate_floor is None else args.decode_rate_floor,
+        )
+        if args.policy == "utility"
+        else None
+    )
     graphs = tuple(Graph(**row) for row in json.loads(args.catalog.read_text())) if args.catalog else catalog(mixed=args.mixed)
     values = [Value(float(v)) for v in args.decode_values.split(",")]
     selected = cases if args.workload == "all" else {args.workload: cases[args.workload]}
