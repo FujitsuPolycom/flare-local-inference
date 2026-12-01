@@ -10,11 +10,15 @@ use super::*;
 
 pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
 
-pub(super) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
+pub(super) struct PlanningScope<'a> {
+    checkpoints: &'a std::cell::RefCell<Option<SelectionCache>>,
+    coalescing: &'a std::cell::RefCell<Box<policy::CoalescingScopeCache>>,
+}
 
 impl Drop for PlanningScope<'_> {
     fn drop(&mut self) {
-        *self.0.borrow_mut() = None;
+        *self.checkpoints.borrow_mut() = None;
+        self.coalescing.borrow_mut().exit();
     }
 }
 
@@ -133,7 +137,11 @@ impl LiveRequest {
 impl RequestScheduler {
     pub(super) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
         *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
-        PlanningScope(&self.checkpoint_selections)
+        self.coalescing_catalog.borrow_mut().enter();
+        PlanningScope {
+            checkpoints: &self.checkpoint_selections,
+            coalescing: &self.coalescing_catalog,
+        }
     }
     pub(super) fn revoke_unused_anchor_guards(&mut self) -> bool {
         let handle = self

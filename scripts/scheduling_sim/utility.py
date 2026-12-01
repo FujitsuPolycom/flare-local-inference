@@ -4,7 +4,7 @@
 """Online prices for useful-token rates and decode-delivery rates."""
 
 from dataclasses import dataclass, replace
-from math import exp, expm1, isfinite, log, log1p
+from math import exp, expm1, gcd, isfinite, log, log1p
 
 from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
@@ -127,8 +127,97 @@ class UtilityScheduler:
         self._token_normalizers: set[str] = set()
         self._delivery_normalizers: set[str] = set()
         self._coalesce_token: dict[str, float] = {}
+        self._coalesce_per_ms: dict[str, float] = {}
+        self._coalesce_before_ms: dict[str, float] = {}
+        self._prefill_chunk_cap: int = 0
+        self._prefill_chunk_ms: float = 0.0
+        self._prefill_gcd: int = 1
+        self._prefill_step: int = 1
+        self._prefill_limit: int = 0
+        self._prefill_buckets: tuple[tuple[int, float], ...] = ()
+        self._prefill_dp: tuple[float, ...] = ()
+        self._remaining_prefill: dict[str, int] = {}
         self._initial_prefill: dict[str, int] = {}
         self._mask_unknown_prices = False
+
+    _MAX_DP_STEPS = 512
+
+    def _set_prefill_model(self, measured: tuple[Graph, ...]):
+        by_cap: dict[int, float] = {}
+        for graph in measured:
+            if graph.prefill_capacity <= 0:
+                continue
+            cap, ms = graph.prefill_capacity, graph.duration_ms
+            if cap > 0 and ms > 0 and (cap not in by_cap or ms < by_cap[cap]):
+                by_cap[cap] = ms
+        if not by_cap:
+            self._prefill_chunk_cap = 0
+            self._prefill_chunk_ms = 0.0
+            self._prefill_gcd = 1
+            self._prefill_step = 1
+            self._prefill_limit = 0
+            self._prefill_buckets = ()
+            self._prefill_dp = ()
+            return
+        pruned: list[tuple[int, float]] = []
+        for cap, ms in sorted(by_cap.items(), reverse=True):
+            if not pruned or ms < pruned[-1][1]:
+                pruned.append((cap, ms))
+        pruned.reverse()
+        best_idx = max(range(len(pruned)), key=lambda i: (pruned[i][0] / pruned[i][1], pruned[i][0]))
+        buckets = pruned[:best_idx + 1]
+        step_gcd = 0
+        for cap, _ in buckets:
+            step_gcd = gcd(step_gcd, cap)
+        step_gcd = max(1, step_gcd)
+        c_best, t_best = buckets[-1]
+        max_steps = self._MAX_DP_STEPS
+        step = step_gcd if c_best // step_gcd <= max_steps else (c_best + max_steps - 1) // max_steps
+        limit = min(max_steps, (c_best + step - 1) // step)
+        inf = float("inf")
+        dp = [inf] * (limit + 1)
+        dp[0] = 0.0
+        for cap, ms in buckets:
+            if cap >= c_best:
+                w, cost = limit, ms
+            elif cap >= step:
+                w, cost = min(limit, cap // step), ms
+            else:
+                w, cost = 1, ((step + cap - 1) // cap) * ms
+            for s in range(limit):
+                base = dp[s]
+                if base < inf:
+                    nxt = s + w
+                    if nxt > limit:
+                        nxt = limit
+                    cand = base + cost
+                    if cand < dp[nxt]:
+                        dp[nxt] = cand
+        for s in range(limit - 1, -1, -1):
+            if dp[s + 1] < dp[s]:
+                dp[s] = dp[s + 1]
+        self._prefill_chunk_cap = c_best
+        self._prefill_chunk_ms = t_best
+        self._prefill_gcd = step_gcd
+        self._prefill_step = step
+        self._prefill_limit = limit
+        self._prefill_buckets = tuple(buckets)
+        self._prefill_dp = tuple(dp)
+
+    def _min_prefill_time_ms(self, tokens: int) -> float:
+        if tokens <= 0 or not self._prefill_dp:
+            return 0.0
+        full_chunks, rem = divmod(tokens, self._prefill_chunk_cap)
+        total = full_chunks * self._prefill_chunk_ms
+        if rem == 0:
+            return total
+        idx = min(self._prefill_limit, (rem + self._prefill_step - 1) // self._prefill_step)
+        rem_ms = self._prefill_dp[idx]
+        if self._prefill_step > self._prefill_gcd:
+            for cap, ms in self._prefill_buckets:
+                if cap >= rem and ms < rem_ms:
+                    rem_ms = ms
+        return total + rem_ms
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
                 *, known_graphs: set[str] | None = None, mask_unknown_prices: bool = False):
@@ -140,6 +229,9 @@ class UtilityScheduler:
         self._token_normalizers.clear()
         self._delivery_normalizers.clear()
         self._coalesce_token.clear()
+        self._coalesce_per_ms.clear()
+        self._coalesce_before_ms.clear()
+        self._remaining_prefill = {v.name: v.remaining_prefill for v in views}
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
         for view in views:
             if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
@@ -186,7 +278,9 @@ class UtilityScheduler:
                     has_delivery or not mask_unknown_prices):
                 self.ages[view.name] = (now_ms - view.last_service_ms,
                                        reference_wait, view.weight)
-        raw_coalesce: dict[str, float] = {}
+        self._set_prefill_model(measured)
+        raw_coalesce_token: dict[str, float] = {}
+        raw_coalesce_time: dict[str, float] = {}
         decoders = [v for v in views if not v.remaining_prefill]
         prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
         if decoders and prefillers and self.config.coalescing_horizon_tokens > 0:
@@ -216,37 +310,57 @@ class UtilityScheduler:
                                 best_surplus_per_horizon, self.value.decode_value * multiplier
                             )
                 if best_surplus_per_horizon > 0:
-                    peer_budget = min(v.output_budget for v in decoders)
                     for view in prefillers:
-                        horizon = min(
+                        prefill_horizon = min(
                             self.config.coalescing_horizon_tokens,
                             float(view.output_budget - 1),
-                            float(peer_budget),
                         )
+                        horizon = sum(
+                            min(float(v.output_budget), prefill_horizon) for v in decoders
+                        ) / k
                         if horizon > 0:
                             initial_prefill = max(
                                 self._initial_prefill.get(view.name, view.remaining_prefill),
                                 view.remaining_prefill,
                             )
-                            raw_coalesce[view.name] = (
-                                view.weight * best_surplus_per_horizon * horizon
-                                / initial_prefill
-                            )
+                            unlock_value = view.weight * best_surplus_per_horizon * horizon
+                            init_ms = self._min_prefill_time_ms(initial_prefill)
+                            if init_ms > 0:
+                                raw_coalesce_time[view.name] = unlock_value / init_ms
+                                self._coalesce_before_ms[view.name] = (
+                                    init_ms if view.remaining_prefill == initial_prefill
+                                    else self._min_prefill_time_ms(view.remaining_prefill)
+                                )
+                            else:
+                                raw_coalesce_token[view.name] = unlock_value / initial_prefill
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
-                             *(log(value) for value in raw_coalesce.values() if value > 0),
+                             *(log(value) for value in raw_coalesce_token.values() if value > 0),
+                             *(log(value) for value in raw_coalesce_time.values() if value > 0),
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
-        if raw_coalesce:
-            unit = exp(-self.log_scale)
-            self._coalesce_token = {name: unit * value for name, value in raw_coalesce.items()}
+        unit = exp(-self.log_scale)
+        if raw_coalesce_token:
+            self._coalesce_token = {name: unit * value for name, value in raw_coalesce_token.items()}
+        if raw_coalesce_time:
+            self._coalesce_per_ms = {name: unit * value for name, value in raw_coalesce_time.items()}
 
     def lane_value(self, lane: Lane) -> float:
         prices = self.prices[lane.name]
         work = exp(-self.log_scale) * lane.useful_work(self.value)
-        if lane.prefill and lane.name in self._coalesce_token:
-            work += self._coalesce_token[lane.name] * lane.prefill
+        if lane.prefill:
+            if lane.name in self._coalesce_per_ms:
+                rem = self._remaining_prefill.get(lane.name, lane.prefill)
+                before = self._coalesce_before_ms.get(lane.name)
+                if before is None:
+                    before = self._min_prefill_time_ms(rem)
+                rem_after = max(0, rem - lane.prefill)
+                after = 0.0 if rem_after == 0 else self._min_prefill_time_ms(rem_after)
+                delta_ms = max(0.0, before - after)
+                work += self._coalesce_per_ms[lane.name] * delta_ms
+            elif lane.name in self._coalesce_token:
+                work += self._coalesce_token[lane.name] * lane.prefill
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
             work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
         return work
