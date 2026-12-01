@@ -865,11 +865,15 @@ impl ActionCosts {
         self.entry(key).is_some_and(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
     }
 
-    pub fn fresh_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
-        let batch = self.batches(kind).first().copied()?;
-        let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
-        self.entry(key).filter(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
-            .map(|estimate| estimate.nanos)
+    /// Returns the smallest declared batch with a positive measured duration,
+    /// retaining measured estimates after `ttl_ns` expiry just like prefill costs.
+    pub fn measured_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
+        self.batches(kind).iter().find_map(|&batch| {
+            let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
+            self.entry(key)
+                .map(|estimate| estimate.nanos)
+                .filter(|&nanos| nanos != 0)
+        })
     }
 
     pub fn stale_keys(&self) -> impl Iterator<Item = Key> + '_ {
@@ -1038,37 +1042,93 @@ mod tests {
         assert_eq!(reversed.packed_round_duration(16, 6), Some(18_000_000));
     }
 
-    #[test]
-    fn fresh_duration_uses_smallest_declared_batch_when_batch_one_is_absent() {
-        let graphs = vec![GraphDescriptor {
-            name: "snapshot-b2".into(),
-            kind: GraphKind::Snapshot,
-            sampling_mode: SamplingMode::General,
-            confidence_width: 0,
+    fn snapshot_fixture(batches: &[usize]) -> ActionCosts {
+        let graphs: Vec<_> = batches
+            .iter()
+            .map(|&batch| GraphDescriptor {
+                name: format!("snapshot-b{batch}"),
+                kind: GraphKind::Snapshot,
+                sampling_mode: SamplingMode::General,
+                confidence_width: 0,
+                draft_tokens: 0,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            })
+            .collect();
+        ActionCosts::prepared(&graphs, 1).unwrap()
+    }
+
+    fn snapshot_step(batch: usize) -> ScheduledStep {
+        ScheduledStep {
             draft_tokens: 0,
-            handle: 1,
-            batch_capacity: 2,
-            token_capacity: 1,
-            packed_token_capacity: 0,
-            prefill_capacity: 0,
-            estimated_duration_ns: 0,
-            input_bindings: vec![],
-            tuned_bindings: vec![],
-        }];
-        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
-        let step = ScheduledStep {
-            draft_tokens: 0,
             kind: GraphKind::Snapshot,
-            batch_capacity: 2,
+            batch_capacity: batch,
             token_capacity: 1,
             packed_token_capacity: 0,
             mixed: None,
             lanes: vec![],
             requires_feedback: false,
-        };
-        assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), None);
-        costs.set_measured(&step, 750_000);
-        assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), Some(750_000));
+        }
+    }
+
+    #[test]
+    fn measured_duration_uses_smallest_measured_batch_and_retains_after_ttl() {
+        use crate::execution::ExecutionTiming;
+
+        // Absent batch 1 falls back to batch 2.
+        let mut b2_only = snapshot_fixture(&[2]);
+        let step_b2 = snapshot_step(2);
+        assert_eq!(b2_only.measured_duration(GraphKind::Snapshot, 1), None);
+        b2_only.set_measured(&step_b2, 750_000);
+        assert_eq!(
+            b2_only.measured_duration(GraphKind::Snapshot, 1),
+            Some(750_000)
+        );
+
+        // Multi-batch catalog falls back to a measured wider batch when batch 1 is
+        // still unmeasured, prefers batch 1 once observed, retains after ttl expiry,
+        // and resets its rolling window on the next observation after expiry.
+        let mut costs = snapshot_fixture(&[1, 4]);
+        let ttl = 30_000_000_000u64;
+        costs.advance_to(0, ttl);
+        assert_eq!(costs.measured_duration(GraphKind::Snapshot, 1), None);
+
+        let step_b1 = snapshot_step(1);
+        let step_b4 = snapshot_step(4);
+        costs.set_measured(&step_b4, 900_000);
+        assert_eq!(
+            costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(900_000)
+        );
+
+        costs.set_measured(&step_b1, 400_000);
+        assert_eq!(
+            costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(400_000)
+        );
+
+        costs.advance_to(ttl, ttl);
+        assert_eq!(
+            costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(400_000)
+        );
+
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(550_000);
+        costs.observe(
+            &step_b1,
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None },
+        );
+        assert_eq!(
+            costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(550_000)
+        );
     }
 
     #[test]

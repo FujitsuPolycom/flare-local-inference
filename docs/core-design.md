@@ -1464,12 +1464,15 @@ fixed snapshot share to each request.
 
 Extra captures share this request-local work allowance, with a default fraction of
 0.05. An extra endpoint charges the additional predicted prefill time caused by
-splitting its enclosing interval, plus its snapshot-copy time. Prefill estimates
-retain measured costs after expiry, as ordinary dispatch does. Unknown prefill
-costs or unknown or stale snapshot-copy costs exclude extras without excluding the
-selected anchor; under a nonzero fraction unknown prefill costs retain the last
-eligible interior message boundary as a best-effort anchor, whereas under a zero
-fraction unknown prefill costs fall back to the prompt-end anchor. Productive completed decode
+splitting its enclosing interval, plus its snapshot-copy time. Prefill and
+snapshot-copy estimates retain measured costs after expiry, as ordinary dispatch
+does. Unknown prefill costs or unmeasured snapshot-copy costs exclude prefill
+extras without excluding the selected anchor; under a nonzero fraction unknown
+prefill costs retain the last eligible interior message boundary as a best-effort
+anchor, whereas under a zero fraction unknown prefill costs fall back to the
+prompt-end anchor. When the fraction is positive and snapshot-copy cost has not
+been measured yet, terminal capture allows at most one in-flight discovery copy
+(priced at zero) to observe it. Productive completed decode
 earns the same fraction of measured decode time for a distinct terminal
 endpoint. A coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not consume this allowance. Preemption
