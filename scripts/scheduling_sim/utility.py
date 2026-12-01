@@ -130,6 +130,9 @@ class UtilityScheduler:
         self._first_output_value: dict[str, float] = {}
         self._initial_prefill: dict[str, int] = {}
         self._mask_unknown_prices = False
+        self._arrival_ms: dict[str, float] = {}
+        self._token_max_rate: dict[str, float] = {}
+        self._assigned_donor: dict[str, str] = {}
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
                 *, known_graphs: set[str] | None = None, mask_unknown_prices: bool = False):
@@ -148,6 +151,12 @@ class UtilityScheduler:
                 self._initial_prefill[view.name] = view.remaining_prefill
         self._mask_unknown_prices = mask_unknown_prices
         self.ages.clear()
+        self._arrival_ms = {name: t for name, t in self._arrival_ms.items() if name in names}
+        for view in views:
+            if view.remaining_prefill > 0 and view.name not in self._arrival_ms:
+                self._arrival_ms[view.name] = min(now_ms, view.last_service_ms)
+        self._token_max_rate.clear()
+        self._assigned_donor.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
         decoding = sum(not view.remaining_prefill for view in views)
         reference = min(
@@ -180,6 +189,7 @@ class UtilityScheduler:
             prices = self.prices[view.name]
             if token_rate:
                 self._token_normalizers.add(view.name)
+                self._token_max_rate[view.name] = token_rate
                 if prices.tokens is None:
                     prices.tokens = ServicePrice.initial(
                         self.config.token_fairness * view.weight, token_rate, len(views))
@@ -200,6 +210,58 @@ class UtilityScheduler:
                     has_delivery or not mask_unknown_prices):
                 self.ages[view.name] = (now_ms - view.last_service_ms,
                                        reference_wait, view.weight)
+        pref_best = max(
+            (
+                (g.prefill_capacity, g.duration_ms)
+                for g in measured
+                if g.prefill_capacity > 0 and not g.decode_capacity and g.duration_ms > 0
+            ),
+            key=lambda pair: (pair[0] / pair[1], pair[0]),
+            default=None,
+        )
+        max_prefill_cap = max(
+            (g.prefill_capacity for g in catalog if g.prefill_capacity > 0 and not g.decode_capacity),
+            default=0,
+        )
+        if (
+            decoding > 0
+            and reference is not None
+            and self.config.token_fairness > 0
+            and self.config.age_price > 0
+            and self.config.rate_history == "service"
+            and pref_best is not None
+            and max_prefill_cap > 0
+        ):
+            c_max, t_max = pref_best
+            pool_pref = [
+                v
+                for v in views
+                if v.remaining_prefill > max_prefill_cap
+                and v.name in self._token_max_rate
+                and self.prices[v.name].tokens is not None
+                and self.prices[v.name].tokens.coefficient > 0
+                and (not mask_unknown_prices or v.name in self._token_normalizers)
+            ]
+            if len(pool_pref) >= 2:
+                log_tau_age = log(1.5) + log(t_max)
+                log_t_over_c = log(t_max) - log(c_max)
+
+                def u_key(v: View):
+                    log_rm = log(v.remaining_prefill) + log_t_over_c
+                    w = max(0.0, now_ms - self._arrival_ms.get(v.name, now_ms))
+                    if w <= 0.0:
+                        log_age = 0.0
+                    else:
+                        diff = log(w) - log_tau_age
+                        log_age = (diff + log1p(exp(-diff))) if diff >= 0.0 else log1p(exp(diff))
+                    log_u = (log(v.weight) + log_age - log_rm) if v.weight > 0 else float("-inf")
+                    return (-log_u, log_rm, self._arrival_ms.get(v.name, now_ms), v.name)
+
+                by_u = sorted(pool_pref, key=u_key)
+                by_e = sorted(pool_pref, key=lambda v: (-self.prices[v.name].tokens.log_price, v.name))
+                for rec, don in zip(by_u, by_e):
+                    self._assigned_donor[rec.name] = don.name
+
         raw_coalesce: dict[str, float] = {}
         decoders = [v for v in views if not v.remaining_prefill]
         prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
@@ -230,13 +292,9 @@ class UtilityScheduler:
                                 best_surplus_per_horizon, self.value.decode_value * multiplier
                             )
                 if best_surplus_per_horizon > 0:
-                    peer_budget = min(v.output_budget for v in decoders)
                     for view in prefillers:
-                        horizon = min(
-                            self.config.coalescing_horizon_tokens,
-                            float(view.output_budget - 1),
-                            float(peer_budget),
-                        )
+                        ph = min(self.config.coalescing_horizon_tokens, float(view.output_budget - 1))
+                        horizon = sum(min(float(v.output_budget), ph) for v in decoders) / k
                         if horizon > 0:
                             initial_prefill = max(
                                 self._initial_prefill.get(view.name, view.remaining_prefill),
@@ -249,6 +307,13 @@ class UtilityScheduler:
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
                              *(log(value) for value in raw_coalesce.values() if value > 0),
+                             *(self.prices[don].tokens.log_price
+                               - log(self._token_max_rate[rec])
+                               for rec, don in self._assigned_donor.items()
+                               if self.prices[rec].tokens is not None
+                               and self.prices[don].tokens is not None
+                               and self.prices[don].tokens.coefficient > 0
+                               and self._token_max_rate.get(rec, 0.0) > 0),
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
@@ -276,7 +341,15 @@ class UtilityScheduler:
             )
             work += self._first_output_value[lane.name] * frac
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
-            work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
+            donor_name = self._assigned_donor.get(lane.name) if lane.prefill else None
+            dp = self.prices[donor_name].tokens if donor_name is not None else None
+            mr = self._token_max_rate.get(lane.name, 0.0)
+            if dp is not None and dp.coefficient > 0 and mr > 0:
+                work += exp(
+                    dp.log_price - log(mr) - self.log_scale
+                ) * (lane.prefill + lane.expected_output)
+            else:
+                work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
         return work
 
     def score(self, action: Action, *, preceding_ms: float = 0.0) -> float:
@@ -314,6 +387,31 @@ class UtilityScheduler:
             a.graph.name, tuple(lane.name for lane in a.lanes)))
 
     def observe(self, duration_ms: float, committed: list[dict]):
+        if (
+            self.config.rate_history == "service"
+            and self.config.age_price > 0
+            and isfinite(duration_ms)
+            and duration_ms > 0
+            and all(
+                isfinite(row.get("prefill", 0))
+                and row.get("prefill", 0) >= 0
+                and isfinite(row.get("emitted", 0))
+                and row.get("emitted", 0) >= 0
+                for row in committed
+            )
+        ):
+            for row in committed:
+                if row.get("prefill", 0) > 0:
+                    rec = row["request"]
+                    don = self._assigned_donor.get(rec, rec)
+                    if don != rec and rec in self.prices and don in self.prices:
+                        rp = self.prices[rec].tokens
+                        dp = self.prices[don].tokens
+                        if rp is not None and dp is not None and rp.coefficient > 0 and dp.coefficient > 0:
+                            rec_lp, don_lp = rp.log_price, dp.log_price
+                            rp.log_fraction = log(rp.coefficient) - don_lp
+                            dp.log_fraction = log(dp.coefficient) - rec_lp
+            self._assigned_donor.clear()
         delivered = {row["request"]: row for row in committed}
         for name, prices in self.prices.items():
             row = delivered.get(name, {})

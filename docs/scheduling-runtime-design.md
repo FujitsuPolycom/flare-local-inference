@@ -220,16 +220,23 @@ output delivery: g/z
 When active decoders are under-batched relative to the measured decode or
 speculative catalog and queued prefills can enter decode (`max_new_tokens > 1`,
 not `prompt_logprobs`), each queued prefiller's per-token prefill price receives
-an additional coalescing continuation term pricing the multi-step `K -> K + m`
-decode-batch throughput surplus over a bounded per-stream decode horizon
-(`coalescing_horizon_tokens`, default `64.0`, clamped to each prefiller's
-post-prefill output budget and the active decoders' minimum remaining budget),
-amortized uniformly across the prefiller's uncached prompt tokens so total
-credit sums to 1× regardless of chunking and chunk sizing stays smooth under
-active decoder waiting age. The surplus is valued at intrinsic
-`output_token_value`, avoiding amplification of low-rate fairness prices, and
-vanishes when active decode capacity is already saturated or when a queued
-prefiller cannot enter decode (`max_new_tokens == 1`).
+a coalescing continuation term over a cohort-averaged decode horizon
+(`coalescing_horizon_tokens`, default `64.0`), with per-decoder remaining
+budgets averaged across all `K` active decoders rather than collapsed to
+`min_i(rem_i)`. When active non-terminal decoders exist, `token_fairness > 0`,
+`decode_age_price > 0` (inactive under `--scheduler-policy throughput`), and at
+least two non-terminal, non-`prompt_logprobs` prefills exceed the core's
+single-step pure-prefill capacity (`remaining > prefill_chunk_size`, including
+deferred intermediate chunks on `TerminalPrefill` cores), Helios pairs those
+multi-chunk prefills by descending aged remaining-time urgency against
+descending normalized GPU-time share. Submission records any non-self
+`(recipient, donor)` pair on the queued submission without mutating stored
+prices; depth-2 projection applies queued swaps before projecting queued
+observations, and validated completion (`observe_service`) applies the exchange
+only when the measured interval and committed recipient tokens are positive.
+See [scheduling utility](scheduling-utility.md#cohort-mean-coalescing-and-multi-chunk-prefill-share-exchange)
+for the exact formulas, conservation law, single-chunk exclusion, and aging
+limits.
 
 Only decoding requests have a delivery coordinate or join the common
 `-T/2 * sum c_j` output-age penalty; waiting prompts with remaining output budget
@@ -679,12 +686,15 @@ overrun suspends further queueing until completion supplies feedback; it does
 not make that graph ineligible in later decisions.
 
 At submission, the scheduler freezes each queued generation program's expected
-token and delivery service. Selection projects that service into copies of
-request prices at the queue's expected end. A request with a queued expected
-delivery has projected age measured from that expected delivery, rather than
-from its preceding observed publication. Observed service history changes only
-from validated completions, and visible output age resets only when output is
-actually published. Projection never publishes tokens or commits sampled state.
+token and delivery service along with any planned multi-chunk prefill share
+swap, without mutating stored prices. Selection projects any queued share swap
+and expected service into copies of request prices at the queue's expected end.
+A request with a queued expected delivery has projected age measured from that
+expected delivery, rather than from its preceding observed publication.
+Observed service history changes only from validated completions (including any
+planned multi-chunk share swap applied immediately before completion price
+updates), and visible output age resets only when output is actually published.
+Projection never publishes tokens or commits sampled state.
 
 A queued speculative lane can advance by at most `min(lane ceiling, P)` tokens.
 Output limits and continuation positions account for that bound. Page reservations
