@@ -680,6 +680,7 @@ impl ThreadedExecutor {
                         }
                     };
                     executor.copy_logprobs = false;
+                    flare_eos::prefer_high_capacity_cpus();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         rank_loop(index, &mut executor, commands, &replies, &peer_ring)
                     }))

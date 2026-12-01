@@ -217,6 +217,9 @@ pub fn raise_open_file_limit(_desired: u64) -> Option<u64> {
     None
 }
 
+/// CPU capacity affinity narrowing is implemented for asymmetric Linux topologies.
+pub fn prefer_high_capacity_cpus() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

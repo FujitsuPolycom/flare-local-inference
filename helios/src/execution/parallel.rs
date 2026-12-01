@@ -576,6 +576,7 @@ pub unsafe fn serve_rank(
         }
     };
     executor.copy_logprobs = false;
+    flare_eos::prefer_high_capacity_cpus();
     let result = (|| -> Result<()> {
         if world < 2 || !(1..world).contains(&rank) {
             return Err(invalid("invalid tensor-parallel peer identity"));

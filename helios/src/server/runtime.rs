@@ -892,6 +892,10 @@ impl ModelRuntime {
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
+                // Narrow affinity only after RankExecutor, host offload/codec/disk, and image
+                // preparation child threads have been spawned so background workers stay free
+                // to run on efficiency cores and observe the full process cpuset.
+                flare_eos::prefer_high_capacity_cpus();
                 worker_metrics.scheduler(worker.scheduler.stats());
                 worker_health.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));
