@@ -743,6 +743,9 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
+| `--mtp-adaptive-verification-alpha-high ALPHA` | High-concurrency prefix-survival exponent interpolated linearly from `--mtp-adaptive-verification-alpha` across active decode concurrency thresholds | Constant `--mtp-adaptive-verification-alpha` |
+| `--mtp-adaptive-verification-alpha-low-concurrency N` | Active decode concurrency at or below which `--mtp-adaptive-verification-alpha` applies (requires `--mtp-adaptive-verification-alpha-high`) | `8` |
+| `--mtp-adaptive-verification-alpha-high-concurrency N` | Active decode concurrency at or above which `--mtp-adaptive-verification-alpha-high` applies (requires `--mtp-adaptive-verification-alpha-high` and `low < high`) | `12` |
 | `--mtp-verification-token-budget N` | Select one exact captured packed verification capacity per batch | All captured capacities |
 | `--mtp-max-verification-token-budget N` | Retain all captured packed verification capacities at or below a total-row ceiling | All captured capacities |
 | `--embedding-table-storage disk\|ram` | PLE and Engram table storage; both modes deliver compact GPU rows | `disk` |
@@ -765,9 +768,17 @@ below, and the `--prefix-cache-pool` flags in
 `--mtp-adaptive-verification-alpha 0.5` scores each joint prefix-survival
 probability `p` as `sqrt(p)` when choosing complete speculative programs
 and packed budgets. `1.0` uses the probabilities directly; values above `1.0`
-favor shorter prefixes. Confidence observations and token acceptance remain
-unchanged. This serving option uses the core's captured graphs and does not enable
-adaptive verification when fixed-width selection is configured.
+favor shorter prefixes. When `--mtp-adaptive-verification-alpha-high` is set,
+adaptive verification interpolates the effective exponent linearly with active
+decode concurrency from `--mtp-adaptive-verification-alpha` at or below
+`--mtp-adaptive-verification-alpha-low-concurrency` (default `8`) to
+`--mtp-adaptive-verification-alpha-high` at or above
+`--mtp-adaptive-verification-alpha-high-concurrency` (default `12`). Setting an
+exponent above the low-concurrency value favors shorter verification prefixes as
+concurrency rises; omitting `--mtp-adaptive-verification-alpha-high` keeps the
+exponent constant. Confidence observations and token acceptance remain
+unchanged. These serving options use the core's captured graphs without re-export
+and leave fixed-width selection unchanged.
 
 `--embedding-table-workers 1|2|4|8` controls disk-reader workers.
 Workers share 128 I/O slots and 8 MiB of direct-read staging per embedding table.

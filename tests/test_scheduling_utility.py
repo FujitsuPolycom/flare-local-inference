@@ -417,3 +417,114 @@ def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget(
     prefills = [View(f"p{i}", 512, 256, ()) for i in range(4)]
     policy.prepare([*decoders, *prefills], graphs_jump)
     assert all(policy._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)
+
+
+def test_concurrency_aware_adaptive_verification_alpha_in_simulator():
+    base = UtilityConfig(16.0, 0.0, 100.0, 0.0, adaptive_verification_alpha=1.0)
+    for c in (0, 1, 4, 8, 10, 12, 16):
+        assert base.effective_adaptive_verification_alpha(c) == pytest.approx(1.0)
+
+    tighten = UtilityConfig(
+        16.0, 0.0, 100.0, 0.0,
+        adaptive_verification_alpha=1.0,
+        adaptive_verification_alpha_high=1.5,
+        adaptive_verification_alpha_low_concurrency=8,
+        adaptive_verification_alpha_high_concurrency=12,
+    )
+    vals = [tighten.effective_adaptive_verification_alpha(c) for c in (1, 4, 8, 9, 10, 11, 12, 16)]
+    assert vals == pytest.approx([1.0, 1.0, 1.0, 1.125, 1.25, 1.375, 1.5, 1.5])
+
+    widen = UtilityConfig(
+        16.0, 0.0, 100.0, 0.0,
+        adaptive_verification_alpha=1.0,
+        adaptive_verification_alpha_high=0.7,
+        adaptive_verification_alpha_low_concurrency=8,
+        adaptive_verification_alpha_high_concurrency=12,
+    )
+    vals_w = [widen.effective_adaptive_verification_alpha(c) for c in (1, 4, 8, 9, 10, 11, 12, 16)]
+    assert vals_w == pytest.approx([1.0, 1.0, 1.0, 0.925, 0.85, 0.775, 0.7, 0.7])
+
+    for kwargs in (
+        {"adaptive_verification_alpha": 0.0},
+        {"adaptive_verification_alpha": -1.0},
+        {"adaptive_verification_alpha_high": 0.0},
+        {"adaptive_verification_alpha_high": float("nan")},
+        {"adaptive_verification_alpha_low_concurrency": 0},
+        {"adaptive_verification_alpha_low_concurrency": 8.5},
+        {"adaptive_verification_alpha_high_concurrency": 12.5},
+        {"adaptive_verification_alpha_low_concurrency": True},
+        {"adaptive_verification_alpha_high_concurrency": True},
+        {"adaptive_verification_alpha_low_concurrency": 12, "adaptive_verification_alpha_high_concurrency": 12},
+        {"adaptive_verification_alpha_low_concurrency": 16, "adaptive_verification_alpha_high_concurrency": 8},
+    ):
+        with pytest.raises(ValueError):
+            UtilityConfig(16.0, 0.0, 100.0, 0.0, **kwargs)
+
+    survival = (0.674, 0.477, 0.396, 0.329, 0.260, 0.235, 0.108)
+    cond = tuple(survival[i] / (1.0 if i == 0 else survival[i - 1]) for i in range(len(survival)))
+    e_low = expected_output(cond, 8, alpha=0.70)
+    e_unit = expected_output(cond, 8, alpha=1.0)
+    e_high = expected_output(cond, 8, alpha=1.50)
+    assert e_low > e_unit > e_high
+    assert e_unit == pytest.approx(1.0 + sum(survival))
+
+
+def test_learning_scheduler_matches_utility_scheduler_under_concurrency_aware_alpha():
+    from scripts.scheduling_sim.learning_policy import LearningScheduler, PolicyConfig
+    from scripts.scheduling_sim.timing import GraphSpec, TimingObservation
+
+    survival = (0.674, 0.477, 0.396, 0.329, 0.260, 0.235, 0.108)
+    cond = tuple(survival[i] / (1.0 if i == 0 else survival[i - 1]) for i in range(len(survival)))
+    specs_and_ms = (
+        (GraphSpec("d_b4_w1", decode_capacity=4, width=1), 5.65),
+        (GraphSpec("d_b4_w2", decode_capacity=4, width=2), 6.50),
+        (GraphSpec("d_b4_w4", decode_capacity=4, width=4), 7.85),
+        (GraphSpec("d_b4_w8", decode_capacity=4, width=8), 9.89),
+        (GraphSpec("d_b16_w1", decode_capacity=16, width=1), 8.80),
+        (GraphSpec("d_b16_w2", decode_capacity=16, width=2), 11.60),
+        (GraphSpec("d_b16_w4", decode_capacity=16, width=4), 16.90),
+        (GraphSpec("d_b16_w8", decode_capacity=16, width=8), 29.20),
+    )
+    graphs = tuple(
+        Graph(spec.name, ms, decode_capacity=spec.decode_capacity, width=spec.width)
+        for spec, ms in specs_and_ms
+    )
+    catalog_specs = tuple(spec for spec, _ in specs_and_ms)
+    config = UtilityConfig(
+        16.0, 0.0, 100.0, 0.0,
+        adaptive_verification_alpha=1.0,
+        adaptive_verification_alpha_high=1.5,
+        adaptive_verification_alpha_low_concurrency=8,
+        adaptive_verification_alpha_high_concurrency=12,
+    )
+
+    for conc, expected_graph, expected_width, expected_alpha in (
+        (4, "d_b4_w8", 8, 1.0),
+        (16, "d_b16_w2", 2, 1.5),
+    ):
+        views = [View(f"r{i}", 0, 256, cond) for i in range(conc)]
+        util = UtilityScheduler(Value(64), config)
+        util_action = util.choose(views, graphs, 0.0)
+        assert util_action.graph.name == expected_graph
+        assert util_action.graph.width == expected_width
+
+        learner = LearningScheduler(
+            Value(64), config, catalog_specs, PolicyConfig(policy="greedy"), seed=0
+        )
+        for spec, ms in specs_and_ms:
+            learner.seed_observation(TimingObservation(spec.name, -ms, 0.0, ms, 0))
+        decision = learner.choose(views, 0.0)
+        assert decision.action.graph.name == expected_graph
+        assert decision.action.graph.width == expected_width
+        assert decision.action.lanes[0].expected_output == pytest.approx(
+            expected_output(cond, expected_width, alpha=expected_alpha)
+        )
+
+        # Also verify _cohort_actions applies the same effective alpha when scoring cohorts.
+        costs = {spec.name: ms for spec, ms in specs_and_ms}
+        cohort_actions = list(learner._cohort_actions(views, costs, decision.action))
+        matching = [a for a in cohort_actions if a.graph.name == expected_graph]
+        assert matching
+        assert matching[0].lanes[0].expected_output == pytest.approx(
+            expected_output(cond, expected_width, alpha=expected_alpha)
+        )

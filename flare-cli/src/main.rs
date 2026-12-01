@@ -199,6 +199,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
+    args.serving.validate_adaptive_verification_alpha()?;
     let bind = args.bind_address();
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
@@ -346,6 +347,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(alpha) = args.serving.mtp_adaptive_verification_alpha {
         config["mtp_adaptive_verification_alpha"] = alpha.into();
     }
+    if let Some(alpha_high) = args.serving.mtp_adaptive_verification_alpha_high {
+        config["mtp_adaptive_verification_alpha_high"] = alpha_high.into();
+    }
+    if let Some(low) = args.serving.mtp_adaptive_verification_alpha_low_concurrency {
+        config["mtp_adaptive_verification_alpha_low_concurrency"] = (low.get() as u64).into();
+    }
+    if let Some(high) = args.serving.mtp_adaptive_verification_alpha_high_concurrency {
+        config["mtp_adaptive_verification_alpha_high_concurrency"] = (high.get() as u64).into();
+    }
     config["scheduler_policy"] = args.scheduler_policy.into();
     if let Some(value) = args.scheduler_terminal_value {
         config["scheduler_terminal_value"] = value.into();
@@ -486,6 +496,13 @@ fn load_core(
 /// Run one `flare orbit` command as the controller on this machine.
 #[cfg(unix)]
 fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(), orbit::Failure> {
+    if let cli::OrbitCommand::Run(run) = &args.command {
+        if run.name.is_none() {
+            run.serving.validate_adaptive_verification_alpha()?;
+        } else {
+            run.serving.validate_adaptive_verification_alpha_pair()?;
+        }
+    }
     let mut controller =
         orbit::controller::Controller::open(args.orbit_file.as_deref(), args.key_file.as_deref())?;
     match args.command {

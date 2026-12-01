@@ -684,6 +684,7 @@ impl Controller {
         });
         let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
         serving.extend(options.serving.iter().cloned());
+        crate::cli::validate_adaptive_verification_alpha_args(&serving)?;
         // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
         // `spec.serving` so overriding `--roce-ring` <-> `--roce-chain` never conflicts.
         serving.retain(|arg| arg != "--roce-ring" && arg != "--roce-chain");
@@ -3486,5 +3487,136 @@ mod tests {
                 .len(),
             fs::metadata(&nested).unwrap().len()
         );
+    }
+
+    #[test]
+    fn orbit_run_validates_merged_adaptive_verification_alpha_before_staging() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let make_run_options = |name: Option<&str>, serving: Vec<String>| {
+            let crate::cli::Command::Run(run_args) =
+                crate::cli::Cli::try_parse_from(["flare", "run", "/nonexistent/model.safetensors"])
+                    .unwrap()
+                    .command
+            else {
+                panic!()
+            };
+            RunOptions {
+                name: name.map(str::to_owned),
+                persistent: false,
+                nodes: Vec::new(),
+                gpus: Vec::new(),
+                dry_run: true,
+                serving,
+                rank_zero: Vec::new(),
+                roce_ring: false,
+                transfer_streams: None,
+                roce_chain: false,
+                executable: None,
+                detach: false,
+                verify_weights: false,
+                run_args: *run_args,
+            }
+        };
+        let orbit = Orbit {
+            controllers: None,
+            node: Vec::new(),
+            cluster: Default::default(),
+            group: vec![
+                GroupSpec {
+                    name: "plain".into(),
+                    core: "/nonexistent/model.safetensors".into(),
+                    serving: Vec::new(),
+                    rank_zero: Vec::new(),
+                    nodes: Vec::new(),
+                    gpus: Vec::new(),
+                    roce_ring: false,
+                    transfer_streams: None,
+                    roce_chain: false,
+                    executable: None,
+                    publisher_keys: Vec::new(),
+                    trust_store: None,
+                },
+                GroupSpec {
+                    name: "adaptive".into(),
+                    core: "/nonexistent/model.safetensors".into(),
+                    serving: vec![
+                        "--mtp-adaptive-verification-alpha-high".into(),
+                        "1.5".into(),
+                        "--mtp-adaptive-verification-alpha-low-concurrency".into(),
+                        "10".into(),
+                    ],
+                    rank_zero: Vec::new(),
+                    nodes: Vec::new(),
+                    gpus: Vec::new(),
+                    roce_ring: false,
+                    transfer_streams: None,
+                    roce_chain: false,
+                    executable: None,
+                    publisher_keys: Vec::new(),
+                    trust_store: None,
+                },
+            ],
+        };
+        let mut controller = Controller::new(
+            Key::from_seed(&[29; 32]).unwrap(),
+            orbit,
+            temp.path().join("orbit.toml"),
+        );
+
+        let missing_high = controller
+            .run(
+                None,
+                None,
+                make_run_options(
+                    Some("plain"),
+                    vec![
+                        "--mtp-adaptive-verification-alpha-high-concurrency".into(),
+                        "16".into(),
+                    ],
+                ),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_high.contains("require --mtp-adaptive-verification-alpha-high"),
+            "{missing_high}"
+        );
+
+        let inverted_merged = controller
+            .run(
+                None,
+                None,
+                make_run_options(
+                    Some("adaptive"),
+                    vec![
+                        "--mtp-adaptive-verification-alpha-high-concurrency".into(),
+                        "8".into(),
+                    ],
+                ),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            inverted_merged.contains("must satisfy 1 <= low < high"),
+            "{inverted_merged}"
+        );
+
+        let valid_merged = controller
+            .run(
+                None,
+                None,
+                make_run_options(
+                    Some("adaptive"),
+                    vec![
+                        "--mtp-adaptive-verification-alpha-high-concurrency".into(),
+                        "16".into(),
+                    ],
+                ),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(valid_merged.contains("cannot access core"), "{valid_merged}");
     }
 }

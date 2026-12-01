@@ -71,8 +71,10 @@ completion or retains proposals for later verification dispatches.
 
 For prefix-survival estimates `s_i`, expected output at width W is
 `1 + sum(s_1..s_(W-1))`, bounded by actual proposal work, output limits, and
-context capacity. Speculative selection scores raise each `s_i` to the exponent
-`adaptive_verification_alpha`, which defaults to one. Each request tracks
+context capacity. Speculative selection scores raise each `s_i` to the effective adaptive
+verification exponent, which defaults to `adaptive_verification_alpha` (one)
+and optionally interpolates linearly with active decode concurrency when
+`adaptive_verification_alpha_high` is set. Each request tracks
 prefix acceptance. Accepted prefixes
 supply positive observations; a rejection supplies zero to longer offered
 prefixes. Termination censors the remaining suffix. Width-one rounds measure
@@ -692,7 +694,10 @@ Defaults specify these preferences:
 | `terminal_age_price` | 1 | Linear terminal-wait cost coefficient, value/ms² |
 | `adaptation_ms` | 100 | Service-price adaptation time |
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval |
-| `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates in speculative selection scores |
+| `adaptive_verification_alpha` | 1 | Base exponent on prefix-survival estimates in speculative selection scores |
+| `adaptive_verification_alpha_high` | unset | Optional high-concurrency prefix-survival exponent for adaptive verification |
+| `adaptive_verification_alpha_low_concurrency` | 8 | Active decode concurrency at or below which `adaptive_verification_alpha` applies |
+| `adaptive_verification_alpha_high_concurrency` | 12 | Active decode concurrency at or above which `adaptive_verification_alpha_high` applies |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
 These weights express a throughput/cadence tradeoff. They are not graph timing
@@ -708,7 +713,11 @@ override the terminal coefficients after preset selection. Values must be finite
 and nonnegative; zero disables the corresponding preference. Disabling both
 removes terminal service value under throughput policy. These coefficients are
 preferences, not latency bounds. `--mtp-adaptive-verification-alpha` sets
-`adaptive_verification_alpha`; it must be finite and greater than zero, and
+`adaptive_verification_alpha`; it must be finite and greater than zero. Setting
+`--mtp-adaptive-verification-alpha-high` enables linear interpolation with active
+decode concurrency across `adaptive_verification_alpha_low_concurrency` and
+`adaptive_verification_alpha_high_concurrency` (`1 <= low < high`) during
+adaptive verification, leaving fixed-width selection unchanged;
 [the CLI design](cli-design.md) describes its effect.
 
 ## Mixed execution contract

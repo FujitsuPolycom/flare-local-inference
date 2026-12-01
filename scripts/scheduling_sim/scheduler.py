@@ -9,7 +9,8 @@ from .model import Action, Graph, Lane, Value, View, expected_output
 
 
 def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
-               *, lane_value: Callable[[Lane, Graph], float] | None = None) -> list[Action]:
+               *, lane_value: Callable[[Lane, Graph], float] | None = None,
+               alpha: float = 1.0) -> list[Action]:
     if len({v.name for v in views}) != len(views):
         raise ValueError("request names must be unique")
     prefills = [v for v in views if v.remaining_prefill]
@@ -21,7 +22,7 @@ def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
         if graph.decode_capacity:
             for view in decodes:
                 width = min(graph.width, view.output_budget)
-                emitted = expected_output(view.acceptance, width)
+                emitted = expected_output(view.acceptance, width, alpha=alpha)
                 rows.append((view, Lane(view.name, 0, width, emitted, view.weight)))
             # Shape cost is fixed: its optimal subset contains the largest
             # weighted contributions. Empty physical rows earn no work.

@@ -1016,6 +1016,25 @@ pub struct ServingOptions {
         help_heading = "Advanced speculation options")]
     pub mtp_adaptive_verification_alpha: Option<f64>,
 
+    /// High-concurrency exponent on completed prefix-survival scores; linearly interpolated
+    /// from --mtp-adaptive-verification-alpha across active decode concurrency thresholds
+    /// [default: constant alpha].
+    #[arg(long, value_name = "ALPHA", value_parser = verification_alpha,
+        help_heading = "Advanced speculation options")]
+    pub mtp_adaptive_verification_alpha_high: Option<f64>,
+
+    /// Active decode concurrency at or below which --mtp-adaptive-verification-alpha applies
+    /// when --mtp-adaptive-verification-alpha-high is set [default: 8].
+    #[arg(long, value_name = "N",
+        help_heading = "Advanced speculation options")]
+    pub mtp_adaptive_verification_alpha_low_concurrency: Option<NonZeroUsize>,
+
+    /// Active decode concurrency at or above which --mtp-adaptive-verification-alpha-high
+    /// applies [default: 12].
+    #[arg(long, value_name = "N",
+        help_heading = "Advanced speculation options")]
+    pub mtp_adaptive_verification_alpha_high_concurrency: Option<NonZeroUsize>,
+
     /// Compress prefix checkpoints at the VRAM <-> DRAM boundary on CPU (`ZKV1`) or GPU (`GKV1`) [default: prefix_cache.compression, else off].
     #[arg(
         long,
@@ -1119,7 +1138,105 @@ impl Run {
     }
 }
 
+fn validate_adaptive_verification_alpha_values(
+    alpha_high: Option<f64>,
+    low: Option<NonZeroUsize>,
+    high: Option<NonZeroUsize>,
+) -> Result<(), String> {
+    if (low.is_some() || high.is_some()) && alpha_high.is_none() {
+        return Err(
+            "adaptive verification alpha concurrency thresholds require --mtp-adaptive-verification-alpha-high"
+                .into(),
+        );
+    }
+    let c_low = low.map_or(
+        flare_helios::scheduler::DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_LOW_CONCURRENCY,
+        NonZeroUsize::get,
+    );
+    let c_high = high.map_or(
+        flare_helios::scheduler::DEFAULT_ADAPTIVE_VERIFICATION_ALPHA_HIGH_CONCURRENCY,
+        NonZeroUsize::get,
+    );
+    if c_high <= c_low {
+        return Err(
+            "adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates adaptive verification alpha flags in merged Orbit serving arguments before launch.
+pub fn validate_adaptive_verification_alpha_args(args: &[String]) -> Result<(), String> {
+    let mut alpha_high = None;
+    let mut low = None;
+    let mut high = None;
+    let mut iter = args.iter();
+    fn next_value<'a>(
+        flag: &str,
+        inline: Option<&'a str>,
+        iter: &mut std::slice::Iter<'a, String>,
+    ) -> Result<&'a str, String> {
+        match inline {
+            Some(value) => Ok(value),
+            None => iter
+                .next()
+                .map(String::as_str)
+                .ok_or_else(|| format!("{flag} requires a value")),
+        }
+    }
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--mtp-adaptive-verification-alpha-high" => {
+                alpha_high = Some(verification_alpha(next_value(flag, inline, &mut iter)?)?);
+            }
+            "--mtp-adaptive-verification-alpha-low-concurrency" => {
+                low = Some(
+                    next_value(flag, inline, &mut iter)?
+                        .parse::<NonZeroUsize>()
+                        .map_err(|_| "adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high".to_owned())?,
+                );
+            }
+            "--mtp-adaptive-verification-alpha-high-concurrency" => {
+                high = Some(
+                    next_value(flag, inline, &mut iter)?
+                        .parse::<NonZeroUsize>()
+                        .map_err(|_| "adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high".to_owned())?,
+                );
+            }
+            _ => {}
+        }
+    }
+    validate_adaptive_verification_alpha_values(alpha_high, low, high)
+}
+
 impl ServingOptions {
+    pub fn validate_adaptive_verification_alpha(&self) -> Result<(), String> {
+        validate_adaptive_verification_alpha_values(
+            self.mtp_adaptive_verification_alpha_high,
+            self.mtp_adaptive_verification_alpha_low_concurrency,
+            self.mtp_adaptive_verification_alpha_high_concurrency,
+        )
+    }
+
+    pub fn validate_adaptive_verification_alpha_pair(&self) -> Result<(), String> {
+        if let (Some(low), Some(high)) = (
+            self.mtp_adaptive_verification_alpha_low_concurrency,
+            self.mtp_adaptive_verification_alpha_high_concurrency,
+        ) && high.get() <= low.get()
+        {
+            return Err(
+                "adaptive verification alpha concurrency thresholds must satisfy 1 <= low < high"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn select_gpus(&mut self, local_ranks: usize) {
         if self.gpus.is_empty() {
             self.gpus = (0..local_ranks as i32).collect();
@@ -1171,6 +1288,24 @@ impl ServingOptions {
             options.extend([
                 "--mtp-adaptive-verification-alpha".into(),
                 alpha.to_string(),
+            ]);
+        }
+        if let Some(alpha_high) = self.mtp_adaptive_verification_alpha_high {
+            options.extend([
+                "--mtp-adaptive-verification-alpha-high".into(),
+                alpha_high.to_string(),
+            ]);
+        }
+        if let Some(low) = self.mtp_adaptive_verification_alpha_low_concurrency {
+            options.extend([
+                "--mtp-adaptive-verification-alpha-low-concurrency".into(),
+                low.to_string(),
+            ]);
+        }
+        if let Some(high) = self.mtp_adaptive_verification_alpha_high_concurrency {
+            options.extend([
+                "--mtp-adaptive-verification-alpha-high-concurrency".into(),
+                high.to_string(),
             ]);
         }
         if let Some(storage) = self.embedding_table_storage {
@@ -1967,6 +2102,149 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn concurrency_aware_adaptive_verification_alpha_is_validated_and_forwarded() {
+        let default_args = run(&["flare", "run", "model.safetensors"]);
+        assert_eq!(default_args.mtp_adaptive_verification_alpha_high, None);
+        assert_eq!(default_args.mtp_adaptive_verification_alpha_low_concurrency, None);
+        assert_eq!(default_args.mtp_adaptive_verification_alpha_high_concurrency, None);
+        assert!(default_args.validate_adaptive_verification_alpha().is_ok());
+
+        for (alpha, alpha_high, c_low, c_high) in [
+            ("1.0", "1.5", "8", "12"),
+            ("1.0", "0.7", "4", "16"),
+            ("0.75", "1.25", "6", "10"),
+        ] {
+            let args = run(&[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--mtp-adaptive-verification-alpha",
+                alpha,
+                "--mtp-adaptive-verification-alpha-high",
+                alpha_high,
+                "--mtp-adaptive-verification-alpha-low-concurrency",
+                c_low,
+                "--mtp-adaptive-verification-alpha-high-concurrency",
+                c_high,
+            ]);
+            assert!(args.validate_adaptive_verification_alpha().is_ok());
+            assert_eq!(args.mtp_adaptive_verification_alpha, Some(alpha.parse().unwrap()));
+            assert_eq!(args.mtp_adaptive_verification_alpha_high, Some(alpha_high.parse().unwrap()));
+            assert_eq!(
+                args.mtp_adaptive_verification_alpha_low_concurrency,
+                Some(NonZeroUsize::new(c_low.parse().unwrap()).unwrap())
+            );
+            assert_eq!(
+                args.mtp_adaptive_verification_alpha_high_concurrency,
+                Some(NonZeroUsize::new(c_high.parse().unwrap()).unwrap())
+            );
+            let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+            forwarded.extend(args.rank_options());
+            let Command::Run(peer) = Cli::try_parse_from(forwarded).unwrap().command else {
+                panic!()
+            };
+            assert_eq!(peer.mtp_adaptive_verification_alpha, args.mtp_adaptive_verification_alpha);
+            assert_eq!(peer.mtp_adaptive_verification_alpha_high, args.mtp_adaptive_verification_alpha_high);
+            assert_eq!(
+                peer.mtp_adaptive_verification_alpha_low_concurrency,
+                args.mtp_adaptive_verification_alpha_low_concurrency
+            );
+            assert_eq!(
+                peer.mtp_adaptive_verification_alpha_high_concurrency,
+                args.mtp_adaptive_verification_alpha_high_concurrency
+            );
+        }
+
+        for value in ["0", "-0.5", "NaN", "inf", "-inf", "invalid"] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    &format!("--mtp-adaptive-verification-alpha-high={value}"),
+                ])
+                .is_err()
+            );
+        }
+        for flag in [
+            "--mtp-adaptive-verification-alpha-low-concurrency=0",
+            "--mtp-adaptive-verification-alpha-high-concurrency=0",
+        ] {
+            assert!(Cli::try_parse_from(["flare", "run", "model.safetensors", flag]).is_err());
+        }
+        for (flag, value) in [
+            ("--mtp-adaptive-verification-alpha-low-concurrency", "4"),
+            ("--mtp-adaptive-verification-alpha-high-concurrency", "16"),
+        ] {
+            let missing_high = run(&["flare", "run", "model.safetensors", flag, value]);
+            assert!(missing_high.validate_adaptive_verification_alpha().is_err());
+        }
+        for bad_args in [
+            vec![
+                "--mtp-adaptive-verification-alpha-high", "1.5",
+                "--mtp-adaptive-verification-alpha-low-concurrency", "12",
+                "--mtp-adaptive-verification-alpha-high-concurrency", "12",
+            ],
+            vec![
+                "--mtp-adaptive-verification-alpha-high", "1.5",
+                "--mtp-adaptive-verification-alpha-low-concurrency", "16",
+                "--mtp-adaptive-verification-alpha-high-concurrency", "12",
+            ],
+            vec![
+                "--mtp-adaptive-verification-alpha-high", "1.5",
+                "--mtp-adaptive-verification-alpha-low-concurrency", "12",
+            ],
+            vec![
+                "--mtp-adaptive-verification-alpha-high", "1.5",
+                "--mtp-adaptive-verification-alpha-high-concurrency", "8",
+            ],
+        ] {
+            let mut argv = vec!["flare", "run", "model.safetensors"];
+            argv.extend(&bad_args);
+            assert!(run(&argv).validate_adaptive_verification_alpha().is_err());
+            let owned: Vec<String> = bad_args.iter().map(|s| (*s).to_owned()).collect();
+            assert!(validate_adaptive_verification_alpha_args(&owned).is_err());
+        }
+
+        // Merged Orbit serving arguments: saved group supplies alpha_high, CLI overrides low/high.
+        assert!(validate_adaptive_verification_alpha_args(&[]).is_ok());
+        assert!(
+            validate_adaptive_verification_alpha_args(&[
+                "--mtp-adaptive-verification-alpha-high".into(),
+                "1.5".into(),
+                "--mtp-adaptive-verification-alpha-low-concurrency=4".into(),
+            ])
+            .is_ok()
+        );
+        for missing_high_args in [
+            vec!["--mtp-adaptive-verification-alpha-low-concurrency".into(), "4".into()],
+            vec!["--mtp-adaptive-verification-alpha-high-concurrency".into(), "16".into()],
+        ] {
+            assert!(validate_adaptive_verification_alpha_args(&missing_high_args).is_err());
+        }
+        let Command::Orbit(orbit_bad) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "--name",
+            "saved",
+            "--mtp-adaptive-verification-alpha-low-concurrency",
+            "12",
+            "--mtp-adaptive-verification-alpha-high-concurrency",
+            "8",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let OrbitCommand::Run(orbit_bad) = orbit_bad.command else {
+            panic!()
+        };
+        assert!(orbit_bad.serving.validate_adaptive_verification_alpha_pair().is_err());
     }
 
     #[test]

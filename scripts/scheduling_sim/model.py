@@ -7,16 +7,18 @@ from dataclasses import dataclass
 from math import isfinite
 
 
-def expected_output(probabilities: tuple[float, ...], width: int) -> float:
+def expected_output(probabilities: tuple[float, ...], width: int, *, alpha: float = 1.0) -> float:
     if width < 1 or width > len(probabilities) + 1:
         raise ValueError("verification width exceeds the acceptance profile")
     if any(not isfinite(p) or not 0 <= p <= 1 for p in probabilities):
         raise ValueError("conditional acceptance probabilities must be in [0, 1]")
+    if not isfinite(alpha) or alpha <= 0:
+        raise ValueError("adaptive verification alpha must be positive and finite")
     survival = 1.0
     output = 1.0
     for probability in probabilities[:width - 1]:
         survival *= probability
-        output += survival
+        output += survival if alpha == 1.0 else survival ** alpha
     return output
 
 
