@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 from dataclasses import replace
 from itertools import combinations
 from math import exp, log
@@ -397,7 +398,7 @@ def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget(
     # Saturated batch (4/20 > 5/45) with a single queued prefill yields zero coalescing bonus.
     policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
     policy.prepare([*decoders, View("p0", 512, 256, ())], graphs)
-    assert not policy._coalesce_token
+    assert not policy._coalesce_token and not policy._coalesce_per_ms
 
     # Single-token output budget finishes on prefill and never enters decode, so bonus is zero.
     graphs_growing = (
@@ -406,7 +407,7 @@ def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget(
         Graph("decode-b2", 22.0, decode_capacity=2),
     )
     policy.prepare([View("d0", 0, 256, ()), View("p0", 512, 1, ())], graphs_growing)
-    assert not policy._coalesce_token
+    assert not policy._coalesce_token and not policy._coalesce_per_ms
 
     # With 4 queued prefills and a faster B=8 bucket (8/32 > 4/20), multi-step K->K+m activates.
     graphs_jump = (
@@ -416,4 +417,304 @@ def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget(
     )
     prefills = [View(f"p{i}", 512, 256, ()) for i in range(4)]
     policy.prepare([*decoders, *prefills], graphs_jump)
-    assert all(policy._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)
+    assert all(policy._coalesce_per_ms.get(p.name, 0.0) > 0.0 for p in prefills)
+
+
+def test_coalescing_cohort_average_horizon_and_time_potential_preserve_tails():
+    graphs = (
+        Graph("prefill-128", 18.0, prefill_capacity=128),
+        Graph("prefill-512", 29.0, prefill_capacity=512),
+        Graph("prefill-1024", 39.0, prefill_capacity=1024),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 28.0, decode_capacity=8),
+    )
+    cfg = UtilityConfig(16, 0, 100, 0.0, "service", 64.0)
+
+    # Staggered cohort [2, 200, 200, 200] must retain cohort-averaged horizon (48.5/64),
+    # not collapse to min(rem_i) = 2.
+    staggered = [View("d0", 0, 2, ()), *(View(f"d{i}", 0, 200, ()) for i in range(1, 4))]
+    full = [View(f"d{i}", 0, 200, ()) for i in range(4)]
+    prefills = [View(f"p{i}", 550, 200, ()) for i in range(4)]
+    p_stag = UtilityScheduler(Value(64), cfg)
+    p_full = UtilityScheduler(Value(64), cfg)
+    p_stag.prepare([*staggered, *prefills], graphs)
+    p_full.prepare([*full, *prefills], graphs)
+    raw_stag = p_stag._coalesce_per_ms["p0"] * math.exp(p_stag.log_scale)
+    raw_full = p_full._coalesce_per_ms["p0"] * math.exp(p_full.log_scale)
+    assert math.isclose(raw_stag / raw_full, (2.0 + 64.0 * 3) / (4.0 * 64.0), rel_tol=1e-9)
+
+    # On a 550-token prompt (T_min(550) = 39ms via prefill-1024; slicing 512 leaves 38 tokens
+    # needing 18ms), time-potential coalescing strictly prefers finishing in prefill-1024
+    # (delta_ms = 39ms, rate = V/39) over slicing into prefill-512 (delta_ms = 21ms, rate = 21/29 * V/39).
+    from scripts.scheduling_sim.model import Lane
+    p_nocoal = UtilityScheduler(Value(64), UtilityConfig(16, 0, 100, 0.0, "service", 0.0))
+    p_nocoal.prepare([*full, *prefills], graphs)
+    coal_1024 = (
+        p_full.lane_value(Lane("p0", 550, 1, 1.0, 1.0)) * math.exp(p_full.log_scale)
+        - p_nocoal.lane_value(Lane("p0", 550, 1, 1.0, 1.0)) * math.exp(p_nocoal.log_scale)
+    )
+    coal_512 = (
+        p_full.lane_value(Lane("p0", 512, 1, 0.0, 1.0)) * math.exp(p_full.log_scale)
+        - p_nocoal.lane_value(Lane("p0", 512, 1, 0.0, 1.0)) * math.exp(p_nocoal.log_scale)
+    )
+    assert math.isclose(coal_1024 / 39.0, raw_full, rel_tol=1e-9)
+    assert math.isclose(coal_512 / 29.0, raw_full * (21.0 / 29.0), rel_tol=1e-9)
+    assert coal_1024 / 39.0 > coal_512 / 29.0
+
+    # End-to-end choose(): with intrinsic + coalescing scoring (zero initial fairness bias),
+    # on the 550-token prompt prefill-1024 beats tail-creating prefill-512 and decode-b4.
+    p_choose = UtilityScheduler(Value(64), UtilityConfig(0, 0, 100, 0.0, "service", 64.0))
+    chosen_full = p_choose.choose([*full, *prefills], graphs)
+    assert chosen_full.graph.name == "prefill-1024"
+    assert chosen_full.lanes[0].prefill == 550
+
+    # After an earlier chunk (or anchor split) leaves a 5-token residual tail (rem=5, T_min=18ms),
+    # the tail retains the full coalescing unlock rate V_unlock / T_min(init) via lane_value()
+    # instead of collapsing to 5 / 550 (~0.9%), and choose() dispatches prefill-128 for p0.
+    tail_views = [*full, View("p0", 5, 200, ()), *prefills[1:]]
+    p_full.prepare(tail_views, graphs)
+    p_nocoal.prepare(tail_views, graphs)
+    tail_coal = (
+        p_full.lane_value(Lane("p0", 5, 1, 1.0, 1.0)) * math.exp(p_full.log_scale)
+        - p_nocoal.lane_value(Lane("p0", 5, 1, 1.0, 1.0)) * math.exp(p_nocoal.log_scale)
+    )
+    assert math.isclose(tail_coal / 18.0, raw_full, rel_tol=1e-9)
+    all_tails = [*full, *(View(f"p{i}", 5, 200, ()) for i in range(4))]
+    chosen_tail = p_choose.choose(all_tails, graphs)
+    assert chosen_tail.graph.name == "prefill-128"
+    assert chosen_tail.lanes[0].prefill == 5
+
+
+def test_coalescing_exact_multi_bucket_dp_and_cold_start_fallback():
+    # Standard 2 + p/64 ms catalog: T_min(3072) = 2048(34) + 1024(18) = 52 ms < T_min(4096) = 66 ms,
+    # T_min(3584) = 2048(34) + 1024(18) + 512(10) = 62 ms.
+    std_graphs = tuple(
+        Graph(f"prefill-{p}", 2.0 + p / 64.0, prefill_capacity=p)
+        for p in (64, 128, 256, 512, 1024, 2048, 4096)
+    ) + (
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 28.0, decode_capacity=8),
+    )
+    cfg = UtilityConfig(16, 0, 100, 0.0, "service", 64.0)
+    sched = UtilityScheduler(Value(64), cfg)
+    decoders = [View(f"d{i}", 0, 200, ()) for i in range(4)]
+    prefills = [View(f"p{i}", 4096, 200, ()) for i in range(4)]
+    sched.prepare([*decoders, *prefills], std_graphs)
+    assert math.isclose(sched._min_prefill_time_ms(4096), 66.0, rel_tol=1e-12)
+    assert math.isclose(sched._min_prefill_time_ms(3072), 52.0, rel_tol=1e-12)
+    assert math.isclose(sched._min_prefill_time_ms(3584), 62.0, rel_tol=1e-12)
+    # Verify exact monotonicity across all sub-chunk remainders.
+    prev = 0.0
+    for rem in range(1, 4097):
+        cur = sched._min_prefill_time_ms(rem)
+        assert cur >= prev - 1e-12
+        prev = cur
+
+    # Wide bucket gap [128:18, 512:29, 1024:39, 4096:150]: T_min(2500) = 1024 + 1024 + 512 = 107 ms.
+    wide_graphs = (
+        Graph("prefill-128", 18.0, prefill_capacity=128),
+        Graph("prefill-512", 29.0, prefill_capacity=512),
+        Graph("prefill-1024", 39.0, prefill_capacity=1024),
+        Graph("prefill-4096", 150.0, prefill_capacity=4096),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 28.0, decode_capacity=8),
+    )
+    sched_wide = UtilityScheduler(Value(64), cfg)
+    sched_wide.prepare([*decoders, *(View(f"p{i}", 2500, 200, ()) for i in range(4))], wide_graphs)
+    assert math.isclose(sched_wide._min_prefill_time_ms(2500), 107.0, rel_tol=1e-12)
+    assert math.isclose(sched_wide._min_prefill_time_ms(1476), 68.0, rel_tol=1e-12)
+
+    # Cold-start fallback when no prefill graph is in known_graphs: uses uniform _coalesce_token.
+    sched_cold = UtilityScheduler(Value(64), cfg)
+    sched_cold.prepare(
+        [*decoders, *prefills],
+        std_graphs,
+        known_graphs={"decode-b4", "decode-b8"},
+    )
+    assert not sched_cold._coalesce_per_ms
+    assert all(sched_cold._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)
+
+
+def test_coalescing_bounded_1d_dp_adversarial_catalogs():
+    import time
+
+    cfg = UtilityConfig(16, 0, 100, 0.0, "service", 64.0)
+    decoders = [View(f"d{i}", 0, 200, ()) for i in range(4)]
+
+    # 1. Adversarial 25-bucket 64-aligned catalog: [16000, 16064, ..., 16000 + 64 * 23, 262144], rem=192064.
+    caps_64 = [16000 + 64 * i for i in range(24)] + [262144]
+    graphs_64 = tuple(
+        Graph(
+            f"prefill-{cap}",
+            cap * (0.010002 if i == 0 else (0.010000 if i == len(caps_64) - 1 else 0.010050)),
+            prefill_capacity=cap,
+        )
+        for i, cap in enumerate(caps_64)
+    ) + (
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 28.0, decode_capacity=8),
+    )
+    sched_64 = UtilityScheduler(Value(64), cfg)
+    prefills_64 = [View(f"p{i}", 192064, 200, ()) for i in range(4)]
+    t0 = time.perf_counter()
+    sched_64.prepare([*decoders, *prefills_64], graphs_64)
+    val_64 = sched_64._min_prefill_time_ms(192064)
+    elapsed_64_ms = (time.perf_counter() - t0) * 1000.0
+    assert sched_64._min_prefill_time_ms(0) == 0.0
+    assert math.isfinite(val_64) and val_64 > 0.0
+    assert elapsed_64_ms < 5.0, f"25-bucket 64-aligned DP took {elapsed_64_ms:.2f}ms (>= 5ms)"
+    prev = 0.0
+    for rem in range(1, 262144 * 2 + 1, 512):
+        cur = sched_64._min_prefill_time_ms(rem)
+        assert cur >= prev - 1e-12
+        prev = cur
+    assert (
+        sched_64._min_prefill_time_ms(262143)
+        <= sched_64._min_prefill_time_ms(262144) + 1e-12
+        <= sched_64._min_prefill_time_ms(262145) + 1e-12
+    )
+
+    # 2. Adversarial 25-bucket gcd=2 catalog: [500, 502, ..., 546, 8192], rem in {4001, 6001, 7501}.
+    caps_2 = [500 + 2 * i for i in range(24)] + [8192]
+    graphs_2 = tuple(
+        Graph(
+            f"prefill-{cap}",
+            cap * (0.010002 if i == 0 else (0.010000 if i == len(caps_2) - 1 else 0.010050)),
+            prefill_capacity=cap,
+        )
+        for i, cap in enumerate(caps_2)
+    ) + (
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 28.0, decode_capacity=8),
+    )
+    sched_2 = UtilityScheduler(Value(64), cfg)
+    prefills_2 = [View(f"p{i}", 7501, 200, ()) for i in range(4)]
+    t1 = time.perf_counter()
+    sched_2.prepare([*decoders, *prefills_2], graphs_2)
+    vals_2 = [sched_2._min_prefill_time_ms(r) for r in (4001, 6001, 7501)]
+    elapsed_2_ms = (time.perf_counter() - t1) * 1000.0
+    assert all(math.isfinite(v) and v > 0.0 for v in vals_2)
+    assert elapsed_2_ms < 5.0, f"25-bucket gcd=2 DP took {elapsed_2_ms:.2f}ms (>= 5ms)"
+    prev2 = 0.0
+    for rem in range(1, 8192 * 2 + 1, 17):
+        cur = sched_2._min_prefill_time_ms(rem)
+        assert cur >= prev2 - 1e-12
+        prev2 = cur
+
+
+def test_coalescing_coarse_dp_downward_quantization_prevents_phantom_slicing():
+    # Verify conservative downward quantization eliminates phantom 1-token cliffs at m * chunk_cap,
+    # prices small tails (rem <= cap < step) via exact single launches, and causes choose() to
+    # select prefill-262144 on an exact 262144-token prompt across both coarse 64-aligned catalogs.
+    base_caps = [16000 + 64 * i for i in range(24)] + [262144]
+    with_512_caps = [512] + base_caps
+    decoders = [View(f"d{i}", 0, 200, ()) for i in range(4)]
+    cfg_choose = UtilityConfig(0, 0, 100, 0.0, "service", 64.0)
+
+    for label, caps in (("no_512", base_caps), ("with_512", with_512_caps)):
+        graphs = tuple(
+            Graph(
+                f"prefill-{cap}",
+                cap * (
+                    0.010000 if cap == 262144
+                    else 0.010002 if cap == 16000
+                    else 0.010060 if cap == 512
+                    else 0.010050
+                ),
+                prefill_capacity=cap,
+            )
+            for cap in caps
+        ) + (
+            Graph("decode-b4", 20.0, decode_capacity=4),
+            Graph("decode-b8", 28.0, decode_capacity=8),
+        )
+        prefills = [View(f"p{i}", 262144, 200, ()) for i in range(4)]
+        sched = UtilityScheduler(Value(64), cfg_choose)
+        sched.prepare([*decoders, *prefills], graphs)
+        assert math.isclose(
+            sched._min_prefill_time_ms(262143),
+            sched._min_prefill_time_ms(262144),
+            rel_tol=1e-12,
+        ), f"{label}: phantom 1-token cliff at chunk_cap"
+        assert math.isclose(
+            sched._min_prefill_time_ms(2 * 262144 - 1),
+            sched._min_prefill_time_ms(2 * 262144),
+            rel_tol=1e-12,
+        ), f"{label}: phantom 1-token cliff at 2 * chunk_cap"
+        chosen = sched.choose([*decoders, *prefills], graphs)
+        assert chosen.graph.name == "prefill-262144", f"{label}: got {chosen.graph.name}"
+        assert chosen.lanes[0].prefill == 262144
+
+    # Exact single-launch pricing for rem <= cap < step (rem=5, cap=128, step=512).
+    small_tail_graphs = (
+        Graph("prefill-128", 18.0, prefill_capacity=128),
+        Graph("prefill-16000", 160.032, prefill_capacity=16000),
+        Graph("prefill-262144", 2621.44, prefill_capacity=262144),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 28.0, decode_capacity=8),
+    )
+    sched_small = UtilityScheduler(Value(64), cfg_choose)
+    sched_small.prepare([*decoders, View("p0", 262144, 200, ())], small_tail_graphs)
+    assert math.isclose(sched_small._min_prefill_time_ms(5), 18.0, rel_tol=1e-12)
+    assert math.isclose(sched_small._min_prefill_time_ms(128), 18.0, rel_tol=1e-12)
+    assert math.isclose(sched_small._min_prefill_time_ms(129), 72.0, rel_tol=1e-12)
+    assert math.isclose(
+        sched_small._min_prefill_time_ms(262143),
+        sched_small._min_prefill_time_ms(262144),
+        rel_tol=1e-12,
+    )
+
+    # Adversarial coarse catalogs from prime, dense, single-small, and tiny-bucket regimes.
+    primes = [
+        503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607,
+        613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701,
+    ]
+    adversarial_cases = [
+        (
+            "prime_8192",
+            [(p, p * 0.01005) for p in primes] + [(8192, 81.92)],
+            8192,
+        ),
+        (
+            "dense_36_16384",
+            [(256, 2.58)] + [(273 + 17 * i, (273 + 17 * i) * 0.01005) for i in range(34)] + [(16384, 163.84)],
+            16384,
+        ),
+        (
+            "single_33_16384",
+            [(33, 0.30), (16384, 100.0)],
+            16384,
+        ),
+        (
+            "tiny_low_16384",
+            [(1, 0.15), (3, 0.20), (7, 0.25), (16384, 100.0)],
+            16384,
+        ),
+        (
+            "tiny_floor_16384",
+            [(1, 10.0), (3, 10.2), (7, 10.5), (16384, 100.0)],
+            16384,
+        ),
+    ]
+    for label, buckets, chunk_cap in adversarial_cases:
+        graphs = tuple(
+            Graph(f"prefill-{cap}", ms, prefill_capacity=cap) for cap, ms in buckets
+        ) + (
+            Graph("decode-b4", 20.0, decode_capacity=4),
+            Graph("decode-b8", 28.0, decode_capacity=8),
+        )
+        prefills = [View(f"p{i}", chunk_cap, 200, ()) for i in range(4)]
+        sched = UtilityScheduler(Value(64), cfg_choose)
+        sched.prepare([*decoders, *prefills], graphs)
+        assert math.isclose(
+            sched._min_prefill_time_ms(chunk_cap - 1),
+            sched._min_prefill_time_ms(chunk_cap),
+            rel_tol=1e-12,
+        ), f"{label}: phantom cliff at {chunk_cap}"
+        chosen = sched.choose([*decoders, *prefills], graphs)
+        assert chosen.graph.name == f"prefill-{chunk_cap}", f"{label}: got {chosen.graph.name}"
+        assert chosen.lanes[0].prefill == chunk_cap
+        if label == "tiny_floor_16384":
+            assert math.isclose(sched._min_prefill_time_ms(1), 10.0, rel_tol=1e-12)
+            assert math.isclose(sched._min_prefill_time_ms(5), 10.5, rel_tol=1e-12)
+            assert math.isclose(sched._min_prefill_time_ms(100), 100.0, rel_tol=1e-12)

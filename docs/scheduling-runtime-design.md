@@ -219,14 +219,24 @@ output delivery: g/z
 
 When active decoders are under-batched relative to the measured decode or
 speculative catalog and queued prefills can enter decode (`max_new_tokens > 1`,
-not `prompt_logprobs`), each queued prefiller's per-token prefill price receives
-an additional coalescing continuation term pricing the multi-step `K -> K + m`
-decode-batch throughput surplus over a bounded per-stream decode horizon
-(`coalescing_horizon_tokens`, default `64.0`, clamped to each prefiller's
-post-prefill output budget and the active decoders' minimum remaining budget),
-amortized uniformly across the prefiller's uncached prompt tokens so total
-credit sums to 1× regardless of chunking and chunk sizing stays smooth under
-active decoder waiting age. The surplus is valued at intrinsic
+not `prompt_logprobs`), each queued prefiller receives a coalescing continuation
+term pricing the multi-step `K -> K + m` decode-batch throughput surplus over a
+bounded cohort-averaged output horizon (`coalescing_horizon_tokens`, default
+`64.0`, clamped per active decoder to the smaller of the prefiller's
+post-prefill output budget and that decoder's remaining output budget, then
+averaged across active decoders). When the core's eligible prefill or terminal-prefill catalog has measured
+durations, the surplus is normalized by the monotone minimal measured GPU
+prefill time `T_min` evaluated at the request's fixed reference context
+(`admission_reused_tokens`)—using closed-form affine summation for full chunks,
+a bounded monotone 1D dynamic program for sub-chunk remainders at
+`ref_pos + full_chunks * chunk_cap`, and phase-invariant terminal-completion
+composition when `TERMINAL_PREFILL` graphs are declared—and credited by the
+telescoping potential reduction `max(0, T_min(rem) - T_min(rem - work))`. This
+bounds total coalescing credit to at most 1× across chunks, penalizes
+suboptimal tail-creating splits in proportion to their added prefill time,
+avoids zero-credit cliffs on intermediate chunks, and preserves the full unlock
+rate on residual tails; unmeasured cold-start catalogs fall back to uniform
+amortization across uncached prompt tokens. The surplus is valued at intrinsic
 `output_token_value`, avoiding amplification of low-rate fairness prices, and
 vanishes when active decode capacity is already saturated or when a queued
 prefiller cannot enter decode (`max_new_tokens == 1`).

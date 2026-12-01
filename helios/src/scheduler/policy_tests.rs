@@ -6930,3 +6930,1576 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
     let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, true), 8);
     assert!((opt - expected_opt).abs() < 1e-12, "opt={opt} != expected={expected_opt}");
 }
+
+#[test]
+fn coalescing_cohort_average_and_time_potential_prevent_tail_collapse_and_slicing() {
+    // Catalog modeled after SM120 TP4: prefill 128=18ms, 512=29ms, 1024=39ms;
+    // speculative decode B=4 W=4=8ms vs B=8 W=4=11ms.
+    let mut s = interactive_engine(8, true);
+    s.prefill_graphs(&[128, 512, 1024, 4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| {
+        !g.kind.is_prefill()
+            || matches!(g.token_capacity, 128 | 512 | 1024 | 4096)
+    });
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 18 * MS,
+            (GraphKind::Prefill, _, 512) => g.estimated_duration_ns = 29 * MS,
+            (GraphKind::Prefill, _, 1024) => g.estimated_duration_ns = 39 * MS,
+            (GraphKind::Prefill, _, 4096) => g.estimated_duration_ns = 83 * MS,
+            (GraphKind::Speculative, 4, 4) => g.estimated_duration_ns = 8 * MS,
+            (GraphKind::Speculative, 8, 4) => g.estimated_duration_ns = 11 * MS,
+            (GraphKind::Speculative, b, w) => {
+                g.estimated_duration_ns = (6 + b as u64 + w as u64) * MS;
+            }
+            _ => {}
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+
+    // 4 active staggered decoders: one nearly finished (rem=2), three with rem=200.
+    let d0 = add(&mut s, 1, 128, 3);
+    let d1 = add(&mut s, 2, 128, 201);
+    let d2 = add(&mut s, 3, 128, 201);
+    let d3 = add(&mut s, 4, 128, 201);
+    ready(&mut s, &[d0, d1, d2, d3]);
+    for &h in &[d0, d1, d2, d3] {
+        for _ in 0..16 {
+            s.request_mut(h).unwrap().acceptance.observe(0, 7, 3, true, None);
+        }
+    }
+    // 4 queued 550-token prefills.
+    let p0 = add(&mut s, 5, 550, 200);
+    let p1 = add(&mut s, 6, 550, 200);
+    let p2 = add(&mut s, 7, 550, 200);
+    let p3 = add(&mut s, 8, 550, 200);
+    for &h in &[p0, p1, p2, p3] {
+        initialize(&mut s, h);
+    }
+
+    // 1. Cohort-averaged horizon must stay large (~48.5/64) instead of collapsing to 2/64.
+    let (tok_log, time_log) = s.coalescing_prefill_log_bonus();
+    assert!(tok_log[p0.slot as usize].is_infinite());
+    assert!(time_log[p0.slot as usize].is_finite());
+    let rate_staggered = time_log[p0.slot as usize].exp();
+
+    // Compare with a full-budget cohort (rem=200 for all 4 decoders).
+    s.request_mut(d0).unwrap().max_new_tokens = 201;
+    let (_, time_log_full) = s.coalescing_prefill_log_bonus();
+    let rate_full = time_log_full[p0.slot as usize].exp();
+    // Staggered rate must retain >70% of full-budget rate (exact cohort-avg ratio ~48.5/64 = 0.758
+    // modulated by mean_capped_output for W=4 on rem=2 vs 200).
+    assert!(
+        rate_staggered > rate_full * 0.70,
+        "staggered coalescing rate {rate_staggered} collapsed relative to full {rate_full}"
+    );
+
+    // 2. For a 550-token prompt (512=29ms + 128=18ms = 47ms vs 1024=39ms), time-potential
+    // delta_ms credits 39ms on full 1024 vs 21ms on tail-creating 512, so coalescing rate
+    // strictly favors finishing in prefill-1024 (39/39 = 1.0x) over slicing (21/29 = 0.724x).
+    let (values, _, scale_full) = s.lane_values(0);
+    let r = s.request(p0).unwrap();
+    let delta_1024 = s.prefill_coalescing_delta_ms(r, 0, 550, values[p0.slot as usize]);
+    let delta_512 = s.prefill_coalescing_delta_ms(r, 0, 512, values[p0.slot as usize]);
+    assert!((delta_1024 - 39.0).abs() < 1e-9, "delta_1024={delta_1024}");
+    assert!((delta_512 - 21.0).abs() < 1e-9, "delta_512={delta_512}");
+    let coal_rate_1024 = values[p0.slot as usize].coalesce_per_ms * scale_full.exp() * delta_1024 / 39.0;
+    let coal_rate_512 = values[p0.slot as usize].coalesce_per_ms * scale_full.exp() * delta_512 / 29.0;
+    assert!(
+        coal_rate_1024 > coal_rate_512 * 1.35,
+        "expected full 1024 coalescing rate ({coal_rate_1024}) to beat 512 slice ({coal_rate_512})"
+    );
+
+    // 3. A 5-token residual tail (e.g. after an anchor split) retains delta_ms = T_min(5) = 18ms,
+    // earning the full coalescing unlock rate (V_unlock / T_min(550)) rather than 5/550 (~0.9%).
+    {
+        let r_mut = s.request_mut(p0).unwrap();
+        r_mut.consumed_tokens = 545;
+        r_mut.scheduled_consumed = 545;
+    }
+    let (values_tail, _, scale_tail) = s.lane_values(0);
+    let r_tail = s.request(p0).unwrap();
+    let delta_tail = s.prefill_coalescing_delta_ms(r_tail, 545, 5, values_tail[p0.slot as usize]);
+    assert!((delta_tail - 18.0).abs() < 1e-9, "delta_tail={delta_tail}");
+    let tail_coal_rate =
+        (values_tail[p0.slot as usize].coalesce_per_ms * scale_tail.exp() * delta_tail) / 18.0;
+    assert!(
+        (tail_coal_rate - rate_full).abs() / rate_full < 1e-9,
+        "tail_coal_rate={tail_coal_rate} != rate_full={rate_full}"
+    );
+
+    // 4. End-to-end select_plan(): on the 5-token residual tail, the scheduler selects
+    // prefill-128 for p0 to complete cleanly into decode rather than stalling behind decoders.
+    let tail_plan = s.select_plan().expect("tail prefill plan");
+    assert_eq!(tail_plan.step.kind, GraphKind::Prefill);
+    assert_eq!(tail_plan.step.token_capacity, 128);
+    assert_eq!(tail_plan.step.lanes.len(), 1);
+    assert_eq!(tail_plan.step.lanes[0].request, p0);
+    assert_eq!(tail_plan.step.lanes[0].tokens, 5);
+
+    // On a fresh 550-token prompt at intrinsic + coalescing pricing (without the 8x step-0
+    // fairness initialization burst), select_plan() chooses whole-prompt prefill-1024 (550 tokens)
+    // rather than tail-creating prefill-512 (512 tokens).
+    let mut s_full = interactive_engine(8, true);
+    s_full.prefill_graphs(&[128, 512, 1024, 4096]).unwrap();
+    s_full.measured_graph_durations(&graphs).unwrap();
+    s_full
+        .configure_policy(PolicyConfig {
+            token_fairness: 0.0,
+            ..PolicyConfig::throughput()
+        })
+        .unwrap();
+    let d_full: Vec<_> = (1..=4).map(|id| add(&mut s_full, id, 128, 201)).collect();
+    ready(&mut s_full, &d_full);
+    for &h in &d_full {
+        for _ in 0..16 {
+            s_full.request_mut(h).unwrap().acceptance.observe(0, 7, 3, true, None);
+        }
+    }
+    for id in 5..=8 {
+        let h = add(&mut s_full, id, 550, 200);
+        initialize(&mut s_full, h);
+    }
+    let full_plan = s_full.select_plan().expect("full 550-token prefill plan");
+    assert_eq!(full_plan.step.kind, GraphKind::Prefill);
+    assert_eq!(full_plan.step.token_capacity, 1024);
+    assert_eq!(full_plan.step.lanes[0].tokens, 550);
+
+    // 5. Heterogeneous acceptance curves with staggered output budgets cap expected output
+    // per decoder before averaging (matching scripts/scheduling_sim/utility.py).
+    s.request_mut(d0).unwrap().max_new_tokens = 2; // rem = 1
+    for _ in 0..32 {
+        s.request_mut(d0).unwrap().acceptance.observe(0, 7, 0, false, None);
+    }
+    let (_, time_log_het) = s.coalescing_prefill_log_bonus();
+    assert!(time_log_het[p0.slot as usize].is_finite());
+}
+
+#[test]
+fn coalescing_cold_start_unmeasured_catalog_falls_back_to_token_amortization() {
+    let mut s = interactive_engine(8, false);
+    s.prefill_graphs(&[128, 512, 1024, 4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 128 | 512 | 1024 | 4096));
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity) {
+            (GraphKind::Prefill, _) => g.estimated_duration_ns = 0,
+            (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+
+    let decoders: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+    ready(&mut s, &decoders);
+    let prefills: Vec<_> = (5..=8).map(|id| add(&mut s, id, 550, 200)).collect();
+    for &h in &prefills {
+        initialize(&mut s, h);
+    }
+
+    let (tok_log, time_log) = s.coalescing_prefill_log_bonus();
+    assert!(tok_log[prefills[0].slot as usize].is_finite());
+    assert!(time_log[prefills[0].slot as usize].is_infinite());
+    let plan = s.select_plan().expect("cold-start plan");
+    assert_eq!(plan.step.kind, GraphKind::Prefill);
+    assert_eq!(plan.step.token_capacity, 1024);
+}
+
+#[test]
+fn coalescing_time_potential_exact_multi_bucket_dp_avoids_cliff() {
+    // Standard 2 + p/64 ms catalog: T_min(4096) = 66 ms, T_min(3072) = 34 + 18 = 52 ms,
+    // T_min(3584) = 34 + 18 + 10 = 62 ms.
+    let mut s = interactive_engine(8, false);
+    s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| {
+        !g.kind.is_prefill() || matches!(g.token_capacity, 64 | 128 | 256 | 512 | 1024 | 2048 | 4096)
+    });
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, cap) => {
+                g.estimated_duration_ns = (2 + (cap as u64) / 64) * MS;
+            }
+            (GraphKind::Decode, 4, _) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8, _) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b, _) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+
+    let decoders: Vec<_> = (1..=4).map(|id| add(&mut s, id, 64, 200)).collect();
+    ready(&mut s, &decoders);
+    let p0 = add(&mut s, 5, 4096, 200);
+    let p1 = add(&mut s, 6, 4096, 200);
+    let p2 = add(&mut s, 7, 4096, 200);
+    let p3 = add(&mut s, 8, 4096, 200);
+    for &h in &[p0, p1, p2, p3] {
+        initialize(&mut s, h);
+    }
+
+    let (values, _, _) = s.lane_values(0);
+    let r = s.request(p0).unwrap();
+    let delta_1024 = s.prefill_coalescing_delta_ms(r, 0, 1024, values[p0.slot as usize]);
+    assert!((delta_1024 - 14.0).abs() < 1e-9, "expected 66 - 52 = 14ms, got {delta_1024}");
+    let delta_512 = s.prefill_coalescing_delta_ms(r, 0, 512, values[p0.slot as usize]);
+    assert!((delta_512 - 4.0).abs() < 1e-9, "expected 66 - 62 = 4ms, got {delta_512}");
+
+    // Wide bucket gap [128:18, 512:29, 1024:39, 4096:150]:
+    // T_min(2500) = 1024 + 1024 + 512 = 107 ms, T_min(1476) = 1024 + 512 = 68 ms.
+    let mut s2 = interactive_engine(8, false);
+    s2.prefill_graphs(&[128, 512, 1024, 4096]).unwrap();
+    let mut g2 = super::tests::duration_graphs(8);
+    g2.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 128 | 512 | 1024 | 4096));
+    for g in &mut g2 {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 18 * MS,
+            (GraphKind::Prefill, _, 512) => g.estimated_duration_ns = 29 * MS,
+            (GraphKind::Prefill, _, 1024) => g.estimated_duration_ns = 39 * MS,
+            (GraphKind::Prefill, _, 4096) => g.estimated_duration_ns = 150 * MS,
+            (GraphKind::Decode, 4, _) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8, _) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b, _) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    s2.measured_graph_durations(&g2).unwrap();
+    s2.configure_policy(PolicyConfig::throughput()).unwrap();
+    let d2: Vec<_> = (1..=4).map(|id| add(&mut s2, id, 128, 200)).collect();
+    ready(&mut s2, &d2);
+    let q0 = add(&mut s2, 5, 2500, 200);
+    for id in 6..=8 {
+        let h = add(&mut s2, id, 2500, 200);
+        initialize(&mut s2, h);
+    }
+    initialize(&mut s2, q0);
+    let (v2, _, _) = s2.lane_values(0);
+    let rq = s2.request(q0).unwrap();
+    let full_2500 = s2.prefill_coalescing_delta_ms(rq, 0, 2500, v2[q0.slot as usize]);
+    let slice_1024 = s2.prefill_coalescing_delta_ms(rq, 0, 1024, v2[q0.slot as usize]);
+    assert!((full_2500 - 107.0).abs() < 1e-9, "expected T_min(2500)=107ms, got {full_2500}");
+    assert!((slice_1024 - 39.0).abs() < 1e-9, "expected 107 - 68 = 39ms, got {slice_1024}");
+}
+
+#[test]
+fn coalescing_time_potential_strict_telescoping_and_deferred_terminal_pricing() {
+    // 1. Context-dependent PrefillPredictor + constant Mixed shape at deep context:
+    // fixed reference context guarantees exact <= 1x telescoping across arbitrary chunks.
+    let mut s = interactive_engine(8, false);
+    s.prefill_graphs(&[128, 512, 4096]).unwrap();
+    s.mixed_graphs(&[(4, 1, 512), (4, 1, 4096)]).unwrap();
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 128 | 512 | 4096));
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 18 * MS,
+            (GraphKind::Prefill, _, 512) => g.estimated_duration_ns = 29 * MS,
+            (GraphKind::Prefill, _, 4096) => g.estimated_duration_ns = 80 * MS,
+            (GraphKind::Decode, 4, _) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8, _) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b, _) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    for (idx, &(b, w, p)) in [(4usize, 1usize, 512usize), (4, 1, 4096)].iter().enumerate() {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("mixed-{p}"),
+            kind: GraphKind::Mixed,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 900 + idx,
+            batch_capacity: b,
+            token_capacity: w,
+            packed_token_capacity: 0,
+            prefill_capacity: p,
+            estimated_duration_ns: 60 * MS,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+
+    // Feed deep-context observations for Prefill(4096) via observe_execution so slope > 0.
+    for &(pos, ns) in &[(0u64, 80 * MS), (8192, 92 * MS), (32768, 128 * MS)] {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        s.observe_execution(
+            &ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Prefill,
+                batch_capacity: 1,
+                token_capacity: 4096,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: RequestHandle { slot: 0, generation: 1 },
+                    start_position: pos,
+                    tokens: 4096,
+                }],
+                requires_feedback: true,
+            },
+            crate::execution::ExecutionTiming {
+                gpu_ns,
+                wall_ns: ns,
+                queued: false,
+                readiness: None,
+            },
+        );
+    }
+
+    let decoders: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+    ready(&mut s, &decoders);
+    let p0 = add(&mut s, 5, 4096, 200);
+    for id in 6..=8 {
+        let h = add(&mut s, id, 4096, 200);
+        initialize(&mut s, h);
+    }
+    initialize(&mut s, p0);
+
+    let (values, _, _) = s.lane_values(0);
+    let init_ms = values[p0.slot as usize].coalesce_before_ms;
+    assert!(init_ms > 0.0);
+    let r = s.request(p0).unwrap();
+    let d1 = s.prefill_coalescing_delta_ms(r, 0, 128, values[p0.slot as usize]);
+    let d2 = s.prefill_coalescing_delta_ms(r, 128, 3968, values[p0.slot as usize]);
+    assert!(d1 >= 0.0 && d2 >= 0.0);
+    assert!(
+        (d1 + d2) / init_ms <= 1.0 + 1e-9,
+        "context-dependent telescoping exceeded 1x: ({d1} + {d2}) / {init_ms} = {}",
+        (d1 + d2) / init_ms
+    );
+    // Toggling deferred_prefill when pure prefill is measured must not jump init_ms due to Mixed.
+    s.request_mut(p0).unwrap().deferred_prefill = true;
+    let (values_def, _, _) = s.lane_values(0);
+    assert!(
+        (values_def[p0.slot as usize].coalesce_before_ms - init_ms).abs() < 1e-9,
+        "mixed duration perturbed init_ms across deferred_prefill toggle"
+    );
+
+    // 2. TerminalPrefill strict <= 1x telescoping on initial_prefill = 4097 (4097 -> 4096 -> 0).
+    let limits = SchedulerLimits {
+        max_active: 8,
+        request_slots: 8,
+        pages: 2048,
+        prefill_chunk_size: 4096,
+        max_sequence_tokens: 8192,
+        snapshots: 4,
+    };
+    let mut s_term = prefill_catalog_engine(
+        limits,
+        &[128, 4096],
+        &[128, 4096],
+        true,
+        |cap| if cap == 128 { 10 * MS } else { 80 * MS },
+        |cap| if cap == 128 { 10 * MS } else { 100 * MS },
+    );
+    let mut tgraphs = super::tests::duration_graphs(8);
+    tgraphs.retain(|g| !g.kind.is_prefill());
+    for g in &mut tgraphs {
+        match (g.kind, g.batch_capacity) {
+            (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    for (kind, prefix, base, cap, dur) in [
+        (GraphKind::Prefill, "prefill", 100, 128, 10 * MS),
+        (GraphKind::Prefill, "prefill", 100, 4096, 80 * MS),
+        (GraphKind::TerminalPrefill, "terminal-prefill", 1000, 128, 10 * MS),
+        (GraphKind::TerminalPrefill, "terminal-prefill", 1000, 4096, 100 * MS),
+    ] {
+        tgraphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("{prefix}-{cap}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: base + cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: dur,
+            input_bindings: vec![],
+        });
+    }
+    s_term.measured_graph_durations(&tgraphs).unwrap();
+    s_term.configure_policy(PolicyConfig::throughput()).unwrap();
+    let d_term: Vec<_> = (1..=4).map(|id| add(&mut s_term, id, 128, 200)).collect();
+    ready(&mut s_term, &d_term);
+    let pt0 = add(&mut s_term, 5, 4097, 200);
+    for id in 6..=8 {
+        let h = add(&mut s_term, id, 4097, 200);
+        initialize(&mut s_term, h);
+    }
+    initialize(&mut s_term, pt0);
+
+    // Step 1: rem = 4097 -> 4096
+    let (v_step1, _, scale1) = s_term.lane_values(0);
+    let per_ms1 = v_step1[pt0.slot as usize].coalesce_per_ms * scale1.exp();
+    let d_step1 = s_term.prefill_coalescing_delta_ms(
+        s_term.request(pt0).unwrap(),
+        0,
+        1,
+        v_step1[pt0.slot as usize],
+    );
+    // Advance request to rem = 4096 (where terminal_only becomes true) and re-evaluate lane_values.
+    {
+        let r_mut = s_term.request_mut(pt0).unwrap();
+        r_mut.consumed_tokens = 1;
+        r_mut.scheduled_consumed = 1;
+        r_mut.deferred_prefill = true;
+    }
+    let (v_step2, _, scale2) = s_term.lane_values(0);
+    let per_ms2 = v_step2[pt0.slot as usize].coalesce_per_ms * scale2.exp();
+    let d_step2 = s_term.prefill_coalescing_delta_ms(
+        s_term.request(pt0).unwrap(),
+        1,
+        4096,
+        v_step2[pt0.slot as usize],
+    );
+    let total_award = per_ms1 * d_step1 + per_ms2 * d_step2;
+    let init_unlock = per_ms1 * v_step1[pt0.slot as usize].coalesce_before_ms;
+    assert!(
+        total_award / init_unlock <= 1.0 + 1e-9,
+        "TerminalPrefill telescoping exceeded 1x: ratio={}",
+        total_award / init_unlock
+    );
+
+    // 3. deferred_prefill tail pricing (prefill=[512:29, 4096:80], terminal=[4096:95], rem=500 -> 95ms)
+    // and terminal-only capacity absent from prefill_catalog (terminal=[256:20, 4096:95], rem=200 -> 20ms).
+    for (terminal_caps, rem_tokens, expected_ms) in [
+        (vec![4096usize], 500usize, 95.0f64),
+        (vec![256usize, 4096usize], 200usize, 20.0f64),
+    ] {
+        let mut s_def = prefill_catalog_engine(
+            limits,
+            &[512, 4096],
+            &terminal_caps,
+            true,
+            |cap| if cap == 512 { 29 * MS } else { 80 * MS },
+            |cap| if cap == 256 { 20 * MS } else { 95 * MS },
+        );
+        let mut dg = super::tests::duration_graphs(8);
+        dg.retain(|g| !g.kind.is_prefill());
+        for g in &mut dg {
+            match (g.kind, g.batch_capacity) {
+                (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+                (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+                (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        for &(cap, dur) in &[(512usize, 29 * MS), (4096, 80 * MS)] {
+            dg.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("prefill-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 100 + cap,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: dur,
+                input_bindings: vec![],
+                });
+        }
+        for &cap in &terminal_caps {
+            dg.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("terminal-prefill-{cap}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 1000 + cap,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: if cap == 256 { 20 * MS } else { 95 * MS },
+                input_bindings: vec![],
+                });
+        }
+        s_def.measured_graph_durations(&dg).unwrap();
+        s_def.configure_policy(PolicyConfig::throughput()).unwrap();
+        let decs: Vec<_> = (1..=4).map(|id| add(&mut s_def, id, 512, 200)).collect();
+        ready(&mut s_def, &decs);
+        let req = add(&mut s_def, 5, 4096 + rem_tokens, 200);
+        for id in 6..=8 {
+            let h = add(&mut s_def, id, 4096 + rem_tokens, 200);
+            initialize(&mut s_def, h);
+        }
+        initialize(&mut s_def, req);
+        {
+            let r_mut = s_def.request_mut(req).unwrap();
+            r_mut.consumed_tokens = 4096;
+            r_mut.scheduled_consumed = 4096;
+            r_mut.deferred_prefill = true;
+        }
+        let (v_def, _, _) = s_def.lane_values(0);
+        let delta = s_def.prefill_coalescing_delta_ms(
+            s_def.request(req).unwrap(),
+            4096,
+            rem_tokens,
+            v_def[req.slot as usize],
+        );
+        assert!(
+            (delta - expected_ms).abs() < 1e-9,
+            "terminal_caps={terminal_caps:?} rem={rem_tokens}: expected {expected_ms}ms, got {delta}ms"
+        );
+    }
+}
+
+#[test]
+fn coalescing_long_prompt_select_plan_bounds_cost_lookups() {
+    // 16 queued 256K-1M prompts + 2 active decoders + 8 mixed shapes:
+    // verify ENTRY_LOOKUPS stays O(|catalog|) per select_plan() in both warmed and cold-start states.
+    for &(prompt_tokens, cold_start) in &[(262_144usize, false), (1_000_000, false), (1_000_000, true)] {
+        let template = super::tests::scheduler(18, 128, 16);
+        let mut s = RequestScheduler::new(
+            [19; 32],
+            SchedulerLimits {
+                max_active: 18,
+                request_slots: 18,
+                max_sequence_tokens: prompt_tokens + 512,
+                prefill_chunk_size: 4096,
+                pages: 300_000,
+                snapshots: 4,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        let prefill_caps = [128usize, 256, 512, 1024, 2048, 4096];
+        s.prefill_graphs(&prefill_caps).unwrap();
+        let mixed_shapes = [
+            (2usize, 1usize, 128usize),
+            (2, 1, 256),
+            (2, 1, 512),
+            (2, 1, 1024),
+            (4, 1, 128),
+            (4, 1, 256),
+            (4, 1, 512),
+            (4, 1, 1024),
+        ];
+        s.mixed_graphs(&mixed_shapes).unwrap();
+        let mut graphs = super::tests::duration_graphs(18);
+        graphs.retain(|g| !g.kind.is_prefill() || prefill_caps.contains(&g.token_capacity));
+        for g in &mut graphs {
+            match (g.kind, g.batch_capacity, g.token_capacity) {
+                (GraphKind::Prefill, _, cap) => {
+                    g.estimated_duration_ns = if cold_start && cap != 128 {
+                        0
+                    } else {
+                        (10 + cap as u64 / 64) * MS
+                    };
+                }
+                (GraphKind::Decode, b, _) => g.estimated_duration_ns = (12 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        for (idx, &(b, w, p)) in mixed_shapes.iter().enumerate() {
+            graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("mixed-{b}-{w}-{p}"),
+                kind: GraphKind::Mixed,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 700 + idx,
+                batch_capacity: b,
+                token_capacity: w,
+                packed_token_capacity: 0,
+                prefill_capacity: p,
+                estimated_duration_ns: (20 + p as u64 / 64 + b as u64) * MS,
+                input_bindings: vec![],
+                });
+        }
+        let build_sched = |horizon: f64| {
+            let mut sched = RequestScheduler::new(
+                [19; 32],
+                SchedulerLimits {
+                    max_active: 18,
+                    request_slots: 18,
+                    max_sequence_tokens: prompt_tokens + 512,
+                    prefill_chunk_size: 4096,
+                    pages: 300_000,
+                    snapshots: 4,
+                },
+                template.capabilities.clone(),
+            )
+            .unwrap();
+            sched.prefill_graphs(&prefill_caps).unwrap();
+            sched.mixed_graphs(&mixed_shapes).unwrap();
+            sched.measured_graph_durations(&graphs).unwrap();
+            sched
+                .configure_policy(PolicyConfig {
+                    coalescing_horizon_tokens: horizon,
+                    ..PolicyConfig::throughput()
+                })
+                .unwrap();
+            let d0 = add(&mut sched, 1, 128, 200);
+            let d1 = add(&mut sched, 2, 128, 200);
+            ready(&mut sched, &[d0, d1]);
+            for id in 3..=18 {
+                let h = add(&mut sched, id, prompt_tokens, 200);
+                initialize(&mut sched, h);
+            }
+            sched
+        };
+        drop(s);
+
+        let s_base = build_sched(0.0);
+        super::cost::ENTRY_LOOKUPS.set(0);
+        let t0 = std::time::Instant::now();
+        let _ = s_base.select_plan();
+        let base_us = t0.elapsed().as_micros();
+        let base_lookups = super::cost::ENTRY_LOOKUPS.get();
+
+        let s_coal = build_sched(64.0);
+        super::cost::ENTRY_LOOKUPS.set(0);
+        let t1 = std::time::Instant::now();
+        let plan = s_coal.select_plan().expect("long-prompt select_plan");
+        let coal_us = t1.elapsed().as_micros();
+        let coal_lookups = super::cost::ENTRY_LOOKUPS.get();
+        println!(
+            "LONG_PROMPT_COALESCING prompt={prompt_tokens} cold_start={cold_start} lookups={base_lookups}->{coal_lookups} us={base_us}->{coal_us}"
+        );
+        let extra = coal_lookups.saturating_sub(base_lookups);
+        // Catalog bound covers one pass over decode + prefill + mixed catalogs plus checkpoint
+        // planning if coalescing switches the winning plan from Decode to Prefill.
+        let catalog_bound =
+            s_coal.costs.batches(GraphKind::Decode).len() + prefill_caps.len() * 3 + mixed_shapes.len() + 24;
+        assert!(
+            extra <= catalog_bound,
+            "prompt={prompt_tokens} cold_start={cold_start}: extra ENTRY_LOOKUPS={extra} exceeded catalog bound {catalog_bound} (base={base_lookups}, coal={coal_lookups}, plan={:?})",
+            plan.step.kind
+        );
+    }
+}
+
+
+#[test]
+fn coalescing_bounded_1d_dp_adversarial_catalogs_and_large_catalog_truncation() {
+    // 1. Adversarial 25-bucket 64-aligned catalog that caused exponential branch-and-bound blowup:
+    //    [16000, 16064, ..., 16000 + 64 * 23, 262144], rem = 192064.
+    let mut caps_64: Vec<usize> = (0..24).map(|i| 16000 + 64 * i).collect();
+    caps_64.push(262_144);
+    let buckets_64: Vec<(usize, u64)> = caps_64
+        .iter()
+        .enumerate()
+        .map(|(i, &cap)| {
+            let rate = if i == 0 {
+                0.010002
+            } else if i == caps_64.len() - 1 {
+                0.010000
+            } else {
+                0.010050
+            };
+            (cap, (cap as f64 * rate * MS as f64).round() as u64)
+        })
+        .collect();
+
+    assert_eq!(super::policy::test_min_prefill_time_ms(&buckets_64, 0), Some(0.0));
+    let t0 = std::time::Instant::now();
+    let res_64 = super::policy::test_min_prefill_time_ms(&buckets_64, 192_064)
+        .expect("bounded 1D DP must solve 25-bucket 64-aligned catalog");
+    let elapsed_64 = t0.elapsed();
+    assert!(res_64.is_finite() && res_64 > 0.0);
+    assert!(
+        elapsed_64 < std::time::Duration::from_millis(5),
+        "25-bucket 64-aligned DP took {:?} (must be < 5ms)",
+        elapsed_64
+    );
+
+    // Exercise the exact same 25-bucket 64-aligned catalog end-to-end through RequestScheduler.
+    let template = super::tests::scheduler(8, 128, 16);
+    let mut s = RequestScheduler::new(
+        [23; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 300_000,
+            prefill_chunk_size: 262_144,
+            pages: 64_000,
+            snapshots: 4,
+        },
+        template.capabilities.clone(),
+    )
+    .unwrap();
+    s.prefill_graphs(&caps_64).unwrap();
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !g.kind.is_prefill());
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity) {
+            (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    for (idx, &(cap, nanos)) in buckets_64.iter().enumerate() {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{cap}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 300 + idx,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: nanos,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    let decs: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+    ready(&mut s, &decs);
+    let p0 = add(&mut s, 5, 192_064, 200);
+    for id in 6..=8 {
+        let h = add(&mut s, id, 192_064, 200);
+        initialize(&mut s, h);
+    }
+    initialize(&mut s, p0);
+    let t_sched = std::time::Instant::now();
+    let (vals, _, _) = s.lane_values(0);
+    let delta = s.prefill_coalescing_delta_ms(
+        s.request(p0).unwrap(),
+        0,
+        16_000,
+        vals[p0.slot as usize],
+    );
+    let elapsed_sched = t_sched.elapsed();
+    assert!(vals[p0.slot as usize].coalesce_before_ms > 0.0 && delta > 0.0);
+    assert!(
+        elapsed_sched < std::time::Duration::from_millis(5),
+        "scheduler 25-bucket 64-aligned lane_values + delta took {:?} (must be < 5ms)",
+        elapsed_sched
+    );
+
+    // Verify strict monotonicity across remainders and chunk boundaries.
+    let mut prev = 0.0f64;
+    for rem in (512..=262_144 * 2).step_by(512) {
+        let cur = super::policy::test_min_prefill_time_ms(&buckets_64, rem).unwrap();
+        assert!(cur.is_finite() && cur > 0.0);
+        assert!(cur >= prev - 1e-12, "non-monotone at rem={rem}: {cur} < {prev}");
+        prev = cur;
+    }
+    let b_lo = super::policy::test_min_prefill_time_ms(&buckets_64, 262_143).unwrap();
+    let b_eq = super::policy::test_min_prefill_time_ms(&buckets_64, 262_144).unwrap();
+    let b_hi = super::policy::test_min_prefill_time_ms(&buckets_64, 262_145).unwrap();
+    assert!(b_lo <= b_eq + 1e-12 && b_eq <= b_hi + 1e-12);
+
+    // 2. Adversarial 25-bucket gcd=2 catalog: [500, 502, ..., 546, 8192], rem in {4001, 6001, 7501}.
+    let mut caps_2: Vec<usize> = (0..24).map(|i| 500 + 2 * i).collect();
+    caps_2.push(8192);
+    let buckets_2: Vec<(usize, u64)> = caps_2
+        .iter()
+        .enumerate()
+        .map(|(i, &cap)| {
+            let rate = if i == 0 {
+                0.010002
+            } else if i == caps_2.len() - 1 {
+                0.010000
+            } else {
+                0.010050
+            };
+            (cap, (cap as f64 * rate * MS as f64).round() as u64)
+        })
+        .collect();
+    let t2 = std::time::Instant::now();
+    for rem in [4001usize, 6001, 7501] {
+        let v = super::policy::test_min_prefill_time_ms(&buckets_2, rem).unwrap();
+        assert!(v.is_finite() && v > 0.0);
+    }
+    let elapsed_2 = t2.elapsed();
+    assert!(
+        elapsed_2 < std::time::Duration::from_millis(5),
+        "25-bucket gcd=2 DP took {:?} (must be < 5ms)",
+        elapsed_2
+    );
+    let mut prev2 = 0.0f64;
+    for rem in (1..=8192 * 2).step_by(17) {
+        let cur = super::policy::test_min_prefill_time_ms(&buckets_2, rem).unwrap();
+        assert!(cur >= prev2 - 1e-12, "gcd=2 non-monotone at rem={rem}: {cur} < {prev2}");
+        prev2 = cur;
+    }
+
+    // 3. Oversized catalog (> 32 capacities) must retain the largest (highest-throughput) capacities.
+    let big_caps: Vec<usize> = (1..=36).map(|i| i * 64).collect();
+    let mut s_big = RequestScheduler::new(
+        [24; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 2304,
+            pages: 2048,
+            snapshots: 4,
+        },
+        template.capabilities.clone(),
+    )
+    .unwrap();
+    s_big.prefill_graphs(&big_caps).unwrap();
+    let mut bg = super::tests::duration_graphs(8);
+    bg.retain(|g| !g.kind.is_prefill());
+    for g in &mut bg {
+        match (g.kind, g.batch_capacity) {
+            (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    for (idx, &cap) in big_caps.iter().enumerate() {
+        bg.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{cap}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 400 + idx,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: (20 + cap as u64 / 64) * MS,
+            input_bindings: vec![],
+        });
+    }
+    s_big.measured_graph_durations(&bg).unwrap();
+    s_big.configure_policy(PolicyConfig::throughput()).unwrap();
+    let decs_big: Vec<_> = (1..=4).map(|id| add(&mut s_big, id, 128, 200)).collect();
+    ready(&mut s_big, &decs_big);
+    let req_big = add(&mut s_big, 5, 2304, 200);
+    for id in 6..=8 {
+        let h = add(&mut s_big, id, 2304, 200);
+        initialize(&mut s_big, h);
+    }
+    initialize(&mut s_big, req_big);
+    let (v_big, _, _) = s_big.lane_values(0);
+    // Largest capacity 2304 = 36 * 64 has duration 20 + 36 = 56 ms; if truncated ascending it
+    // would be dropped and 2304 would need two smaller chunks (>= 76 ms).
+    assert!(
+        (v_big[req_big.slot as usize].coalesce_before_ms - 56.0).abs() < 1e-9,
+        "expected largest capacity 2304 (56ms) to be retained, got {}ms",
+        v_big[req_big.slot as usize].coalesce_before_ms
+    );
+}
+
+#[test]
+fn coalescing_terminal_prefill_subset_catalog_phase_invariant_telescoping() {
+    // Exact subset-terminal catalog: prefill=[512: 29 ms, 4096: 80 ms], terminal=[4096: 95 ms].
+    // Verify phase-invariant potential on BOTH:
+    //   1. Normal multi-chunk path (5000 -> 904 -> 0, deferred_prefill=false)
+    //   2. Deferred multi-chunk path (4596 -> 500 -> 0, deferred_prefill=false -> true)
+    //   3. Long prompt (40960 = 10 * 4096) priced with 9 * Prefill(80) + 1 * Terminal(95) = 815ms.
+    let limits = SchedulerLimits {
+        max_active: 8,
+        request_slots: 8,
+        pages: 8192,
+        prefill_chunk_size: 4096,
+        max_sequence_tokens: 49_152,
+        snapshots: 4,
+    };
+    let build_subset_sched = || {
+        let mut s = prefill_catalog_engine(
+            limits,
+            &[512, 4096],
+            &[4096],
+            true,
+            |cap| if cap == 512 { 29 * MS } else { 80 * MS },
+            |_| 95 * MS,
+        );
+        let mut dg = super::tests::duration_graphs(8);
+        dg.retain(|g| !g.kind.is_prefill());
+        for g in &mut dg {
+            match (g.kind, g.batch_capacity) {
+                (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+                (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+                (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        for &(cap, dur) in &[(512usize, 29 * MS), (4096, 80 * MS)] {
+            dg.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("prefill-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 100 + cap,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: dur,
+                input_bindings: vec![],
+            });
+        }
+        dg.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: "terminal-prefill-4096".into(),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 14096,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 95 * MS,
+            input_bindings: vec![],
+        });
+        s.measured_graph_durations(&dg).unwrap();
+        s.configure_policy(PolicyConfig::throughput()).unwrap();
+        s
+    };
+
+    // Case 1 & Case 2: normal (5000 -> 904 -> 0) and deferred (4596 -> 500 -> 0).
+    for &(prompt, first_chunk, second_chunk, set_deferred, expected_init_ms, expected_d1, expected_d2) in &[
+        (5000usize, 4096usize, 904usize, false, 153.0f64, 58.0f64, 95.0f64),
+        (4596usize, 4096usize, 500usize, true, 124.0f64, 29.0f64, 95.0f64),
+    ] {
+        let mut s = build_subset_sched();
+        let decs: Vec<_> = (1..=4).map(|id| add(&mut s, id, 512, 200)).collect();
+        ready(&mut s, &decs);
+        let req = add(&mut s, 5, prompt, 200);
+        for id in 6..=8 {
+            let h = add(&mut s, id, prompt, 200);
+            initialize(&mut s, h);
+        }
+        initialize(&mut s, req);
+
+        let (v1, _, scale1) = s.lane_values(0);
+        let lv1 = v1[req.slot as usize];
+        let per_ms1 = lv1.coalesce_per_ms * scale1.exp();
+        let init_unlock = per_ms1 * lv1.coalesce_before_ms;
+        assert!(
+            (lv1.coalesce_before_ms - expected_init_ms).abs() < 1e-9,
+            "prompt={prompt}: expected init_ms={expected_init_ms}, got {}",
+            lv1.coalesce_before_ms
+        );
+        let d1 = s.prefill_coalescing_delta_ms(s.request(req).unwrap(), 0, first_chunk, lv1);
+        assert!(
+            (d1 - expected_d1).abs() < 1e-9,
+            "prompt={prompt}: expected d1={expected_d1}, got {d1}"
+        );
+
+        {
+            let r_mut = s.request_mut(req).unwrap();
+            r_mut.consumed_tokens = first_chunk as u64;
+            r_mut.scheduled_consumed = first_chunk as u64;
+            r_mut.deferred_prefill = set_deferred;
+        }
+        let (v2, _, scale2) = s.lane_values(0);
+        let lv2 = v2[req.slot as usize];
+        let per_ms2 = lv2.coalesce_per_ms * scale2.exp();
+        let d2 = s.prefill_coalescing_delta_ms(
+            s.request(req).unwrap(),
+            first_chunk as u64,
+            second_chunk,
+            lv2,
+        );
+        assert!(
+            (d2 - expected_d2).abs() < 1e-9,
+            "prompt={prompt} deferred={set_deferred}: expected d2={expected_d2}, got {d2}"
+        );
+        let total_credit = per_ms1 * d1 + per_ms2 * d2;
+        assert!(
+            total_credit / init_unlock <= 1.0 + 1e-9 && total_credit / init_unlock >= 1.0 - 1e-9,
+            "prompt={prompt} deferred={set_deferred}: total_credit/V_unlock = {}",
+            total_credit / init_unlock
+        );
+    }
+
+    // Case 3: 40960-token prompt uses 9 * Prefill(80ms) + 1 * TerminalPrefill(95ms) = 815ms.
+    let mut s_long = build_subset_sched();
+    let decs: Vec<_> = (1..=4).map(|id| add(&mut s_long, id, 512, 200)).collect();
+    ready(&mut s_long, &decs);
+    let req_long = add(&mut s_long, 5, 40_960, 200);
+    for id in 6..=8 {
+        let h = add(&mut s_long, id, 40_960, 200);
+        initialize(&mut s_long, h);
+    }
+    initialize(&mut s_long, req_long);
+    let (v_long, _, _) = s_long.lane_values(0);
+    assert!(
+        (v_long[req_long.slot as usize].coalesce_before_ms - 815.0).abs() < 1e-9,
+        "expected 9*80 + 95 = 815ms, got {}ms",
+        v_long[req_long.slot as usize].coalesce_before_ms
+    );
+}
+
+#[test]
+fn coalescing_context_scaled_remainder_eliminates_chunk_multiple_cliff() {
+    // Prefill(128)=18ms (constant), Prefill(4096) observed at (0, 80ms), (8192, 92ms), (32768, 128ms).
+    // Evaluating remainder DP at ref_pos + full_chunks * chunk_cap eliminates the 3.67x boundary
+    // cliff at exact multiples of 4096 (32K, 128K, 256K) while keeping T_min strictly monotone
+    // and telescoping <= 1x.
+    let template = super::tests::scheduler(8, 128, 16);
+    let mut s = RequestScheduler::new(
+        [25; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 300_000,
+            prefill_chunk_size: 4096,
+            pages: 64_000,
+            snapshots: 4,
+        },
+        template.capabilities.clone(),
+    )
+    .unwrap();
+    s.prefill_graphs(&[128, 4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 128 | 4096));
+    for g in &mut graphs {
+        match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 18 * MS,
+            (GraphKind::Prefill, _, 4096) => g.estimated_duration_ns = 80 * MS,
+            (GraphKind::Decode, 4, _) => g.estimated_duration_ns = 20 * MS,
+            (GraphKind::Decode, 8, _) => g.estimated_duration_ns = 28 * MS,
+            (GraphKind::Decode, b, _) => g.estimated_duration_ns = (16 + b as u64) * MS,
+            _ => {}
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    for &(pos, ns) in &[(0u64, 80 * MS), (8192, 92 * MS), (32768, 128 * MS)] {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        s.observe_execution(
+            &ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Prefill,
+                batch_capacity: 1,
+                token_capacity: 4096,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: RequestHandle { slot: 0, generation: 1 },
+                    start_position: pos,
+                    tokens: 4096,
+                }],
+                requires_feedback: true,
+            },
+            crate::execution::ExecutionTiming {
+                gpu_ns,
+                wall_ns: ns,
+                queued: false,
+                readiness: None,
+            },
+        );
+    }
+
+    let decs: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+    ready(&mut s, &decs);
+    let p_32k = add(&mut s, 5, 32_768, 200);
+    let p_128k = add(&mut s, 6, 131_072, 200);
+    let p_256k = add(&mut s, 7, 262_144, 200);
+    let p_256k_plus = add(&mut s, 8, 262_144 + 128, 200);
+    for h in [p_32k, p_128k, p_256k, p_256k_plus] {
+        initialize(&mut s, h);
+    }
+    let (vals, _, _) = s.lane_values(0);
+    for (label, handle, tokens) in [
+        ("32K", p_32k, 32_768usize),
+        ("128K", p_128k, 131_072usize),
+        ("256K", p_256k, 262_144usize),
+    ] {
+        let lv = vals[handle.slot as usize];
+        let r = s.request(handle).unwrap();
+        let d_128 = s.prefill_coalescing_delta_ms(r, 0, 128, lv);
+        let d_4096 = s.prefill_coalescing_delta_ms(r, 0, 4096, lv);
+        assert!(
+            d_128 / 18.0 <= d_4096 / 80.0 + 1e-9,
+            "{label}: context-scaled remainder cliff persisted (d_128={d_128}, d_4096={d_4096})"
+        );
+        // Verify strict <= 1x telescoping across 128 + rest.
+        let d_rest = s.prefill_coalescing_delta_ms(r, 128, tokens - 128, lv);
+        assert!(
+            (d_128 + d_rest) / lv.coalesce_before_ms <= 1.0 + 1e-9,
+            "{label}: telescoping exceeded 1x: ({d_128} + {d_rest}) / {}",
+            lv.coalesce_before_ms
+        );
+    }
+    // Verify monotonicity across the 256K boundary: T_min(256K - 128) <= T_min(256K) < T_min(256K + 128).
+    let t_256k = vals[p_256k.slot as usize].coalesce_before_ms;
+    let t_256k_plus = vals[p_256k_plus.slot as usize].coalesce_before_ms;
+    let d_step_down = s.prefill_coalescing_delta_ms(
+        s.request(p_256k).unwrap(),
+        0,
+        128,
+        vals[p_256k.slot as usize],
+    );
+    let t_256k_minus = t_256k - d_step_down;
+    assert!(t_256k_minus <= t_256k + 1e-9 && t_256k < t_256k_plus);
+}
+
+
+#[test]
+fn coalescing_coarse_dp_downward_quantization_prevents_phantom_slicing_and_prices_small_tails() {
+    // 1. Coarse 64-aligned catalogs (step = 512, limit = 512):
+    //    [16000..17472, 262144] and [512, 16000..17472, 262144].
+    //    Conservative downward quantization must yield T_min(m*262144 - 1) == T_min(m*262144)
+    //    (zero phantom 1-token cliff) and RequestScheduler::select_plan() must pick Prefill(262144)
+    //    on an exact 262144-token prompt rather than slicing a 16000- or 512-token sliver.
+    let base_caps: Vec<usize> = (0..24).map(|i| 16_000 + 64 * i).chain([262_144]).collect();
+    let with_512_caps: Vec<usize> = std::iter::once(512).chain(base_caps.iter().copied()).collect();
+    for (label, caps) in [("no_512", &base_caps), ("with_512", &with_512_caps)] {
+        let buckets: Vec<(usize, u64)> = caps
+            .iter()
+            .enumerate()
+            .map(|(i, &cap)| {
+                let rate = if cap == 262_144 {
+                    0.010000
+                } else if cap == 16_000 {
+                    0.010002
+                } else if cap == 512 {
+                    0.010060
+                } else {
+                    let _ = i;
+                    0.010050
+                };
+                (cap, (cap as f64 * rate * MS as f64).round() as u64)
+            })
+            .collect();
+        let t_262143 = super::policy::test_min_prefill_time_ms(&buckets, 262_143).unwrap();
+        let t_262144 = super::policy::test_min_prefill_time_ms(&buckets, 262_144).unwrap();
+        let t_524287 = super::policy::test_min_prefill_time_ms(&buckets, 524_287).unwrap();
+        let t_524288 = super::policy::test_min_prefill_time_ms(&buckets, 524_288).unwrap();
+        assert!(
+            (t_262143 - t_262144).abs() < 1e-9,
+            "{label}: phantom 1-token cliff at chunk_cap: T(262143)={t_262143} != T(262144)={t_262144}"
+        );
+        assert!(
+            (t_524287 - t_524288).abs() < 1e-9,
+            "{label}: phantom 1-token cliff at 2*chunk_cap: T(524287)={t_524287} != T(524288)={t_524288}"
+        );
+
+        // End-to-end select_plan() on an exact 262144-token prompt must choose Prefill(262144).
+        let template = super::tests::scheduler(8, 128, 16);
+        let mut s = RequestScheduler::new(
+            [31; 32],
+            SchedulerLimits {
+                max_active: 8,
+                request_slots: 8,
+                max_sequence_tokens: 300_000,
+                prefill_chunk_size: 262_144,
+                pages: 64_000,
+                snapshots: 4,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        s.prefill_graphs(caps).unwrap();
+        let mut graphs = super::tests::duration_graphs(8);
+        graphs.retain(|g| !g.kind.is_prefill());
+        for g in &mut graphs {
+            match (g.kind, g.batch_capacity) {
+                (GraphKind::Decode, 4) => g.estimated_duration_ns = 20 * MS,
+                (GraphKind::Decode, 8) => g.estimated_duration_ns = 28 * MS,
+                (GraphKind::Decode, b) => g.estimated_duration_ns = (16 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        for (idx, &(cap, nanos)) in buckets.iter().enumerate() {
+            graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("prefill-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 400 + idx,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: nanos,
+                input_bindings: vec![],
+            });
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.configure_policy(PolicyConfig {
+            token_fairness: 0.0,
+            delivery_fairness: 0.0,
+            decode_age_price: 0.0,
+            coalescing_horizon_tokens: 64.0,
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let decs: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+        ready(&mut s, &decs);
+        for id in 5..=8 {
+            let h = add(&mut s, id, 262_144, 200);
+            initialize(&mut s, h);
+        }
+        let plan = s.select_plan().expect("select_plan on exact 262144 prompt");
+        assert_eq!(
+            (plan.step.kind, plan.step.token_capacity),
+            (GraphKind::Prefill, 262_144),
+            "{label}: expected Prefill(262144), got {:?}({})",
+            plan.step.kind,
+            plan.step.token_capacity
+        );
+    }
+
+    // 2. Exact single-launch remainder pricing for rem <= cap < step (rem=5, cap=128, step=512).
+    let small_tail_buckets = [
+        (128usize, 18 * MS),
+        (16_000, 160_032_000),
+        (262_144, 2_621_440_000),
+    ];
+    let t_rem5 = super::policy::test_min_prefill_time_ms(&small_tail_buckets, 5).unwrap();
+    let t_rem128 = super::policy::test_min_prefill_time_ms(&small_tail_buckets, 128).unwrap();
+    let t_rem129 = super::policy::test_min_prefill_time_ms(&small_tail_buckets, 129).unwrap();
+    let t_rem262143 = super::policy::test_min_prefill_time_ms(&small_tail_buckets, 262_143).unwrap();
+    let t_rem262144 = super::policy::test_min_prefill_time_ms(&small_tail_buckets, 262_144).unwrap();
+    assert!((t_rem5 - 18.0).abs() < 1e-9, "expected exact single-launch 18ms for rem=5, got {t_rem5}");
+    assert!((t_rem128 - 18.0).abs() < 1e-9, "expected exact single-launch 18ms for rem=128, got {t_rem128}");
+    assert!((t_rem129 - 72.0).abs() < 1e-9, "expected feasible 4*18=72ms for rem=129, got {t_rem129}");
+    assert!((t_rem262143 - t_rem262144).abs() < 1e-9);
+
+    // 3. Adversarial small-bucket coarse catalogs (step=32, limit=512): zero phantom cliffs
+    //    and feasible pricing for intermediate remainders.
+    let tiny_33 = [(33usize, 300_000u64), (16_384, 100 * MS)];
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_33, 16_383).unwrap() - 100.0).abs() < 1e-9);
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_33, 33).unwrap() - 0.30).abs() < 1e-9);
+
+    let tiny_floor = [
+        (1usize, 10 * MS),
+        (3, 10_200_000),
+        (7, 10_500_000),
+        (16_384, 100 * MS),
+    ];
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_floor, 1).unwrap() - 10.0).abs() < 1e-9);
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_floor, 5).unwrap() - 10.5).abs() < 1e-9);
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_floor, 100).unwrap() - 100.0).abs() < 1e-9);
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_floor, 16_383).unwrap() - 100.0).abs() < 1e-9);
+
+    let tiny_low = [
+        (1usize, 150_000u64),
+        (3, 200_000),
+        (7, 250_000),
+        (16_384, 100 * MS),
+    ];
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_low, 16_383).unwrap() - 100.0).abs() < 1e-9);
+    assert!((super::policy::test_min_prefill_time_ms(&tiny_low, 7).unwrap() - 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn coalescing_scope_cache_invalidates_across_select_plan_duration_updates() {
+    // Verify that CoalescingScopeCache invalidates across PlanningScope boundaries so
+    // updated graph durations immediately take effect in both scoped lane_values()
+    // and select_plan() candidate ranking (including when only an unselected tail
+    // bucket changes duration while competing candidates' own denominators stay fixed).
+    let build_scheduler = || {
+        let template = super::tests::scheduler(8, 128, 16);
+        let mut s = RequestScheduler::new(
+            [33; 32],
+            SchedulerLimits {
+                max_active: 8,
+                request_slots: 8,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 1024,
+                pages: 4096,
+                snapshots: 4,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        s.prefill_graphs(&[128, 512, 1024]).unwrap();
+        let mut graphs = super::tests::duration_graphs(8);
+        graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 128 | 512 | 1024));
+        for g in &mut graphs {
+            match (g.kind, g.batch_capacity, g.token_capacity) {
+                (GraphKind::Prefill, _, 128) => g.estimated_duration_ns = 18 * MS,
+                (GraphKind::Prefill, _, 512) => g.estimated_duration_ns = 29 * MS,
+                (GraphKind::Prefill, _, 1024) => g.estimated_duration_ns = 39 * MS,
+                (GraphKind::Decode, 4, _) => g.estimated_duration_ns = 20 * MS,
+                (GraphKind::Decode, 8, _) => g.estimated_duration_ns = 28 * MS,
+                (GraphKind::Decode, b, _) => g.estimated_duration_ns = (16 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.configure_policy(PolicyConfig {
+            token_fairness: 0.0,
+            delivery_fairness: 0.0,
+            decode_age_price: 0.0,
+            coalescing_horizon_tokens: 64.0,
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let decs: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+        ready(&mut s, &decs);
+        let mut prefs = Vec::new();
+        for id in 5..=8 {
+            let h = add(&mut s, id, 550, 200);
+            initialize(&mut s, h);
+            prefs.push(h);
+        }
+        (s, prefs)
+    };
+
+    let observe_prefill = |s: &mut RequestScheduler, cap: usize, dur_ns: u64| {
+        for _ in 0..8 {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(dur_ns);
+            s.observe_execution(
+                &ScheduledStep {
+                    draft_tokens: 0,
+                    kind: GraphKind::Prefill,
+                    batch_capacity: 1,
+                    token_capacity: cap,
+                    packed_token_capacity: 0,
+                    mixed: None,
+                    lanes: vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position: 0,
+                        tokens: cap,
+                    }],
+                    requires_feedback: true,
+                },
+                crate::execution::ExecutionTiming {
+                    gpu_ns,
+                    wall_ns: dur_ns,
+                    queued: false,
+                    readiness: None,
+                },
+            );
+        }
+    };
+
+    // Part (a): Direct DP cache check inside a second PlanningScope after slowing
+    // Prefill(1024) from 39ms to 250ms; T_min(550) must move from 39.0ms to 47.0ms
+    // (Prefill(512)=29ms + Prefill(128)=18ms) rather than returning stale 39.0ms.
+    let (mut s, prefs) = build_scheduler();
+    let plan1 = s.select_plan().expect("first select_plan");
+    assert_eq!((plan1.step.kind, plan1.step.token_capacity), (GraphKind::Prefill, 1024));
+    let before_update_ms = {
+        let _scope = s.checkpoint_planning_scope();
+        s.lane_values(0).0[prefs[0].slot as usize].coalesce_before_ms
+    };
+    assert!(
+        (before_update_ms - 39.0).abs() < 1e-6,
+        "expected initial T_min(550)=39.0ms, got {before_update_ms}"
+    );
+
+    observe_prefill(&mut s, 1024, 250 * MS);
+    let after_update_ms = {
+        let _scope = s.checkpoint_planning_scope();
+        s.lane_values(0).0[prefs[0].slot as usize].coalesce_before_ms
+    };
+    assert!(
+        (after_update_ms - 47.0).abs() < 1e-6,
+        "stale PlanningScope cache kept T_min(550)={after_update_ms}ms instead of 47.0ms"
+    );
+    let plan2 = s.select_plan().expect("second select_plan after duration observation");
+    assert_ne!(
+        (plan2.step.kind, plan2.step.token_capacity),
+        (GraphKind::Prefill, 1024),
+        "stale PlanningScope cache kept selecting slow Prefill(1024)"
+    );
+
+    // Part (b): Unselected tail bucket invalidation across select_plan() calls.
+    // Prefill(512)=29ms and Prefill(1024)=39ms stay unchanged while only the
+    // unselected tail bucket Prefill(128) speeds up from 18ms -> 8ms.
+    // T_min(550) drops 39 -> 37ms and T_min(38) drops 18 -> 8ms, lifting
+    // Prefill(512)'s coalescing rate from 21/29 (0.724) to 29/29 (1.000) above
+    // Prefill(1024)'s 37/39 (0.949) strictly through CoalescingScopeCache invalidation.
+    let (mut s_tail, prefs_tail) = build_scheduler();
+    let plan_before = s_tail.select_plan().expect("select_plan before tail update");
+    assert_eq!(
+        (plan_before.step.kind, plan_before.step.token_capacity),
+        (GraphKind::Prefill, 1024)
+    );
+    observe_prefill(&mut s_tail, 128, 8 * MS);
+    let updated_tail_ms = {
+        let _scope = s_tail.checkpoint_planning_scope();
+        s_tail.lane_values(0).0[prefs_tail[0].slot as usize].coalesce_before_ms
+    };
+    assert!(
+        (updated_tail_ms - 37.0).abs() < 1e-6,
+        "expected invalidated T_min(550)=37.0ms (29+8ms), got {updated_tail_ms}"
+    );
+    let plan_after = s_tail.select_plan().expect("select_plan after unselected tail update");
+    assert_eq!(
+        (plan_after.step.kind, plan_after.step.token_capacity),
+        (GraphKind::Prefill, 512),
+        "select_plan() failed to flip Prefill(1024) -> Prefill(512) after unselected tail bucket speedup"
+    );
+}
+
+#[test]
+fn coalescing_scope_cache_zero_intercept_context_scaled_no_order_poisoning() {
+    // Regression test for order-dependent CoalescingScopeCache poisoning when a
+    // context-scaled predictor has intercept_ns == 0.0 and slope_per_pos_ns > 0.0.
+    // Evaluating Request A (ref_pos=0) before Request B (ref_pos=4096) inside a
+    // PlanningScope must never poison cache.model_state to Ready or None.
+    let run_case = |measure_2048: bool| {
+        let template = super::tests::scheduler(8, 128, 16);
+        let mut s = RequestScheduler::new(
+            [34; 32],
+            SchedulerLimits {
+                max_active: 8,
+                request_slots: 8,
+                max_sequence_tokens: 65_536,
+                prefill_chunk_size: 2048,
+                pages: 8192,
+                snapshots: 4,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        s.prefill_graphs(&[1024, 2048]).unwrap();
+        let mut graphs = super::tests::duration_graphs(8);
+        graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 1024 | 2048));
+        for g in &mut graphs {
+            match (g.kind, g.batch_capacity, g.token_capacity) {
+                (GraphKind::Prefill, _, 1024) => g.estimated_duration_ns = 0,
+                (GraphKind::Prefill, _, 2048) => {
+                    g.estimated_duration_ns = if measure_2048 { 30 * MS } else { 0 }
+                }
+                (GraphKind::Decode, 4, _) => g.estimated_duration_ns = 20 * MS,
+                (GraphKind::Decode, 8, _) => g.estimated_duration_ns = 28 * MS,
+                (GraphKind::Decode, b, _) => g.estimated_duration_ns = (16 + b as u64) * MS,
+                _ => {}
+            }
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.configure_policy(PolicyConfig::throughput()).unwrap();
+
+        let decs: Vec<_> = (1..=4).map(|id| add(&mut s, id, 128, 200)).collect();
+        ready(&mut s, &decs);
+
+        // Reset costs after bringing decoders to Decode so ready()'s prefill steps do
+        // not inject a pos=0 sample into Prefill(1024), then observe Prefill(1024)
+        // strictly at positive positions (10ms @ pos=4096, 80ms @ pos=32768) so NNLS
+        // fits intercept_ns == 0.0, slope_per_pos_ns > 0.0.
+        s.costs = super::tests::measured_costs(&graphs);
+        s.costs.advance_to(s.now_ns, s.policy.estimate_ttl_ns);
+        for &(pos, ns) in &[(4096u64, 10 * MS), (32_768u64, 80 * MS)] {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            s.observe_execution(
+                &ScheduledStep {
+                    draft_tokens: 0,
+                    kind: GraphKind::Prefill,
+                    batch_capacity: 1,
+                    token_capacity: 1024,
+                    packed_token_capacity: 0,
+                    mixed: None,
+                    lanes: vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position: pos,
+                        tokens: 1024,
+                    }],
+                    requires_feedback: true,
+                },
+                crate::execution::ExecutionTiming {
+                    gpu_ns,
+                    wall_ns: ns,
+                    queued: false,
+                    readiness: None,
+                },
+            );
+        }
+
+        // Request A at ref_pos = 0 precedes Request B at ref_pos = 4096 in slot order.
+        let req_a = add(&mut s, 5, 1024, 200);
+        initialize(&mut s, req_a);
+        let req_b = add(&mut s, 6, 4096 + 1024, 200);
+        initialize(&mut s, req_b);
+        {
+            let rb = s.slots[req_b.slot as usize].request.as_mut().unwrap();
+            rb.admission_reused_tokens = 4096;
+            rb.scheduled_consumed = 4096;
+        }
+        assert!(req_a.slot < req_b.slot);
+
+        let aff = s
+            .costs
+            .prefill_predictor(GraphKind::Prefill, 1024)
+            .expect("Prefill(1024) predictor fitted")
+            .full_chunk_affine();
+        assert_eq!(
+            aff.intercept_ns, 0.0,
+            "test precondition failed: expected zero-intercept fit, got {aff:?}"
+        );
+        assert!(
+            aff.slope_per_pos_ns > 0.0,
+            "test precondition failed: expected positive context slope, got {aff:?}"
+        );
+
+        let (uncached, _, _) = s.lane_values(0);
+        let (scoped, _, _) = {
+            let _scope = s.checkpoint_planning_scope();
+            s.lane_values(0)
+        };
+
+        let a_uncached = uncached[req_a.slot as usize];
+        let a_scoped = scoped[req_a.slot as usize];
+        let b_uncached = uncached[req_b.slot as usize];
+        let b_scoped = scoped[req_b.slot as usize];
+
+        assert_eq!(
+            a_scoped.coalesce_before_ms.to_bits(),
+            a_uncached.coalesce_before_ms.to_bits(),
+            "measure_2048={measure_2048}: Request A coalesce_before_ms diverged"
+        );
+        assert_eq!(
+            b_scoped.coalesce_before_ms.to_bits(),
+            b_uncached.coalesce_before_ms.to_bits(),
+            "measure_2048={measure_2048}: Request B coalesce_before_ms poisoned (scoped={}, uncached={})",
+            b_scoped.coalesce_before_ms,
+            b_uncached.coalesce_before_ms
+        );
+        assert_eq!(
+            b_scoped.coalesce_per_ms.to_bits(),
+            b_uncached.coalesce_per_ms.to_bits(),
+            "measure_2048={measure_2048}: Request B coalesce_per_ms diverged"
+        );
+        assert!(
+            (b_scoped.coalesce_before_ms - 10.0).abs() < 1e-9,
+            "measure_2048={measure_2048}: expected Request B T_min(1024 @ pos=4096)=10.0ms, got {}",
+            b_scoped.coalesce_before_ms
+        );
+        if measure_2048 {
+            assert!(
+                (a_scoped.coalesce_before_ms - 30.0).abs() < 1e-9,
+                "expected Request A T_min(1024 @ pos=0)=30.0ms, got {}",
+                a_scoped.coalesce_before_ms
+            );
+        } else {
+            assert_eq!(a_scoped.coalesce_before_ms, 0.0);
+        }
+    };
+
+    // Guard both CachedModelState::Ready (with Prefill(2048)=30ms present) and
+    // CachedModelState::None (only zero-intercept Prefill(1024) measured).
+    run_case(true);
+    run_case(false);
+}
