@@ -295,8 +295,15 @@ requires a committed local copy. `Retry` accepts no copy. The worker retains onl
 checkpoint IDs for retries after store progress and discards IDs that have left
 the GPU cache. `Deferred` releases the copy pin and schedules the same retry when
 a queued publication cannot obtain host capacity. A failed transfer releases its
-pin without retrying. GPU eviction uses demand/role retention ranking with leaf removal or
-ancestor compaction. `fetch` copies a looked-up chain into the ticket's page IDs and state slot.
+pin without retrying. GPU eviction prefers probationary (un-reused) checkpoints
+before reuse-protected checkpoints, ordering victims within each tier by
+demand/role retention ranking with leaf removal or ancestor compaction;
+host-store restores promote a GPU checkpoint (created or existing) into the
+reuse-protected tier only when a live fresh-admission waiter is attached
+(normal child inheritance from an already reuse-protected GPU parent still
+applies on creation), while preempted re-admissions and waiterless restores
+refresh demand recency only. `fetch` copies a looked-up chain into the ticket's
+page IDs and state slot.
 Submissions never wait; `poll` drains completions and failures.
 A `PublishedCheckpoint` names the GPU checkpoint, its key and bucket digest,
 its complete page chain, and the state slot of its row. It lists up to 256
@@ -367,8 +374,10 @@ The manager stores a root with the complete chain only when it holds none of the
 chosen ancestor's chain is already half the lookup limit long, or when the
 arena is under pressure.
 
-GPU eviction ranks eligible checkpoints by logical-request demand epoch,
-retention role, consumed-token count, and identity, as specified in
+GPU eviction partitions eligible checkpoints into probationary (un-reused)
+entries before reuse-protected entries, and ranks victims within each tier by
+logical-request demand epoch, retention role, consumed-token count, and
+identity, as specified in
 [checkpoint lifetime](core-design.md#branching-and-lifetime). GPU demand recency
 belongs to the selected snapshot, not every ancestor supplying its pages.
 Successful terminal retirement also refreshes its direct parent, including a

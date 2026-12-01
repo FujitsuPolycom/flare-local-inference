@@ -6427,6 +6427,59 @@ fn policy_regime_shift_ages_out_old_large_documents_for_newer_chat_workload() {
 }
 
 #[test]
+fn policy_regime_shift_ages_out_reused_old_large_documents_for_newer_chat_workload() {
+    // Phase 1 loads and reuses 4 distinct 1,536-token documents so all 4 enter the
+    // reuse-protected tier inside a snapshot-bound 6-snapshot pool. Phase 2 then shifts to
+    // 16 newer 256-token chats with 64-token replies, followed by a 2-turn conversation.
+    // Turnover aging must demote and reap all 4 stale reused Phase-1 documents.
+    let mut s = retention_engine(512, 6);
+    let old_docs: Vec<Vec<u32>> = (0..4u32)
+        .map(|i| vec![100 + i; 1_536])
+        .collect();
+    for (i, doc) in old_docs.iter().enumerate() {
+        let mut first = doc.clone();
+        first.extend(vec![300 + i as u32; 32]);
+        let (reused_first, _) = run_turn_to_completion(&mut s, first, vec![1_536], 17);
+        assert_eq!(reused_first, 0);
+        let mut second = doc.clone();
+        second.extend(vec![350 + i as u32; 32]);
+        let (reused_second, _) = run_turn_to_completion(&mut s, second, vec![1_536], 17);
+        assert_eq!(reused_second, 1_536);
+    }
+
+    for i in 0..16u32 {
+        let prompt = vec![400 + i; 256];
+        let _ = run_turn_to_completion(&mut s, prompt, vec![224], 65);
+    }
+
+    let mut surviving_old = 0usize;
+    for doc in &old_docs {
+        let mut history = PrefixHistory::new([19; 32]);
+        history.append(doc, &[]).unwrap();
+        if s.cache.lookup(&history).unwrap().checkpoint.is_some() {
+            surviving_old += 1;
+        }
+    }
+    assert_eq!(
+        surviving_old, 0,
+        "stale reused Phase-1 document anchors must age out and be reaped by newer traffic"
+    );
+
+    let turn1_prompt = vec![900; 256];
+    let (reused1, emitted1) = run_turn_to_completion(&mut s, turn1_prompt.clone(), vec![256], 65);
+    assert_eq!(reused1, 0);
+    let mut turn2_prompt = turn1_prompt;
+    turn2_prompt.extend(&emitted1);
+    turn2_prompt.extend(vec![901; 32]);
+    let (reused2, _) = run_turn_to_completion(&mut s, turn2_prompt, vec![256, 353], 33);
+    assert_eq!(
+        reused2,
+        256 + 64,
+        "Phase-2 multi-turn continuation must restore full prompt plus 64-token reply"
+    );
+}
+
+#[test]
 fn policy_long_reasoning_reply_reclaims_stale_short_anchors_for_next_turn() {
     // 5-snapshot pool: 4 rows hold older trivial 128-token short-chat Anchors.
     // A new reasoning turn uses the 5th row for its 256-token Anchor and generates 256 consumed

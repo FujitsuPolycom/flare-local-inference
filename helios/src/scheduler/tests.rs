@@ -3207,6 +3207,270 @@ fn cancelled_inbound_waiter_leaves_ticket_resources_until_finish_inbound() {
     assert_eq!(scheduler.stats().cached_checkpoints, 0);
 }
 
+fn publish_distinct_prompt(
+    scheduler: &mut RequestScheduler,
+    offset: u32,
+    fence: u64,
+) -> CheckpointId {
+    let mut request = spec(64, 1);
+    request.prompt = (offset..offset + 64).collect();
+    let handle = scheduler.admit(request).unwrap();
+    init(scheduler, fence);
+    let step = scheduler.plan().unwrap();
+    scheduler.commit(&step, Fence(fence + 1)).unwrap();
+    scheduler
+        .complete(
+            Fence(fence + 1),
+            &records(handle, fence + 1, 64, 1, 88, 2),
+            Default::default(),
+        )
+        .unwrap();
+    freeze(scheduler, handle, fence + 2);
+    scheduler.finish(handle).unwrap().unwrap()
+}
+
+#[test]
+fn finish_inbound_fresh_admission_protects_restored_checkpoint_over_cold_scan() {
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let admitted = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = admitted.ticket.unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler.request(admitted.handle).unwrap().prefix().unwrap();
+    // Cancel before inference so `retire` unpins `restored` without refreshing recency.
+    scheduler.cancel(admitted.handle).unwrap();
+
+    // A newer un-reused cold scan finishes at a higher epoch but remains probationary.
+    let scan = publish_distinct_prompt(&mut scheduler, 1000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, scan);
+    assert!(scheduler.cache().checkpoint(restored).is_ok());
+}
+
+#[test]
+fn finish_inbound_preempted_and_cancelled_tickets_remain_probationary() {
+    // 1. All waiters cancelled before transfer completion -> plain touch (probationary).
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let admitted = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = admitted.ticket.unwrap();
+    scheduler.cancel(admitted.handle).unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler.take_publications()[0].id;
+    let scan = publish_distinct_prompt(&mut scheduler, 1000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, restored);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+
+    // 2. Preempted re-admission carrying prior CheckpointAccounting -> plain touch (probationary).
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let prior = scheduler.admit(spec(65, 2)).unwrap();
+    let accounting = scheduler
+        .request(prior)
+        .unwrap()
+        .checkpoint_accounting()
+        .clone();
+    scheduler.cancel(prior).unwrap();
+    let request = spec(65, 2);
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    let readmitted = scheduler
+        .admit_planned_with_checkpoint_accounting(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+            Some(accounting),
+        )
+        .unwrap();
+    let ticket = readmitted.ticket.unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler
+        .request(readmitted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    scheduler.cancel(readmitted.handle).unwrap();
+    let scan = publish_distinct_prompt(&mut scheduler, 2000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, restored);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+}
+
+#[test]
+fn finish_inbound_cancelling_fresh_waiter_leaves_preempted_waiter_probationary() {
+    let mut scheduler = host_scheduler(3, 8, 4);
+    let prior = scheduler.admit(spec(65, 2)).unwrap();
+    let accounting = scheduler
+        .request(prior)
+        .unwrap()
+        .checkpoint_accounting()
+        .clone();
+    scheduler.cancel(prior).unwrap();
+
+    let fresh = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = fresh.ticket.unwrap();
+
+    let request = spec(65, 2);
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    assert_eq!(key, ticket.key);
+    let preempted = scheduler
+        .admit_planned_with_checkpoint_accounting(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+            Some(accounting),
+        )
+        .unwrap();
+    assert!(preempted.ticket.is_none());
+
+    // Cancel the fresh waiter before transfer completion; only the preempted waiter remains.
+    scheduler.cancel(fresh.handle).unwrap();
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = scheduler
+        .request(preempted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    scheduler.cancel(preempted.handle).unwrap();
+
+    let scan = publish_distinct_prompt(&mut scheduler, 3000, 1);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, restored);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+}
+
+#[test]
+fn finish_inbound_existing_checkpoint_requires_live_fresh_waiter_for_promotion() {
+    // 1. Waiterless restore matching an existing probationary checkpoint refreshes recency only.
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let waiterless = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = waiterless.ticket.unwrap();
+    scheduler.cancel(waiterless.handle).unwrap();
+    let existing = publish_distinct_prompt(&mut scheduler, 0, 1);
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(scheduler.stats().cached_checkpoints, 1);
+    let scan = publish_distinct_prompt(&mut scheduler, 4000, 10);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, existing);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+
+    // 2. Preempted-only restore matching an existing probationary checkpoint refreshes recency only.
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let prior = scheduler.admit(spec(65, 2)).unwrap();
+    let accounting = scheduler
+        .request(prior)
+        .unwrap()
+        .checkpoint_accounting()
+        .clone();
+    scheduler.cancel(prior).unwrap();
+    let request = spec(65, 2);
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    let preempted = scheduler
+        .admit_planned_with_checkpoint_accounting(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+            Some(accounting),
+        )
+        .unwrap();
+    let ticket = preempted.ticket.unwrap();
+    let existing = publish_distinct_prompt(&mut scheduler, 0, 1);
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler.request(preempted.handle).unwrap().prefix(),
+        Some(existing)
+    );
+    scheduler.cancel(preempted.handle).unwrap();
+    let scan = publish_distinct_prompt(&mut scheduler, 5000, 10);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, existing);
+    assert!(scheduler.cache().checkpoint(scan).is_ok());
+
+    // 3. Live fresh waiter matching an existing probationary checkpoint promotes it.
+    let mut scheduler = host_scheduler(2, 8, 4);
+    let fresh = inbound(&mut scheduler, spec(65, 2), 64);
+    let ticket = fresh.ticket.unwrap();
+    let existing = publish_distinct_prompt(&mut scheduler, 0, 1);
+    assert!(
+        scheduler
+            .finish_inbound(ticket.key, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler.request(fresh.handle).unwrap().prefix(),
+        Some(existing)
+    );
+    scheduler.cancel(fresh.handle).unwrap();
+    let scan = publish_distinct_prompt(&mut scheduler, 6000, 10);
+    let evicted = scheduler.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(evicted.retired[0].checkpoint, scan);
+    assert!(scheduler.cache().checkpoint(existing).is_ok());
+}
+
 #[test]
 fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit() {
     let mut scheduler = host_scheduler(1, 8, 4);

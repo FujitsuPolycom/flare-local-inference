@@ -711,10 +711,13 @@ fence before releasing resources.
 Pinning increments the selected checkpoint and every ancestor. Direct pin
 accounting prevents an ancestor unpin from consuming a descendant's reference.
 The scheduler records GPU use through `mark_used` before submission; releasing
-logical pins does not imply completion of that use. Leaf LRU eviction accepts
-separate page and snapshot pressure targets and produces `RetiredResources`,
-which explicitly carry their final-use fence. The cache continues reserving
-those IDs. Only `advance_completed(...).reusable` grants permission to reuse
+logical pins does not imply completion of that use. Two-tier scan-resistant
+eviction (probationary before reuse-protected, ordered by demand recency and
+role within each tier, via leaf removal or single-child ancestor compaction)
+accepts separate page and snapshot pressure targets and produces
+`RetiredResources`, which explicitly carry their final-use fence. The cache
+continues reserving those IDs. Only `advance_completed(...).reusable` grants
+permission to reuse
 the corresponding storage.
 
 Fences describe a single monotonic completion timeline covering model execution

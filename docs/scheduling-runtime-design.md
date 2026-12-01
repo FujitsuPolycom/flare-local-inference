@@ -655,8 +655,11 @@ already executed. A row guarded for the later anchor protects it from earlier
 optional captures; mandatory execution
 may revoke an unused guard. Armed destinations and in-flight copies retain their
 rows through GPU completion and cancellation. The alias-aware global allocator
-uses demand recency, checkpoint role, and endpoint length to compare eligible
-victims; optional `Endpoint` captures additionally bound cumulative
+orders probationary (un-reused) victims ahead of reuse-protected victims and
+uses demand recency, checkpoint role, and endpoint length within each tier
+(with continuation inheritance and sticky turnover demotion specified in
+[checkpoint lifetime](core-design.md#branching-and-lifetime)); optional
+`Endpoint` captures additionally bound cumulative
 age-discounted protected victim cost (`leaf_tokens / (1 + age)` for
 higher-role/root leaves and role-destroying compactions) by their marginal token
 gain beyond their resident parent, while leaving role-preserving single-child

@@ -1310,3 +1310,322 @@ fn equal_epoch_victims_use_role_and_preserve_direct_pins() {
     assert_eq!(cache.evict(EvictionTarget { pages: 0, snapshots: 1 }).retired[0].checkpoint, anchor);
     assert!(cache.evict(EvictionTarget { pages: 0, snapshots: 1 }).retired.is_empty());
 }
+
+#[test]
+fn scan_resistant_eviction_prefers_unreused_scan_over_older_reused_checkpoint() {
+    let mut cache = cache();
+    let hot = cache
+        .publish_with_retention(
+            &history(1, 0),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(hot, 2).unwrap();
+    let scan = cache
+        .publish_with_retention(
+            &history(4, 1000),
+            &proposal(None, 256, &[1, 2, 3, 4], 1, 0),
+            RetentionRole::Endpoint,
+            5,
+        )
+        .unwrap()
+        .id();
+    // Creator completion recency refresh must not mark an un-reused scan as protected.
+    cache.touch(scan, 6).unwrap();
+    let report = cache.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(report.retired[0].checkpoint, scan);
+    assert!(cache.checkpoint(hot).is_ok());
+}
+
+#[test]
+fn continuation_inherits_protection_while_low_reuse_boilerplate_scan_stays_probationary() {
+    let mut cache = cache();
+    let agent_hist = history(4, 0);
+    let mut scan_hist = history(2, 0);
+    scan_hist.append(&[999; 512], &[]).unwrap();
+
+    let shared = cache
+        .publish_with_retention(
+            &agent_hist,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(shared, 2).unwrap();
+
+    // Agent turn reuses 128 tokens and appends 128 tokens (128 * 2 >= 128) -> protected.
+    let agent = cache
+        .publish_with_retention(
+            &agent_hist,
+            &proposal(Some(shared), 256, &[2, 3], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    // Boilerplate scan reuses 128 tokens and appends 512 tokens (128 * 2 < 512) -> probationary.
+    let scan = cache
+        .publish_with_retention(
+            &scan_hist,
+            &proposal(Some(shared), 640, &[4, 5, 6, 7, 8, 9, 10, 11], 2, 0),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    cache.touch(scan, 5).unwrap();
+
+    let report = cache.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(report.retired[0].checkpoint, scan);
+    assert!(cache.checkpoint(agent).is_ok());
+    assert!(cache.checkpoint(shared).is_ok());
+}
+
+#[test]
+fn dual_turnover_aging_demotes_stale_reused_entry_after_page_and_node_turnover() {
+    let mut cache = cache();
+    let stale = cache
+        .publish_with_retention(
+            &history(1, 0),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(stale, 2).unwrap();
+    let kept = cache
+        .publish_with_retention(
+            &history(1, 500),
+            &proposal(None, 64, &[1], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(kept, 4).unwrap();
+
+    // One large scan eviction turns over pages (4 >= 3) but only 1 node (< 3 ready_checkpoints).
+    let big_scan = cache
+        .publish_with_retention(
+            &history(4, 1000),
+            &proposal(None, 256, &[2, 3, 4, 5], 2, 0),
+            RetentionRole::Endpoint,
+            5,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(
+        cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+        big_scan
+    );
+    cache.advance_completed(Fence(0)).unwrap();
+
+    // Still protected against newer probationary scans until node turnover reaches ready_checkpoints.
+    for (offset, epoch) in [(2000, 6), (2500, 7)] {
+        let scan = cache
+            .publish_with_retention(
+                &history(1, offset),
+                &proposal(None, 64, &[2], 2, 0),
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id();
+        assert_eq!(
+            cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+            scan
+        );
+        cache.advance_completed(Fence(0)).unwrap();
+    }
+
+    // After 3 leaf evictions (6 pages >= 3 cached pages, and 3 nodes >= 3 cached nodes),
+    // `stale` demotes to probationary and yields to newer demand while refreshed `kept` survives.
+    let fresh = cache
+        .publish_with_retention(
+            &history(1, 3000),
+            &proposal(None, 64, &[2], 2, 0),
+            RetentionRole::Endpoint,
+            10,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(kept, 11).unwrap();
+    let victim = cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint;
+    assert_eq!(victim, stale);
+    assert!(cache.checkpoint(fresh).is_ok());
+    assert!(cache.checkpoint(kept).is_ok());
+}
+
+#[test]
+fn sticky_demotion_does_not_reprotect_after_fresh_publications() {
+    let mut cache = cache();
+    let stale = cache
+        .publish_with_retention(
+            &history(1, 0),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(stale, 2).unwrap();
+    let kept = cache
+        .publish_with_retention(
+            &history(1, 500),
+            &proposal(None, 64, &[1], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(kept, 4).unwrap();
+
+    // Three leaf evictions turn over both pages (6 >= 3) and ready checkpoints (3 >= 3),
+    // permanently demoting `stale`.
+    let big_scan = cache
+        .publish_with_retention(
+            &history(4, 1000),
+            &proposal(None, 256, &[2, 3, 4, 5], 2, 0),
+            RetentionRole::Endpoint,
+            5,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(
+        cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+        big_scan
+    );
+    cache.advance_completed(Fence(0)).unwrap();
+    for (offset, epoch) in [(2000, 6), (2500, 7)] {
+        let scan = cache
+            .publish_with_retention(
+                &history(1, offset),
+                &proposal(None, 64, &[2], 2, 0),
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id();
+        assert_eq!(
+            cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+            scan
+        );
+        cache.advance_completed(Fence(0)).unwrap();
+    }
+    assert!(!cache.is_protected(cache.checkpoint(stale).unwrap()));
+
+    // Publishing multiple fresh checkpoints grows both ready_checkpoints and ready_tail_pages
+    // beyond `stale`'s elapsed turnover; `stale` must remain probationary and evict first.
+    let fresh1 = cache
+        .publish_with_retention(
+            &history(1, 3000),
+            &proposal(None, 64, &[2], 2, 0),
+            RetentionRole::Endpoint,
+            10,
+        )
+        .unwrap()
+        .id();
+    let fresh2 = cache
+        .publish_with_retention(
+            &history(1, 3500),
+            &proposal(None, 64, &[3], 3, 0),
+            RetentionRole::Endpoint,
+            11,
+        )
+        .unwrap()
+        .id();
+    let fresh3 = cache
+        .publish_with_retention(
+            &history(1, 4000),
+            &proposal(None, 64, &[4], 4, 0),
+            RetentionRole::Endpoint,
+            12,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(kept, 13).unwrap();
+    assert!(!cache.is_protected(cache.checkpoint(stale).unwrap()));
+
+    let victim = cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint;
+    assert_eq!(victim, stale);
+    assert!(cache.checkpoint(fresh1).is_ok());
+    assert!(cache.checkpoint(fresh2).is_ok());
+    assert!(cache.checkpoint(fresh3).is_ok());
+    assert!(cache.checkpoint(kept).is_ok());
+}
+
+#[test]
+fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
+    let mut cache = cache();
+    let stale = cache
+        .publish_with_retention(
+            &history(1, 0),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(stale, 2).unwrap();
+
+    let mut chain_hist = history(1, 1000);
+    let mut chain_head = cache
+        .publish_with_retention(
+            &chain_hist,
+            &proposal(None, 64, &[1], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+
+    // Repeated snapshot-only ancestor compactions free 0 pages while turning over 2x the
+    // 3-checkpoint cache (6 compactions), aging out `stale` without any page evictions.
+    for step in 1..=6u32 {
+        chain_hist.append(&[2000 + step; 64], &[]).unwrap();
+        let next = cache
+            .publish_with_retention(
+                &chain_hist,
+                &proposal(Some(chain_head), (step as u64 + 1) * 64, &[1 + step], 1 + step, 0),
+                RetentionRole::Endpoint,
+                3 + step as u64,
+            )
+            .unwrap()
+            .id();
+        let retired = cache.evict(EvictionTarget { pages: 0, snapshots: 1 }).retired;
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].checkpoint, chain_head);
+        assert_eq!(retired[0].heir, Some(next));
+        assert!(retired[0].pages.is_empty());
+        cache.advance_completed(Fence(0)).unwrap();
+        chain_head = next;
+    }
+
+    assert_eq!(cache.evicted_pages, 0);
+    assert!(!cache.is_protected(cache.checkpoint(stale).unwrap()));
+    let fresh = cache
+        .publish_with_retention(
+            &history(1, 9000),
+            &proposal(None, 64, &[20], 20, 0),
+            RetentionRole::Endpoint,
+            50,
+        )
+        .unwrap()
+        .id();
+    let victim = cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint;
+    assert_eq!(victim, stale);
+    assert!(cache.checkpoint(fresh).is_ok());
+    assert!(cache.checkpoint(chain_head).is_ok());
+}

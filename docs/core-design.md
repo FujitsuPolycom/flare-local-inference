@@ -1533,16 +1533,31 @@ request publishes additional shared ancestors.
 Track logical references separately from outstanding GPU use. A page or slot
 becomes reusable only after both have ended.
 
-GPU retention orders eligible checkpoints by logical-request demand epoch, then
-role, then consumed-token count, then checkpoint identity. Prompt and terminal
-endpoints have the lowest role, earlier message checkpoints follow, and the
-conversation anchor has the highest role. Demand recency takes precedence over
-role, so an idle conversation's anchor can be reclaimed before a recently used
-endpoint. Each successfully admitted logical request receives a demand epoch;
-its captures inherit that epoch. Cache reuse and promotion touch only the selected
+GPU retention partitions eligible checkpoints into two tiers—probationary
+(un-reused) entries before reuse-protected entries—and orders victims within
+each tier by logical-request demand epoch, then role, then consumed-token count,
+then checkpoint identity. Prompt and terminal endpoints have the lowest role,
+earlier message checkpoints follow, and the conversation anchor has the highest
+role. Within a tier, demand recency takes precedence over role, so an idle
+conversation's anchor can be reclaimed before a recently used endpoint in the
+same tier. Each successfully admitted logical request receives a demand epoch;
+its captures inherit that epoch. Fresh cross-request admission hits, duplicate capture
+publications, and host-store restores with a live fresh-admission waiter promote
+the selected checkpoint into the reuse-protected tier. A newly published child
+inherits reuse protection only when its parent is currently protected and the
+parent covers at least one-third of the combined prefix (`parent_len * 2 >= tail_tokens`),
+preserving linear multi-turn continuations while keeping low-reuse scans that
+share a short boilerplate prefix probationary. Whenever a ready leaf or compacted
+ready ancestor retires, cumulative retired ready pages and ready checkpoints
+advance; any protected checkpoint whose elapsed retirements since its last reuse
+hit reach either full dual turnover (both `ready_tail_pages.max(1)` pages and
+`ready_checkpoints.max(1)` checkpoints) or `2x` `ready_checkpoints.max(1)`
+checkpoints under snapshot-bound pressure permanently demotes to probationary
+until a subsequent reuse hit. Cache reuse and promotion touch only the selected
 checkpoint's snapshot. Successful completion refreshes a published terminal and
-its direct parent with one completion-time epoch. The parent commonly holds the
-prompt end or last captured message boundary, which remains useful when a follow-up
+its direct parent with one completion-time epoch without promoting probationary
+entries into the reuse-protected tier. The parent commonly holds the prompt end
+or last captured message boundary, which remains useful when a follow-up
 rewrites generated history. The parent comes from the published checkpoint's cache
 record, including duplicate publication; it need not have been captured by the
 completing request and may have been restored from a host tier.
@@ -1562,9 +1577,11 @@ The global allocator compares victims for both snapshot rows and physical page
 backing. A removable checkpoint is an unpinned leaf or an ancestor with exactly
 one child and no direct request pin. Fenced retirement and alias ownership still
 control when its resources can be reused. Optional capture cannot displace an
-equal or higher retention rank. Optional `Anchor` and `Message` captures reclaim lower-rank victims strictly by
-demand-recency order. Optional `Endpoint` captures (prompt-end and ordinary
-terminal endpoints) use the same demand-recency order while bounding cumulative
+equal or higher retention rank. Optional `Anchor` and `Message` captures reclaim
+lower-rank victims in the two-tier `(is_protected, RetentionRank, id)` order
+(probationary victims first, ordered by demand recency, role, and token length
+within each tier). Optional `Endpoint` captures (prompt-end and ordinary
+terminal endpoints) use the same two-tier victim order while bounding cumulative
 protected victim destruction by their marginal token gain beyond their
 already-resident parent checkpoint (or full consumed length when no parent is
 resident): role-preserving single-child interior compactions (`child.role >=

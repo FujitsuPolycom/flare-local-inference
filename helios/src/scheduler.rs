@@ -628,7 +628,7 @@ struct Ticket {
     pages: Vec<PageId>,
     snapshot: SnapshotId,
     history: PrefixHistory,
-    waiters: Vec<RequestHandle>,
+    waiters: Vec<(RequestHandle, bool)>,
     demand_epoch: u64,
     role: RetentionRole,
 }
@@ -1679,6 +1679,7 @@ impl RequestScheduler {
             slot: slot as u32,
             generation,
         };
+        let fresh_admission = accounting.is_none();
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
@@ -1695,7 +1696,7 @@ impl RequestScheduler {
                         pages: pages.clone(),
                         snapshot,
                         history: history.clone(),
-                        waiters: vec![handle],
+                        waiters: vec![(handle, fresh_admission)],
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
                     },
@@ -1710,7 +1711,7 @@ impl RequestScheduler {
                     .get_mut(&inbound.key)
                     .unwrap()
                     .waiters
-                    .push(handle);
+                    .push((handle, fresh_admission));
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
@@ -1735,7 +1736,13 @@ impl RequestScheduler {
         };
         checkpoints.clear_reservations();
         let demand_epoch = checkpoints.demand_epoch;
-        if let Some(id) = lookup.checkpoint { self.cache.touch(id, demand_epoch)?; }
+        if let Some(id) = lookup.checkpoint {
+            if fresh_admission {
+                self.cache.touch_hit(id, demand_epoch)?;
+            } else {
+                self.cache.touch(id, demand_epoch)?;
+            }
+        }
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -1853,7 +1860,14 @@ impl RequestScheduler {
             },
             ready_after: self.completed,
         };
-        let result = match self.cache.publish_with_retention(&ticket.history, &proposal, ticket.role, ticket.demand_epoch) {
+        let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
+        let result = match self.cache.publish_with_retention_with_hit(
+            &ticket.history,
+            &proposal,
+            ticket.role,
+            ticket.demand_epoch,
+            has_fresh_waiter,
+        ) {
             Ok(result) => result,
             Err(error) => {
                 self.fail_ticket(ticket)?;
@@ -1874,18 +1888,23 @@ impl RequestScheduler {
         if !ready {
             // The checkpoint becomes ready at a later fence; the waiters are
             // re-admitted rather than left waiting without a ticket.
-            for handle in &ticket.waiters {
-                self.retire(*handle, false)?;
+            for &(handle, _) in &ticket.waiters {
+                self.retire(handle, false)?;
             }
-            return Ok(ticket.waiters);
+            return Ok(ticket.waiters.into_iter().map(|(handle, _)| handle).collect());
         }
         if matches!(result, PublishResult::Created { .. }) {
             self.stats.snapshot_publications += 1;
+            if has_fresh_waiter {
+                self.cache.touch_hit(id, ticket.demand_epoch)?;
+            } else {
+                self.cache.touch(id, ticket.demand_epoch)?;
+            }
         }
         self.record_publication(id);
         let snapshot = self.cache.checkpoint(id)?.snapshot();
         let shared_pages = self.cache.page_chain(id)?;
-        for handle in ticket.waiters {
+        for (handle, _) in ticket.waiters {
             self.request(handle)?;
             self.cache.pin(id)?;
             let request = self.request_mut(handle)?;
@@ -1907,10 +1926,10 @@ impl RequestScheduler {
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
         }
-        for handle in &ticket.waiters {
-            self.retire(*handle, false)?;
+        for &(handle, _) in &ticket.waiters {
+            self.retire(handle, false)?;
         }
-        Ok(ticket.waiters)
+        Ok(ticket.waiters.into_iter().map(|(handle, _)| handle).collect())
     }
 
     /// Queue GPU-ready checkpoint notifications for an attached host store.
@@ -3083,7 +3102,7 @@ impl RequestScheduler {
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
         if self.request(handle)?.phase == RequestPhase::Inbound {
             for ticket in self.tickets.values_mut() {
-                ticket.waiters.retain(|waiter| *waiter != handle);
+                ticket.waiters.retain(|(waiter, _)| *waiter != handle);
             }
         }
         let request = self.request(handle)?;
