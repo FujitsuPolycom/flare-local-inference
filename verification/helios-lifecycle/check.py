@@ -670,10 +670,10 @@ def main():
                  "queued lane must retain full target and draft page reservation"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
-                ("dropped multi-chunk zero-budget fallback",
-                 "accounting.zero_budget_anchor = Some((raw_anchor, request.prompt_tokens, chosen));",
-                 "accounting.zero_budget_anchor = None;",
-                 "multi-chunk prefill must retain zero-budget prompt-end anchor fallback"),
+                ("dropped multi-chunk budgeted-anchor fallback",
+                 "accounting.budgeted_anchor = Some((raw_anchor, request.prompt_tokens, chosen));",
+                 "accounting.budgeted_anchor = None;",
+                 "multi-chunk prefill must retain budgeted-anchor prompt-end fallback"),
             ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)

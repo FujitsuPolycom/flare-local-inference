@@ -153,6 +153,12 @@ fn edge(before: [u64; 16], action: [u64; 3], after: [u64; 16]) {
 fn checkpoint_reservations_match_lifecycle_model() {
     for cancellation in 0..5 {
         let mut scheduler = tests::scheduler(2, 64, 3);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 1.0,
+                ..Default::default()
+            })
+            .unwrap();
         let handles = [0, 1].map(|slot| {
             let mut spec = tests::spec(64, 16);
             spec.prompt[0] += slot;
@@ -300,7 +306,7 @@ fn unused_anchor_guards_revoke_oldest_first_without_cancelling_requests() {
 }
 
 #[test]
-fn zero_budget_multi_chunk_fallback_reservations_match_lifecycle_model() {
+fn budgeted_anchor_multi_chunk_fallback_reservations_match_lifecycle_model() {
     for cancellation in 0..5 {
         let mut scheduler = tests::scheduler(2, 64, 3);
         let mut graphs = tests::duration_graphs(2);
@@ -360,7 +366,7 @@ fn zero_budget_multi_chunk_fallback_reservations_match_lifecycle_model() {
             .request(handle)
             .unwrap()
             .checkpoint_capture
-            .expect("multi-chunk prefill must retain zero-budget prompt-end anchor fallback");
+            .expect("multi-chunk prefill must retain budgeted-anchor prompt-end fallback");
         assert_eq!(capture.role, RetentionRole::Anchor);
         assert_eq!(capture.endpoint, 1024);
         let snapshot = capture.snapshot;
@@ -436,7 +442,7 @@ fn zero_budget_multi_chunk_fallback_reservations_match_lifecycle_model() {
 }
 
 #[test]
-fn zero_budget_interior_anchor_drift_and_mixed_shift_match_lifecycle_model() {
+fn budgeted_anchor_interior_drift_and_mixed_shift_match_lifecycle_model() {
     // 1. Aligned interior boundary (512 in 1024) with upward GPU EWMA drift on chunk 1
     // arms and publishes 512 once and leaves chunk 2 free of duplicate Anchor capture.
     let mut scheduler = tests::scheduler(2, 64, 3);
@@ -485,7 +491,7 @@ fn zero_budget_interior_anchor_drift_and_mixed_shift_match_lifecycle_model() {
         .request(handle)
         .unwrap()
         .checkpoint_capture
-        .expect("aligned zero-budget interior boundary must arm Anchor capture");
+        .expect("aligned budgeted-anchor interior boundary must arm Anchor capture");
     assert_eq!(capture.role, RetentionRole::Anchor);
     assert_eq!(capture.endpoint, 512);
     let request = handle.slot as u64 + 1;

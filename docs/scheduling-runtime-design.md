@@ -312,7 +312,9 @@ work, including optional cuts and their split and copy budgets
 ([checkpoint retention](#prerequisites-and-completion)), without quoting snapshot
 storage. Estimates and quoted selections are cached separately within each
 planning scope. Both paths reuse a stored selection when it contains any
-non-anchor cut. Submission quotes storage for the winning prompt row. When no
+non-anchor cut or an unreached anchor cut with an active guard, spent extra
+work, or a nonzero charged split. Submission quotes storage for the winning
+prompt row. When no
 quote fails, estimated and submitted work agree. Storage shortage can change
 which cuts fit the work budget, so the estimate and quoted selection can differ
 in either direction. If the quoted work differs from the winning estimate, an
@@ -626,15 +628,14 @@ feedback. Dependency checks apply to the actual selected program. A finishing
 prefill exposes its decoder and checkpoint operation only after completion.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
-frontend. Zero snapshot capacity disables all checkpoint cuts. Otherwise, the last
-eligible completed message is a best-effort conversation anchor, falling back to
-the prompt end when no message is eligible or when
-`scheduler_checkpoint_extra_work_fraction` is zero and splitting prefill at an
-interior message boundary would add predicted prefill work. Earlier
-messages are considered in reverse order, followed by a distinct prompt end.
-Additional prefill splits and snapshot copies must fit a request-local allowance
-of `scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill
-work, defaulting to 0.05. Prefill predictions use measured costs, including stale
+frontend under the anchor-budgeting and shared request-local allowance rules in
+[exact endpoint capture](core-design.md#exact-endpoint-capture): zero snapshot
+capacity disables cuts; an interior message boundary is retained as the
+conversation anchor only when its predicted prefill split fits the
+`scheduler_checkpoint_extra_work_fraction` allowance (defaulting to 0.05,
+charging the split while leaving the anchor snapshot copy uncharged); and
+earlier messages plus a distinct prompt end compete within that same allowance.
+Prefill predictions use measured costs, including stale
 estimates retained for dispatch ranking. Pricing skips unmeasured capacities
 that consume no additional tokens over a smaller capacity, and unmeasured
 capacities other than the chunk's pricing capacity: the smallest catalog
@@ -642,12 +643,12 @@ capacity covering the tokens remaining before the chunk's limit, falling back
 to the largest catalog capacity when none does. Pure prefill dispatch discovers
 only the natural-fit capacity, and an atomic span can make the natural fit
 smaller than the pricing capacity. An unmeasured pricing capacity that consumes
-additional tokens leaves the prefill cost unknown. Unknown prefill costs and
-unknown or stale snapshot-copy costs disable extras while preserving the
-selected anchor; when the fraction is zero, unknown prefill costs fall back from
-an interior message boundary to the prompt-end anchor. Productive completed
-decode earns the same fraction of measured time for a distinct terminal capture.
-There is no fixed capture count or concurrency-based snapshot share.
+additional tokens leaves the prefill cost unknown, applying the unknown-cost
+anchor and extra-cut rules in
+[exact endpoint capture](core-design.md#exact-endpoint-capture). Productive
+completed decode earns the same fraction of measured time for a distinct
+terminal capture. There is no fixed capture count or concurrency-based snapshot
+share.
 
 An extra prefill cut is selected only with an obtainable snapshot destination.
 If its cost expires after dispatch, its copy can be skipped after the split has

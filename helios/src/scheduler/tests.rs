@@ -158,6 +158,31 @@ pub(crate) fn duration_graphs(active: usize) -> Vec<crate::execution::GraphDescr
     duration_graphs_for_batches(active, &[1, 2, 4, 6, 8, 12, 16, 24, 32, 64])
 }
 
+pub(super) const STANDARD_PREFILL_CAPACITIES: &[usize] = &[64, 128, 256, 512];
+
+pub(super) fn permissive_checkpoint_costs(
+    scheduler: &mut RequestScheduler,
+    active: usize,
+    prefill_capacities: Option<&[usize]>,
+) {
+    if let Some(capacities) = prefill_capacities {
+        scheduler.prefill_graphs(capacities).unwrap();
+    }
+    let mut graphs = duration_graphs(active);
+    for g in &mut graphs {
+        if g.kind == GraphKind::Prefill {
+            g.estimated_duration_ns = 100_000 + g.token_capacity as u64;
+        }
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler
+        .configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
 fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::execution::GraphDescriptor> {
     let mut graphs = Vec::new();
     for &batch in batches
@@ -3302,6 +3327,7 @@ fn pinned_checkpoints_survive_eviction_pressure_until_unpinned() {
 
 fn prefill_to_publication_boundary(tokens: usize, boundary: usize) -> (RequestScheduler, RequestHandle) {
     let mut scheduler = host_scheduler(1, 8, 4);
+    permissive_checkpoint_costs(&mut scheduler, 1, Some(STANDARD_PREFILL_CAPACITIES));
     let handle = scheduler
         .admit(RequestSpec {
             message_boundaries: vec![boundary],

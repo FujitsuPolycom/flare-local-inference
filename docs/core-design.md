@@ -1434,25 +1434,27 @@ reuse depends on the actual prepared prefix identity; context-dependent changes
 to earlier tokens cannot reuse a checkpoint for different tokens.
 
 The scheduler chooses the last eligible complete-message boundary as the request's
-conversation anchor. If no message boundary is eligible, the prompt end is the
-anchor. When snapshot storage has zero capacity, the scheduler emits no checkpoint
-cuts. Under a nonzero extra-work fraction, anchor retention is best effort and
-independent of duration estimates; when `scheduler_checkpoint_extra_work_fraction`
-is zero, an interior message boundary is retained as the anchor only if splitting
-prefill there adds zero predicted prefill work, otherwise the prompt end serves as
-the anchor. Earlier complete-message boundaries compete in reverse message order;
-a distinct prompt end follows them. There is no capture-count limit or allocation
-of a fixed snapshot share to each request.
+candidate conversation anchor, or the prompt end if no message boundary is
+eligible. When snapshot storage has zero capacity, the scheduler emits no
+checkpoint cuts. An interior message boundary before the prompt end is retained as
+the conversation anchor only when splitting prefill there adds predicted prefill
+work within the request's extra-work allowance (`scheduler_checkpoint_extra_work_fraction`
+times estimated uncached prefill work, reducing to exact zero split cost when the
+fraction is zero); otherwise the zero-split prompt end serves as the anchor. When
+an interior anchor is retained, its predicted split overhead is charged against
+that same extra-work allowance while its single anchor snapshot copy remains
+uncharged. Earlier complete-message boundaries before that candidate anchor
+compete in reverse message order; a distinct prompt end follows them. There is no
+capture-count limit or allocation of a fixed snapshot share to each request.
 
-Extra captures use a request-local work allowance. Its prefill component is
-`scheduler_checkpoint_extra_work_fraction` times the estimated uncached prefill
-work, with a default fraction of 0.05. An extra endpoint charges the additional
-predicted prefill time caused by splitting its enclosing interval, plus its
-snapshot-copy time. Prefill estimates retain measured costs after expiry, as
-ordinary dispatch does. Unknown prefill costs or unknown or stale snapshot-copy
-costs exclude extras without excluding the selected anchor; when the fraction is
-zero, unknown prefill costs fall back from an interior message boundary to the
-prompt-end anchor. Productive completed decode
+Extra captures share this request-local work allowance, with a default fraction of
+0.05. An extra endpoint charges the additional predicted prefill time caused by
+splitting its enclosing interval, plus its snapshot-copy time. Prefill estimates
+retain measured costs after expiry, as ordinary dispatch does. Unknown prefill
+costs or unknown or stale snapshot-copy costs exclude extras without excluding the
+selected anchor; under a nonzero fraction unknown prefill costs retain the last
+eligible interior message boundary as a best-effort anchor, whereas under a zero
+fraction unknown prefill costs fall back to the prompt-end anchor. Productive completed decode
 earns the same fraction of measured decode time for a distinct terminal
 endpoint. A coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not consume this allowance. Preemption

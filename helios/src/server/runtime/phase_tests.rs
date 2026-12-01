@@ -1539,9 +1539,11 @@ fn packing_sees_reserved_pages_and_pack_failure_retains_submission_until_drain()
 #[test]
 fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() {
     let fixture = Fixture::new();
+    let boundary = fixture.config.limits.prefill_chunk_size;
+    let prompt_len = boundary + 3;
     let (sender, receiver) = mpsc::channel();
-    let (mut incoming, mut generation) = fixture.incoming(vec![0; 13], 2);
-    incoming.prompt.message_boundaries = vec![10];
+    let (mut incoming, mut generation) = fixture.incoming(vec![0; prompt_len], 2);
+    incoming.prompt.message_boundaries = vec![boundary];
     sender.send(vec![incoming]).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
@@ -1555,7 +1557,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     advance(&mut worker, GraphKind::Prefill, 2, None);
     assert_eq!(
         worker.scheduler.request(handle).unwrap().consumed_tokens,
-        10
+        boundary as u64
     );
     assert_eq!(worker.scheduler.stats().message_checkpoints, 0);
     assert!(!worker.publish().unwrap());
@@ -1565,7 +1567,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
         .iter()
         .find(|u| u.buffer == "state_expected_consumed")
         .unwrap();
-    assert_eq!(&expected.bytes[..8], &10i64.to_le_bytes());
+    assert_eq!(&expected.bytes[..8], &(boundary as i64).to_le_bytes());
     assert_eq!(worker.scheduler.stats().message_checkpoints, 0);
     worker
         .complete(GraphKind::Snapshot, completion(&worker, &snapshot, 3, None))
@@ -1582,7 +1584,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     advance(&mut worker, GraphKind::Prefill, 4, Some(1));
     assert_eq!(
         worker.scheduler.request(handle).unwrap().consumed_tokens,
-        13
+        prompt_len as u64
     );
     assert_eq!(worker.scheduler.stats().prompt_checkpoints, 0);
     assert!(!worker.publish().unwrap());
@@ -1595,7 +1597,10 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     assert!(!worker.publish().unwrap());
     assert_eq!(worker.scheduler.stats().snapshot_publications, 3);
     let metrics = fixture.metrics.snapshot(false);
-    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 2));
+    assert_eq!(
+        (metrics.prefill_tokens, metrics.generated_tokens),
+        (prompt_len as u64, 2)
+    );
     let mut finished = 0;
     while let Ok(event) = generation.events.try_recv() {
         if let GenerationEvent::Finished {
@@ -1613,7 +1618,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
         }
     }
     assert_eq!(finished, 1);
-    let (repeat, _generation) = fixture.incoming(vec![0; 13], 2);
+    let (repeat, _generation) = fixture.incoming(vec![0; prompt_len], 2);
     sender.send(vec![repeat]).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let live = worker
@@ -1622,12 +1627,12 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
         .unwrap();
     assert_eq!(
         (live.phase, live.reused_prompt_tokens()),
-        (RequestPhase::Restore, 13)
+        (RequestPhase::Restore, prompt_len as u64)
     );
     advance(&mut worker, GraphKind::Restore, 8, None);
     advance(&mut worker, GraphKind::Resume, 9, Some(1));
     let metrics = fixture.metrics.snapshot(false);
-    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 3));
+    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (prompt_len as u64, 3));
 }
 
 #[test]
@@ -3893,6 +3898,13 @@ fn exercise_text_preemption(
         graph.estimated_duration_ns = if graph.kind == GraphKind::Snapshot { 10 } else { 1000 };
     }
     worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    worker
+        .scheduler
+        .configure_policy(crate::scheduler::PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.active.iter().flatten().count(), 2);
     assert_eq!(worker.scheduler.free_page_count(), 2);

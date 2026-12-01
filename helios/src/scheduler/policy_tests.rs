@@ -4830,6 +4830,11 @@ fn terminal_prefill_selects_last_chunk_and_protects_small_tail_window() {
 #[test]
 fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
     let mut s = engine_with_terminal_prefill(&[256, 512]);
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.2,
+        ..Default::default()
+    })
+    .unwrap();
     let handle = s
         .admit(RequestSpec {
             prompt: vec![9; 1536],
@@ -5243,6 +5248,11 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         }
     }
     set_cost(&mut s, GraphKind::TerminalPrefill, 1, 128, 25 * MS);
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
     let mut sp = super::tests::spec(30, 64);
     sp.message_boundaries = vec![28];
     let handle = s.admit(sp).unwrap();
@@ -7044,6 +7054,13 @@ fn first_output_wait_scales_by_incumbent_decode_batch_and_chunk_fraction() {
 fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service_price() {
     let mut s = interactive_engine(4, false);
     s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    // Permit the 202 + 2 interior anchor split explicitly so this test exercises
+    // wait-clock preservation across a retained anchor cut.
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.50,
+        ..PolicyConfig::default()
+    })
+    .unwrap();
     set_cost(&mut s, GraphKind::Prefill, 1, 64, 5 * MS);
     set_cost(&mut s, GraphKind::Prefill, 1, 128, 7 * MS);
     set_cost(&mut s, GraphKind::Prefill, 1, 256, 10 * MS);

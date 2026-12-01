@@ -696,15 +696,16 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. With a nonzero fraction, the
-scheduler considers the last eligible message endpoint as a best-effort
-conversation anchor even when timing estimates are unavailable; when the fraction
-is zero, an interior message endpoint is used as the anchor only when splitting
-prefill there adds zero predicted prefill work, and otherwise the prompt end acts
-as the anchor. Zero snapshot capacity disables all checkpoint cuts. Earlier messages
-and a distinct prompt end consume the fraction of estimated uncached prefill
-work; a distinct terminal endpoint earns its allowance from completed productive
-decode. Extra work includes snapshot copies and additional prefill caused by
+`[server] scheduler_checkpoint_extra_work_fraction`. An interior message endpoint before the prompt end serves as the conversation
+anchor only when splitting prefill there adds predicted prefill work within the
+request's extra-work allowance (reducing to zero added prefill work when the
+fraction is zero), and otherwise the zero-split prompt end acts as the anchor.
+When timing estimates are unavailable, a nonzero fraction keeps the last eligible
+message endpoint as a best-effort anchor while zero falls back to the prompt end.
+Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
+split, earlier messages, and a distinct prompt end share the fraction of estimated
+uncached prefill work; a distinct terminal endpoint earns its allowance from
+completed productive decode. Extra work includes snapshot copies and additional prefill caused by
 splitting chunks. Snapshot storage remains globally shared and reclaimable for
 mandatory execution. This option requires no core re-export.
 

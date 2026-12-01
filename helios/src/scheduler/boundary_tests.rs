@@ -71,8 +71,7 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
         },
     )
     .unwrap();
-    s.measured_graph_durations(&super::tests::duration_graphs(4))
-        .unwrap();
+    super::tests::permissive_checkpoint_costs(&mut s, 4, None);
     if mtp {
         s.enable_speculation(&[1, 2, 4, 8]).unwrap();
     }
@@ -425,6 +424,8 @@ fn exact_system_prompt_terminal_endpoints_and_partial_restore_pages() {
         for system in [1, 2, 3, 10, 15, 63, 64, 65, 66, 67, 127, 255, 256, 257, 511] {
             for mtp in [false, true] {
                 let mut s = scheduler_with_concurrency(8, mtp, page_tokens, 2);
+                s.prefill_graphs(super::tests::STANDARD_PREFILL_CAPACITIES)
+                    .unwrap();
                 let prompt = system + 67;
                 let h = s.admit(spec(Some(system), prompt, 3)).unwrap();
                 stop_at_capture(&mut s, h, system as u64);
@@ -555,6 +556,8 @@ fn boundary_snapshots_are_optional_and_cancel_behind_fence() {
 #[test]
 fn duplicate_boundary_publication_does_not_remap_live_partial_pages() {
     let mut s = scheduler_with_concurrency(6, false, 64, 2);
+    s.prefill_graphs(super::tests::STANDARD_PREFILL_CAPACITIES)
+        .unwrap();
     let a = s.admit(spec(Some(10), 70, 2)).unwrap();
     let b = s.admit(spec(Some(10), 70, 2)).unwrap();
     stop_at_capture(&mut s, a, 10);

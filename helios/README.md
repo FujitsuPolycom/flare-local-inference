@@ -369,18 +369,18 @@ capacity. Among candidates of one graph kind and cohort that perform the same
 logical work, selection first discards any shape whose capacities are all at
 least as large as another candidate's and larger in at least one. An unmeasured
 prefill graph is not explored when a smaller loaded capacity consumes the same
-tokens. Checkpoint selection prioritizes the last eligible message boundary,
-using the prompt end when no message boundary is eligible. Earlier messages and
-a distinct prompt end compete within a work allowance of
-`scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill work,
-defaulting to 0.05. Extra captures charge snapshot-copy cost and additional prefill
-caused by splitting chunks. Productive completed decode earns the same fraction
-of measured time for a distinct terminal capture. Unknown costs exclude extras
-while preserving best-effort anchor retention. There is no capture-count cap or
-per-request share of snapshot rows. The global allocator accounts for snapshot
-aliases, guards a later anchor against earlier optional captures, and reclaims
-unused guards for mandatory execution. Only obtainable capture destinations
-introduce prefill cuts. See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
+tokens. Checkpoint selection uses the last eligible message boundary as the
+conversation anchor only when its predicted prefill split fits the request-local
+`scheduler_checkpoint_extra_work_fraction` allowance (defaulting to 0.05),
+otherwise falling back to the prompt end. A retained interior anchor charges its
+split against that allowance (leaving its snapshot copy uncharged), and earlier
+messages plus a distinct prompt end compete for the remaining headroom.
+Productive completed decode earns the same fraction of measured time for a
+distinct terminal capture. There is no capture-count cap or per-request share of
+snapshot rows; the global allocator accounts for snapshot aliases, guards a later
+anchor against earlier optional captures, and reclaims unused guards for
+mandatory execution. Only obtainable capture destinations introduce prefill cuts.
+See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
 context capacity. Batched graphs declare batch capacities in `1..=request_slots`
 (at most 64); Helios enumerates and schedules whatever valid batch capacities
 the loaded core provides rather than requiring a hardcoded bucket list.
