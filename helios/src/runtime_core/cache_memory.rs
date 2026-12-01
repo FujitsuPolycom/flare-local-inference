@@ -60,8 +60,14 @@ impl Chunk {
 pub(super) struct Layout {
     alignment: u64,
     fixed_bytes: u64,
+    sentinel_granules: u64,
     chunks: Vec<Chunk>,
     pub aliases: Vec<Range<u32>>,
+}
+
+/// Physical bytes saved by aliasing full granules inside null continuation row zero onto one page.
+pub(super) fn sentinel_saved_bytes(row_bytes: u64, alignment: u64) -> u64 {
+    (row_bytes / alignment).saturating_sub(1) * alignment
 }
 
 pub(super) fn alias_plane(
@@ -122,9 +128,30 @@ pub(super) fn union_aliases(layouts: &[Layout], snapshots: usize) -> Vec<Range<u
 impl Layout {
     /// Backing handles and per-device address mappings created by this layout.
     pub(super) fn handle_charge(&self, row_readers: u64, plane_readers: &[u64]) -> Result<u64> {
+        let fixed_charge = if self.sentinel_granules > 1 {
+            let sentinel_bytes = self.sentinel_granules * self.alignment;
+            let sentinel = 1u64
+                .checked_add(
+                    self.sentinel_granules
+                        .checked_mul(row_readers)
+                        .ok_or_else(|| invalid("mapping handle count overflow"))?,
+                )
+                .ok_or_else(|| invalid("mapping handle count overflow"))?;
+            if self.fixed_bytes > sentinel_bytes {
+                sentinel
+                    .checked_add(1)
+                    .and_then(|n| n.checked_add(row_readers))
+                    .ok_or_else(|| invalid("mapping handle count overflow"))?
+            } else {
+                sentinel
+            }
+        } else {
+            1u64.checked_add(row_readers)
+                .ok_or_else(|| invalid("mapping handle count overflow"))?
+        };
         self.chunks
             .iter()
-            .try_fold(1 + row_readers, |total, chunk| {
+            .try_fold(fixed_charge, |total, chunk| {
                 total
                     .checked_add(1)
                     .and_then(|n| n.checked_add(plane_readers[chunk.plane]))
@@ -358,9 +385,14 @@ impl Layout {
                 return Err(invalid("continuation alias lacks a KV conflict range"));
             }
         }
+        let sentinel_granules = match row_bytes / row_alignment {
+            n if n > 1 => n,
+            _ => 0,
+        };
         Ok(Self {
             alignment: row_alignment,
             fixed_bytes,
+            sentinel_granules,
             chunks,
             aliases,
         })
@@ -581,6 +613,7 @@ impl Layout {
         Some(Self {
             alignment: self.alignment,
             fixed_bytes: self.fixed_bytes,
+            sentinel_granules: self.sentinel_granules,
             chunks,
             aliases,
         })
@@ -1016,7 +1049,7 @@ mod tests {
         let readers = [vec![16; 24], vec![1; 24]].concat();
         let a = 2 << 20;
         for (pages, snapshots, fixed, expected) in
-            [(2304, 116, 20320, 494576), (3103, 157, 3528, 647544)]
+            [(2304, 116, 20320, 494848), (3103, 157, 3528, 647816)]
         {
             let g = geometry(35_122_432, &units, pages, snapshots + 2);
             let old = Layout::new(&g, 2, &[a; 48], a).unwrap();
@@ -1030,7 +1063,7 @@ mod tests {
             let candidate = old.pack_prefixes(&g, 2).unwrap();
             assert_eq!(
                 fixed + 16 * candidate.handle_charge(1, &readers).unwrap(),
-                518232
+                518504
             );
             assert_eq!(candidate.aliases.len(), snapshots as usize);
             assert_eq!(candidate.fixed_bytes, old.fixed_bytes);
@@ -1407,19 +1440,23 @@ mod tests {
                 owner
                     .allocate_shared_cache(&core, &geometry, &layout)
                     .unwrap();
-                // Distinct bytes within each row detect repeated or misplaced
-                // backing, not just writes crossing snapshot boundaries.
+                // Row 0 is the null sentinel row (aliased onto one zero granule when spanning
+                // multiple granules); verify rows 1..7 retain distinct backing and row 0 stays zero.
                 let expected: Vec<Vec<u8>> = (0..7)
                     .map(|row| {
-                        (0..geometry.row.unit_bytes as usize)
-                            .map(|i| {
-                                ((i ^ (i >> 8) ^ (i >> 16) ^ (i >> 24)) as u8)
-                                    .wrapping_add(row * 31)
-                            })
-                            .collect()
+                        if row == 0 {
+                            vec![0u8; geometry.row.unit_bytes as usize]
+                        } else {
+                            (0..geometry.row.unit_bytes as usize)
+                                .map(|i| {
+                                    ((i ^ (i >> 8) ^ (i >> 16) ^ (i >> 24)) as u8)
+                                        .wrapping_add(row * 31)
+                                })
+                                .collect()
+                        }
                     })
                     .collect();
-                for (row, bytes) in expected.iter().enumerate() {
+                for (row, bytes) in expected.iter().enumerate().skip(1) {
                     driver
                         .check(
                             "cuMemcpyHtoD_v2",
@@ -1684,6 +1721,27 @@ mod tests {
             layout.verify_physical_invariants(geo, execution);
         }
     }
+
+    #[test]
+    fn sentinel_row_aliases_full_granules_onto_one_page() {
+        let align = 2 << 20;
+        let row_bytes = 82_143_488;
+        assert_eq!(sentinel_saved_bytes(row_bytes, align), 38 * align);
+        assert_eq!(sentinel_saved_bytes(align, align), 0);
+        assert_eq!(sentinel_saved_bytes(align - 4096, align), 0);
+        let g = geometry(row_bytes, &[3_276_800, 204_800], 256, 4);
+        let layout = Layout::new(&g, 2, &[align, align], align).unwrap();
+        assert_eq!(layout.sentinel_granules, 39);
+        assert_eq!(layout.fixed_bytes, 158 << 20);
+        // Handle charge accounts for the 39 aliased sentinel mappings + 1 shared handle +
+        // 1 handle and 1 mapping for the non-sentinel tail (Row 0 tail + Row 1).
+        let base_chunks: u64 = layout
+            .chunks
+            .iter()
+            .map(|c| 2 + u64::from(c.row_bytes != 0))
+            .sum();
+        assert_eq!(layout.handle_charge(1, &[1, 1]).unwrap(), (1 + 39) + 2 + base_chunks);
+    }
 }
 
 impl NativeResources {
@@ -1714,14 +1772,38 @@ impl NativeResources {
                     },
                 );
             }
-            self.map_cache_chunk(
-                layout.fixed_bytes,
-                &[(
-                    geometry.row.name.as_str(),
-                    geometry.row.address,
+            let sentinel_bytes = layout.sentinel_granules * layout.alignment;
+            if layout.sentinel_granules > 1 {
+                let mappings: Vec<_> = (0..layout.sentinel_granules)
+                    .map(|i| {
+                        (
+                            geometry.row.name.as_str(),
+                            geometry.row.address + i * layout.alignment,
+                            layout.alignment,
+                        )
+                    })
+                    .collect();
+                self.map_cache_chunk(layout.alignment, &mappings)?;
+                if layout.fixed_bytes > sentinel_bytes {
+                    self.map_cache_chunk(
+                        layout.fixed_bytes - sentinel_bytes,
+                        &[(
+                            geometry.row.name.as_str(),
+                            geometry.row.address + sentinel_bytes,
+                            layout.fixed_bytes - sentinel_bytes,
+                        )],
+                    )?;
+                }
+            } else {
+                self.map_cache_chunk(
                     layout.fixed_bytes,
-                )],
-            )?;
+                    &[(
+                        geometry.row.name.as_str(),
+                        geometry.row.address,
+                        layout.fixed_bytes,
+                    )],
+                )?;
+            }
             for chunk in &layout.chunks {
                 let plane = &geometry.planes[chunk.plane];
                 let mut mappings = vec![(
@@ -1742,10 +1824,27 @@ impl NativeResources {
                 self.grant_storage_access(&plane.name)?;
             }
             // Zero each physical byte once, before any graph or transfer can read an alias.
-            self.driver.check(
-                "cuMemsetD8_v2",
-                (self.driver.zero)(geometry.row.address, 0, layout.fixed_bytes as usize),
-            )?;
+            if layout.sentinel_granules > 1 {
+                self.driver.check(
+                    "cuMemsetD8_v2",
+                    (self.driver.zero)(geometry.row.address, 0, layout.alignment as usize),
+                )?;
+                if layout.fixed_bytes > sentinel_bytes {
+                    self.driver.check(
+                        "cuMemsetD8_v2",
+                        (self.driver.zero)(
+                            geometry.row.address + sentinel_bytes,
+                            0,
+                            (layout.fixed_bytes - sentinel_bytes) as usize,
+                        ),
+                    )?;
+                }
+            } else {
+                self.driver.check(
+                    "cuMemsetD8_v2",
+                    (self.driver.zero)(geometry.row.address, 0, layout.fixed_bytes as usize),
+                )?;
+            }
             for plane in &geometry.planes {
                 let bytes = self.allocations[&plane.name].nbytes;
                 self.driver

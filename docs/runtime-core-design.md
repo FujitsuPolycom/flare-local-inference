@@ -770,7 +770,12 @@ by CUDA's device total. CPU allocations, registered buffers, and GPU allocations
 share physical DRAM; reclaimable page cache contributes to available memory,
 while swap does not. Discrete GPUs use CUDA's free device-memory query.
 Dedicated rows comprise one null row and the selected request capacity times
-the recipe's execution rows per request. KV pages receive the remaining budget,
+the recipe's execution rows per request. When one continuation row spans more
+than one VMM allocation granule (`row_bytes >= 2 * alignment`), Helios aliases
+the `floor(row_bytes / alignment)` full leading granules of null row zero onto
+one shared zeroed physical granule while keeping row zero's partial tail and
+all live rows uniquely backed, saving `(floor(row_bytes / alignment) - 1) *
+alignment` physical bytes per rank. KV pages receive the remaining budget,
 within their virtual maximum. The planner accounts for mapping alignment and
 requires at least 8,192 cached tokens per active request.
 
@@ -824,8 +829,8 @@ as an enclosing page range. Wider bands can exclude more pages while a snapshot
 is retained. Both policies keep the planned number of KV pages, snapshot slots
 and physical bytes. The RM estimate covers the model's VMM objects; other driver
 objects share the same 524,288-handle range, so deployments near the limit
-(such as the 518,232-handle 3,103-page DCP16 layout, leaving 6,056 handles /
-1.2%) rely on that remaining headroom.
+(such as the 518,504-handle 3,103-page DCP16 layout, leaving 5,784 handles /
+1.1%) rely on that remaining headroom.
 
 Multi-host cache agreement exchanges page and row counts. Each host uses the
 same canonical layout and includes its snapshot conflict ranges in the

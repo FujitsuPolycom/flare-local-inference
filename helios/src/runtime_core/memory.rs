@@ -380,6 +380,39 @@ fn bytes(core: &Core, capacity: i32, units: u64) -> Result<u64> {
         })
 }
 
+/// Physical bytes needed to back `units` continuation rows after aliasing null row zero's full
+/// granules onto a single shared granule.
+fn row_backing_bytes(core: &Core, units: u64) -> Result<u64> {
+    core.allocations
+        .iter()
+        .filter_map(|a| {
+            a.sizing
+                .as_ref()
+                .filter(|s| s.capacity == 0)
+                .map(|s| (a, s))
+        })
+        .try_fold(0u64, |total, (a, s)| {
+            if units > s.maximum {
+                return Err(invalid("cache capacity exceeds its virtual extent"));
+            }
+            let align = a.alignment as u64;
+            let span = units
+                .checked_mul(s.unit_bytes)
+                .and_then(|n| n.checked_add(align - 1))
+                .ok_or_else(|| invalid("cache allocation size overflow"))?
+                / align
+                * align;
+            let saved = if units > 0 {
+                super::cache_memory::sentinel_saved_bytes(s.unit_bytes, align)
+            } else {
+                0
+            };
+            total
+                .checked_add(span - saved)
+                .ok_or_else(|| invalid("cache allocation size overflow"))
+        })
+}
+
 /// Host memory reserved for post-KV-sizing allocations: offload tiers/index/restore staging plus
 /// one prepared-input staging window and one decoded-source retention window.
 fn planned_host_future(offload_host: u64, input_window: u64, source_window: u64) -> Result<u64> {
@@ -450,7 +483,7 @@ fn capacities(
                 "model requires continuation-row and KV-page allocations",
             ));
         }
-        let fixed = bytes(core, 0, execution)?;
+        let fixed = row_backing_bytes(core, execution)?;
         if fixed > budget {
             return Err(invalid(format!(
                 "selected concurrency and verification width exceed available memory: \
@@ -474,7 +507,7 @@ fn capacities(
     }
     let fits = |rows, pages| {
         cores.iter().zip(available).enumerate().all(|(rank, (p, &budget))| {
-            bytes(p, 0, rows)
+            row_backing_bytes(p, rows)
                 .and_then(|n| {
                     n.checked_add(bytes(p, 1, pages)?)
                         .ok_or_else(|| invalid("cache footprint overflow"))
@@ -487,7 +520,7 @@ fn capacities(
         })
     };
     for (rank, (core, &budget)) in cores.iter().zip(available).enumerate() {
-        let required = bytes(core, 0, execution)?
+        let required = row_backing_bytes(core, execution)?
             .checked_add(bytes(core, 1, minimum_pages)?)
             .ok_or_else(|| invalid("cache footprint overflow"))?;
         if required > budget {
@@ -972,7 +1005,7 @@ impl NativeModel {
             let minimum = cores
                 .iter()
                 .map(|core| {
-                    bytes(core, 0, 1 + active as u64 * width)?
+                    row_backing_bytes(core, 1 + active as u64 * width)?
                         .checked_add(bytes(core, 1, minimum_pages)?)
                         .ok_or_else(|| invalid("minimum cache footprint overflow"))
                 })
@@ -1218,7 +1251,7 @@ impl NativeModel {
         }
         let mut gpu_bytes = 0;
         for core in cores.iter_mut() {
-            gpu_bytes += bytes(core, 0, rows - snapshots)? + bytes(core, 1, pages)?;
+            gpu_bytes += row_backing_bytes(core, rows - snapshots)? + bytes(core, 1, pages)?;
             for allocation in &mut core.allocations {
                 if let Some(sizing) = allocation.sizing.as_ref() {
                     let units = if sizing.capacity == 0 { rows } else { pages };
@@ -1973,7 +2006,8 @@ mod tests {
         assert!(full.1 < reduced.1 && reduced.1 < target_only.1);
         assert_eq!(reduced.0, 1 + 4 * 6 + reduced.2);
         for (rows, pages, snapshots) in [full, reduced, target_only] {
-            let used = bytes(&p[0], 0, rows - snapshots).unwrap() + bytes(&p[0], 1, pages).unwrap();
+            let used =
+                row_backing_bytes(&p[0], rows - snapshots).unwrap() + bytes(&p[0], 1, pages).unwrap();
             assert!(used <= budget[0] && budget[0] - used < 2 << 20);
         }
         // Capture concurrency is deliberately absent from the allocation policy.
@@ -1987,12 +2021,37 @@ mod tests {
             capacities(&p, &[256 << 20, 80 << 20], 4, 3, 256, None, |_, _| Some(0)).unwrap();
         assert!(pages <= 1000);
         for (p, budget) in p.iter().zip([256 << 20, 80 << 20]) {
-            assert!(bytes(p, 0, rows - snapshots).unwrap() + bytes(p, 1, pages).unwrap() <= budget);
+            assert!(
+                row_backing_bytes(p, rows - snapshots).unwrap() + bytes(p, 1, pages).unwrap()
+                    <= budget
+            );
         }
         assert!(capacities(&p, &[256 << 20, 1 << 20], 4, 3, 256, None, |_, _| Some(0)).is_err());
         let (_, pages, _) =
             capacities(&[core(1024, 1024, 1024)], &[1 << 30], 1, 1, 64, None, |_, _| Some(0)).unwrap();
         assert_eq!(pages, 1024);
+    }
+
+    #[test]
+    fn sentinel_row_savings_increase_kv_page_capacity() {
+        let align = 2 << 20;
+        let row_bytes = 82_143_488;
+        let page_bytes = 3_481_600;
+        let mut p = core(row_bytes, page_bytes, 2048);
+        for a in &mut p.allocations {
+            a.alignment = align as usize;
+        }
+        // Without sentinel aliasing, 2 rows need 158 MiB; with aliasing, 82 MiB (-76 MiB).
+        assert_eq!(bytes(&p, 0, 2).unwrap(), 158 << 20);
+        assert_eq!(row_backing_bytes(&p, 2).unwrap(), 82 << 20);
+        let budget = 900 << 20;
+        let (_, pages, _) =
+            capacities(&[p], &[budget], 1, 1, 128, None, |_, _| Some(0)).unwrap();
+        let expected = (budget - (82 << 20)) / page_bytes;
+        assert!(
+            pages >= expected - 1 && pages <= expected,
+            "pages={pages}, expected≈{expected}"
+        );
     }
 
     #[test]
