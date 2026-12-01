@@ -108,14 +108,25 @@ def trial_session(session, *, device, coordinator, **overrides):
     namespace = session.namespace.to_dict()
     checkpoint, schema, numerics = (namespace.pop(key) for key in (
         "checkpoint", "workload_schema", "numerical_policy"))
+    overrides.setdefault("cache_policy", getattr(session, "cache_policy", "cold"))
     return RecordedPreparationSession(device=device, checkpoint=checkpoint, workload_schema=schema,
         numerical_policy=numerics, namespace=namespace, coordinator=coordinator,
         compile_workers=session.requested_compile_workers, autotune_effort=session.autotune_effort,
         headroom_bytes=session.headroom_bytes, lock_gpu_clocks=session.lock_gpu_clocks, **overrides)
 
 
+def _session_eviction_sources(session):
+    for attr in ("eviction_weights", "eviction_sources"):
+        sources = getattr(session, attr, ())
+        if sources:
+            return tuple(sources)
+    return ()
+
+
 @contextmanager
-def composition_race_session(session, *, coordinator, cache_policy):
+def composition_race_session(
+    session, *, coordinator, cache_policy=None, eviction_weights=()
+):
     """Share one b12x preparation session across a batch of composition races.
 
     Each standalone ``race_compositions`` call opens and closes its own
@@ -125,10 +136,47 @@ def composition_race_session(session, *, coordinator, cache_policy):
     cache and defers close-time reclamation to the batch boundary while keeping
     the same cache identity and isolation.
     """
-    with PreparationSession(device=session.device, autotune=session.autotune, compile_workers=0,
-            prime=False, cache_dir=session.cache_dir, namespace=session.namespace,
-            cache_policy=cache_policy, collective_barrier=coordinator.barrier) as race:
-        yield race
+    from .tuning import _supports_kwarg, _validate_eviction_weights
+
+    resolved_policy = (
+        getattr(session, "cache_policy", "cold")
+        if cache_policy is None
+        else cache_policy
+    )
+    if resolved_policy not in ("cold", "warm"):
+        raise ValueError("cache_policy must be cold or warm")
+    validated_explicit = _validate_eviction_weights(eviction_weights)
+    eviction_sources = (
+        tuple(validated_explicit)
+        if validated_explicit
+        else _session_eviction_sources(session)
+    )
+    session_kwargs = dict(
+        device=session.device,
+        autotune=session.autotune,
+        compile_workers=0,
+        prime=False,
+        cache_dir=session.cache_dir,
+        namespace=session.namespace,
+        collective_barrier=coordinator.barrier,
+    )
+    if _supports_kwarg(PreparationSession.__init__, "cache_policy"):
+        session_kwargs["cache_policy"] = resolved_policy
+    elif resolved_policy != "cold":
+        raise TypeError("installed b12x PreparationSession does not support cache_policy")
+    with PreparationSession(**session_kwargs) as race:
+        registered_eviction = False
+        if eviction_sources:
+            register = getattr(race, "register_eviction_source", None)
+            if callable(register):
+                registered_eviction = bool(register(eviction_sources))
+        try:
+            yield race
+        finally:
+            if registered_eviction and getattr(race, "state", None) != "CLOSED":
+                clear = getattr(race, "clear_eviction_sources", None)
+                if callable(clear):
+                    clear()
 
 
 def _validate_race_session(race_session, *, session, coordinator, cache_policy):
@@ -136,6 +184,7 @@ def _validate_race_session(race_session, *, session, coordinator, cache_policy):
     actual_cache_dir = None if getattr(race_session, "cache_dir", None) is None else Path(race_session.cache_dir)
     expected_namespace = FrozenMapping(session.namespace or {})
     actual_namespace = FrozenMapping(getattr(race_session, "namespace", None) or {})
+    actual_cache_policy = getattr(race_session, "cache_policy", "cold")
     if (not isinstance(race_session, PreparationSession)
             or race_session.device != session.device
             or race_session.autotune != session.autotune
@@ -143,13 +192,14 @@ def _validate_race_session(race_session, *, session, coordinator, cache_policy):
             or race_session.prime
             or actual_cache_dir != expected_cache_dir
             or actual_namespace != expected_namespace
-            or race_session.cache_policy != cache_policy
+            or actual_cache_policy != cache_policy
             or race_session.collective_barrier != coordinator.barrier):
         raise ValueError("composition race session must match the caller's session, policy, and coordinator")
 
 
 def race_compositions(candidates, *, operation, geometry, numerics, workload, default,
-                      session, coordinator, cache_policy, resident_bytes=0, race_session=None):
+                      session, coordinator, cache_policy=None, resident_bytes=0,
+                      race_session=None, eviction_weights=()):
     """Select complete compiled work using b12x's coordinated race and cache.
 
     This runs after child preparation and compiled warmup. Materialization only
@@ -159,10 +209,24 @@ def race_compositions(candidates, *, operation, geometry, numerics, workload, de
     Pass ``race_session`` from ``composition_race_session`` to reuse one
     ``PreparationSession`` across a batch of races.
     """
+    resolved_policy = (
+        getattr(session, "cache_policy", "cold")
+        if cache_policy is None
+        else cache_policy
+    )
+    if resolved_policy not in ("cold", "warm"):
+        raise ValueError("cache_policy must be cold or warm")
     if not candidates or type(resident_bytes) is not int or resident_bytes < 0:
         raise ValueError("composition races require candidates and nonnegative resident storage")
+    explicit_eviction = tuple(eviction_weights)
     if race_session is not None:
-        _validate_race_session(race_session, session=session, coordinator=coordinator, cache_policy=cache_policy)
+        if explicit_eviction:
+            raise ValueError(
+                "pass eviction_weights to composition_race_session when reusing race_session"
+            )
+        _validate_race_session(
+            race_session, session=session, coordinator=coordinator, cache_policy=resolved_policy
+        )
     query = FrozenMapping(dict(operation=operation, geometry=geometry, numerics=numerics,
         workload=workload, default=default,
         catalog={name: candidate.identity() for name, candidate in candidates.items()}))
@@ -179,8 +243,16 @@ def race_compositions(candidates, *, operation, geometry, numerics, workload, de
     )
     request = plan.request(name=operation, prepare_call=lambda candidate: candidate.prepared_call(),
         collective=CollectiveRequirement(operation, coordinator.ranks))
-    scope = (composition_race_session(session, coordinator=coordinator, cache_policy=cache_policy)
-             if race_session is None else nullcontext(race_session))
+    scope = (
+        composition_race_session(
+            session,
+            coordinator=coordinator,
+            cache_policy=resolved_policy,
+            eviction_weights=explicit_eviction,
+        )
+        if race_session is None
+        else nullcontext(race_session)
+    )
     with scope as race:
         with race.prepare((request,), coordinator=coordinator) as result:
             selected = result.selections[operation]

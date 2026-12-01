@@ -214,7 +214,7 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda ordinal: SimpleNamespace(name="GB10", is_integrated=False, major=12, minor=1),
+        lambda ordinal: SimpleNamespace(name="GB10", is_integrated=False, major=12, minor=1, L2_cache_size=24 * 1024**2),
     )
     monkeypatch.setattr(torch.cuda, "device", lambda ordinal: nullcontext())
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)

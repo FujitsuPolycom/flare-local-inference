@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 from collections import Counter
 from collections.abc import Hashable
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -47,6 +48,42 @@ def _local_tuning_catalog(requests):
     return tuple((r.name, portable_declaration(r.plan), r.dependencies,
                   None if r.collective is None else r.collective.ranks)
                  for r in requests if r.name in needed)
+
+
+def _supports_kwarg(callable_obj, name: str) -> bool:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _validate_eviction_weights(tensors) -> list[torch.Tensor]:
+    validated = []
+    for tensor in tensors:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError("eviction sources must be torch.Tensor instances")
+        if tensor.is_cuda:
+            validated.append(tensor)
+    return validated
+
+
+def _device_l2_cache_size(device, *, properties=None):
+    """Return the device's L2 cache size in bytes, failing closed when unavailable."""
+    l2_cache_size = getattr(device, "l2_cache_size", None)
+    if l2_cache_size is None:
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            return None
+        if properties is None:
+            properties = torch.cuda.get_device_properties(ordinal)
+        raw_l2 = getattr(properties, "L2_cache_size", None)
+        if isinstance(raw_l2, bool) or not isinstance(raw_l2, int) or raw_l2 <= 0:
+            raise RuntimeError("CUDA L2 cache size is unavailable")
+        l2_cache_size = int(raw_l2)
+    if isinstance(l2_cache_size, bool) or not isinstance(l2_cache_size, int) or l2_cache_size <= 0:
+        raise RuntimeError("CUDA L2 cache size is unavailable")
+    return int(l2_cache_size)
 
 
 def _prepare_compiler_toolchain():
@@ -90,11 +127,14 @@ class RecordedPreparationSession(PreparationSession):
     def __init__(self, *, device, checkpoint: str, workload_schema: str,
                  numerical_policy: str, search_limits=None, namespace=None, race_budget=None,
                  coordinator=None, headroom_bytes=0, benchmark_storage=None, compile_workers=None,
-                 tuning_replica=None, autotune_effort="default", native_dense_activations=False, lock_gpu_clocks=False):
+                 tuning_replica=None, autotune_effort="default", native_dense_activations=False,
+                 lock_gpu_clocks=False, cache_policy="cold"):
         if not isinstance(checkpoint, str) or not checkpoint:
             raise ValueError("tuning requires an exact checkpoint revision")
         if any(not isinstance(value, str) or not value for value in (workload_schema, numerical_policy)):
             raise ValueError("tuning requires a workload schema and numerical policy")
+        if cache_policy not in ("cold", "warm"):
+            raise ValueError("cache_policy must be cold or warm")
         identity = dict(namespace or {})
         reserved = {"checkpoint", "workload_schema", "numerical_policy"}
         if reserved.intersection(identity):
@@ -104,11 +144,23 @@ class RecordedPreparationSession(PreparationSession):
         self.autotune_effort = AutotuneEffort(autotune_effort).value
         self.native_dense_activations = native_dense_activations
         self.lock_gpu_clocks = lock_gpu_clocks
+        self._ignition_cache_policy = cache_policy
         _prepare_compiler_toolchain()
+        session_kwargs = dict(
+            device=device,
+            autotune=self.autotune_effort != "off",
+            compile_workers=0,
+            namespace=identity,
+            race_budget=race_budget,
+            prime=False,
+            collective_barrier=None if coordinator is None else coordinator.barrier,
+        )
+        if _supports_kwarg(super().__init__, "cache_policy"):
+            session_kwargs["cache_policy"] = cache_policy
+        elif cache_policy != "cold":
+            raise TypeError("installed b12x PreparationSession does not support cache_policy")
         with b12x_autotune_effort(self.autotune_effort):
-            super().__init__(device=device, autotune=self.autotune_effort != "off", compile_workers=0,
-                             namespace=identity, race_budget=race_budget, prime=False,
-                             collective_barrier=None if coordinator is None else coordinator.barrier)
+            super().__init__(**session_kwargs)
         if type(headroom_bytes) is not int or headroom_bytes < 0:
             raise ValueError("headroom_bytes must be a nonnegative byte count")
         self.headroom_bytes = headroom_bytes
@@ -120,6 +172,8 @@ class RecordedPreparationSession(PreparationSession):
         self._recorded_requests = {}
         self._finalizers = []
         self._scratch_arena = None
+        self._eviction_weights = []
+        self._eviction_sources_registered = False
         self._benchmark_resources = {}
         self.benchmark_storage = benchmark_storage
         self._benchmark_restorers = {}
@@ -317,6 +371,37 @@ class RecordedPreparationSession(PreparationSession):
                                      if key in self._benchmark_restorers}
         torch.accelerator.memory.empty_host_cache()
 
+    @property
+    def cache_policy(self) -> str:
+        try:
+            return super().cache_policy
+        except AttributeError:
+            return getattr(self, "_ignition_cache_policy", "cold")
+
+    @property
+    def eviction_weights(self) -> tuple[torch.Tensor, ...]:
+        """Resident CUDA weight tensors registered for clean L2 eviction."""
+        return tuple(getattr(self, "_eviction_weights", ()))
+
+    def register_eviction_weights(self, tensors) -> int:
+        """Register resident read-only model weight tensors for zero-VRAM clean L2 eviction."""
+        self._require_collecting()
+        validated = _validate_eviction_weights(tensors)
+        if not validated:
+            return 0
+        register = getattr(self, "register_eviction_source", None)
+        if not callable(register):
+            return 0
+        added = register(validated)
+        if added > 0:
+            self._eviction_sources_registered = True
+            weights = getattr(self, "_eviction_weights", None)
+            if weights is None:
+                weights = []
+                self._eviction_weights = weights
+            weights.extend(validated)
+        return added
+
     def register_benchmark_resource(self, key: Hashable, resource, *, restore):
         """Borrow preparation-only storage until trial cleanup and restoration finish."""
         self._require_collecting()
@@ -406,10 +491,12 @@ class RecordedPreparationSession(PreparationSession):
                 "candidate_reserved_bytes": arena.nbytes,
                 "pending_persistent_bytes": envelope.pending_persistent_nbytes}
 
-    def tune(self, *, progress=None, show_progress=False, console=None):
+    def tune(self, *, progress=None, show_progress=False, console=None, eviction_weights=()):
         self._require_collecting()
         if not self._recorded_requests:
             raise RuntimeError("tuning requires recorded preparation requests")
+        if eviction_weights:
+            self.register_eviction_weights(eviction_weights)
         self._tune_status = "tuning"
         results = []
         try:
@@ -418,6 +505,7 @@ class RecordedPreparationSession(PreparationSession):
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
             shard_rank = None
+            l2_cache_size = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -427,18 +515,24 @@ class RecordedPreparationSession(PreparationSession):
                 ranks = (0,) if self._coordinator is None else self._coordinator.ranks
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
-                identities = self._replica_coordinator.gather(self.device.identity)
+                l2_cache_size = _device_l2_cache_size(self.device)
+                identities = self._replica_coordinator.gather(
+                    (self.device.identity, l2_cache_size, self.cache_policy))
                 corresponding = identities[rank::self.tuning_replica.tensor_parallel]
                 if any(identity != corresponding[0] for identity in corresponding[1:]):
-                    raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
+                    raise ValueError(
+                        "corresponding tuning GPUs must have identical hardware geometry and cache policy"
+                    )
                 if self.autotune:
                     self.configure_tuning_shard(self.tuning_replica.index, tuple(range(self.tuning_replica.replicas)))
             elif self.autotune and self._coordinator is not None:
                 import torch.distributed as dist
 
-                # Candidate shards must cover the same local races on every rank.
+                # Candidate shards must cover the same local races, L2 geometry, and cache policy on every rank.
+                properties = torch.cuda.get_device_properties(self.device.ordinal)
+                l2_cache_size = _device_l2_cache_size(self.device, properties=properties)
                 self._sharded = self._coordinator.same_on_every_rank(
-                    (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                    (properties.name, l2_cache_size, self.cache_policy, _local_tuning_catalog(requests)))
                 # Seed every host with rank zero's cached selections before tuning,
                 # whether the catalog is fully sharded or partially sharded, so
                 # independent host caches cannot diverge on warm retries.
@@ -452,10 +546,14 @@ class RecordedPreparationSession(PreparationSession):
             scratch_arena = self._reserve_scratch(requests)
             if partial_shards:
                 device = self.device
+                if l2_cache_size is None:
+                    l2_cache_size = _device_l2_cache_size(device)
                 partial_shards = self._coordinator.same_on_every_rank((
                     getattr(device, "identity", None),
                     getattr(device, "max_shared_memory_per_block", None),
                     getattr(device, "max_shared_memory_per_multiprocessor", None),
+                    l2_cache_size,
+                    self.cache_policy,
                     self.scratch_limit,
                 )) and getattr(device, "identity", None) is not None
             release_unused()
@@ -548,9 +646,13 @@ class RecordedPreparationSession(PreparationSession):
             for callback in self._finalizers:
                 callback()
             self.synchronize()
+            if l2_cache_size is None:
+                l2_cache_size = _device_l2_cache_size(self.device)
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),
                 "autotune_effort": self.autotune_effort,
+                "cache_policy": self.cache_policy,
+                "l2_cache_size": l2_cache_size,
                 "native_dense_activations": self.native_dense_activations,
                 "requests": len(requests), "compile_workers": self.compile_workers,
                 "tuning_replicas": 1 if self.tuning_replica is None else self.tuning_replica.replicas,
@@ -636,6 +738,15 @@ class RecordedPreparationSession(PreparationSession):
         return super().freeze()
 
     def _clear_tuning_owners(self):
+        weights = getattr(self, "_eviction_weights", None)
+        if weights is not None:
+            weights.clear()
+        if getattr(self, "_eviction_sources_registered", False):
+            self._eviction_sources_registered = False
+            if getattr(self, "state", None) != "CLOSED":
+                clear = getattr(self, "clear_eviction_sources", None)
+                if callable(clear):
+                    clear()
         self._benchmark_resources.clear()
         self._finalizers.clear()
         self._recorded_requests.clear()
