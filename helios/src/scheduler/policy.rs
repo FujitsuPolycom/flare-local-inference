@@ -105,6 +105,501 @@ impl Candidate {
     }
 }
 
+const MAX_COALESCING_BUCKETS: usize = 32;
+const MAX_DP_STEPS: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ResolvedPrefillEntry {
+    capacity: usize,
+    in_terminal: bool,
+    prefill: Option<cost::PrefillPredictor>,
+    terminal: Option<cost::PrefillPredictor>,
+}
+
+/// Snapshot of measured prefill predictors resolved once per planning scope.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ResolvedPrefillCatalog {
+    pure: [ResolvedPrefillEntry; MAX_COALESCING_BUCKETS],
+    pure_len: usize,
+    mixed: [(usize, f64); MAX_COALESCING_BUCKETS],
+    mixed_len: usize,
+}
+
+impl ResolvedPrefillCatalog {
+    /// Returns true if any relevant measured predictor in the catalog has a
+    /// positive context-position slope, independent of any specific `ref_pos`.
+    fn has_context_scaling(&self, requires_terminal: bool) -> bool {
+        for entry in &self.pure[..self.pure_len] {
+            if let Some(pred) = entry.prefill {
+                let slope_ms = pred.full_chunk_affine().slope_per_pos_ns.max(0.0) / 1e6;
+                if slope_ms.is_finite() && slope_ms > 0.0 {
+                    return true;
+                }
+            }
+            if requires_terminal
+                && entry.in_terminal
+                && let Some(pred) = entry.terminal
+            {
+                let slope_ms = pred.full_chunk_affine().slope_per_pos_ns.max(0.0) / 1e6;
+                if slope_ms.is_finite() && slope_ms > 0.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CachedModelState {
+    #[default]
+    Unpopulated,
+    /// Non-context-scaled model and remainder DP table cached for this planning scope.
+    Ready,
+    /// Catalog has no measurable prefill model for the cached `(requires_terminal, allow_mixed)`.
+    None,
+    /// Catalog has context-scaled predictors and must be evaluated per request `ref_pos`.
+    ContextScaled,
+}
+
+/// Planning-scope cache for the resolved prefill catalog and (when predictors
+/// are not context-scaled) the built `PrefillTimeModel` and its remainder DP
+/// table. Boxed once at `RequestScheduler` construction so the scheduler stays
+/// compact while avoiding per-`select_plan` heap allocation or DP rebuilds.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CoalescingScopeCache {
+    active: bool,
+    catalog_valid: bool,
+    model_state: CachedModelState,
+    model_requires_terminal: bool,
+    model_allow_mixed: bool,
+    catalog: ResolvedPrefillCatalog,
+    model: PrefillTimeModel,
+    step: usize,
+    limit: usize,
+    dp: [f64; MAX_DP_STEPS + 1],
+}
+
+impl Default for CoalescingScopeCache {
+    fn default() -> Self {
+        Self {
+            active: false,
+            catalog_valid: false,
+            model_state: CachedModelState::Unpopulated,
+            model_requires_terminal: false,
+            model_allow_mixed: false,
+            catalog: ResolvedPrefillCatalog::default(),
+            model: PrefillTimeModel::default(),
+            step: 1,
+            limit: 0,
+            dp: [0.0; MAX_DP_STEPS + 1],
+        }
+    }
+}
+
+impl CoalescingScopeCache {
+    pub(super) fn enter(&mut self) {
+        self.active = true;
+        self.catalog_valid = false;
+        self.model_state = CachedModelState::Unpopulated;
+    }
+
+    pub(super) fn exit(&mut self) {
+        self.active = false;
+        self.catalog_valid = false;
+        self.model_state = CachedModelState::Unpopulated;
+    }
+}
+
+fn usize_gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Stack-allocated monotone minimal-time curve for prefill coalescing at a
+/// request's fixed reference context (`admission_reused_tokens`).
+///
+/// Full chunks of the highest-throughput non-terminal bucket (`chunk_cap`) sum
+/// analytically in `O(1)` via `FullChunkAffine`; sub-chunk remainders `< chunk_cap`
+/// are solved at `ref_pos + full_chunks * chunk_cap` by a bounded, strictly
+/// monotone 1D DP (`MAX_DP_STEPS = 512`, exact whenever `chunk_cap / gcd <= 512`
+/// and conservatively quantized downward with exact single-launch remainder
+/// pricing on coarser grids). When the core declares `TerminalPrefill` graphs,
+/// the potential composes non-terminal prefix work with one final terminal chunk
+/// so `T_min` stays phase-invariant across the entire request lifetime.
+#[derive(Clone, Copy, Debug, Default)]
+struct PrefillTimeModel {
+    buckets: [(usize, f64, f64); MAX_COALESCING_BUCKETS],
+    len: usize,
+    gcd: usize,
+    chunk_cap: usize,
+    chunk_intercept_ms: f64,
+    chunk_slope_per_pos_ms: f64,
+    has_context_scaling: bool,
+    terminal_context_scaling: bool,
+    terminal_buckets: [(usize, f64, f64); MAX_COALESCING_BUCKETS],
+    terminal_len: usize,
+    requires_terminal: bool,
+    ref_pos: u64,
+}
+
+impl PrefillTimeModel {
+    fn from_catalog(
+        catalog: &ResolvedPrefillCatalog,
+        ref_pos: u64,
+        requires_terminal: bool,
+        allow_mixed: bool,
+    ) -> Option<Self> {
+        let mut raw = [(0usize, 0.0f64, 0.0f64, 0.0f64); MAX_COALESCING_BUCKETS];
+        let mut raw_len = 0usize;
+        let mut has_context_scaling = false;
+        let mut terminal_context_scaling = false;
+        let mut terminal_buckets = [(0usize, 0.0f64, 0.0f64); MAX_COALESCING_BUCKETS];
+        let mut terminal_len = 0usize;
+
+        for entry in &catalog.pure[..catalog.pure_len] {
+            if let Some(pred) = entry.prefill {
+                let aff = pred.full_chunk_affine();
+                let intercept_ms = aff.intercept_ns / 1e6;
+                let slope_ms = aff.slope_per_pos_ns.max(0.0) / 1e6;
+                has_context_scaling |= slope_ms.is_finite() && slope_ms > 0.0;
+                let full_ms = intercept_ms + slope_ms * ref_pos as f64;
+                if full_ms.is_finite() && full_ms > 0.0 && raw_len < MAX_COALESCING_BUCKETS {
+                    raw[raw_len] = (entry.capacity, full_ms, intercept_ms, slope_ms);
+                    raw_len += 1;
+                }
+            }
+            if requires_terminal
+                && entry.in_terminal
+                && let Some(pred) = entry.terminal
+            {
+                let aff = pred.full_chunk_affine();
+                let intercept_ms = aff.intercept_ns / 1e6;
+                let slope_ms = aff.slope_per_pos_ns.max(0.0) / 1e6;
+                terminal_context_scaling |= slope_ms.is_finite() && slope_ms > 0.0;
+                let full_ms = intercept_ms + slope_ms * ref_pos as f64;
+                if full_ms.is_finite() && full_ms > 0.0 && terminal_len < MAX_COALESCING_BUCKETS {
+                    terminal_buckets[terminal_len] = (entry.capacity, intercept_ms, slope_ms);
+                    terminal_len += 1;
+                }
+            }
+        }
+        if requires_terminal && terminal_len == 0 {
+            return None;
+        }
+        // Include unscaled Mixed shapes only when no TerminalPrefill requirement and no
+        // context-scaled prefill predictor are active (so constant Mixed durations cannot
+        // undercut context-scaled Prefill at deep context or shift across deferred_prefill).
+        if !requires_terminal && allow_mixed && !has_context_scaling {
+            for &(cap, ms) in &catalog.mixed[..catalog.mixed_len] {
+                if !ms.is_finite() || ms <= 0.0 {
+                    continue;
+                }
+                if let Some(slot) = raw[..raw_len].iter_mut().find(|r| r.0 == cap) {
+                    if ms < slot.1 {
+                        *slot = (cap, ms, ms, 0.0);
+                    }
+                } else if raw_len < MAX_COALESCING_BUCKETS {
+                    raw[raw_len] = (cap, ms, ms, 0.0);
+                    raw_len += 1;
+                }
+            }
+            raw[..raw_len].sort_unstable_by_key(|r| r.0);
+        }
+        if raw_len == 0 && !requires_terminal {
+            return None;
+        }
+
+        let mut buckets = [(0usize, 0.0f64, 0.0f64); MAX_COALESCING_BUCKETS];
+        let mut len = 0usize;
+        let mut gcd = 1usize;
+        let mut chunk_cap = 0usize;
+        let mut chunk_intercept_ms = 0.0f64;
+        let mut chunk_slope_per_pos_ms = 0.0f64;
+
+        if raw_len > 0 {
+            let mut pruned = [(0usize, 0.0f64, 0.0f64, 0.0f64); MAX_COALESCING_BUCKETS];
+            let mut pruned_len = 0usize;
+            if has_context_scaling {
+                pruned[..raw_len].copy_from_slice(&raw[..raw_len]);
+                pruned_len = raw_len;
+            } else {
+                // Drop strictly dominated smaller buckets whose duration is >= a larger bucket.
+                let mut min_larger_ms = f64::INFINITY;
+                for i in (0..raw_len).rev() {
+                    if raw[i].1 < min_larger_ms {
+                        pruned[pruned_len] = raw[i];
+                        pruned_len += 1;
+                        min_larger_ms = raw[i].1;
+                    }
+                }
+                pruned[..pruned_len].reverse();
+            }
+            let mut best_idx = 0usize;
+            let mut best_rate = pruned[0].0 as f64 / pruned[0].1;
+            for i in 1..pruned_len {
+                let rate = pruned[i].0 as f64 / pruned[i].1;
+                if rate > best_rate || (rate == best_rate && pruned[i].0 > pruned[best_idx].0) {
+                    best_idx = i;
+                    best_rate = rate;
+                }
+            }
+            len = best_idx + 1;
+            let mut step_gcd = 0usize;
+            for i in 0..len {
+                let (cap, _, intercept_ms, slope_ms) = pruned[i];
+                buckets[i] = (cap, intercept_ms, slope_ms);
+                step_gcd = usize_gcd(step_gcd, cap);
+            }
+            gcd = step_gcd.max(1);
+            let (c_cap, _, c_intercept, c_slope) = pruned[best_idx];
+            chunk_cap = c_cap;
+            chunk_intercept_ms = c_intercept;
+            chunk_slope_per_pos_ms = c_slope;
+        }
+
+        Some(Self {
+            buckets,
+            len,
+            gcd,
+            chunk_cap,
+            chunk_intercept_ms,
+            chunk_slope_per_pos_ms,
+            has_context_scaling,
+            terminal_context_scaling,
+            terminal_buckets,
+            terminal_len,
+            requires_terminal,
+            ref_pos,
+        })
+    }
+
+    fn is_context_scaled(&self) -> bool {
+        self.has_context_scaling || self.terminal_context_scaling
+    }
+
+    fn dp_grid(&self) -> (usize, usize) {
+        let c_best = self.chunk_cap;
+        let step = if c_best / self.gcd <= MAX_DP_STEPS {
+            self.gcd
+        } else {
+            c_best.div_ceil(MAX_DP_STEPS)
+        };
+        let limit = c_best.div_ceil(step).min(MAX_DP_STEPS);
+        (step, limit)
+    }
+
+    fn fill_remainder_dp(&self, rem_pos: u64, step: usize, limit: usize, dp: &mut [f64]) {
+        dp[0] = 0.0;
+        dp[1..=limit].fill(f64::INFINITY);
+        for &(cap, intercept_ms, slope_ms) in &self.buckets[..self.len] {
+            let ms = intercept_ms + slope_ms * rem_pos as f64;
+            if !ms.is_finite() || ms <= 0.0 {
+                continue;
+            }
+            // Feasible conservative downward quantization: every DP transition
+            // covers at least `w * step` tokens without crediting phantom tokens,
+            // guaranteeing `(w * step) / cost <= cap / ms <= chunk_cap / chunk_ms`
+            // and `dp[limit] == chunk_ms` on coarse grids (`step > gcd`).
+            let (w, cost) = if cap >= self.chunk_cap {
+                (limit, ms)
+            } else if cap >= step {
+                ((cap / step).min(limit), ms)
+            } else {
+                (1, step.div_ceil(cap) as f64 * ms)
+            };
+            for s in 0..limit {
+                let base = dp[s];
+                if base.is_finite() {
+                    let next = (s + w).min(limit);
+                    let cand = base + cost;
+                    if cand < dp[next] {
+                        dp[next] = cand;
+                    }
+                }
+            }
+        }
+        for s in (0..limit).rev() {
+            if dp[s + 1] < dp[s] {
+                dp[s] = dp[s + 1];
+            }
+        }
+    }
+
+    fn single_launch_ms(&self, rem: usize, rem_pos: u64) -> f64 {
+        let mut best = f64::INFINITY;
+        for &(cap, intercept_ms, slope_ms) in &self.buckets[..self.len] {
+            if cap >= rem {
+                let ms = intercept_ms + slope_ms * rem_pos as f64;
+                if ms.is_finite() && ms > 0.0 && ms < best {
+                    best = ms;
+                }
+            }
+        }
+        best
+    }
+
+    fn remainder_from_dp(
+        &self,
+        rem: usize,
+        rem_pos: u64,
+        step: usize,
+        limit: usize,
+        dp: &[f64],
+    ) -> f64 {
+        let idx = rem.div_ceil(step).min(limit);
+        let ms = dp[idx];
+        // On coarse grids (`step > gcd`), allow exact single-launch pricing for
+        // remainders `rem <= cap` (including `rem <= cap < step`). Both `dp[idx]`
+        // and `single_launch_ms(rem)` are monotone non-decreasing in `rem`.
+        if step > self.gcd {
+            ms.min(self.single_launch_ms(rem, rem_pos))
+        } else {
+            ms
+        }
+    }
+
+    fn min_remainder_ms(&self, rem: usize, rem_pos: u64) -> f64 {
+        let (step, limit) = self.dp_grid();
+        if limit <= 64 {
+            let mut dp = [0.0f64; 65];
+            self.fill_remainder_dp(rem_pos, step, limit, &mut dp);
+            self.remainder_from_dp(rem, rem_pos, step, limit, &dp)
+        } else {
+            let mut dp = [0.0f64; MAX_DP_STEPS + 1];
+            self.fill_remainder_dp(rem_pos, step, limit, &mut dp);
+            self.remainder_from_dp(rem, rem_pos, step, limit, &dp)
+        }
+    }
+
+    fn non_terminal_min_time_ms(
+        &self,
+        tokens: usize,
+        fixed_dp: Option<(&[f64], usize, usize)>,
+        dp_cache: Option<(&mut Option<u64>, &mut [f64; MAX_DP_STEPS + 1])>,
+    ) -> Option<f64> {
+        if tokens == 0 {
+            return Some(0.0);
+        }
+        if self.len == 0 || self.chunk_cap == 0 {
+            return None;
+        }
+        let full_chunks = tokens / self.chunk_cap;
+        let rem = tokens % self.chunk_cap;
+        let full_ms = if full_chunks == 0 {
+            0.0
+        } else {
+            let m = full_chunks as f64;
+            m * self.chunk_intercept_ms
+                + self.chunk_slope_per_pos_ms
+                    * (m * self.ref_pos as f64 + self.chunk_cap as f64 * (m * (m - 1.0) * 0.5))
+        };
+        let rem_ms = if rem == 0 {
+            0.0
+        } else {
+            let rem_pos = if self.has_context_scaling {
+                self.ref_pos
+                    .saturating_add((full_chunks as u64).saturating_mul(self.chunk_cap as u64))
+            } else {
+                self.ref_pos
+            };
+            if let Some((dp, step, limit)) = fixed_dp {
+                self.remainder_from_dp(rem, rem_pos, step, limit, dp)
+            } else if let Some((cached_pos, dp)) = dp_cache {
+                let (step, limit) = self.dp_grid();
+                if *cached_pos != Some(rem_pos) {
+                    self.fill_remainder_dp(rem_pos, step, limit, dp);
+                    *cached_pos = Some(rem_pos);
+                }
+                self.remainder_from_dp(rem, rem_pos, step, limit, dp)
+            } else {
+                self.min_remainder_ms(rem, rem_pos)
+            }
+        };
+        let total = full_ms + rem_ms;
+        (total.is_finite() && total > 0.0).then_some(total)
+    }
+
+    #[cfg(test)]
+    fn min_time_ms(&self, tokens: usize) -> Option<f64> {
+        self.min_time_ms_with_dp(tokens, None)
+    }
+
+    fn min_terminal_time_ms(
+        &self,
+        tokens: usize,
+        mut prefix_cost: impl FnMut(usize) -> Option<f64>,
+    ) -> Option<f64> {
+        let mut best = f64::INFINITY;
+        for &(t_cap, t_intercept, t_slope) in &self.terminal_buckets[..self.terminal_len] {
+            let prefix = tokens.saturating_sub(t_cap);
+            let prefix_ms = if prefix == 0 {
+                0.0
+            } else if let Some(ms) = prefix_cost(prefix) {
+                ms
+            } else {
+                continue;
+            };
+            let term_pos = self.ref_pos.saturating_add(prefix as u64);
+            let term_ms = t_intercept + t_slope * term_pos as f64;
+            let total = prefix_ms + term_ms;
+            if total.is_finite() && total > 0.0 && total < best {
+                best = total;
+            }
+        }
+        (best.is_finite() && best > 0.0).then_some(best)
+    }
+
+    fn min_time_ms_with_dp(
+        &self,
+        tokens: usize,
+        fixed_dp: Option<(&[f64], usize, usize)>,
+    ) -> Option<f64> {
+        if tokens == 0 {
+            return Some(0.0);
+        }
+        if !self.requires_terminal {
+            return self.non_terminal_min_time_ms(tokens, fixed_dp, None);
+        }
+        if fixed_dp.is_some() {
+            return self.min_terminal_time_ms(tokens, |prefix| {
+                self.non_terminal_min_time_ms(prefix, fixed_dp, None)
+            });
+        }
+        let mut cached_pos = None;
+        let mut dp_buf = [0.0f64; MAX_DP_STEPS + 1];
+        self.min_terminal_time_ms(tokens, |prefix| {
+            self.non_terminal_min_time_ms(prefix, None, Some((&mut cached_pos, &mut dp_buf)))
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_min_prefill_time_ms(buckets: &[(usize, u64)], tokens: usize) -> Option<f64> {
+    let mut pure = [ResolvedPrefillEntry::default(); MAX_COALESCING_BUCKETS];
+    let mut pure_len = 0usize;
+    for &(cap, nanos) in buckets.iter().take(MAX_COALESCING_BUCKETS) {
+        pure[pure_len] = ResolvedPrefillEntry {
+            capacity: cap,
+            in_terminal: false,
+            prefill: Some(cost::PrefillPredictor::constant(cap, nanos)),
+            terminal: None,
+        };
+        pure_len += 1;
+    }
+    let catalog = ResolvedPrefillCatalog {
+        pure,
+        pure_len,
+        mixed: [(0, 0.0); MAX_COALESCING_BUCKETS],
+        mixed_len: 0,
+    };
+    PrefillTimeModel::from_catalog(&catalog, 0, false, false)?.min_time_ms(tokens)
+}
+
 impl RequestScheduler {
     #[cfg(test)]
     pub(super) fn dominates_padding(&self, smaller: Candidate, larger: Candidate) -> bool {
@@ -437,39 +932,255 @@ impl RequestScheduler {
         )
     }
 
-    /// Unscaled per-prefill-token coalescing continuation value (in log form)
-    /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
-    /// unlocked over a bounded output horizon when queued prefills join an
+    fn populate_prefill_catalog(&self, out: &mut ResolvedPrefillCatalog) {
+        let mut pure_len = 0usize;
+        let mut i = self.prefill_catalog.len();
+        let mut j = self.terminal_prefill_catalog.len();
+        // Walk descending so if a core ever exceeds MAX_COALESCING_BUCKETS, the
+        // largest (highest-throughput) capacities are retained rather than dropped.
+        while (i > 0 || j > 0) && pure_len < MAX_COALESCING_BUCKETS {
+            let p_cap = i.checked_sub(1).map(|idx| self.prefill_catalog[idx]);
+            let t_cap = j.checked_sub(1).map(|idx| self.terminal_prefill_catalog[idx]);
+            let capacity = match (p_cap, t_cap) {
+                (Some(p), Some(t)) => p.max(t),
+                (Some(p), None) => p,
+                (None, Some(t)) => t,
+                (None, None) => break,
+            };
+            let in_prefill = p_cap == Some(capacity);
+            let in_terminal = t_cap == Some(capacity);
+            i -= usize::from(in_prefill);
+            j -= usize::from(in_terminal);
+            let prefill = in_prefill
+                .then(|| self.costs.prefill_predictor(GraphKind::Prefill, capacity))
+                .flatten();
+            let terminal = in_terminal
+                .then(|| self.costs.prefill_predictor(GraphKind::TerminalPrefill, capacity))
+                .flatten();
+            out.pure[pure_len] = ResolvedPrefillEntry {
+                capacity,
+                in_terminal,
+                prefill,
+                terminal,
+            };
+            pure_len += 1;
+        }
+        out.pure[..pure_len].reverse();
+        out.pure_len = pure_len;
+        let mut mixed_len = 0usize;
+        for &(batch, width, prefill) in &self.mixed_catalog {
+            let Some(ns) = self
+                .costs
+                .shape_duration(GraphKind::Mixed, batch, width, prefill)
+                .filter(|&n| n > 0)
+            else {
+                continue;
+            };
+            let ms = ns as f64 / 1e6;
+            if let Some(slot) = out.mixed[..mixed_len].iter_mut().find(|(c, _)| *c == prefill) {
+                slot.1 = slot.1.min(ms);
+            } else if mixed_len < MAX_COALESCING_BUCKETS {
+                out.mixed[mixed_len] = (prefill, ms);
+                mixed_len += 1;
+            } else if let Some(min_slot) =
+                out.mixed[..mixed_len].iter_mut().min_by_key(|(c, _)| *c)
+                && prefill > min_slot.0
+            {
+                *min_slot = (prefill, ms);
+            }
+        }
+        out.mixed[..mixed_len].sort_unstable_by_key(|&(cap, _)| cap);
+        out.mixed_len = mixed_len;
+    }
+
+    fn with_prefill_model<R>(
+        &self,
+        r: &LiveRequest,
+        f: impl FnOnce(&PrefillTimeModel, Option<(&[f64], usize, usize)>) -> R,
+    ) -> Option<R> {
+        let requires_terminal = !self.terminal_prefill_catalog.is_empty() && !r.prompt_logprobs;
+        let allow_mixed = !r.prompt_logprobs && !requires_terminal;
+        let active = {
+            let cache = self.coalescing_catalog.borrow();
+            if cache.active
+                && cache.model_state != CachedModelState::Unpopulated
+                && cache.model_requires_terminal == requires_terminal
+                && cache.model_allow_mixed == allow_mixed
+            {
+                return match cache.model_state {
+                    CachedModelState::Ready => Some(f(
+                        &cache.model,
+                        Some((&cache.dp[..=cache.limit], cache.step, cache.limit)),
+                    )),
+                    CachedModelState::None => None,
+                    CachedModelState::ContextScaled => {
+                        let model = PrefillTimeModel::from_catalog(
+                            &cache.catalog,
+                            r.admission_reused_tokens,
+                            requires_terminal,
+                            allow_mixed,
+                        )?;
+                        Some(f(&model, None))
+                    }
+                    CachedModelState::Unpopulated => unreachable!(),
+                };
+            }
+            cache.active
+        };
+        if active {
+            let mut cache_guard = self.coalescing_catalog.borrow_mut();
+            let cache = &mut **cache_guard;
+            if !cache.catalog_valid {
+                self.populate_prefill_catalog(&mut cache.catalog);
+                cache.catalog_valid = true;
+            }
+            let model_opt = PrefillTimeModel::from_catalog(
+                &cache.catalog,
+                r.admission_reused_tokens,
+                requires_terminal,
+                allow_mixed,
+            );
+            if cache.model_state == CachedModelState::Unpopulated {
+                cache.model_requires_terminal = requires_terminal;
+                cache.model_allow_mixed = allow_mixed;
+                if cache.catalog.has_context_scaling(requires_terminal) {
+                    cache.model_state = CachedModelState::ContextScaled;
+                    return model_opt.map(|model| f(&model, None));
+                }
+                return match model_opt {
+                    None => {
+                        cache.model_state = CachedModelState::None;
+                        None
+                    }
+                    Some(model) if !model.is_context_scaled() => {
+                        let (step, limit) = if model.len > 0 && model.chunk_cap > 0 {
+                            let (step, limit) = model.dp_grid();
+                            model.fill_remainder_dp(0, step, limit, &mut cache.dp);
+                            (step, limit)
+                        } else {
+                            (1, 0)
+                        };
+                        cache.model = model;
+                        cache.step = step;
+                        cache.limit = limit;
+                        cache.model_state = CachedModelState::Ready;
+                        Some(f(
+                            &cache.model,
+                            Some((&cache.dp[..=limit], step, limit)),
+                        ))
+                    }
+                    Some(model) => {
+                        cache.model_state = CachedModelState::ContextScaled;
+                        Some(f(&model, None))
+                    }
+                };
+            }
+            return model_opt.map(|model| f(&model, None));
+        }
+        let mut catalog = ResolvedPrefillCatalog::default();
+        self.populate_prefill_catalog(&mut catalog);
+        let model = PrefillTimeModel::from_catalog(
+            &catalog,
+            r.admission_reused_tokens,
+            requires_terminal,
+            allow_mixed,
+        )?;
+        Some(f(&model, None))
+    }
+
+    pub(super) fn prefill_coalescing_delta_ms(
+        &self,
+        r: &LiveRequest,
+        start_position: u64,
+        work: usize,
+        value: LaneValue,
+    ) -> f64 {
+        if value.coalesce_per_ms <= 0.0 || work == 0 {
+            return 0.0;
+        }
+        let rem = r.prompt_tokens.saturating_sub(start_position as usize);
+        if rem == 0 {
+            return 0.0;
+        }
+        let rem_after = rem.saturating_sub(work);
+        let cached_before =
+            (start_position == r.scheduled_consumed && value.coalesce_before_ms > 0.0)
+                .then_some(value.coalesce_before_ms);
+        if rem_after == 0
+            && let Some(before) = cached_before
+        {
+            return before;
+        }
+        self.with_prefill_model(r, |model, fixed_dp| {
+            let Some(before) =
+                cached_before.or_else(|| model.min_time_ms_with_dp(rem, fixed_dp))
+            else {
+                return 0.0;
+            };
+            let Some(after) = model.min_time_ms_with_dp(rem_after, fixed_dp) else {
+                return 0.0;
+            };
+            (before - after).max(0.0)
+        })
+        .unwrap_or(0.0)
+    }
+
+    /// Unscaled coalescing continuation values (in log form) pricing the
+    /// steady-state decode-batch efficiency gain (`K -> K + m`) unlocked over a
+    /// bounded cohort-averaged output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
-        let mut bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
+    ///
+    /// Returns `(token_bonus_log, time_bonus_log)`. When prefill durations are
+    /// measured, the surplus is normalized by the request's monotone minimal
+    /// prefill time `T_min(initial_prefill)` at its fixed reference context
+    /// (`admission_reused_tokens`) into `time_bonus_log` and credited via the
+    /// telescoping potential reduction `max(0, T_min(rem) - T_min(rem - work))`,
+    /// so total credit telescopes to `<= 1x`, suboptimal tail-creating splits
+    /// are penalized, and residual tails retain their full unlock rate into
+    /// decode. When prefill durations are not yet measured, falls back to
+    /// per-token `token_bonus_log`.
+    #[cfg(test)]
+    pub(super) fn coalescing_prefill_log_bonus(
+        &self,
+    ) -> ([f64; REQUEST_LANES], [f64; REQUEST_LANES]) {
+        let (token_bonus_log, time_bonus_log, _) = self.coalescing_prefill_terms();
+        (token_bonus_log, time_bonus_log)
+    }
+
+    fn coalescing_prefill_terms(
+        &self,
+    ) -> (
+        [f64; REQUEST_LANES],
+        [f64; REQUEST_LANES],
+        [f64; REQUEST_LANES],
+    ) {
+        let mut token_bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
+        let mut time_bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
+        let mut before_ms = [0.0f64; REQUEST_LANES];
         if self.policy.coalescing_horizon_tokens <= 0.0 {
-            return bonus_log;
+            return (token_bonus_log, time_bonus_log, before_ms);
         }
         let mut decoder_slots = [0usize; REQUEST_LANES];
+        let mut decoder_rem = [0usize; REQUEST_LANES];
         let mut decoder_count = 0usize;
-        let mut peer_budget = usize::MAX;
         let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
         let mut prefiller_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
                 .request
                 .as_ref()
-                .filter(|r| !terminal_cleanup(r) && self.request_kind(r).is_some())
+                .filter(|r| self.request_kind(r).is_some() && !terminal_cleanup(r))
             else {
                 continue;
             };
             if r.consumed_tokens >= r.prompt_tokens as u64 {
-                if r.generated_tokens > 0
-                    && r.generated_tokens < r.max_new_tokens
-                    && r.scheduled_consumed < self.limits.max_sequence_tokens as u64
-                {
-                    let rem = ((r.max_new_tokens - r.generated_tokens) as usize)
+                if r.generated_tokens > 0 {
+                    let rem = (r.max_new_tokens.saturating_sub(r.generated_tokens) as usize)
                         .min(self.limits.max_sequence_tokens.saturating_sub(r.scheduled_consumed as usize));
                     if rem > 0 {
                         decoder_slots[decoder_count] = slot;
+                        decoder_rem[decoder_count] = rem;
                         decoder_count += 1;
-                        peer_budget = peer_budget.min(rem);
                     }
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
@@ -477,6 +1188,8 @@ impl RequestScheduler {
                     .prompt_tokens
                     .saturating_sub(r.admission_reused_tokens as usize)
                     .max(1);
+                // The final prefill step emits the first output token; only additional tokens
+                // (`max_new_tokens - 1`, capped by sequence length) execute in decode batches.
                 let post_prefill = (r.max_new_tokens as usize)
                     .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
                     .saturating_sub(1);
@@ -486,47 +1199,62 @@ impl RequestScheduler {
                 }
             }
         }
-        if decoder_count == 0 || prefiller_count == 0 || peer_budget == usize::MAX {
-            return bonus_log;
+        if decoder_count == 0 || prefiller_count == 0 {
+            return (token_bonus_log, time_bonus_log, before_ms);
         }
         let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
-        let mut mean_curve = Vec::new();
+        let mut decoder_curves: Vec<Vec<f64>> = Vec::new();
         if !self.speculative_widths.is_empty() && max_drafts > 0 {
-            mean_curve.resize(max_drafts, 0.0f64);
+            decoder_curves.reserve(decoder_count);
             for &slot in &decoder_slots[..decoder_count] {
                 let r = self.slots[slot].request.as_ref().unwrap();
-                let curve = self.powered_curve(r, false);
-                for (dst, src) in mean_curve.iter_mut().zip(curve.iter()) {
-                    *dst += *src;
-                }
-            }
-            let inv = 1.0 / decoder_count as f64;
-            for value in &mut mean_curve {
-                *value *= inv;
+                decoder_curves.push(self.powered_curve(r, false));
             }
         }
-        let expected_at = |eff_width: f64| -> f64 {
-            if eff_width <= 1.0 || mean_curve.is_empty() {
+        let expected_for_curve = |curve: &[f64], eff_width: f64| -> f64 {
+            if eff_width <= 1.0 || curve.is_empty() {
                 return 1.0;
             }
             let drafts = eff_width - 1.0;
-            let full = (drafts.floor() as usize).min(mean_curve.len());
+            let full = (drafts.floor() as usize).min(curve.len());
             let frac = (drafts - full as f64).clamp(0.0, 1.0);
-            let mut sum = 1.0 + mean_curve[..full].iter().sum::<f64>();
-            if full < mean_curve.len() {
-                sum += frac * mean_curve[full];
+            let mut sum = 1.0 + curve[..full].iter().sum::<f64>();
+            if full < curve.len() {
+                sum += frac * curve[full];
             }
             sum
         };
+        let mean_capped_output = |eff_width: f64| -> f64 {
+            let sum: f64 = decoder_rem[..decoder_count]
+                .iter()
+                .enumerate()
+                .map(|(i, &rem)| {
+                    let expected = decoder_curves
+                        .get(i)
+                        .map_or(1.0, |curve| expected_for_curve(curve, eff_width));
+                    expected.min(rem as f64)
+                })
+                .sum();
+            (sum / decoder_count as f64).max(1.0)
+        };
+        let mut decode_shapes = [(0usize, 0.0f64); REQUEST_LANES];
+        let mut decode_shape_len = 0usize;
+        if self.speculative_widths.is_empty() {
+            for &batch in self.costs.batches(GraphKind::Decode) {
+                if decode_shape_len < REQUEST_LANES
+                    && let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0)
+                {
+                    decode_shapes[decode_shape_len] = (batch, ns as f64 / 1e6);
+                    decode_shape_len += 1;
+                }
+            }
+        }
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
-                for &batch in self.costs.batches(GraphKind::Decode) {
-                    if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(batch) as f64;
-                        let ms = ns as f64 / 1e6;
-                        best = best.max(served / ms);
-                    }
+                for &(batch, ms) in &decode_shapes[..decode_shape_len] {
+                    let served = n_streams.min(batch) as f64;
+                    best = best.max(served / ms);
                 }
             } else {
                 let mut saw_packed = false;
@@ -546,7 +1274,7 @@ impl RequestScheduler {
                         max_per_lane
                     };
                     let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let mean_out = expected_at(eff_width).min(peer_budget as f64).max(1.0);
+                    let mean_out = mean_capped_output(eff_width);
                     let ms = shape.nanos as f64 / 1e6;
                     best = best.max(served as f64 * mean_out / ms);
                 }
@@ -555,7 +1283,7 @@ impl RequestScheduler {
                         for &width in widths {
                             if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
                                 let served = n_streams.min(batch);
-                                let mean_out = expected_at(width as f64).min(peer_budget as f64).max(1.0);
+                                let mean_out = mean_capped_output(width as f64);
                                 let ms = ns as f64 / 1e6;
                                 best = best.max(served as f64 * mean_out / ms);
                             }
@@ -567,7 +1295,7 @@ impl RequestScheduler {
         };
         let base_rate = best_decode_rate(decoder_count);
         if base_rate <= 0.0 {
-            return bonus_log;
+            return (token_bonus_log, time_bonus_log, before_ms);
         }
         let mut best_surplus_per_horizon = 0.0f64;
         for added in 1..=prefiller_count {
@@ -583,25 +1311,48 @@ impl RequestScheduler {
             }
         }
         if best_surplus_per_horizon <= 0.0 {
-            return bonus_log;
+            return (token_bonus_log, time_bonus_log, before_ms);
         }
         for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
-            let horizon = self
+            let prefill_horizon = self
                 .policy
                 .coalescing_horizon_tokens
-                .min(post_prefill as f64)
-                .min(peer_budget as f64);
+                .min(post_prefill as f64);
+            let horizon: f64 = decoder_rem[..decoder_count]
+                .iter()
+                .map(|&rem| prefill_horizon.min(rem as f64))
+                .sum::<f64>()
+                / decoder_count as f64;
             if horizon > 0.0 {
-                // Amortize the unlocked coalescing surplus uniformly across the prefiller's
-                // uncached prompt tokens so total credit sums to 1x regardless of chunking
-                // and chunk sizing stays smooth under active decode waiting age.
-                let per_token = (best_surplus_per_horizon * horizon) / initial_prefill as f64;
-                if per_token.is_finite() && per_token > 0.0 {
-                    bonus_log[slot] = per_token.ln();
+                let unlock_value = best_surplus_per_horizon * horizon;
+                let r = self.slots[slot].request.as_ref().unwrap();
+                let rem = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+                if let Some((init_ms, rem_ms)) = self
+                    .with_prefill_model(r, |model, fixed_dp| {
+                        let init_ms = model.min_time_ms_with_dp(initial_prefill, fixed_dp)?;
+                        let rem_ms = if rem == initial_prefill {
+                            init_ms
+                        } else {
+                            model.min_time_ms_with_dp(rem, fixed_dp).unwrap_or(0.0)
+                        };
+                        Some((init_ms, rem_ms))
+                    })
+                    .flatten()
+                {
+                    let per_ms = unlock_value / init_ms;
+                    if per_ms.is_finite() && per_ms > 0.0 {
+                        time_bonus_log[slot] = per_ms.ln();
+                        before_ms[slot] = rem_ms;
+                    }
+                } else {
+                    let per_token = unlock_value / initial_prefill as f64;
+                    if per_token.is_finite() && per_token > 0.0 {
+                        token_bonus_log[slot] = per_token.ln();
+                    }
                 }
             }
         }
-        bonus_log
+        (token_bonus_log, time_bonus_log, before_ms)
     }
 
     pub(super) fn lane_values(&self, window_ns: u64) -> ([LaneValue; REQUEST_LANES], f64, f64) {
@@ -615,7 +1366,8 @@ impl RequestScheduler {
             .max(1);
         let mut token_log = [f64::NEG_INFINITY; REQUEST_LANES];
         let mut delivery_log = token_log;
-        let coalesce_log = self.coalescing_prefill_log_bonus();
+        let (coalesce_token_log, coalesce_time_log, coalesce_before_ms) =
+            self.coalescing_prefill_terms();
         let rates: [_; REQUEST_LANES] = std::array::from_fn(|slot| {
             self.slots
                 .get(slot)
@@ -682,13 +1434,16 @@ impl RequestScheduler {
             scale = scale
                 .max(token_log[slot])
                 .max(delivery_log[slot])
-                .max(coalesce_log[slot]);
+                .max(coalesce_token_log[slot])
+                .max(coalesce_time_log[slot]);
         }
         let unit = (-scale).exp();
         let mut age_price = 0.0;
         for (slot, value) in values.iter_mut().enumerate() {
             value.prefill_token =
-                unit + (token_log[slot] - scale).exp() + (coalesce_log[slot] - scale).exp();
+                unit + (token_log[slot] - scale).exp() + (coalesce_token_log[slot] - scale).exp();
+            value.coalesce_per_ms = (coalesce_time_log[slot] - scale).exp();
+            value.coalesce_before_ms = coalesce_before_ms[slot];
             value.output_token =
                 self.policy.output_token_value * unit + (token_log[slot] - scale).exp();
             value.delivery = (delivery_log[slot] - scale).exp();
@@ -729,11 +1484,18 @@ impl RequestScheduler {
                     {
                         continue;
                     }
+                    let delta_ms = self.prefill_coalescing_delta_ms(
+                        r,
+                        r.scheduled_consumed,
+                        work,
+                        value,
+                    );
                     consider(
                         ns,
-                        value.prefill(
+                        value.prefill_with_coalescing(
                             work,
                             r.scheduled_consumed + work as u64 == r.prompt_tokens as u64,
+                            delta_ms,
                         ),
                     );
                 }
@@ -781,11 +1543,18 @@ impl RequestScheduler {
                 }
                 let work = self.prefill_work_through(r, prefill, cut);
                 if work > 0 {
+                    let delta_ms = self.prefill_coalescing_delta_ms(
+                        r,
+                        r.scheduled_consumed,
+                        work,
+                        value,
+                    );
                     consider(
                         ns,
-                        value.prefill(
+                        value.prefill_with_coalescing(
                             work,
                             r.scheduled_consumed + work as u64 == r.prompt_tokens as u64,
+                            delta_ms,
                         ),
                     );
                 }
@@ -1220,10 +1989,19 @@ impl RequestScheduler {
         value: LaneValue,
     ) -> f64 {
         match kind {
-            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => value.prefill(
-                tokens,
-                r.scheduled_consumed + tokens as u64 == r.prompt_tokens as u64,
-            ),
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                let delta_ms = self.prefill_coalescing_delta_ms(
+                    r,
+                    r.scheduled_consumed,
+                    tokens,
+                    value,
+                );
+                value.prefill_with_coalescing(
+                    tokens,
+                    r.scheduled_consumed + tokens as u64 == r.prompt_tokens as u64,
+                    delta_ms,
+                )
+            }
             GraphKind::Decode | GraphKind::Speculative => value.decode_within(
                 self.expected_speculative_tokens(r, tokens),
                 preceding_ns as f64 / 1e6,

@@ -79,6 +79,8 @@ impl ServicePrice {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LaneValue {
     pub prefill_token: f64,
+    pub coalesce_per_ms: f64,
+    pub coalesce_before_ms: f64,
     pub output_token: f64,
     pub delivery: f64,
     pub terminal: f64,
@@ -90,6 +92,15 @@ pub(super) struct LaneValue {
 impl LaneValue {
     pub fn prefill(&self, consumed: usize, first_output: bool) -> f64 {
         self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output)
+    }
+
+    pub fn prefill_with_coalescing(
+        &self,
+        consumed: usize,
+        first_output: bool,
+        coalescing_delta_ms: f64,
+    ) -> f64 {
+        self.prefill(consumed, first_output) + self.coalesce_per_ms * coalescing_delta_ms
     }
 
     pub fn decode(&self, expected_output: f64, duration_ms: f64) -> f64 {
