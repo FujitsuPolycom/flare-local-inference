@@ -772,7 +772,7 @@ impl RequestScheduler {
         let Some(prefill) = accounting.initial_prefill_ns else {
             return (accounting, true, false);
         };
-        let Some(copy_ns) = self.costs.fresh_duration(GraphKind::Snapshot, 1) else {
+        let Some(copy_ns) = self.costs.measured_duration(GraphKind::Snapshot, 1) else {
             return (accounting, true, false);
         };
         let mut unknown = false;
@@ -1107,7 +1107,7 @@ impl RequestScheduler {
         if capture.role == RetentionRole::Anchor {
             return Ok(true);
         }
-        if self.costs.fresh_duration(GraphKind::Snapshot, 1).is_none() {
+        if self.costs.measured_duration(GraphKind::Snapshot, 1).is_none() {
             return Ok(false);
         }
         let accounting = &self.request(handle)?.checkpoints;
@@ -1160,6 +1160,13 @@ impl RequestScheduler {
         }
     }
 
+    fn snapshot_discovery_in_flight(&self) -> bool {
+        self.snapshot_discovery.is_some_and(|handle| {
+            self.request(handle)
+                .is_ok_and(|request| request.phase != RequestPhase::Finishing)
+        })
+    }
+
     pub(super) fn allocate_terminal_capture(
         &mut self,
         handle: RequestHandle,
@@ -1174,11 +1181,12 @@ impl RequestScheduler {
         let (mut accounting, _, _) = self.checkpoint_selection(request);
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        let Some(cost) = self.costs.fresh_duration(GraphKind::Snapshot, 1) else {
-            self.stats.checkpoint_skip_unknown_cost += 1;
-            return Ok(None);
-        };
-        let Some(prefill) = accounting.initial_prefill_ns else {
+        let measured = self.costs.measured_duration(GraphKind::Snapshot, 1);
+        let discovering = measured.is_none()
+            && self.policy.checkpoint_extra_work_fraction > 0.0
+            && !self.snapshot_discovery_in_flight();
+        let cost = measured.or_else(|| discovering.then_some(0));
+        let (Some(cost), Some(prefill)) = (cost, accounting.initial_prefill_ns) else {
             self.stats.checkpoint_skip_unknown_cost += 1;
             return Ok(None);
         };
@@ -1204,6 +1212,9 @@ impl RequestScheduler {
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
         if snapshot.is_some() {
+            if discovering {
+                self.snapshot_discovery = Some(handle);
+            }
             accounting.reserved_ns = cost;
             let request = self.request_mut(handle)?;
             request.checkpoint_copy_ns = cost;
@@ -1814,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_prefill_or_stale_snapshot_cost_disables_extras() {
+    fn unknown_prefill_or_unmeasured_snapshot_cost_disables_extras() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
         let mut spec = super::super::tests::spec(1024, 3);
         spec.message_boundaries = vec![128, 256, 512, 896];
@@ -1826,20 +1837,20 @@ mod tests {
         assert_eq!(unknown.cuts.len(), 1);
         assert_eq!(unknown.cuts[0].endpoint, 896);
         linear_costs(&mut scheduler);
-        scheduler
-            .advance_to(scheduler.policy.estimate_ttl_ns)
-            .unwrap();
-        let (stale, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
-        assert_eq!(stale.initial_prefill_ns, Some(1_024_000));
-        assert_eq!(stale.cuts.len(), 1);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 0);
+        let (unmeasured_snap, _, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert_eq!(unmeasured_snap.initial_prefill_ns, Some(1_024_000));
+        assert_eq!(unmeasured_snap.cuts.len(), 1);
     }
 
     #[test]
-    fn measured_prefill_costs_keep_extras_available_after_idle() {
+    fn measured_prefill_and_snapshot_costs_keep_extras_available_after_idle() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
         linear_costs(&mut scheduler);
-        scheduler.advance_to(scheduler.policy.estimate_ttl_ns).unwrap();
-        measure(&mut scheduler, GraphKind::Snapshot, 1, 1);
+        scheduler
+            .advance_to(scheduler.policy.estimate_ttl_ns)
+            .unwrap();
         let mut spec = super::super::tests::spec(1024, 3);
         spec.message_boundaries = vec![128, 256, 512, 896];
         let handle = scheduler.admit(spec).unwrap();
@@ -1849,7 +1860,11 @@ mod tests {
         assert!(!budget);
         assert_eq!(selected.initial_prefill_ns, Some(1_024_000));
         assert_eq!(
-            selected.cuts.iter().map(|cut| cut.endpoint).collect::<Vec<_>>(),
+            selected
+                .cuts
+                .iter()
+                .map(|cut| cut.endpoint)
+                .collect::<Vec<_>>(),
             [128, 256, 512, 896, 1024]
         );
     }
@@ -5317,5 +5332,189 @@ mod tests {
             scheduler.estimate_prefill_delta_ns(1400, 0, 1024, false, &[], &multi_chunk_images),
             Some(60_000_000)
         );
+    }
+
+    #[test]
+    fn measured_snapshot_cost_retains_terminal_captures_after_long_decode_or_idle() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 4);
+        linear_costs(&mut scheduler);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 100_000);
+
+        // Advance past estimate_ttl_ns (e.g. >30 s decode or inter-turn pause).
+        let ttl = scheduler.policy.estimate_ttl_ns;
+        scheduler.advance_to(ttl).unwrap();
+        assert_eq!(
+            scheduler.costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(100_000)
+        );
+
+        // Work-budget check still enforces retained cost (allowance = 51_200 < 100_000).
+        let h_small = scheduler.admit(super::super::tests::spec(1024, 3)).unwrap();
+        scheduler.request_mut(h_small).unwrap().consumed_tokens = 1027;
+        assert_eq!(scheduler.allocate_terminal_capture(h_small).unwrap(), None);
+        assert_eq!(scheduler.stats().checkpoint_skip_work_budget, 1);
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+
+        // Requests fitting the retained-cost budget allocate terminal captures without
+        // unknown_cost skips even after TTL expiry.
+        let h_long = scheduler.admit(super::super::tests::spec(512, 16)).unwrap();
+        {
+            let req = scheduler.request_mut(h_long).unwrap();
+            req.consumed_tokens = 528;
+            req.checkpoints.productive_decode_ns = 35_000_000_000;
+        }
+        let row = scheduler
+            .allocate_terminal_capture(h_long)
+            .unwrap()
+            .expect("retained snapshot cost must allow terminal capture after long decode");
+        assert_eq!(scheduler.request(h_long).unwrap().checkpoint_copy_ns, 100_000);
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+        scheduler.release_snapshot(row);
+        scheduler.cancel(h_small).unwrap();
+        scheduler.cancel(h_long).unwrap();
+    }
+
+    fn clear_snapshot_costs(scheduler: &mut RequestScheduler) {
+        for batch in scheduler.costs.batches(GraphKind::Snapshot).to_vec() {
+            scheduler.costs.set_measured(
+                &ScheduledStep {
+                    draft_tokens: 0,
+                    kind: GraphKind::Snapshot,
+                    batch_capacity: batch,
+                    token_capacity: 1,
+                    packed_token_capacity: 0,
+                    mixed: None,
+                    lanes: vec![],
+                    requires_feedback: false,
+                },
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn unmeasured_snapshot_cost_allows_one_inflight_terminal_discovery_and_recovers_on_cancel() {
+        let mut scheduler = super::super::tests::scheduler(3, 128, 3);
+        linear_costs(&mut scheduler);
+        // Simulate a warm restart whose restored anchor covers the prompt while no
+        // Snapshot has been observed yet (`nanos == 0`).
+        clear_snapshot_costs(&mut scheduler);
+        assert_eq!(scheduler.costs.measured_duration(GraphKind::Snapshot, 1), None);
+
+        let anchor = publish_test_checkpoint(&mut scheduler, None, 7, 512, RetentionRole::Anchor);
+        let mut spec = super::super::tests::spec(512, 16);
+        spec.prompt.fill(7);
+        spec.message_boundaries = vec![512];
+        let h1 = scheduler.admit(spec.clone()).unwrap();
+        let h2 = scheduler.admit(spec).unwrap();
+        for h in [h1, h2] {
+            let req = scheduler.request_mut(h).unwrap();
+            assert_eq!(req.prefix, Some(anchor));
+            req.consumed_tokens = 528;
+            req.checkpoints.productive_decode_ns = 10_000_000;
+        }
+
+        // Storage refusal must not claim the single in-flight discovery slot.
+        let held1 = scheduler.reserve_snapshot(0).unwrap();
+        let held2 = scheduler.reserve_snapshot(0).unwrap();
+        assert_eq!(scheduler.allocate_terminal_capture(h1).unwrap(), None);
+        assert_eq!(scheduler.stats().checkpoint_skip_storage, 1);
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+        scheduler.release_snapshot(held1);
+        scheduler.release_snapshot(held2);
+
+        // First eligible terminal capture claims discovery; concurrent second skips.
+        let row1 = scheduler
+            .allocate_terminal_capture(h1)
+            .unwrap()
+            .expect("first unmeasured terminal capture must run cold discovery");
+        assert_eq!(scheduler.request(h1).unwrap().checkpoint_copy_ns, 0);
+        assert_eq!(scheduler.allocate_terminal_capture(h2).unwrap(), None);
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 1);
+
+        // Cancelling the in-flight discovery request immediately frees discovery for h2.
+        scheduler.release_snapshot(row1);
+        scheduler.cancel(h1).unwrap();
+        let row2 = scheduler
+            .allocate_terminal_capture(h2)
+            .unwrap()
+            .expect("cancelling discovery request must immediately release discovery slot");
+        scheduler.release_snapshot(row2);
+        scheduler.cancel(h2).unwrap();
+
+        // Zero extra-work fraction must never discover unmeasured snapshot cost.
+        let mut zero = super::super::tests::scheduler(1, 128, 4);
+        zero.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        linear_costs(&mut zero);
+        clear_snapshot_costs(&mut zero);
+        let h_zero = zero.admit(super::super::tests::spec(512, 16)).unwrap();
+        {
+            let req = zero.request_mut(h_zero).unwrap();
+            req.consumed_tokens = 528;
+            req.checkpoints.productive_decode_ns = 10_000_000;
+        }
+        assert_eq!(zero.allocate_terminal_capture(h_zero).unwrap(), None);
+        assert_eq!(zero.stats().checkpoint_skip_unknown_cost, 1);
+        zero.cancel(h_zero).unwrap();
+    }
+
+    #[test]
+    fn terminal_snapshot_discovery_end_to_end_plan_commit_complete_unblocks_subsequent_captures() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 8);
+        linear_costs(&mut scheduler);
+        // Simulate a warm restart: Anchor checkpoint is already resident, Snapshot is unmeasured.
+        clear_snapshot_costs(&mut scheduler);
+        assert_eq!(scheduler.costs.measured_duration(GraphKind::Snapshot, 1), None);
+
+        let anchor = publish_test_checkpoint(&mut scheduler, None, 11, 512, RetentionRole::Anchor);
+        let mut spec = super::super::tests::spec(512, 2);
+        spec.prompt.fill(11);
+        spec.message_boundaries = vec![512];
+        let h1 = scheduler.admit(spec).unwrap();
+        assert_eq!(scheduler.request(h1).unwrap().prefix, Some(anchor));
+
+        // Drive h1 end-to-end through Restore -> Resume -> Decode -> terminal Snapshot -> Finish.
+        let mut saw_snapshot = false;
+        let mut fence = 1u64;
+        for _ in 0..16 {
+            if scheduler.request(h1).unwrap().phase == RequestPhase::Finishing {
+                break;
+            }
+            let step = scheduler.plan().expect("scheduler must produce a step");
+            if step.kind == GraphKind::Snapshot {
+                saw_snapshot = true;
+            }
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 25_000);
+            fence += 1;
+        }
+        assert!(
+            saw_snapshot,
+            "warm-restart request hitting cached anchor must execute terminal discovery Snapshot"
+        );
+        assert_eq!(
+            scheduler.costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(25_000)
+        );
+        assert_eq!(scheduler.stats().checkpoint_endpoint_captures, 1);
+        assert!(scheduler.finish(h1).unwrap().is_some());
+
+        // Subsequent request with multiple messages now sees measured Snapshot cost and
+        // enables prefill Message extras without any manual measure(...) call.
+        let mut follow_spec = super::super::tests::spec(1024, 3);
+        follow_spec.message_boundaries = vec![128, 256, 512, 896];
+        let h2 = scheduler.admit(follow_spec).unwrap();
+        let (selected, unknown, _) =
+            scheduler.checkpoint_selection(scheduler.request(h2).unwrap());
+        assert!(!unknown);
+        assert!(
+            selected.cuts.len() > 1,
+            "observed Snapshot cost must immediately unblock prefill extras"
+        );
+        scheduler.cancel(h2).unwrap();
     }
 }

@@ -679,6 +679,7 @@ pub struct RequestScheduler {
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
+    snapshot_discovery: Option<RequestHandle>,
     refresh: refresh::RefreshState,
     tickets: HashMap<PrefixKey, Ticket>,
     track_publications: bool,
@@ -779,6 +780,7 @@ impl RequestScheduler {
             mixed_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
+            snapshot_discovery: None,
             refresh: refresh::RefreshState::default(),
             tickets: HashMap::new(),
             track_publications: false,
@@ -2958,7 +2960,9 @@ impl RequestScheduler {
                     request.error_code = Some(record.error_code);
                     request.terminal_snapshot_ready = false;
                     request.phase = RequestPhase::Finishing;
-
+                    if self.snapshot_discovery == Some(lane.request) {
+                        self.snapshot_discovery = None;
+                    }
                 } else if kind == GraphKind::Snapshot {
                     if request.boundary_capture.is_some() {
                         boundaries.push(lane.request);
@@ -2966,6 +2970,9 @@ impl RequestScheduler {
                         request.terminal_snapshot_ready = true;
                         request.phase = RequestPhase::Finishing;
                         self.stats.checkpoint_endpoint_captures += 1;
+                        if self.snapshot_discovery == Some(lane.request) {
+                            self.snapshot_discovery = None;
+                        }
                     }
                 } else {
                     if kind == GraphKind::Vision {
@@ -3349,6 +3356,9 @@ impl RequestScheduler {
     }
 
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
+        if self.snapshot_discovery == Some(handle) {
+            self.snapshot_discovery = None;
+        }
         if self.request(handle)?.phase == RequestPhase::Inbound {
             for ticket in self.tickets.values_mut() {
                 ticket.waiters.retain(|(waiter, _)| *waiter != handle);
