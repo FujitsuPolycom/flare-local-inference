@@ -214,25 +214,33 @@ impl Tokens {
     }
 }
 
+enum Part {
+    Control(u32),
+    Ordinary(std::ops::Range<usize>),
+    Boundary,
+}
+
 struct Prompt<'a> {
     frontend: &'a Frontend,
     tokens: Tokens,
-    token_ids: Vec<u32>,
+    parts: Vec<Part>,
     text: String,
-    boundaries: Vec<usize>,
     image_sources: Vec<String>,
 }
 
 impl Prompt<'_> {
     fn control(&mut self, id: u32) -> Result<()> {
-        self.token_ids.push(id);
+        self.parts.push(Part::Control(id));
         self.text.push_str(&self.frontend.decode(&[id], false)?);
         Ok(())
     }
 
     fn ordinary(&mut self, text: &str) -> Result<()> {
-        self.token_ids.extend(self.frontend.encode_ordinary(text)?);
-        self.text.push_str(text);
+        if !text.is_empty() {
+            let start = self.text.len();
+            self.text.push_str(text);
+            self.parts.push(Part::Ordinary(start..self.text.len()));
+        }
         Ok(())
     }
 
@@ -245,7 +253,7 @@ impl Prompt<'_> {
     }
 
     fn boundary(&mut self) {
-        self.boundaries.push(self.token_ids.len());
+        self.parts.push(Part::Boundary);
     }
 
     /// Frames for message content: text parts and image placeholders, one frame each.
@@ -384,9 +392,8 @@ pub(super) fn render(
     let mut prompt = Prompt {
         frontend,
         tokens: Tokens::new(frontend)?,
-        token_ids: Vec::new(),
+        parts: Vec::new(),
         text: String::new(),
-        boundaries: Vec::new(),
         image_sources: Vec::new(),
     };
     let declaration = (!tools.is_empty()).then(|| declarations(tools)).transpose()?;
@@ -499,7 +506,9 @@ pub(super) fn render(
                 if open.is_some() {
                     // The final frame stays open for the continuation.
                     let end = frontend.decode(&[prompt.tokens.end], false)?;
-                    prompt.token_ids.pop();
+                    while matches!(prompt.parts.last(), Some(Part::Boundary)) { prompt.parts.pop(); }
+                    let popped = prompt.parts.pop();
+                    debug_assert!(matches!(popped, Some(Part::Control(id)) if id == prompt.tokens.end));
                     prompt.text.truncate(prompt.text.len() - end.len());
                     break;
                 }
@@ -512,14 +521,28 @@ pub(super) fn render(
     if first_turn == messages.len() {
         preamble(&mut prompt)?;
     }
-    let length = prompt.token_ids.len();
-    let mut boundaries = std::mem::take(&mut prompt.boundaries);
+    let inputs: Vec<_> = prompt.parts.iter().filter_map(|part| match part {
+        Part::Ordinary(range) => Some((&prompt.text[range.clone()], false)),
+        _ => None,
+    }).collect();
+    let encoded = frontend.encode_spans(&inputs)?;
+    let controls = prompt.parts.iter().filter(|p| matches!(p, Part::Control(_))).count();
+    let mut token_ids = Vec::with_capacity(controls + encoded.iter().map(super::SpanEncoding::len).sum::<usize>());
+    let (mut boundaries, mut span_idx) = (Vec::new(), 0);
+    for part in &prompt.parts {
+        match part {
+            Part::Control(id) => token_ids.push(*id),
+            Part::Ordinary(_) => { encoded[span_idx].extend_ids(&mut token_ids); span_idx += 1; }
+            Part::Boundary => boundaries.push(token_ids.len()),
+        }
+    }
+    let length = token_ids.len();
     boundaries.retain(|&boundary| 0 < boundary && boundary < length);
     boundaries.sort_unstable();
     boundaries.dedup();
     Ok(RenderedPrompt {
         text: prompt.text,
-        token_ids: prompt.token_ids,
+        token_ids,
         image_sources: prompt.image_sources,
         image_checkpoint_hints: Vec::new(),
         ordinary: Vec::new(),
