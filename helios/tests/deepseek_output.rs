@@ -496,11 +496,15 @@ fn empty_and_duplicate_top_level_parameter_names_are_rejected() {
                     .collect(),
             ] {
                 let mut output = pipeline(spaced, OutputStart::Content, false);
-                let mut published = vec![];
+                let mut parsed = Parsed::default();
                 let mut error = None;
                 for chunk in chunks {
                     match output.push(Input::Text(chunk)) {
-                        Ok(events) => published.extend(events),
+                        Ok(events) => {
+                            for event in events {
+                                parsed.event(event);
+                            }
+                        }
                         Err(failure) => {
                             error = Some(failure);
                             break;
@@ -508,7 +512,7 @@ fn empty_and_duplicate_top_level_parameter_names_are_rejected() {
                     }
                 }
                 assert!(error.unwrap().to_string().contains("nonempty and unique"));
-                assert!(published.is_empty());
+                assert_eq!(parsed.ended, 0, "a rejected call reported an end");
             }
         }
         let nested = parameter("object", "{\"x\":1,\"x\":2}");
@@ -572,16 +576,20 @@ fn parse_literal_parameters(
     let (open, _, close) = block(spaced);
     let s = if spaced { " " } else { "" };
     let mut output = pipeline(spaced, OutputStart::Content, false);
+    let mut parsed = Parsed::default();
     let header = format!("{open}<｜DSML｜{s}invoke name=\"lookup\">");
-    assert!(output.push(Input::Text(&header))?.is_empty());
+    for event in output.push(Input::Text(&header))? {
+        parsed.event(event);
+    }
     for (name, value) in parameters {
         let parameter = format!(
             "<｜DSML｜{s}parameter name=\"{name}\" string=\"false\">{value}</｜DSML｜{s}parameter>"
         );
-        assert!(output.push(Input::Text(&parameter))?.is_empty());
+        for event in output.push(Input::Text(&parameter))? {
+            parsed.event(event);
+        }
     }
     let end = format!("</｜DSML｜{s}invoke>{close}");
-    let mut parsed = Parsed::default();
     for event in output.push(Input::Text(&end))? {
         parsed.event(event);
     }
@@ -822,3 +830,4 @@ fn deepseek_tool_markup_uses_special_dsml_token() {
         assert_eq!(parsed.ended, 1);
     }
 }
+

@@ -415,7 +415,7 @@ mod tests {
         }
         fn finish(&mut self) -> Result<Vec<Value>> {
             let result = self.output.apply(self.parser.finish(Termination::Eos)?)?;
-            self.output.finish()?;
+            self.output.finish(Termination::Eos)?;
             Ok(result)
         }
         fn message(&self) -> Value {
@@ -647,7 +647,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["reasoning_content"], "\nreason\n", "split {split}");
             assert_eq!(message["content"], "\n\nContent\n", "split {split}");
@@ -830,7 +830,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["content"], "Checking.", "split {split}");
             assert_eq!(message["tool_calls"][0]["function"]["name"], "lookup");
@@ -1094,7 +1094,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let args: Value = serde_json::from_str(
                 output.message()["tool_calls"][0]["function"]["arguments"]
                     .as_str()

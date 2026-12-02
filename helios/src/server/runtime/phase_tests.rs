@@ -766,7 +766,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                 .unwrap(),
         )
         .unwrap();
-        out.finish().unwrap();
+        out.finish(crate::output::Termination::Eos).unwrap();
         assert_eq!(out.message()["reasoning_content"], "a");
         assert_eq!(out.message()["content"], "bc");
     }
@@ -976,7 +976,7 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
                     .unwrap(),
             )
             .unwrap();
-        output.finish().unwrap();
+        output.finish(crate::output::Termination::Eos).unwrap();
         assert_eq!(output.message()["reasoning_content"], "b");
         assert_eq!(
             output.message()["tool_calls"][0]["function"]["arguments"],

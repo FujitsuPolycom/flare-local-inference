@@ -1157,7 +1157,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             assert_eq!(output.message()["reasoning_content"], "plan");
             assert_eq!(
                 output.message()["tool_calls"][0]["function"]["name"],

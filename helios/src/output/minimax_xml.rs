@@ -343,7 +343,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
-                output.finish().unwrap();
+                output.finish(Termination::Eos).unwrap();
                 let message = output.message();
                 assert_eq!(
                     message.get("content").and_then(Value::as_str),

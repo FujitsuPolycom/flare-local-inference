@@ -672,15 +672,20 @@ impl Encoder {
         let stop = if self.tool_limit_reached { None } else { stop };
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
-            self.chats[index].finish()?;
+            self.chats[index].finish(cause)?;
         }
-        for change in self.outputs[index].finish()? {
+        let changes = self.outputs[index].finish(cause)?;
+        let abandoned = self.outputs[index].take_abandoned();
+        for change in changes {
             if self.protocol == Protocol::Responses && cause == Termination::OutputLimit {
                 if let Change::End(i) = change {
                     self.incomplete_item = Some(i);
                 }
             }
             frames.extend(self.change(change)?);
+        }
+        if let Some(block) = abandoned {
+            self.outputs[index].drop_abandoned(block);
         }
         if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
             && !self.outputs[index].has_tools()

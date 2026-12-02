@@ -680,8 +680,17 @@ fn added_non_special_dsml_token_produces_tool_calls() {
         events.extend(output.finish(flare_helios::output::Termination::Eos).unwrap());
         assert!(events.iter().any(|event| matches!(event,
             flare_helios::output::Event::ToolBegin { name, .. } if name == "get_weather")));
-        assert!(events.iter().any(|event| matches!(event,
-            flare_helios::output::Event::ToolArguments { text, .. } if serde_json::from_str::<Value>(text).unwrap() == json!({"location":"Berlin"}))));
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                flare_helios::output::Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"location": "Berlin"})
+        );
         assert!(events.iter().any(|event| matches!(event, flare_helios::output::Event::ToolEnd { .. })));
     }
 }

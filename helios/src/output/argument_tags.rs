@@ -209,7 +209,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["reasoning_content"], "\nreason α\n");
             assert_eq!(message["content"], "\nAnswer\n\nend");
@@ -284,7 +284,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             let arguments: Value = serde_json::from_str(
                 message["tool_calls"][0]["function"]["arguments"]
@@ -331,7 +331,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
-                output.finish().unwrap();
+                output.finish(Termination::Eos).unwrap();
                 let message = output.message();
                 assert_eq!(message["content"], content, "{text:?} at {split}");
                 let tools = message["tool_calls"]
@@ -432,7 +432,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
-                output.finish().unwrap();
+                output.finish(Termination::Eos).unwrap();
                 let message = output.message();
                 assert_eq!(
                     message.get("reasoning_content").and_then(Value::as_str),
@@ -489,7 +489,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["reasoning_content"], "Need to run.", "split {split}");
             assert_eq!(message["tool_calls"][0]["function"]["name"], "run");

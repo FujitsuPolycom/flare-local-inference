@@ -461,7 +461,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(Termination::Eos).unwrap();
         let message = output.message();
         assert_eq!(message["content"], literal);
         let arguments: Value = serde_json::from_str(
@@ -505,7 +505,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["reasoning_content"], "Consider 東京.");
             assert_eq!(message["content"], "Searching.");

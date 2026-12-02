@@ -381,7 +381,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(Termination::Eos).unwrap();
         output.message()
     }
 
@@ -536,7 +536,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let result = output.message();
             assert_eq!(result["reasoning_content"], "café 世界", "split {split}");
             assert_eq!(result["content"], "Searching. ", "split {split}");
@@ -627,7 +627,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             output.message()
         };
         let content = crate::output::tagged::OutputStart::Content;
@@ -738,7 +738,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(Termination::Eos).unwrap();
         output.message()
     }
 
@@ -791,7 +791,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(Termination::Eos).unwrap();
         output.message()
     }
 

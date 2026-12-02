@@ -3813,3 +3813,285 @@ fn responses_tool_outputs_decode_is_error_and_match_chat_and_messages() {
         }
     }
 }
+
+#[test]
+fn an_announced_call_publishes_fragments_and_truncation_omits_it() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            let mut encoder = encoder(protocol);
+            let _ = encoder.start();
+            let opening = encoder
+                .apply(
+                    0,
+                    vec![Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_1".into()),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(opening.len(), 1, "{protocol:?} opens a call with one frame");
+            match protocol {
+                Protocol::Chat => assert_eq!(
+                    opening[0].data["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+                    "lookup"
+                ),
+                Protocol::Messages => {
+                    assert_eq!(opening[0].event.as_deref(), Some("content_block_start"));
+                    assert_eq!(opening[0].data["content_block"]["input"], json!({}));
+                }
+                Protocol::Responses => {
+                    assert_eq!(
+                        opening[0].event.as_deref(),
+                        Some("response.output_item.added")
+                    );
+                    assert_eq!(opening[0].data["item"]["arguments"], "");
+                }
+                _ => unreachable!(),
+            }
+            let fragments = encoder
+                .apply(
+                    0,
+                    vec![Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"query":"par"#.into(),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(fragments.len(), 1, "{protocol:?} publishes one fragment frame");
+            let finished = encoder.finish(0, cause, 4, 0, None).unwrap();
+            assert!(!finished.is_empty(), "{protocol:?} reports its finish");
+            match protocol {
+                Protocol::Chat => {}
+                Protocol::Messages => assert!(
+                    finished
+                        .iter()
+                        .any(|frame| frame.event.as_deref() == Some("content_block_stop")),
+                    "{cause:?} left the announced block open"
+                ),
+                Protocol::Responses => assert!(
+                    finished
+                        .iter()
+                        .any(|frame| frame.event.as_deref() == Some("response.output_item.done")),
+                    "{cause:?} left the announced item open"
+                ),
+                _ => unreachable!(),
+            }
+            let response = encoder.response();
+            match protocol {
+                Protocol::Chat => {
+                    assert!(
+                        response["choices"][0]["message"].get("tool_calls").is_none(),
+                        "{cause:?}"
+                    );
+                    let reason = if cause == Termination::OutputLimit {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    assert_eq!(response["choices"][0]["finish_reason"], reason, "{cause:?}");
+                }
+                Protocol::Messages => {
+                    assert!(response["content"].as_array().unwrap().is_empty(), "{cause:?}");
+                    if cause == Termination::OutputLimit {
+                        assert_eq!(response["stop_reason"], "max_tokens");
+                    }
+                }
+                Protocol::Responses => {
+                    assert!(response["output"].as_array().unwrap().is_empty(), "{cause:?}");
+                    if cause == Termination::OutputLimit {
+                        assert_eq!(response["status"], "incomplete");
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_truncated_second_call_keeps_the_completed_first_call() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+        ] {
+            let mut encoder = encoder(protocol);
+            let _ = encoder.start();
+            encoder
+                .apply(
+                    0,
+                    vec![
+                        Event::ToolBegin {
+                            index: 0,
+                            name: "lookup".into(),
+                            id: Some("call_1".into()),
+                        },
+                        Event::ToolArguments {
+                            index: 0,
+                            text: r#"{"query":"one"}"#.into(),
+                        },
+                        Event::ToolEnd { index: 0 },
+                        Event::ToolBegin {
+                            index: 1,
+                            name: "lookup".into(),
+                            id: Some("call_2".into()),
+                        },
+                        Event::ToolArguments {
+                            index: 1,
+                            text: r#"{"query":"tw"#.into(),
+                        },
+                    ],
+                )
+                .unwrap();
+            encoder.finish(0, cause, 4, 0, None).unwrap();
+            let response = encoder.response();
+            match protocol {
+                Protocol::Chat => {
+                    let calls = response["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(calls.len(), 1, "{cause:?}");
+                    assert_eq!(calls[0]["function"]["arguments"], r#"{"query":"one"}"#);
+                    let reason = match cause {
+                        Termination::OutputLimit => "length",
+                        Termination::UserStop => "stop",
+                        _ => "tool_calls",
+                    };
+                    assert_eq!(response["choices"][0]["finish_reason"], reason, "{cause:?}");
+                }
+                Protocol::Messages => {
+                    let content = response["content"].as_array().unwrap();
+                    assert_eq!(content.len(), 1, "{cause:?}");
+                    assert_eq!(content[0]["type"], "tool_use");
+                    assert_eq!(content[0]["input"], json!({"query": "one"}));
+                }
+                Protocol::Responses => {
+                    let output = response["output"].as_array().unwrap();
+                    assert_eq!(output.len(), 1, "{cause:?}");
+                    assert_eq!(output[0]["type"], "function_call");
+                    assert_eq!(output[0]["arguments"], r#"{"query":"one"}"#);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_header_only_call_is_omitted_when_the_response_truncates() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::ExecutionError,
+        ] {
+            let mut encoder = encoder(protocol);
+            let _ = encoder.start();
+            let opening = encoder
+                .apply(
+                    0,
+                    vec![Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_1".into()),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(opening.len(), 1, "{protocol:?} announces the call");
+            assert!(encoder.finish(0, cause, 1, 0, None).is_ok(), "{cause:?}");
+            let response = encoder.response();
+            match protocol {
+                Protocol::Chat => assert!(
+                    response["choices"][0]["message"].get("tool_calls").is_none(),
+                    "{cause:?}"
+                ),
+                Protocol::Messages => {
+                    assert!(response["content"].as_array().unwrap().is_empty(), "{cause:?}")
+                }
+                Protocol::Responses => {
+                    assert!(response["output"].as_array().unwrap().is_empty(), "{cause:?}")
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{
+            Input as OutputInput, OutputConfig, OutputPipeline,
+            tagged::{self, OutputStart},
+        },
+    };
+    let mut syntax = crate::model::testing::metadata().frontend;
+    syntax.reasoning = None;
+    syntax.tools = Some(ToolParser {
+        kind: ToolParserKind::Dsml,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+    });
+    let mut parser = OutputPipeline::new(OutputConfig {
+        syntax,
+        control_tokens: vec![],
+        content: tagged::OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+        },
+    });
+    let mut encoder = encoder(Protocol::Chat);
+    let _ = encoder.start();
+    let wire = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"lookup\"><｜DSML｜parameter name=\"q\" string=\"true\">ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
+    let envelope_close = wire.find("</｜DSML｜invoke>").unwrap();
+    let mut fragments = String::new();
+    let mut arguments_before_close = 0;
+    let mut named = false;
+    for (at, character) in wire.char_indices() {
+        let piece = &wire[at..at + character.len_utf8()];
+        for frame in encoder.apply(0, parser.push(OutputInput::Text(piece)).unwrap()).unwrap() {
+            for call in frame.data["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if call["function"]["name"].as_str() == Some("lookup") {
+                    named = true;
+                }
+                if let Some(arguments) = call["function"]["arguments"].as_str()
+                    && !arguments.is_empty()
+                {
+                    fragments.push_str(arguments);
+                    if at < envelope_close {
+                        arguments_before_close += 1;
+                    }
+                }
+            }
+        }
+    }
+    let tail = parser.finish(Termination::Eos).unwrap();
+    encoder.apply(0, tail).unwrap();
+    encoder.finish(0, Termination::Eos, 8, 0, None).unwrap();
+    assert!(named, "the call name never reached the wire");
+    assert!(
+        arguments_before_close > 2,
+        "only {arguments_before_close} argument frames arrived before the envelope closed"
+    );
+    let expected = r#"{"q": "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}"#;
+    assert_eq!(fragments, expected);
+    let stored = encoder.response()["choices"][0]["message"]["tool_calls"][0]["function"]
+        ["arguments"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(stored, expected);
+}

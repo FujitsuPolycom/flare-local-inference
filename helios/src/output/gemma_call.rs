@@ -262,7 +262,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
-                output.finish().unwrap();
+                output.finish(Termination::Eos).unwrap();
                 let calls = output.message()["tool_calls"].as_array().unwrap().clone();
                 assert_eq!(calls.len(), expected_calls.len(), "{text:?} split {split}");
                 for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {

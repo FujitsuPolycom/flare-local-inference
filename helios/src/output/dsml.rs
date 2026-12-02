@@ -35,6 +35,7 @@ struct Call {
     literal: Option<usize>,
     literal_quoted: bool,
     literal_escaped: bool,
+    published_argument_bytes: usize,
 }
 
 impl Call {
@@ -43,6 +44,21 @@ impl Call {
             return Err("DeepSeek tool call exceeds the 1 MiB buffer bound".into());
         }
         Ok(())
+    }
+
+    /// Publishes argument bytes appended since the previous call.
+    ///
+    /// A value whose `string="false"` text may still be rewritten stays private
+    /// until `close_literal` decides, so published text never changes afterwards.
+    fn publish(&mut self, index: usize, events: &mut Vec<Event>) {
+        if self.literal.is_some() || self.published_argument_bytes == self.arguments.len() {
+            return;
+        }
+        events.push(Event::ToolArguments {
+            index,
+            text: self.arguments[self.published_argument_bytes..].to_owned(),
+        });
+        self.published_argument_bytes = self.arguments.len();
     }
 
     /// Retain the model's text when it cannot be decoded as a value in the argument object.
@@ -132,6 +148,11 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     if call.name.is_empty() {
                         return Err("tool function name is empty".into());
                     }
+                    events.push(Event::ToolBegin {
+                        index: self.calls,
+                        name: call.name.clone(),
+                        id: None,
+                    });
                 }
                 OutputAction::LabelToolCallArguments(label) if !repeated => {
                     let call = self
@@ -167,6 +188,8 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         }
                         call.arguments.push_str(source);
                     }
+                    call.check_size()?;
+                    call.publish(self.calls, events);
                 }
                 OutputAction::ToolCallArgumentsEnd { closing_text } if !repeated => {
                     let mut call = self
@@ -177,19 +200,8 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     call.arguments.push_str(closing_text);
                     call.check_size()?;
                     validate_arguments(&call.arguments)?;
-                    let index = self.calls;
-                    events.extend([
-                        Event::ToolBegin {
-                            index,
-                            name: call.name,
-                            id: None,
-                        },
-                        Event::ToolArguments {
-                            index,
-                            text: call.arguments,
-                        },
-                        Event::ToolEnd { index },
-                    ]);
+                    call.publish(self.calls, events);
+                    events.push(Event::ToolEnd { index: self.calls });
                     self.calls += 1;
                 }
                 OutputAction::Label(label) if !repeated => {
@@ -441,7 +453,7 @@ mod deepseek41_syntax_tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["reasoning_content"], "thought");
             assert_eq!(message["tool_calls"].as_array().unwrap().len(), 2);
@@ -485,7 +497,7 @@ mod deepseek4_syntax_tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["reasoning_content"], "thought");
             assert_eq!(message["tool_calls"].as_array().unwrap().len(), 2);
@@ -552,7 +564,7 @@ mod reasoning_close_tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(Termination::Eos).unwrap();
         let message = output.message();
         assert_eq!(message["reasoning_content"], "Reason.");
         assert_eq!(
@@ -616,7 +628,7 @@ mod prefixed_tool_tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(Termination::Eos).unwrap();
             let message = output.message();
             assert_eq!(message["tool_calls"][0]["function"]["name"], "lookup");
             assert_eq!(
@@ -684,7 +696,7 @@ mod retained_literal_tests {
                 output.apply(parser.push(Input::Text(piece))?)?;
             }
             output.apply(parser.finish(Termination::Eos)?)?;
-            output.finish()?;
+            output.finish(Termination::Eos)?;
             let message = output.message();
             assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
             let text = message["tool_calls"][0]["function"]["arguments"]
@@ -731,5 +743,290 @@ mod retained_literal_tests {
     #[test]
     fn spaced_invalid_json_values_are_retained_as_strings() {
         check::<true>();
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use crate::output::tagged::{OutputConfig, OutputStart};
+    use crate::output::{Input, ModelOutput, Termination};
+    use crate::server::output::Accumulator;
+    use serde_json::json;
+
+    fn config() -> OutputConfig {
+        OutputConfig {
+            structured: false,
+            start: OutputStart::Reasoning,
+            tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+        }
+    }
+
+    fn envelope(parameters: &str) -> String {
+        format!("thought</think><｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\">\n{parameters}</｜DSML｜invoke>\n</｜DSML｜tool_calls>")
+    }
+
+    fn string_parameter(name: &str, value: &str) -> String {
+        format!(
+            "<｜DSML｜parameter name=\"{name}\" string=\"true\">{value}</｜DSML｜parameter>\n"
+        )
+    }
+
+    fn arguments(events: &[Event]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finish_arguments(parser: &mut DsmlOutput<false>, output: &mut Accumulator) {
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish(Termination::Eos).unwrap();
+    }
+
+    #[test]
+    fn a_call_opens_and_publishes_arguments_before_its_envelope_closes() {
+        let content = "x".repeat(64);
+        let text = envelope(&format!(
+            "{}{}",
+            string_parameter("path", "a.txt"),
+            string_parameter("content", &content)
+        ));
+        let expected = format!("{{\"path\": \"a.txt\", \"content\": \"{content}\"}}");
+        let envelope_close = text.find("</｜DSML｜invoke>").unwrap();
+        let mut parser = DsmlOutput::<false>::new(config());
+        let mut output = Accumulator::new("stream".into());
+        let mut published = String::new();
+        let mut began = false;
+        let mut ended = false;
+        for (at, character) in text.char_indices() {
+            let before_close = at < envelope_close;
+            for event in parser.push(Input::Text(&character.to_string())).unwrap() {
+                if before_close {
+                    assert!(
+                        !matches!(event, Event::ToolEnd { .. }),
+                        "the call ended before its envelope closed"
+                    );
+                    match &event {
+                        Event::ToolBegin { index, name, .. } => {
+                            assert_eq!((*index, name.as_str()), (0, "write"));
+                            assert!(published.is_empty(), "arguments preceded the call header");
+                            began = true;
+                        }
+                        Event::ToolArguments { text, .. } => published.push_str(text),
+                        _ => {}
+                    }
+                } else if matches!(event, Event::ToolEnd { .. }) {
+                    ended = true;
+                }
+                output.apply(vec![event]).unwrap();
+            }
+        }
+        assert!(began, "the call was announced only when its envelope closed");
+        assert!(
+            expected.starts_with(&published),
+            "published fragments are not a prefix of the arguments: {published}"
+        );
+        assert!(ended, "the completed call never ended");
+        finish_arguments(&mut parser, &mut output);
+        let stored = output.message()["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(stored, expected);
+    }
+
+    #[test]
+    fn published_fragments_reconstruct_the_stored_arguments_at_every_split() {
+        let content = "é".repeat(24);
+        let text = envelope(&format!(
+            "{}{}{}",
+            string_parameter("path", "a.txt"),
+            string_parameter("content", &content),
+            "<｜DSML｜parameter name=\"count\" string=\"false\">42</｜DSML｜parameter>\n"
+        ));
+        let expected = format!("{{\"path\": \"a.txt\", \"content\": \"{content}\", \"count\": 42}}");
+        let invoke_close = text.find("</｜DSML｜invoke>").unwrap();
+        for split in text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([text.len(), invoke_close])
+        {
+            let mut parser = DsmlOutput::<false>::new(config());
+            let mut output = Accumulator::new("split".into());
+            let mut events = parser.push(Input::Text(&text[..split])).unwrap();
+            events.extend(parser.push(Input::Text(&text[split..])).unwrap());
+            let fragments = arguments(&events);
+            let begins = events
+                .iter()
+                .filter(|event| matches!(event, Event::ToolBegin { .. }))
+                .count();
+            let ends = events
+                .iter()
+                .filter(|event| matches!(event, Event::ToolEnd { .. }))
+                .count();
+            output.apply(events).unwrap();
+            finish_arguments(&mut parser, &mut output);
+            let stored = output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!((begins, ends), (1, 1), "split {split}");
+            assert_eq!(fragments, expected, "split {split}");
+            assert_eq!(stored, expected, "split {split}");
+        }
+        // A push that stops before the invoke close already published a prefix.
+        let mut parser = DsmlOutput::<false>::new(config());
+        let published = arguments(&parser.push(Input::Text(&text[..invoke_close])).unwrap());
+        assert!(!published.is_empty(), "nothing was published before the envelope closed");
+        assert!(expected.starts_with(&published), "{published}");
+    }
+
+    #[test]
+    fn a_rewritten_literal_value_publishes_only_its_final_text() {
+        let text = envelope(&format!(
+            "{}{}{}",
+            string_parameter("label", "a \"b\""),
+            "<｜DSML｜parameter name=\"v\" string=\"false\">3 apples</｜DSML｜parameter>\n",
+            string_parameter("tail", "x")
+        ));
+        let tail = text.find("<｜DSML｜parameter name=\"tail\"").unwrap();
+        let cut = tail + text[tail..].find('>').unwrap() + 1;
+        let mut parser = DsmlOutput::<false>::new(config());
+        let mut events = parser.push(Input::Text(&text[..cut])).unwrap();
+        let published = arguments(&events);
+        assert!(
+            published.contains("\"v\": \"3 apples\""),
+            "the retained value was not published when the next parameter opened: {published}"
+        );
+        assert!(!published.contains("\"v\": 3 apples"), "{published}");
+        assert!(!events.iter().any(|event| matches!(event, Event::ToolEnd { .. })));
+        events.extend(parser.push(Input::Text(&text[cut..])).unwrap());
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments(&events)).unwrap(),
+            json!({"label": "a \"b\"", "v": "3 apples", "tail": "x"})
+        );
+    }
+
+    #[test]
+    fn a_truncated_call_keeps_its_published_fragments_and_omits_the_stored_call() {
+        let text = envelope(&string_parameter("content", &"x".repeat(32)));
+        let cut = text.find("</｜DSML｜parameter>").unwrap();
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = DsmlOutput::<false>::new(config());
+            let mut output = Accumulator::new("truncated".into());
+            let events = parser.push(Input::Text(&text[..cut])).unwrap();
+            assert!(!arguments(&events).is_empty(), "no fragment was published");
+            assert!(!events.iter().any(|event| matches!(event, Event::ToolEnd { .. })));
+            output.apply(events).unwrap();
+            output
+                .apply(parser.finish(cause).unwrap())
+                .unwrap();
+            output.finish(cause).unwrap();
+            assert!(output.message().get("tool_calls").is_none(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_second_call_keeps_the_completed_first_call() {
+        let text = "thought</think><｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"path\" string=\"true\">a.txt</｜DSML｜parameter></｜DSML｜invoke>\n<｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"path\" string=\"true\">b";
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = DsmlOutput::<false>::new(config());
+            let mut output = Accumulator::new("two_calls".into());
+            output.apply(parser.push(Input::Text(text)).unwrap()).unwrap();
+            output
+                .apply(parser.finish(cause).unwrap())
+                .unwrap();
+            output.finish(cause).unwrap();
+            let message = output.message();
+            assert_eq!(message["reasoning_content"], "thought", "{cause:?}");
+            let calls = message["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1, "{cause:?}");
+            assert_eq!(calls[0]["function"]["arguments"], "{\"path\": \"a.txt\"}");
+        }
+    }
+
+    #[test]
+    fn a_header_only_call_is_omitted_when_the_response_truncates() {
+        let text = envelope("");
+        let header = text.find(">\n</｜DSML｜invoke>").unwrap();
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = DsmlOutput::<false>::new(config());
+            let mut output = Accumulator::new("header".into());
+            let events = parser.push(Input::Text(&text[..header])).unwrap();
+            assert!(
+                events.iter().any(|event| matches!(event, Event::ToolBegin { index: 0, name, .. } if name == "write")),
+                "the call name was never announced"
+            );
+            assert!(arguments(&events).is_empty(), "a header-only call published arguments");
+            output.apply(events).unwrap();
+            output.apply(parser.finish(cause).unwrap()).unwrap();
+            output.finish(cause).unwrap();
+            assert!(output.message().get("tool_calls").is_none(), "{cause:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+    use crate::output::tagged::{OutputConfig, OutputStart};
+    use crate::output::{Input, ModelOutput, Termination};
+    use serde_json::json;
+
+    fn parser() -> DsmlOutput<false> {
+        DsmlOutput::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+        })
+    }
+
+    #[test]
+    fn end_of_sequence_inside_an_announced_call_is_an_error() {
+        let mut parser = parser();
+        let events = parser.push(Input::Text(
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"q\" string=\"true\">par",
+        )).unwrap();
+        assert!(events.iter().any(|event| matches!(event, Event::ToolBegin { .. })));
+        assert!(events.iter().any(|event| matches!(event, Event::ToolArguments { .. })));
+        assert!(parser.finish(Termination::Eos).is_err());
+    }
+
+    #[test]
+    fn a_rejected_argument_object_fails_after_its_fragments_are_published() {
+        let text = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"q\" string=\"true\">a</｜DSML｜parameter><｜DSML｜parameter name=\"q\" string=\"true\">b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
+        let first_value = text.find("</｜DSML｜parameter>").unwrap() + "</｜DSML｜parameter>".len();
+        let mut parser = parser();
+        let events = parser.push(Input::Text(&text[..first_value])).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ToolBegin { index: 0, name, .. } if name == "write")),
+            "the call name was never announced"
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, Event::ToolArguments { text, .. } if !text.is_empty())),
+            "no argument fragment was published before the rejection"
+        );
+        let err = parser.push(Input::Text(&text[first_value..])).unwrap_err();
+        assert!(err.to_string().contains("unique"), "{err}");
     }
 }
