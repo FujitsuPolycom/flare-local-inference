@@ -2071,7 +2071,8 @@ fn mixed_prefill_and_verification_commit_distinct_progress_and_reject_bad_record
     let output = s.request(d).unwrap().generated_tokens;
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&plan, fence).unwrap();
-    assert!(s.plan().is_none());
+    assert!(!s.plan_requires_feedback(&plan));
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Mixed);
     let records = completion_records(&s, &plan, fence, 0);
     let mut broken = records.clone();
     broken[p.slot as usize].consumed_tokens -= 1;
@@ -9483,4 +9484,394 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             "first_output == true TerminalPrefill must remain unchanged: {actual} vs {expected}"
         );
     }
+}
+
+#[test]
+fn nonterminal_mixed_steps_pipeline_two_deep_and_track_lane_parity() {
+    let mut s = mixed_engine(2, true, &[(2, 8, 512, MS)]);
+    let d = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[d]);
+    let p = add(&mut s, 2, 8192, 128);
+    initialize(&mut s, p);
+
+    let d_consumed_0 = s.request(d).unwrap().consumed_tokens;
+    let d_gen_0 = s.request(d).unwrap().generated_tokens;
+
+    // Step 1: non-terminal Mixed step under balanced policy (decode_age_price > 0) pipelines.
+    let first = s.plan().unwrap();
+    assert_eq!(first.kind, GraphKind::Mixed);
+    assert!(!s.plan_requires_feedback(&first));
+    assert!(!first.requires_feedback);
+    assert_eq!(first.mixed.as_ref().unwrap().prefill_row, Some(1));
+    assert_eq!(first.lanes[0].request, d);
+    assert_eq!(first.lanes[0].tokens, 8);
+    assert_eq!(first.lanes[1].request, p);
+    assert_eq!((first.lanes[1].start_position, first.lanes[1].tokens), (0, 512));
+
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+    assert_eq!(s.submissions.len(), 1);
+    assert_eq!(s.request(p).unwrap().pending, 1);
+    assert_eq!(s.request(p).unwrap().scheduled_consumed, 512);
+    assert_eq!(s.request(d).unwrap().pending, 1);
+    assert_eq!(s.request(d).unwrap().scheduled_consumed, d_consumed_0 + 8);
+    assert_eq!(s.pending_ceiling(s.request(d).unwrap()), 8);
+
+    // Projected decode age and service account for in-flight Mixed lanes.
+    let window = s.window_remaining().unwrap();
+    assert_eq!(window, MS);
+    let (values, _, _) = s.lane_values(window);
+    assert!(
+        values[d.slot as usize].age_ms.abs() < 1e-9,
+        "in-flight Mixed decode lane should reset projected age at expected_finish_ns, got {}",
+        values[d.slot as usize].age_ms
+    );
+    let projected_d = s.projected_service(s.request(d).unwrap());
+    let mut unserved_d = s.request(d).unwrap().accounting.service.deliveries.unwrap();
+    unserved_d.observe(1.0, 0.0, 1.0, s.policy.adaptation_ms);
+    assert!(
+        projected_d.deliveries.unwrap().log_price(s.policy.delivery_fairness)
+            < unserved_d.log_price(s.policy.delivery_fairness),
+        "in-flight Mixed decode lane must project delivery service"
+    );
+    let projected_p = s.projected_service(s.request(p).unwrap());
+    let mut unserved_p = s.request(p).unwrap().accounting.service.tokens.unwrap();
+    let p_rate = s.service_rates(s.request(p).unwrap()).0.unwrap();
+    unserved_p.observe(1.0, 0.0, p_rate, s.policy.adaptation_ms);
+    assert!(
+        projected_p.tokens.unwrap().log_price(s.policy.token_fairness)
+            < unserved_p.log_price(s.policy.token_fairness),
+        "in-flight Mixed prefill lane must project prompt-token service"
+    );
+
+    // Step 2: second consecutive non-terminal Mixed step pipelines into frame 1 without draining.
+    let second = s.plan().unwrap();
+    assert_eq!(second.kind, GraphKind::Mixed);
+    assert!(!s.plan_requires_feedback(&second));
+    assert_eq!(second.lanes[0].request, d);
+    assert_eq!(second.lanes[0].start_position, d_consumed_0 + 8);
+    assert_eq!(second.lanes[0].tokens, 8);
+    assert_eq!(second.lanes[1].request, p);
+    assert_eq!((second.lanes[1].start_position, second.lanes[1].tokens), (512, 512));
+
+    let f2 = Fence(f1.0 + 1);
+    s.commit(&second, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    assert_eq!(s.request(p).unwrap().pending, 2);
+    assert_eq!(s.request(p).unwrap().scheduled_consumed, 1024);
+    assert_eq!(s.request(d).unwrap().pending, 2);
+    assert_eq!(s.request(d).unwrap().scheduled_consumed, d_consumed_0 + 16);
+    assert_eq!(s.pending_ceiling(s.request(d).unwrap()), 16);
+    // 2-frame window is now full.
+    assert!(s.plan().is_none());
+
+    // Complete frame 1 with partial speculative acceptance (2 accepted -> 3 emitted) while frame 2 is in flight.
+    complete_timed(&mut s, &first, f1, 2, false, gpu_time(MS));
+    assert_eq!(s.submissions.len(), 1);
+    assert_eq!(s.request(p).unwrap().consumed_tokens, 512);
+    assert_eq!(s.request(p).unwrap().pending, 1);
+    assert_eq!(s.request(p).unwrap().scheduled_consumed, 1024);
+    assert_eq!(s.request(d).unwrap().consumed_tokens, d_consumed_0 + 3);
+    assert_eq!(s.request(d).unwrap().generated_tokens, d_gen_0 + 3);
+    assert_eq!(s.request(d).unwrap().pending, 1);
+    assert_eq!(s.request(d).unwrap().scheduled_consumed, d_consumed_0 + 3 + 8);
+    assert_eq!(s.pending_ceiling(s.request(d).unwrap()), 8);
+
+    // Frame 1 completion frees a pipeline slot immediately for frame 3.
+    let third = s.plan().unwrap();
+    assert_eq!(third.kind, GraphKind::Mixed);
+    assert!(!s.plan_requires_feedback(&third));
+    assert_eq!((third.lanes[1].start_position, third.lanes[1].tokens), (1024, 512));
+
+    // Complete frame 2 cleanly.
+    complete_timed(&mut s, &second, f2, 1, false, gpu_time(MS));
+    assert_eq!(s.submissions.len(), 0);
+    assert_eq!(s.request(p).unwrap().consumed_tokens, 1024);
+    assert_eq!(s.request(p).unwrap().pending, 0);
+    assert_eq!(s.request(p).unwrap().scheduled_consumed, 1024);
+    assert_eq!(s.request(d).unwrap().consumed_tokens, d_consumed_0 + 5);
+    assert_eq!(s.request(d).unwrap().generated_tokens, d_gen_0 + 5);
+    assert_eq!(s.request(d).unwrap().pending, 0);
+    assert_eq!(s.request(d).unwrap().scheduled_consumed, d_consumed_0 + 5);
+
+    // Decode-only Mixed (prefill_row == None) also pipelines two-deep.
+    let mut dec_only = mixed_engine(2, false, &[(2, 1, 4096, MS)]);
+    throughput_only(&mut dec_only);
+    let d1 = add(&mut dec_only, 1, 64, 1024);
+    ready(&mut dec_only, &[d1]);
+    let m1 = dec_only.plan().unwrap();
+    assert_eq!(m1.kind, GraphKind::Mixed);
+    assert_eq!(m1.mixed.as_ref().unwrap().prefill_row, None);
+    assert!(!dec_only.plan_requires_feedback(&m1));
+    let mf1 = Fence(dec_only.submitted.0 + 1);
+    dec_only.commit(&m1, mf1).unwrap();
+    let m2 = dec_only.plan().unwrap();
+    assert_eq!(m2.kind, GraphKind::Mixed);
+    assert_eq!(m2.mixed.as_ref().unwrap().prefill_row, None);
+    assert!(!dec_only.plan_requires_feedback(&m2));
+    let mf2 = Fence(mf1.0 + 1);
+    dec_only.commit(&m2, mf2).unwrap();
+    assert!(dec_only.plan().is_none());
+    complete(&mut dec_only, &m1, mf1, 0, false);
+    complete(&mut dec_only, &m2, mf2, 0, false);
+    dec_only.assert_idle().unwrap();
+}
+
+#[test]
+fn mixed_terminal_checkpoint_grammar_and_completion_input_steps_force_feedback() {
+    // 1. Terminal prefill Mixed (end == prompt_tokens) without a checkpoint capture still forces
+    // feedback and drains before committing.
+    let mut term = mixed_engine(2, true, &[(2, 8, 512, MS)]);
+    term.limits.snapshots = 0;
+    term.free_snapshots.clear();
+    let d = add(&mut term, 1, 64, 1024);
+    ready(&mut term, &[d]);
+    let p = add(&mut term, 2, 1000, 128);
+    initialize(&mut term, p);
+    let m1 = term.plan().unwrap();
+    assert_eq!(m1.kind, GraphKind::Mixed);
+    assert_eq!((m1.lanes[1].start_position, m1.lanes[1].tokens), (0, 512));
+    assert!(!term.plan_requires_feedback(&m1));
+    let f1 = Fence(term.submitted.0 + 1);
+    term.commit(&m1, f1).unwrap();
+    // Second chunk [512..1000) reaches prompt_tokens (unaligned, no checkpoint cut), so the
+    // winning Mixed step requires feedback and drains the in-flight frame instead of pipelining.
+    assert!(term.plan().is_none());
+    complete(&mut term, &m1, f1, 0, false);
+    let m2 = term.plan().unwrap();
+    assert_eq!(m2.kind, GraphKind::Mixed);
+    assert_eq!((m2.lanes[1].start_position, m2.lanes[1].tokens), (512, 488));
+    assert!(
+        !m2.checkpoint_plans.iter().any(checkpoints::CapturePlan::requires_feedback),
+        "terminal Mixed guard must hold independently of checkpoint capture"
+    );
+    assert!(term.plan_requires_feedback(&m2));
+    let f2 = Fence(f1.0 + 1);
+    term.commit(&m2, f2).unwrap();
+    assert!(term.plan().is_none());
+    complete(&mut term, &m2, f2, 0, false);
+
+    // 2. Checkpoint-cut Mixed forces feedback and drains.
+    let mut ckpt = mixed_engine(2, true, &[(2, 8, 512, MS)]);
+    ckpt.policy.checkpoint_extra_work_fraction = 1.0;
+    let d = add(&mut ckpt, 1, 64, 1024);
+    ready(&mut ckpt, &[d]);
+    let p = ckpt
+        .admit(RequestSpec {
+            prompt: vec![9; 2048],
+            message_boundaries: vec![512, 2048],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    initialize(&mut ckpt, p);
+    let cut_plan = ckpt.plan().unwrap();
+    assert_eq!(cut_plan.kind, GraphKind::Mixed);
+    assert_eq!(cut_plan.lanes[1].tokens, 512);
+    assert!(
+        cut_plan.checkpoint_plans.iter().any(checkpoints::CapturePlan::requires_feedback),
+        "message boundary cut at 512 must arm checkpoint capture"
+    );
+    assert!(ckpt.plan_requires_feedback(&cut_plan));
+    let cf = Fence(ckpt.submitted.0 + 1);
+    ckpt.commit(&cut_plan, cf).unwrap();
+    assert!(ckpt.plan().is_none());
+    complete(&mut ckpt, &cut_plan, cf, 0, false);
+
+    // 3. Grammar-constrained decode lane in Mixed forces feedback.
+    let mut gram = mixed_engine(2, false, &[(2, 1, 512, MS)]);
+    let dg = gram
+        .admit(RequestSpec {
+            prompt: vec![7; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    ready(&mut gram, &[dg]);
+    let p = add(&mut gram, 2, 4096, 128);
+    initialize(&mut gram, p);
+    let gp = gram.plan().unwrap();
+    assert_eq!(gp.kind, GraphKind::Mixed);
+    assert!(gram.plan_requires_feedback(&gp));
+    let gf = Fence(gram.submitted.0 + 1);
+    gram.commit(&gp, gf).unwrap();
+    assert!(gram.plan().is_none());
+    complete(&mut gram, &gp, gf, 0, false);
+
+    // 4. Grammar-constrained prefill lane in Mixed forces feedback.
+    let mut gram_p = mixed_engine(2, false, &[(2, 1, 512, MS)]);
+    let d = add(&mut gram_p, 1, 64, 1024);
+    ready(&mut gram_p, &[d]);
+    let pg = gram_p
+        .admit(RequestSpec {
+            prompt: vec![8; 4096],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    initialize(&mut gram_p, pg);
+    let gpp = gram_p.plan().unwrap();
+    assert_eq!(gpp.kind, GraphKind::Mixed);
+    assert!(gram_p.plan_requires_feedback(&gpp));
+
+    // 5. Host completion_inputs declared on the Mixed graph geometry forces feedback.
+    let mut ci = mixed_engine(2, true, &[(2, 8, 512, MS)]);
+    ci.capabilities.completion_inputs.push((
+        (GraphKind::Mixed, 2, 0, 8, 0, 512),
+        vec!["token_ids".to_string()],
+    ));
+    let d = add(&mut ci, 1, 64, 1024);
+    ready(&mut ci, &[d]);
+    let p = add(&mut ci, 2, 4096, 128);
+    initialize(&mut ci, p);
+    let cip = ci.plan().unwrap();
+    assert_eq!(cip.kind, GraphKind::Mixed);
+    assert!(ci.plan_requires_feedback(&cip));
+    let cif = Fence(ci.submitted.0 + 1);
+    ci.commit(&cip, cif).unwrap();
+    assert!(ci.plan().is_none());
+    complete(&mut ci, &cip, cif, 0, false);
+
+    // 6. Prompt-logprobs request in a Mixed step forces feedback.
+    let mut lp = mixed_engine(2, false, &[(2, 1, 512, MS)]);
+    let d = add(&mut lp, 1, 64, 1024);
+    ready(&mut lp, &[d]);
+    let p = add(&mut lp, 2, 4096, 128);
+    initialize(&mut lp, p);
+    let plan = lp.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Mixed);
+    assert!(!lp.plan_requires_feedback(&plan));
+    lp.slots[p.slot as usize].request.as_mut().unwrap().prompt_logprobs = true;
+    assert!(lp.plan_requires_feedback(&plan));
+}
+
+#[test]
+fn pipelined_mixed_frames_handle_early_eos_error_and_cancellation() {
+    // Case A: Decode finishes early (EOS) on frame 1 while frame 2 is already in flight.
+    let mut s = mixed_engine(2, true, &[(2, 8, 512, MS)]);
+    let d = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[d]);
+    let p = add(&mut s, 2, 8192, 128);
+    initialize(&mut s, p);
+
+    let m1 = s.plan().unwrap();
+    assert_eq!(m1.kind, GraphKind::Mixed);
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&m1, f1).unwrap();
+    let m2 = s.plan().unwrap();
+    assert_eq!(m2.kind, GraphKind::Mixed);
+    let f2 = Fence(f1.0 + 1);
+    s.commit(&m2, f2).unwrap();
+
+    // Frame 1 completes with D hitting EOS (status = 2).
+    let mut rec1 = completion_records(&s, &m1, f1, 1);
+    rec1[d.slot as usize].status = 2;
+    let gen1 = s.complete(f1, &rec1, gpu_time(MS)).unwrap();
+    assert!(gen1.iter().any(|t| t.request == d && t.finished));
+    assert_eq!(s.request(d).unwrap().pending, 1);
+    assert_eq!(s.request(d).unwrap().phase, RequestPhase::Snapshot);
+    // D's terminal snapshot waits until frame 2 completes.
+    assert!(s.request(d).unwrap().terminal_snapshot.is_none());
+
+    // Frame 2 completes: GPU executes D as a finished no-op (status = 2, emitted = 0).
+    let mut rec2 = completion_records(&s, &m2, f2, 0);
+    let d_req = s.request(d).unwrap();
+    rec2[d.slot as usize] = CompletionRecord {
+        generation: d.generation as i64,
+        submission_sequence: f2.0 as i64,
+        status: 2,
+        consumed_tokens: d_req.consumed_tokens as i64,
+        generated_tokens: d_req.generated_tokens as i64,
+        token_id: -1,
+        error_code: 0,
+        reserved: 0,
+        vector: Some(crate::execution::TokenVector {
+            emitted_count: 0,
+            accepted_drafts: 0,
+            offered_drafts: 0,
+            verification_width: m2.token_capacity as i64,
+            draft_cache_consumed: -1,
+            model_reserved: -1,
+            tokens: vec![-1; 8],
+            ..Default::default()
+        }),
+    };
+    s.complete(f2, &rec2, gpu_time(MS)).unwrap();
+    assert_eq!(s.request(d).unwrap().pending, 0);
+    assert!(s.request(d).unwrap().terminal_snapshot.is_some());
+    assert_eq!(s.request(p).unwrap().consumed_tokens, 1024);
+    assert_eq!(s.request(p).unwrap().pending, 0);
+
+    // Case B: Prefill is cancelled while two Mixed frames are in flight; resources wait for frame 2.
+    let mut c = mixed_engine(2, true, &[(2, 8, 512, MS)]);
+    let d = add(&mut c, 1, 64, 1024);
+    ready(&mut c, &[d]);
+    let p = add(&mut c, 2, 8192, 128);
+    initialize(&mut c, p);
+    let m1 = c.plan().unwrap();
+    let f1 = Fence(c.submitted.0 + 1);
+    c.commit(&m1, f1).unwrap();
+    let m2 = c.plan().unwrap();
+    let f2 = Fence(f1.0 + 1);
+    c.commit(&m2, f2).unwrap();
+
+    let rec1 = completion_records(&c, &m1, f1, 1);
+    let mut rec2 = completion_records(&c, &m2, f2, 1);
+    rec2[d.slot as usize].consumed_tokens = rec1[d.slot as usize].consumed_tokens + 2;
+    rec2[d.slot as usize].generated_tokens = rec1[d.slot as usize].generated_tokens + 2;
+    let free_before = c.free_pages.len();
+    c.cancel(p).unwrap();
+    assert_eq!(c.free_pages.len(), free_before);
+    c.complete(f1, &rec1, gpu_time(MS)).unwrap();
+    // Still referenced by frame 2: slot and pages must not be reclaimed yet.
+    assert_eq!(c.free_pages.len(), free_before);
+    assert_eq!(c.free_slot_count(), 0);
+    c.complete(f2, &rec2, gpu_time(MS)).unwrap();
+    // Frame 2 completed: cancelled prefill slot and pages are now reclaimed while D continues.
+    assert!(c.free_pages.len() > free_before);
+    assert_eq!(c.free_slot_count(), 1);
+    assert_eq!(c.request(d).unwrap().pending, 0);
+    c.assert_idle().unwrap();
+
+    // Case C: Prefill encounters a GPU error (status = 3) on frame 1 while frame 2 is in flight.
+    let mut e = mixed_engine(2, false, &[(2, 1, 512, MS)]);
+    let d = add(&mut e, 1, 64, 1024);
+    ready(&mut e, &[d]);
+    let p = add(&mut e, 2, 8192, 128);
+    initialize(&mut e, p);
+    let m1 = e.plan().unwrap();
+    let f1 = Fence(e.submitted.0 + 1);
+    e.commit(&m1, f1).unwrap();
+    let m2 = e.plan().unwrap();
+    let f2 = Fence(f1.0 + 1);
+    e.commit(&m2, f2).unwrap();
+
+    let mut rec1 = completion_records(&e, &m1, f1, 0);
+    rec1[p.slot as usize].status = 3;
+    rec1[p.slot as usize].error_code = 32;
+    rec1[p.slot as usize].consumed_tokens = 0;
+    e.complete(f1, &rec1, gpu_time(MS)).unwrap();
+    assert_eq!(e.request(p).unwrap().error_code, Some(32));
+    assert_eq!(e.request(p).unwrap().phase, RequestPhase::Finishing);
+    assert_eq!(e.request(p).unwrap().pending, 1);
+
+    let mut rec2 = completion_records(&e, &m2, f2, 0);
+    rec2[p.slot as usize].status = 3;
+    rec2[p.slot as usize].error_code = 32;
+    rec2[p.slot as usize].consumed_tokens = 0;
+    e.complete(f2, &rec2, gpu_time(MS)).unwrap();
+    assert_eq!(e.request(p).unwrap().phase, RequestPhase::Finishing);
+    assert_eq!(e.request(p).unwrap().pending, 0);
+    e.assert_idle().unwrap();
 }

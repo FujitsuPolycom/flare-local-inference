@@ -814,7 +814,7 @@ impl RequestScheduler {
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
             let deferred_after = (request.deferred_prefill
-                || self.is_non_terminal_prefill(kind, step.token_capacity))
+                || self.is_non_terminal_prefill(step.kind, step.token_capacity))
                 && kind != GraphKind::TerminalPrefill;
             let cut = accounting
                 .cuts
