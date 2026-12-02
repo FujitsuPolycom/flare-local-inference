@@ -205,6 +205,7 @@ pub struct PrefixCheckpointCache {
     snapshot_capacity: u32,
     nodes: BTreeMap<CheckpointId, Checkpoint>,
     prefixes: HashMap<PrefixKey, CheckpointId>,
+    buckets: HashMap<[u8; 16], Vec<CheckpointId>>,
     owned_pages: HashSet<PageId>,
     owned_snapshots: HashSet<SnapshotId>,
     retirement: Vec<RetiredResources>,
@@ -241,6 +242,7 @@ impl PrefixCheckpointCache {
             snapshot_capacity,
             nodes: BTreeMap::new(),
             prefixes: HashMap::new(),
+            buckets: HashMap::new(),
             owned_pages: HashSet::new(),
             owned_snapshots: HashSet::new(),
             retirement: Vec::new(),
@@ -276,6 +278,27 @@ impl PrefixCheckpointCache {
             self.unready_checkpoints -= 1;
         }
         self.tail_pages -= node.tail_pages.len();
+    }
+
+    /// Add a checkpoint entering `nodes` to the aligned hash-block bucket index.
+    fn index_bucket(&mut self, node: &Checkpoint) {
+        self.buckets.entry(node.bucket).or_default().push(node.id);
+    }
+
+    /// Remove a checkpoint leaving `nodes` from the aligned hash-block bucket index.
+    fn unindex_bucket(&mut self, node: &Checkpoint) {
+        let Some(ids) = self.buckets.get_mut(&node.bucket) else {
+            debug_assert!(false, "checkpoint missing from bucket index");
+            return;
+        };
+        if let Some(pos) = ids.iter().position(|&candidate| candidate == node.id) {
+            ids.swap_remove(pos);
+        } else {
+            debug_assert!(false, "checkpoint ID missing from bucket index");
+        }
+        if ids.is_empty() {
+            self.buckets.remove(&node.bucket);
+        }
     }
 
     pub fn completed(&self) -> Fence {
@@ -544,21 +567,62 @@ impl PrefixCheckpointCache {
             node.last_use = node.last_use.max(proposal.ready_after);
         }
         self.prefixes.insert(prefix, id);
+        self.index_bucket(&node);
         self.count(&node);
         self.nodes.insert(id, node);
         Ok(PublishResult::Created { id, ready })
     }
 
-    pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
-        self.history_matches(history)?;
-        let selected = self
-            .nodes
+    fn lookup_indexed(&self, history: &PrefixHistory) -> Option<CheckpointId> {
+        let token_count = history.token_count();
+        if token_count == 0 || self.ready_checkpoints == 0 {
+            return None;
+        }
+        for boundary in history.boundaries().iter().rev() {
+            let Some(ids) = self.buckets.get(&boundary.digest) else {
+                continue;
+            };
+            let block_start = boundary.consumed_tokens;
+            let block_end = block_start.saturating_add(HASH_BLOCK_TOKENS as u64);
+            let mut best: Option<(u64, CheckpointId)> = None;
+            for &id in ids {
+                let node = &self.nodes[&id];
+                if !node.ready {
+                    continue;
+                }
+                let consumed = node.prefix.consumed_tokens;
+                if consumed < block_start
+                    || consumed >= block_end
+                    || consumed > token_count
+                    || best.is_some_and(|(best_tokens, _)| consumed <= best_tokens)
+                {
+                    continue;
+                }
+                if history.key_at(consumed) == Some(node.prefix) {
+                    best = Some((consumed, id));
+                }
+            }
+            if let Some((_, id)) = best {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn lookup_linear(&self, history: &PrefixHistory) -> Option<CheckpointId> {
+        self.nodes
             .values()
             .filter(|node| {
                 node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
             .max_by_key(|node| node.prefix.consumed_tokens)
-            .map(|node| node.id);
+            .map(|node| node.id)
+    }
+
+    pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
+        self.history_matches(history)?;
+        let selected = self.lookup_indexed(history);
         match selected {
             None => Ok(Lookup {
                 checkpoint: None,
@@ -632,6 +696,7 @@ impl PrefixCheckpointCache {
         let node_horizon = self.ready_checkpoints.max(1) as u64;
         let node = self.nodes.remove(&id).unwrap();
         self.uncount(&node);
+        self.unindex_bucket(&node);
         if node.ready {
             self.evicted_pages = self
                 .evicted_pages
@@ -662,6 +727,7 @@ impl PrefixCheckpointCache {
         let moved_pages = node.tail_pages.len();
         // The ancestor leaves the counts, while its pages stay cached in its heir.
         self.uncount(&node);
+        self.unindex_bucket(&node);
         self.tail_pages += moved_pages;
         let (heir, child_ready) = {
             let child = self
@@ -945,6 +1011,8 @@ impl PrefixCheckpointCache {
             ),
             "cache counts drifted from the checkpoints they count"
         );
+        #[cfg(test)]
+        self.assert_bucket_index_consistent();
         CacheStats {
             published_checkpoints: self.ready_checkpoints,
             pending_checkpoints: self.unready_checkpoints,
@@ -958,6 +1026,29 @@ impl PrefixCheckpointCache {
             owned_pages: self.owned_pages.len(),
             owned_snapshots: self.owned_snapshots.len(),
         }
+    }
+
+    #[cfg(test)]
+    fn assert_bucket_index_consistent(&self) {
+        let mut indexed = 0usize;
+        for (bucket, ids) in &self.buckets {
+            assert!(!ids.is_empty(), "empty bucket left in bucket index");
+            let mut seen = HashSet::with_capacity(ids.len());
+            for &id in ids {
+                assert!(seen.insert(id), "duplicate checkpoint ID in bucket index");
+                let node = self
+                    .nodes
+                    .get(&id)
+                    .expect("stale checkpoint ID in bucket index");
+                assert_eq!(node.bucket, *bucket, "checkpoint indexed under wrong bucket");
+                indexed += 1;
+            }
+        }
+        assert_eq!(
+            indexed,
+            self.nodes.len(),
+            "bucket index count drifted from live checkpoints"
+        );
     }
 }
 

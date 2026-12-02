@@ -84,6 +84,7 @@ impl Fixture {
                     })
                     .collect(),
                 prefixes: cache.prefixes.clone(),
+                buckets: cache.buckets.clone(),
                 owned_pages: cache.owned_pages.clone(),
                 owned_snapshots: cache.owned_snapshots.clone(),
                 retirement: cache.retirement.clone(),
@@ -415,6 +416,14 @@ impl Fixture {
         }
         assert_eq!(pages, self.cache.owned_pages);
         assert_eq!(snapshots, self.cache.owned_snapshots);
+        self.cache.assert_bucket_index_consistent();
+        for history in &self.histories {
+            assert_eq!(
+                self.cache.lookup(history).unwrap().checkpoint,
+                self.cache.lookup_linear(history),
+                "indexed lookup disagreed with linear scan"
+            );
+        }
     }
 
     fn assert_rejections_transactional(&self) {
@@ -423,6 +432,7 @@ impl Fixture {
         let clock = fixture.cache.clock;
         let next_id = fixture.cache.next_id;
         let prefixes = fixture.cache.prefixes.clone();
+        let buckets = fixture.cache.buckets.clone();
         let pages = fixture.cache.owned_pages.clone();
         let snapshots = fixture.cache.owned_snapshots.clone();
         let retirement = fixture.cache.retirement.clone();
@@ -482,6 +492,7 @@ impl Fixture {
         assert_eq!(fixture.cache.clock, clock);
         assert_eq!(fixture.cache.next_id, next_id);
         assert_eq!(fixture.cache.prefixes, prefixes);
+        assert_eq!(fixture.cache.buckets, buckets);
         assert_eq!(fixture.cache.owned_pages, pages);
         assert_eq!(fixture.cache.owned_snapshots, snapshots);
         assert_eq!(fixture.cache.retirement, retirement);
