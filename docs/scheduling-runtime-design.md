@@ -221,9 +221,12 @@ When active decoders are under-batched relative to the measured decode or
 speculative catalog and queued prefills can enter decode (`max_new_tokens > 1`,
 not `prompt_logprobs`), each queued prefiller's per-token prefill price receives
 an additional coalescing continuation term pricing the multi-step `K -> K + m`
-decode-batch throughput surplus over a bounded per-stream decode horizon
-(`coalescing_horizon_tokens`, default `64.0`, clamped to each prefiller's
-post-prefill output budget and the active decoders' minimum remaining budget),
+decode-batch throughput surplus over a bounded cohort-mean decode horizon
+(`coalescing_horizon_tokens`, default `64.0`, averaged across active decoders
+after clamping each decoder's remaining output budget to the prefiller's
+post-prefill output budget and the configured horizon, with speculative
+per-round expected output similarly clamped per decoder and averaged across the
+cohort),
 amortized uniformly across the prefiller's uncached prompt tokens so total
 credit sums to 1× regardless of chunking and chunk sizing stays smooth under
 active decoder waiting age. The surplus is valued at intrinsic

@@ -528,8 +528,8 @@ impl RequestScheduler {
             return bonus_log;
         }
         let mut decoder_slots = [0usize; REQUEST_LANES];
+        let mut decoder_rems = [0usize; REQUEST_LANES];
         let mut decoder_count = 0usize;
-        let mut peer_budget = usize::MAX;
         let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
         let mut prefiller_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
@@ -549,8 +549,8 @@ impl RequestScheduler {
                         .min(self.limits.max_sequence_tokens.saturating_sub(r.scheduled_consumed as usize));
                     if rem > 0 {
                         decoder_slots[decoder_count] = slot;
+                        decoder_rems[decoder_count] = rem;
                         decoder_count += 1;
-                        peer_budget = peer_budget.min(rem);
                     }
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
@@ -564,7 +564,7 @@ impl RequestScheduler {
                 }
             }
         }
-        if decoder_count == 0 || prefiller_count == 0 || peer_budget == usize::MAX {
+        if decoder_count == 0 || prefiller_count == 0 {
             return bonus_log;
         }
         let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
@@ -596,6 +596,9 @@ impl RequestScheduler {
             }
             sum
         };
+        fn mean_capped(rems: &[usize], cap: f64) -> f64 {
+            rems.iter().map(|&rem| (rem as f64).min(cap)).sum::<f64>() / rems.len() as f64
+        }
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
@@ -624,7 +627,7 @@ impl RequestScheduler {
                         max_per_lane
                     };
                     let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let mean_out = expected_at(eff_width).min(peer_budget as f64).max(1.0);
+                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
                     let ms = shape.nanos as f64 / 1e6;
                     best = best.max(served as f64 * mean_out / ms);
                 }
@@ -633,7 +636,7 @@ impl RequestScheduler {
                         for &width in widths {
                             if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
                                 let served = n_streams.min(batch);
-                                let mean_out = expected_at(width as f64).min(peer_budget as f64).max(1.0);
+                                let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(width as f64));
                                 let ms = ns as f64 / 1e6;
                                 best = best.max(served as f64 * mean_out / ms);
                             }
@@ -664,19 +667,14 @@ impl RequestScheduler {
             return bonus_log;
         }
         for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
-            let horizon = self
-                .policy
-                .coalescing_horizon_tokens
-                .min(post_prefill as f64)
-                .min(peer_budget as f64);
-            if horizon > 0.0 {
-                // Amortize the unlocked coalescing surplus uniformly across the prefiller's
-                // uncached prompt tokens so total credit sums to 1x regardless of chunking
-                // and chunk sizing stays smooth under active decode waiting age.
-                let per_token = (best_surplus_per_horizon * horizon) / initial_prefill as f64;
-                if per_token.is_finite() && per_token > 0.0 {
-                    bonus_log[slot] = per_token.ln();
-                }
+            let ph = self.policy.coalescing_horizon_tokens.min(post_prefill as f64);
+            let horizon = mean_capped(&decoder_rems[..decoder_count], ph);
+            // Amortize the unlocked coalescing surplus uniformly across the prefiller's
+            // uncached prompt tokens so total credit sums to 1x regardless of chunking
+            // and chunk sizing stays smooth under active decode waiting age.
+            let per_token = (best_surplus_per_horizon * horizon) / initial_prefill as f64;
+            if per_token.is_finite() && per_token > 0.0 {
+                bonus_log[slot] = per_token.ln();
             }
         }
         bonus_log

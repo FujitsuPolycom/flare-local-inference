@@ -230,13 +230,9 @@ class UtilityScheduler:
                                 best_surplus_per_horizon, self.value.decode_value * multiplier
                             )
                 if best_surplus_per_horizon > 0:
-                    peer_budget = min(v.output_budget for v in decoders)
                     for view in prefillers:
-                        horizon = min(
-                            self.config.coalescing_horizon_tokens,
-                            float(view.output_budget - 1),
-                            float(peer_budget),
-                        )
+                        ph = min(self.config.coalescing_horizon_tokens, float(view.output_budget - 1))
+                        horizon = sum(min(float(v.output_budget), ph) for v in decoders) / k
                         if horizon > 0:
                             initial_prefill = max(
                                 self._initial_prefill.get(view.name, view.remaining_prefill),

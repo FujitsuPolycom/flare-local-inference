@@ -503,6 +503,96 @@ def test_first_output_waiting_age_scaling_linearity_exclusions_and_burst_bounds(
         assert max(waiter_ttfts) < 15000.0, f"{k_dec}/{batch_cap}/{n_waiters}: max_ttft={max(waiter_ttfts)}"
 
 
+def test_coalescing_horizon_averages_active_decoder_budgets():
+    graphs = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b1", 15.0, decode_capacity=1),
+        Graph("decode-b2", 20.0, decode_capacity=2),
+        Graph("decode-b4", 24.0, decode_capacity=4),
+    )
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    # Mixed cohort: one near-EOS decoder (budget=1) and one long decoder (budget=100).
+    # Cohort-mean horizon is (min(1, 64) + min(100, 64)) / 2 = 32.5.
+    policy.prepare([View("d0", 0, 1, ()), View("d1", 0, 100, ()), View("p0", 512, 128, ())], graphs)
+    actual_mixed = policy._coalesce_token["p0"] * exp(policy.log_scale)
+    expected_mixed = 64.0 * 3.0 * (1.0 - (2.0 / 20.0) / (3.0 / 24.0)) * 32.5 / 512.0
+    assert abs(actual_mixed - expected_mixed) < 1e-9
+
+    # Single-decoder cohort matches exact min(horizon, post_prefill, budget).
+    policy_single = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    policy_single.prepare([View("d0", 0, 10, ()), View("p0", 512, 128, ())], graphs)
+    actual_single = policy_single._coalesce_token["p0"] * exp(policy_single.log_scale)
+    expected_single = 64.0 * 2.0 * (1.0 - (1.0 / 15.0) / (2.0 / 20.0)) * 10.0 / 512.0
+    assert abs(actual_single - expected_single) < 1e-9
+
+
+def test_coalescing_heterogeneous_budget_end_to_end_balanced():
+    graphs = catalog()
+    value = Value(64)
+
+    # Non-speculative cohort: one near-EOS decoder (max_new_tokens=8 < 64) alongside three
+    # long decoders and four queued 4K prefills under balanced policy (age_price=0.1).
+    dec_reqs = [
+        Request("short0", 0, 8, arrival_ms=0.0, acceptance=(0.0,) * 7, max_new_tokens=8),
+        *(Request(f"long{i}", 0, 256, arrival_ms=0.0, acceptance=(0.0,) * 7, max_new_tokens=256) for i in range(3)),
+        *(Request(f"p{i}", 4096, 256, arrival_ms=50.0, acceptance=(0.0,) * 7, max_new_tokens=256) for i in range(4)),
+    ]
+    dec_off = run(
+        dec_reqs,
+        graphs,
+        value,
+        scheduler=UtilityScheduler(value, UtilityConfig(16, 4, 100, 0.1, "service", 0.0)),
+        horizon_ms=30_000,
+    )
+    dec_coal = run(
+        dec_reqs,
+        graphs,
+        value,
+        scheduler=UtilityScheduler(value, UtilityConfig(16, 4, 100, 0.1, "service")),
+        horizon_ms=30_000,
+    )
+    assert dec_coal.summary["unfinished"] == 0
+    dec_off_ttfts = [row["ttft_ms"] for row in dec_off.requests if row["name"].startswith("p")]
+    dec_coal_ttfts = [row["ttft_ms"] for row in dec_coal.requests if row["name"].startswith("p")]
+    assert dec_coal.summary["elapsed_ms"] < dec_off.summary["elapsed_ms"]
+    assert dec_coal.summary["elapsed_ms"] <= 7740.0
+    assert sum(dec_coal_ttfts) / len(dec_coal_ttfts) < sum(dec_off_ttfts) / len(dec_off_ttfts)
+    assert max(dec_coal_ttfts) < max(dec_off_ttfts) and max(dec_coal_ttfts) <= 330.0
+    assert dec_coal.summary["max_output_gap_ms"] < dec_off.summary["max_output_gap_ms"]
+    assert dec_coal.summary["max_output_gap_ms"] <= 190.0
+
+    # Speculative cohort: one short decoder (max_new_tokens=32 < 64) alongside three long
+    # decoders and five queued 4K prefills under balanced policy (age_price=0.1).
+    spec_reqs = [
+        Request("short0", 0, 32, arrival_ms=0.0, acceptance=(1.0,) * 7, max_new_tokens=32),
+        *(Request(f"long{i}", 0, 256, arrival_ms=0.0, acceptance=(1.0,) * 7, max_new_tokens=256) for i in range(3)),
+        *(Request(f"p{i}", 4096, 256, arrival_ms=50.0, acceptance=(1.0,) * 7, max_new_tokens=256) for i in range(5)),
+    ]
+    spec_off = run(
+        spec_reqs,
+        graphs,
+        value,
+        scheduler=UtilityScheduler(value, UtilityConfig(16, 4, 100, 0.1, "service", 0.0)),
+        horizon_ms=30_000,
+    )
+    spec_coal = run(
+        spec_reqs,
+        graphs,
+        value,
+        scheduler=UtilityScheduler(value, UtilityConfig(16, 4, 100, 0.1, "service")),
+        horizon_ms=30_000,
+    )
+    assert spec_coal.summary["unfinished"] == 0
+    spec_off_ttfts = [row["ttft_ms"] for row in spec_off.requests if row["name"].startswith("p")]
+    spec_coal_ttfts = [row["ttft_ms"] for row in spec_coal.requests if row["name"].startswith("p")]
+    assert spec_coal.summary["elapsed_ms"] < spec_off.summary["elapsed_ms"]
+    assert spec_coal.summary["elapsed_ms"] <= 1885.0
+    assert sum(spec_coal_ttfts) / len(spec_coal_ttfts) < sum(spec_off_ttfts) / len(spec_off_ttfts)
+    assert max(spec_coal_ttfts) < max(spec_off_ttfts) and max(spec_coal_ttfts) <= 440.0
+    assert spec_coal.summary["max_output_gap_ms"] <= spec_off.summary["max_output_gap_ms"]
+    assert spec_coal.summary["max_output_gap_ms"] <= 220.0
+
+
 def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget():
     graphs = (
         Graph("prefill-512", 10.0, prefill_capacity=512),
