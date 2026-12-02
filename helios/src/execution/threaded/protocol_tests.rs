@@ -557,3 +557,42 @@ fn completion_deadline_error_reports_graph_and_rank_progress() {
         format_completion_deadline_error(&unknown, &manifest, Duration::from_secs(120), 1);
     assert!(message.contains("graph=<unknown> (index=99)"));
 }
+
+#[test]
+fn mixed_frames_pipeline_without_barrier_and_serialize_with_barrier() {
+    let mut manifest = manifest();
+    manifest.graphs[0].kind = GraphKind::Mixed;
+    manifest.graphs[1].kind = GraphKind::Mixed;
+
+    // Committed non-terminal Mixed frame allows a second non-barrier frame, rejects a barrier.
+    let mut pending = VecDeque::new();
+    let mut first = frame(1, 0, false);
+    first.ready = vec![true, true];
+    first.committed = true;
+    pending.push_back(first);
+    assert!(can_submit_pending(&pending, false, &manifest));
+    assert!(!can_submit_pending(&pending, true, &manifest));
+
+    // A second committed non-terminal Mixed frame fills the 2-frame window.
+    let mut second = frame(2, 1, false);
+    second.ready = vec![true, true];
+    second.committed = true;
+    pending.push_back(second);
+    assert!(!can_submit_pending(&pending, false, &manifest));
+
+    // Completing and popping frame 1 reopens the second slot.
+    record_local_completion(&mut pending, completion(1, 0)).unwrap();
+    record_peer_completion(&mut pending, 0, completion(1, 0)).unwrap();
+    record_peer_completion(&mut pending, 1, completion(1, 0)).unwrap();
+    assert_eq!(pop_completed_front(&mut pending).unwrap().fence, Fence(1));
+    assert!(can_submit_pending(&pending, false, &manifest));
+
+    // A Mixed frame carrying a feedback barrier (grammar=true) serializes subsequent work.
+    pending.clear();
+    let mut barrier = frame(3, 0, true);
+    barrier.ready = vec![true, true];
+    barrier.committed = true;
+    pending.push_back(barrier);
+    assert!(!can_submit_pending(&pending, false, &manifest));
+    assert!(!can_submit_pending(&pending, true, &manifest));
+}

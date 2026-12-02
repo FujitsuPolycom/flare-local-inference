@@ -87,7 +87,10 @@ impl GraphKind {
     }
 
     pub fn pipelines(self) -> bool {
-        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+        matches!(
+            self,
+            Self::Decode | Self::Speculative | Self::Prefill | Self::Mixed
+        )
     }
 
     pub fn samples(self) -> bool {
