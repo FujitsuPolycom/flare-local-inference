@@ -304,8 +304,12 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         let mut failed = 0;
         let mut stats = before;
         let mut stopped = "done";
-        // The index keeps copying, hashing and export-pinned records until retirement.
-        while stats.memory_records != 0 || stats.outbound_in_flight != 0 || self.cascade.in_progress() != 0 {
+        // Drain only records that still require pool handover; already-persisted
+        // clean L1 copies stay resident without stalling shutdown drain.
+        while self.inner.pending_pool_drain() != 0
+            || stats.outbound_in_flight != 0
+            || self.cascade.in_progress() != 0
+        {
             if started.elapsed() >= timeout {
                 stopped = "deadline";
                 break;
@@ -344,7 +348,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             }
         }
         self.collect_cascade_puts = false;
-        let left = self.inner.begin_pool_drain().map_or(0, |(left, _)| left);
+        let left = self.inner.pending_pool_drain();
         skipped += stats.expired[0] - before.expired[0] + stats.dropped[0] - before.dropped[0];
         failed += stats.store_failed - before.store_failed;
         eprintln!(
@@ -409,7 +413,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         true
     }
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
-        self.inner.lookup(history, resident, before)
+        self.lookup_for(None, history, resident, before)
     }
 
     fn lookup_for(
@@ -420,7 +424,13 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         before: u64,
     ) -> Option<HostHit> {
         let local = self.inner.lookup(history, resident, before);
-        let Some(LookupState::Ready(answer)) = ticket.map(LookupTicket::state) else {
+        let Some(ticket) = ticket else {
+            return local;
+        };
+        if ticket.resident() > resident {
+            return local;
+        }
+        let LookupState::Ready(answer) = ticket.state() else {
             return local;
         };
         let now = Instant::now();
@@ -432,7 +442,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             .collect();
         let mut candidates: Vec<_> = pool.iter().map(|c| c.plan.clone()).collect();
         candidates.extend(local.as_ref().and_then(|hit| self.local_candidate(hit)));
-        let plan = plan::plan(
+        let Some(plan) = plan::plan(
             &Request {
                 history,
                 identity: &self.identity,
@@ -441,7 +451,9 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 before,
             },
             &candidates,
-        )?;
+        ) else {
+            return None;
+        };
         if plan.part.source == LOCAL {
             return local;
         }
@@ -464,7 +476,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             resident_tokens: resident,
             pages: plan.pages(),
             bytes,
-            tier: Tier::Dram,
+            tier: candidate.tier,
+            pooled: true,
             estimated_seconds,
             chain: Match {
                 key: plan.endpoint(),
@@ -489,15 +502,19 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         Some(hit)
     }
 
-    fn begin_lookup(&mut self, history: &dyn History) -> Option<LookupTicket> {
-        Some(self.pool.begin_lookup(history, 0))
+    fn begin_lookup(&mut self, history: &dyn History, resident: u64) -> Option<LookupTicket> {
+        Some(self.pool.begin_lookup(history, resident))
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if self.restores.contains_key(&hit.key) {
             return Err(Error::new("a restore for this prefix key is already in flight"));
         }
-        let Some(planned) = self.plans.remove(&(hit.key, hit.resident_tokens)) else {
+        let Some(planned) = hit
+            .pooled
+            .then(|| self.plans.remove(&(hit.key, hit.resident_tokens)))
+            .flatten()
+        else {
             return self.fetch_local(hit, ticket);
         };
         self.plans.retain(|(key, _), _| *key != hit.key);
@@ -644,6 +661,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         for (index, count) in self.cascade.dropped.iter().enumerate() {
             stats.dropped[6 + index] += count;
         }
+        stats.pool_inbound_rates = Some(self.rates.rates());
         stats
     }
 

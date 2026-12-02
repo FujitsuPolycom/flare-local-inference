@@ -210,6 +210,8 @@ struct Incoming {
     pool_lookup: Option<flare_selene::pool::LookupTicket>,
     /// Start of the pending ticket's admission grace period; reset on replacement.
     pool_lookup_started: Option<std::time::Instant>,
+    /// Bounds stale-ticket refreshes after GPU prefix eviction to one per admission episode.
+    pool_lookup_reissued: bool,
     /// Replaced on readmission and counted once when this request ends.
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
@@ -230,18 +232,108 @@ struct RestoreWait {
 }
 
 impl RestoreWait {
-    fn defer(&mut self, gained: u64, transfer_seconds: f64, prefill_rate: f64) -> bool {
+    fn defer(&mut self, transfer_seconds: f64, prefill_saved_seconds: f64) -> bool {
         let now = std::time::Instant::now();
         let started = *self.started.get_or_insert(now);
         let waited = now.duration_since(started).as_secs_f64();
-        let budget = 0.5 * gained as f64 / prefill_rate.max(1.0) - transfer_seconds;
+        let budget = 0.5 * prefill_saved_seconds - transfer_seconds;
         self.retry_at = None;
-        if flare_selene::worth_transfer(gained, transfer_seconds + waited, prefill_rate)
+        if flare_selene::worth_restore(transfer_seconds + waited, prefill_saved_seconds)
             && let Ok(remaining) = std::time::Duration::try_from_secs_f64(budget - waited)
         {
             self.retry_at = now.checked_add(remaining);
         }
         self.retry_at.is_some()
+    }
+}
+
+/// Source class for row-only host restores so slow remote or NVMe claims cannot
+/// raise the admission floor for fast local DRAM hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RowRestoreSource {
+    pooled: bool,
+    tier: flare_selene::Tier,
+}
+
+fn row_restore_source(hit: &flare_selene::HostHit) -> RowRestoreSource {
+    RowRestoreSource {
+        pooled: hit.pooled,
+        tier: hit.tier,
+    }
+}
+
+#[derive(Default)]
+struct RowRestoreBucket {
+    in_flight: usize,
+    samples: [f64; 3],
+    count: usize,
+    next: usize,
+    last_median: Option<(f64, std::time::Instant)>,
+}
+
+/// Observed end-to-end setup and transfer latency for row-only host restores
+/// (`pages == 0`), tracked per source tier and separately from bulk page transfer
+/// bandwidth so tiny row-only fetches neither distort bulk bandwidth medians nor
+/// let slow remote/NVMe claims raise the admission floor for fast local DRAM hits.
+#[derive(Default)]
+struct RowRestoreLatency {
+    in_flight: HashMap<crate::cache::PrefixKey, (RowRestoreSource, std::time::Instant)>,
+    buckets: HashMap<RowRestoreSource, RowRestoreBucket>,
+}
+
+impl RowRestoreLatency {
+    const RECOVERY_SECONDS: f64 = 10.0;
+
+    fn start(&mut self, key: crate::cache::PrefixKey, source: RowRestoreSource) {
+        let now = std::time::Instant::now();
+        if let Some((previous, _)) = self.in_flight.insert(key, (source, now))
+            && let Some(bucket) = self.buckets.get_mut(&previous)
+        {
+            bucket.in_flight = bucket.in_flight.saturating_sub(1);
+        }
+        let bucket = self.buckets.entry(source).or_default();
+        bucket.in_flight += 1;
+    }
+
+    fn finish(&mut self, key: &crate::cache::PrefixKey, ok: bool) {
+        let Some((source, started)) = self.in_flight.remove(key) else {
+            return;
+        };
+        if let Some(bucket) = self.buckets.get_mut(&source) {
+            bucket.in_flight = bucket.in_flight.saturating_sub(1);
+        }
+        if !ok {
+            return;
+        }
+        self.observe(source, started.elapsed().as_secs_f64());
+    }
+
+    fn observe(&mut self, source: RowRestoreSource, seconds: f64) {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let bucket = self.buckets.entry(source).or_default();
+        bucket.samples[bucket.next] = seconds;
+        bucket.next = (bucket.next + 1) % bucket.samples.len();
+        bucket.count = (bucket.count + 1).min(bucket.samples.len());
+        let mut ordered = bucket.samples;
+        ordered[..bucket.count].sort_by(f64::total_cmp);
+        // Lower median on even sample counts (symmetric with Rate's upper median for
+        // throughput) so a single slow spike clears on the first fast recovery probe.
+        bucket.last_median = Some((ordered[(bucket.count - 1) / 2], std::time::Instant::now()));
+    }
+
+    fn estimate_seconds(&self, source: RowRestoreSource) -> f64 {
+        let Some(bucket) = self.buckets.get(&source) else {
+            return 0.0;
+        };
+        let Some((median, last)) = bucket.last_median else {
+            return 0.0;
+        };
+        if bucket.in_flight > 0 {
+            return median;
+        }
+        median * 0.5f64.powf(last.elapsed().as_secs_f64() / Self::RECOVERY_SECONDS)
     }
 }
 impl Drop for Incoming {
@@ -287,6 +379,13 @@ impl Incoming {
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
         }
+    }
+
+    fn clear_pool_lookup(&mut self) {
+        self.pool_lookup = None;
+        self.pool_lookup_started = None;
+        self.pool_lookup_reissued = false;
+        self.pool_plan = None;
     }
 
     fn poll_pool_lookup(&mut self) {
@@ -987,6 +1086,7 @@ impl ModelRuntime {
                 blocked: None,
                 pool_lookup: None,
                 pool_lookup_started: None,
+                pool_lookup_reissued: false,
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
@@ -1155,13 +1255,14 @@ struct Worker<'a> {
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
     exports: HashMap<flare_selene::ExportId, crate::cache::CheckpointId>,
-    /// Prefill tokens per second measured from completed prefill frames, which
-    /// the host-store fetch policy compares with transfer time.
+    /// Cold fallback prefill tokens per second used only when the scheduler's
+    /// prepared prefill graph timings are not yet measured.
     prefill_rate: f64,
+    /// Separate latency tracker for row-only host restores (`pages == 0`).
+    row_restore_latency: RowRestoreLatency,
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
-    prefill_started: VecDeque<(crate::cache::Fence, std::time::Instant, u64)>,
 }
 
 impl<'a> Worker<'a> {
@@ -1194,7 +1295,7 @@ impl<'a> Worker<'a> {
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
-            prefill_started: VecDeque::new(),
+            row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
@@ -1507,14 +1608,18 @@ impl<'a> Worker<'a> {
                 incoming.reject_admission("logprobs are not available in this model core".into());
                 continue;
             }
-            if let Some(store) = self.store.as_mut().filter(|store| store.pooled()) {
+            let plan_refreshed = if let Some(store) =
+                self.store.as_mut().filter(|store| store.pooled())
+            {
                 begin_pool_lookup(
                     &mut self.scheduler,
                     store.as_mut(),
                     &self.config.contract.core_parameters,
                     &mut incoming,
-                );
-            }
+                )
+            } else {
+                false
+            };
             if incoming.awaits_pool(std::time::Instant::now()) {
                 match parked {
                     Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -1536,13 +1641,19 @@ impl<'a> Worker<'a> {
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
-                    incoming.pool_lookup.as_ref(),
-                    spec,
-                    &self.config.contract.core_parameters,
-                    &incoming.prompt.core_parameters,
-                    incoming.pool_plan.as_ref(),
-                    checkpoint_accounting,
+                    HostAdmissionProbe {
+                        spec,
+                        prefill_spans: &incoming.prompt.data.spans,
+                        conditioned_images: &incoming.prompt.conditioned_inputs,
+                        core_parameter_defs: &self.config.contract.core_parameters,
+                        core_parameters: &incoming.prompt.core_parameters,
+                        pool_lookup: incoming.pool_lookup.as_ref(),
+                        queued_plan: incoming.pool_plan.as_ref(),
+                        plan_refreshed,
+                        accounting: checkpoint_accounting,
+                    },
                     self.prefill_rate,
+                    &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
                 )
@@ -1608,14 +1719,7 @@ impl<'a> Worker<'a> {
                 .filter(|input| input.token_span.end > consumed)
                 .cloned()
                 .collect();
-            let inputs = selected_images
-                .iter()
-                .map(|image| crate::scheduler::ConditionedInput {
-                    token_span: image.token_span.clone(),
-                    feature_range: image.feature_range.clone(),
-                    patches: image.geometry.patches,
-                })
-                .collect::<Vec<_>>();
+            let inputs = conditioned_inputs_from_images(&selected_images);
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
@@ -1684,8 +1788,7 @@ impl<'a> Worker<'a> {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
             if !pending_pool_answer {
-                incoming.pool_lookup = None;
-                incoming.pool_plan = None;
+                incoming.clear_pool_lookup();
             }
             incoming.restore_wait = RestoreWait::default();
             incoming.notify_admission(Ok(()));
@@ -1835,7 +1938,7 @@ impl<'a> Worker<'a> {
                 verification_drafts, verification_rounds);
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
-            self.observe_prefill_rate(completion.fence, prefill);
+            self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
         self.metrics.scheduler_trace.completed(
             super::observation::monotonic_ns(),
@@ -2569,9 +2672,7 @@ impl<'a> Worker<'a> {
         }
         incoming.readmitted = true;
         incoming.blocked = None;
-        incoming.pool_lookup = None;
-        incoming.pool_lookup_started = None;
-        incoming.pool_plan = None;
+        incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
@@ -2747,27 +2848,6 @@ impl<'a> Worker<'a> {
         {
             return Err("executor refused a reserved scheduler submission".into());
         }
-        if step
-            .lanes
-            .iter()
-            .enumerate()
-            .any(|(row, _)| step.lane_kind(row).is_prefill())
-            && self.store.is_some()
-        {
-            if self.prefill_started.len() >= 8 {
-                self.prefill_started.pop_front();
-            }
-            self.prefill_started.push_back((
-                fence,
-                std::time::Instant::now(),
-                step.lanes
-                    .iter()
-                    .enumerate()
-                    .filter(|(row, _)| step.lane_kind(*row).is_prefill())
-                    .map(|(_, lane)| lane.tokens as u64)
-                    .sum(),
-            ));
-        }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
             .scheduler_trace
@@ -2813,6 +2893,7 @@ impl<'a> Worker<'a> {
                     }
                 }
                 StoreEvent::Fetched { key, result } => {
+                    self.row_restore_latency.finish(&key, result.is_ok());
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -2993,8 +3074,7 @@ impl<'a> Worker<'a> {
                 && active.incoming.prompt.conditioned_inputs.is_empty();
             let state = ticket.state();
             if !eligible || matches!(state, LookupState::None) {
-                active.incoming.pool_lookup = None;
-                active.incoming.pool_plan = None;
+                active.incoming.clear_pool_lookup();
                 continue;
             }
             let LookupState::Ready(answer) = state else {
@@ -3005,8 +3085,7 @@ impl<'a> Worker<'a> {
                 .iter()
                 .any(|candidate| candidate.plan.key.consumed_tokens > live.reused_prompt_tokens())
             {
-                active.incoming.pool_lookup = None;
-                active.incoming.pool_plan = None;
+                active.incoming.clear_pool_lookup();
                 continue;
             }
             // Initialization or restoration may still own the slot.
@@ -3035,8 +3114,7 @@ impl<'a> Worker<'a> {
         let mut incoming = active.incoming;
         incoming.host_lookup = host_lookup;
         if !host_lookup {
-            incoming.pool_lookup = None;
-            incoming.pool_plan = None;
+            incoming.clear_pool_lookup();
         }
         incoming.readmitted = true;
         self.parked.push_front((
@@ -3053,16 +3131,26 @@ impl<'a> Worker<'a> {
         ));
     }
 
-    fn observe_prefill_rate(&mut self, fence: crate::cache::Fence, tokens: u64) {
-        let Some(position) = self
-            .prefill_started
-            .iter()
-            .position(|(started, _, _)| *started == fence)
+    fn observe_prefill_rate(
+        &mut self,
+        step: &ScheduledStep,
+        tokens: u64,
+        timing: crate::execution::ExecutionTiming,
+    ) {
+        let capacity = step.token_capacity as u64;
+        if !step.kind.is_prefill()
+            || step.lanes.len() != 1
+            || capacity == 0
+            || (step.lanes[0].tokens as u64).saturating_mul(2) < capacity
+        {
+            return;
+        }
+        let Some(duration_ns) = crate::scheduler::observed_duration_ns(timing)
+            .or((timing.wall_ns > 0).then_some(timing.wall_ns))
         else {
             return;
         };
-        let (_, instant, _) = self.prefill_started.remove(position).unwrap();
-        let seconds = instant.elapsed().as_secs_f64();
+        let seconds = duration_ns as f64 * 1e-9;
         if tokens > 0 && seconds > 0.0 {
             self.prefill_rate = 0.8 * self.prefill_rate + 0.2 * (tokens as f64 / seconds);
         }
@@ -3150,40 +3238,91 @@ fn serve_export(
     Ok(())
 }
 
+fn issue_pool_lookup(incoming: &mut Incoming, store: &mut dyn flare_selene::HostStore) {
+    // Drop any previous ticket before requesting a replacement so a full lookup
+    // registry releases its slot before admitting the replacement lookup.
+    drop(incoming.pool_lookup.take());
+    let plan = incoming.pool_plan.as_ref().unwrap();
+    incoming.pool_lookup = store.begin_lookup(plan.history(), plan.resident_tokens());
+    incoming.pool_lookup_started = incoming.pool_lookup.as_ref().and_then(|ticket| {
+        matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
+            .then(std::time::Instant::now)
+    });
+}
+
 fn begin_pool_lookup(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
     core_parameter_defs: &[crate::model::contract::CoreParameter],
     incoming: &mut Incoming,
-) {
+) -> bool {
     if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
-        return;
+        return false;
     }
     let retry = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
         matches!(ticket.state(), flare_selene::pool::LookupState::None)
     });
     if incoming.pool_plan.is_some() && !retry {
-        return;
+        let Some(ticket_resident) = incoming
+            .pool_lookup
+            .as_ref()
+            .map(flare_selene::pool::LookupTicket::resident)
+        else {
+            // Arrived as a full GPU hit (or dropped a twice-shrunk ticket): refresh the
+            // queued plan and issue a pool lookup if the GPU prefix was evicted while
+            // waiting, unless a replacement lookup was already spent.
+            if incoming.pool_lookup_reissued {
+                return false;
+            }
+            let needs_lookup = {
+                let plan = incoming.pool_plan.as_mut().unwrap();
+                if scheduler.refresh_admission_plan_in_place(plan).is_err() {
+                    return false;
+                }
+                plan.resident_tokens() < plan.history().token_count()
+            };
+            if needs_lookup {
+                issue_pool_lookup(incoming, store);
+            }
+            return true;
+        };
+        if ticket_resident == 0 {
+            return false;
+        }
+        let plan = incoming.pool_plan.as_mut().unwrap();
+        if scheduler.refresh_admission_plan_in_place(plan).is_err() {
+            return false;
+        }
+        if ticket_resident > plan.resident_tokens() {
+            if !incoming.pool_lookup_reissued {
+                incoming.pool_lookup_reissued = true;
+                issue_pool_lookup(incoming, store);
+            } else {
+                drop(incoming.pool_lookup.take());
+                incoming.pool_lookup_started = None;
+            }
+        }
+        return true;
     }
-    let plan = match incoming.pool_plan.as_ref() {
-        Some(plan) => scheduler.refresh_admission_plan(plan),
-        None => scheduler.plan_admission_with_core_parameters(
+    if let Some(plan) = incoming.pool_plan.as_mut() {
+        if scheduler.refresh_admission_plan_in_place(plan).is_err() {
+            return false;
+        }
+    } else {
+        let Ok(plan) = scheduler.plan_admission_with_core_parameters(
             &incoming.spec(),
             core_parameter_defs,
             &incoming.prompt.core_parameters,
-        ),
-    };
-    let Ok(plan) = plan else {
-        return;
-    };
-    if plan.resident_tokens() < incoming.prompt.tokens.len() as u64 {
-        incoming.pool_lookup = store.begin_lookup(plan.history());
-        incoming.pool_lookup_started = incoming.pool_lookup.as_ref().and_then(|ticket| {
-            matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
-                .then(std::time::Instant::now)
-        });
+        ) else {
+            return false;
+        };
+        incoming.pool_plan = Some(plan);
     }
-    incoming.pool_plan = Some(plan);
+    if incoming.pool_plan.as_ref().unwrap().resident_tokens() < incoming.prompt.tokens.len() as u64
+    {
+        issue_pool_lookup(incoming, store);
+    }
+    true
 }
 
 fn admit_with_checkpoint_accounting(
@@ -3201,24 +3340,83 @@ fn admit_with_checkpoint_accounting(
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
+/// Estimated GPU prefill seconds saved by starting at `candidate_tokens` instead of
+/// `resident_tokens`. Uses the scheduler's read-only graph-timing model when measured,
+/// falling back to `gained / fallback_prefill_rate` only while prefill costs are cold.
+fn estimated_prefill_saved_seconds(
+    scheduler: &RequestScheduler,
+    spec: &RequestSpec,
+    prefill_spans: &[std::ops::Range<usize>],
+    conditioned_inputs: &[crate::scheduler::ConditionedInput],
+    resident_tokens: u64,
+    candidate_tokens: u64,
+    fallback_prefill_rate: f64,
+) -> f64 {
+    if let Some(saved_ns) = scheduler.estimate_prefill_delta_ns(
+        spec.prompt.len(),
+        resident_tokens as usize,
+        candidate_tokens as usize,
+        spec.prompt_logprobs,
+        prefill_spans,
+        conditioned_inputs,
+    ) {
+        return saved_ns as f64 * 1e-9;
+    }
+    let gained = candidate_tokens.saturating_sub(resident_tokens);
+    gained as f64 / fallback_prefill_rate.max(1.0)
+}
+
+fn conditioned_inputs_from_images(
+    images: &[crate::frontend::images::PreparedImageInput],
+) -> Vec<crate::scheduler::ConditionedInput> {
+    images
+        .iter()
+        .map(crate::frontend::images::PreparedImageInput::conditioned_input)
+        .collect()
+}
+
+struct HostAdmissionProbe<'a> {
+    spec: RequestSpec,
+    prefill_spans: &'a [std::ops::Range<usize>],
+    conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
+    core_parameter_defs: &'a [crate::model::contract::CoreParameter],
+    core_parameters: &'a crate::model::CoreParameters,
+    pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
+    queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
+    plan_refreshed: bool,
+    accounting: Option<crate::scheduler::CheckpointAccounting>,
+}
+
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
-    pool_lookup: Option<&flare_selene::pool::LookupTicket>,
-    spec: RequestSpec,
-    core_parameter_defs: &[crate::model::contract::CoreParameter],
-    core_parameters: &crate::model::CoreParameters,
-    queued_plan: Option<&crate::scheduler::AdmissionPlan>,
-    accounting: Option<crate::scheduler::CheckpointAccounting>,
+    probe: HostAdmissionProbe<'_>,
     prefill_rate: f64,
+    row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
 ) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
-    let plan = match queued_plan {
-        Some(plan) => scheduler.refresh_admission_plan(plan)?,
-        None => scheduler.plan_admission_with_core_parameters(
+    let HostAdmissionProbe {
+        spec,
+        prefill_spans,
+        conditioned_images,
+        core_parameter_defs,
+        core_parameters,
+        pool_lookup,
+        queued_plan,
+        plan_refreshed,
+        accounting,
+    } = probe;
+    let plan = match (queued_plan, plan_refreshed) {
+        (Some(plan), true) => plan.clone(),
+        (Some(plan), false) => {
+            let mut plan = plan.clone();
+            scheduler.refresh_admission_plan_in_place(&mut plan)?;
+            plan
+        }
+        (None, _) => scheduler.plan_admission_with_core_parameters(
             &spec,
             core_parameter_defs,
             core_parameters,
@@ -3232,22 +3430,71 @@ fn admit_with_host_store(
         if plan.resident_tokens() == plan.history().token_count() {
             return Ok((scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?.handle, None));
         }
+        let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
         let mut before = u64::MAX;
-        let hit = loop {
+        let selected = loop {
             let Some(hit) =
                 store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
             else {
                 break None;
             };
-            metrics.host_lookup_cost(&hit, prefill_rate);
-            if flare_selene::worth_fetching(&hit, prefill_rate) {
-                break Some(hit);
+            let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
+            let prefill_saved_seconds = estimated_prefill_saved_seconds(
+                scheduler,
+                &spec,
+                prefill_spans,
+                &conditioned_inputs,
+                plan.resident_tokens(),
+                hit.consumed_tokens,
+                prefill_rate,
+            );
+            let source = row_restore_source(&hit);
+            let transfer_seconds = if hit.pages == 0 {
+                hit.estimated_seconds
+                    .max(row_restore_latency.estimate_seconds(source))
+            } else {
+                hit.estimated_seconds
+            };
+            metrics.host_lookup_cost(missing_tokens, transfer_seconds, prefill_saved_seconds);
+            if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
+                break Some((hit, source, transfer_seconds, prefill_saved_seconds));
+            }
+            // A slow pooled row-only source can be ranked ahead of an affordable local copy
+            // at the same endpoint. Check the local store before shrinking `before` past it.
+            if hit.pooled
+                && hit.pages == 0
+                && let Some(local_hit) =
+                    store.lookup(plan.history(), plan.resident_tokens(), before)
+                && !local_hit.pooled
+                && local_hit.consumed_tokens == hit.consumed_tokens
+            {
+                let local_source = row_restore_source(&local_hit);
+                let local_transfer_seconds = if local_hit.pages == 0 {
+                    local_hit
+                        .estimated_seconds
+                        .max(row_restore_latency.estimate_seconds(local_source))
+                } else {
+                    local_hit.estimated_seconds
+                };
+                metrics.host_lookup_cost(
+                    missing_tokens,
+                    local_transfer_seconds,
+                    prefill_saved_seconds,
+                );
+                if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
+                    break Some((
+                        local_hit,
+                        local_source,
+                        local_transfer_seconds,
+                        prefill_saved_seconds,
+                    ));
+                }
             }
             outcome = LookupOutcome::CostRejected;
             before = hit.consumed_tokens;
         };
-        let Some(hit) = hit else {
+        let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
             let handle = scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?.handle;
             // Lookups count once per admitted request, not per attempt of a waiting one.
             scheduler.record_host_lookup();
@@ -3258,14 +3505,13 @@ fn admit_with_host_store(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
-        let gained = hit.consumed_tokens - plan.resident_tokens();
         let admitted = match scheduler.admit_planned_with_checkpoint_accounting(spec.clone(), plan, Some(inbound), accounting.clone()) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
                 // Resource holders may release snapshot backing without another admission.
-                // Bound that wait by the restore's estimated advantage over prefill.
+                // Bound that wait by the same restore advantage used for fetch gating.
                 if scheduler.resources_in_flight()
-                    && restore_wait.defer(gained, hit.estimated_seconds, prefill_rate)
+                    && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
                 {
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
@@ -3287,8 +3533,15 @@ fn admit_with_host_store(
             return Ok((admitted.handle, Some(LookupOutcome::Admitted)));
         };
         let key = ticket.key;
+        let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        if row_only {
+            row_restore_latency.start(key, source);
+        }
         if store.fetch(hit, ticket).is_err() {
+            if row_only {
+                row_restore_latency.finish(&key, false);
+            }
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
@@ -3682,6 +3935,7 @@ mod tests {
             blocked: None,
             pool_lookup: None,
             pool_lookup_started: None,
+            pool_lookup_reissued: false,
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),

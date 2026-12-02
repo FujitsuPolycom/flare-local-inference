@@ -320,7 +320,21 @@ struct Inbound {
     nodes: Vec<PrefixKey>,
     /// Tokens the restore saves over recomputation.
     tokens: u64,
+    /// KV pages transferred by this restore (`0` for a row-only restore).
+    pages: usize,
     pending: Pending,
+}
+
+/// Shape and role acknowledged by the pool manager when a DRAM record completed
+/// handover. Proves only that the local copy is safe to discard locally without
+/// another pool put while its local state stays within this acknowledged shape
+/// and role; it does not guarantee the manager still retains the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoolHandover {
+    capture_role: crate::CaptureRole,
+    row: bool,
+    forked: bool,
+    descendant_row: bool,
 }
 
 /// The store's bookkeeping: the index, the pool, the per-record transfer
@@ -335,6 +349,10 @@ struct Core {
     identity: [u8; 32],
     /// Every node is a root; the composite's disk index owns the tree.
     flat: bool,
+    /// Pool-only capture buffer: drop moved records immediately after handover.
+    pass_through: bool,
+    /// Shutdown drain is active: push all unpersisted records without re-offering clean copies.
+    draining: bool,
     pack_shares: bool,
     codec_enabled: bool,
     async_host_codec: bool,
@@ -352,7 +370,7 @@ struct Core {
     spill: bool,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
-    /// Slot counts of records held until their moves end.
+    /// Records held until their moves end, with their slot counts.
     held: HashMap<PrefixKey, usize>,
     /// Records whose moves ended and that leave once nothing reads them.
     finishing: Vec<PrefixKey>,
@@ -360,6 +378,9 @@ struct Core {
     thinning: HashSet<PrefixKey>,
     /// Checksum-backed holdings announced to the pool.
     announced: std::collections::HashSet<PrefixKey>,
+    /// Announced records whose current local shape and role were acknowledged by
+    /// the pool manager and are retained as cheaply-evictable clean L1 copies.
+    persisted_in_pool: HashMap<PrefixKey, PoolHandover>,
 }
 
 /// Where a standalone store puts a publication, from its offered ancestors.
@@ -373,8 +394,8 @@ enum ParentChoice<'a> {
     Root,
 }
 
-fn evictable(node: &Node<MemoryRecord>, spill: bool, announced: bool) -> bool {
-    node.location.durable && !(spill && announced)
+fn evictable(node: &Node<MemoryRecord>, spill: bool, announced: bool, persisted: bool) -> bool {
+    node.location.durable && !(spill && announced && !persisted)
 }
 
 impl Core {
@@ -391,6 +412,8 @@ impl Core {
             layout: Arc::new(layout),
             identity,
             flat,
+            pass_through: false,
+            draining: false,
             pack_shares,
             codec_enabled: false,
             async_host_codec: false,
@@ -409,6 +432,7 @@ impl Core {
             finishing: Vec::new(),
             thinning: HashSet::new(),
             announced: Default::default(),
+            persisted_in_pool: HashMap::new(),
         }
     }
 
@@ -687,7 +711,10 @@ impl Core {
             self.release(&record);
             return Err(error);
         }
+        self.refresh_ancestors(parent);
         self.pin_record(&key)?;
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
         Ok(Some(record))
     }
 
@@ -706,25 +733,30 @@ impl Core {
         }
         while self.pool.free_slots() < needed + self.pool.intake_slots() {
             let announced = &self.announced;
+            let persisted = &self.persisted_in_pool;
             let spill = self.spill;
+            let can_evict = |node: &Node<MemoryRecord>| {
+                evictable(
+                    node,
+                    spill,
+                    announced.contains(&node.key),
+                    persisted.contains_key(&node.key),
+                )
+            };
             match self.index.evict(
                 row,
                 |node| {
-                    evictable(node, spill, announced.contains(&node.key))
+                    can_evict(node)
                         && (node.children() == 0
                             || (node.parent.is_some()
                                 && node.ready_children() == 1
                                 && node.location.capture_role == crate::CaptureRole::Endpoint))
                 },
-                |_| false,
+                |node| !can_evict(node),
             ) {
                 Some(Eviction::Leaves(nodes)) => {
                     self.stats.dropped[0] += if self.flat { 0 } else { nodes.len() as u64 };
-                    for node in &nodes {
-                        self.thinning.remove(&node.key);
-                        self.clean_slots -= self.clean_slots(node);
-                        self.release(&node.location);
-                    }
+                    self.release_removed(&nodes);
                 }
                 Some(Eviction::Compacted(compacted)) => {
                     self.stats.dropped[0] += u64::from(!self.flat);
@@ -745,6 +777,9 @@ impl Core {
             return Ok(StoreOutcome::Retry(StoreReason::Slabs));
         };
         self.index.set_ready(&key, false)?;
+        self.persisted_in_pool.remove(&key);
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
         let addresses = self.pool.addresses(&slots);
         self.index[&key].location.row = Some(slots);
         let id = self.next_job();
@@ -788,6 +823,27 @@ impl Core {
         Ok(StoreOutcome::Queued)
     }
 
+    /// Whether `key` has an announced, durable, ready ancestor that has not yet
+    /// been cleanly handed off at its current shape and role.
+    fn has_unpersisted_ancestor(&self, key: &PrefixKey) -> bool {
+        let mut cursor = self.index.node(key).and_then(|node| node.parent);
+        while let Some(ancestor) = cursor {
+            let Some(node) = self.index.node(&ancestor) else {
+                break;
+            };
+            if node.ready
+                && node.location.durable
+                && self.announced.contains(&ancestor)
+                && !self.persisted_in_pool.contains_key(&ancestor)
+                && !(node.parent.is_none() && !node.row)
+            {
+                return true;
+            }
+            cursor = node.parent;
+        }
+        false
+    }
+
     /// Hold bounded cold leaves until they cover the missing slots.
     /// A full tier waits while any such records remain held.
     fn retire_for(&mut self, need_slots: usize) -> bool {
@@ -799,9 +855,11 @@ impl Core {
             if slots >= need_slots || self.held.len() >= crate::pool::cascade::MOVES_MAX {
                 break;
             }
-            let announced = &self.announced;
             let Some(key) = self.index.candidate(false, |node| {
-                node.location.durable && announced.contains(&node.key)
+                node.location.durable
+                    && self.announced.contains(&node.key)
+                    && (!self.persisted_in_pool.contains_key(&node.key)
+                        || self.has_unpersisted_ancestor(&node.key))
             }) else {
                 break;
             };
@@ -833,9 +891,7 @@ impl Core {
             bucket: node.bucket,
             tail_pages: node.tail_pages,
             row: self.offers_row(node),
-            descendant_row: self
-                .index
-                .has_row_below(&key, |n| n.ready && self.offers_row(n)),
+            descendant_row: self.has_descendant_row(&key),
         })
     }
 
@@ -850,24 +906,219 @@ impl Core {
             )
     }
 
+    fn has_descendant_row(&self, key: &PrefixKey) -> bool {
+        self.index
+            .has_row_below(key, |n| n.ready && self.offers_row(n))
+    }
+
+    fn evictable(&self, node: &Node<MemoryRecord>) -> bool {
+        evictable(
+            node,
+            self.spill,
+            self.announced.contains(&node.key),
+            self.persisted_in_pool.contains_key(&node.key),
+        )
+    }
+
+    fn locally_evictable(&self, node: &Node<MemoryRecord>) -> bool {
+        node.ready && !node.pinned() && self.evictable(node)
+    }
+
+    fn handover_valid(&self, node: &Node<MemoryRecord>, handover: PoolHandover) -> bool {
+        if node.location.capture_role > handover.capture_role {
+            return false;
+        }
+        !self.offers_row(node)
+            || (handover.row
+                && (handover.forked || node.children() < 2)
+                && (!handover.descendant_row || self.has_descendant_row(&node.key)))
+    }
+
+    fn chain_ready(&self, key: &PrefixKey) -> bool {
+        let mut cursor = Some(*key);
+        while let Some(current) = cursor {
+            let Some(node) = self.index.node(&current) else {
+                return false;
+            };
+            if !node.ready {
+                return false;
+            }
+            cursor = node.parent;
+        }
+        true
+    }
+
+    fn update_clean_slots<R>(&mut self, key: &PrefixKey, mutate: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.index.node(key).map_or(0, |node| self.clean_slots(node));
+        let out = mutate(self);
+        let after = self.index.node(key).map_or(0, |node| self.clean_slots(node));
+        self.clean_slots = self.clean_slots - before + after;
+        out
+    }
+
+    fn release_removed(&mut self, nodes: &[Node<MemoryRecord>]) {
+        let surviving_parent = nodes.last().and_then(|node| node.parent);
+        for node in nodes {
+            self.thinning.remove(&node.key);
+            self.clean_slots -= self.clean_slots(node);
+            self.persisted_in_pool.remove(&node.key);
+            self.release(&node.location);
+        }
+        self.refresh_ancestors(surviving_parent);
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
+    }
+
+    fn refresh_handover(&mut self, key: &PrefixKey) {
+        let Some(&handover) = self.persisted_in_pool.get(key) else {
+            return;
+        };
+        let Some(node) = self.index.node(key) else {
+            self.persisted_in_pool.remove(key);
+            return;
+        };
+        if !node.ready || !node.location.durable || !self.handover_valid(node, handover) {
+            self.update_clean_slots(key, |core| {
+                core.persisted_in_pool.remove(key);
+            });
+        }
+    }
+
+    fn refresh_ancestors(&mut self, mut key: Option<PrefixKey>) {
+        if self.persisted_in_pool.is_empty() {
+            return;
+        }
+        while let Some(current) = key {
+            self.refresh_handover(&current);
+            key = self.index.node(&current).and_then(|node| node.parent);
+        }
+    }
+
+    fn refresh_same_page_descendants(&mut self, key: &PrefixKey) {
+        if self.persisted_in_pool.is_empty() {
+            return;
+        }
+        let page = key.consumed_tokens / self.layout.page_tokens;
+        let same_page: Vec<PrefixKey> = self
+            .persisted_in_pool
+            .keys()
+            .copied()
+            .filter(|k| {
+                k.consumed_tokens > key.consumed_tokens
+                    && k.consumed_tokens / self.layout.page_tokens == page
+            })
+            .collect();
+        for descendant in same_page {
+            self.refresh_handover(&descendant);
+        }
+    }
+
+    fn promote_role(&mut self, key: &PrefixKey, role: crate::CaptureRole) {
+        let Some(node) = self.index.node_mut(key) else {
+            return;
+        };
+        let merged = node.location.capture_role.merge(role);
+        if merged == node.location.capture_role {
+            return;
+        }
+        node.location.capture_role = merged;
+        self.refresh_handover(key);
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
+    }
+
+    fn mark_persisted_in_pool(&mut self, offered: &Retiring) {
+        if offered.tier != PoolTier::Dram || !self.announced.contains(&offered.key) {
+            return;
+        }
+        let Some(node) = self.index.node(&offered.key) else {
+            return;
+        };
+        if !node.ready || !node.location.durable {
+            return;
+        }
+        let handover = PoolHandover {
+            capture_role: offered.capture_role,
+            row: offered.row,
+            forked: offered.child_paths >= 2,
+            descendant_row: offered.descendant_row,
+        };
+        if !self.handover_valid(node, handover) || !self.chain_ready(&offered.key) {
+            return;
+        }
+        self.update_clean_slots(&offered.key, |core| {
+            core.persisted_in_pool.insert(offered.key, handover);
+        });
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn assert_clean_slots_invariant(&self) {
+        for (key, handover) in &self.persisted_in_pool {
+            assert!(
+                self.announced.contains(key),
+                "persisted_in_pool key {key:?} must be announced"
+            );
+            let node = self
+                .index
+                .node(key)
+                .expect("persisted_in_pool key must exist in index");
+            assert!(
+                node.ready && node.location.durable,
+                "persisted_in_pool key {key:?} must be ready and durable"
+            );
+            assert!(
+                self.handover_valid(node, *handover),
+                "persisted_in_pool key {key:?} no longer matches acknowledged handover {handover:?}"
+            );
+        }
+        let scanned: usize = self.index.nodes().map(|node| self.clean_slots(node)).sum();
+        assert_eq!(
+            self.clean_slots, scanned,
+            "clean_slots counter ({}) drifted from index scan ({scanned})",
+            self.clean_slots
+        );
+    }
+
     fn clean_slots(&self, node: &Node<MemoryRecord>) -> usize {
-        if node.ready
-            && !node.pinned()
-            && evictable(node, self.spill, self.announced.contains(&node.key))
-        {
+        if self.locally_evictable(node) {
             node.location.slots()
         } else {
             0
         }
     }
 
+    /// Clean slots whose subtrees contain no un-evictable descendants, so local
+    /// leaf-first eviction can actually reclaim them without waiting for a pool put.
+    fn reclaimable_clean_slots(&self) -> usize {
+        if self.flat || !self.spill || self.clean_slots == 0 {
+            return self.clean_slots;
+        }
+        let mut blocked = HashSet::new();
+        for node in self.index.nodes() {
+            if !self.locally_evictable(node) {
+                let mut cursor = node.parent;
+                while let Some(parent) = cursor {
+                    if !blocked.insert(parent) {
+                        break;
+                    }
+                    cursor = self.index.node(&parent).and_then(|n| n.parent);
+                }
+            }
+        }
+        if blocked.is_empty() {
+            return self.clean_slots;
+        }
+        self.index
+            .nodes()
+            .filter(|node| !blocked.contains(&node.key))
+            .map(|node| self.clean_slots(node))
+            .sum()
+    }
+
     fn pin_record(&mut self, key: &PrefixKey) -> Result<()> {
-        let slots = self
-            .index
-            .node(key)
-            .map_or(0, |node| self.clean_slots(node));
-        self.index.pin(key)?;
-        self.clean_slots -= slots;
+        self.update_clean_slots(key, |core| core.index.pin(key))?;
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
         Ok(())
     }
 
@@ -875,8 +1126,9 @@ impl Core {
         if self.held.contains_key(key) && self.index[key].pins() == 1 {
             return Err(invalid("the retirement still holds this host record"));
         }
-        self.index.unpin(key)?;
-        self.clean_slots += self.clean_slots(&self.index[key]);
+        self.update_clean_slots(key, |core| core.index.unpin(key))?;
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
         Ok(())
     }
 
@@ -894,6 +1146,8 @@ impl Core {
         self.clean_slots -= clean(self);
         self.spill = enabled;
         self.clean_slots += clean(self);
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
     }
 
     fn fits(&self, slots: usize) -> bool {
@@ -905,29 +1159,48 @@ impl Core {
     }
 
     fn reserve(&self, slots: usize) -> usize {
-        slots.saturating_sub(self.pool.free_slots() + self.clean_slots)
+        if self.pool.free_slots() >= slots {
+            return 0;
+        }
+        slots.saturating_sub(self.pool.free_slots() + self.reclaimable_clean_slots())
     }
 
-    /// The move of a held record ended: drop it, or let it be offered again.
-    fn retired(&mut self, key: &PrefixKey, how: Retirement) {
+    /// The move of a held record ended: retain cleanly in L1 on warm handover,
+    /// drop on pass-through / refusal / leaf-only fallback, or retry on failure.
+    fn retired(&mut self, key: &PrefixKey, how: Retirement, offered: &[Retiring]) {
         if self.held.remove(key).is_none() {
             return;
         }
         let _ = self.unpin_record(key);
         self.stats.held[0] += u64::from(how == Retirement::Failed);
         self.stats.progress += 1;
-        if how != Retirement::Failed {
-            let mut cursor = Some(*key);
-            while let Some(k) = cursor {
-                self.finishing.push(k);
-                cursor = self
-                    .index
-                    .node(&k)
-                    .and_then(|node| node.parent)
-                    .filter(|p| how == Retirement::Moved && self.index[p].children() == 1);
+        match how {
+            Retirement::Failed => {}
+            Retirement::Dropped | Retirement::MovedLeaf => {
+                self.finishing.push(*key);
+                self.finish_retired();
             }
-            self.finish_retired();
+            Retirement::Moved => {
+                if self.pass_through {
+                    let mut cursor = Some(*key);
+                    while let Some(k) = cursor {
+                        self.finishing.push(k);
+                        cursor = self
+                            .index
+                            .node(&k)
+                            .and_then(|node| node.parent)
+                            .filter(|p| self.index[p].children() == 1);
+                    }
+                    self.finish_retired();
+                } else {
+                    for item in offered {
+                        self.mark_persisted_in_pool(item);
+                    }
+                }
+            }
         }
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
     }
 
     /// Remove the records whose moves ended, once no export pin still reads
@@ -992,13 +1265,14 @@ impl Core {
         self.stats.progress += 1;
         if success {
             if !self.index[key].ready {
-                self.index.set_ready(key, true)?;
-                self.clean_slots += self.clean_slots(&self.index[key]);
+                self.update_clean_slots(key, |core| core.index.set_ready(key, true))?;
             }
             if let Some(parent) = self.index[key].parent {
                 self.thinning.insert(parent);
             }
             self.thin_rows();
+            #[cfg(any(debug_assertions, test))]
+            self.assert_clean_slots_invariant();
             return Ok(());
         }
         self.remove_record(key)
@@ -1056,21 +1330,26 @@ impl Core {
         if !node.ready || node.pinned() {
             return false;
         }
+        let parent = node.parent;
         self.thinning.remove(key);
-        let clean = self.clean_slots(node);
-        self.index.drop_row(key);
-        let record = &mut self.index.node_mut(key).unwrap().location;
-        let row = record.row.take();
-        record.replication.row = false;
-        if let Some(packed) = record.packed.as_mut() {
-            Arc::make_mut(packed).row = None;
-        }
-        self.clean_slots -= clean;
-        self.clean_slots += self.clean_slots(&self.index[key]);
+        let row = self.update_clean_slots(key, |core| {
+            core.index.drop_row(key);
+            let record = &mut core.index.node_mut(key).unwrap().location;
+            let row = record.row.take();
+            record.replication.row = false;
+            if let Some(packed) = record.packed.as_mut() {
+                Arc::make_mut(packed).row = None;
+            }
+            row
+        });
         if let Some(row) = row {
             self.pool.release(row);
         }
+        self.refresh_same_page_descendants(key);
+        self.refresh_ancestors(parent);
         self.stats.progress += 1;
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
         true
     }
 
@@ -1126,15 +1405,15 @@ impl Core {
     }
 
     fn mark_durable(&mut self, key: &PrefixKey) -> Result<()> {
-        let node = self
-            .index
-            .node_mut(key)
-            .ok_or_else(|| invalid("cannot mark an unindexed host record durable"))?;
-        if !node.location.durable {
-            node.location.durable = true;
-            self.clean_slots += self.clean_slots(&self.index[key]);
+        if !self.index.contains(key) {
+            return Err(invalid("cannot mark an unindexed host record durable"));
         }
+        self.update_clean_slots(key, |core| {
+            core.index.node_mut(key).unwrap().location.durable = true;
+        });
         self.stats.progress += 1;
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
         Ok(())
     }
 
@@ -1146,11 +1425,8 @@ impl Core {
     }
 
     fn remove_record(&mut self, key: &PrefixKey) -> Result<()> {
-        for node in self.index.remove(key, |_| false)? {
-            self.thinning.remove(&node.key);
-            self.clean_slots -= self.clean_slots(&node);
-            self.release(&node.location);
-        }
+        let removed = self.index.remove(key, |_| false)?;
+        self.release_removed(&removed);
         Ok(())
     }
 
@@ -1171,6 +1447,7 @@ impl Core {
             pages: chain.pages,
             bytes,
             tier: Tier::Dram,
+            pooled: false,
             estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
             chain,
         })
@@ -1279,13 +1556,16 @@ impl Core {
             }
             queued.extend(group);
         }
-        self.inbound_rate.started();
+        if chain.pages > 0 {
+            self.inbound_rate.started();
+        }
         self.inbound.insert(
             id,
             Inbound {
                 key: ticket.key,
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
+                pages: chain.pages,
                 pending: Pending::new(queued),
             },
         );
@@ -1432,13 +1712,16 @@ impl Core {
                 queued.extend(group);
             }
         }
-        self.inbound_rate.started();
+        if chain.pages > 0 {
+            self.inbound_rate.started();
+        }
         self.inbound.insert(
             id,
             Inbound {
                 key: ticket.key,
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
+                pages: chain.pages,
                 pending: Pending::new(queued),
             },
         );
@@ -1452,7 +1735,9 @@ impl Core {
             self.outbound_rate.observe(reply.bytes, reply.elapsed);
             outbound.pending.absorb(reply);
         } else if let Some(inbound) = self.inbound.get_mut(&reply.id) {
-            self.inbound_rate.observe(reply.bytes, reply.elapsed);
+            if inbound.pages > 0 && reply.result.is_ok() {
+                self.inbound_rate.observe(reply.bytes, reply.elapsed);
+            }
             inbound.pending.absorb(reply);
         }
     }
@@ -1752,6 +2037,7 @@ impl Core {
             nodes,
             tokens,
             pending,
+            pages: _,
         } = inbound;
         for node in &nodes {
             let _ = self.unpin_record(node);
@@ -2248,7 +2534,6 @@ fn encode_host_task(
 }
 
 pub struct MemoryStore {
-    pass_through: bool,
     // Dropped first: checksum, async compression, and copy threads access slabs the core owns.
     announce: Option<Announce>,
     #[cfg(feature = "codec")]
@@ -2303,6 +2588,7 @@ impl MemoryStore {
             return Err(invalid("slot size disagrees with the record layout"));
         }
         let mut core = Core::new(identity, pool, layout, flat);
+        core.pass_through = pass_through;
         core.codec_enabled = codec_enabled;
         #[cfg(feature = "codec")]
         let compressor = {
@@ -2314,7 +2600,6 @@ impl MemoryStore {
             })
         };
         Ok(Self {
-            pass_through,
             core,
             announce: None,
             #[cfg(feature = "codec")]
@@ -2642,9 +2927,12 @@ impl MemoryStore {
     /// commits; tests that allocate records directly say so with this.
     #[cfg(test)]
     pub(crate) fn mark_volatile(&mut self, key: &PrefixKey) {
-        if let Some(node) = self.core.index.node(key) {
-            self.core.clean_slots -= self.core.clean_slots(node);
-            self.core.index.node_mut(key).unwrap().location.durable = false;
+        if self.core.index.contains(key) {
+            self.core.update_clean_slots(key, |core| {
+                core.persisted_in_pool.remove(key);
+                core.index.node_mut(key).unwrap().location.durable = false;
+            });
+            self.core.assert_clean_slots_invariant();
         }
     }
 
@@ -2656,9 +2944,41 @@ impl MemoryStore {
     }
 
     pub(crate) fn promote_role(&mut self, key: PrefixKey, role: crate::CaptureRole) {
-        if let Some(node) = self.core.index.node_mut(&key) {
-            node.location.capture_role = node.location.capture_role.merge(role);
+        self.core.promote_role(&key, role);
+    }
+
+    /// Slots kept free or cleanly reclaimable ahead of new captures:
+    /// the non-borrowable disk streaming reserve (`intake_slots`), plus bounded
+    /// foreground capture headroom inside the warm retention region, plus any
+    /// slots currently held by in-flight host compression.
+    pub(crate) fn maintenance_target(&self) -> usize {
+        let streaming_reserve = self.pool().intake_slots();
+        let retention_slots = self.pool().slot_count().saturating_sub(streaming_reserve);
+        let capture_headroom =
+            crate::offload::capture_headroom_slots(&self.core.layout, retention_slots);
+        streaming_reserve
+            .saturating_add(capture_headroom)
+            .saturating_add(self.compressing_slots())
+    }
+
+    fn node_pending_pool_drain(&self, node: &Node<MemoryRecord>) -> bool {
+        if !node.ready {
+            return true;
         }
+        if self
+            .announce
+            .as_ref()
+            .is_some_and(|a| a.hashing.contains_key(&node.key))
+        {
+            return true;
+        }
+        if self.core.held.contains_key(&node.key) || self.core.finishing.contains(&node.key) {
+            return true;
+        }
+        if node.parent.is_none() && !node.row {
+            return false;
+        }
+        !self.core.persisted_in_pool.contains_key(&node.key)
     }
 
     /// The slots of a ready record.
@@ -2777,7 +3097,9 @@ impl MemoryStore {
                 );
                 a.view
                     .announce(&notice, parent_of(&notice.key, notice.parent));
-                self.core.announced.insert(done.owner);
+                self.core.update_clean_slots(&done.owner, |core| {
+                    core.announced.insert(done.owner);
+                });
             }
             let _ = self.core.unpin_record(&done.owner);
             if let Some(next) = pending_rehash {
@@ -2816,7 +3138,6 @@ impl MemoryStore {
                             Some(meta),
                         );
                         if !self.core.announced.contains(&key) {
-                            let before = self.core.clean_slots(node);
                             a.sums.insert(
                                 key,
                                 Arc::new(RecordSums {
@@ -2824,9 +3145,9 @@ impl MemoryStore {
                                     row: None,
                                 }),
                             );
-                            self.core.announced.insert(key);
-                            let after = self.core.clean_slots(&self.core.index[&key]);
-                            self.core.clean_slots = self.core.clean_slots - before + after;
+                            self.core.update_clean_slots(&key, |core| {
+                                core.announced.insert(key);
+                            });
                         }
                         continue;
                     }
@@ -2865,11 +3186,10 @@ impl MemoryStore {
                         state.rehash = None;
                     }
                     a.sums.remove(&key);
-                    if self.core.announced.remove(&key) && self.core.spill {
-                        if let Some(node) = self.core.index.node(&key) {
-                            self.core.clean_slots += self.core.clean_slots(node);
-                        }
-                    }
+                    self.core.update_clean_slots(&key, |core| {
+                        core.announced.remove(&key);
+                        core.persisted_in_pool.remove(&key);
+                    });
                     match spilled_to(&key) {
                         Some(to) => a.view.spill(&key, to),
                         None => a.view.retire(&key),
@@ -2890,6 +3210,8 @@ impl MemoryStore {
             }
         }
         self.core.finish_retired();
+        #[cfg(any(debug_assertions, test))]
+        self.core.assert_clean_slots_invariant();
     }
 
     /// Pin the resident records `keys` (ascending, the last the endpoint) for an
@@ -3021,8 +3343,9 @@ impl HostStore for MemoryStore {
             .index
             .node(&checkpoint.key)
             .is_some_and(|node| !self.core.needs_row(checkpoint, node.parent));
-        if let Some(node) = self.core.index.node_mut(&checkpoint.key) {
-            node.location.capture_role = node.location.capture_role.merge(checkpoint.capture_role);
+        if self.core.index.contains(&checkpoint.key) {
+            self.core.promote_role(&checkpoint.key, checkpoint.capture_role);
+            let node = &self.core.index[&checkpoint.key];
             if node.ready && (node.row || covered) {
                 self.core.stats.store_skipped += 1;
                 self.core.index.touch_ancestors(&checkpoint.key);
@@ -3084,12 +3407,12 @@ impl HostStore for MemoryStore {
             }
             self.flush_announcements(&|_, parent| parent, &|_| None);
             if self.core.spill {
-                let target = if self.pass_through {
-                    self.pool().slot_count()
+                if self.core.pass_through || self.core.draining {
+                    self.core.retire_for(self.pool().slot_count());
                 } else {
-                    2 * self.pool().intake_slots() + self.compressing_slots()
-                };
-                self.core.retire_for(self.reserve(target));
+                    let target = self.maintenance_target();
+                    self.core.retire_for(self.core.reserve(target));
+                }
             }
         }
         Ok(())
@@ -3163,24 +3486,44 @@ impl HostStore for MemoryStore {
 
 impl crate::store::TierStore for MemoryStore {
     fn begin_pool_drain(&mut self) -> Option<(usize, u64)> {
-        self.pass_through = true;
+        if self.core.flat || self.announce.is_none() {
+            return None;
+        }
+        self.core.draining = true;
         let core = &self.core;
         let record_bytes = |pages: usize, row: bool| {
-            pages as u64 * core.layout.page_record_bytes + u64::from(row) * core.layout.row_record_bytes
+            pages as u64 * core.layout.page_record_bytes
+                + u64::from(row) * core.layout.row_record_bytes
         };
-        let resident: u64 = core
-            .index
-            .nodes()
-            .map(|node| {
-                if let Some(packed) = &node.location.packed {
+        let mut count = 0usize;
+        let mut resident = 0u64;
+        for node in core.index.nodes() {
+            if self.node_pending_pool_drain(node) {
+                count += 1;
+                resident += if let Some(packed) = &node.location.packed {
                     packed.stored_bytes(node.row)
                 } else {
                     record_bytes(node.tail_pages, node.row)
-                }
-            })
+                };
+            }
+        }
+        let deferred: u64 = core
+            .deferred
+            .iter()
+            .map(|(_, copy)| record_bytes(copy.tail_pages, true))
             .sum();
-        let deferred: u64 = core.deferred.iter().map(|(_, copy)| record_bytes(copy.tail_pages, true)).sum();
-        Some((core.index.len() + core.deferred.len(), resident + deferred))
+        Some((count + core.deferred.len(), resident + deferred))
+    }
+    fn pending_pool_drain(&self) -> usize {
+        if self.core.flat || self.announce.is_none() {
+            return 0;
+        }
+        self.core
+            .index
+            .nodes()
+            .filter(|node| self.node_pending_pool_drain(node))
+            .count()
+            + self.core.deferred.len()
     }
     fn announce_to(&mut self, announcer: Announcer) {
         if let Err(error) = self.announce_records(announcer) {
@@ -3215,9 +3558,9 @@ impl crate::store::TierStore for MemoryStore {
     fn take_retiring(&mut self) -> Vec<Retiring> {
         std::mem::take(&mut self.core.retiring)
     }
-    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement) {
+    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement, offered: &[Retiring]) {
         if tier == PoolTier::Dram {
-            self.core.retired(&key, how);
+            self.core.retired(&key, how, offered);
         }
     }
 }
@@ -5104,27 +5447,81 @@ mod tests {
         }
     }
 
+    fn announced_store(
+        slots: usize,
+        intake: usize,
+        pass_through: bool,
+    ) -> (MemoryStore, crate::testing::GpuMemory) {
+        use crate::store::TierStore;
+        let geometry = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let pool = SlabPool::new(PAGE, slots, intake).unwrap();
+        let mut store = MemoryStore::open(IDENTITY, pool, copier, false, pass_through).unwrap();
+        store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+        (store, gpu)
+    }
+
+    fn store_and_announce(store: &mut MemoryStore, checkpoints: &[&PublishedCheckpoint]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for cp in checkpoints {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            while !store.core.announced.contains(&cp.key) {
+                assert!(
+                    Instant::now() < deadline,
+                    "checkpoint {:?} was not announced",
+                    cp.key
+                );
+                store.poll(&mut Vec::new()).unwrap();
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn offered_path(core: &Core, tip: PrefixKey) -> Vec<Retiring> {
+        let mut path = Vec::new();
+        let mut cursor = Some(tip);
+        while let Some(key) = cursor {
+            if let Some(record) = core.retirement_record(key) {
+                path.push(record);
+            }
+            cursor = core.index.node(&key).and_then(|node| node.parent);
+        }
+        path.reverse();
+        path
+    }
+
+    fn retire_path_moved(core: &mut Core, tip: &PrefixKey) {
+        let path = offered_path(core, *tip);
+        core.retired(tip, Retirement::Moved, &path);
+    }
+
     fn assert_clean_slots(core: &Core) {
-        let scanned: usize = core.index.nodes().map(|node| core.clean_slots(node)).sum();
-        assert_eq!(core.clean_slots, scanned);
+        core.assert_clean_slots_invariant();
         let held: usize = core
             .index
             .nodes()
-            .filter(|node| node.pinned() || !node.ready || !node.location.durable
-                || (core.spill && core.announced.contains(&node.key)))
+            .filter(|node| {
+                node.pinned()
+                    || !node.ready
+                    || !node.location.durable
+                    || (core.spill
+                        && core.announced.contains(&node.key)
+                        && !core.persisted_in_pool.contains_key(&node.key))
+            })
             .map(|node| {
                 core.layout
                     .record_slots(node.location.pages.len(), node.location.row.is_some())
             })
             .sum();
         assert_eq!(
-            core.pool.slot_count() - core.pool.free_slots() - scanned,
+            core.pool.slot_count() - core.pool.free_slots() - core.clean_slots,
             held
         );
+        let reclaimable = core.reclaimable_clean_slots();
         for slots in [0, core.pool.free_slots(), core.pool.slot_count()] {
             assert_eq!(
                 core.reserve(slots),
-                slots.saturating_sub(core.pool.free_slots() + scanned)
+                slots.saturating_sub(core.pool.free_slots() + reclaimable)
             );
         }
     }
@@ -5150,13 +5547,13 @@ mod tests {
                         .nodes()
                         .nth(choice % core.index.len().max(1))
                         .map(|node| node.key);
-                    match choice % 10 {
+                    match choice % 14 {
                         0..=2 => {
                             let parent = key.filter(|key| !flat && core.index[key].ready);
                             if let Some(parent) = parent {
                                 core.pin_record(&parent).unwrap();
                             }
-                            let pages = 1 + (choice / 10) % 4;
+                            let pages = 1 + (choice / 14) % 4;
                             let mut digest = [0; 16];
                             digest[..8].copy_from_slice(&serial.to_le_bytes());
                             let key = PrefixKey {
@@ -5198,12 +5595,49 @@ mod tests {
                             }
                         }
                         8 => core.set_spill(choice & 16 != 0),
-                        _ => {
+                        9 => {
                             if let Some(key) = key.filter(|key| core.index[key].ready) {
                                 core.pin_record(&key).unwrap();
                                 core.announced.insert(key);
                                 core.unpin_record(&key).unwrap();
                             }
+                        }
+                        10 => {
+                            if !flat && core.spill {
+                                core.retire_for(1 + (choice / 14) % 8);
+                                for offered in std::mem::take(&mut core.retiring) {
+                                    let how = match (choice / 32) % 4 {
+                                        0 => Retirement::Moved,
+                                        1 => Retirement::MovedLeaf,
+                                        2 => Retirement::Dropped,
+                                        _ => Retirement::Failed,
+                                    };
+                                    let path = if how == Retirement::Moved {
+                                        offered_path(&core, offered.key)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    core.retired(&offered.key, how, &path);
+                                }
+                            }
+                        }
+                        11 => {
+                            if let Some(key) = key {
+                                let role = if choice & 16 != 0 {
+                                    crate::CaptureRole::Anchor
+                                } else {
+                                    crate::CaptureRole::Message
+                                };
+                                core.promote_role(&key, role);
+                            }
+                        }
+                        12 => {
+                            if let Some(key) = key {
+                                core.drop_row(&key);
+                            }
+                        }
+                        _ => {
+                            core.finish_retired();
                         }
                     }
                     assert_clean_slots(&core);
@@ -5384,45 +5818,58 @@ mod tests {
         assert!(core.retire_for(1));
         let tip = core.retiring.pop().unwrap().key;
         assert_eq!(tip, leaf.key);
-        core.retired(&tip, Retirement::Dropped);
+        core.retired(&tip, Retirement::Dropped, &[]);
         assert!(!core.index.contains(&tip));
         assert_eq!(core.lookup(&full, 0, u64::MAX).unwrap().key, parent.key);
     }
 
     #[test]
     fn a_failed_handoff_and_a_racing_claim_preserve_the_shared_fork() {
-        let mut core = store_core(32, 8, false);
-        let history = history(512, 1);
-        let root = published(&history, 64, None, 0, 1);
-        let fork = published(&history, 128, Some(64), 0, 2);
-        let left = published(&history, 192, Some(128), 0, 3);
-        let right = published(&history, 193, Some(128), 0, 4);
-        for cp in [&root, &fork, &left, &right] {
-            assert!(core.store(cp).unwrap());
-            finish(&mut core);
-            if cp.key == fork.key {
-                core.pin_record(&fork.key).unwrap();
+        for pass_through in [false, true] {
+            let mut core = store_core(32, 8, false);
+            core.pass_through = pass_through;
+            let history = history(512, 1);
+            let root = published(&history, 64, None, 0, 1);
+            let fork = published(&history, 128, Some(64), 0, 2);
+            let left = published(&history, 192, Some(128), 0, 3);
+            let right = published(&history, 193, Some(128), 0, 4);
+            for cp in [&root, &fork, &left, &right] {
+                assert!(core.store(cp).unwrap());
+                finish(&mut core);
+                if cp.key == fork.key {
+                    core.pin_record(&fork.key).unwrap();
+                }
             }
+            core.unpin_record(&fork.key).unwrap();
+            core.settle(&mut Vec::new());
+            announce_all(&mut core);
+            core.set_spill(true);
+            assert!(core.retire_for(1));
+            let tip = core.retiring.pop().unwrap().key;
+            core.retired(&tip, Retirement::Failed, &[]);
+            assert_eq!(core.index.len(), 4);
+            assert!(core.retire_for(1));
+            let tip = core.retiring.pop().unwrap().key;
+            core.pin_record(&tip).unwrap();
+            retire_path_moved(&mut core, &tip);
+            assert!(core.index.contains(&tip));
+            core.unpin_record(&tip).unwrap();
+            core.finish_retired();
+            if pass_through {
+                assert!(!core.index.contains(&tip));
+                assert_eq!(core.index.len(), 3);
+                assert!(core.index[&fork.key].row);
+                assert_eq!(core.index[&fork.key].children(), 1);
+            } else {
+                assert!(core.index.contains(&tip));
+                assert!(core.persisted_in_pool.contains_key(&tip));
+                assert!(core.persisted_in_pool.contains_key(&fork.key));
+                assert_eq!(core.index.len(), 4);
+                assert!(core.index[&fork.key].row);
+                assert_eq!(core.index[&fork.key].children(), 2);
+            }
+            assert_clean_slots(&core);
         }
-        core.unpin_record(&fork.key).unwrap();
-        core.settle(&mut Vec::new());
-        announce_all(&mut core);
-        core.set_spill(true);
-        assert!(core.retire_for(1));
-        let tip = core.retiring.pop().unwrap().key;
-        core.retired(&tip, Retirement::Failed);
-        assert_eq!(core.index.len(), 4);
-        assert!(core.retire_for(1));
-        let tip = core.retiring.pop().unwrap().key;
-        core.pin_record(&tip).unwrap();
-        core.retired(&tip, Retirement::Moved);
-        assert!(core.index.contains(&tip));
-        core.unpin_record(&tip).unwrap();
-        core.finish_retired();
-        assert!(!core.index.contains(&tip));
-        assert_eq!(core.index.len(), 3);
-        assert!(core.index[&fork.key].row);
-        assert_eq!(core.index[&fork.key].children(), 1);
     }
 
     #[test]
@@ -5444,30 +5891,21 @@ mod tests {
         use crate::store::TierStore;
 
         for pass_through in [false, true] {
-            let geometry = [geometry(PT, &[("kv", PAGE)], ROW)];
-            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
             let intake = crate::offload::intake_slots(&layout(), 1);
             let reserve = if pass_through { 0 } else { intake };
-            let pool = SlabPool::new(PAGE, 3 * intake, reserve).unwrap();
-            let mut store = MemoryStore::open(IDENTITY, pool, copier, false, pass_through).unwrap();
-            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+            let (mut store, _) = announced_store(3 * intake, reserve, pass_through);
             let mut leaves = HashSet::new();
             for salt in 1..=7 {
                 let h = history(2 * PT, salt);
                 let root = published(&h, PT, None, 0, salt);
-                assert_eq!(store.store(&root).unwrap(), StoreOutcome::Queued);
                 if salt == 7 {
                     let child = published(&h, 2 * PT, Some(PT), 0, 8);
-                    assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+                    store_and_announce(&mut store, &[&root, &child]);
                     leaves.insert(child.key);
                 } else {
+                    store_and_announce(&mut store, &[&root]);
                     leaves.insert(root.key);
                 }
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while store.core.announced.len() != 8 {
-                assert!(Instant::now() < deadline);
-                store.poll(&mut Vec::new()).unwrap();
             }
             store.set_spill(true);
             for count in [4, 3] {
@@ -5478,7 +5916,8 @@ mod tests {
                 assert!(store.take_retiring().is_empty());
                 for offer in offers {
                     assert!(leaves.remove(&offer.key));
-                    store.retired(offer.key, PoolTier::Dram, Retirement::Moved);
+                    let path = offered_path(&store.core, offer.key);
+                    store.retired(offer.key, PoolTier::Dram, Retirement::Moved, &path);
                 }
             }
             assert_eq!(store.index().len(), if pass_through { 0 } else { 8 });
@@ -5518,37 +5957,45 @@ mod tests {
     fn progress_retires_only_below_the_clean_floor() {
         use crate::store::TierStore;
 
-        let geometry = [geometry(PT, &[("kv", PAGE)], ROW)];
-        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
         let intake = crate::offload::intake_slots(&layout(), 1);
-        let pool = host_pool(intake + 90);
-        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
-        store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+        // 100 warm retention slots plus `intake` non-borrowable streaming reserve.
+        // Maintenance targets `intake + capture_headroom(100) = intake + 5`, NOT `2 * intake`.
+        let (mut store, _) = announced_store(100 + intake, intake, false);
+        let target = store.maintenance_target();
+        assert_eq!(target, intake + 5);
         for salt in 1..=4 {
             let h = history(22 * PT, salt);
             let checkpoint = published(&h, 22 * PT, None, 0, salt);
-            assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+            store_and_announce(&mut store, &[&checkpoint]);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while store.core.announced.len() != 4 {
-            assert!(Instant::now() < deadline, "records were not announced");
-            store.poll(&mut Vec::new()).unwrap();
-            std::thread::yield_now();
-        }
-        assert_eq!(store.pool().free_slots(), 2 * intake - 2);
-        assert_eq!(store.reserve(2 * intake), 0);
+        // 92 / 100 warm slots used => 8 free warm slots >= capture_headroom (5): nothing retires.
+        assert_eq!(store.pool().free_slots(), intake + 8);
+        store.set_spill(true);
+        assert_eq!(store.reserve(target), 0);
         store.poll(&mut Vec::new()).unwrap();
         assert!(store.take_retiring().is_empty());
-        store.set_spill(true);
-        assert_eq!(store.reserve(2 * intake), 2);
-        store.poll(&mut Vec::new()).unwrap();
+
+        // One more 5-slot record drops free warm slots to 3 (< 5), retiring only one cold record.
+        let extra_h = history(4 * PT, 99);
+        let extra = published(&extra_h, 4 * PT, None, 0, 99);
+        store_and_announce(&mut store, &[&extra]);
         let retiring = store.take_retiring();
         assert_eq!(retiring.len(), 1);
         assert_eq!(retiring[0].tail_pages, 22);
-        store.retired(retiring[0].key, PoolTier::Dram, Retirement::Moved);
+        let retired_key = retiring[0].key;
+        store.retired(retired_key, PoolTier::Dram, Retirement::Moved, &retiring);
+        // Retained cleanly in L1 DRAM: `clean_slots` satisfies maintenance without re-offering.
+        assert!(store.index().contains(&retired_key));
+        assert_eq!(store.reserve(target), 0);
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(store.take_retiring().is_empty());
+        // A 23-slot record evicts the clean L1 copy in place without another pool put.
         let h = history(22 * PT, 5);
         let next = published(&h, 22 * PT, None, 0, 5);
         assert_eq!(store.store(&next).unwrap(), StoreOutcome::Queued);
+        assert!(!store.index().contains(&retired_key));
+        assert!(store.take_retiring().is_empty());
+        assert_clean_slots(&store.core);
         store.close().unwrap();
     }
 
@@ -5582,17 +6029,23 @@ mod tests {
         assert!(core.retiring.is_empty());
 
         // A failed move releases the leaf, which is offered again.
-        core.retired(&cold.key, Retirement::Failed);
+        core.retired(&cold.key, Retirement::Failed, &[]);
         assert!(core.index.contains(&cold.key) && core.held.is_empty());
         assert!(!core.store(&wanted).unwrap());
         assert_eq!(core.retiring.len(), 1);
         core.retiring.clear();
 
-        // Once moved, its slots are free for the new record.
-        core.retired(&cold.key, Retirement::Moved);
-        assert!(!core.index.contains(&cold.key));
+        // Once moved, `cold` stays resident as a clean L1 copy until `wanted` evicts it.
+        retire_path_moved(&mut core, &cold.key);
+        assert!(core.index.contains(&cold.key));
+        assert!(core.persisted_in_pool.contains_key(&cold.key));
+        assert_eq!(core.clean_slots, core.layout.record_slots(2, true));
         assert!(core.index.contains(&warm.key));
         assert!(core.store(&wanted).unwrap());
+        assert!(!core.index.contains(&cold.key));
+        assert!(core.index.contains(&warm.key));
+        assert!(core.retiring.is_empty());
+        assert_clean_slots(&core);
     }
 
     #[test]
@@ -5609,7 +6062,7 @@ mod tests {
         core.set_spill(true);
         assert!(core.retire_for(core.layout.record_slots(2, true)));
         for r in std::mem::take(&mut core.retiring) {
-            core.retired(&r.key, Retirement::Failed);
+            core.retired(&r.key, Retirement::Failed, &[]);
         }
         core.set_spill(false);
         assert!(core.index.contains(&cold.key));
@@ -5639,25 +6092,39 @@ mod tests {
 
     #[test]
     fn a_moved_record_stays_until_its_export_pin_is_released() {
-        let mut core = store_core(4, 4, false);
-        let (one, two, three) = (history(600, 1), history(600, 2), history(600, 3));
-        let cold = published(&one, 128, None, 0, 1);
-        let warm = published(&two, 128, None, 10, 2);
-        for checkpoint in [&cold, &warm] {
-            assert!(core.store(checkpoint).unwrap());
-            finish(&mut core);
+        for pass_through in [false, true] {
+            let mut core = store_core(4, 4, false);
+            core.pass_through = pass_through;
+            let (one, two, three) = (history(600, 1), history(600, 2), history(600, 3));
+            let cold = published(&one, 128, None, 0, 1);
+            let warm = published(&two, 128, None, 10, 2);
+            let wanted = published(&three, 128, None, 20, 3);
+            for checkpoint in [&cold, &warm] {
+                assert!(core.store(checkpoint).unwrap());
+                finish(&mut core);
+            }
+            announce_all(&mut core);
+            core.set_spill(true);
+            assert!(!core.store(&wanted).unwrap());
+            assert!(core.held.contains_key(&cold.key));
+            // An export reads the slots.
+            core.pin_record(&cold.key).unwrap();
+            retire_path_moved(&mut core, &cold.key);
+            assert!(core.index.contains(&cold.key));
+            assert_eq!(core.clean_slots, 0);
+            core.unpin_record(&cold.key).unwrap();
+            core.finish_retired();
+            if pass_through {
+                assert!(!core.index.contains(&cold.key));
+            } else {
+                assert!(core.index.contains(&cold.key));
+                assert_eq!(core.clean_slots, core.layout.record_slots(2, true));
+                // Once unpinned, pressure evicts the clean L1 copy cleanly.
+                assert!(core.store(&wanted).unwrap());
+                assert!(!core.index.contains(&cold.key));
+            }
+            assert_clean_slots(&core);
         }
-        announce_all(&mut core);
-        core.set_spill(true);
-        assert!(!core.store(&published(&three, 128, None, 20, 3)).unwrap());
-        assert!(core.held.contains_key(&cold.key));
-        // An export reads the slots.
-        core.pin_record(&cold.key).unwrap();
-        core.retired(&cold.key, Retirement::Moved);
-        assert!(core.index.contains(&cold.key));
-        core.unpin_record(&cold.key).unwrap();
-        core.finish_retired();
-        assert!(!core.index.contains(&cold.key));
     }
     #[test]
     fn expired_memory_records_release_their_slabs() {
@@ -6106,7 +6573,7 @@ mod tests {
         let retiring = store.take_retiring();
         assert_eq!(retiring.len(), 1);
         assert_eq!(retiring[0].key, c1.key);
-        store.retired(c1.key, PoolTier::Dram, Retirement::Moved);
+        store.retired(c1.key, PoolTier::Dram, Retirement::Moved, &retiring);
         store.poll(&mut events).unwrap();
         assert_clean_slots(&store.core);
         store.close().unwrap();
@@ -6189,7 +6656,7 @@ mod tests {
         let pin = store.pin_export(PoolTier::Dram, c.key, 0, true).unwrap();
         assert!(pin.packed_offer().is_some());
         drop(pin);
-        store.retired(c.key, PoolTier::Dram, Retirement::Moved);
+        store.retired(c.key, PoolTier::Dram, Retirement::Moved, &retiring);
         store.poll(&mut Vec::new()).unwrap();
         assert_clean_slots(&store.core);
         store.close().unwrap();
@@ -6400,5 +6867,488 @@ mod tests {
         assert!(store.record(&child.key).is_some());
         assert_clean_slots(&store.core);
         store.close().unwrap();
+    }
+
+    #[test]
+    fn zero_intake_spill_uses_bounded_headroom_and_retains_warm_dram() {
+        use crate::store::TierStore;
+
+        let layout = layout();
+        let record_slots = layout.record_slots(1, true);
+        let total_slots = 100 * record_slots;
+        let (mut store, _) = announced_store(total_slots, 0, false);
+
+        // Fill 80% of warm DRAM: above bounded headroom (5% of total_slots), so poll
+        // retains every warm record without retiring anything.
+        for salt in 1..=80u32 {
+            let h = history(PT, salt);
+            let root = published(&h, PT, None, 0, salt);
+            store_and_announce(&mut store, &[&root]);
+        }
+        store.set_spill(true);
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(
+            store.take_retiring().is_empty(),
+            "zero-intake spill must retain warm DRAM while free slots exceed bounded headroom"
+        );
+        assert_eq!(store.index().len(), 80);
+
+        // Fill up to 98% of warm DRAM (free slots drop below bounded headroom): poll
+        // proactively retires only enough cold leaves to restore headroom.
+        store.set_spill(false);
+        for salt in 81..=98u32 {
+            let h = history(PT, salt);
+            let root = published(&h, PT, None, 0, salt);
+            store_and_announce(&mut store, &[&root]);
+        }
+        store.set_spill(true);
+        store.poll(&mut Vec::new()).unwrap();
+        let offers = store.take_retiring();
+        let target_headroom = crate::store::headroom(
+            total_slots as u64,
+            layout.row_slots().max(1) as u64,
+        ) as usize;
+        let expected_offers = target_headroom
+            .saturating_sub(2 * record_slots)
+            .div_ceil(record_slots);
+        assert_eq!(offers.len(), expected_offers);
+        assert!(offers.len() > 0 && offers.len() <= 10);
+        for offer in &offers {
+            store.retired(
+                offer.key,
+                PoolTier::Dram,
+                Retirement::Moved,
+                std::slice::from_ref(offer),
+            );
+        }
+        assert_eq!(store.index().len(), 98);
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(
+            store.take_retiring().is_empty(),
+            "persisted clean L1 records must not be re-offered in a loop"
+        );
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn retained_clean_l1_copy_serves_local_lookup_fetch_and_child_ancestor_without_full_root_copy()
+    {
+        use crate::store::TierStore;
+
+        let (mut store, gpu) = announced_store(16, 0, false);
+
+        let h = history(4 * PT, 1);
+        for page in 0..4u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(page, vec![(page + 11) as u8; PAGE as usize]);
+        }
+        gpu.rows.lock().unwrap().insert(1, vec![0x41; ROW as usize]);
+        gpu.rows.lock().unwrap().insert(2, vec![0x42; ROW as usize]);
+
+        let root = published(&h, 2 * PT, None, 0, 1);
+        store_and_announce(&mut store, &[&root]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        store.set_spill(true);
+        assert!(store.core.retire_for(1));
+        let offers = store.take_retiring();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].key, root.key);
+        store.retired(root.key, PoolTier::Dram, Retirement::Moved, &offers);
+
+        // `root` stays resident in L1 as a clean copy and is not re-offered on poll.
+        assert!(store.index().contains(&root.key));
+        assert!(store.core.persisted_in_pool.contains_key(&root.key));
+        assert_eq!(store.core.clean_slots, store.layout().record_slots(2, true));
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(store.take_retiring().is_empty());
+
+        // Subsequent lookup and fetch hit local DRAM directly with exact bytes.
+        let hit = store.lookup(&h, 0, u64::MAX).expect("retained L1 hit");
+        assert_eq!((hit.key, hit.tier, hit.pages), (root.key, Tier::Dram, 2));
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: root.key,
+                    pages: vec![PageId(50), PageId(51)],
+                    slot: StateSlotId(9),
+                },
+            )
+            .unwrap();
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Fetched { key, result: Ok(_) } if *key == root.key)
+        });
+        assert_eq!(gpu.pages.lock().unwrap()[&50], vec![11u8; PAGE as usize]);
+        assert_eq!(gpu.pages.lock().unwrap()[&51], vec![12u8; PAGE as usize]);
+        assert_eq!(gpu.rows.lock().unwrap()[&9], vec![0x41u8; ROW as usize]);
+
+        // Publishing a child links under retained `root` and copies only its 2-page tail.
+        let child = published(&h, 4 * PT, Some(2 * PT), 0, 2);
+        assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_) , .. } if *key == child.key)
+        });
+        assert_eq!(store.index()[&child.key].parent, Some(root.key));
+        assert_eq!(store.index()[&child.key].tail_pages, 2);
+        assert_eq!(
+            store.stats().root_records[0][crate::RootReason::NoHeldAncestor as usize],
+            0
+        );
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn clean_slots_and_handover_invalidation_across_pin_promote_fork_thin_and_blocked_ancestor() {
+        let mut core = store_core(16, 8, false);
+        let h = history(4 * PT, 1);
+        let root = published(&h, PT, None, 0, 1);
+        let parent = published(&h, 2 * PT, Some(PT), 0, 2);
+        let covered_child = published(&h, 2 * PT + 1, Some(2 * PT), 0, 3);
+        for cp in [&root, &parent, &covered_child] {
+            assert!(core.store(cp).unwrap());
+            finish(&mut core);
+        }
+        // `covered_child` is a same-page Endpoint covered by `parent`, so it stored no row.
+        assert!(!core.index[&covered_child.key].row);
+        announce_all(&mut core);
+        core.set_spill(true);
+
+        // Hand off the full chain `root -> parent -> covered_child`.
+        assert!(core.retire_for(1));
+        assert_eq!(core.retiring.pop().unwrap().key, covered_child.key);
+        retire_path_moved(&mut core, &covered_child.key);
+        assert_eq!(core.persisted_in_pool.len(), 3);
+        assert_clean_slots(&core);
+        let total_clean = core.clean_slots;
+        assert_eq!(
+            total_clean,
+            core.index[&root.key].location.slots()
+                + core.index[&parent.key].location.slots()
+                + core.index[&covered_child.key].location.slots()
+        );
+        assert_eq!(core.index[&covered_child.key].location.slots(), 0);
+        assert_eq!(
+            core.reclaimable_clean_slots(),
+            total_clean,
+            "evictable zero-slot covered child must not block reclaiming its ancestors"
+        );
+        // A pinned zero-slot leaf still blocks its ancestors until unpinned.
+        core.pin_record(&covered_child.key).unwrap();
+        assert_eq!(core.reclaimable_clean_slots(), 0);
+        core.unpin_record(&covered_child.key).unwrap();
+        assert_eq!(core.reclaimable_clean_slots(), total_clean);
+
+        // 1. Pinning/unpinning updates `clean_slots` accurately.
+        core.pin_record(&parent.key).unwrap();
+        assert_eq!(
+            core.clean_slots,
+            total_clean - core.index[&parent.key].location.slots()
+        );
+        assert_clean_slots(&core);
+        core.unpin_record(&parent.key).unwrap();
+        assert_eq!(core.clean_slots, total_clean);
+        assert_clean_slots(&core);
+
+        // 2. Role promotion (`Endpoint -> Message`) invalidates handover and drops `clean_slots`.
+        core.promote_role(&parent.key, crate::CaptureRole::Message);
+        assert!(!core.persisted_in_pool.contains_key(&parent.key));
+        assert_eq!(
+            core.clean_slots,
+            total_clean - core.index[&parent.key].location.slots()
+        );
+        assert_clean_slots(&core);
+
+        // Re-handover with `Message` restores clean status.
+        assert!(core.retire_for(1));
+        assert_eq!(core.retiring.pop().unwrap().key, covered_child.key);
+        retire_path_moved(&mut core, &covered_child.key);
+        assert!(core.persisted_in_pool.contains_key(&parent.key));
+        assert_eq!(core.clean_slots, total_clean);
+        assert_clean_slots(&core);
+
+        // 3. Forking a non-fork persisted parent (`children` 1 -> 2) invalidates parent's handover.
+        let branch = published(&h, 3 * PT, Some(2 * PT), 0, 4);
+        assert!(core.store(&branch).unwrap());
+        finish(&mut core);
+        assert!(!core.persisted_in_pool.contains_key(&parent.key));
+        assert_clean_slots(&core);
+
+        // 4. Clean ancestor blocked behind an unpersisted leaf is excluded from reclaimable slots.
+        announce_all(&mut core);
+        assert!(core.persisted_in_pool.contains_key(&root.key));
+        assert!(!core.persisted_in_pool.contains_key(&branch.key));
+        assert!(
+            core.reclaimable_clean_slots() < core.clean_slots,
+            "root blocked behind unpersisted branch must not count as immediately reclaimable"
+        );
+
+        // 5. Same-page covered child with a local row loses clean status if its parent's row drops.
+        let h2 = history(3 * PT, 2);
+        let p2_root = published(&h2, PT, None, 10, 10);
+        let p2 = published(&h2, 2 * PT, Some(PT), 10, 11);
+        let mut c2 = published(&h2, 2 * PT + 1, Some(2 * PT), 10, 12);
+        // Insert c2 with a row locally while covered by p2 (e.g. from earlier capture).
+        assert!(core.store(&p2_root).unwrap());
+        finish(&mut core);
+        assert!(core.store(&p2).unwrap());
+        finish(&mut core);
+        assert!(
+            core.allocate(c2.key, Some(p2.key), c2.bucket, 0, true, true)
+                .unwrap()
+                .is_some()
+        );
+        core.complete_record(&c2.key, true).unwrap();
+        assert!(core.index[&c2.key].row && !core.offers_row(&core.index[&c2.key]));
+        announce_all(&mut core);
+        assert!(core.retire_for(100));
+        for offered in std::mem::take(&mut core.retiring) {
+            if offered.key == c2.key {
+                retire_path_moved(&mut core, &c2.key);
+            } else {
+                core.retired(&offered.key, Retirement::Failed, &[]);
+            }
+        }
+        assert!(core.persisted_in_pool.contains_key(&c2.key));
+        assert!(!core.persisted_in_pool[&c2.key].row);
+        assert!(core.drop_row(&p2.key));
+        assert!(
+            !core.persisted_in_pool.contains_key(&c2.key),
+            "dropping same-page parent row must invalidate covered child's row-less handover"
+        );
+        assert_clean_slots(&core);
+        c2.capture_role = crate::CaptureRole::Anchor;
+        core.promote_role(&c2.key, c2.capture_role);
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn shutdown_drain_skips_persisted_clean_l1_and_flushes_dirty_and_promoted_ancestors() {
+        use crate::store::TierStore;
+
+        let (mut store, _) = announced_store(32, 0, false);
+
+        let h = history(2 * PT, 1);
+        let parent = published(&h, PT, None, 0, 1);
+        let child = published(&h, 2 * PT, Some(PT), 0, 2);
+        store_and_announce(&mut store, &[&parent, &child]);
+        store.set_spill(true);
+        assert_eq!(store.pending_pool_drain(), 2);
+
+        // Hand off `parent -> child`: both stay resident in L1 and drain count drops to 0.
+        assert!(store.core.retire_for(1));
+        let offers = store.take_retiring();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].key, child.key);
+        let path = offered_path(&store.core, child.key);
+        store.retired(child.key, PoolTier::Dram, Retirement::Moved, &path);
+        assert_eq!(store.index().len(), 2);
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_eq!(store.begin_pool_drain(), Some((0, 0)));
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(store.take_retiring().is_empty());
+
+        // Promote `parent` to Anchor while `child` remains clean: drain must flush `parent`
+        // via its clean leaf `child` and finish once re-acknowledged.
+        let mut promoted = parent.clone();
+        promoted.capture_role = crate::CaptureRole::Anchor;
+        assert_eq!(store.store(&promoted).unwrap(), StoreOutcome::Present);
+        assert_eq!(store.pending_pool_drain(), 1);
+        store.poll(&mut Vec::new()).unwrap();
+        let drain_offers = store.take_retiring();
+        assert_eq!(drain_offers.len(), 1);
+        assert_eq!(drain_offers[0].key, child.key);
+        let updated_path = offered_path(&store.core, child.key);
+        assert_eq!(updated_path[0].capture_role, crate::CaptureRole::Anchor);
+        store.retired(child.key, PoolTier::Dram, Retirement::Moved, &updated_path);
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_eq!(store.index().len(), 2);
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn local_child_eviction_invalidates_descendant_row_handover_and_reoffers_tip_on_shutdown() {
+        use crate::store::TierStore;
+
+        let layout = layout();
+        let record_slots = layout.record_slots(1, true);
+        // Leave > 2 * row_slots free during setup so `thin_rows()` preserves `parent`'s row,
+        // while a 4-page incoming record still needs to evict `child` under pressure.
+        let extra_free = layout.row_slots() * 2 + 1;
+        let (mut store, _) = announced_store(3 * record_slots + extra_free, 0, false);
+
+        let h = history(3 * PT, 1);
+        let root = published(&h, PT, None, 0, 1);
+        let parent = published(&h, 2 * PT, Some(PT), 0, 2);
+        let child = published(&h, 3 * PT, Some(2 * PT), 0, 3);
+        store_and_announce(&mut store, &[&root, &parent, &child]);
+        store.set_spill(true);
+        assert_eq!(store.pending_pool_drain(), 3);
+
+        // Hand off `root -> parent -> child`: `parent` is an interior cross-page Endpoint
+        // whose `offered.descendant_row == true` lets the manager omit `parent`'s row.
+        assert!(store.core.retire_for(1));
+        let offers = store.take_retiring();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].key, child.key);
+        let path = offered_path(&store.core, child.key);
+        assert!(path[0].row && path[0].descendant_row);
+        assert!(path[1].row && path[1].descendant_row);
+        assert!(path[2].row && !path[2].descendant_row);
+        store.retired(child.key, PoolTier::Dram, Retirement::Moved, &path);
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert!(store.core.persisted_in_pool[&parent.key].descendant_row);
+        assert_clean_slots(&store.core);
+
+        // Pin `parent` (e.g. active local reader/export) so pressure evicts clean `child`
+        // rather than thinning `parent`'s row, exposing `parent` as a tip with its own row.
+        store.pin_record(&parent.key).unwrap();
+        let incoming_pages = (extra_free + record_slots - layout.row_slots()) as u64;
+        let incoming = published(
+            &history(incoming_pages * PT, 99),
+            incoming_pages * PT,
+            None,
+            10,
+            4,
+        );
+        assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Queued);
+        assert!(!store.index().contains(&child.key));
+        assert!(store.index().contains(&parent.key));
+        assert_eq!(store.index()[&parent.key].children(), 0);
+        assert!(store.index()[&parent.key].row);
+        assert!(
+            !store.core.persisted_in_pool.contains_key(&parent.key),
+            "evicting the only descendant must invalidate a descendant-row handover"
+        );
+        assert!(
+            store.core.persisted_in_pool.contains_key(&root.key),
+            "root still has ready child `parent` offering a row"
+        );
+        assert_clean_slots(&store.core);
+        assert!(store.pending_pool_drain() > 0);
+
+        // Finish announcing and handing off `incoming` while `parent` stays pinned,
+        // then unpin `parent` so only `parent` remains pending shutdown drain.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !store.core.announced.contains(&incoming.key) {
+            assert!(Instant::now() < deadline);
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::yield_now();
+        }
+        let mut inc_offers = store.take_retiring();
+        if inc_offers.is_empty() {
+            assert!(store.core.retire_for(1));
+            inc_offers = store.take_retiring();
+        }
+        assert_eq!(inc_offers.len(), 1);
+        assert_eq!(inc_offers[0].key, incoming.key);
+        store.retired(incoming.key, PoolTier::Dram, Retirement::Moved, &inc_offers);
+        store.unpin_record(&parent.key).unwrap();
+        assert!(!store.core.persisted_in_pool.contains_key(&parent.key));
+        assert_eq!(
+            store.core.clean_slots,
+            store.index()[&root.key].location.slots()
+                + store.index()[&incoming.key].location.slots()
+        );
+        assert_clean_slots(&store.core);
+        assert_eq!(store.pending_pool_drain(), 1);
+
+        // Shutdown drain must re-offer `parent`'s newly exposed tip row (`descendant_row == false`).
+        assert!(matches!(store.begin_pool_drain(), Some((1, bytes)) if bytes > 0));
+        store.poll(&mut Vec::new()).unwrap();
+        let drain_offers = store.take_retiring();
+        assert_eq!(drain_offers.len(), 1);
+        assert_eq!(drain_offers[0].key, parent.key);
+        assert!(drain_offers[0].row);
+        assert!(!drain_offers[0].descendant_row);
+        let tip_path = offered_path(&store.core, parent.key);
+        store.retired(parent.key, PoolTier::Dram, Retirement::Moved, &tip_path);
+        assert!(!store.core.persisted_in_pool[&parent.key].descendant_row);
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_clean_slots(&store.core);
+
+        // Explicit `remove_record` of `parent` also invalidates `root`'s descendant-row handover.
+        store.remove_record(&parent.key).unwrap();
+        assert!(!store.core.persisted_in_pool.contains_key(&root.key));
+        assert_eq!(store.pending_pool_drain(), 1);
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn row_only_inbound_restore_does_not_train_bulk_inbound_rate() {
+        let mut core = store_core(16, 4, false);
+        let full = history(3 * PT, 7);
+        let cp = published(&full, 2 * PT + 5, None, 0, 1);
+        assert!(core.store(&cp).unwrap());
+        finish(&mut core);
+
+        // Lookup from `2 * PT` requires 0 KV pages (row-only restore).
+        let hit = core.lookup(&full, 2 * PT, u64::MAX).unwrap();
+        assert_eq!(hit.pages, 0);
+        assert_eq!(hit.key, cp.key);
+        let ticket = InboundTicket {
+            key: cp.key,
+            pages: Vec::new(),
+            slot: StateSlotId(7),
+        };
+        core.fetch_chain(&hit.chain, ticket).unwrap();
+        let mut submitted = Vec::new();
+        core.pump(&mut |job| {
+            submitted.push(job);
+            Ok(())
+        });
+        assert_eq!(submitted.len(), 1);
+        assert!(submitted[0].pages.is_empty() && submitted[0].row.is_some());
+        core.absorb(Reply {
+            id: submitted[0].id,
+            window: submitted[0].window,
+            direction: Direction::In,
+            result: Ok(()),
+            bytes: ROW,
+            elapsed: Duration::from_millis(50),
+        });
+        let mut events = Vec::new();
+        core.settle(&mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Ok(bytes) }] if *key == cp.key && *bytes == ROW
+        ));
+        assert_eq!(
+            core.stats().inbound_rate,
+            INITIAL_MEMORY_RATE,
+            "row-only restore must not train bulk DRAM inbound_rate"
+        );
+
+        // A bulk restore (`pages > 0`) still trains `inbound_rate`.
+        let bulk_hit = core.lookup(&full, 0, u64::MAX).unwrap();
+        assert_eq!(bulk_hit.pages, 2);
+        let bulk_ticket = InboundTicket {
+            key: cp.key,
+            pages: vec![PageId(10), PageId(11)],
+            slot: StateSlotId(8),
+        };
+        core.fetch_chain(&bulk_hit.chain, bulk_ticket).unwrap();
+        submitted.clear();
+        core.pump(&mut |job| {
+            submitted.push(job);
+            Ok(())
+        });
+        assert_eq!(submitted.len(), 1);
+        core.absorb(Reply {
+            id: submitted[0].id,
+            window: submitted[0].window,
+            direction: Direction::In,
+            result: Ok(()),
+            bytes: 2 * PAGE + ROW,
+            elapsed: Duration::from_millis(50),
+        });
+        events.clear();
+        core.settle(&mut events);
+        assert!(core.stats().inbound_rate != INITIAL_MEMORY_RATE);
     }
 }

@@ -83,6 +83,11 @@ impl crate::store::TierStore for Tiers {
     fn begin_pool_drain(&mut self) -> Option<(usize, u64)> {
         self.0.as_mut()?.begin_pool_drain()
     }
+    fn pending_pool_drain(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |tiers| tiers.pending_pool_drain())
+    }
     fn announce_to(&mut self, announcer: crate::pool::Announcer) {
         if let Some(tiers) = &mut self.0 {
             tiers.announce_to(announcer);
@@ -114,9 +119,15 @@ impl crate::store::TierStore for Tiers {
             .map(|tiers| tiers.take_retiring())
             .unwrap_or_default()
     }
-    fn retired(&mut self, key: PrefixKey, tier: crate::pool::Tier, how: crate::Retirement) {
+    fn retired(
+        &mut self,
+        key: PrefixKey,
+        tier: crate::pool::Tier,
+        how: crate::Retirement,
+        offered: &[crate::Retiring],
+    ) {
         if let Some(tiers) = &mut self.0 {
-            tiers.retired(key, tier, how);
+            tiers.retired(key, tier, how, offered);
         }
     }
 }

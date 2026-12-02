@@ -98,6 +98,9 @@ pub struct HostHit {
     pub pages: usize,
     pub bytes: u64,
     pub tier: Tier,
+    /// True when the restore will be served from a remote/shared pool candidate
+    /// rather than this instance's local host store.
+    pub pooled: bool,
     pub estimated_seconds: f64,
     pub chain: index::Match,
 }
@@ -238,10 +241,19 @@ pub struct StoreStats {
     pub slots_total: usize,
     pub intake_slots: usize,
     pub memory_bytes: u64,
+    /// Ready indexed checkpoint records on disk.
     pub disk_records: usize,
+    /// Logical length in bytes of ready indexed checkpoint records on disk.
     pub disk_bytes: u64,
+    /// Uncommitted checkpoint records reserved against the disk cache budget.
+    pub disk_reserved_records: usize,
+    /// Disk cache budget bytes reserved for uncommitted checkpoint records.
+    pub disk_reserved_bytes: u64,
     pub outbound_rate: f64,
     pub inbound_rate: f64,
+    /// Pool restore rate estimates used for source ranking by source level:
+    /// `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]`. `None` for non-pooled stores.
+    pub pool_inbound_rates: Option<[f64; 4]>,
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
@@ -281,7 +293,9 @@ pub struct Retiring {
 /// How the move of a retiring record ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retirement {
-    /// The next tier holds a committed copy: the tier drops its own.
+    /// The next tier holds a committed copy. A pass-through tier drops its own
+    /// copy immediately; warm L1 retains an acknowledged copy until local
+    /// eviction or removal, so acknowledgment alone does not release its slots.
     Moved,
     /// The leaf moved after an ancestor was refused. Its ancestors stay local.
     MovedLeaf,
@@ -356,10 +370,11 @@ pub trait HostStore {
     /// worker delivered them, so the announced holdings may be stale and must be
     /// announced again in full.
     fn evictions_lost(&mut self) {}
-    /// Start looking for pool candidates when a request queues, or replace a
-    /// ticket that will never be answered when the request is next selected for
-    /// admission. `None` when no lookup is wanted or possible.
-    fn begin_lookup(&mut self, _history: &dyn History) -> Option<LookupTicket> {
+    /// Start looking for pool candidates above `resident` when a request
+    /// queues, or replace a ticket that will never be answered when the
+    /// request is next selected for admission. `None` when no lookup is wanted
+    /// or possible.
+    fn begin_lookup(&mut self, _history: &dyn History, _resident: u64) -> Option<LookupTicket> {
         None
     }
     /// [`HostStore::lookup`] for a request that holds `ticket`. Without a ticket,
@@ -379,9 +394,13 @@ pub trait HostStore {
 pub trait TierStore: HostStore {
     /// Persist optional host records before pool teardown, retaining transfer owners.
     fn drain_on_shutdown(&mut self) {}
-    /// Switch direct DRAM retention to pass-through and count resident and deferred captures.
+    /// Switch direct DRAM retention to drain mode and count unpersisted resident and deferred captures.
     fn begin_pool_drain(&mut self) -> Option<(usize, u64)> {
         None
+    }
+    /// Local DRAM records that still need pool handover before shutdown drain can finish.
+    fn pending_pool_drain(&self) -> usize {
+        self.stats().memory_records
     }
     /// Announce what this store's tiers hold, now and as they change, through
     /// `announcer`, and serve them as exports. Nothing is recorded before this.
@@ -410,8 +429,15 @@ pub trait TierStore: HostStore {
     fn retirement_predecessor(&self, _key: PrefixKey, _candidates: bool) -> Option<Retiring> {
         None
     }
-    /// The move of a retiring record ended.
-    fn retired(&mut self, _key: PrefixKey, _tier: PoolTier, _how: Retirement) {}
+    /// The move of a retiring record ended after offering `offered` to the manager.
+    fn retired(
+        &mut self,
+        _key: PrefixKey,
+        _tier: PoolTier,
+        _how: Retirement,
+        _offered: &[Retiring],
+    ) {
+    }
 }
 
 /// Bytes per second assumed for a tier before its first transfers are measured.
@@ -419,6 +445,14 @@ pub const INITIAL_MEMORY_RATE: f64 = 20e9;
 pub const INITIAL_STAGED_DISK_RATE: f64 = 3e9;
 /// Prefill tokens per second assumed before the worker supplies a measurement.
 pub const INITIAL_PREFILL_RATE: f64 = 8000.0;
+
+/// A restore is worthwhile when its transfer (plus any accumulated wait)
+/// takes less than half the GPU prefill time it replaces.
+pub fn worth_restore(transfer_seconds: f64, prefill_saved_seconds: f64) -> bool {
+    transfer_seconds.is_finite()
+        && prefill_saved_seconds.is_finite()
+        && transfer_seconds < 0.5 * prefill_saved_seconds
+}
 
 /// A fetch is worthwhile when the transfer takes less than half the prefill it replaces.
 pub fn worth_fetching(hit: &HostHit, prefill_tokens_per_second: f64) -> bool {
@@ -435,10 +469,13 @@ pub fn worth_transfer(
     estimated_seconds: f64,
     prefill_tokens_per_second: f64,
 ) -> bool {
-    if !estimated_seconds.is_finite() || !prefill_tokens_per_second.is_finite() {
+    if !prefill_tokens_per_second.is_finite() {
         return false;
     }
-    estimated_seconds < 0.5 * gained_tokens as f64 / prefill_tokens_per_second.max(1.0)
+    worth_restore(
+        estimated_seconds,
+        gained_tokens as f64 / prefill_tokens_per_second.max(1.0),
+    )
 }
 
 #[cfg(test)]
@@ -458,6 +495,7 @@ mod tests {
             pages: 125,
             bytes: 1 << 30,
             tier: Tier::Dram,
+            pooled: false,
             estimated_seconds: 0.4,
             chain: index::Match {
                 key,
@@ -475,5 +513,9 @@ mod tests {
         assert!(!worth_fetching(&slow, 8000.0));
         assert!(!worth_transfer(8000, 0.1, f64::NAN));
         assert!(!worth_transfer(8000, f64::NAN, 8000.0));
+        assert!(worth_restore(0.49, 1.0));
+        assert!(!worth_restore(0.50, 1.0));
+        assert!(!worth_restore(0.1, f64::INFINITY));
+        assert!(!worth_restore(f64::NAN, 1.0));
     }
 }

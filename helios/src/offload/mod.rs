@@ -174,7 +174,7 @@ pub fn input_staging_bytes(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupOutcome {
     NoMatch,
     CostRejected,

@@ -72,6 +72,7 @@ impl Fixture {
                                 ready: node.ready,
                                 last_use: node.last_use,
                                 child_count: node.child_count,
+                                only_child: node.only_child,
                                 direct_pins: node.direct_pins,
                                 pins: node.pins,
                                 accessed: node.accessed,

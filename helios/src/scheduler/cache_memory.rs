@@ -197,6 +197,77 @@ fn select_snapshots(
     best.map(|(_, a, b)| vec![candidates[a].0, candidates[b].0])
 }
 
+/// Populates `scratch` with a prefix sum of pages having zero non-evictable (blocked)
+/// snapshot owners so `page_pressure_victim_priority` tests any candidate's snapshot span
+/// in O(1) without allocating per victim or cloning `page_snapshot_refs`. Returns `false`
+/// when every owned snapshot is either evictable or already retiring (zero pages are
+/// blocked anywhere in the pool).
+fn fill_freeable_page_prefix(
+    scratch: &mut Vec<i32>,
+    snapshot_pages: &[std::ops::Range<u32>],
+    page_snapshot_refs: &[u32],
+    total_owned_snapshots: usize,
+    evictable_count: usize,
+    evictable_snapshots: impl IntoIterator<Item = SnapshotId>,
+    retiring_count: usize,
+    retiring_snapshots: impl IntoIterator<Item = SnapshotId>,
+) -> bool {
+    if evictable_count.saturating_add(retiring_count) >= total_owned_snapshots {
+        return false;
+    }
+    let num_pages = page_snapshot_refs.len();
+    scratch.clear();
+    scratch.resize(num_pages + 1, 0);
+    for snapshot in evictable_snapshots.into_iter().chain(retiring_snapshots) {
+        if let Some(range) = snapshot_pages.get(snapshot.0 as usize)
+            && range.start < range.end
+        {
+            scratch[range.start as usize] += 1;
+            scratch[range.end as usize] -= 1;
+        }
+    }
+    let mut unblocked_refs = 0i32;
+    let mut freeable_count = 0i32;
+    for (page, &total_refs) in page_snapshot_refs.iter().enumerate() {
+        unblocked_refs += scratch[page];
+        scratch[page] = freeable_count;
+        if total_refs as i32 <= unblocked_refs {
+            freeable_count += 1;
+        }
+    }
+    scratch[num_pages] = freeable_count;
+    true
+}
+
+/// Under page pressure, prefer victims that can release at least one usable KV page
+/// (leaf tail pages, or snapshot-backing pages not held by any non-evictable owner)
+/// over rows whose entire backing span is blocked by non-evictable owners. Among
+/// candidates with equal page-release potential, preserve reuse protection and demand
+/// recency (`use_epoch`), and within the same protection tier and epoch prefer
+/// role-preserving single-child compactions that retain all KV pages.
+fn page_pressure_victim_priority(
+    snapshot_pages: &[std::ops::Range<u32>],
+    freeable_prefix: Option<&[i32]>,
+    node: &crate::cache::Checkpoint,
+    role_preserving_compaction: bool,
+) -> (bool, bool, u64, bool) {
+    let can_free_page = (node.child_count() == 0 && !node.tail_pages().is_empty())
+        || snapshot_pages
+            .get(node.snapshot().0 as usize)
+            .is_some_and(|range| {
+                range.start < range.end
+                    && freeable_prefix.is_none_or(|prefix| {
+                        prefix[range.end as usize] - prefix[range.start as usize] > 0
+                    })
+            });
+    (
+        !can_free_page,
+        node.is_protected(),
+        node.retention_rank().use_epoch,
+        !role_preserving_compaction,
+    )
+}
+
 impl RequestScheduler {
     pub fn share_snapshot_pages(&mut self, ranges: &[std::ops::Range<u32>]) -> Result<()> {
         if self.submitted != Fence(0)
@@ -336,21 +407,28 @@ impl RequestScheduler {
         let keep_pages = keep_pages.max(self.decode_growth_pages());
         let mut cache = self.cache.clone();
         let mut backing = self.free_backing();
+        let mut available_pages = self.free_pages.len();
         let mut free_snapshots = self.free_snapshots.clone();
         let mut refs = self.page_snapshot_refs.clone();
         let mut victims = Vec::new();
         let mut remaining_budget = protected_token_budget;
+        let mut scratch = self.freeable_prefix_scratch.borrow_mut();
+        let mut prefix_state: Option<bool> = None;
         loop {
             let candidates =
                 allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
-            if let Some(snapshots) = select_snapshots(
-                &backing,
-                &refs,
-                &self.snapshot_pages,
-                candidates.as_ref().unwrap_or(&free_snapshots),
-                keep_pages,
-                rows,
-            ) {
+            let active_candidates = candidates.as_ref().unwrap_or(&free_snapshots);
+            if available_pages >= keep_pages
+                && active_candidates.len() >= rows
+                && let Some(snapshots) = select_snapshots(
+                    &backing,
+                    &refs,
+                    &self.snapshot_pages,
+                    active_candidates,
+                    keep_pages,
+                    rows,
+                )
+            {
                 return Some(SnapshotQuote {
                     witness: snapshots.clone(),
                     snapshots,
@@ -361,19 +439,99 @@ impl RequestScheduler {
                     protected_token_budget,
                 });
             }
-            let (id, spent) =
-                cache.eviction_candidate_within_budget(Some(rank), true, remaining_budget)?;
+            let page_pressure = !self.snapshot_pages.is_empty() && available_pages < keep_pages;
+            let (id, spent) = if page_pressure {
+                let has_prefix = match prefix_state {
+                    Some(has_prefix) => has_prefix,
+                    None => {
+                        let evictable_count = cache
+                            .evictable_snapshots(Some(rank), true, remaining_budget)
+                            .count();
+                        if evictable_count == 0 {
+                            return None;
+                        }
+                        let total_owned =
+                            (self.limits.snapshots as usize).saturating_sub(free_snapshots.len());
+                        let built = fill_freeable_page_prefix(
+                            &mut scratch,
+                            &self.snapshot_pages,
+                            &refs,
+                            total_owned,
+                            evictable_count,
+                            cache.evictable_snapshots(Some(rank), true, remaining_budget),
+                            0,
+                            std::iter::empty(),
+                        );
+                        prefix_state = Some(built);
+                        built
+                    }
+                };
+                let freeable_prefix = has_prefix.then_some(scratch.as_slice());
+                cache.eviction_candidate_with_priority(
+                    Some(rank),
+                    true,
+                    remaining_budget,
+                    |node, role_preserving| {
+                        page_pressure_victim_priority(
+                            &self.snapshot_pages,
+                            freeable_prefix,
+                            node,
+                            role_preserving,
+                        )
+                    },
+                )?
+            } else {
+                cache.eviction_candidate_within_budget(Some(rank), true, remaining_budget)?
+            };
+            let (evicted_snapshot, invalidates_prefix) = {
+                let node = cache.checkpoint(id).ok()?;
+                let parent_count = node
+                    .parent()
+                    .and_then(|parent| cache.checkpoint(parent).ok())
+                    .map_or(0, |parent| parent.child_count());
+                let child_evictable = node
+                    .only_child()
+                    .and_then(|child| cache.checkpoint(child).ok())
+                    .is_some_and(|child| child.pin_count() == 0 && child.ready());
+                // Retiring an already-evictable victim never changes blocked snapshot refs
+                // unless another checkpoint enters or leaves the evictable set:
+                // - Leaf retirement lowering a parent's child_count from 2 -> 1 can make
+                //   the parent newly evictable.
+                // - Under a protected-token budget, spending budget, turning a 1-child
+                //   parent into a leaf, or compacting into an already-evictable child
+                //   can alter other checkpoints' budget eligibility (compacting above a
+                //   pinned/unready child leaves that child non-evictable).
+                let invalidates = (node.child_count() == 0 && parent_count == 2)
+                    || (remaining_budget.is_some()
+                        && (spent > 0
+                            || (node.child_count() != 0 && child_evictable)
+                            || (node.child_count() == 0 && parent_count == 1)));
+                (node.snapshot(), invalidates)
+            };
+            if invalidates_prefix {
+                prefix_state = None;
+            }
             if let Some(budget) = remaining_budget.as_mut() {
                 *budget = budget.saturating_sub(spent);
             }
             cache.evict_checkpoint(id).ok()?;
             victims.push(id);
-            let reusable = cache.advance_completed(self.completed).ok()?.reusable;
-            // Eviction only ever returns pages, so the array built once above stays exact
-            // and no per-round rescan of the free set is needed.
+            let update = cache.advance_completed(self.completed).ok()?;
+            if !update.published.is_empty()
+                || update.reusable.snapshots.len() != 1
+                || update.reusable.snapshots[0] != evicted_snapshot
+            {
+                prefix_state = None;
+            }
+            let reusable = update.reusable;
+            // Eviction only ever returns pages, so the array and free count stay exact
+            // and no per-round rescan of `backing` is needed.
             for page in reusable.pages {
-                if let Some(slot) = backing.get_mut(page.0 as usize) {
+                if let Some(slot) = backing.get_mut(page.0 as usize)
+                    && !*slot
+                {
                     *slot = true;
+                    available_pages += 1;
                 }
             }
             for snapshot in reusable.snapshots {
@@ -381,10 +539,12 @@ impl RequestScheduler {
                 if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
                     for page in range.clone() {
                         refs[page as usize] -= 1;
-                        if refs[page as usize] == 0 {
-                            if let Some(slot) = backing.get_mut(page as usize) {
-                                *slot = true;
-                            }
+                        if refs[page as usize] == 0
+                            && let Some(slot) = backing.get_mut(page as usize)
+                            && !*slot
+                        {
+                            *slot = true;
+                            available_pages += 1;
                         }
                     }
                 }
@@ -500,6 +660,9 @@ impl RequestScheduler {
 
     /// Project free backing after every already-retired owner reaches its fence.
     pub(super) fn pending_page_count(&self) -> usize {
+        if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+            return self.free_pages.len();
+        }
         let (available, _) = self.pending_backing(&Reclaimable::default());
         available.into_iter().filter(|free| *free).count()
     }
@@ -541,6 +704,119 @@ impl RequestScheduler {
             snapshots,
         )
         .is_some()
+    }
+
+    /// Retire cache entries for mandatory execution resources, preferring victims that
+    /// can release usable KV pages under page pressure (`need_pages > 0`) while preserving
+    /// reuse protection, demand recency, direct vs inherited pins, retirement fences, and
+    /// heir notices.
+    #[cfg(test)]
+    pub(super) fn evict_for_pressure(
+        &mut self,
+        need_pages: usize,
+        need_snapshots: usize,
+        backing_pressure: bool,
+    ) -> EvictionReport {
+        let mut prefix_state = None;
+        self.evict_for_pressure_cached(
+            need_pages,
+            need_snapshots,
+            backing_pressure,
+            &mut prefix_state,
+        )
+    }
+
+    /// Single-victim variant of `evict_for_pressure` that reuses `self.freeable_prefix_scratch`
+    /// and caches whether the prefix sum remains valid across iterations of a caller's
+    /// eviction loop (`None` = rebuild, `Some(false)` = zero blocked snapshots,
+    /// `Some(true)` = `self.freeable_prefix_scratch` holds the current prefix).
+    pub(super) fn evict_for_pressure_cached(
+        &mut self,
+        need_pages: usize,
+        need_snapshots: usize,
+        backing_pressure: bool,
+        prefix_state: &mut Option<bool>,
+    ) -> EvictionReport {
+        let page_pressure = !self.snapshot_pages.is_empty() && need_pages > 0 && backing_pressure;
+        if !page_pressure {
+            *prefix_state = None;
+            return self.evict(EvictionTarget {
+                pages: need_pages,
+                snapshots: need_snapshots,
+            });
+        }
+        let has_prefix = match *prefix_state {
+            Some(has_prefix) => has_prefix,
+            None => {
+                let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
+                if evictable_count == 0 {
+                    return EvictionReport::default();
+                }
+                let retiring: BTreeSet<SnapshotId> =
+                    if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+                        BTreeSet::new()
+                    } else {
+                        self.cache
+                            .pending_retirement()
+                            .iter()
+                            .map(|retirement| retirement.snapshot)
+                            .chain(self.retired.iter().flat_map(|retirement| {
+                                retirement.snapshots.iter().flatten().copied()
+                            }))
+                            .collect()
+                    };
+                let total_owned =
+                    (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+                let scratch = self.freeable_prefix_scratch.get_mut();
+                let built = fill_freeable_page_prefix(
+                    scratch,
+                    &self.snapshot_pages,
+                    &self.page_snapshot_refs,
+                    total_owned,
+                    evictable_count,
+                    self.cache.evictable_snapshots(None, false, None),
+                    retiring.len(),
+                    retiring.iter().copied(),
+                );
+                *prefix_state = Some(built);
+                built
+            }
+        };
+        let freeable_prefix =
+            has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
+        let Some((id, _)) = self.cache.eviction_candidate_with_priority(
+            None,
+            false,
+            None,
+            |node, role_preserving| {
+                page_pressure_victim_priority(
+                    &self.snapshot_pages,
+                    freeable_prefix,
+                    node,
+                    role_preserving,
+                )
+            },
+        ) else {
+            return EvictionReport::default();
+        };
+        // Retiring a leaf whose parent drops from 2 -> 1 children can make the parent newly
+        // evictable, shrinking the set of blocked snapshot owners.
+        if self.cache.checkpoint(id).is_ok_and(|node| {
+            node.child_count() == 0
+                && node
+                    .parent()
+                    .and_then(|parent| self.cache.checkpoint(parent).ok())
+                    .is_some_and(|parent| parent.child_count() == 2)
+        }) {
+            *prefix_state = None;
+        }
+        let retired = self.cache.evict_checkpoint(id).unwrap();
+        let mut report = EvictionReport::default();
+        report.pages_scheduled += retired.pages.len();
+        report.snapshots_scheduled += 1;
+        report.retired.push(retired);
+        self.record_evictions(&report);
+        report
     }
 
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
@@ -1104,11 +1380,12 @@ mod tests {
                 .collect();
             let candidates =
                 allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
+            let active_candidates = candidates.as_ref().unwrap_or(&free_snapshots);
             if let Some(snapshots) = reference_select(
                 &backing,
                 &refs,
                 &s.snapshot_pages,
-                candidates.as_ref().unwrap_or(&free_snapshots),
+                active_candidates,
                 keep_pages,
                 rows,
             ) {
@@ -1122,7 +1399,54 @@ mod tests {
                     protected_token_budget: None,
                 });
             }
-            let id = cache.eviction_candidate(Some(rank), true)?;
+            let page_pressure = !s.snapshot_pages.is_empty() && free_pages.len() < keep_pages;
+            let id = if page_pressure {
+                let evictable: BTreeSet<SnapshotId> = cache
+                    .evictable_snapshots(Some(rank), true, None)
+                    .collect();
+                if evictable.is_empty() {
+                    return None;
+                }
+                // Count non-evictable (blocked) snapshot owners directly per page
+                // without calling production prefix or victim-priority helpers.
+                let mut blocked_owners = vec![0usize; s.limits.pages as usize];
+                for snap_idx in 0..s.limits.snapshots {
+                    let snap = SnapshotId(snap_idx);
+                    if free_snapshots.contains(&snap) || evictable.contains(&snap) {
+                        continue;
+                    }
+                    if let Some(range) = s.snapshot_pages.get(snap_idx as usize) {
+                        for page in range.clone() {
+                            blocked_owners[page as usize] += 1;
+                        }
+                    }
+                }
+                cache
+                    .eviction_candidate_with_priority(
+                        Some(rank),
+                        true,
+                        None,
+                        |node, role_preserving| {
+                            let can_free_page = (node.child_count() == 0
+                                && !node.tail_pages().is_empty())
+                                || s.snapshot_pages
+                                    .get(node.snapshot().0 as usize)
+                                    .is_some_and(|range| {
+                                        (range.start..range.end)
+                                            .any(|page| blocked_owners[page as usize] == 0)
+                                    });
+                            (
+                                !can_free_page,
+                                node.is_protected(),
+                                node.retention_rank().use_epoch,
+                                !role_preserving,
+                            )
+                        },
+                    )?
+                    .0
+            } else {
+                cache.eviction_candidate(Some(rank), true)?
+            };
             cache.evict_checkpoint(id).ok()?;
             victims.push(id);
             let reusable = cache.advance_completed(s.completed).ok()?.reusable;
@@ -1729,6 +2053,102 @@ mod tests {
         );
     }
 
+    fn publish_at(
+        s: &mut RequestScheduler,
+        history: &PrefixHistory,
+        parent: Option<CheckpointId>,
+        consumed_tokens: u64,
+        tail_pages: Vec<PageId>,
+        snapshot: SnapshotId,
+        role: crate::cache::RetentionRole,
+        epoch: u64,
+    ) -> CheckpointId {
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens,
+                    tail_pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens,
+                    },
+                    ready_after: Fence(0),
+                },
+                role,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    }
+
+    fn history_fill(token: u32, len: usize) -> PrefixHistory {
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&vec![token; len], &[]).unwrap();
+        history
+    }
+
+    /// Two pinned two-node chains sharing snapshots 0..4 and pages 0..4:
+    /// - Chain A (epoch 1): `anc_a` (s0, p0) -> pinned `child_a` (s1, p1)
+    /// - Chain B (epoch 2): `anc_b` (s2, p2) -> pinned `child_b` (s3, p3)
+    fn two_overlapping_chains(
+        aliases: &[std::ops::Range<u32>],
+    ) -> (RequestScheduler, CheckpointId, CheckpointId, CheckpointId) {
+        let mut s = super::super::tests::scheduler(2, 16, aliases.len() as u32);
+        s.share_snapshot_pages(aliases).unwrap();
+        for snap in 0..4u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+            assert!(s.free_pages.remove(&PageId(snap)));
+        }
+        let hist_a = history_fill(1, 128);
+        let anc_a = publish_at(
+            &mut s,
+            &hist_a,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            crate::cache::RetentionRole::Endpoint,
+            1,
+        );
+        let child_a = publish_at(
+            &mut s,
+            &hist_a,
+            Some(anc_a),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            crate::cache::RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.pin(child_a).unwrap();
+
+        let hist_b = history_fill(2, 128);
+        let anc_b = publish_at(
+            &mut s,
+            &hist_b,
+            None,
+            64,
+            vec![PageId(2)],
+            SnapshotId(2),
+            crate::cache::RetentionRole::Endpoint,
+            2,
+        );
+        let child_b = publish_at(
+            &mut s,
+            &hist_b,
+            Some(anc_b),
+            128,
+            vec![PageId(3)],
+            SnapshotId(3),
+            crate::cache::RetentionRole::Endpoint,
+            2,
+        );
+        s.cache.pin(child_b).unwrap();
+        (s, anc_a, anc_b, child_b)
+    }
+
     #[test]
     fn retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt() {
         for preempted in [false, true] {
@@ -1736,33 +2156,23 @@ mod tests {
             s.enable_evictions();
             let mut ids = Vec::new();
             for (index, fill) in [(0usize, 10u32), (1, 20), (2, 30)] {
-                let mut history = PrefixHistory::new([9; 32]);
-                history.append(&vec![fill; 128], &[]).unwrap();
+                let history = history_fill(fill, 128);
                 let pages = vec![
                     s.free_pages.pop_first().unwrap(),
                     s.free_pages.pop_first().unwrap(),
                 ];
                 let snapshot = s.reserve_snapshot(0).unwrap();
                 let epoch = s.cache.new_use_epoch().unwrap();
-                let id = s
-                    .cache
-                    .publish_with_retention(
-                        &history,
-                        &Publication {
-                            parent: None,
-                            consumed_tokens: 128,
-                            tail_pages: pages,
-                            snapshot: StateSnapshot {
-                                id: snapshot,
-                                consumed_tokens: 128,
-                            },
-                            ready_after: Fence(0),
-                        },
-                        crate::cache::RetentionRole::Anchor,
-                        epoch,
-                    )
-                    .unwrap()
-                    .id();
+                let id = publish_at(
+                    &mut s,
+                    &history,
+                    None,
+                    128,
+                    pages,
+                    snapshot,
+                    crate::cache::RetentionRole::Anchor,
+                    epoch,
+                );
                 // Mark the two unpinned checkpoints as still in flight past completed Fence(0).
                 if index < 2 {
                     s.cache.mark_used(id, Fence(1)).unwrap();
@@ -1812,33 +2222,23 @@ mod tests {
         s.enable_evictions();
         let mut ids = Vec::new();
         for (index, fill) in [(0usize, 11u32), (1, 22), (2, 33)] {
-            let mut history = PrefixHistory::new([9; 32]);
-            history.append(&vec![fill; 128], &[]).unwrap();
+            let history = history_fill(fill, 128);
             let pages = vec![
                 s.free_pages.pop_first().unwrap(),
                 s.free_pages.pop_first().unwrap(),
             ];
             let snapshot = s.reserve_snapshot(0).unwrap();
             let epoch = s.cache.new_use_epoch().unwrap();
-            let id = s
-                .cache
-                .publish_with_retention(
-                    &history,
-                    &Publication {
-                        parent: None,
-                        consumed_tokens: 128,
-                        tail_pages: pages,
-                        snapshot: StateSnapshot {
-                            id: snapshot,
-                            consumed_tokens: 128,
-                        },
-                        ready_after: Fence(0),
-                    },
-                    crate::cache::RetentionRole::Anchor,
-                    epoch,
-                )
-                .unwrap()
-                .id();
+            let id = publish_at(
+                &mut s,
+                &history,
+                None,
+                128,
+                pages,
+                snapshot,
+                crate::cache::RetentionRole::Anchor,
+                epoch,
+            );
             if index == 0 {
                 s.cache.mark_used(id, Fence(1)).unwrap();
             }
@@ -1869,28 +2269,18 @@ mod tests {
         s.share_snapshot_pages(&[0..2, 4..6]).unwrap();
         let row1 = s.reserve_snapshot(0).unwrap();
         assert_eq!(row1, SnapshotId(0));
-        let mut history = PrefixHistory::new([9; 32]);
-        history.append(&vec![7; 64], &[]).unwrap();
+        let history = history_fill(7, 64);
         let tail_page = s.free_pages.pop_first().unwrap();
-        let cached = s
-            .cache
-            .publish_with_retention(
-                &history,
-                &Publication {
-                    parent: None,
-                    consumed_tokens: 64,
-                    tail_pages: vec![tail_page],
-                    snapshot: StateSnapshot {
-                        id: row1,
-                        consumed_tokens: 64,
-                    },
-                    ready_after: Fence(0),
-                },
-                crate::cache::RetentionRole::Anchor,
-                1,
-            )
-            .unwrap()
-            .id();
+        let cached = publish_at(
+            &mut s,
+            &history,
+            None,
+            64,
+            vec![tail_page],
+            row1,
+            crate::cache::RetentionRole::Anchor,
+            1,
+        );
         // Move the admitted pages into live private KV so finish_early cannot free them
         // into row 1's alias range, and mark row 0's cached checkpoint in flight so neither
         // row is immediately usable.
@@ -1974,5 +2364,543 @@ mod tests {
         assert_eq!(s.stats().preemptions, 0);
         assert!(s.take_evictions().is_empty());
         assert!(s.cache.checkpoint(cached).is_ok());
+    }
+
+    #[test]
+    fn page_pressure_skips_zero_release_overlapping_ancestor_for_page_releasing_victim() {
+        // Snapshots 0 and 1 share exact pages 8..12 (overlapping row releases 0 pages while
+        // the partner is pinned); snapshot 2 uniquely holds 12..16; snapshot 3 is unconflicted.
+        let (mut s, anc_a, anc_b, child_b) = two_overlapping_chains(&[8..12, 8..12, 12..16, 0..0]);
+        s.enable_evictions();
+
+        // Drain remaining free pages and trigger page-pressure eviction.
+        let held = std::mem::take(&mut s.free_pages);
+        let evicted = s.evict_for_pressure(2, 0, true);
+        assert_eq!(evicted.retired.len(), 1);
+        assert_eq!(
+            evicted.retired[0].checkpoint, anc_b,
+            "must compact anc_b (releases 4 unique pages) rather than overlapping anc_a (releases 0 pages)"
+        );
+        assert_eq!(evicted.retired[0].heir, Some(child_b));
+        assert!(s.cache.checkpoint(anc_a).is_ok());
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_page_count(), 4);
+        assert_eq!(s.cache.page_chain(child_b).unwrap(), [PageId(2), PageId(3)]);
+        assert_eq!(s.take_evictions().len(), 1);
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_preserves_recency_and_prefers_role_preserving_compaction_within_epoch() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 16, 4);
+        s.share_snapshot_pages(&[8..10, 10..12, 12..14, 0..0])
+            .unwrap();
+        for snap in 0..4u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+            s.free_pages.remove(&PageId(snap));
+        }
+
+        // Older epoch 1 leaf (s0, releases 2 backing pages + 1 tail page) vs newer epoch 2
+        // role-preserving compaction (s1, releases 2 backing pages): completion recency MUST win.
+        let hist_old = history_fill(1, 64);
+        let old_leaf = publish_at(
+            &mut s,
+            &hist_old,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+
+        let hist_new = history_fill(2, 128);
+        let new_parent = publish_at(
+            &mut s,
+            &hist_new,
+            None,
+            64,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Message,
+            2,
+        );
+        let new_child = publish_at(
+            &mut s,
+            &hist_new,
+            Some(new_parent),
+            128,
+            vec![PageId(2)],
+            SnapshotId(3),
+            RetentionRole::Anchor,
+            2,
+        );
+        s.cache.pin(new_child).unwrap();
+
+        // Same-epoch (epoch 2) Endpoint leaf (s2, releases 2 backing pages + 1 tail page).
+        let hist_same = history_fill(3, 64);
+        let same_epoch_leaf = publish_at(
+            &mut s,
+            &hist_same,
+            None,
+            64,
+            vec![PageId(3)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            2,
+        );
+
+        let held = std::mem::take(&mut s.free_pages);
+        // Step 1: older epoch 1 leaf must be evicted before epoch 2 entries (recency preserved).
+        let first = s.evict_for_pressure(1, 0, true);
+        assert_eq!(first.retired[0].checkpoint, old_leaf);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+
+        // Step 2: within epoch 2, role-preserving compaction (Message -> Anchor) releasing
+        // unique backing pages is preferred over destroying same_epoch_leaf's KV pages.
+        let second = s.evict_for_pressure(1, 0, true);
+        assert_eq!(second.retired[0].checkpoint, new_parent);
+        assert_eq!(second.retired[0].heir, Some(new_child));
+        assert!(s.cache.checkpoint(same_epoch_leaf).is_ok());
+        assert_eq!(
+            s.cache.page_chain(new_child).unwrap(),
+            [PageId(1), PageId(2)]
+        );
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_still_makes_progress_when_only_overlapping_pair_remains() {
+        let mut s = super::super::tests::scheduler(2, 16, 2);
+        // Both snapshots share exact pages 8..12 so each individually releases 0 backing pages.
+        s.share_snapshot_pages(&[8..12, 8..12]).unwrap();
+        for (fill, snap, epoch) in [(1, SnapshotId(0), 1), (2, SnapshotId(1), 2)] {
+            s.reserve_snapshot_id(snap);
+            let hist = history_fill(fill, 32);
+            publish_at(
+                &mut s,
+                &hist,
+                None,
+                32,
+                Vec::new(),
+                snap,
+                crate::cache::RetentionRole::Endpoint,
+                epoch,
+            );
+        }
+        let held = std::mem::take(&mut s.free_pages);
+        // First eviction reduces refcount 2 -> 1 (0 pages freed yet); second frees all 4 pages.
+        for expected_free in [0, 4] {
+            let report = s.evict_for_pressure(4, 0, true);
+            assert_eq!(report.retired.len(), 1);
+            let update = s.cache.advance_completed(s.completed).unwrap();
+            s.apply_completion(update);
+            assert_eq!(s.free_page_count(), expected_free);
+        }
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_evicts_cold_unpinned_overlapping_pair_before_hot_anchor() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        // Two cold unpinned checkpoints share backing band 8..12 with no pinned owner;
+        // a hot Anchor leaf holds its own tail page and backing band 12..14.
+        s.share_snapshot_pages(&[8..12, 8..12, 12..14]).unwrap();
+        for snap in 0..3u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+        assert!(s.free_pages.remove(&PageId(0)));
+        let cold1 = publish_at(
+            &mut s,
+            &history_fill(1, 32),
+            None,
+            32,
+            Vec::new(),
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let cold2 = publish_at(
+            &mut s,
+            &history_fill(2, 32),
+            None,
+            32,
+            Vec::new(),
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let hot_anchor = publish_at(
+            &mut s,
+            &history_fill(3, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(2),
+            RetentionRole::Anchor,
+            10_000,
+        );
+        let held = std::mem::take(&mut s.free_pages);
+
+        // First eviction retires cold1 (epoch 1); second retires cold2 (epoch 2) and frees
+        // the entire 4-page band 8..12 without ever touching the hot Anchor leaf.
+        let first = s.evict_for_pressure(4, 0, true);
+        assert_eq!(first.retired.len(), 1);
+        assert_eq!(first.retired[0].checkpoint, cold1);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_page_count(), 0);
+        assert!(s.cache.checkpoint(hot_anchor).is_ok());
+
+        let second = s.evict_for_pressure(4, 0, true);
+        assert_eq!(second.retired.len(), 1);
+        assert_eq!(second.retired[0].checkpoint, cold2);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_page_count(), 4);
+        assert!(
+            s.cache.checkpoint(hot_anchor).is_ok(),
+            "hot Anchor leaf must survive eviction of colder unpinned overlapping checkpoints"
+        );
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_preserves_reuse_protection_before_recency() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 16, 2);
+        s.share_snapshot_pages(&[8..10, 10..12]).unwrap();
+        for snap in 0..2u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+            assert!(s.free_pages.remove(&PageId(snap)));
+        }
+        // Older reused/protected Anchor (epoch 10) vs newer un-reused Endpoint (epoch 20).
+        let protected_anchor = publish_at(
+            &mut s,
+            &history_fill(1, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Anchor,
+            10,
+        );
+        s.cache.touch_hit(protected_anchor, 10).unwrap();
+        let newer_endpoint = publish_at(
+            &mut s,
+            &history_fill(2, 64),
+            None,
+            64,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let held = std::mem::take(&mut s.free_pages);
+
+        let report = s.evict_for_pressure(2, 0, true);
+        assert_eq!(report.retired.len(), 1);
+        assert_eq!(
+            report.retired[0].checkpoint, newer_endpoint,
+            "page-pressure eviction must retire un-reused endpoint before older protected anchor"
+        );
+        assert!(s.cache.checkpoint(protected_anchor).is_ok());
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn backing_conflict_with_sufficient_free_pages_preserves_hot_leaf_and_reclaims_cold_snapshot() {
+        use crate::cache::RetentionRole;
+        // s0 & s1 overlap on 8..12 (s1 is pinned). s2 is a hot Anchor leaf on 12..16.
+        // s3 is free and aliases 4..8 (all 4 currently free pages).
+        let mut s = super::super::tests::scheduler(2, 16, 4);
+        s.share_snapshot_pages(&[8..12, 8..12, 12..16, 4..8])
+            .unwrap();
+        for snap in 0..3u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+            assert!(s.free_pages.remove(&PageId(snap)));
+        }
+        assert!(s.free_pages.remove(&PageId(3)));
+        let hist_cold = history_fill(1, 128);
+        let cold_anc = publish_at(
+            &mut s,
+            &hist_cold,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let pinned_child = publish_at(
+            &mut s,
+            &hist_cold,
+            Some(cold_anc),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.pin(pinned_child).unwrap();
+        let hot_leaf = publish_at(
+            &mut s,
+            &history_fill(2, 128),
+            None,
+            128,
+            vec![PageId(2), PageId(3)],
+            SnapshotId(2),
+            RetentionRole::Anchor,
+            10_000,
+        );
+
+        // Four free pages (4..8) >= 2 requested (`need_pages == 0`) and one free snapshot
+        // (`s3`), yet `available_snapshot(2)` fails because `s3` aliases all 4 free pages.
+        assert_eq!(s.free_page_count(), 4);
+        assert_eq!(s.free_snapshot_count(), 1);
+        assert!(s.available_snapshot(2).is_none());
+
+        s.ensure_resources(2, 1).unwrap();
+        assert!(
+            s.cache.checkpoint(cold_anc).is_err(),
+            "need_pages == 0 backing conflict should reclaim coldest snapshot in normal order"
+        );
+        assert!(
+            s.cache.checkpoint(hot_leaf).is_ok(),
+            "unrelated hot Anchor leaf must not be evicted when free KV pages already suffice"
+        );
+        assert_eq!(s.free_page_count(), 4);
+        assert_eq!(s.available_snapshot(2), Some(SnapshotId(0)));
+    }
+
+    #[test]
+    fn backing_conflict_with_page_shortfall_skips_pinned_blocked_ancestor() {
+        // s0 & s1 overlap on 8..12 (s1 is pinned, blocking page release for s0).
+        // s2 uniquely holds 12..16 (evicting s2 frees 4 backing pages).
+        // s4 is free and aliases 4..7 (all 3 currently free pages after holding page 7).
+        let (mut s, anc_a, anc_b, child_b) =
+            two_overlapping_chains(&[8..12, 8..12, 12..16, 0..0, 4..7]);
+        // Hold page 7 (outside s4's alias range) so free_pages = 3 < 4 requested (`need_pages == 1 > 0`).
+        assert!(s.free_pages.remove(&PageId(7)));
+        assert_eq!(s.free_page_count(), 3);
+        assert_eq!(s.free_snapshot_count(), 1);
+        assert!(s.available_snapshot(4).is_none());
+
+        s.ensure_resources(4, 1).unwrap();
+        assert!(
+            s.cache.checkpoint(anc_a).is_ok(),
+            "pinned-blocked overlapping ancestor must be skipped when need_pages > 0"
+        );
+        assert!(
+            s.cache.checkpoint(anc_b).is_err(),
+            "unique-backing ancestor must be compacted to satisfy need_pages > 0"
+        );
+        assert_eq!(s.free_page_count(), 7);
+        assert_eq!(s.available_snapshot(4), Some(SnapshotId(4)));
+        assert_eq!(
+            s.cache.page_chain(child_b).unwrap(),
+            [PageId(2), PageId(3)]
+        );
+    }
+
+    #[test]
+    fn simultaneous_page_and_snapshot_exhaustion_skips_pinned_blocked_ancestor() {
+        use crate::cache::RetentionRole;
+        // 16 pages, 3 snapshots, all 3 owned (`free_snapshot_count() == 0`):
+        // - s0 (older epoch 1 ancestor) and s1 (pinned child) share alias 8..12 so evicting
+        //   s0 frees zero pages.
+        // - s2 (newer epoch 2 leaf) holds tail PageId(2) and alias 12..14 so evicting s2
+        //   supplies both a snapshot row and usable KV pages in a single eviction.
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        s.share_snapshot_pages(&[8..12, 8..12, 12..14]).unwrap();
+        for snap in 0..3u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+            assert!(s.free_pages.remove(&PageId(snap)));
+        }
+        let hist_a = history_fill(1, 128);
+        let anc_a = publish_at(
+            &mut s,
+            &hist_a,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let pinned_child = publish_at(
+            &mut s,
+            &hist_a,
+            Some(anc_a),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.pin(pinned_child).unwrap();
+        let leaf_b = publish_at(
+            &mut s,
+            &history_fill(2, 64),
+            None,
+            64,
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            2,
+        );
+
+        // Leave exactly 3 free pages (4, 5, 6) and 0 free snapshots so ensure_resources(4, 1)
+        // hits simultaneous page + snapshot exhaustion (`need_pages == 1`, `need_snapshots == 1`,
+        // `free_snapshots == 0`).
+        for page in [3u32, 7, 14, 15] {
+            assert!(s.free_pages.remove(&PageId(page)));
+        }
+        assert_eq!(s.free_page_count(), 3);
+        assert_eq!(s.free_snapshot_count(), 0);
+        assert!(s.available_snapshot(4).is_none());
+
+        s.ensure_resources(4, 1).unwrap();
+        assert_eq!(
+            s.stats().snapshot_evictions,
+            1,
+            "single eviction of leaf_b must satisfy both page and snapshot exhaustion"
+        );
+        assert!(
+            s.cache.checkpoint(anc_a).is_ok(),
+            "older pinned-blocked ancestor must be skipped when need_pages > 0 even with 0 free snapshots"
+        );
+        assert!(s.cache.checkpoint(leaf_b).is_err());
+        assert_eq!(s.free_snapshot_count(), 1);
+        assert_eq!(s.free_page_count(), 6);
+        assert_eq!(s.available_snapshot(4), Some(SnapshotId(2)));
+    }
+
+    #[test]
+    fn page_pressure_reuses_prefix_scratch_and_invalidates_on_parent_unblock() {
+        use crate::cache::RetentionRole;
+        // 16 pages, 5 snapshots:
+        // - s0 (epoch 5): 2-child root (initially non-evictable), aliases 8..10.
+        // - s1 (epoch 2): leaf child A of s0, aliases 0..0, tail PageId(1).
+        // - s2 (epoch 6): leaf child B of s0 (pinned), aliases 0..0, tail PageId(2).
+        // - s3 (epoch 1): older leaf sharing 8..10 with s0, no tail pages.
+        // - s4 (epoch 10): newer leaf with tail PageId(4) and unique alias 12..14.
+        // While s0 has 2 children, s0 blocks 8..10 so s3 frees 0 pages and s1 (epoch 2) is
+        // evicted first. Retiring s1 lowers s0's child_count from 2 -> 1 so s0 becomes newly
+        // evictable, unblocking 8..10: the next victim must then be s3 (epoch 1) ahead of s4!
+        let mut s = super::super::tests::scheduler(2, 16, 5);
+        s.share_snapshot_pages(&[8..10, 0..0, 0..0, 8..10, 12..14])
+            .unwrap();
+        for snap in 0..5u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+        for page in [0u32, 1, 2, 4] {
+            assert!(s.free_pages.remove(&PageId(page)));
+        }
+        let mut h1 = PrefixHistory::new([9; 32]);
+        h1.append(&[1; 64], &[]).unwrap();
+        let mut h2 = h1.clone();
+        h1.append(&[2; 64], &[]).unwrap();
+        h2.append(&[3; 64], &[]).unwrap();
+        let root = publish_at(
+            &mut s,
+            &h1,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            5,
+        );
+        let child_a = publish_at(
+            &mut s,
+            &h1,
+            Some(root),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let child_b = publish_at(
+            &mut s,
+            &h2,
+            Some(root),
+            128,
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            6,
+        );
+        s.cache.pin(child_b).unwrap();
+        let older_shared = publish_at(
+            &mut s,
+            &history_fill(4, 32),
+            None,
+            32,
+            Vec::new(),
+            SnapshotId(3),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let newer_leaf = publish_at(
+            &mut s,
+            &history_fill(5, 64),
+            None,
+            64,
+            vec![PageId(4)],
+            SnapshotId(4),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let held = std::mem::take(&mut s.free_pages);
+        // Prime scratch once and record its backing allocation pointer & capacity.
+        let mut prefix_state = None;
+        let first = s.evict_for_pressure_cached(4, 0, true, &mut prefix_state);
+        assert_eq!(first.retired[0].checkpoint, child_a);
+        assert!(
+            prefix_state.is_none(),
+            "retiring a leaf whose parent drops 2 -> 1 children must invalidate cached prefix"
+        );
+        let (ptr_after_first, cap_after_first) = {
+            let scratch = s.freeable_prefix_scratch.borrow();
+            (scratch.as_ptr(), scratch.capacity())
+        };
+        assert!(cap_after_first >= s.limits.pages as usize + 1);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+
+        // Next eviction must observe s0 is now evictable (8..10 unblocked), so older_shared
+        // (epoch 1) is chosen before newer_leaf (epoch 10) while reusing the exact same scratch.
+        let second = s.evict_for_pressure_cached(4, 0, true, &mut prefix_state);
+        assert_eq!(second.retired[0].checkpoint, older_shared);
+        assert_eq!(
+            prefix_state,
+            Some(true),
+            "retiring a root leaf must keep the cached prefix valid for the next victim"
+        );
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+
+        // Third eviction hits the cached prefix directly and compacts root (epoch 5, freeing
+        // 8..10) ahead of newer_leaf (epoch 10), still reusing the exact same scratch buffer.
+        let third = s.evict_for_pressure_cached(4, 0, true, &mut prefix_state);
+        assert_eq!(third.retired[0].checkpoint, root);
+        assert!(s.cache.checkpoint(newer_leaf).is_ok());
+        {
+            let scratch = s.freeable_prefix_scratch.borrow();
+            assert_eq!(
+                scratch.as_ptr(),
+                ptr_after_first,
+                "prefix scratch buffer must be reused in place without heap reallocation"
+            );
+            assert_eq!(scratch.capacity(), cap_after_first);
+        }
+        s.free_pages.extend(held);
     }
 }
