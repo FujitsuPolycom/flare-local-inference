@@ -26,6 +26,10 @@ pub struct RegisteredRegion {
     pub address: usize,
     /// Its length in bytes.
     pub bytes: usize,
+    /// Bytes of this region already backed in memory-resident shared storage
+    /// (for example, pre-`fallocate`d tmpfs blocks in `/dev/shm` already deducted
+    /// from Linux `MemAvailable`).
+    pub backed_bytes: u64,
 }
 
 /// A range the client is about to register, offered to the approval callback before any is.
@@ -35,6 +39,10 @@ pub struct PlannedRegion {
     pub name: &'static str,
     /// Its length in bytes.
     pub bytes: u64,
+    /// As [`RegisteredRegion::backed_bytes`]. Only `bytes - backed_bytes` draws
+    /// additional host RAM when registered; GPU registration metadata still scales
+    /// with the full `bytes`.
+    pub backed_bytes: u64,
 }
 
 /// Judges the complete registration plan. `Err(reason)` registers nothing.

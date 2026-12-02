@@ -13,11 +13,13 @@ pub struct Budget {
 
 impl Budget {
     pub(super) fn costs(
-        mut bytes: impl Iterator<Item = u64>,
+        mut regions: impl Iterator<Item = (u64, u64)>,
     ) -> std::result::Result<(u64, u64), String> {
-        bytes.try_fold((0u64, 0u64), |(host, device), bytes| {
+        regions.try_fold((0u64, 0u64), |(host, device), (bytes, backed_bytes)| {
+            let additional_host = bytes.saturating_sub(backed_bytes.min(bytes));
             Ok((
-                host.checked_add(bytes).ok_or("pool host bytes overflow")?,
+                host.checked_add(additional_host)
+                    .ok_or("pool host bytes overflow")?,
                 device
                     .checked_add(bytes.div_ceil(512))
                     .ok_or("pool device bytes overflow")?,
@@ -40,7 +42,10 @@ impl Budget {
     }
 
     pub(super) fn approve(&self, plan: &[PlannedRegion]) -> std::result::Result<(), String> {
-        let (host, device) = Self::costs(plan.iter().map(|region| region.bytes))?;
+        let (host, device) = Self::costs(
+            plan.iter()
+                .map(|region| (region.bytes, region.backed_bytes)),
+        )?;
         let available_host = self
             .host
             .as_ref()

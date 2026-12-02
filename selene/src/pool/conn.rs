@@ -675,14 +675,44 @@ async fn attach(
     }
 }
 
+/// Bytes of `path` already physically backed in memory-resident tmpfs
+/// blocks (and therefore already deducted from Linux `MemAvailable`).
+/// Returns 0 on error, on non-Linux hosts, or for non-tmpfs filesystems so
+/// budget admission fails conservatively.
+#[cfg(target_os = "linux")]
+fn backed_shm_bytes(path: &str, declared_bytes: u64) -> u64 {
+    use std::ffi::CString;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(cpath) = CString::new(path) else {
+        return 0;
+    };
+    let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut statfs) } != 0 {
+        return 0;
+    }
+    if statfs.f_type as u64 != libc::TMPFS_MAGIC as u64 {
+        return 0;
+    }
+    std::fs::metadata(path)
+        .map(|meta| meta.blocks().saturating_mul(512).min(declared_bytes))
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn backed_shm_bytes(_path: &str, _declared_bytes: u64) -> u64 {
+    0
+}
+
 pub(crate) fn registered_region(
     name: &'static str,
     region: &super::shm::Region,
+    backed_bytes: u64,
 ) -> RegisteredRegion {
     RegisteredRegion {
         name,
         address: region.base(),
         bytes: region.len(),
+        backed_bytes,
     }
 }
 
@@ -741,15 +771,23 @@ pub(crate) fn register_memory(
 )> {
     let started = Instant::now();
     let mut plan = Vec::new();
-    if let Some(shared) = shared {
+    let shared_backed = shared.map(|shared| {
+        (
+            backed_shm_bytes(&shared.arena_path, shared.arena_bytes),
+            backed_shm_bytes(&shared.staging_path, shared.staging_bytes),
+        )
+    });
+    if let (Some(shared), Some((arena_backed, staging_backed))) = (shared, shared_backed) {
         plan.extend([
             PlannedRegion {
                 name: ARENA_FILE,
                 bytes: shared.arena_bytes,
+                backed_bytes: arena_backed,
             },
             PlannedRegion {
                 name: STAGING_FILE,
                 bytes: shared.staging_bytes,
+                backed_bytes: staging_backed,
             },
         ]);
     }
@@ -757,6 +795,7 @@ pub(crate) fn register_memory(
         plan.push(PlannedRegion {
             name: "data-staging",
             bytes: net::Staging::planned_bytes(slots, bytes),
+            backed_bytes: 0,
         });
     }
     if let Some(approve) = approve
@@ -812,11 +851,16 @@ pub(crate) fn register_memory(
     }
     let mut registered = Vec::new();
     if let Some(regions) = &regions {
-        registered.push(registered_region(ARENA_FILE, &regions.arena));
-        registered.push(registered_region(STAGING_FILE, &regions.staging));
+        let (arena_backed, staging_backed) = shared_backed.unwrap_or((0, 0));
+        registered.push(registered_region(ARENA_FILE, &regions.arena, arena_backed));
+        registered.push(registered_region(
+            STAGING_FILE,
+            &regions.staging,
+            staging_backed,
+        ));
     }
     if let Some(staging) = &staging {
-        registered.push(registered_region("data-staging", staging.region()));
+        registered.push(registered_region("data-staging", staging.region(), 0));
     }
     let bytes: usize = registered.iter().map(|region| region.bytes).sum();
     eprintln!(
