@@ -4230,3 +4230,113 @@ fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy
         }
     }
 }
+
+#[test]
+fn grammar_draining_request_is_not_preempted_or_counted_for_decode_growth() {
+    // 1) A draining request does not count toward decode growth, starvation, or
+    //    checkpoint eviction while its in-flight frame drains, and `clear_grammar_drain`
+    //    replenishes its decode reservation when decode resumes.
+    let mut s = scheduler(2, 6, 4);
+    s.enable_evictions();
+    let cached = seed_checkpoint(&mut s, 1);
+    let mut req_a_spec = spec(64, 256);
+    req_a_spec.prompt.fill(2);
+    req_a_spec.growable_output = true;
+    let handle_a = s.admit(req_a_spec).unwrap();
+    // Move all free pages out of `free_pages` and drain A's reservation so any
+    // decode-growth demand on A would evict `cached` or report starvation.
+    let parked_free: Vec<_> = std::mem::take(&mut s.free_pages).into_iter().collect();
+    {
+        let req = s.request_mut(handle_a).unwrap();
+        let p = req.reserved_pages.pop().unwrap();
+        req.private_pages.push(p);
+        req.reserved_pages.clear();
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 64;
+        req.scheduled_consumed = 64;
+    }
+    s.begin_grammar_drain(handle_a).unwrap();
+    assert_eq!(s.decode_growth_pages(), 0);
+    assert!(!s.has_starved_request());
+    s.refill_reservations().unwrap();
+    assert!(s.take_evictions().is_empty());
+    assert!(s.cache.checkpoint(cached).is_ok());
+    assert_eq!(s.stats().preemptions, 0);
+
+    // Restoring free pages and clearing the drain refills A's decode reservation.
+    s.free_pages.extend(parked_free);
+    s.clear_grammar_drain(handle_a).unwrap();
+    let req_a = s.request(handle_a).unwrap();
+    assert!(!req_a.grammar_draining());
+    assert!(s.fits_next_rounds(req_a));
+
+    // 2) Under two-request tight-KV pressure where older request B is starved and newer
+    //    request A is draining with `pending == 0`, `refill_reservations()` / `preempt_newest()`
+    //    must not preempt A (`stats.preemptions == 0`), and A's subsequent terminal grammar
+    //    checkpoint publication refreshes recency (`new_use_epoch`).
+    let mut s = scheduler(2, 4, 4);
+    s.enable_evictions();
+    let mut spec_b = spec(64, 256);
+    spec_b.prompt.fill(10);
+    spec_b.growable_output = true;
+    let handle_b = s.admit(spec_b).unwrap();
+    let mut spec_a = spec(64, 256);
+    spec_a.prompt.fill(20);
+    spec_a.growable_output = true;
+    let handle_a = s.admit(spec_a).unwrap();
+    assert_eq!(s.free_page_count(), 0);
+
+    // Put older B in Decode with 1 in-flight step and empty reservation (starved);
+    // put newer A in Decode with `pending == 0` and `grammar_draining = true`.
+    {
+        let req_b = s.request_mut(handle_b).unwrap();
+        let p0 = req_b.reserved_pages.pop().unwrap();
+        let p1 = req_b.reserved_pages.pop().unwrap();
+        req_b.private_pages.extend([p0, p1]);
+        req_b.phase = RequestPhase::Decode;
+        req_b.consumed_tokens = 128;
+        req_b.scheduled_consumed = 128;
+        req_b.pending = 1;
+    }
+    {
+        let req_a = s.request_mut(handle_a).unwrap();
+        let p0 = req_a.reserved_pages.pop().unwrap();
+        let p1 = req_a.reserved_pages.pop().unwrap();
+        req_a.private_pages.extend([p0, p1]);
+        req_a.phase = RequestPhase::Decode;
+        req_a.consumed_tokens = 128;
+        req_a.scheduled_consumed = 128;
+        req_a.generated_tokens = 64;
+        req_a.pending = 0;
+        req_a.history.append(&vec![21; 64], &[]).unwrap();
+    }
+    s.begin_grammar_drain(handle_a).unwrap();
+    assert!(s.has_starved_request());
+    s.refill_reservations().unwrap();
+
+    assert_eq!(s.stats().preemptions, 0);
+    let req_a = s.request(handle_a).unwrap();
+    assert!(!req_a.preempted);
+    assert_eq!(req_a.phase, RequestPhase::Decode);
+
+    // Cancel B so B's starvation does not evict A's freshly published checkpoint inside `finish`,
+    // then transition A via terminal snapshot and verify publication refreshes recency.
+    s.cancel(handle_b).unwrap();
+    assert!(s.finish_for_grammar_transition(handle_a).unwrap());
+    assert_eq!(s.request(handle_a).unwrap().phase, RequestPhase::Snapshot);
+    let snap_step = s.plan().unwrap();
+    assert_eq!(snap_step.kind, GraphKind::Snapshot);
+    s.commit(&snap_step, Fence(1)).unwrap();
+    let rec = state_records(&s, &snap_step, 1);
+    s.complete(Fence(1), &rec, Default::default()).unwrap();
+    let history_a = s.request(handle_a).unwrap().history.clone();
+    let epoch_before = s.cache.new_use_epoch().unwrap();
+    s.finish(handle_a).unwrap();
+    assert_eq!(s.stats().preemptions, 0);
+    let lookup = s.cache.lookup(&history_a).unwrap();
+    let published = s.cache.checkpoint(lookup.checkpoint.unwrap()).unwrap();
+    assert!(
+        published.retention_rank().use_epoch > epoch_before,
+        "terminal grammar checkpoint must refresh recency (not marked preempted)"
+    );
+}

@@ -735,6 +735,9 @@ fn terminal_reservations_match_lifecycle_model() {
         EarlyFinishProtectedAnchorRefused,
         Preempt,
         PreemptProtectedAnchorRefused,
+        GrammarTransition,
+        GrammarTransitionProtectedAnchorRefused,
+        GrammarTransitionDeferredPrefillRefused,
     }
 
     for case in [
@@ -747,6 +750,9 @@ fn terminal_reservations_match_lifecycle_model() {
         Case::EarlyFinishProtectedAnchorRefused,
         Case::Preempt,
         Case::PreemptProtectedAnchorRefused,
+        Case::GrammarTransition,
+        Case::GrammarTransitionProtectedAnchorRefused,
+        Case::GrammarTransitionDeferredPrefillRefused,
     ] {
         let mut s = tests::scheduler(2, 64, 3);
         s.enable_evictions();
@@ -836,7 +842,10 @@ fn terminal_reservations_match_lifecycle_model() {
             | Case::EarlyFinish
             | Case::EarlyFinishProtectedAnchorRefused
             | Case::Preempt
-            | Case::PreemptProtectedAnchorRefused => {
+            | Case::PreemptProtectedAnchorRefused
+            | Case::GrammarTransition
+            | Case::GrammarTransitionProtectedAnchorRefused
+            | Case::GrammarTransitionDeferredPrefillRefused => {
                 publish_row(&mut s, &mut observation, None, 100, 128, RetentionRole::Anchor);
                 publish_row(&mut s, &mut observation, None, 150, 128, RetentionRole::Anchor);
                 publish_row(&mut s, &mut observation, None, 200, 128, RetentionRole::Anchor)
@@ -858,10 +867,16 @@ fn terminal_reservations_match_lifecycle_model() {
                 | Case::EarlyFinishProtectedAnchorRefused
                 | Case::Preempt
                 | Case::PreemptProtectedAnchorRefused
+                | Case::GrammarTransition
+                | Case::GrammarTransitionProtectedAnchorRefused
+                | Case::GrammarTransitionDeferredPrefillRefused
         );
         let h = s.admit(spec).unwrap();
         assert_eq!(s.request(h).unwrap().prefix, Some(active_anchor));
         s.request_mut(h).unwrap().checkpoints.productive_decode_ns = 500_000;
+        if matches!(case, Case::GrammarTransitionDeferredPrefillRefused) {
+            s.request_mut(h).unwrap().deferred_prefill = true;
+        }
         let before = observation.project(&s);
         let row = match case {
             Case::SpareFreeRow
@@ -884,10 +899,15 @@ fn terminal_reservations_match_lifecycle_model() {
             Case::EarlyFinish
             | Case::EarlyFinishProtectedAnchorRefused
             | Case::Preempt
-            | Case::PreemptProtectedAnchorRefused => {
+            | Case::PreemptProtectedAnchorRefused
+            | Case::GrammarTransition
+            | Case::GrammarTransitionProtectedAnchorRefused
+            | Case::GrammarTransitionDeferredPrefillRefused => {
                 let gain = if matches!(
                     case,
-                    Case::EarlyFinishProtectedAnchorRefused | Case::PreemptProtectedAnchorRefused
+                    Case::EarlyFinishProtectedAnchorRefused
+                        | Case::PreemptProtectedAnchorRefused
+                        | Case::GrammarTransitionProtectedAnchorRefused
                 ) {
                     16
                 } else {
@@ -901,6 +921,28 @@ fn terminal_reservations_match_lifecycle_model() {
                 req.private_pages.push(prompt_page);
                 if matches!(case, Case::Preempt | Case::PreemptProtectedAnchorRefused) {
                     s.preempt_newest().unwrap();
+                } else if matches!(
+                    case,
+                    Case::GrammarTransition
+                        | Case::GrammarTransitionProtectedAnchorRefused
+                        | Case::GrammarTransitionDeferredPrefillRefused
+                ) {
+                    let reserved_before = s.request(h).unwrap().reserved_pages.clone();
+                    let started = s.finish_for_grammar_transition(h).unwrap();
+                    assert_eq!(started, matches!(case, Case::GrammarTransition));
+                    assert_eq!(s.stats().preemptions, 0);
+                    let req = s.request(h).unwrap();
+                    assert_eq!(
+                        req.phase,
+                        if started {
+                            RequestPhase::Snapshot
+                        } else {
+                            RequestPhase::Decode
+                        }
+                    );
+                    if !started {
+                        assert_eq!(req.reserved_pages, reserved_before);
+                    }
                 } else {
                     s.finish_early(h, false).unwrap();
                 }
@@ -908,19 +950,25 @@ fn terminal_reservations_match_lifecycle_model() {
             }
         };
 
-        let expect_skip = matches!(
+        let expect_skip_storage = matches!(
             case,
             Case::ProtectedAnchorRefused
                 | Case::EarlyFinishProtectedAnchorRefused
                 | Case::PreemptProtectedAnchorRefused
+                | Case::GrammarTransitionProtectedAnchorRefused
         );
-        let expect_evict = !matches!(case, Case::SpareFreeRow) && !expect_skip;
+        let expect_none =
+            expect_skip_storage || matches!(case, Case::GrammarTransitionDeferredPrefillRefused);
+        let expect_evict = !matches!(case, Case::SpareFreeRow) && !expect_none;
         assert_eq!(
             row.is_none(),
-            expect_skip,
+            expect_none,
             "short terminal endpoint must not evict a larger protected anchor leaf"
         );
-        assert_eq!(s.stats().checkpoint_skip_storage, u64::from(expect_skip));
+        assert_eq!(
+            s.stats().checkpoint_skip_storage,
+            u64::from(expect_skip_storage)
+        );
         assert_eq!(s.take_evictions().len(), usize::from(expect_evict));
 
         let after = observation.project(&s);

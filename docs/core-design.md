@@ -1247,6 +1247,15 @@ staging buffer, and the sampling operation applies the mask before filtering.
 Dependency-free ordinary and speculative generation keep up to two steps in flight. Grammar compilation and
 advancement do not call Python.
 
+When a grammar-constrained request generates reasoning outside the constrained
+grammar, decoding runs unmasked and speculatively with two steps in flight until
+reasoning closes. On a clean closing delimiter, Helios stops scheduling further
+unmasked steps, drains any in-flight frame while validating its emitted tokens
+against the grammar, captures and publishes a terminal checkpoint via `Snapshot`,
+and readmits the request through `Restore` (`admission_grammar_enabled = 1`) with
+the synchronized grammar mask so device masking begins on the next token without
+re-prefilling the reasoning trace.
+
 Device completion flags suppress further mutation for finished requests. Slot
 retirement waits for every submitted operation that can reference the slot.
 
