@@ -92,9 +92,11 @@ preference from hardware cost or select a production default.
 
 All pure prefill, pure decode, and available mixed graphs compete on this score.
 No duration ceiling, prefill size preference, or breadth-before-depth rule
-precedes it. A graph consuming 64 useful prompt tokens earns 64 prefill units
-whether its capacity is 64 or 4096. Inactive rows and rejected drafts earn zero.
-Completing prefill emits one first token, counted once in `D_i`.
+precedes it (cold discovery of unmeasured pure-prefill shapes follows
+[scheduling-runtime-design.md](scheduling-runtime-design.md#duration-estimates)).
+A graph consuming 64 useful prompt tokens earns 64 prefill units whether its
+capacity is 64 or 4096. Inactive rows and rejected drafts earn zero. Completing
+prefill emits one first token, counted once in `D_i`.
 
 If conditional acceptance at draft position `j` is `q_ij`, a verification width
 `k` has expected output, before EOS truncation,
@@ -556,6 +558,19 @@ graphs and retries after invalid timings. They record separate elapsed time and
 earn or spend neither exploration allowance. Measured costs remain available after idle.
 This option varies initial discovery independently of the operational mean and
 subsequent remeasurement policy.
+
+The `initial_discovery = "interpolated"` alternative preserves `native` discovery
+whenever `age_price == 0` or no active decoding stream is resident. When
+`age_price > 0` with active decoding streams, it estimates unmeasured pure-prefill
+capacities at or below natural fit by linear interpolation between the nearest
+measured smaller pure-prefill peer (or the fastest measured decode duration as a
+zero-token floor) and the nearest strictly larger measured pure-prefill peer,
+clamping non-monotonic timings to the larger peer. Interpolated unmeasured prefill
+candidates compete on value rate without polluting measured service-price
+normalizers, execute as bootstrap when selected (never displaced by funded stale
+refresh and neither earning nor spending exploration allowance), and match the
+Helios interpolated prefill-discovery rule in
+[the scheduling runtime design](scheduling-runtime-design.md).
 
 Funded policies start with zero credit. A valid ordinary completion earns
 `alpha / (1 - alpha)` times its elapsed duration, capped at 5 ms by default,

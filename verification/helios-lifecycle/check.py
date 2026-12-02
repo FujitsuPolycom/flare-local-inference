@@ -527,7 +527,7 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[7][1], [
                 ("deferred prefill small cut bypass",
                  "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
-                 "            return if request.deferred_prefill && needs_terminal {\n"
+                 "            return if request.deferred_prefill {\n"
                  "                GraphKind::TerminalPrefill\n"
                  "            } else {\n"
                  "                GraphKind::Prefill\n"

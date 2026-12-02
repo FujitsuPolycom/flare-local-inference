@@ -294,7 +294,11 @@ impl RequestScheduler {
             } else {
                 &self.prefill_catalog
             };
-            let terminal_only = self.prefill_requires_terminal_completion_from(request, start, cut);
+            let terminal_only = if self.has_active_age_priced_stream() {
+                self.prefill_must_complete_terminally_from(request, start, cut)
+            } else {
+                self.prefill_requires_terminal_completion_from(request, start, cut)
+            };
             for &capacity in catalog {
                 let work = self.prefill_work_from(request, start, capacity, cut);
                 if work == 0 {
