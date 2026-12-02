@@ -60,10 +60,14 @@ pub(crate) fn validate_strict_tool_schema(
             "strict tool {tool_name:?} name contains characters unsupported by tool wire framing"
         )));
     }
-    if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+    let (cache_key, schema_bytes) = super::hash_serialized(b"strict-tool-schema\0", schema)?;
+    if schema_bytes > MAX_GRAMMAR_BYTES {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
         )));
+    }
+    if let Some(cached) = compiler.cached_text(&cache_key) {
+        return Ok(cached);
     }
     let root = schema.as_object().ok_or_else(|| {
         grammar_err(format!(
@@ -141,7 +145,7 @@ pub(crate) fn validate_strict_tool_schema(
     }
 
     check_unguarded_ref_cycles(tool_name, schema)?;
-    compiler.compile_json_schema_text(schema)
+    compiler.compile_strict_schema_text(cache_key, schema_bytes, schema)
 }
 
 const SUPPORTED_KEYS: &[&str] = &[
