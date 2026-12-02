@@ -522,14 +522,14 @@ impl RequestScheduler {
     /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
     /// unlocked over a bounded output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
+    pub(super) fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
         let mut bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return bonus_log;
         }
         let mut decoder_slots = [0usize; REQUEST_LANES];
+        let mut decoder_rems = [0usize; REQUEST_LANES];
         let mut decoder_count = 0usize;
-        let mut peer_budget = usize::MAX;
         let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
         let mut prefiller_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
@@ -549,8 +549,8 @@ impl RequestScheduler {
                         .min(self.limits.max_sequence_tokens.saturating_sub(r.scheduled_consumed as usize));
                     if rem > 0 {
                         decoder_slots[decoder_count] = slot;
+                        decoder_rems[decoder_count] = rem;
                         decoder_count += 1;
-                        peer_budget = peer_budget.min(rem);
                     }
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
@@ -564,7 +564,7 @@ impl RequestScheduler {
                 }
             }
         }
-        if decoder_count == 0 || prefiller_count == 0 || peer_budget == usize::MAX {
+        if decoder_count == 0 || prefiller_count == 0 {
             return bonus_log;
         }
         let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
@@ -624,7 +624,7 @@ impl RequestScheduler {
                         max_per_lane
                     };
                     let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let mean_out = expected_at(eff_width).min(peer_budget as f64).max(1.0);
+                    let mean_out = decoder_rems[..decoder_count].iter().map(|&rem| expected_at(eff_width).min(rem as f64).max(1.0)).sum::<f64>() / decoder_count as f64;
                     let ms = shape.nanos as f64 / 1e6;
                     best = best.max(served as f64 * mean_out / ms);
                 }
@@ -633,7 +633,7 @@ impl RequestScheduler {
                         for &width in widths {
                             if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
                                 let served = n_streams.min(batch);
-                                let mean_out = expected_at(width as f64).min(peer_budget as f64).max(1.0);
+                                let mean_out = decoder_rems[..decoder_count].iter().map(|&rem| expected_at(width as f64).min(rem as f64).max(1.0)).sum::<f64>() / decoder_count as f64;
                                 let ms = ns as f64 / 1e6;
                                 best = best.max(served as f64 * mean_out / ms);
                             }
@@ -664,11 +664,12 @@ impl RequestScheduler {
             return bonus_log;
         }
         for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
-            let horizon = self
-                .policy
-                .coalescing_horizon_tokens
-                .min(post_prefill as f64)
-                .min(peer_budget as f64);
+            let ph = self.policy.coalescing_horizon_tokens.min(post_prefill as f64);
+            let horizon = decoder_rems[..decoder_count]
+                .iter()
+                .map(|&rem| (rem as f64).min(ph))
+                .sum::<f64>()
+                / decoder_count as f64;
             if horizon > 0.0 {
                 // Amortize the unlocked coalescing surplus uniformly across the prefiller's
                 // uncached prompt tokens so total credit sums to 1x regardless of chunking
@@ -680,6 +681,81 @@ impl RequestScheduler {
             }
         }
         bonus_log
+    }
+
+    /// Best measured pure-prefill chunk `(capacity, duration_ms)` at a given KV prefix depth.
+    fn best_prefill_chunk(&self, consumed: u64) -> Option<(usize, f64)> {
+        self.prefill_catalog
+            .iter()
+            .filter_map(|&cap| {
+                (cap > 0).then(|| self.costs.prefill_duration(GraphKind::Prefill, cap, cap, consumed)).flatten()
+                    .filter(|&ns| ns > 0).map(|ns| (cap, ns as f64 / 1e6))
+            })
+            .max_by(|a, b| (a.0 as f64 / a.1).total_cmp(&(b.0 as f64 / b.1)).then(a.0.cmp(&b.0)))
+    }
+
+    /// Multi-chunk heavy prefill entitlement pairing: when decoders are active,
+    /// `decode_age_price > 0`, and >=2 multi-chunk prefills (`remaining > prefill_chunk_size`)
+    /// compete, pair descending aged-SRPT urgency with descending normalized GPU-time share so
+    /// heavy prompts complete sequentially rather than lockstepping, without touching single-chunk
+    /// prefills.
+    pub(super) fn heavy_prefill_donors(
+        &self,
+        rates: &[Option<f64>; REQUEST_LANES],
+        prices: &[Option<ServicePrice>; REQUEST_LANES],
+        has_decoders: bool,
+    ) -> [Option<usize>; REQUEST_LANES] {
+        let mut donors = [None; REQUEST_LANES];
+        if !has_decoders
+            || self.policy.token_fairness <= 0.0
+            || self.policy.decode_age_price <= 0.0
+        {
+            return donors;
+        }
+        let mut pool = [(0usize, 0.0f64, 0.0f64, 0u64, 0.0f64); REQUEST_LANES];
+        let mut n = 0usize;
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                r.phase == RequestPhase::Prefill
+                    && !r.prompt_logprobs
+                    && r.scheduled_consumed < r.prompt_tokens as u64
+            }) else {
+                continue;
+            };
+            let remaining = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+            if remaining <= self.limits.prefill_chunk_size {
+                continue;
+            }
+            let (Some(rate), Some(price), Some((c_max, t_max))) =
+                (rates[slot], prices[slot], self.best_prefill_chunk(r.scheduled_consumed))
+            else {
+                continue;
+            };
+            if t_max <= 0.0 {
+                continue;
+            }
+            let rem_ms = (remaining as f64 / c_max as f64) * t_max;
+            let wait_ms = self.now_ns.saturating_sub(r.accounting.arrival_ns) as f64 / 1e6;
+            let urgency = (1.0 + wait_ms / (1.5 * t_max)) / rem_ms;
+            pool[n] = (slot, urgency, rem_ms, r.accounting.arrival_ns, price.log_normalized_share(rate));
+            n += 1;
+        }
+        if n < 2 {
+            return donors;
+        }
+        let mut by_u = pool;
+        by_u[..n].sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then(a.2.total_cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+                .then(a.0.cmp(&b.0))
+        });
+        let mut by_e = pool;
+        by_e[..n].sort_by(|a, b| b.4.total_cmp(&a.4).then(a.0.cmp(&b.0)));
+        for (rec, don) in by_u[..n].iter().zip(by_e[..n].iter()) {
+            donors[rec.0] = Some(don.0);
+        }
+        donors
     }
 
     pub(super) fn lane_values(&self, window_ns: u64) -> ([LaneValue; REQUEST_LANES], f64, f64) {
@@ -694,6 +770,7 @@ impl RequestScheduler {
         let mut token_log = [f64::NEG_INFINITY; REQUEST_LANES];
         let mut delivery_log = token_log;
         let coalesce_log = self.coalescing_prefill_log_bonus();
+        let mut projected_tokens = [None; REQUEST_LANES];
         let rates: [_; REQUEST_LANES] = std::array::from_fn(|slot| {
             self.slots
                 .get(slot)
@@ -709,6 +786,8 @@ impl RequestScheduler {
             .max(self.policy.decode_age_price.ln())
             .max(self.policy.terminal_value.ln())
             .max(self.policy.terminal_age_price.ln());
+        let mut has_decoders = false;
+        let projected = self.projected_services();
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
                 .request
@@ -729,7 +808,7 @@ impl RequestScheduler {
                 }
                 continue;
             }
-            let service = self.projected_service(r);
+            let service = projected[slot];
             if let Some(rate) = tokens {
                 let mut price = service
                     .tokens
@@ -741,9 +820,11 @@ impl RequestScheduler {
                         price.rebase_upward(previous, rate);
                     }
                 }
+                projected_tokens[slot] = Some(price);
                 token_log[slot] = price.log_price(self.policy.token_fairness);
             }
             if let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
+                has_decoders = true;
                 delivery_log[slot] = service
                     .deliveries
                     .unwrap_or_else(|| ServicePrice::initial(reference.served_share))
@@ -788,6 +869,16 @@ impl RequestScheduler {
                 .max(token_log[slot])
                 .max(delivery_log[slot])
                 .max(coalesce_log[slot]);
+        }
+        let token_rates = rates.map(|(t, _)| t);
+        for (slot, donor) in self.heavy_prefill_donors(&token_rates, &projected_tokens, has_decoders).into_iter().enumerate() {
+            if let (Some(don), Some(rate)) = (donor, token_rates[slot])
+                && don != slot
+                && let (Some(dp), Some(dr)) = (projected_tokens[don], token_rates[don])
+            {
+                token_log[slot] = self.policy.token_fairness.ln() + dp.log_normalized_share(dr) - rate.ln();
+                scale = scale.max(token_log[slot]);
+            }
         }
         let unit = (-scale).exp();
         let scaled_decode_age_price = self.policy.decode_age_price * unit;

@@ -546,6 +546,7 @@ struct Submission {
     estimated_duration_ns: u64,
     participants: [Option<service::ServiceParticipant>; REQUEST_LANES],
     expected_tokens: [f64; REQUEST_LANES],
+    prefill_share_swap: Option<(RequestHandle, RequestHandle)>,
     origin: PlanOrigin,
     timing: SubmittedTiming,
 }
@@ -2408,7 +2409,7 @@ impl RequestScheduler {
                 } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
                 else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 }
             }));
-        let participants = self.service_participants();
+        let (participants, prefill_share_swap) = self.service_participants(&step);
         let submitted_timing = SubmittedTiming {
             retained_ns: plan.selected_cost.retained_ns,
             observed_at_ns: plan.selected_cost.observed_at_ns,
@@ -2464,6 +2465,7 @@ impl RequestScheduler {
                 estimated_duration_ns: plan.estimated_duration_ns,
                 participants,
                 expected_tokens,
+                prefill_share_swap,
                 origin,
                 timing: submitted_timing,
             },
@@ -2948,7 +2950,13 @@ impl RequestScheduler {
             let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
-        self.observe_service(fence, &submission.participants, &useful_tokens, timing);
+        self.observe_service(
+            fence,
+            &submission.participants,
+            submission.prefill_share_swap,
+            &useful_tokens,
+            timing,
+        );
         self.refill_reservations()?;
         Ok(generated)
     }
