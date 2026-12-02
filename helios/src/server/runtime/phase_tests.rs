@@ -2498,6 +2498,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
+            preserve_message_anchor: false,
             prompt_logprobs: false,
             growable_output: true,
         })
