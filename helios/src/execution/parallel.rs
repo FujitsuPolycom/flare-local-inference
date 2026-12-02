@@ -324,34 +324,31 @@ impl TensorParallelExecutor {
         }
         for (index, peer) in self.peers.iter_mut().enumerate() {
             peer.channel.nonblocking(true)?;
-            let result = (|| -> Result<()> {
-                while let Some((tag, bytes)) = peer.channel.poll()? {
-                    if tag == READY {
-                        let (fence, graph) = read_identity(&bytes)?;
-                        ready_frame(&mut self.pending, index, fence, graph)?;
-                    } else if tag == COMPLETE {
-                        let mut reader = Reader(&bytes);
-                        let fence = Fence(reader.number()? as u64);
-                        let graph = reader.number()?;
-                        let timing = wire::timing(&mut reader)?;
-                        let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        if reader.0.len() != self.local.manifest().completion_bytes() {
-                            return Err(invalid("rank completion size differs from its ABI"));
-                        }
-                        let completion = FrameCompletion {
-                            logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
-                            fence, graph_index: graph, timing,
-                            records: super::transport::decode_records(reader.0, fence,
-                                self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
-                        };
-                        protocol::record_peer_completion(&mut self.pending, index, completion)?;
-                    } else { return Err(invalid("unexpected rank message")); }
+            while let Some((tag, bytes)) = peer.channel.poll()? {
+                if tag == READY {
+                    let (fence, graph) = read_identity(&bytes)?;
+                    ready_frame(&mut self.pending, index, fence, graph)?;
+                } else if tag == COMPLETE {
+                    let mut reader = Reader(&bytes);
+                    let fence = Fence(reader.number()? as u64);
+                    let graph = reader.number()?;
+                    let timing = wire::timing(&mut reader)?;
+                    let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
+                    let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
+                    if reader.0.len() != self.local.manifest().completion_bytes() {
+                        return Err(invalid("rank completion size differs from its ABI"));
+                    }
+                    let completion = FrameCompletion {
+                        logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                        fence, graph_index: graph, timing,
+                        records: super::transport::decode_records(reader.0, fence,
+                            self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
+                    };
+                    protocol::record_peer_completion(&mut self.pending, index, completion)?;
+                } else {
+                    return Err(invalid("unexpected rank message"));
                 }
-                Ok(())
-            })();
-            peer.channel.nonblocking(false)?;
-            result?;
+            }
         }
         for frame in &mut self.pending {
             if frame.committed { continue; }
@@ -613,9 +610,12 @@ pub unsafe fn serve_rank(
             let mut started = VecDeque::new();
             loop {
                 let active = executor.outstanding() != 0 || prepared.is_some();
-                channel.nonblocking(active)?;
-                let message = if active { channel.poll()? } else { Some(channel.wait(true)?) };
-                channel.nonblocking(false)?;
+                let message = if active {
+                    channel.nonblocking(true)?;
+                    channel.poll()?
+                } else {
+                    Some(channel.wait(true)?)
+                };
                 if let Some((tag, bytes)) = message {
                     match tag {
                         DRAIN if bytes.is_empty() => {
