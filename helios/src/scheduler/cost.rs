@@ -717,10 +717,7 @@ impl ActionCosts {
             if estimate.nanos == 0 {
                 continue;
             }
-            if matches!(
-                key.kind,
-                GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume
-            ) {
+            if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative) {
                 decode_floor = Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
                 continue;
             }
@@ -1493,6 +1490,40 @@ mod tests {
         assert_eq!(
             high_floor.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
             Some(250_000_000)
+        );
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_excludes_resume_from_decode_floor() {
+        let graphs = vec![
+            make_test_graph("p128", GraphKind::Prefill, 1, 128),
+            make_test_graph("p16384", GraphKind::Prefill, 1, 16384),
+            make_test_graph("r1", GraphKind::Resume, 1, 1),
+            make_test_graph("d1", GraphKind::Decode, 1, 1),
+            make_test_graph("s1", GraphKind::Speculative, 1, 2),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000_000_000, 30_000_000_000);
+        costs.observe(&make_test_step(GraphKind::Prefill, 1, 16384, 16384), make_test_timing(225_000_000));
+        costs.observe(&make_test_step(GraphKind::Resume, 1, 1, 1), make_test_timing(500_000));
+
+        // Resume runs only vocabulary projection and sampling; it must not supply a forward-pass floor.
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 128, 128, 0), None);
+
+        // Once Decode is measured, interpolation uses the Decode floor rather than Resume.
+        costs.observe(&make_test_step(GraphKind::Decode, 1, 1, 1), make_test_timing(18_000_000));
+        let expected_decode = 18_000_000 + (225_000_000 - 18_000_000) * 128 / 16384;
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 128, 128, 0),
+            Some(expected_decode)
+        );
+
+        // Speculative steps also represent full forward passes and participate in the floor.
+        costs.observe(&make_test_step(GraphKind::Speculative, 1, 2, 2), make_test_timing(15_000_000));
+        let expected_spec = 15_000_000 + (225_000_000 - 15_000_000) * 128 / 16384;
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 128, 128, 0),
+            Some(expected_spec)
         );
     }
 }
