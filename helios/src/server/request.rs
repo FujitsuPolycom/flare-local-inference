@@ -522,6 +522,7 @@ pub(super) fn template_inputs<'a>(
             let candidates: &[&str] = match effort {
                 Effort::Minimal => &["minimal", "low"],
                 Effort::Low => &["low"],
+                Effort::Medium => &["medium", "high"],
                 Effort::High => &["high", "medium"],
                 Effort::Max => &["max", "xhigh", "high", "medium"],
             };

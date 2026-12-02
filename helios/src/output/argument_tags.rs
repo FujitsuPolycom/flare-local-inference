@@ -8,7 +8,7 @@
 
 use crate::{
     Result,
-    output::tagged::{RawArguments, ToolDialect, parameter_value, strict_nonstring_raw},
+    output::tagged::{Candidate, RawArguments, ToolDialect, parameter_value, strict_nonstring_raw},
 };
 use serde_json::Value;
 
@@ -22,11 +22,7 @@ pub(crate) const ARGUMENT_MARKERS: [&str; 4] =
 
 pub struct ArgumentTags;
 impl ArgumentTags {
-    fn parse_body(
-        body: &str,
-        tools: &[Value],
-        eos: bool,
-    ) -> Result<Option<Vec<(String, String)>>> {
+    fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
         let body = body.trim();
         let split = body.find("<arg_key>").unwrap_or(body.len());
         let name = body[..split].trim();
@@ -77,7 +73,7 @@ impl ArgumentTags {
             let Ok(container) =
                 super::tagged::container_parameter(value, schema.filter(|_| strict))
             else {
-                return Ok(None);
+                return Ok(Candidate::InJsonString);
             };
             if let Some((parsed, remaining)) = container
                 && let Some(next) = remaining.strip_prefix("</arg_value>")
@@ -86,9 +82,9 @@ impl ArgumentTags {
                 rest = next;
                 continue;
             }
-            let (value, tail) = value
-                .split_once("</arg_value>")
-                .ok_or("unterminated GLM argument value")?;
+            let Some((value, tail)) = value.split_once("</arg_value>") else {
+                return Ok(Candidate::IncompleteValue);
+            };
             if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
                 arguments.insert(key.to_owned(), raw_json);
             } else {
@@ -96,7 +92,10 @@ impl ArgumentTags {
             }
             rest = tail;
         }
-        Ok(Some(vec![(name.to_owned(), arguments.to_json_string()?)]))
+        Ok(Candidate::Complete(vec![(
+            name.to_owned(),
+            arguments.to_json_string()?,
+        )]))
     }
 }
 impl ToolDialect for ArgumentTags {
@@ -106,13 +105,29 @@ impl ToolDialect for ArgumentTags {
     const CLOSE: &'static str = "</tool_call>";
 
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Self::parse_candidate(body, tools)?.ok_or_else(|| "incomplete JSON argument".into())
+        match Self::parse_body(body, tools, false)? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString => Err("incomplete JSON argument".into()),
+            Candidate::IncompleteValue => Err("unterminated GLM argument value".into()),
+        }
     }
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
         Self::parse_body(body, tools, false)
     }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        const CLOSE: &str = "</arg_value>";
+        match tail.find(CLOSE) {
+            Some(at) => Ok(at + CLOSE.len()),
+            None => Err(tail.len() - super::tagged::partial_marker(tail, &[CLOSE])),
+        }
+    }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Self::parse_body(body, tools, true)?.ok_or_else(|| "incomplete GLM tool call".into())
+        match Self::parse_body(body, tools, true)? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString | Candidate::IncompleteValue => {
+                Err("incomplete GLM tool call".into())
+            }
+        }
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with the function name and an argument key or closing tag;
@@ -745,5 +760,176 @@ mod tests {
                 "extra": ["from_additional"]
             })
         );
+    }
+
+    #[test]
+    fn literal_closing_tool_tag_inside_argument_values_parses_across_every_split() {
+        let cases: &[(&str, &[(&str, Value)])] = &[
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>grep </tool_call> pattern</arg_value></tool_call>",
+                &[("run", json!({"text": "grep </tool_call> pattern"}))],
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value></tool_call></arg_value></tool_call>",
+                &[("run", json!({"text": "</tool_call>"}))],
+            ),
+            (
+                r#"</think><tool_call>run<arg_key>text</arg_key><arg_value>match "</tool_call>" and '</tool_call>'</arg_value></tool_call>"#,
+                &[(
+                    "run",
+                    json!({"text": r#"match "</tool_call>" and '</tool_call>'"#}),
+                )],
+            ),
+            (
+                r#"</think><tool_call>run<arg_key>count</arg_key><arg_value>3</arg_value><arg_key>options</arg_key><arg_value>{"end":"</tool_call>"}</arg_value><arg_key>text</arg_key><arg_value>after </tool_call> end</arg_value></tool_call>"#,
+                &[(
+                    "run",
+                    json!({"count": 3, "options": {"end": "</tool_call>"}, "text": "after </tool_call> end"}),
+                )],
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>a</tool_call>b</arg_value></tool_call><tool_call>run<arg_key>count</arg_key><arg_value>2</arg_value></tool_call>",
+                &[
+                    ("run", json!({"text": "a</tool_call>b"})),
+                    ("run", json!({"count": 2})),
+                ],
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>a</tool_call>b</arg_value>",
+                &[("run", json!({"text": "a</tool_call>b"}))],
+            ),
+        ];
+        for &(text, expected_calls) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = ArgumentTagOutput::new(config());
+                let mut output = Accumulator::new("literal-close".into());
+                for part in [&text[..split], &text[split..]] {
+                    output
+                        .apply(parser.push(Input::Text(part)).unwrap())
+                        .unwrap();
+                }
+                output
+                    .apply(parser.finish(Termination::Eos).unwrap())
+                    .unwrap();
+                output.finish().unwrap();
+                let message = output.message();
+                let calls = message["tool_calls"].as_array().unwrap();
+                assert_eq!(calls.len(), expected_calls.len(), "{text:?} split {split}");
+                for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                    assert_eq!(call["function"]["name"], *name, "{text:?} split {split}");
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(&args, expected_args, "{text:?} split {split}");
+                }
+            }
+        }
+
+        // Unterminated `<arg_value>` followed by `</tool_call>` and EOS still fails.
+        let unterminated = "</think><tool_call>run<arg_key>text</arg_key><arg_value>unfinished</tool_call>";
+        for split in unterminated.char_indices().map(|(at, _)| at) {
+            let mut parser = ArgumentTagOutput::new(config());
+            let pushed = parser
+                .push(Input::Text(&unterminated[..split]))
+                .and_then(|_| parser.push(Input::Text(&unterminated[split..])));
+            assert!(
+                pushed.is_err() || parser.finish(Termination::Eos).is_err(),
+                "{unterminated:?} split {split}"
+            );
+        }
+
+        // Strict tool with literal `</tool_call>` succeeds when closed, fails when outer `</tool_call>` is missing at EOS.
+        let strict_tools = vec![json!({"type":"function", "function": {
+            "name":"strict_run", "strict":true,
+            "parameters":{"type":"object", "additionalProperties":false, "required":["text"],
+                "properties":{"text":{"type":"string"}}}
+        }})];
+        let strict_closed =
+            "</think><tool_call>strict_run<arg_key>text</arg_key><arg_value>a</tool_call>b</arg_value></tool_call>";
+        let mut parser = ArgumentTagOutput::new(OutputConfig {
+            tools: strict_tools.clone(),
+            ..config()
+        });
+        let mut output = Accumulator::new("strict-closed".into());
+        output
+            .apply(parser.push(Input::Text(strict_closed)).unwrap())
+            .unwrap();
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"text":"a</tool_call>b"}"#
+        );
+
+        let mut parser = ArgumentTagOutput::new(OutputConfig {
+            tools: strict_tools,
+            ..config()
+        });
+        parser
+            .push(Input::Text(
+                "</think><tool_call>strict_run<arg_key>text</arg_key><arg_value>a</tool_call>b</arg_value>",
+            ))
+            .unwrap();
+        assert!(parser.finish(Termination::Eos).is_err());
+
+        // Single-character streaming handles literal `</tool_call>` inside `<arg_value>`.
+        let single_char_case =
+            "</think><tool_call>run<arg_key>text</arg_key><arg_value>grep </tool_call> α</arg_value></tool_call>";
+        let mut parser = ArgumentTagOutput::new(config());
+        let mut output = Accumulator::new("char-by-char".into());
+        let mut char_buf = [0u8; 4];
+        for ch in single_char_case.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"text":"grep </tool_call> α"}"#
+        );
+
+        // Non-EOS termination omits an incomplete call buffered past an inner `</tool_call>`.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = ArgumentTagOutput::new(config());
+            parser
+                .push(Input::Text(
+                    "</think><tool_call>run<arg_key>text</arg_key><arg_value>grep </tool_call> cut",
+                ))
+                .unwrap();
+            assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
+        }
+
+        // Many literal `</tool_call>` markers inside one `<arg_value>` scan linearly without quadratic reparsing.
+        let repeated = "</tool_call>".repeat(40_000);
+        let large = format!(
+            "</think><tool_call>run<arg_key>text</arg_key><arg_value>{repeated}</arg_value></tool_call>"
+        );
+        let mut parser = ArgumentTagOutput::new(config());
+        let mut output = Accumulator::new("linear-scan".into());
+        for chunk in large.as_bytes().chunks(4096) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["text"].as_str().unwrap(), repeated);
     }
 }

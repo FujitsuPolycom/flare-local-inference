@@ -28,6 +28,14 @@ pub struct OutputConfig {
     pub tools: Vec<Value>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Candidate {
+    Complete(Vec<(String, String)>),
+    InJsonString,
+    /// Apparent closing tag appeared inside an open non-JSON argument value.
+    IncompleteValue,
+}
+
 pub trait ToolDialect {
     const NAME: &'static str;
     const TRIM_NEWLINES: bool;
@@ -39,9 +47,19 @@ pub trait ToolDialect {
     /// JSON string boundaries incrementally in O(n) rather than rescanning from byte 0.
     const JSON_BODY: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
-    /// `None` means the apparent closing tag is text inside a JSON string.
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        Self::parse(body, tools).map(Some)
+    /// Evaluates whether `body` before a candidate closing tag completes a call,
+    /// sits inside an open JSON string (`Candidate::InJsonString`), or sits inside
+    /// an open non-JSON argument value (`Candidate::IncompleteValue`).
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        Self::parse(body, tools).map(Candidate::Complete)
+    }
+    /// Advances linearly across an open non-JSON argument value after
+    /// `Candidate::IncompleteValue`. Returns `Ok(advance)` when a value-ending
+    /// boundary appears at `tail[..advance]` (resuming closer scanning at
+    /// `tail[advance..]`), or `Err(safe_advance)` to advance `search_from` past
+    /// bytes that cannot start a value-ending boundary and wait for more input.
+    fn scan_value_end(_tail: &str) -> std::result::Result<usize, usize> {
+        Ok(0)
     }
     /// Parse an unclosed call body at natural end-of-sequence (`Termination::Eos`).
     /// Accepts only structurally complete, self-delimited, non-strict calls.
@@ -220,6 +238,7 @@ pub struct TaggedTools<D: ToolDialect> {
     close: String,
     search_from: usize,
     in_json_string: bool,
+    in_value: bool,
     escaped: bool,
     confirmed: bool,
     outer_closed: bool,
@@ -270,7 +289,7 @@ impl<D: ToolDialect> TaggedTools<D> {
                 | Termination::OutputLimit
         ) {
             EosDecision::Omit
-        } else if !self.confirmed || self.in_json_string {
+        } else if !self.confirmed || self.in_json_string || self.in_value {
             EosDecision::Reject
         } else {
             EosDecision::ParseEos
@@ -328,6 +347,18 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                     return Ok(Progress::default());
                 }
             }
+            if self.in_value {
+                match D::scan_value_end(&self.buffer[self.search_from..]) {
+                    Ok(advance) => {
+                        self.search_from += advance;
+                        self.in_value = false;
+                    }
+                    Err(advance) => {
+                        self.search_from += advance;
+                        return Ok(Progress::default());
+                    }
+                }
+            }
             let tail = &self.buffer[self.search_from..];
             let (inner, inner_len) = match D::FUNCTION {
                 Some((_, close)) => (tail.find(close), close.len()),
@@ -361,15 +392,19 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                     continue;
                 }
             }
-            if let Some(calls) = D::parse_candidate(&self.buffer[..end], &self.tools)? {
-                self.buffer.drain(..self.search_from);
-                self.search_from = 0;
-                self.in_json_string = false;
-                self.escaped = false;
-                self.outer_closed = outer_closed;
-                break calls;
+            match D::parse_candidate(&self.buffer[..end], &self.tools)? {
+                Candidate::Complete(calls) => {
+                    self.buffer.drain(..self.search_from);
+                    self.search_from = 0;
+                    self.in_json_string = false;
+                    self.in_value = false;
+                    self.escaped = false;
+                    self.outer_closed = outer_closed;
+                    break calls;
+                }
+                Candidate::InJsonString => self.in_json_string = true,
+                Candidate::IncompleteValue => self.in_value = true,
             }
-            self.in_json_string = true;
         };
         Ok(Progress {
             events: self.emit_calls(calls),
@@ -381,6 +416,7 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
         let body = std::mem::take(&mut self.buffer);
         self.search_from = 0;
         self.in_json_string = false;
+        self.in_value = false;
         self.escaped = false;
         match decision {
             EosDecision::Omit => Ok(vec![]),
@@ -515,6 +551,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 close: D::CLOSE.to_owned(),
                 search_from: 0,
                 in_json_string: false,
+                in_value: false,
                 escaped: false,
                 confirmed: true,
                 outer_closed: false,
@@ -849,6 +886,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 close: self.tool_close.clone(),
                                 search_from: 0,
                                 in_json_string: false,
+                                in_value: false,
                                 escaped: false,
                                 confirmed,
                                 outer_closed: false,
@@ -918,7 +956,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
     }
 }
 
-fn partial_marker(text: &str, markers: &[&str]) -> usize {
+pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
     let mut best = 0;
     for marker in markers {
         let mut len = text.len().min(marker.len().saturating_sub(1));
@@ -1242,6 +1280,7 @@ mod tests {
             close: MultiCallDialect::CLOSE.into(),
             search_from: 0,
             in_json_string: true,
+            in_value: false,
             escaped: false,
             confirmed: true,
             outer_closed: false,

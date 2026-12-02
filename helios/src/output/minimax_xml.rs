@@ -197,8 +197,8 @@ impl super::tagged::ToolDialect for MiniMaxXml {
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         Self::parse_body(body, tools, false)
     }
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        Self::parse_body(body, tools, true).map(Some)
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<super::tagged::Candidate> {
+        Self::parse_body(body, tools, true).map(super::tagged::Candidate::Complete)
     }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         Self::parse_body(body, tools, true)
@@ -439,5 +439,47 @@ mod tests {
             args,
             json!({"value": ["user_input"], "plain": "hello", "empty_list": []})
         );
+    }
+
+    #[test]
+    fn plain_closing_tool_tag_in_element_text_parses_without_matching_namespaced_closer() {
+        use crate::output::{
+            Input, ModelOutput, Termination,
+            tagged::{OutputConfig, OutputStart, TaggedOutput},
+        };
+        use crate::server::output::Accumulator;
+
+        let open = MiniMaxXml::OPEN;
+        let close = MiniMaxXml::CLOSE;
+        let text = format!(
+            "{open}{INVOKE}'lookup'>{ELEMENT}q>grep </tool_call> pattern{NAMESPACE}</q>{INVOKE_END}{close}"
+        );
+        let tools = vec![json!({"function":{"name":"lookup","parameters":{"properties":{
+            "q":{"type":"string"}
+        }}}})];
+        for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let mut parser = TaggedOutput::<MiniMaxXml>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            });
+            let mut output = Accumulator::new("minimax-plain-close".into());
+            for part in [&text[..split], &text[split..]] {
+                output
+                    .apply(parser.push(Input::Text(part)).unwrap())
+                    .unwrap();
+            }
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let args: Value = serde_json::from_str(
+                output.message()["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(args, json!({"q": "grep </tool_call> pattern"}), "split {split}");
+        }
     }
 }

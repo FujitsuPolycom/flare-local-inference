@@ -181,10 +181,19 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>> {
             let role = serde_json::from_value(v["role"].clone())
                 .map_err(|_| "unsupported message role")?;
             let mut parts = vec![];
-            if let Some(text) = v.get("reasoning_content").filter(|v| !v.is_null()) {
+            let reasoning_field = if role == Role::Assistant {
+                ["reasoning_content", "thinking", "reasoning"]
+                    .into_iter()
+                    .find_map(|key| v.get(key).filter(|v| !v.is_null()).map(|value| (key, value)))
+            } else {
+                v.get("reasoning_content")
+                    .filter(|v| !v.is_null())
+                    .map(|value| ("reasoning_content", value))
+            };
+            if let Some((key, text)) = reasoning_field {
                 parts.push(Part::Reasoning(
                     text.as_str()
-                        .ok_or("reasoning_content must be text")?
+                        .ok_or_else(|| format!("{key} must be text"))?
                         .into(),
                 ));
             }
@@ -584,10 +593,19 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
         options.constraint = Some(Constraint::Lark(field(body, "grammar")?.into()));
     }
+    let chat_nested_effort = protocol == Protocol::Chat
+        && !present(body, "reasoning_effort")
+        && present(&body["reasoning"], "effort");
     let effort = if protocol == Protocol::Responses {
         body["reasoning"].get("effort")
     } else if protocol == Protocol::Messages {
         body["output_config"].get("effort")
+    } else if protocol == Protocol::Chat {
+        if chat_nested_effort {
+            body["reasoning"].get("effort")
+        } else {
+            body.get("reasoning_effort").filter(|v| v.is_string())
+        }
     } else {
         None
     };
@@ -601,8 +619,12 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             }
             Some("minimal") => Some(Effort::Minimal),
             Some("low") => Some(Effort::Low),
+            Some("medium") if protocol == Protocol::Chat && !chat_nested_effort => {
+                Some(Effort::Medium)
+            }
             Some("medium" | "high") => Some(Effort::High),
             Some("xhigh" | "max") => Some(Effort::Max),
+            _ if protocol == Protocol::Chat && !chat_nested_effort => None,
             _ => return Err("unsupported reasoning effort".into()),
         };
         if let Some(native) = native {
@@ -652,6 +674,12 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             });
         }
     }
+    let withheld_chat_effort = protocol == Protocol::Chat
+        && (chat_nested_effort
+            || matches!(
+                body.get("reasoning_effort").and_then(Value::as_str),
+                Some("none" | "minimal" | "low" | "medium" | "high" | "max")
+            ));
     for key in [
         "documents",
         "enable_thinking",
@@ -659,6 +687,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         "continue_final_message",
         "add_generation_prompt",
     ] {
+        if key == "reasoning_effort" && withheld_chat_effort {
+            continue;
+        }
         if let Some(value) = body.get(key) {
             options.template.insert(key.into(), value.clone());
         }
@@ -2399,5 +2430,331 @@ mod native_prompt_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chat_preserves_assistant_reasoning_aliases_across_jinja_and_native_encoders() {
+        let jinja_template = "{% for m in messages %}{% if m.reasoning_content is defined %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% mark %}{% endfor %}";
+        let (jinja_frontend, jinja_compiler, mut jinja_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(jinja_template),
+            TemplateEncoding::Text,
+        );
+        jinja_config.contract.frontend.rejected_tokens.clear();
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+
+        let render = |frontend: &Frontend,
+                      compiler: &GrammarCompiler,
+                      config: &crate::server::ModelConfig,
+                      assistant: Value| {
+            let decoded = decode(
+                Protocol::Chat,
+                json!({
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "grep",
+                            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}}
+                        }
+                    }],
+                    "messages": [
+                        {"role": "user", "content": "Find the bug."},
+                        assistant,
+                        {"role": "tool", "tool_call_id": "call_1", "content": "line 42"}
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            crate::server::request::prepare_inference(
+                frontend, None, compiler, config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+
+        for (frontend, compiler, config) in [
+            (&jinja_frontend, &jinja_compiler, &jinja_config),
+            (&ds_frontend, &ds_compiler, &ds_config),
+        ] {
+            let base = || {
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "grep", "arguments": "{\"pattern\":\"bug\"}"}
+                    }]
+                })
+            };
+            let mut canonical_msg = base();
+            canonical_msg["reasoning_content"] = json!("Inspect callers first.");
+            let canonical = render(frontend, compiler, config, canonical_msg);
+            assert!(canonical.contains("<think>Inspect callers first.</think>"));
+
+            for alias in ["thinking", "reasoning"] {
+                let mut msg = base();
+                msg[alias] = json!("Inspect callers first.");
+                assert_eq!(render(frontend, compiler, config, msg), canonical, "{alias}");
+
+                // Null primary field falls through to the alias.
+                let mut null_primary = base();
+                null_primary["reasoning_content"] = Value::Null;
+                null_primary[alias] = json!("Inspect callers first.");
+                assert_eq!(
+                    render(frontend, compiler, config, null_primary),
+                    canonical,
+                    "null primary -> {alias}"
+                );
+            }
+
+            // Explicit reasoning_content takes precedence over aliases.
+            let mut both = base();
+            both["reasoning_content"] = json!("Inspect callers first.");
+            both["reasoning"] = json!("Ignored fallback.");
+            assert_eq!(render(frontend, compiler, config, both), canonical);
+        }
+
+        // Non-string alias values on assistant messages are rejected with the offending field name.
+        for key in ["reasoning_content", "thinking", "reasoning"] {
+            let mut msg = json!({"role": "assistant", "content": "ok"});
+            msg[key] = json!(123);
+            let err = decode(Protocol::Chat, json!({"messages": [msg]}), false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+
+        // Generic `thinking` and `reasoning` keys on non-assistant roles do not inject Part::Reasoning.
+        let decoded = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Run", "thinking": "ignored", "reasoning": 42},
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "grep", "arguments": "{}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "ok", "thinking": "meta", "reasoning": {"nested": true}}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let Input::Conversation(messages) = decoded.request.input else {
+            panic!("expected chat messages");
+        };
+        assert!(
+            !messages[0]
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Reasoning(_)))
+        );
+        assert!(
+            !messages[2]
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Reasoning(_)))
+        );
+    }
+
+    #[test]
+    fn chat_normalizes_reasoning_effort_across_glm_qwen_tml_and_deepseek() {
+        // 1. GLM-style fallback template (`['low', 'high'] else 'max'`).
+        let glm_template = concat!(
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}",
+            "effort={{ eff }};think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (glm_frontend, glm_compiler, mut glm_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(glm_template),
+            TemplateEncoding::Text,
+        );
+        glm_config.contract.frontend.rejected_tokens.clear();
+
+        let prepare_jinja = |frontend: &Frontend,
+                             compiler: &GrammarCompiler,
+                             config: &crate::server::ModelConfig,
+                             extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                frontend, None, compiler, config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({})).starts_with("effort=max;think=true;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "low"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "minimal"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "medium"})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "high"})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "xhigh"})).starts_with("effort=max;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "max"})).starts_with("effort=max;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "none"})).starts_with("effort=max;think=false;"));
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "none", "enable_thinking": true}))
+                .starts_with("effort=max;think=true;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": true}
+            }))
+            .starts_with("effort=max;think=true;")
+        );
+
+        // Nested OpenAI/Responses-style reasoning.effort works on Chat Completions when top-level is absent or null.
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "low"}})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "minimal"}})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "medium"}})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "high"}})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "max"}})).starts_with("effort=max;"));
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "none"}}))
+                .starts_with("effort=max;think=false;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": null, "reasoning": {"effort": "high"}}))
+                .starts_with("effort=high;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "low", "reasoning": {"effort": "high"}}))
+                .starts_with("effort=low;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({
+                "reasoning": {"effort": "high"},
+                "chat_template_kwargs": {"reasoning_effort": "low"}
+            }))
+            .starts_with("effort=low;")
+        );
+
+        for bad in [json!("bogus"), json!(50)] {
+            assert!(
+                decode(
+                    Protocol::Chat,
+                    json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": bad}}),
+                    false,
+                )
+                .is_err()
+            );
+        }
+
+        // 2. Qwen3.8-style strict Jinja template accepting only `low`, `medium`, `xhigh`.
+        let qwen_template = concat!(
+            "{%- set eff = reasoning_effort | default('xhigh') -%}",
+            "{%- if eff not in ['low', 'medium', 'xhigh'] -%}{{ raise_exception('Unexpected reasoning effort ' ~ eff) }}{%- endif -%}",
+            "effort={{ eff }};think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (qwen_frontend, qwen_compiler, mut qwen_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(qwen_template),
+            TemplateEncoding::Text,
+        );
+        qwen_config.contract.frontend.rejected_tokens.clear();
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "minimal"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "low"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "medium"})).starts_with("effort=medium;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "high"})).starts_with("effort=medium;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "xhigh"})).starts_with("effort=xhigh;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "max"})).starts_with("effort=xhigh;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "none"})).starts_with("effort=xhigh;think=false;"));
+
+        // 3. TMLv0 (`Inkling 2`): Chat `medium` preserves native `0.7` while Responses `medium` stays `0.9`.
+        let tml_frontend = tml_frontend(false);
+        let mut tml_config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        tml_config.contract.vocabulary = tml_frontend.tokenizer().get_vocab_size(true);
+        tml_config.contract.input_vocabulary = tml_config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        tml_config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        tml_config.eos_token_ids = vec![
+            tml_frontend
+                .tokenizer()
+                .token_to_id("<|content_model_end_sampling|>")
+                .unwrap(),
+        ];
+        let tml_compiler = GrammarCompiler::new(
+            tml_frontend.tokenizer(),
+            tml_config.contract.vocabulary,
+            &tml_config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&tml_frontend, &tml_config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+        let prepare_tml = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &tml_frontend, None, &tml_compiler, &tml_config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+        let chat_tml = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            prepare_tml(Protocol::Chat, body)
+        };
+        assert_eq!(chat_tml(json!({"reasoning_effort": "none"})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "minimal"})), chat_tml(json!({"reasoning_effort": 0.1})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "low"})), chat_tml(json!({"reasoning_effort": 0.2})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "medium"})), chat_tml(json!({"reasoning_effort": 0.7})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "high"})), chat_tml(json!({"reasoning_effort": 0.9})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "xhigh"})), chat_tml(json!({"reasoning_effort": 0.99})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "max"})), chat_tml(json!({"reasoning_effort": 0.99})));
+        assert_eq!(
+            prepare_tml(
+                Protocol::Responses,
+                json!({"input": "Hello", "reasoning": {"effort": "medium"}})
+            ),
+            chat_tml(json!({"reasoning_effort": 0.9}))
+        );
+
+        // 4. DeepSeek-V4.1 native encoder accepts normalized efforts, nested reasoning.effort, and numeric scores.
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+        let prepare_ds = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &ds_frontend, None, &ds_compiler, &ds_config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+        let ds_none = prepare_ds(json!({"reasoning_effort": "none"}));
+        assert!(!ds_none.ends_with("<think>"));
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "none"}})), ds_none);
+        let ds_low = prepare_ds(json!({"reasoning_effort": "low"}));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "minimal"})), ds_low);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "minimal"}})), ds_low);
+        assert_eq!(prepare_ds(json!({"reasoning_effort": 50})), ds_low);
+        let ds_high = prepare_ds(json!({"reasoning_effort": "high"}));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "medium"})), ds_high);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "medium"}})), ds_high);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "high"}})), ds_high);
+        let ds_xhigh = prepare_ds(json!({"reasoning_effort": "xhigh"}));
+        assert!(ds_xhigh.contains("Reasoning Effort: 75"));
+        let ds_max = prepare_ds(json!({"reasoning_effort": "max"}));
+        assert!(ds_max.contains("Reasoning Effort: 100"));
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
     }
 }

@@ -118,6 +118,8 @@ pub enum Effort {
     /// Below low. Prompt formats without a minimal level render low effort.
     Minimal,
     Low,
+    /// Between low and high. Prompt formats without a distinct medium level render high effort.
+    Medium,
     High,
     Max,
 }

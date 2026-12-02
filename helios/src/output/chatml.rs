@@ -9,7 +9,7 @@
 pub use crate::output::tagged::OutputConfig;
 use crate::{
     Result,
-    output::tagged::{RawArguments, TaggedOutput, ToolDialect, strict_nonstring_raw},
+    output::tagged::{Candidate, RawArguments, TaggedOutput, ToolDialect, strict_nonstring_raw},
 };
 use serde_json::Value;
 
@@ -22,13 +22,31 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     const FUNCTION: Option<(&'static str, &'static str)> = Some(("<function=", "</function>"));
     const TOOL_ENDS_REASONING: bool = true;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES, false)?])
+        parse_tool(body, tools, WRAPPING_NEWLINES, false)
     }
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        Ok(parse_tool_candidate(body, tools, WRAPPING_NEWLINES, true)?.map(|call| vec![call]))
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        parse_tool_candidate(body, tools, WRAPPING_NEWLINES, true)
+    }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        for (at, _) in tail.match_indices('<') {
+            let suffix = &tail[at..];
+            if let Some(rest) = parameter_end(suffix) {
+                return Ok(at + suffix.len() - rest.len());
+            }
+            if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                return Ok(at);
+            }
+            if possible_parameter_end(suffix)
+                || possible_parameter_start(suffix)
+                || "</function>".starts_with(suffix)
+            {
+                return Err(at);
+            }
+        }
+        Err(tail.len())
     }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES, true)?])
+        parse_tool(body, tools, WRAPPING_NEWLINES, true)
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
@@ -79,6 +97,27 @@ fn possible_parameter_start(text: &str) -> bool {
     text.is_empty() || text.starts_with('=')
 }
 
+fn possible_parameter_end(text: &str) -> bool {
+    let Some(text) = text.strip_prefix('<') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if text.is_empty() {
+        return true;
+    }
+    let Some(text) = text.strip_prefix('/') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if "parameter".starts_with(text) {
+        return true;
+    }
+    let Some(text) = text.strip_prefix("parameter") else {
+        return false;
+    };
+    text.trim_start().is_empty()
+}
+
 pub type ChatMlOutput = TaggedOutput<FunctionTags<true>>;
 pub type CompactChatMlOutput = TaggedOutput<FunctionTags<false>>;
 
@@ -87,9 +126,12 @@ fn parse_tool(
     tools: &[Value],
     wrapped_parameters: bool,
     allow_unclosed_function: bool,
-) -> Result<(String, String)> {
-    parse_tool_candidate(body, tools, wrapped_parameters, allow_unclosed_function)?
-        .ok_or_else(|| "incomplete JSON parameter".into())
+) -> Result<Vec<(String, String)>> {
+    match parse_tool_candidate(body, tools, wrapped_parameters, allow_unclosed_function)? {
+        Candidate::Complete(calls) => Ok(calls),
+        Candidate::InJsonString => Err("incomplete JSON parameter".into()),
+        Candidate::IncompleteValue => Err("unterminated tool parameter value".into()),
+    }
 }
 
 fn parse_tool_candidate(
@@ -97,7 +139,7 @@ fn parse_tool_candidate(
     tools: &[Value],
     wrapped_parameters: bool,
     allow_unclosed_function: bool,
-) -> Result<Option<(String, String)>> {
+) -> Result<Candidate> {
     let body = body
         .trim()
         .strip_prefix("<function=")
@@ -140,7 +182,7 @@ fn parse_tool_candidate(
             .or(additional_properties);
         let Ok(container) = super::tagged::container_parameter(tail, schema.filter(|_| strict))
         else {
-            return Ok(None);
+            return Ok(Candidate::InJsonString);
         };
         if let Some((value, remaining)) = container
             && let Some(next) = parameter_end(remaining).or_else(|| {
@@ -152,19 +194,18 @@ fn parse_tool_candidate(
             rest = next;
             continue;
         }
-        let (end, consumed) = tail
-            .match_indices('<')
-            .find_map(|(at, _)| {
-                let suffix = &tail[at..];
-                if let Some(rest) = parameter_end(suffix) {
-                    Some((at, suffix.len() - rest.len()))
-                } else if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
-                    Some((at, 0))
-                } else {
-                    None
-                }
-            })
-            .ok_or("unterminated tool parameter value")?;
+        let Some((end, consumed)) = tail.match_indices('<').find_map(|(at, _)| {
+            let suffix = &tail[at..];
+            if let Some(rest) = parameter_end(suffix) {
+                Some((at, suffix.len() - rest.len()))
+            } else if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                Some((at, 0))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(Candidate::IncompleteValue);
+        };
         let (value, tail) = (&tail[..end], &tail[end + consumed..]);
         let value = if wrapped_parameters {
             let value = value.strip_prefix('\n').unwrap_or(value);
@@ -179,7 +220,10 @@ fn parse_tool_candidate(
         }
         rest = tail;
     }
-    Ok(Some((name.into(), arguments.to_json_string()?)))
+    Ok(Candidate::Complete(vec![(
+        name.into(),
+        arguments.to_json_string()?,
+    )]))
 }
 
 fn parameter_start(text: &str) -> Option<(&str, &str)> {
@@ -1376,5 +1420,160 @@ mod tests {
             .unwrap(),
             json!({"items": [3, 4], "const_num": 5, "nested": [{"n": 6}]})
         );
+    }
+
+    #[test]
+    fn literal_closing_tool_tag_inside_parameter_value_parses_across_every_split() {
+        let cases: &[(&str, &[(&str, Value)])] = &[
+            (
+                "</think><tool_call><function=lookup><parameter=city>grep </tool_call> pattern</parameter></function></tool_call>",
+                &[("lookup", json!({"city": "grep </tool_call> pattern"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</function></tool_call>",
+                &[("lookup", json!({"city": "a</tool_call>b"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</ parameter ></function></tool_call>",
+                &[("lookup", json!({"city": "a</tool_call>b"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</parameter></function></tool_call><tool_call><function=lookup><parameter=city>c</parameter></function></tool_call>",
+                &[
+                    ("lookup", json!({"city": "a</tool_call>b"})),
+                    ("lookup", json!({"city": "c"})),
+                ],
+            ),
+        ];
+        for &(text, expected_calls) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                for compact in [false, true] {
+                    let mut output = Accumulator::new("chatml-literal-close".into());
+                    if compact {
+                        let mut parser = CompactChatMlOutput::new(config());
+                        for part in [&text[..split], &text[split..]] {
+                            output
+                                .apply(parser.push(Input::Text(part)).unwrap())
+                                .unwrap();
+                        }
+                        output
+                            .apply(parser.finish(Termination::Eos).unwrap())
+                            .unwrap();
+                    } else {
+                        let mut parser = ChatMlOutput::new(config());
+                        for part in [&text[..split], &text[split..]] {
+                            output
+                                .apply(parser.push(Input::Text(part)).unwrap())
+                                .unwrap();
+                        }
+                        output
+                            .apply(parser.finish(Termination::Eos).unwrap())
+                            .unwrap();
+                    }
+                    output.finish().unwrap();
+                    let message = output.message();
+                    let calls = message["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls.len(), expected_calls.len(), "split {split} compact {compact}");
+                    for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                        assert_eq!(call["function"]["name"], *name, "split {split} compact {compact}");
+                        let args: Value = serde_json::from_str(
+                            call["function"]["arguments"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(&args, expected_args, "split {split} compact {compact}");
+                    }
+                }
+            }
+        }
+
+        // Single-character streaming handles literal `</tool_call>` inside `<parameter>`.
+        let mut parser = ChatMlOutput::new(config());
+        let mut output = Accumulator::new("chatml-char-by-char".into());
+        let mut char_buf = [0u8; 4];
+        for ch in cases[0].0.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args, json!({"city": "grep </tool_call> pattern"}));
+
+        // Unterminated `<parameter>` followed by `</tool_call>` and EOS still fails.
+        let mut parser = ChatMlOutput::new(config());
+        let pushed = parser.push(Input::Text(
+            "</think><tool_call><function=lookup><parameter=city>unfinished</tool_call>",
+        ));
+        assert!(pushed.is_err() || parser.finish(Termination::Eos).is_err());
+
+        // Strict tool with literal `</tool_call>` succeeds when closed and fails when unclosed at EOS.
+        let strict_tools = vec![json!({"type":"function", "function": {
+            "name":"strict_lookup", "strict":true,
+            "parameters":{"type":"object", "additionalProperties":false, "required":["city"],
+                "properties":{"city":{"type":"string"}}}
+        }})];
+        let mut parser = ChatMlOutput::new(OutputConfig {
+            tools: strict_tools.clone(),
+            ..config()
+        });
+        let mut output = Accumulator::new("chatml-strict-closed".into());
+        output
+            .apply(
+                parser
+                    .push(Input::Text(
+                        "</think><tool_call><function=strict_lookup><parameter=city>a</tool_call>b</parameter></function></tool_call>",
+                    ))
+                    .unwrap(),
+            )
+            .unwrap();
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"city":"a</tool_call>b"}"#
+        );
+
+        let mut parser = ChatMlOutput::new(OutputConfig {
+            tools: strict_tools,
+            ..config()
+        });
+        parser
+            .push(Input::Text(
+                "</think><tool_call><function=strict_lookup><parameter=city>a</tool_call>b</parameter>",
+            ))
+            .unwrap();
+        assert!(parser.finish(Termination::Eos).is_err());
+
+        // Many literal `</tool_call>` markers inside one `<parameter>` scan linearly.
+        let repeated = "</tool_call>".repeat(40_000);
+        let large = format!(
+            "</think><tool_call><function=lookup><parameter=city>{repeated}</parameter></function></tool_call>"
+        );
+        let mut parser = ChatMlOutput::new(config());
+        let mut output = Accumulator::new("chatml-linear".into());
+        for chunk in large.as_bytes().chunks(4096) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["city"].as_str().unwrap(), repeated);
     }
 }

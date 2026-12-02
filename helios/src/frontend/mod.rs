@@ -1020,17 +1020,32 @@ impl Frontend {
             context.insert("thinking_mode".into(), "thinking".into());
             context.insert("add_generation_prompt".into(), true.into());
             context.insert("continue_final_message".into(), false.into());
-            ["low", "medium", "high", "xhigh", "max"]
+            let render = |effort: &str| {
+                let mut probe = context.clone();
+                probe.insert("reasoning_effort".into(), effort.into());
+                self.template
+                    .as_ref()
+                    .unwrap()
+                    .render(&probe, &[])
+                    .ok()
+                    .map(|rendered| rendered.text)
+            };
+            let fallback = render("__flare_unknown_effort__");
+            let rendered: Vec<(&str, String)> = ["low", "medium", "high", "xhigh", "max"]
                 .into_iter()
-                .filter(|effort| {
-                    context.insert("reasoning_effort".into(), (*effort).into());
-                    self.template
-                        .as_ref()
-                        .unwrap()
-                        .render(&context, &[])
-                        .is_ok()
+                .filter_map(|effort| render(effort).map(|out| (effort, out)))
+                .collect();
+            let has_distinct = fallback
+                .as_deref()
+                .is_some_and(|fb| rendered.iter().any(|(_, out)| out != fb));
+            rendered
+                .into_iter()
+                .filter(|(effort, out)| {
+                    !has_distinct
+                        || *effort != "medium"
+                        || fallback.as_deref() != Some(out.as_str())
                 })
-                .map(str::to_owned)
+                .map(|(effort, _)| effort.to_owned())
                 .collect()
         });
         candidates

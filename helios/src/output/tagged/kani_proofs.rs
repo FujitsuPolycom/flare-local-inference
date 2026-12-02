@@ -96,6 +96,7 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     };
     let confirmed: bool = kani::any();
     let in_json_string: bool = kani::any();
+    let in_value: bool = kani::any();
 
     let tools = TaggedTools::<SymbolicDialect> {
         dialect: std::marker::PhantomData,
@@ -103,6 +104,7 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
         close: String::new(),
         search_from: 0,
         in_json_string,
+        in_value,
         escaped: kani::any(),
         confirmed,
         outer_closed: kani::any(),
@@ -113,7 +115,7 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     let decision = tools.eos_decision(cause);
     let expected = if cause != Termination::Eos {
         EosDecision::Omit
-    } else if !confirmed || in_json_string {
+    } else if !confirmed || in_json_string || in_value {
         EosDecision::Reject
     } else {
         EosDecision::ParseEos
@@ -121,12 +123,16 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     assert_eq!(decision, expected);
     kani::cover!(decision == EosDecision::Omit, "non-eos omits");
     kani::cover!(
-        cause == Termination::Eos && !confirmed && !in_json_string,
+        cause == Termination::Eos && !confirmed && !in_json_string && !in_value,
         "unconfirmed rejected at eos"
     );
     kani::cover!(
-        cause == Termination::Eos && confirmed && in_json_string,
+        cause == Termination::Eos && confirmed && in_json_string && !in_value,
         "unclosed json string rejected at eos"
+    );
+    kani::cover!(
+        cause == Termination::Eos && confirmed && !in_json_string && in_value,
+        "unclosed argument value rejected at eos"
     );
     kani::cover!(decision == EosDecision::ParseEos, "confirmed eos parses");
     // Isolate borrowed `eos_decision` from `Arc<[serde_json::Value]>` drop unwinding.

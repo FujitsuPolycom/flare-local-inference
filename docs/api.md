@@ -643,6 +643,11 @@ JSON string literals remain part of the body. Strict function tool schemas
 `response_format` JSON schemas remain supported. DeepSeek
 DSML and XTML are parsed by their own parsers rather than this path.
 A missing `</parameter>` is closed by the next parameter or function boundary.
+Literal outer closing tool tags (`</tool_call>` or `<tool_call|>`) appearing
+inside open non-JSON argument values (`<arg_value>...</arg_value>`,
+`<parameter=...>...</parameter>`, or `<|"|>...<|"|>`) stay argument text while
+the parser scans linearly for the value terminator, preserving the 1 MiB tool
+buffer bound and strict validation.
 When a non-strict tagged call omits its closing wrapper tag at natural
 completion, each dialect accepts it only when its argument body is
 self-delimited with no trailing non-whitespace: GLM requires at least one closed
@@ -993,11 +998,26 @@ also select effort: up to 5,000 map to low effort, up to 20,000 to high
 effort, and larger budgets to maximum effort; explicit `output_config.effort` wins.
 Messages budgets above the 32-bit output limit are accepted and never trigger a cut.
 Responses and Anthropic named effort settings
-(`reasoning.effort` and `output_config.effort`) accept named levels and map into
-the same neutral levels. They do not accept numeric scores. The frontend resolves
-those levels against the effort vocabulary accepted by the prepared template: for example Qwen uses
-`low/medium/xhigh`. Native DeepSeek V4 and V4.1 prompt encoders accept
-`low/high/xhigh/max` and default to thinking enabled and high effort.
+(`reasoning.effort` and `output_config.effort`) accept named levels (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and map into neutral effort
+levels; they do not accept numeric scores. On `POST /v1/chat/completions`,
+assistant messages accept prior reasoning text under `reasoning_content`,
+`thinking`, or `reasoning` (in that precedence order, rejecting non-string
+values with HTTP 400); non-assistant roles ignore `thinking` and `reasoning`.
+Chat Completions also accepts nested `reasoning.effort` (with the same named
+validation as Responses) when top-level `reasoning_effort` is absent or null,
+and normalizes top-level named `reasoning_effort` values `none` (sets
+`enable_thinking=false`), `minimal`, `low`, `medium`, `high`, and `max` against
+the prepared template or native encoder vocabulary while passing through
+`xhigh`, numeric scores, and `chat_template_kwargs` overrides directly. The
+frontend resolves neutral effort levels against the vocabulary accepted by the
+prepared encoder: for example Qwen uses `low/medium/xhigh` (so `high` resolves
+to `medium` and `max` to `xhigh`), GLM and Kimi templates use `low/high/max`
+(so `minimal` resolves to `low` and `medium` to `high`), and TMLv0 (`Inkling 2`)
+preserves its native `medium` (`0.7`) on Chat Completions while mapping
+Responses `reasoning.effort: "medium"` to `high` (`0.9`). Native DeepSeek V4
+and V4.1 prompt encoders accept `low/high/xhigh/max` and default to thinking
+enabled and high effort.
 DeepSeek V4 rejects numeric effort. DeepSeek V4.1 additionally accepts a JSON
 integer from **1 through 100** in the native `reasoning_effort` option, either
 at the request's top level or in `chat_template_kwargs`. Its named levels map
