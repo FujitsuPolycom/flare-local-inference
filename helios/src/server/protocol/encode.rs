@@ -285,6 +285,11 @@ impl Encoder {
     pub fn observe_generated_token(&mut self, index: usize) {
         self.usage[index].generated += 1;
     }
+    /// Record the reused prompt tokens finalized when a choice produces its
+    /// first token so streaming usage reports cache hits before `finish`.
+    pub fn report_cached_tokens(&mut self, index: usize, cached: u64) {
+        self.usage[index].cached = cached;
+    }
     /// Record how many of a choice's generated tokens the output pipeline
     /// published as reasoning. The count is absolute, so streaming usage can
     /// refresh it with the decoder's running total on every chunk.

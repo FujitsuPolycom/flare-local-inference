@@ -415,15 +415,31 @@ pub(super) async fn generate(
         let mut raw_tokens = Vec::new();
         let mut timestamps = Vec::new();
         let mut reused_total = 0;
+        // Prompt cached usage reads each prompt's first choice (`step_by(choices)`).
+        // Track only representative first choices whose `first_token` is still pending.
+        let mut pending_cached: Vec<usize> = if continuous_usage {
+            (0..size)
+                .step_by(decoded.request.choices)
+                .filter(|&i| generations[i].is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if streaming && protocol == Protocol::Chat {
             // Chat has one choice and rejects streamed prompt logprobs, so no
             // output queue needs draining before the first raw token is ready.
-            if let Some(generation) = generations[0].as_mut()
-                && let Err(error) = generation.wait_for_first_token().await
-            {
-                let frame = encoder.failure(&error);
-                yield Delivery::Failed(error, frame);
-                return;
+            if let Some(generation) = generations[0].as_mut() {
+                match generation.wait_for_first_token().await {
+                    Ok(reused_prompt_tokens) => {
+                        encoder.report_cached_tokens(0, reused_prompt_tokens);
+                        pending_cached.clear();
+                    }
+                    Err(error) => {
+                        let frame = encoder.failure(&error);
+                        yield Delivery::Failed(error, frame);
+                        return;
+                    }
+                }
             }
         }
         for mut frame in encoder.start() {
@@ -505,6 +521,20 @@ pub(super) async fn generate(
                     timestamp_ns,
                 } => {
                     if continuous_usage {
+                        if !pending_cached.is_empty() {
+                            pending_cached.retain(|&i| {
+                                let Some(generation) = generations[i].as_mut() else {
+                                    return false;
+                                };
+                                match generation.take_reused_prompt_tokens() {
+                                    Some(reused) => {
+                                        encoder.report_cached_tokens(i, reused);
+                                        false
+                                    }
+                                    None => generation.has_pending_first_token(),
+                                }
+                            });
+                        }
                         encoder.observe_generated_token(index);
                         encoder.report_reasoning_tokens(index, decoders[index].reasoning_tokens());
                     }

@@ -1412,6 +1412,114 @@ fn continuous_usage_sums_choices_without_counting_finished_choices_twice() {
 }
 
 #[test]
+fn continuous_usage_reports_cached_tokens_before_finish() {
+    for protocol in [Protocol::Chat, Protocol::Completions] {
+        for cached in [0u64, 9] {
+            let mut encoder = Encoder::new(
+                protocol,
+                "c".into(),
+                "m".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: 17,
+                    image_tokens: 0,
+                }],
+                vec![],
+                ToolChoice::Auto,
+                true,
+                true,
+                json!({}),
+            );
+            encoder.set_continuous_usage(true);
+            encoder.report_cached_tokens(0, cached);
+            let start = encoder.start();
+            if protocol == Protocol::Chat {
+                assert_eq!(start.len(), 1);
+                assert_eq!(
+                    start[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    cached
+                );
+                assert_eq!(start[0].data["usage"]["completion_tokens"], 0);
+            }
+            encoder.observe_generated_token(0);
+            let frames = encoder.apply(0, vec![Event::Content("hi".into())]).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(
+                frames[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                cached
+            );
+            assert_eq!(frames[0].data["usage"]["completion_tokens"], 1);
+            let terminal = encoder.finish(0, Termination::Eos, 1, cached, None).unwrap();
+            let usage_frames: Vec<_> = terminal
+                .iter()
+                .filter(|frame| frame.data["usage"].is_object())
+                .collect();
+            assert_eq!(usage_frames.len(), 2);
+            for frame in usage_frames {
+                assert_eq!(
+                    frame.data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    cached
+                );
+                assert_eq!(frame.data["usage"]["completion_tokens"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn continuous_usage_multi_choice_reports_first_choice_cached_tokens_per_prompt() {
+    let mut encoder = Encoder::new(
+        Protocol::Completions,
+        "c".into(),
+        "m".into(),
+        1,
+        2,
+        vec![
+            PromptUsage {
+                tokens: 10,
+                image_tokens: 0,
+            },
+            PromptUsage {
+                tokens: 12,
+                image_tokens: 0,
+            },
+        ],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        json!({}),
+    );
+    encoder.set_continuous_usage(true);
+    for (choice, cached) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
+        encoder.report_cached_tokens(choice, cached);
+        encoder.observe_generated_token(choice);
+    }
+    let frames = encoder
+        .apply(1, vec![Event::Content("sibling".into())])
+        .unwrap();
+    assert_eq!(
+        frames[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+        8
+    );
+    for (choice, cached) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
+        let terminal = encoder
+            .finish(choice, Termination::OutputLimit, 1, cached, None)
+            .unwrap();
+        for frame in terminal
+            .iter()
+            .filter(|frame| frame.data["usage"].is_object())
+        {
+            assert_eq!(
+                frame.data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                8
+            );
+        }
+    }
+}
+
+#[test]
 fn batch_stream_indices_echo_and_totals() {
     let mut encoder = Encoder::new(
         Protocol::Completions,

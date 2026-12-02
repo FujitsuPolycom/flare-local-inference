@@ -367,7 +367,7 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
             assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
             let incoming = receiver.try_recv().unwrap().remove(0);
             incoming.notify_admission(Ok(()));
-            incoming.observe_token(1);
+            incoming.observe_token(1, 0);
             incoming.emit_token(1);
             incoming.emit(GenerationEvent::Finished {
                 prompt_tokens: incoming.prompt.tokens.len(),
