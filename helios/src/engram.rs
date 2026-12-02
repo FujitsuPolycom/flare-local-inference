@@ -624,7 +624,7 @@ impl Shared {
             .flat_map(|table| &table.planes)
             .map(|plane| plane.nbytes as u128)
             .sum();
-        let readers = index
+        let table_specs = index
             .tables
             .iter()
             .map(|table| {
@@ -634,18 +634,17 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files(
-                    files,
-                    &table.planes,
-                    storage == Storage::Ram,
-                    budget,
-                    rows,
-                    stats.clone(),
-                    workers,
-                    resident_scales,
-                )
+                Ok((table.planes, budget, rows))
             })
             .collect::<Result<Vec<_>>>()?;
+        let readers = reader::Reader::from_files_many(
+            files,
+            &table_specs,
+            storage == Storage::Ram,
+            stats.clone(),
+            workers,
+            resident_scales,
+        )?;
         Self::with_readers(
             index,
             readers,
