@@ -2265,23 +2265,39 @@ fn resolve_weight_payload(
         u64,
     )> = Vec::with_capacity(payloads.len());
     let mut remote_cached: Vec<helios_core::core::schema::wire::PayloadDescriptor> = Vec::new();
+    // Snapshot cached payload sizes once before the group loop so warm
+    // re-exports verify hits in memory without staging disk writes, while cold
+    // exports of same-sized distinct layers stream in one pass instead of
+    // re-probing blobs published earlier in the same export.
+    let prior_cached_lengths = match &root {
+        Some(root) => root.cached_payload_lengths()?,
+        None => HashSet::new(),
+    };
+    let mut warm_probe = WarmProbeState::default();
     for (is_weight, name, storage, spans) in payloads.drain(..) {
         if let Some(root) = &root {
-            let mut download = device_reader
-                .as_deref_mut()
-                .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
-                .transpose()?;
-            let mut cache_reader = RetainedReader::new(&retained, &parts);
             let Some((captured, mapped, length)) = capture_group_into_cache(
                 root,
+                &prior_cached_lengths,
+                &mut warm_probe,
                 request.options.no_weights,
                 request.options.remote_cache,
                 is_weight,
                 &name,
                 spans,
-                &mut |allocation, destination, buffer| match download.as_mut() {
-                    Some(download) => download.read_into(allocation, destination, buffer),
-                    None => cache_reader.read_into(allocation, destination, buffer),
+                |emit| {
+                    let mut download = device_reader
+                        .as_deref_mut()
+                        .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+                        .transpose()?;
+                    for_each_group_block(
+                        &mut |allocation, destination, buffer| match download.as_mut() {
+                            Some(download) => download.read_into(allocation, destination, buffer),
+                            None => reader.read_into(allocation, destination, buffer),
+                        },
+                        spans,
+                        |allocation, destination, block| emit(allocation, destination, block),
+                    )
                 },
             )?
             else {
@@ -2528,95 +2544,89 @@ enum CapturedGroupPayload {
     Remote(helios_core::core::PayloadId),
 }
 
-/// Capture one weight or state group directly into the core cache in a single
-/// source read pass.
-///
-/// For `--no-weights` weight groups, hashes the source stream once and verifies
-/// the installed cached blob on disk without writing a staging file (or returns
-/// only the computed identity when `remote_cache` defers cache verification to
-/// the multi-host coordinator). For all other groups, streams non-zero blocks
-/// once into the cache's deterministic companion wrapper, discarding the
-/// temporary file on a cache hit and publishing it directly on a miss.
-#[allow(clippy::type_complexity)]
-fn capture_group_into_cache<R>(
-    root: &helios_core::core::cache::Root,
-    no_weights: bool,
-    remote_cache: bool,
-    is_weight: bool,
-    name: &str,
+const LARGE_COLD_GROUP_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONSECUTIVE_COLD_PROBES: usize = 2;
+
+/// Per-export speculative cache-probe state shared across groups in one
+/// `resolve_weight_payload` run.
+#[derive(Default)]
+struct WarmProbeState {
+    seen_warm_hit: bool,
+    consecutive_weight_misses: usize,
+}
+
+/// Whether `prior_cached_lengths` holds any payload size in
+/// `[min_candidate_bytes..=max_span_bytes]` that `spans` can produce after
+/// 64 KiB zero-block elision.
+fn has_cached_candidate(
+    prior_cached_lengths: &HashSet<u64>,
     spans: &[weight_payload::PayloadSpan],
-    read_into: &mut R,
+    max_span_bytes: u64,
+    min_candidate_bytes: u64,
+) -> bool {
+    if prior_cached_lengths.is_empty() || max_span_bytes == 0 {
+        return false;
+    }
+    let mut single_tail: Option<u64> = None;
+    let mut multiple_tails = false;
+    for span in spans {
+        let rem = span.nbytes % weight_payload::ELIDE_BLOCK;
+        if rem != 0 {
+            if single_tail.is_some() {
+                multiple_tails = true;
+                break;
+            }
+            single_tail = Some(rem);
+        }
+    }
+    prior_cached_lengths.iter().any(|&len| {
+        if len == 0 || len < min_candidate_bytes || len > max_span_bytes {
+            return false;
+        }
+        if multiple_tails {
+            return true;
+        }
+        let rem = len % weight_payload::ELIDE_BLOCK;
+        rem == 0 || single_tail == Some(rem)
+    })
+}
+
+/// Stream one group's non-zero blocks directly into the cache wrapper in one pass.
+#[allow(clippy::type_complexity)]
+fn stream_group_into_cache<F>(
+    root: &helios_core::core::cache::Root,
+    name: &str,
+    visit_blocks: &mut F,
 ) -> ExportResult<
     Option<(
-        CapturedGroupPayload,
+        helios_core::core::cache::PayloadObject,
         Vec<WeightPayloadSourceSpan>,
         u64,
     )>,
 >
 where
-    R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
+    F: FnMut(&mut dyn FnMut(&str, u64, &[u8]) -> ExportResult<()>) -> ExportResult<()>,
 {
-    // `--no-weights` requires cached stable/tuned weight payloads. An
-    // initial-state group is not a weight: graph or capacity changes may
-    // legitimately produce new state bytes, which are written below.
-    if no_weights && is_weight {
-        let (payload_id, length, blocks) = scan_group_blocks(read_into, spans)?;
-        if length == 0 {
-            // A group with no stored bytes produces no payload object and no
-            // catalog entry; `no_weights` must not look for an empty object.
-            return Ok(None);
-        }
-        let mapped = blocks
-            .into_iter()
-            .map(|(allocation, destination_offset, source_offset, nbytes)| {
-                WeightPayloadSourceSpan {
-                    allocation,
-                    destination_offset,
-                    source_offset,
-                    nbytes,
-                }
-            })
-            .collect();
-        if remote_cache {
-            return Ok(Some((
-                CapturedGroupPayload::Remote(payload_id),
-                mapped,
-                length,
-            )));
-        }
-        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
-            invalid(format!(
-                "no-weights export is missing cached payload {payload_id} (group {name})"
-            ))
-        })?;
-        return Ok(Some((
-            CapturedGroupPayload::Local(object),
-            mapped,
-            length,
-        )));
-    }
-
     let mut mapped = Vec::new();
     let mut total = 0u64;
     let mut callback_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     let captured = root.capture_streaming_payload(|writer| {
-        if let Err(error) =
-            for_each_group_block(read_into, spans, |allocation, destination, block| {
-                writer
-                    .write_all(block)
-                    .map_err(|err| invalid(err.to_string()))?;
-                mapped.push(WeightPayloadSourceSpan {
-                    allocation: allocation.to_string(),
-                    destination_offset: destination,
-                    source_offset: total,
-                    nbytes: block.len() as u64,
-                });
-                total = total
-                    .checked_add(block.len() as u64)
-                    .ok_or_else(|| invalid("group payload length overflow"))?;
-                Ok(())
-            })
-        {
+        let mut emit = |allocation: &str, destination: u64, block: &[u8]| -> ExportResult<()> {
+            writer
+                .write_all(block)
+                .map_err(|err| invalid(err.to_string()))?;
+            mapped.push(WeightPayloadSourceSpan {
+                allocation: allocation.to_string(),
+                destination_offset: destination,
+                source_offset: total,
+                nbytes: block.len() as u64,
+            });
+            total = total
+                .checked_add(block.len() as u64)
+                .ok_or_else(|| invalid("group payload length overflow"))?;
+            Ok(())
+        };
+        if let Err(error) = visit_blocks(&mut emit) {
             let message = error.to_string();
             callback_error = Some(error);
             return Err(message.into());
@@ -2634,11 +2644,110 @@ where
             "streamed payload length {length} differs from recorded span total {total} (group {name})"
         )));
     }
-    Ok(Some((
-        CapturedGroupPayload::Local(object),
-        mapped,
-        length,
-    )))
+    Ok(Some((object, mapped, length)))
+}
+
+/// Capture one weight or state group into the core cache.
+///
+/// When `--no-weights` applies to a weight group, or when speculative warm
+/// probing is active and `prior_cached_lengths` contains a compatible size,
+/// hashes non-zero blocks in memory first and pins any verified hit without
+/// touching `staging/wrapped/` or `locks/staging/` (or returns only the
+/// computed identity when `remote_cache` defers `--no-weights` verification to
+/// the multi-host coordinator). Before any warm hit is observed in an export,
+/// large weight groups (`> 16 MiB`) require a cached length within
+/// `[3/4 * max_span_bytes ..= max_span_bytes]` so unrelated small blobs in a
+/// shared cache do not trigger two-pass reads; after two consecutive
+/// speculative weight-probe misses, remaining cold weight groups bypass probing
+/// and stream directly in one pass.
+#[allow(clippy::type_complexity)]
+fn capture_group_into_cache<F>(
+    root: &helios_core::core::cache::Root,
+    prior_cached_lengths: &HashSet<u64>,
+    warm_probe: &mut WarmProbeState,
+    no_weights: bool,
+    remote_cache: bool,
+    is_weight: bool,
+    name: &str,
+    spans: &[weight_payload::PayloadSpan],
+    mut visit_blocks: F,
+) -> ExportResult<Option<(CapturedGroupPayload, Vec<WeightPayloadSourceSpan>, u64)>>
+where
+    F: FnMut(&mut dyn FnMut(&str, u64, &[u8]) -> ExportResult<()>) -> ExportResult<()>,
+{
+    let max_span_bytes = spans
+        .iter()
+        .try_fold(0u64, |sum, span| sum.checked_add(span.nbytes))
+        .ok_or_else(|| invalid("group span length overflow"))?;
+    if max_span_bytes == 0 {
+        return Ok(None);
+    }
+    // `--no-weights` requires cached stable/tuned weight payloads. An
+    // initial-state group is not a weight: graph or capacity changes may
+    // legitimately produce new state bytes, which are written below.
+    let require_cached = no_weights && is_weight;
+    let probe_allowed =
+        !is_weight || warm_probe.consecutive_weight_misses < MAX_CONSECUTIVE_COLD_PROBES;
+    let min_candidate_bytes =
+        if !warm_probe.seen_warm_hit && is_weight && max_span_bytes > LARGE_COLD_GROUP_BYTES {
+            max_span_bytes - max_span_bytes / 4
+        } else {
+            1
+        };
+    if require_cached
+        || (probe_allowed
+            && has_cached_candidate(
+                prior_cached_lengths,
+                spans,
+                max_span_bytes,
+                min_candidate_bytes,
+            ))
+    {
+        let (payload_id, length, mapped) = scan_visited_blocks(&mut visit_blocks)?;
+        if length == 0 {
+            return Ok(None);
+        }
+        if require_cached && remote_cache {
+            return Ok(Some((
+                CapturedGroupPayload::Remote(payload_id),
+                mapped,
+                length,
+            )));
+        }
+        if let Some(object) = root.verified_payload(payload_id, length)? {
+            warm_probe.seen_warm_hit = true;
+            warm_probe.consecutive_weight_misses = 0;
+            return Ok(Some((CapturedGroupPayload::Local(object), mapped, length)));
+        }
+        if require_cached {
+            return Err(invalid(format!(
+                "no-weights export is missing cached payload {payload_id} (group {name})"
+            )));
+        }
+        if is_weight {
+            warm_probe.consecutive_weight_misses += 1;
+        }
+        let Some((object, stream_mapped, stream_length)) =
+            stream_group_into_cache(root, name, &mut visit_blocks)?
+        else {
+            return Err(invalid(format!(
+                "weight group {name} changed between cache probe and streaming capture"
+            )));
+        };
+        if object.id() != payload_id || stream_length != length {
+            return Err(invalid(format!(
+                "weight group {name} changed between cache probe ({payload_id}, {length} B) and streaming capture ({}, {stream_length} B)",
+                object.id()
+            )));
+        }
+        return Ok(Some((
+            CapturedGroupPayload::Local(object),
+            stream_mapped,
+            stream_length,
+        )));
+    }
+    Ok(stream_group_into_cache(root, name, &mut visit_blocks)?
+        .map(|(object, mapped, length)| (CapturedGroupPayload::Local(object), mapped, length)))
 }
 
 /// Sequential reader over the same blocks, used by tests to cross-check block streams.
@@ -2714,41 +2823,41 @@ where
     }
 }
 
-/// Hash and size one group's block stream, recording each stored block.
-#[allow(clippy::type_complexity)]
-fn scan_group_blocks<R>(
-    read_into: &mut R,
-    spans: &[weight_payload::PayloadSpan],
-) -> ExportResult<(
-    helios_core::core::PayloadId,
-    u64,
-    Vec<(String, u64, u64, u64)>,
-)>
+/// Hash and size one group's block stream, recording each stored block span.
+fn scan_visited_blocks<F>(
+    visit_blocks: &mut F,
+) -> ExportResult<(helios_core::core::PayloadId, u64, Vec<WeightPayloadSourceSpan>)>
 where
-    R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
+    F: FnMut(&mut dyn FnMut(&str, u64, &[u8]) -> ExportResult<()>) -> ExportResult<()>,
 {
-    use sha2::{Digest, Sha256};
+    use ring::digest::{Context as DigestContext, SHA256};
 
-    let mut hasher = Sha256::new();
-    let mut blocks = Vec::new();
+    let mut hasher = DigestContext::new(&SHA256);
+    let mut mapped = Vec::new();
     let mut total = 0u64;
-    for_each_group_block(read_into, spans, |allocation, destination, block| {
+    let mut emit = |allocation: &str, destination: u64, block: &[u8]| -> ExportResult<()> {
         hasher.update(block);
-        blocks.push((
-            allocation.to_string(),
-            destination,
-            total,
-            block.len() as u64,
-        ));
+        mapped.push(WeightPayloadSourceSpan {
+            allocation: allocation.to_string(),
+            destination_offset: destination,
+            source_offset: total,
+            nbytes: block.len() as u64,
+        });
         total = total
             .checked_add(block.len() as u64)
             .ok_or_else(|| invalid("group payload length overflow"))?;
         Ok(())
-    })?;
+    };
+    visit_blocks(&mut emit)?;
+    let digest: [u8; 32] = hasher
+        .finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| invalid("SHA-256 digest length mismatch"))?;
     Ok((
-        helios_core::core::PayloadId::from_bytes(hasher.finalize().into()),
+        helios_core::core::PayloadId::from_bytes(digest),
         total,
-        blocks,
+        mapped,
     ))
 }
 
@@ -4008,17 +4117,20 @@ mod tests {
             nbytes: bytes.len() as u64,
         }];
         let mut reader = RetainedReader::new(&retained, &parts);
-        let (id, length, blocks) = scan_group_blocks(
-            &mut |allocation: &str, destination: u64, buffer: &mut [u8]| {
-                reader.read_into(allocation, destination, buffer)
-            },
-            &spans,
-        )?;
+        let (id, length, blocks) = scan_visited_blocks(&mut |emit| {
+            for_each_group_block(
+                &mut |allocation: &str, destination: u64, buffer: &mut [u8]| {
+                    reader.read_into(allocation, destination, buffer)
+                },
+                &spans,
+                |allocation, destination, block| emit(allocation, destination, block),
+            )
+        })?;
         assert_eq!(length, 2 * weight_payload::ELIDE_BLOCK);
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].2, 0);
-        assert_eq!(blocks[1].2, weight_payload::ELIDE_BLOCK);
-        assert_eq!(blocks[0].3, weight_payload::ELIDE_BLOCK);
+        assert_eq!(blocks[0].source_offset, 0);
+        assert_eq!(blocks[1].source_offset, weight_payload::ELIDE_BLOCK);
+        assert_eq!(blocks[0].nbytes, weight_payload::ELIDE_BLOCK);
         let mut stream = Vec::new();
         let mut reader = RetainedReader::new(&retained, &parts);
         let mut blocks_reader = ElidedBlocks::new(
@@ -5220,29 +5332,41 @@ mod tests {
         expected_payload.extend_from_slice(&backing[2 * block..]);
         let expected_id = helios_core::core::PayloadId::of(&expected_payload);
 
-        fn read_from<'a>(
+        fn visit_from<'a>(
             source: &'a [u8],
+            spans: &'a [weight_payload::PayloadSpan],
             reads: &'a std::cell::Cell<usize>,
-        ) -> impl FnMut(&str, u64, &mut [u8]) -> ExportResult<()> + 'a {
-            move |_allocation, destination, out| {
-                reads.set(reads.get() + 1);
-                let offset = (destination - 0x1000) as usize;
-                out.copy_from_slice(&source[offset..offset + out.len()]);
-                Ok(())
+        ) -> impl FnMut(&mut dyn FnMut(&str, u64, &[u8]) -> ExportResult<()>) -> ExportResult<()> + 'a
+        {
+            move |emit| {
+                for_each_group_block(
+                    &mut |_allocation, destination, out| {
+                        reads.set(reads.get() + 1);
+                        let offset = (destination - 0x1000) as usize;
+                        out.copy_from_slice(&source[offset..offset + out.len()]);
+                        Ok(())
+                    },
+                    spans,
+                    |allocation, destination, block| emit(allocation, destination, block),
+                )
             }
         }
 
-        // 1. Cold miss: reads each of the 3 blocks exactly once (3 reads, not 6).
+        // 1. Cold miss on empty cache: streams once (3 block reads, not 6).
+        let empty_lengths = root.cached_payload_lengths()?;
+        assert!(empty_lengths.is_empty());
+        let mut probe = WarmProbeState::default();
         let miss_reads = std::cell::Cell::new(0usize);
-        let mut reader = read_from(&backing, &miss_reads);
         let (captured, mapped, length) = capture_group_into_cache(
             &root,
+            &empty_lengths,
+            &mut probe,
             false,
             false,
             true,
             "layer-000",
             &spans,
-            &mut reader,
+            visit_from(&backing, &spans, &miss_reads),
         )?
         .expect("non-empty weight group must publish");
         let CapturedGroupPayload::Local(object) = captured else {
@@ -5257,17 +5381,30 @@ mod tests {
         assert_eq!(mapped[1].destination_offset, 0x1000 + (2 * block) as u64);
         assert_eq!(mapped[1].source_offset, block as u64);
 
-        // 2. Warm hit: reads each block once and returns the verified cached object.
+        // 2. Warm hit without `--no-weights`: reads once, writes zero bytes, and
+        // touches neither `staging/wrapped` (verified read-only on Unix) nor
+        // `locks/staging`.
+        let warm_lengths = root.cached_payload_lengths()?;
+        assert_eq!(warm_lengths, HashSet::from([length]));
+        let wrapped_dir = root.path().join("staging/wrapped");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapped_dir, fs::Permissions::from_mode(0o555))?;
+        }
+        let locks_before = fs::read_dir(root.path().join("locks/staging"))?.count();
+        let mut warm_probe = WarmProbeState::default();
         let hit_reads = std::cell::Cell::new(0usize);
-        let mut reader = read_from(&backing, &hit_reads);
         let (captured, hit_mapped, hit_length) = capture_group_into_cache(
             &root,
+            &warm_lengths,
+            &mut warm_probe,
             false,
             false,
             true,
             "layer-000",
             &spans,
-            &mut reader,
+            visit_from(&backing, &spans, &hit_reads),
         )?
         .expect("warm hit must return cached object");
         let CapturedGroupPayload::Local(hit_object) = captured else {
@@ -5277,19 +5414,56 @@ mod tests {
         assert_eq!(hit_object.id(), expected_id);
         assert_eq!(hit_length, length);
         assert_eq!(hit_mapped.len(), 2);
+        assert!(warm_probe.seen_warm_hit);
+        assert_eq!(warm_probe.consecutive_weight_misses, 0);
+        assert_eq!(
+            fs::read_dir(root.path().join("locks/staging"))?.count(),
+            locks_before,
+            "warm hit must not create a staging transaction"
+        );
+        assert_eq!(
+            fs::read_dir(&wrapped_dir)?.count(),
+            0,
+            "warm hit must leave staging/wrapped empty"
+        );
+
+        // 2b. All-zero group under empty cache creates zero staging files/locks.
+        let zeros = vec![0u8; 3 * block];
+        let zero_reads = std::cell::Cell::new(0usize);
+        let mut zero_probe = WarmProbeState::default();
+        assert!(
+            capture_group_into_cache(
+                &root,
+                &empty_lengths,
+                &mut zero_probe,
+                false,
+                false,
+                true,
+                "zero-group",
+                &spans,
+                visit_from(&zeros, &spans, &zero_reads),
+            )?
+            .is_none()
+        );
+        assert_eq!(zero_reads.get(), 3);
+        assert_eq!(
+            fs::read_dir(root.path().join("locks/staging"))?.count(),
+            locks_before
+        );
 
         // 3. `--no-weights` hit: reads once and verifies on disk without staging writes.
-        let locks_before = fs::read_dir(root.path().join("locks/staging"))?.count();
         let no_weights_reads = std::cell::Cell::new(0usize);
-        let mut reader = read_from(&backing, &no_weights_reads);
+        let mut nw_probe = WarmProbeState::default();
         let (captured, nw_mapped, nw_length) = capture_group_into_cache(
             &root,
+            &warm_lengths,
+            &mut nw_probe,
             true,
             false,
             true,
             "layer-000",
             &spans,
-            &mut reader,
+            visit_from(&backing, &spans, &no_weights_reads),
         )?
         .expect("no-weights hit must return verified cached object");
         let CapturedGroupPayload::Local(nw_object) = captured else {
@@ -5308,25 +5482,28 @@ mod tests {
             locks_before,
             "no-weights hit must not create a staging transaction"
         );
-        assert_eq!(
-            fs::read_dir(root.path().join("staging/wrapped"))?.count(),
-            0,
-            "no-weights hit must leave staging/wrapped empty"
-        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapped_dir, fs::Permissions::from_mode(0o755))?;
+        }
 
         // 4. `--no-weights` miss for weights fails after a single scan pass.
         let mut missing_backing = backing.clone();
         missing_backing[0] = 0x99;
         let missing_reads = std::cell::Cell::new(0usize);
-        let mut reader = read_from(&missing_backing, &missing_reads);
+        let mut missing_probe = WarmProbeState::default();
         let err = match capture_group_into_cache(
             &root,
+            &warm_lengths,
+            &mut missing_probe,
             true,
             false,
             true,
             "layer-000",
             &spans,
-            &mut reader,
+            visit_from(&missing_backing, &spans, &missing_reads),
         ) {
             Err(error) => error,
             Ok(_) => panic!("expected missing cached payload error"),
@@ -5342,16 +5519,19 @@ mod tests {
         // without requiring a local blob or writing anything to staging.
         let cold_peer_temp = tempfile::tempdir()?;
         let cold_peer_root = helios_core::core::cache::Root::open(cold_peer_temp.path())?;
+        let cold_peer_lengths = cold_peer_root.cached_payload_lengths()?;
+        let mut cold_peer_probe = WarmProbeState::default();
         let remote_reads = std::cell::Cell::new(0usize);
-        let mut reader = read_from(&missing_backing, &remote_reads);
         let (remote_captured, remote_mapped, remote_length) = capture_group_into_cache(
             &cold_peer_root,
+            &cold_peer_lengths,
+            &mut cold_peer_probe,
             true,
             true,
             true,
             "layer-000",
             &spans,
-            &mut reader,
+            visit_from(&missing_backing, &spans, &remote_reads),
         )?
         .expect("remote no-weights peer must return hashed identity");
         let CapturedGroupPayload::Remote(remote_id) = remote_captured else {
@@ -5368,23 +5548,60 @@ mod tests {
             .count();
         assert_eq!(blob_files, 0);
 
-        // 5. `--no-weights` for initial-state (`is_weight == false`) publishes in one pass.
-        let state_reads = std::cell::Cell::new(0usize);
-        let mut reader = read_from(&missing_backing, &state_reads);
-        let (state_captured, _, _) = capture_group_into_cache(
+        // 5. Same-length collision without `--no-weights` probes once, misses, and falls back cleanly.
+        let collision_reads = std::cell::Cell::new(0usize);
+        let mut collision_probe = WarmProbeState::default();
+        let (collision_captured, _, collision_len) = capture_group_into_cache(
             &root,
+            &warm_lengths,
+            &mut collision_probe,
+            false,
+            false,
+            true,
+            "layer-001",
+            &spans,
+            visit_from(&missing_backing, &spans, &collision_reads),
+        )?
+        .expect("length collision must fall back and publish");
+        let CapturedGroupPayload::Local(collision_object) = collision_captured else {
+            panic!("length collision must publish a local cached object");
+        };
+        assert_eq!(
+            collision_reads.get(),
+            6,
+            "length collision must scan once then stream once"
+        );
+        assert_eq!(collision_probe.consecutive_weight_misses, 1);
+        assert_eq!(collision_len, length);
+        assert_ne!(collision_object.id(), expected_id);
+
+        // 6. `--no-weights` for a distinct-length initial-state (`is_weight == false`) publishes in one pass.
+        let state_backing = vec![0xabu8; block + 123];
+        let state_spans = vec![weight_payload::PayloadSpan {
+            allocation: "device-0".into(),
+            destination_offset: 0x1000,
+            payload_offset: 0,
+            nbytes: state_backing.len() as u64,
+        }];
+        let state_reads = std::cell::Cell::new(0usize);
+        let mut state_probe = WarmProbeState::default();
+        let (state_captured, _, state_len) = capture_group_into_cache(
+            &root,
+            &warm_lengths,
+            &mut state_probe,
             true,
             false,
             false,
             "initial-state",
-            &spans,
-            &mut reader,
+            &state_spans,
+            visit_from(&state_backing, &state_spans, &state_reads),
         )?
         .expect("state group under no-weights must publish");
         let CapturedGroupPayload::Local(state_object) = state_captured else {
             panic!("initial-state must publish a local object");
         };
-        assert_eq!(state_reads.get(), 3);
+        assert_eq!(state_reads.get(), 2);
+        assert_eq!(state_len, state_backing.len() as u64);
         assert_ne!(state_object.id(), expected_id);
         Ok(())
     }
@@ -5429,6 +5646,481 @@ mod tests {
         let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
         assert_eq!(read, vec![(0, 0x4000)]);
         assert!(reused.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn has_cached_candidate_accounts_for_zero_block_elision_and_tails() {
+        let block = weight_payload::ELIDE_BLOCK;
+        let span = |nbytes: u64| weight_payload::PayloadSpan {
+            allocation: "device-0".into(),
+            destination_offset: 0,
+            payload_offset: 0,
+            nbytes,
+        };
+
+        // Empty cache or empty spans never match.
+        let aligned = vec![span(4 * block)];
+        assert!(!has_cached_candidate(&HashSet::new(), &aligned, 4 * block, 1));
+        assert!(!has_cached_candidate(&HashSet::from([block]), &[], 0, 1));
+
+        // Aligned spans can emit any non-zero multiple of ELIDE_BLOCK <= max_span_bytes.
+        assert!(has_cached_candidate(&HashSet::from([2 * block]), &aligned, 4 * block, 1));
+        assert!(has_cached_candidate(&HashSet::from([4 * block]), &aligned, 4 * block, 1));
+        assert!(!has_cached_candidate(&HashSet::from([5 * block]), &aligned, 4 * block, 1));
+        assert!(!has_cached_candidate(&HashSet::from([block + 17]), &aligned, 4 * block, 1));
+
+        // Lower bound excludes small unrelated blobs before a warm hit is observed.
+        assert!(!has_cached_candidate(
+            &HashSet::from([block]),
+            &aligned,
+            4 * block,
+            3 * block
+        ));
+        assert!(has_cached_candidate(
+            &HashSet::from([3 * block]),
+            &aligned,
+            4 * block,
+            3 * block
+        ));
+
+        // Single partial tail can emit rem == 0 (tail elided) or rem == tail.
+        let single_tail = vec![span(3 * block + 512)];
+        assert!(has_cached_candidate(
+            &HashSet::from([2 * block]),
+            &single_tail,
+            3 * block + 512,
+            1
+        ));
+        assert!(has_cached_candidate(
+            &HashSet::from([block + 512]),
+            &single_tail,
+            3 * block + 512,
+            1
+        ));
+        assert!(!has_cached_candidate(
+            &HashSet::from([block + 256]),
+            &single_tail,
+            3 * block + 512,
+            1
+        ));
+        assert!(!has_cached_candidate(
+            &HashSet::from([4 * block + 512]),
+            &single_tail,
+            3 * block + 512,
+            1
+        ));
+
+        // Multiple partial tails match any positive length <= max_span_bytes.
+        let multi_tail = vec![span(block + 300), span(block + 700)];
+        let max_multi = 2 * block + 1000;
+        assert!(has_cached_candidate(&HashSet::from([1000]), &multi_tail, max_multi, 1));
+        assert!(has_cached_candidate(
+            &HashSet::from([block + 300]),
+            &multi_tail,
+            max_multi,
+            1
+        ));
+        assert!(!has_cached_candidate(
+            &HashSet::from([max_multi + 1]),
+            &multi_tail,
+            max_multi,
+            1
+        ));
+    }
+
+    #[test]
+    fn cold_export_into_populated_shared_cache_avoids_double_reads() -> ExportResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root = helios_core::core::cache::Root::open(temp.path())?;
+        let block = weight_payload::ELIDE_BLOCK as usize;
+        let group_bytes = 20u64 * 1024 * 1024; // > 16 MiB cold threshold
+        let blocks_per_group = (group_bytes / weight_payload::ELIDE_BLOCK) as usize;
+        let spans = vec![weight_payload::PayloadSpan {
+            allocation: "device-0".into(),
+            destination_offset: 0,
+            payload_offset: 0,
+            nbytes: group_bytes,
+        }];
+
+        // Pre-populate the shared cache with an unrelated 64 KiB blob.
+        let _small = root
+            .capture_streaming_payload(|writer| writer.write_all(&vec![0x11u8; block]))?
+            .expect("small blob published");
+
+        let mut template = vec![0x5au8; block];
+        template[0] = 0x77;
+
+        // 1. Exporting 4 x 20 MiB cold weight groups with only an unrelated
+        // 64 KiB blob in cache performs exact 1x source reads on every group.
+        let prior_small = root.cached_payload_lengths()?;
+        let mut probe_small = WarmProbeState::default();
+        for g in 0..4u8 {
+            let reads = std::cell::Cell::new(0usize);
+            let _ = capture_group_into_cache(
+                &root,
+                &prior_small,
+                &mut probe_small,
+                false,
+                false,
+                true,
+                &format!("cold-a-{g}"),
+                &spans,
+                |emit| {
+                    for_each_group_block(
+                        &mut |_alloc, dest, out| {
+                            reads.set(reads.get() + 1);
+                            out.copy_from_slice(&template[..out.len()]);
+                            out[0] = g + 1;
+                            out[1..9].copy_from_slice(&dest.to_le_bytes());
+                            Ok(())
+                        },
+                        &spans,
+                        |a, d, b| emit(a, d, b),
+                    )
+                },
+            )?
+            .expect("cold group must publish");
+            assert_eq!(
+                reads.get(),
+                blocks_per_group,
+                "unrelated 64 KiB blob must not trigger double read on group {g}"
+            );
+        }
+        assert_eq!(probe_small.consecutive_weight_misses, 0);
+
+        // 2. With an unrelated exact-size 20 MiB blob in cache (published above),
+        // exporting 4 new cold 20 MiB weight groups probes at most 2 groups
+        // before the circuit breaker streams groups 2..4 in a single pass.
+        let prior_exact = root.cached_payload_lengths()?;
+        assert!(prior_exact.contains(&group_bytes));
+        let mut probe_exact = WarmProbeState::default();
+        let mut passes = Vec::new();
+        for g in 0..4u8 {
+            let reads = std::cell::Cell::new(0usize);
+            let _ = capture_group_into_cache(
+                &root,
+                &prior_exact,
+                &mut probe_exact,
+                false,
+                false,
+                true,
+                &format!("cold-b-{g}"),
+                &spans,
+                |emit| {
+                    for_each_group_block(
+                        &mut |_alloc, dest, out| {
+                            reads.set(reads.get() + 1);
+                            out.copy_from_slice(&template[..out.len()]);
+                            out[0] = g + 100;
+                            out[1..9].copy_from_slice(&dest.to_le_bytes());
+                            Ok(())
+                        },
+                        &spans,
+                        |a, d, b| emit(a, d, b),
+                    )
+                },
+            )?
+            .expect("cold group must publish");
+            passes.push(reads.get() / blocks_per_group);
+        }
+        assert_eq!(
+            passes,
+            vec![2, 2, 1, 1],
+            "circuit breaker must cap cold exact-size probes at 2 groups"
+        );
+        Ok(())
+    }
+
+    /// Reproducible Linux release benchmark comparing cold and warm cached
+    /// weight-group capture across 1 GiB (4 x 256 MiB non-zero groups + 1 x
+    /// 64 MiB all-zero group), N = 5 trials.
+    ///
+    /// Run with:
+    /// `cargo test --locked --release --manifest-path heliopause/Cargo.toml --lib benchmark_warm_and_cold_group_capture_1gib -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn benchmark_warm_and_cold_group_capture_1gib() -> ExportResult<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        fn proc_io() -> (u64, u64) {
+            let text = fs::read_to_string("/proc/self/io").unwrap_or_default();
+            let (mut wchar, mut write_bytes) = (0u64, 0u64);
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("wchar: ") {
+                    wchar = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("write_bytes: ") {
+                    write_bytes = v.trim().parse().unwrap_or(0);
+                }
+            }
+            (wchar, write_bytes)
+        }
+
+        fn resident_bytes(paths: &[PathBuf]) -> u64 {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let mut total = 0u64;
+            for path in paths {
+                let file = File::open(path).unwrap();
+                let len = file.metadata().unwrap().len() as usize;
+                if len == 0 {
+                    continue;
+                }
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                assert_ne!(ptr, libc::MAP_FAILED);
+                let mut vec = vec![0u8; len.div_ceil(page_size)];
+                assert_eq!(unsafe { libc::mincore(ptr, len, vec.as_mut_ptr()) }, 0);
+                let pages = vec.iter().filter(|&&b| (b & 1) != 0).count();
+                total += (pages * page_size) as u64;
+                unsafe { libc::munmap(ptr, len) };
+            }
+            total
+        }
+
+        const TRIALS: usize = 5;
+        let block = weight_payload::ELIDE_BLOCK as usize;
+        let group_bytes = 256u64 * 1024 * 1024;
+        let zero_bytes = 64u64 * 1024 * 1024;
+        let num_groups = 4usize;
+        let make_span = |nbytes: u64| {
+            vec![weight_payload::PayloadSpan {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                payload_offset: 0,
+                nbytes,
+            }]
+        };
+        let nonzero_spans = make_span(group_bytes);
+        let zero_spans = make_span(zero_bytes);
+        let template: Vec<u8> = (0..block)
+            .map(|i| ((i.wrapping_mul(131)) ^ 0x5a) as u8)
+            .collect();
+
+        let run_workload = |root: &helios_core::core::cache::Root,
+                            blob_paths: &mut Vec<PathBuf>|
+         -> ExportResult<()> {
+            let prior = root.cached_payload_lengths()?;
+            let mut probe = WarmProbeState::default();
+            for g in 0..num_groups {
+                let (captured, _, _) = capture_group_into_cache(
+                    root,
+                    &prior,
+                    &mut probe,
+                    false,
+                    false,
+                    true,
+                    &format!("layer-{g:03}"),
+                    &nonzero_spans,
+                    |emit| {
+                        for_each_group_block(
+                            &mut |_alloc, dest, out| {
+                                out.copy_from_slice(&template[..out.len()]);
+                                out[0] = (g as u8).wrapping_add(1);
+                                out[1..9].copy_from_slice(&dest.to_le_bytes());
+                                Ok(())
+                            },
+                            &nonzero_spans,
+                            |a, d, b| emit(a, d, b),
+                        )
+                    },
+                )?
+                .expect("published or hit");
+                let CapturedGroupPayload::Local(obj) = captured else {
+                    panic!("benchmark must produce local cached object");
+                };
+                blob_paths.push(obj.path().to_path_buf());
+            }
+            assert!(
+                capture_group_into_cache(
+                    root,
+                    &prior,
+                    &mut probe,
+                    false,
+                    false,
+                    true,
+                    "zero-group",
+                    &zero_spans,
+                    |emit| {
+                        for_each_group_block(
+                            &mut |_alloc, _dest, out| {
+                                out.fill(0);
+                                Ok(())
+                            },
+                            &zero_spans,
+                            |a, d, b| emit(a, d, b),
+                        )
+                    },
+                )?
+                .is_none()
+            );
+            Ok(())
+        };
+
+        let mut cold_ms = Vec::with_capacity(TRIALS);
+        let mut cold_wchar = Vec::with_capacity(TRIALS);
+        let mut cold_wbytes = Vec::with_capacity(TRIALS);
+        let mut cold_locks = Vec::with_capacity(TRIALS);
+        let mut cold_res = Vec::with_capacity(TRIALS);
+        let mut warm_post_cold_ms = Vec::with_capacity(TRIALS);
+        let mut warm_matched_ms = Vec::with_capacity(TRIALS);
+        let mut warm_wchar = Vec::with_capacity(TRIALS);
+        let mut warm_wbytes = Vec::with_capacity(TRIALS);
+        let mut warm_locks = Vec::with_capacity(TRIALS);
+        let mut ro_warm_ok = false;
+        let mut zero_locks = 0usize;
+        let mut zero_wchar = 0u64;
+        let mut ro_zero_ok = false;
+
+        for trial in 0..TRIALS {
+            let temp = tempfile::tempdir()?;
+            let root = helios_core::core::cache::Root::open(temp.path())?;
+
+            let locks0 = fs::read_dir(root.path().join("locks/staging"))?.count();
+            let (wc0, wb0) = proc_io();
+            let t0 = Instant::now();
+            let mut blob_paths = Vec::new();
+            run_workload(&root, &mut blob_paths)?;
+            cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let (wc1, wb1) = proc_io();
+            cold_wchar.push(wc1.saturating_sub(wc0));
+            cold_wbytes.push(wb1.saturating_sub(wb0));
+            cold_locks.push(fs::read_dir(root.path().join("locks/staging"))?.count() - locks0);
+            cold_res.push(resident_bytes(&blob_paths));
+
+            let locks0 = fs::read_dir(root.path().join("locks/staging"))?.count();
+            let (wc0, wb0) = proc_io();
+            let t0 = Instant::now();
+            let mut ignored_paths = Vec::new();
+            run_workload(&root, &mut ignored_paths)?;
+            warm_post_cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let (wc1, wb1) = proc_io();
+            warm_wchar.push(wc1.saturating_sub(wc0));
+            warm_wbytes.push(wb1.saturating_sub(wb0));
+            warm_locks.push(fs::read_dir(root.path().join("locks/staging"))?.count() - locks0);
+
+            for path in &blob_paths {
+                let file = File::open(path)?;
+                unsafe {
+                    libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+            let t0 = Instant::now();
+            ignored_paths.clear();
+            run_workload(&root, &mut ignored_paths)?;
+            warm_matched_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            if trial == 0 {
+                let wrapped = root.path().join("staging/wrapped");
+                fs::set_permissions(&wrapped, fs::Permissions::from_mode(0o555))?;
+                ignored_paths.clear();
+                ro_warm_ok = run_workload(&root, &mut ignored_paths).is_ok();
+                fs::set_permissions(&wrapped, fs::Permissions::from_mode(0o755))?;
+
+                let ztemp = tempfile::tempdir()?;
+                let zroot = helios_core::core::cache::Root::open(ztemp.path())?;
+                let zl0 = fs::read_dir(zroot.path().join("locks/staging"))?.count();
+                let (zw0, _) = proc_io();
+                let zprior = zroot.cached_payload_lengths()?;
+                let mut zprobe = WarmProbeState::default();
+                assert!(
+                    capture_group_into_cache(
+                        &zroot,
+                        &zprior,
+                        &mut zprobe,
+                        false,
+                        false,
+                        true,
+                        "zero-group",
+                        &zero_spans,
+                        |emit| {
+                            for_each_group_block(
+                                &mut |_alloc, _dest, out| {
+                                    out.fill(0);
+                                    Ok(())
+                                },
+                                &zero_spans,
+                                |a, d, b| emit(a, d, b),
+                            )
+                        },
+                    )?
+                    .is_none()
+                );
+                let (zw1, _) = proc_io();
+                zero_locks = fs::read_dir(zroot.path().join("locks/staging"))?.count() - zl0;
+                zero_wchar = zw1.saturating_sub(zw0);
+
+                let zwrapped = zroot.path().join("staging/wrapped");
+                fs::set_permissions(&zwrapped, fs::Permissions::from_mode(0o555))?;
+                ro_zero_ok = capture_group_into_cache(
+                    &zroot,
+                    &zprior,
+                    &mut zprobe,
+                    false,
+                    false,
+                    true,
+                    "zero-group",
+                    &zero_spans,
+                    |emit| {
+                        for_each_group_block(
+                            &mut |_alloc, _dest, out| {
+                                out.fill(0);
+                                Ok(())
+                            },
+                            &zero_spans,
+                            |a, d, b| emit(a, d, b),
+                        )
+                    },
+                )
+                .is_ok();
+                fs::set_permissions(&zwrapped, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+
+        cold_ms.sort_by(|a, b| a.total_cmp(b));
+        warm_post_cold_ms.sort_by(|a, b| a.total_cmp(b));
+        warm_matched_ms.sort_by(|a, b| a.total_cmp(b));
+        println!("BENCH_1GIB_START (N={TRIALS})");
+        println!(
+            "cold_ms: med={:.1} min={:.1} max={:.1}",
+            cold_ms[TRIALS / 2],
+            cold_ms[0],
+            cold_ms[TRIALS - 1]
+        );
+        println!("cold_wchar_bytes: {:?}", cold_wchar);
+        println!("cold_write_bytes: {:?}", cold_wbytes);
+        println!("cold_staging_locks: {:?}", cold_locks);
+        println!("cold_resident_bytes: {:?}", cold_res);
+        println!(
+            "warm_post_cold_ms: med={:.1} min={:.1} max={:.1}",
+            warm_post_cold_ms[TRIALS / 2],
+            warm_post_cold_ms[0],
+            warm_post_cold_ms[TRIALS - 1]
+        );
+        println!(
+            "warm_matched_cold_pc_ms: med={:.1} min={:.1} max={:.1}",
+            warm_matched_ms[TRIALS / 2],
+            warm_matched_ms[0],
+            warm_matched_ms[TRIALS - 1]
+        );
+        println!("warm_wchar_bytes: {:?}", warm_wchar);
+        println!("warm_write_bytes: {:?}", warm_wbytes);
+        println!("warm_staging_locks: {:?}", warm_locks);
+        println!("warm_ro_0o555_ok: {ro_warm_ok}");
+        println!(
+            "zero_staging_locks: {zero_locks} zero_wchar_bytes: {zero_wchar} zero_ro_0o555_ok: {ro_zero_ok}"
+        );
+        println!("BENCH_1GIB_END");
         Ok(())
     }
 }

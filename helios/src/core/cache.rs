@@ -1685,6 +1685,38 @@ impl Root {
         }))
     }
 
+    /// Stored payload lengths currently present in `blobs/`, derived from
+    /// companion file sizes (`wrapper_len - ALIGNMENT`) via `symlink_metadata`
+    /// without opening files.
+    pub fn cached_payload_lengths(&self) -> Result<HashSet<u64>> {
+        let mut lengths = HashSet::new();
+        for item in read_dir(&self.root.join("blobs"))? {
+            let Some(name) = item.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".safetensors") else {
+                continue;
+            };
+            if PayloadId::parse(stem).is_err() {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&item) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(failure(error)),
+            };
+            if let Some(payload_len) = metadata
+                .len()
+                .checked_sub(crate::core::container::ALIGNMENT)
+                && payload_len > 0
+            {
+                lengths.insert(payload_len);
+            }
+        }
+        Ok(lengths)
+    }
+
     /// Return an installed payload object after verifying its length and SHA-256
     /// digest on disk, without re-reading or re-hashing a caller-provided stream.
     /// Used when the caller already computed `declared` and `length` in a prior
@@ -1706,54 +1738,64 @@ impl Root {
     /// wrapper in a single pass, computing its SHA-256 and byte length as bytes
     /// arrive.
     ///
-    /// Returns `Ok(None)` when the closure writes zero bytes. On a cache hit, the
-    /// temporary file is discarded and the installed blob is verified and returned.
-    /// On a cache miss, the exact 4,096-byte safetensors companion header is
-    /// written at offset 0 and the already-hashed, synced wrapper is hardlinked
-    /// directly into `blobs/` without re-reading the source or re-hashing the file.
+    /// Staging locks and temporary files under `staging/wrapped/` are opened
+    /// lazily on the first non-empty write, so a zero-length stream allocates no
+    /// files or locks and returns `Ok(None)`. On a cache hit or callback error,
+    /// buffered bytes are discarded without flushing and any temporary file is
+    /// removed. On a cache miss, the exact 4,096-byte safetensors companion
+    /// header is written at offset 0 and the already-hashed, synced wrapper is
+    /// hardlinked directly into `blobs/` without re-reading or re-hashing.
     pub fn capture_streaming_payload<F>(
         &self,
         write_body: F,
     ) -> Result<Option<(PayloadObject, u64)>>
     where
-        F: FnOnce(&mut StreamingPayloadWriter) -> Result<()>,
+        F: FnOnce(&mut StreamingPayloadWriter<'_>) -> Result<()>,
+    {
+        self.capture_streaming_payload_with_window_and_page_size(
+            STREAMING_PAGE_CACHE_FLUSH,
+            streaming_page_size(),
+            write_body,
+        )
+    }
+
+    fn capture_streaming_payload_with_window_and_page_size<F>(
+        &self,
+        window_bytes: u64,
+        page_size: u64,
+        write_body: F,
+    ) -> Result<Option<(PayloadObject, u64)>>
+    where
+        F: FnOnce(&mut StreamingPayloadWriter<'_>) -> Result<()>,
     {
         use std::io::{Seek, SeekFrom, Write as _};
 
-        let transaction = Transaction::begin(self)?;
-        let staged = transaction.staging_file("wrapped")?;
-        let staged_result = (|| -> Result<Option<(Option<PayloadObject>, PayloadId, u64)>> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)
-                .map_err(failure)?;
-            let placeholder = [0u8; crate::core::container::ALIGNMENT as usize];
-            file.write_all(&placeholder).map_err(failure)?;
-            let mut writer = StreamingPayloadWriter {
-                output: io::BufWriter::with_capacity(crate::core::container::IO_CHUNK, file),
-                digest: DigestContext::new(&SHA256),
-                length: 0,
-            };
-            write_body(&mut writer)?;
-            writer.output.flush().map_err(failure)?;
-            let mut file = writer
-                .output
-                .into_inner()
-                .map_err(|error| failure(error.into_error()))?;
-            let length = writer.length;
-            if length == 0 {
-                drop(file);
-                let _ = fs::remove_file(&staged);
-                return Ok(None);
-            }
-            let id = PayloadId::from_digest(writer.digest.finish());
-            if let Some(existing) = self.payload(id)? {
-                drop(file);
-                let _ = fs::remove_file(&staged);
-                validate_hit(&existing, id, length, None)?;
-                return Ok(Some((Some(existing), id, length)));
-            }
+        let mut writer = StreamingPayloadWriter {
+            root: self,
+            window_bytes,
+            page_size,
+            staged: None,
+            digest: DigestContext::new(&SHA256),
+            length: 0,
+        };
+        write_body(&mut writer)?;
+        let StreamingPayloadWriter {
+            staged,
+            digest,
+            length,
+            ..
+        } = writer;
+        let Some(staged_stream) = staged else {
+            return Ok(None);
+        };
+        let id = PayloadId::from_digest(digest.finish());
+        if let Some(existing) = self.payload(id)? {
+            drop(staged_stream);
+            validate_hit(&existing, id, length, None)?;
+            return Ok(Some((existing, length)));
+        }
+        let (transaction, staged, mut file) = staged_stream.finish()?;
+        let finalized = (|| -> Result<()> {
             let prefix = crate::core::container::companion_prefix(length)?;
             if prefix.len() as u64 != crate::core::container::ALIGNMENT {
                 return Err(format!(
@@ -1766,20 +1808,13 @@ impl Root {
             file.seek(SeekFrom::Start(0)).map_err(failure)?;
             file.write_all(&prefix).map_err(failure)?;
             file.sync_all().map_err(failure)?;
-            drop(file);
-            Ok(Some((None, id, length)))
+            evict_file_page_cache(&file);
+            Ok(())
         })();
-        let Some((existing, id, length)) = (match staged_result {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = fs::remove_file(&staged);
-                return Err(error);
-            }
-        }) else {
-            return Ok(None);
-        };
-        if let Some(object) = existing {
-            return Ok(Some((object, length)));
+        drop(file);
+        if let Err(error) = finalized {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
         }
         let object = self.publish_verified_payload(&transaction, &staged, id, length)?;
         Ok(Some((object, length)))
@@ -3548,25 +3583,204 @@ impl<R: Read> Read for ProgressReader<R> {
     }
 }
 
+const STREAMING_PAGE_CACHE_FLUSH: u64 = 256 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn streaming_page_size() -> u64 {
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(raw)
+        .ok()
+        .filter(|&size| size > 0)
+        .unwrap_or(crate::core::container::ALIGNMENT)
+        .max(crate::core::container::ALIGNMENT)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn streaming_page_size() -> u64 {
+    crate::core::container::ALIGNMENT
+}
+
+#[cfg(target_os = "linux")]
+fn evict_file_page_cache(file: &File) {
+    use std::os::fd::AsRawFd;
+    // Advisory hint only; failure never affects data durability or correctness.
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evict_file_page_cache(_file: &File) {}
+
+#[cfg(target_os = "linux")]
+fn flush_streaming_window(file: &File, prev: &mut Option<(u64, u64)>, start: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    const DRAIN: u32 = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    let fd = file.as_raw_fd();
+    // Overlapped writeback and eviction: drain and drop the prior window once
+    // a newer window has filled behind it, then start non-blocking writeback on
+    // the newly completed window. Final durability is enforced by
+    // `file.sync_all()` before publish.
+    if let Some((ps, pl)) = prev.take() {
+        if let (Ok(off), Ok(n)) = (libc::off64_t::try_from(ps), libc::off64_t::try_from(pl)) {
+            unsafe {
+                let _ = libc::sync_file_range(fd, off, n, DRAIN);
+            }
+        }
+        if let (Ok(off), Ok(n)) = (libc::off_t::try_from(ps), libc::off_t::try_from(pl)) {
+            unsafe {
+                let _ = libc::posix_fadvise(fd, off, n, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+    if let (Ok(off), Ok(n)) = (libc::off64_t::try_from(start), libc::off64_t::try_from(len)) {
+        unsafe {
+            let _ = libc::sync_file_range(fd, off, n, libc::SYNC_FILE_RANGE_WRITE);
+        }
+        *prev = Some((start, len));
+    }
+}
+
+/// Buffered staging file for [`StreamingPayloadWriter`]. Dropping without
+/// calling [`Self::finish`] discards buffered bytes without flushing and
+/// removes the temporary file.
+struct StagedStream {
+    inner: Option<(Transaction, PathBuf, File)>,
+    buffer: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    window_bytes: u64,
+    #[cfg(target_os = "linux")]
+    evict: (u64, u64, Option<(u64, u64)>), // (written_offset, window_start, pending_evict)
+}
+
+impl StagedStream {
+    fn open_with_window_and_page_size(root: &Root, window_bytes: u64, page_size: u64) -> Result<Self> {
+        let transaction = Transaction::begin(root)?;
+        let staged = transaction.staging_file("wrapped")?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(failure)?;
+        let mut buffer = Vec::with_capacity(crate::core::container::IO_CHUNK);
+        buffer.resize(crate::core::container::ALIGNMENT as usize, 0);
+        #[cfg(target_os = "linux")]
+        let (header_page, aligned_window) = {
+            let header_page = page_size.max(crate::core::container::ALIGNMENT);
+            let aligned_window = window_bytes
+                .max(header_page)
+                .checked_next_multiple_of(header_page)
+                .unwrap_or(u64::MAX - (u64::MAX % header_page));
+            (header_page, aligned_window)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = (window_bytes, page_size);
+        Ok(Self {
+            inner: Some((transaction, staged, file)),
+            buffer,
+            #[cfg(target_os = "linux")]
+            window_bytes: aligned_window,
+            // Start window tracking past OS page 0 (`max(_SC_PAGESIZE, ALIGNMENT)`)
+            // so mid-stream writeback never touches the header page before backfill
+            // and `posix_fadvise(DONTNEED)` never strands partial 64 KiB pages.
+            #[cfg(target_os = "linux")]
+            evict: (0, header_page, None),
+        })
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        let (_, _, file) = self.inner.as_mut().expect("staged stream active");
+        file.write_all(bytes).map_err(failure)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.evict.0 = self.evict.0.saturating_add(bytes.len() as u64);
+            // Trigger writeback only when writes extend past a full window, so
+            // payloads up to one window avoid mid-stream sync before `sync_all`.
+            while self.evict.0.saturating_sub(self.evict.1) > self.window_bytes {
+                flush_streaming_window(file, &mut self.evict.2, self.evict.1, self.window_bytes);
+                self.evict.1 = self.evict.1.saturating_add(self.window_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_buffer(&mut self) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let buffer = std::mem::take(&mut self.buffer);
+        let result = self.write_raw(&buffer);
+        self.buffer = buffer;
+        self.buffer.clear();
+        result
+    }
+
+    fn write_all(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.buffer.is_empty() && bytes.len() >= crate::core::container::IO_CHUNK {
+                return self.write_raw(bytes);
+            }
+            let room = crate::core::container::IO_CHUNK.saturating_sub(self.buffer.len());
+            let take = room.min(bytes.len());
+            self.buffer.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buffer.len() >= crate::core::container::IO_CHUNK {
+                self.flush_buffer()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Transaction, PathBuf, File)> {
+        self.flush_buffer()?;
+        Ok(self.inner.take().expect("staged stream active"))
+    }
+}
+
+impl Drop for StagedStream {
+    fn drop(&mut self) {
+        self.buffer.clear();
+        if let Some((_transaction, staged, file)) = self.inner.take() {
+            drop(file);
+            let _ = fs::remove_file(&staged);
+        }
+    }
+}
+
 /// Incremental writer passed to [`Root::capture_streaming_payload`].
-pub struct StreamingPayloadWriter {
-    output: io::BufWriter<File>,
+pub struct StreamingPayloadWriter<'a> {
+    root: &'a Root,
+    window_bytes: u64,
+    page_size: u64,
+    staged: Option<StagedStream>,
     digest: DigestContext,
     length: u64,
 }
 
-impl StreamingPayloadWriter {
+impl StreamingPayloadWriter<'_> {
     pub fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        use std::io::Write as _;
         if bytes.is_empty() {
             return Ok(());
         }
-        self.length = self
+        let next_length = self
             .length
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| "streaming payload length overflow".to_string())?;
+        let stream = match self.staged.as_mut() {
+            Some(stream) => stream,
+            None => self.staged.insert(StagedStream::open_with_window_and_page_size(
+                self.root,
+                self.window_bytes,
+                self.page_size,
+            )?),
+        };
+        stream.write_all(bytes)?;
+        self.length = next_length;
         self.digest.update(bytes);
-        self.output.write_all(bytes).map_err(failure)
+        Ok(())
     }
 
     pub fn length(&self) -> u64 {
@@ -9637,6 +9851,155 @@ mod selection_tests {
         );
         drop(reacquired);
         drop(inherited);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn cached_payload_lengths_and_lazy_streaming_staging() {
+        let (path, root) = scratch();
+        assert!(root.cached_payload_lengths().unwrap().is_empty());
+
+        // Zero-length stream opens neither staging files nor staging locks, even if
+        // `staging/wrapped` is read-only.
+        let wrapped_dir = root.path().join("staging/wrapped");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapped_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let locks_before = fs::read_dir(root.path().join("locks/staging")).unwrap().count();
+        let empty = root
+            .capture_streaming_payload(|writer| {
+                writer.write_all(&[])?;
+                assert_eq!(writer.length(), 0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(empty.is_none());
+        assert_eq!(
+            fs::read_dir(root.path().join("locks/staging")).unwrap().count(),
+            locks_before
+        );
+        assert_eq!(fs::read_dir(&wrapped_dir).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapped_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Publish two payloads (one < IO_CHUNK, one > IO_CHUNK) and check
+        // cached_payload_lengths opens zero payload files while ignoring non-blobs.
+        let small = vec![0x3au8; 8_192 + 19];
+        let large = vec![0x5cu8; crate::core::container::IO_CHUNK + 65_537];
+        let (_small_obj, small_len) = root
+            .capture_streaming_payload(|writer| writer.write_all(&small))
+            .unwrap()
+            .unwrap();
+        let (_large_obj, large_len) = root
+            .capture_streaming_payload(|writer| {
+                for chunk in large.chunks(65_536) {
+                    writer.write_all(chunk)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(small_len, small.len() as u64);
+        assert_eq!(large_len, large.len() as u64);
+
+        // Non-blob files and truncated files in `blobs/` are ignored.
+        fs::write(root.path().join("blobs/notes.txt"), b"ignored").unwrap();
+        fs::write(
+            root.path().join("blobs").join(PayloadId::of(b"tiny").file_name()),
+            vec![0u8; crate::core::container::ALIGNMENT as usize],
+        )
+        .unwrap();
+
+        PAYLOAD_OPENS.with(|count| count.set(0));
+        let lengths = root.cached_payload_lengths().unwrap();
+        assert_eq!(
+            PAYLOAD_OPENS.with(|count| count.get()),
+            0,
+            "cached_payload_lengths must inspect metadata without opening blobs"
+        );
+        assert_eq!(
+            lengths,
+            HashSet::from([small.len() as u64, large.len() as u64])
+        );
+
+        // Aborted stream exceeding IO_CHUNK leaves staging/wrapped clean.
+        let abort_err = root.capture_streaming_payload(|writer| {
+            writer.write_all(&vec![0x77u8; crate::core::container::IO_CHUNK + 128])?;
+            Err("aborted after flush".into())
+        });
+        assert!(abort_err.is_err());
+        assert_eq!(fs::read_dir(&wrapped_dir).unwrap().count(), 0);
+
+        // Multi-window streaming exercises overlapped mid-stream writeback and
+        // eviction (`3.5 MiB` across `1 MiB` windows) with byte-exact output.
+        let multi: Vec<u8> = (0usize..(3 * crate::core::container::IO_CHUNK + 512 * 1024 + 13))
+            .map(|i| (i.wrapping_mul(17) ^ 0xa5) as u8)
+            .collect();
+        let expected_multi_id = PayloadId::of(&multi);
+        let (multi_obj, multi_len) = root
+            .capture_streaming_payload_with_window_and_page_size(
+                crate::core::container::IO_CHUNK as u64,
+                streaming_page_size(),
+                |writer| {
+                    for chunk in multi.chunks(65_536) {
+                        writer.write_all(chunk)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .expect("multi-window payload must publish");
+        assert_eq!(multi_obj.id(), expected_multi_id);
+        assert_eq!(multi_len, multi.len() as u64);
+        let mut read_back = vec![0u8; multi.len()];
+        multi_obj.slice().read_at(0, &mut read_back).unwrap();
+        assert_eq!(read_back, multi);
+
+        // 64 KiB OS page alignment (e.g. aarch64 Linux kernels): window start
+        // skips OS page 0 (`65_536`) and rounds window length up to a `64 KiB`
+        // multiple while publishing byte-identical multi-window payloads.
+        #[cfg(target_os = "linux")]
+        {
+            let aligned_stream =
+                StagedStream::open_with_window_and_page_size(&root, 130 * 1024, 65_536).unwrap();
+            assert_eq!(aligned_stream.evict.1, 65_536);
+            assert_eq!(aligned_stream.window_bytes, 196_608);
+            assert_eq!(aligned_stream.window_bytes % 65_536, 0);
+            drop(aligned_stream);
+
+            let exact_stream =
+                StagedStream::open_with_window_and_page_size(&root, 128 * 1024, 65_536).unwrap();
+            assert_eq!(exact_stream.evict.1, 65_536);
+            assert_eq!(exact_stream.window_bytes, 131_072);
+            drop(exact_stream);
+        }
+        let body_64k: Vec<u8> = (0usize..(2 * crate::core::container::IO_CHUNK + 192 * 1024 + 37))
+            .map(|i| (i.wrapping_mul(29) ^ 0x3c) as u8)
+            .collect();
+        let expected_64k_id = PayloadId::of(&body_64k);
+        let (obj_64k, len_64k) = root
+            .capture_streaming_payload_with_window_and_page_size(
+                512 * 1024,
+                65_536,
+                |writer| {
+                    for chunk in body_64k.chunks(65_536) {
+                        writer.write_all(chunk)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .expect("64 KiB-aligned multi-window payload must publish");
+        assert_eq!(obj_64k.id(), expected_64k_id);
+        assert_eq!(len_64k, body_64k.len() as u64);
+        let mut read_back_64k = vec![0u8; body_64k.len()];
+        obj_64k.slice().read_at(0, &mut read_back_64k).unwrap();
+        assert_eq!(read_back_64k, body_64k);
         let _ = fs::remove_dir_all(path);
     }
 }
