@@ -212,6 +212,7 @@ impl Fixture {
             logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
+            preserve_message_anchor: false,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
@@ -3999,6 +4000,7 @@ fn exercise_text_preemption(
                 prompt: vec![3; page_tokens * 5],
                 max_new_tokens: 1,
                 growable_output: false,
+                preserve_message_anchor: false,
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -5775,6 +5777,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: true,
+                    preserve_message_anchor: false,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -6515,6 +6518,7 @@ fn unpinned_checkpoint(
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        preserve_message_anchor: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -6676,6 +6680,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        preserve_message_anchor: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -6849,6 +6854,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
+            preserve_message_anchor: false,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -7111,6 +7117,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        preserve_message_anchor: false,
     };
     let running = worker
         .active
@@ -8339,6 +8346,247 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
     assert!(incoming.spec().grammar_constrained);
+}
+
+#[test]
+fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmission() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+    use crate::output::tagged::OutputStart;
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let prepare = |fixture: &Fixture, protocol: Protocol, body: serde_json::Value| {
+        let decoded = decode(protocol, body, false).unwrap();
+        let compiler = crate::grammar::GrammarCompiler::new(
+            fixture.frontend.tokenizer(),
+            fixture.config.contract.vocabulary,
+            &fixture.config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        crate::server::request::prepare_inference(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap()
+    };
+
+    // 1. OutputStart::Reasoning sets preserve_message_anchor = true and carries it through readmission.
+    let reasoning_fixture = Fixture::reasoning();
+    let reasoning_body = json!({
+        "model": "qwen-worker-phases",
+        "messages": [{"role": "user", "content": "a"}],
+        "add_generation_prompt": true,
+        "max_tokens": 1
+    });
+    let prepared_reasoning = prepare(&reasoning_fixture, Protocol::Chat, reasoning_body.clone());
+    assert_eq!(
+        prepared_reasoning.output.as_ref().unwrap().content.start,
+        OutputStart::Reasoning
+    );
+    assert!(prepared_reasoning.prompt.preserve_message_anchor);
+    let (incoming, _generation, _, _) =
+        prepared_budget_request(&reasoning_fixture, Protocol::Chat, reasoning_body);
+    assert!(incoming.prompt.preserve_message_anchor);
+    assert!(incoming.spec().preserve_message_anchor);
+    let (sender, receiver) = mpsc::channel();
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = reasoning_fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    assert!(worker.scheduler.request(handle).unwrap().preserve_message_anchor);
+    let mut seq = 1u64;
+    while worker.scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+        let step = worker.scheduler.plan().unwrap();
+        let kind = step.kind;
+        let prompt_tokens = worker.scheduler.request(handle).unwrap().prompt_tokens as u64;
+        let emits = match kind {
+            GraphKind::Prefill => {
+                step.lanes[0].start_position + step.lanes[0].tokens as u64 == prompt_tokens
+            }
+            GraphKind::Decode => true,
+            _ => false,
+        };
+        advance(&mut worker, kind, seq, emits.then_some(1));
+        seq += 1;
+    }
+    worker.park(0, &[], 6).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted = worker.active.iter().flatten().next().unwrap().request;
+    assert!(worker.scheduler.request(readmitted).unwrap().preserve_message_anchor);
+
+    // 2. OutputStart::Content sets preserve_message_anchor = false (both plain and closed-think templates).
+    let content_fixture = Fixture::new();
+    let prepared_plain = prepare(
+        &content_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert!(!prepared_plain.prompt.preserve_message_anchor);
+    let mut closed_think_fixture = Fixture::with_template(
+        b"a{% mark %}assistant<think></think>",
+        &["<eos>", "<think>", "</think>"],
+        &["assistant"],
+    );
+    closed_think_fixture.config.contract.frontend.assistant_marker = "assistant".into();
+    closed_think_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let prepared_content = prepare(
+        &closed_think_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_content.output.as_ref().unwrap().content.start,
+        OutputStart::Content
+    );
+    assert!(!prepared_content.prompt.preserve_message_anchor);
+
+    // 3. OutputStart::RecipientHeader (normal ATEM chat turn) sets preserve_message_anchor = false.
+    let mut atem_fixture = Fixture::with_template(
+        b"a<|eot|>{% mark %}{% if add_generation_prompt %}<|start|>assistant{% endif %}",
+        &["<eos>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
+        &["assistant"],
+    );
+    atem_fixture.config.contract.frontend.assistant_marker = "<|start|>assistant".into();
+    atem_fixture.config.contract.frontend.message_end_markers =
+        vec!["<|eom|>".into(), "<|eot|>".into()];
+    atem_fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::Atem,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    atem_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::RecipientHeaders,
+        open: "<|start|>assistant to=self<|message|>".into(),
+        close: "<|eom|>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let prepared_recipient_header = prepare(
+        &atem_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_recipient_header.output.as_ref().unwrap().content.start,
+        OutputStart::RecipientHeader
+    );
+    assert!(!prepared_recipient_header.prompt.preserve_message_anchor);
+
+    // 4. OutputStart::RecipientFrame (ATEM add_generation_prompt=false and normal TMLv0 chat turn)
+    //    sets preserve_message_anchor = false.
+    let prepared_atem_frame = prepare(
+        &atem_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "chat_template_kwargs": {"add_generation_prompt": false},
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_atem_frame.output.as_ref().unwrap().content.start,
+        OutputStart::RecipientFrame
+    );
+    assert!(!prepared_atem_frame.prompt.preserve_message_anchor);
+
+    let mut tml_fixture = Fixture::with_template(
+        b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}",
+        &[
+            "<eos>",
+            "<|message_model|>",
+            "<|message_user|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_invoke_tool_text|>",
+            "<|content_tool_error|>",
+            "<|content_xml|>",
+            "<|content_image|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+            "<|begin_of_text|>",
+        ],
+        &[],
+    );
+    tml_fixture.config.contract.frontend.assistant_marker = "<|message_model|>".into();
+    tml_fixture.config.contract.frontend.message_end_markers = vec![
+        "<|end_message|>".into(),
+        "<|content_model_end_sampling|>".into(),
+    ];
+    tml_fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::TmlJson,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ContentHeaders,
+        open: "<|content_thinking|>".into(),
+        close: "<|end_message|>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let prepared_tml_frame = prepare(
+        &tml_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_tml_frame.output.as_ref().unwrap().content.start,
+        OutputStart::RecipientFrame
+    );
+    assert!(!prepared_tml_frame.prompt.preserve_message_anchor);
+
+    // 5. Raw completions prompt (no output config) sets preserve_message_anchor = false.
+    let prepared_completions = prepare(
+        &reasoning_fixture,
+        Protocol::Completions,
+        json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 8
+        }),
+    );
+    assert!(prepared_completions.output.is_none());
+    assert!(!prepared_completions.prompt.preserve_message_anchor);
 }
 
 #[test]

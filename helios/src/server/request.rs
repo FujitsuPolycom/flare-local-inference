@@ -424,6 +424,9 @@ pub(super) fn prepare_validated_inference(
                 .cloned()
         })
         .flatten();
+    let preserve_message_anchor = output
+        .as_ref()
+        .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -446,6 +449,7 @@ pub(super) fn prepare_validated_inference(
                 .as_ref()
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
+            preserve_message_anchor,
         },
         output,
         rendered_prompt: rendered.text,

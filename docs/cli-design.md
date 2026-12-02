@@ -696,10 +696,14 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. An interior message endpoint before the prompt end serves as the conversation
-anchor only when splitting prefill there adds predicted prefill work within the
-request's extra-work allowance (reducing to zero added prefill work when the
-fraction is zero), and otherwise the zero-split prompt end acts as the anchor.
+`[server] scheduler_checkpoint_extra_work_fraction`. Under a nonzero fraction,
+an interior message endpoint before the prompt end is retained without charging
+its split when the generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`). Otherwise an interior
+message endpoint serves as the conversation anchor only when splitting prefill
+there adds predicted prefill work within the request's extra-work allowance
+(reducing to zero added prefill work when the fraction is zero), and the
+zero-split prompt end acts as the anchor when it does not.
 When timing estimates are unavailable, a nonzero fraction keeps the last eligible
 message endpoint as a best-effort anchor while zero falls back to the prompt end.
 Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
