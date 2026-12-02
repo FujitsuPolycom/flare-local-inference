@@ -229,6 +229,9 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
+    /// Blocks new unmasked submissions while draining an in-flight pipelined
+    /// frame before a checkpoint-preserving grammar-mode transition.
+    grammar_draining: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -372,6 +375,12 @@ impl LiveRequest {
     }
     pub fn preempted(&self) -> bool {
         self.preempted
+    }
+    pub fn pending(&self) -> usize {
+        self.pending
+    }
+    pub fn grammar_draining(&self) -> bool {
+        self.grammar_draining
     }
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
@@ -1408,6 +1417,7 @@ impl RequestScheduler {
             .any(|request| {
                 request.phase == RequestPhase::Decode
                     && !request.preempted
+                    && !request.grammar_draining
                     && !self.fits_next_rounds(request)
             })
     }
@@ -1423,6 +1433,7 @@ impl RequestScheduler {
                 Some(request)
                     if request.growable_output
                         && !request.preempted
+                        && !request.grammar_draining
                         && request.phase == RequestPhase::Decode =>
                 {
                     self.pages_through(request, request.scheduled_consumed + ahead)
@@ -1495,6 +1506,7 @@ impl RequestScheduler {
             .filter(|request| {
                 request.growable_output
                     && !request.preempted
+                    && !request.grammar_draining
                     && request.phase == RequestPhase::Decode
                     && request.pending == 0
             })
@@ -1538,6 +1550,88 @@ impl RequestScheduler {
             self.stats.checkpoint_skip_storage += 1;
         }
         Ok(())
+    }
+
+    /// Stops scheduling new decode or speculative steps on `handle` while any
+    /// already-in-flight pipelined frame drains prior to switching grammar mode.
+    pub fn begin_grammar_drain(&mut self, handle: RequestHandle) -> Result<()> {
+        self.request_mut(handle)?.grammar_draining = true;
+        Ok(())
+    }
+
+    /// Re-enables normal scheduling on `handle` after a pending grammar drain
+    /// is no longer needed (for example, interleaved reasoning re-opened).
+    pub fn clear_grammar_drain(&mut self, handle: RequestHandle) -> Result<()> {
+        let decode = {
+            let request = self.request_mut(handle)?;
+            request.grammar_draining = false;
+            request.phase == RequestPhase::Decode
+        };
+        if decode {
+            self.refill_reservations()?;
+        }
+        Ok(())
+    }
+
+    /// Transitions a drained decoding request (`pending == 0`) into a terminal
+    /// snapshot capture so readmission can enable GPU grammar masking from the
+    /// published checkpoint without re-prefilling. Returns `Ok(false)` without
+    /// mutating the request when no snapshot can be captured.
+    pub fn finish_for_grammar_transition(&mut self, handle: RequestHandle) -> Result<bool> {
+        let request = self.request(handle)?;
+        if request.pending != 0 || request.phase != RequestPhase::Decode {
+            return Err("grammar transition requires a drained decoding request".into());
+        }
+        if request.consumed_tokens <= request.prefix_tokens
+            || request.error_code.is_some()
+            || request.deferred_prefill
+        {
+            return Ok(false);
+        }
+        let (rank, gain_tokens, unused) = {
+            let request = self.request_mut(handle)?;
+            request.phase = RequestPhase::Finishing;
+            let rank = RetentionRank {
+                use_epoch: request.checkpoints.demand_epoch,
+                role: RetentionRole::Endpoint,
+                consumed_tokens: request.consumed_tokens,
+            };
+            let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
+            let unused = std::mem::take(&mut request.reserved_pages);
+            (rank, gain_tokens, unused)
+        };
+        for &page in &unused {
+            self.free_pages.insert(page);
+        }
+        let snapshot = match self.retain_snapshot(rank, Some(gain_tokens)) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                for &page in &unused {
+                    self.free_pages.remove(&page);
+                }
+                let request = self.request_mut(handle)?;
+                request.phase = RequestPhase::Decode;
+                request.reserved_pages = unused;
+                self.stats.checkpoint_skip_storage += 1;
+                return Ok(false);
+            }
+            Err(err) => {
+                for &page in &unused {
+                    self.free_pages.remove(&page);
+                }
+                if let Ok(request) = self.request_mut(handle) {
+                    request.phase = RequestPhase::Decode;
+                    request.reserved_pages = unused;
+                }
+                return Err(err);
+            }
+        };
+        let now_ns = self.now_ns;
+        let request = self.request_mut(handle)?;
+        request.terminal_snapshot = Some(snapshot);
+        request.phase = RequestPhase::Snapshot;
+        request.accounting.terminal_since_ns.get_or_insert(now_ns);
+        Ok(true)
     }
 
     /// Tokens a request may consume, including the widest speculative verification.
@@ -1850,6 +1944,7 @@ impl RequestScheduler {
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
+            grammar_draining: false,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,

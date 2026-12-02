@@ -166,6 +166,7 @@ impl RequestScheduler {
                 request.growable_output
                     && request.phase == RequestPhase::Decode
                     && !request.preempted
+                    && !request.grammar_draining
             })
             .map(|request| {
                 self.pages_through(

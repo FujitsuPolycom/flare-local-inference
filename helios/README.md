@@ -506,7 +506,13 @@ page sequence while transferring complete pages to the cache. Admission reuse
 counts stay fixed. Duplicate publication never remaps the live request.
 
 `finish` publishes exact terminal consumed state after its successful snapshot
-copy, excluding the final pending sampled token. Terminal retirement competes by
+copy, excluding the final pending sampled token. Speculative reasoning requests
+switching to device grammar masking reuse this terminal snapshot path: once
+in-flight unmasked frames drain, `finish_for_grammar_transition` schedules a
+terminal `Snapshot` without recording a preemption, and `finish` publishes the
+consumed state so readmission restores KV and continuation state via `Restore`
+(`admission_grammar_enabled = 1`) and evaluates only the single pending token
+under the grammar mask. Terminal retirement competes by
 its own intrinsic value and waiting-age cost under both scheduler policies.
 A winning feedback operation drains queued work before submission; terminal
 snapshots have no unconditional priority. With P the contract's `page_tokens`,

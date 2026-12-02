@@ -335,6 +335,7 @@ impl RequestScheduler {
         if request.window_snapshot_ready
             || self.request_kind(request).is_none()
             || (request.phase == RequestPhase::Vision && !request.conditioned_inputs_ready)
+            || (request.grammar_draining && request.phase != RequestPhase::Snapshot)
         {
             return false;
         }
