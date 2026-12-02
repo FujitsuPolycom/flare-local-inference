@@ -1629,3 +1629,628 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
     assert!(cache.checkpoint(fresh).is_ok());
     assert!(cache.checkpoint(chain_head).is_ok());
 }
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+fn history_from_tokens(tokens: &[u32], events: &[ConditioningEvent]) -> PrefixHistory {
+    let mut history = PrefixHistory::new([7; 32]);
+    history.append(tokens, events).unwrap();
+    history
+}
+
+fn assert_lookup_matches_linear(cache: &PrefixCheckpointCache, query: &PrefixHistory) {
+    let indexed = cache.lookup(query).unwrap();
+    let linear = cache.lookup_linear(query);
+    assert_eq!(
+        indexed.checkpoint, linear,
+        "indexed lookup {:?} disagreed with linear scan {:?}",
+        indexed.checkpoint, linear
+    );
+    match linear {
+        None => {
+            assert_eq!(indexed.consumed_tokens, 0);
+            assert!(indexed.pages.is_empty());
+            assert_eq!(indexed.snapshot, None);
+        }
+        Some(id) => {
+            let node = cache.checkpoint(id).unwrap();
+            assert_eq!(indexed.consumed_tokens, node.prefix().consumed_tokens);
+            assert_eq!(indexed.pages, cache.page_chain(id).unwrap());
+            assert_eq!(indexed.snapshot, Some(node.snapshot()));
+        }
+    }
+}
+
+#[test]
+fn indexed_lookup_covers_short_aligned_unready_collision_and_core_param_cases() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 64, 64, 64).unwrap();
+
+    // Empty history on empty cache and wrong identity.
+    let empty = PrefixHistory::new([7; 32]);
+    assert_lookup_matches_linear(&cache, &empty);
+    assert!(cache.lookup(&PrefixHistory::new([9; 32])).is_err());
+
+    // Sub-block (< 64 token) checkpoints live in the root bucket (boundaries[0]).
+    let short_a: Vec<u32> = (10..70).collect();
+    let mut short_b = short_a.clone();
+    short_b[35] = 9_999;
+    let hist_a = history_from_tokens(&short_a, &[]);
+    let hist_b = history_from_tokens(&short_b, &[]);
+
+    let cp7 = created(&mut cache, &hist_a, &proposal(None, 7, &[], 0, 0));
+    let _cp23_unready = created(&mut cache, &hist_a, &proposal(Some(cp7), 23, &[], 1, 5));
+    let cp31 = created(&mut cache, &hist_a, &proposal(Some(cp7), 31, &[], 2, 0));
+    let _cp40_other = created(&mut cache, &hist_b, &proposal(Some(cp31), 40, &[], 3, 0));
+    let _cp55_longer = created(&mut cache, &hist_a, &proposal(Some(cp31), 55, &[], 4, 0));
+
+    assert_lookup_matches_linear(&cache, &empty);
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&short_a[..6], &[])).unwrap().checkpoint,
+        None
+    );
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&short_a[..20], &[])).unwrap().checkpoint,
+        Some(cp7)
+    );
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&short_a[..45], &[])).unwrap().checkpoint,
+        Some(cp31)
+    );
+    for len in [0, 6, 7, 20, 23, 31, 40, 45, 55, 60] {
+        assert_lookup_matches_linear(&cache, &history_from_tokens(&short_a[..len], &[]));
+        assert_lookup_matches_linear(&cache, &history_from_tokens(&short_b[..len], &[]));
+    }
+
+    // Exact 64-token multiples, unaligned tails in shared buckets, and unready deeper bucket.
+    let long_a: Vec<u32> = (0..192).collect();
+    let mut long_b = long_a.clone();
+    for token in &mut long_b[64..] {
+        *token += 10_000;
+    }
+
+    let h_long_a = history_from_tokens(&long_a, &[]);
+    let h_long_b = history_from_tokens(&long_b, &[]);
+    let cond_event = [ConditioningEvent {
+        position: 70,
+        identity: [3; 32],
+    }];
+    let cond_event_64 = [ConditioningEvent {
+        position: 64,
+        identity: [4; 32],
+    }];
+    let h_long_a_cond = history_from_tokens(&long_a, &cond_event);
+    let h_long_a_cond64 = history_from_tokens(&long_a, &cond_event_64);
+
+    let cp63 = created(&mut cache, &h_long_a, &proposal(None, 63, &[], 5, 0));
+    let cp64 = created(&mut cache, &h_long_a, &proposal(Some(cp63), 64, &[0], 6, 0));
+    let cp65_cond64 = created(
+        &mut cache,
+        &h_long_a_cond64,
+        &proposal(Some(cp64), 65, &[], 13, 0),
+    );
+    let cp75_a = created(&mut cache, &h_long_a, &proposal(Some(cp64), 75, &[], 7, 0));
+    let cp75_b = created(&mut cache, &h_long_b, &proposal(Some(cp64), 75, &[], 14, 0));
+    let cp90_b = created(&mut cache, &h_long_b, &proposal(Some(cp75_b), 90, &[], 8, 0));
+    let cp78_cond = created(
+        &mut cache,
+        &h_long_a_cond,
+        &proposal(Some(cp64), 78, &[], 9, 0),
+    );
+    let cp128_a = created(&mut cache, &h_long_a, &proposal(Some(cp75_a), 128, &[1], 10, 0));
+    let cp140_unready = created(
+        &mut cache,
+        &h_long_a,
+        &proposal(Some(cp128_a), 140, &[], 11, 10),
+    );
+
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&long_a[..64], &[])).unwrap().checkpoint,
+        Some(cp64)
+    );
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&long_a[..65], &[])).unwrap().checkpoint,
+        Some(cp64)
+    );
+    assert_eq!(
+        cache
+            .lookup(&history_from_tokens(&long_a[..65], &cond_event_64))
+            .unwrap()
+            .checkpoint,
+        Some(cp65_cond64)
+    );
+    assert_eq!(
+        cache.lookup(&h_long_a_cond64).unwrap().checkpoint,
+        Some(cp65_cond64)
+    );
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&long_a[..75], &[])).unwrap().checkpoint,
+        Some(cp75_a)
+    );
+    assert_eq!(
+        cache.lookup(&history_from_tokens(&long_b[..75], &[])).unwrap().checkpoint,
+        Some(cp75_b)
+    );
+    assert_eq!(cache.lookup(&h_long_a).unwrap().checkpoint, Some(cp128_a));
+    assert_eq!(cache.lookup(&h_long_b).unwrap().checkpoint, Some(cp90_b));
+    assert_eq!(
+        cache.lookup(&h_long_a_cond).unwrap().checkpoint,
+        Some(cp78_cond)
+    );
+    for len in [63, 64, 65, 75, 78, 90, 127, 128, 129, 140, 192] {
+        assert_lookup_matches_linear(&cache, &history_from_tokens(&long_a[..len], &[]));
+        assert_lookup_matches_linear(&cache, &history_from_tokens(&long_b[..len], &[]));
+    }
+    assert_lookup_matches_linear(&cache, &history_from_tokens(&long_a[..65], &cond_event_64));
+    assert_lookup_matches_linear(&cache, &h_long_a_cond64);
+
+    // Advancing readiness exposes the deeper unready checkpoint in boundaries[2].
+    cache.advance_completed(Fence(10)).unwrap();
+    assert_eq!(
+        cache.lookup(&h_long_a).unwrap().checkpoint,
+        Some(cp140_unready)
+    );
+    assert_lookup_matches_linear(&cache, &h_long_a);
+
+    // Different core parameters with the same model identity isolate root and block buckets.
+    let mut alt_params = PrefixHistory::with_core_parameters([7; 32], [("scale", 1.5)]);
+    alt_params.append(&long_a, &[]).unwrap();
+    assert_eq!(cache.lookup(&alt_params).unwrap().checkpoint, None);
+    assert_lookup_matches_linear(&cache, &alt_params);
+    let cp_alt = created(&mut cache, &alt_params, &proposal(None, 73, &[2], 12, 10));
+    assert_eq!(cache.lookup(&alt_params).unwrap().checkpoint, Some(cp_alt));
+    assert_lookup_matches_linear(&cache, &alt_params);
+    assert_lookup_matches_linear(&cache, &h_long_a);
+
+    cache.assert_bucket_index_consistent();
+}
+
+#[test]
+fn indexed_lookup_matches_linear_scan_across_randomized_trees() {
+    let mut rng = SplitMix64(0x51a7_c0de_2026_0261);
+    let page_geometries = [16usize, 64, 128];
+    let roles = [
+        RetentionRole::Endpoint,
+        RetentionRole::Message,
+        RetentionRole::Anchor,
+    ];
+
+    for trial in 0..1_024usize {
+        let page_tokens = page_geometries[trial % page_geometries.len()];
+        let page_cap = 128u32;
+        let snap_cap = 64u32;
+        let mut cache = PrefixCheckpointCache::new([7; 32], page_cap, snap_cap, page_tokens).unwrap();
+        let mut free_pages: Vec<PageId> = (0..page_cap).map(PageId).collect();
+        let mut free_snaps: Vec<SnapshotId> = (0..snap_cap).map(SnapshotId).collect();
+        let mut completed = 0u64;
+
+        // Build 4-6 correlated conversations sharing 0, 1, or 2 hash blocks before diverging.
+        let num_convos = 4 + rng.range(3);
+        let shared_root: Vec<u32> = (0..128)
+            .map(|i| (trial as u32).wrapping_mul(31) ^ i as u32)
+            .collect();
+        let mut convos: Vec<(Vec<u32>, Vec<ConditioningEvent>, PrefixHistory)> = Vec::new();
+        for c in 0..num_convos {
+            let shared_len = match rng.range(4) {
+                0 => 0,
+                1 => 32,
+                2 => 64,
+                _ => 128,
+            };
+            let total_len = 24 + rng.range(240);
+            let mut tokens = Vec::with_capacity(total_len);
+            let copy_len = shared_len.min(total_len);
+            tokens.extend_from_slice(&shared_root[..copy_len]);
+            for pos in copy_len..total_len {
+                tokens.push(
+                    ((c as u32 + 1) << 16)
+                        ^ (trial as u32).wrapping_mul(131)
+                        ^ (pos as u32)
+                        ^ (rng.next_u64() as u32 & 0x3f),
+                );
+            }
+            let mut events = Vec::new();
+            if total_len > 10 && rng.range(3) == 0 {
+                let pos = rng.range(total_len) as u64;
+                events.push(ConditioningEvent {
+                    position: pos,
+                    identity: [(c as u8).wrapping_add(1); 32],
+                });
+            }
+            let hist = history_from_tokens(&tokens, &events);
+            convos.push((tokens, events, hist));
+        }
+
+        // Track live checkpoints as (id, convo_index, consumed_tokens, pinned_count).
+        let mut live: Vec<(CheckpointId, usize, u64, u32)> = Vec::new();
+
+        for _step in 0..24 {
+            match rng.range(10) {
+                // Publish a new checkpoint (root or child of a ready ancestor on the same convo).
+                0..=4 => {
+                    let convo_idx = rng.range(convos.len());
+                    let max_len = convos[convo_idx].0.len() as u64;
+                    let parent = live
+                        .iter()
+                        .filter(|(id, c, len, _)| {
+                            *c == convo_idx
+                                && *len < max_len
+                                && cache.checkpoint(*id).is_ok_and(Checkpoint::ready)
+                        })
+                        .max_by_key(|(_, _, len, _)| *len)
+                        .copied();
+                    let (parent_id, parent_len) = match parent {
+                        Some((id, _, len, _)) if rng.range(5) != 0 => (Some(id), len),
+                        _ => (None, 0),
+                    };
+                    if parent_len >= max_len {
+                        continue;
+                    }
+                    let span = (max_len - parent_len) as usize;
+                    let target_len = match rng.range(4) {
+                        // Exact multiple of 64 if available in (parent_len, max_len].
+                        0 => {
+                            let next_aligned =
+                                ((parent_len / HASH_BLOCK_TOKENS as u64) + 1) * HASH_BLOCK_TOKENS as u64;
+                            if next_aligned <= max_len {
+                                next_aligned
+                            } else {
+                                parent_len + 1 + rng.range(span) as u64
+                            }
+                        }
+                        // Sub-64 token endpoint when publishing a root.
+                        1 if parent_len == 0 => {
+                            let cap = (max_len as usize).min(HASH_BLOCK_TOKENS - 1);
+                            1 + rng.range(cap.max(1)) as u64
+                        }
+                        _ => parent_len + 1 + rng.range(span) as u64,
+                    };
+                    let needed_pages =
+                        (target_len / page_tokens as u64 - parent_len / page_tokens as u64) as usize;
+                    if free_pages.len() < needed_pages || free_snaps.is_empty() {
+                        continue;
+                    }
+                    let tail_pages: Vec<PageId> =
+                        free_pages.drain(free_pages.len() - needed_pages..).collect();
+                    let snap = free_snaps.pop().unwrap();
+                    let ready_after = if rng.range(3) == 0 {
+                        completed + 1 + rng.range(2) as u64
+                    } else {
+                        completed
+                    };
+                    let role = roles[rng.range(roles.len())];
+                    let epoch = cache.new_use_epoch().unwrap();
+                    let prop = Publication {
+                        parent: parent_id,
+                        consumed_tokens: target_len,
+                        tail_pages: tail_pages.clone(),
+                        snapshot: StateSnapshot {
+                            id: snap,
+                            consumed_tokens: target_len,
+                        },
+                        ready_after: Fence(ready_after),
+                    };
+                    match cache.publish_with_retention(&convos[convo_idx].2, &prop, role, epoch) {
+                        Ok(PublishResult::Created { id, .. }) => {
+                            live.push((id, convo_idx, target_len, 0));
+                        }
+                        Ok(PublishResult::Existing { .. }) | Err(_) => {
+                            free_pages.extend(tail_pages);
+                            free_snaps.push(snap);
+                        }
+                    }
+                }
+                // Advance GPU completion fence and recycle retired resources.
+                5 => {
+                    completed += 1;
+                    let update = cache.advance_completed(Fence(completed)).unwrap();
+                    free_pages.extend(update.reusable.pages);
+                    free_snaps.extend(update.reusable.snapshots);
+                }
+                // Trigger eviction (retires leaves and compacts single-child ancestors, exercising sticky dual-turnover eviction).
+                6 => {
+                    let target = match rng.range(3) {
+                        0 => EvictionTarget { pages: 1, snapshots: 0 },
+                        1 => EvictionTarget { pages: 0, snapshots: 1 },
+                        _ => EvictionTarget { pages: 2, snapshots: 2 },
+                    };
+                    let report = cache.evict(target);
+                    for retired in &report.retired {
+                        live.retain(|(id, _, _, _)| *id != retired.checkpoint);
+                    }
+                }
+                // Cancel an unready leaf publication.
+                7 => {
+                    if let Some(idx) = live.iter().position(|(id, _, _, _)| {
+                        cache
+                            .checkpoint(*id)
+                            .is_ok_and(|n| !n.ready() && n.pin_count() == 0 && n.child_count() == 0)
+                    }) {
+                        let (id, _, _, _) = live.remove(idx);
+                        cache.cancel_publication(id).unwrap();
+                    }
+                }
+                // Pin, unpin, or record a reuse hit / promotion.
+                8 => {
+                    if live.is_empty() {
+                        continue;
+                    }
+                    let idx = rng.range(live.len());
+                    let (id, _, _, pins) = &mut live[idx];
+                    if *pins > 0 && rng.range(2) == 0 {
+                        cache.unpin(*id).unwrap();
+                        *pins -= 1;
+                    } else if cache.checkpoint(*id).is_ok_and(Checkpoint::ready) {
+                        match rng.range(3) {
+                            0 => {
+                                cache.pin(*id).unwrap();
+                                *pins += 1;
+                            }
+                            1 => {
+                                let epoch = cache.new_use_epoch().unwrap();
+                                cache.touch_hit(*id, epoch).unwrap();
+                            }
+                            _ => {
+                                let epoch = cache.new_use_epoch().unwrap();
+                                let role = roles[rng.range(roles.len())];
+                                cache.promote(*id, role, epoch).unwrap();
+                            }
+                        }
+                    }
+                }
+                // Check lookup equivalence across full and sliced histories.
+                _ => {
+                    for (tokens, events, full) in &convos {
+                        assert_lookup_matches_linear(&cache, full);
+                        let cut = rng.range(tokens.len() + 1);
+                        let sliced_events: Vec<_> = events
+                            .iter()
+                            .copied()
+                            .filter(|e| e.position < cut as u64)
+                            .collect();
+                        let sliced = history_from_tokens(&tokens[..cut], &sliced_events);
+                        assert_lookup_matches_linear(&cache, &sliced);
+                    }
+                }
+            }
+        }
+
+        cache.assert_bucket_index_consistent();
+        for (tokens, events, full) in &convos {
+            assert_lookup_matches_linear(&cache, full);
+            for cut in [0usize, 1, 31, 63, 64, 65, 127, 128, tokens.len()] {
+                if cut <= tokens.len() {
+                    let sliced_events: Vec<_> = events
+                        .iter()
+                        .copied()
+                        .filter(|e| e.position < cut as u64)
+                        .collect();
+                    let sliced = history_from_tokens(&tokens[..cut], &sliced_events);
+                    assert_lookup_matches_linear(&cache, &sliced);
+                }
+            }
+        }
+        let unrelated = history_from_tokens(&[0xdead_beef; 97], &[]);
+        assert_lookup_matches_linear(&cache, &unrelated);
+    }
+}
+
+fn build_8192_unaligned_checkpoint_cache() -> (PrefixCheckpointCache, Vec<PrefixHistory>) {
+    const SESSIONS: usize = 128;
+    const TURNS: usize = 64;
+    const PAGE_TOKENS: usize = 256;
+
+    let mut cache = PrefixCheckpointCache::new([7; 32], 8_192, 16_384, PAGE_TOKENS).unwrap();
+    let mut next_page = 0u32;
+    let mut next_snap = 0u32;
+    let mut histories = Vec::with_capacity(SESSIONS);
+
+    for session in 0..SESSIONS {
+        let mut history = PrefixHistory::new([7; 32]);
+        // Groups of 4 sessions share a 192-token system prompt so shared buckets are exercised too.
+        let group = (session / 4) as u32;
+        let system_prompt: Vec<u32> = (0..192).map(|i| (group << 16) | i).collect();
+        history.append(&system_prompt, &[]).unwrap();
+
+        let mut parent: Option<CheckpointId> = None;
+        let mut parent_len = 0u64;
+
+        for turn in 0..TURNS {
+            let mut turn_len = 37 + ((session * 7 + turn * 13) % 25);
+            let mut next_len = history.token_count() + turn_len as u64;
+            if next_len % HASH_BLOCK_TOKENS as u64 == 0 {
+                turn_len += 1;
+                next_len += 1;
+            }
+            assert_ne!(next_len % HASH_BLOCK_TOKENS as u64, 0);
+
+            let turn_tokens: Vec<u32> = (0..turn_len)
+                .map(|i| ((session as u32 + 1) << 20) ^ ((turn as u32) << 8) ^ i as u32)
+                .collect();
+            history.append(&turn_tokens, &[]).unwrap();
+
+            let needed_pages =
+                (next_len / PAGE_TOKENS as u64 - parent_len / PAGE_TOKENS as u64) as usize;
+            let tail_pages: Vec<PageId> = (0..needed_pages)
+                .map(|_| {
+                    let id = PageId(next_page);
+                    next_page += 1;
+                    id
+                })
+                .collect();
+            let snap = SnapshotId(next_snap);
+            next_snap += 1;
+
+            let prop = Publication {
+                parent,
+                consumed_tokens: next_len,
+                tail_pages,
+                snapshot: StateSnapshot {
+                    id: snap,
+                    consumed_tokens: next_len,
+                },
+                ready_after: Fence(0),
+            };
+            let id = created(&mut cache, &history, &prop);
+            parent = Some(id);
+            parent_len = next_len;
+        }
+        histories.push(history);
+    }
+
+    assert_eq!(cache.stats().published_checkpoints, SESSIONS * TURNS);
+    (cache, histories)
+}
+
+#[test]
+fn indexed_lookup_matches_linear_scan_at_8192_unaligned_checkpoints() {
+    let (cache, histories) = build_8192_unaligned_checkpoint_cache();
+    for session in [0usize, 1, 3, 4, 63, 64, 127] {
+        assert_lookup_matches_linear(&cache, &histories[session]);
+    }
+    let miss = history_from_tokens(&vec![0x00ff_1234; 2_500], &[]);
+    assert_lookup_matches_linear(&cache, &miss);
+    cache.assert_bucket_index_consistent();
+}
+
+#[test]
+#[ignore = "CPU timing microbenchmark; run with cargo test --locked --release -- --ignored --nocapture"]
+fn bench_lookup_8192_unaligned_checkpoints() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let (cache, histories) = build_8192_unaligned_checkpoint_cache();
+
+    let hit_queries: Vec<&PrefixHistory> = (0..32).map(|i| &histories[i * 4]).collect();
+    let mid_queries: Vec<PrefixHistory> = (0..32)
+        .map(|i| {
+            let session = i * 4;
+            let group = (session / 4) as u32;
+            let mut h = PrefixHistory::new([7; 32]);
+            let system_prompt: Vec<u32> = (0..192).map(|k| (group << 16) | k).collect();
+            h.append(&system_prompt, &[]).unwrap();
+            for turn in 0..32 {
+                let mut turn_len = 37 + ((session * 7 + turn * 13) % 25);
+                let next_len = h.token_count() + turn_len as u64;
+                if next_len % HASH_BLOCK_TOKENS as u64 == 0 {
+                    turn_len += 1;
+                }
+                let turn_tokens: Vec<u32> = (0..turn_len)
+                    .map(|k| ((session as u32 + 1) << 20) ^ ((turn as u32) << 8) ^ k as u32)
+                    .collect();
+                h.append(&turn_tokens, &[]).unwrap();
+            }
+            // Append an uncached user turn suffix so lookup falls back to turn 31.
+            h.append(&[0x55aa_0001; 211], &[]).unwrap();
+            h
+        })
+        .collect();
+    let miss_queries: Vec<PrefixHistory> = (0..32)
+        .map(|i| {
+            let tokens: Vec<u32> = (0..2_800)
+                .map(|t| 0x7000_0000u32 ^ ((i as u32) << 16) ^ t as u32)
+                .collect();
+            history_from_tokens(&tokens, &[])
+        })
+        .collect();
+
+    for q in &hit_queries {
+        assert_lookup_matches_linear(&cache, q);
+    }
+    for q in &mid_queries {
+        assert_lookup_matches_linear(&cache, q);
+    }
+    for q in &miss_queries {
+        assert_lookup_matches_linear(&cache, q);
+    }
+
+    let lookup_linear_full = |q: &PrefixHistory| -> Lookup {
+        cache.history_matches(q).unwrap();
+        match cache.lookup_linear(q) {
+            None => Lookup {
+                checkpoint: None,
+                consumed_tokens: 0,
+                pages: Vec::new(),
+                snapshot: None,
+            },
+            Some(id) => {
+                let node = &cache.nodes[&id];
+                Lookup {
+                    checkpoint: Some(id),
+                    consumed_tokens: node.prefix.consumed_tokens,
+                    pages: cache.page_chain(id).unwrap(),
+                    snapshot: Some(node.snapshot),
+                }
+            }
+        }
+    };
+
+    fn summarize(mut samples_ns: Vec<f64>) -> (f64, f64, f64, f64, f64) {
+        samples_ns.sort_by(f64::total_cmp);
+        let n = samples_ns.len();
+        let mean = samples_ns.iter().sum::<f64>() / n as f64;
+        let p50 = samples_ns[n / 2];
+        let p95 = samples_ns[(n * 95) / 100];
+        let min = samples_ns[0];
+        let max = samples_ns[n - 1];
+        (p50 / 1e3, p95 / 1e3, mean / 1e3, min / 1e3, max / 1e3)
+    }
+
+    let mid_refs: Vec<&PrefixHistory> = mid_queries.iter().collect();
+    let miss_refs: Vec<&PrefixHistory> = miss_queries.iter().collect();
+    for (label, queries) in [
+        ("full-session hit (64 turns)", hit_queries.as_slice()),
+        ("mid-session prefix hit (32 turns + 211 new tokens)", mid_refs.as_slice()),
+        ("cold miss (2800-token prompt)", miss_refs.as_slice()),
+    ] {
+        // Warmup
+        for q in queries.iter().take(4) {
+            black_box(lookup_linear_full(black_box(q)));
+            black_box(cache.lookup(black_box(q)).unwrap());
+        }
+
+        let mut linear_samples = Vec::with_capacity(queries.len());
+        for q in queries {
+            let t0 = Instant::now();
+            let res = lookup_linear_full(black_box(q));
+            black_box(res);
+            linear_samples.push(t0.elapsed().as_nanos() as f64);
+        }
+
+        const INDEXED_REPS: usize = 200;
+        let mut indexed_totals_ns = vec![0u128; queries.len()];
+        for _ in 0..INDEXED_REPS {
+            for (idx, q) in queries.iter().enumerate() {
+                let t0 = Instant::now();
+                let res = cache.lookup(black_box(q)).unwrap();
+                black_box(res);
+                indexed_totals_ns[idx] += t0.elapsed().as_nanos();
+            }
+        }
+        let indexed_samples: Vec<f64> = indexed_totals_ns
+            .into_iter()
+            .map(|total| total as f64 / INDEXED_REPS as f64)
+            .collect();
+
+        let (l_p50, l_p95, l_mean, l_min, l_max) = summarize(linear_samples);
+        let (i_p50, i_p95, i_mean, i_min, i_max) = summarize(indexed_samples);
+        println!(
+            "8192-checkpoint {label}: linear p50={l_p50:.2}us p95={l_p95:.2}us mean={l_mean:.2}us (min={l_min:.2}, max={l_max:.2}) | indexed p50={i_p50:.2}us p95={i_p95:.2}us mean={i_mean:.2}us (min={i_min:.2}, max={i_max:.2}) | speedup p50={:.1}x mean={:.1}x",
+            l_p50 / i_p50,
+            l_mean / i_mean
+        );
+    }
+}
