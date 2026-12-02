@@ -1398,9 +1398,7 @@ impl<'a> Worker<'a> {
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
         if store.is_some() {
             self.scheduler.enable_publications();
-            if store.as_ref().is_some_and(|store| store.pooled()) {
-                self.scheduler.enable_evictions();
-            }
+            self.scheduler.enable_evictions();
         }
         self.store = store;
     }
@@ -2985,7 +2983,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        for publication in publications {
+        for mut publication in publications {
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
                 if !deferred_copyouts.contains(&publication.id) {
@@ -2996,6 +2994,14 @@ impl<'a> Worker<'a> {
                 continue;
             }
             progress = true;
+            let c = publication.key.consumed_tokens as usize;
+            publication.prefill_saved_ns = self
+                .scheduler
+                .estimate_prefill_delta_ns(c, 0, c, false, &[], &[])
+                .unwrap_or_else(|| ((c as f64 / self.prefill_rate.max(1.0)) * 1e9) as u64);
+            for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                store.compacted(evicted, publication.key);
+            }
             self.scheduler.pin_checkpoint(publication.id)?;
             let outcome = store.store(&publication);
             if self.scheduler.submitted_reoffer(
@@ -3023,18 +3029,22 @@ impl<'a> Worker<'a> {
             if let Ok(outcome) = outcome {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
-                    StoreOutcome::Queued => {},
+                    StoreOutcome::Queued => {}
                     StoreOutcome::Retry(reason) => {
                         if !waiting.iter().any(|(id, _)| *id == publication.id) {
                             waiting.push((publication.id, reason));
                         }
                         continue;
                     }
-                    _ => {}
+                    StoreOutcome::Present
+                    | StoreOutcome::Oversize
+                    | StoreOutcome::Unprofitable => {}
                 }
                 if outcome == StoreOutcome::Oversize {
                     self.metrics.host_retry_abandoned[4].fetch_add(1, Ordering::Relaxed);
-                } else if retry_ids.iter().any(|(id, _)| *id == publication.id) {
+                } else if outcome != StoreOutcome::Unprofitable
+                    && retry_ids.iter().any(|(id, _)| *id == publication.id)
+                {
                     self.metrics
                         .host_retry_success
                         .fetch_add(1, Ordering::Relaxed);

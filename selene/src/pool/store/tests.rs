@@ -64,6 +64,12 @@ struct LocalState {
     clean_records: usize,
     /// Offered slices passed to `retired`, in order.
     retired_offered: Vec<(PrefixKey, Retirement, Vec<PrefixKey>)>,
+    /// Pool spill policies pushed through `set_pool_spill_policy`.
+    policy_updates: Vec<Option<crate::PoolSpillPolicy>>,
+    /// GPU evictions forwarded from `PooledStore::evicted`.
+    evicted: Vec<(PrefixKey, Option<PrefixKey>)>,
+    /// Count of `evictions_lost` notices forwarded to the local store.
+    evictions_lost: usize,
 }
 
 #[derive(Clone, Default)]
@@ -104,6 +110,16 @@ impl HostStore for FakeLocal {
             ..StoreStats::default()
         }
     }
+    fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
+        self.0
+            .lock()
+            .unwrap()
+            .evicted
+            .push((key, heir.map(|h| h.key)));
+    }
+    fn evictions_lost(&mut self) {
+        self.0.lock().unwrap().evictions_lost += 1;
+    }
     fn close(&mut self) -> Result<()> {
         Ok(())
     }
@@ -139,6 +155,9 @@ impl crate::store::TierStore for FakeLocal {
     }
     fn set_spill(&mut self, enabled: bool) {
         self.0.lock().unwrap().spill = Some(enabled);
+    }
+    fn set_pool_spill_policy(&mut self, policy: Option<crate::PoolSpillPolicy>) {
+        self.0.lock().unwrap().policy_updates.push(policy);
     }
     fn retirement_predecessor(&self, key: PrefixKey, _candidates: bool) -> Option<Retiring> {
         self.0
@@ -638,6 +657,7 @@ fn gpu_publications_are_announced_and_their_evictions_reported() {
         chain_pages: (0..10).map(PageId).collect(),
         tail_pages: 6,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert_eq!(rig.copies(), [checkpoint.key]);
@@ -1492,6 +1512,7 @@ impl Rig {
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages,
             slot: StateSlotId(1),
+            prefill_saved_ns: 0,
         }
     }
 
@@ -1785,4 +1806,57 @@ fn lookup_for_sets_pooled_flag_from_selected_source() {
     assert_eq!(pool_nvme_hit.key, rig.key(800));
     assert_eq!(pool_nvme_hit.tier, Tier::Nvme);
     assert!(pool_nvme_hit.pooled);
+}
+
+#[test]
+fn poll_suppresses_small_rate_recovery_policy_updates_until_threshold() {
+    let mut rig = rig_with(Ranking::default());
+    // Constructor pushes the initial policy once.
+    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 1);
+    // Steady polls with unchanged rate push nothing.
+    rig.poll();
+    rig.poll();
+    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 1);
+
+    // Observe a slow HostNvme restore well below seed -> triggers a material (>5%) policy update.
+    rig.store
+        .rates
+        .observe(Level::HostNvme, 100 * 1024 * 1024, Duration::from_secs(1));
+    rig.poll();
+    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 2);
+
+    // Immediate polls while exponential recovery ticks smoothly forward (<5% change) must NOT push.
+    for _ in 0..10 {
+        rig.poll();
+    }
+    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 2);
+
+    // A material recovery (>= 5% rate change) pushes an updated policy once.
+    rig.store
+        .rates
+        .observe(Level::HostNvme, 200 * 1024 * 1024, Duration::from_secs(1));
+    rig.poll();
+    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 3);
+}
+
+#[test]
+fn pooled_store_forwards_gpu_evictions_and_loss_to_inner_store() {
+    let mut rig = rig();
+    let evicted = rig.key(32);
+    let heir = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: crate::testing::Ids::new().next(),
+        key: rig.key(64),
+        ancestors: vec![rig.key(16)],
+        bucket: [0; 16],
+        chain_pages: vec![PageId(0), PageId(1), PageId(2), PageId(3)],
+        tail_pages: 2,
+        slot: StateSlotId(1),
+        prefill_saved_ns: 0,
+    };
+    rig.store.evicted(evicted, Some(&heir));
+    rig.store.evictions_lost();
+    let state = rig.local.0.lock().unwrap();
+    assert_eq!(state.evicted, vec![(evicted, Some(heir.key))]);
+    assert_eq!(state.evictions_lost, 1);
 }

@@ -682,11 +682,18 @@ do not imply disk durability: files commit under pressure or an enabled shutdown
 drain, and SIGKILL loses RAM copies and queued writes. Only records renamed
 into place survive a process restart; partial temporary files are discarded.
 Waiting after restart cannot recover a write the killed process never committed.
-A RAM record reserves a disk-index entry and disk budget, but its
-file is written only under memory pressure or an enabled shutdown drain. The disk-record
-count includes these reservations; it does not count only committed files. An
-idle wait does not flush them. A default clean stop or crash loses these RAM-only records;
-records whose file commits completed remain recoverable.
+A RAM record that passes the disk write-profitability gate attempts to reserve
+a disk-index entry and charges disk budget once that reservation succeeds; if
+disk-budget reservation fails, the profitable capture is parked with an
+uncharged entry only when a metadata-only reservation succeeds. Its file is
+written under memory pressure, an enabled shutdown drain, or an explicit spill
+when a protected recapture replaces a parked page-only record; the
+reserved-disk counters include charged entries, while committed disk counts
+track only renamed files. A RAM record that fails
+the disk write-profitability gate keeps an uncharged disk-index metadata entry
+without reserving disk budget or writing a file unless later promoted by fork
+deduplication. An idle wait does not flush RAM-only records. A default clean stop
+or crash loses them; records whose file commits completed remain recoverable.
 
 `--prefix-cache-drain-on-shutdown[=DURATION]` saves DRAM-only records to
 local disk for a warm restart, or to the pool when DRAM feeds the manager
@@ -881,9 +888,10 @@ outbound results, delivers eviction notices, refreshes checkpoint recency throug
 `reused`, reports publications through `store`, and retries capacity refusals
 after host progress. The worker then
 plans and submits model work. Copy-out pins are taken before the next admission, so a
-checkpoint cannot be evicted between submission and its pin. Only pooled stores
-receive logical eviction notices, including compaction. Any attached store can
-receive completion refreshes. Every store call from the worker returns without waiting.
+checkpoint cannot be evicted between submission and its pin. Any attached store
+receives logical eviction notices (including compaction and compaction lineage
+for unready or deferred heirs) and completion refreshes. Every store call from
+the worker returns without waiting.
 
 Admission consults the store after `plan_admission`: `lookup` runs above the
 GPU hit, admission prices the prefill time saved by starting at the candidate

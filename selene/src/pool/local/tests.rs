@@ -31,6 +31,22 @@ impl HostStore for Hooks {
     fn close(&mut self) -> crate::Result<()> {
         Ok(())
     }
+    fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
+        self.0.lock().unwrap().push(format!(
+            "evicted {} {}",
+            key.consumed_tokens,
+            heir.map_or(0, |h| h.key.consumed_tokens)
+        ));
+    }
+    fn compacted(&mut self, evicted: PrefixKey, heir: PrefixKey) {
+        self.0.lock().unwrap().push(format!(
+            "compacted {} {}",
+            evicted.consumed_tokens, heir.consumed_tokens
+        ));
+    }
+    fn evictions_lost(&mut self) {
+        self.0.lock().unwrap().push("evictions_lost".into());
+    }
 }
 
 impl crate::store::TierStore for Hooks {
@@ -53,6 +69,13 @@ impl crate::store::TierStore for Hooks {
     }
     fn set_spill(&mut self, enabled: bool) {
         self.0.lock().unwrap().push(format!("spill {enabled}"));
+    }
+    fn persisted_in_pool(&self, key: PrefixKey) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("persisted_in_pool {}", key.consumed_tokens));
+        true
     }
     fn take_retiring(&mut self) -> Vec<crate::Retiring> {
         self.0.lock().unwrap().push("take_retiring".into());
@@ -80,9 +103,27 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         consumed_tokens: 64,
         digest: [1; 16],
     };
+    let heir = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: crate::CheckpointId::new(1),
+        key: PrefixKey {
+            consumed_tokens: 128,
+            digest: [2; 16],
+        },
+        ancestors: vec![],
+        bucket: [3; 16],
+        chain_pages: vec![],
+        tail_pages: 1,
+        slot: crate::StateSlotId(0),
+        prefill_saved_ns: 0,
+    };
+    tiers.evicted(key, Some(&heir));
+    tiers.compacted(key, heir.key);
+    tiers.evictions_lost();
     tiers.drain_on_shutdown();
     assert_eq!(tiers.pending_pool_drain(), 3);
     tiers.set_spill(true);
+    assert!(tiers.persisted_in_pool(key));
     assert!(tiers.take_retiring().is_empty());
     tiers.retired(key, crate::pool::Tier::Dram, crate::Retirement::Moved, &[]);
     assert!(matches!(
@@ -92,9 +133,13 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
     assert_eq!(
         *hooks.0.lock().unwrap(),
         [
+            "evicted 64 128",
+            "compacted 64 128",
+            "evictions_lost",
             "drain",
             "pending_pool_drain",
             "spill true",
+            "persisted_in_pool 64",
             "take_retiring",
             "retired Dram Moved 0",
             "pin Dram"
@@ -102,7 +147,11 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
     );
     // With no tiers there is nothing to reach.
     let mut none = Tiers::new(None);
+    none.evicted(key, Some(&heir));
+    none.compacted(key, heir.key);
+    none.evictions_lost();
     assert_eq!(none.pending_pool_drain(), 0);
+    assert!(!none.persisted_in_pool(key));
     assert!(none.take_retiring().is_empty());
     assert!(matches!(
         none.pin_export(crate::pool::Tier::Dram, key, 0, true),

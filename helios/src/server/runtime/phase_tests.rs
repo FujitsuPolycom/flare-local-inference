@@ -3239,7 +3239,7 @@ fn an_export_is_refused_when_the_next_admission_would_no_longer_fit() {
 }
 
 #[test]
-fn only_pooled_stores_hear_of_evictions() {
+fn attached_stores_hear_of_evictions_whether_pooled_or_local() {
     for pooled in [true, false] {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 3;
@@ -3253,11 +3253,9 @@ fn only_pooled_stores_hear_of_evictions() {
         let _ = worker.admit().unwrap();
         worker.service_store().unwrap();
         let evicted = &fake_store(&mut worker).evicted;
-        assert_eq!(evicted.len(), usize::from(pooled));
-        if pooled {
-            assert_eq!(evicted[0].0, key);
-            assert!(evicted[0].1.is_none());
-        }
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, key);
+        assert!(evicted[0].1.is_none());
         assert_eq!(publication.key, key);
     }
 }
@@ -7119,6 +7117,38 @@ fn publication_losses_classify_oversize_and_copy_failure() {
         );
         assert_eq!(pins(&worker, id), 0);
     }
+}
+
+#[test]
+fn unprofitable_store_outcome_unpins_without_deferring_and_populates_prefill_saved_ns() {
+    use flare_selene::StoreOutcome;
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // Seed a measured prefill duration and poison the cold EMA fallback so the test proves
+    // publication uses `estimate_prefill_delta_ns` rather than `worker.prefill_rate`.
+    set_measured_prefill_ns(&fixture, &mut worker, 12_345_678);
+    worker.prefill_rate = 0.001;
+    let expected_saved_ns = worker
+        .scheduler
+        .estimate_prefill_delta_ns(64, 0, 64, false, &[], &[])
+        .expect("measured prefill timing must produce an exact delta");
+    assert_eq!(expected_saved_ns, 12_345_678);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Unprofitable);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 0);
+    assert!(worker.deferred_stores.is_empty());
+    let stored = &fake_store(&mut worker).stored;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].prefill_saved_ns, expected_saved_ns);
+    for abandoned in &fixture.metrics.host_retry_abandoned {
+        assert_eq!(abandoned.load(Ordering::Relaxed), 0);
+    }
+    let rendered = fixture.metrics.render();
+    assert!(rendered.contains("flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n"));
 }
 
 

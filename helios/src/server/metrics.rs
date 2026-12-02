@@ -272,7 +272,7 @@ pub(super) struct Metrics {
     host_retirement_pinned: AtomicU64,
     host_restores_by_tier: [AtomicU64; 3],
     host_lookup_outcomes: [AtomicU64; 5],
-    host_store_reasons: [AtomicU64; 6],
+    host_store_reasons: [AtomicU64; 7],
     pub(super) host_retry_success: AtomicU64,
     pub(super) host_retry_abandoned: [AtomicU64; 6],
     host_cost_sums: [AtomicU64; 3],
@@ -284,6 +284,8 @@ pub(super) struct Metrics {
     host_held: [AtomicU64; 2],
     host_expired: [AtomicU64; 2],
     host_rows_thinned: [AtomicU64; 2],
+    host_spill_skipped_unprofitable: [AtomicU64; 2],
+    host_spill_skipped_unprofitable_bytes: [AtomicU64; 2],
     host_packed_records: [AtomicU64; 2],
     host_per_rank_records: [AtomicU64; 2],
     host_abandoned_stores: AtomicU64,
@@ -531,6 +533,7 @@ impl Metrics {
             StoreOutcome::Present => 0,
             StoreOutcome::Retry(reason) => reason as usize + 1,
             StoreOutcome::Oversize => 5,
+            StoreOutcome::Unprofitable => 6,
         };
         self.host_store_reasons[reason].fetch_add(1, Ordering::Relaxed);
     }
@@ -626,6 +629,12 @@ impl Metrics {
                 .store(stats.deeper_link_records[tier], Ordering::Relaxed);
             self.host_deeper_link_pages[tier]
                 .store(stats.deeper_link_pages[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable[tier]
+                .store(stats.spill_skipped_unprofitable[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable_bytes[tier].store(
+                stats.spill_skipped_unprofitable_bytes[tier],
+                Ordering::Relaxed,
+            );
             for reason in 0..flare_selene::RootReason::COUNT {
                 self.host_root_records[tier][reason]
                     .store(stats.root_records[tier][reason], Ordering::Relaxed);
@@ -860,6 +869,20 @@ impl Metrics {
                 );
             }
         }
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_total Spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n");
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_bytes_total Bytes of spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n");
+        for (i, tier) in ["nvme", "pool"].into_iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable[i].load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_bytes_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable_bytes[i].load(Ordering::Relaxed)
+            );
+        }
         for (name, label, names, counters) in [
             ("checkpoint_captures_total", "role", &["anchor", "message", "endpoint"][..], &self.checkpoint_captures[..]),
             ("checkpoint_skips_total", "reason", &["unknown_cost", "work_budget", "storage"][..], &self.checkpoint_skips[..]),
@@ -898,7 +921,13 @@ impl Metrics {
             (
                 "host_cache_store_reasons_total",
                 &[
-                    "present", "inflight", "slabs", "queue", "budget", "oversize",
+                    "present",
+                    "inflight",
+                    "slabs",
+                    "queue",
+                    "budget",
+                    "oversize",
+                    "unprofitable",
                 ][..],
                 &self.host_store_reasons[..],
             ),
@@ -2014,6 +2043,29 @@ mod tests {
             "flare_host_cache_inbound_bytes_per_second 1500000000\n",
         ] {
             assert!(pooled.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn spill_skipped_unprofitable_metrics_and_store_reason_render() {
+        let metrics = Metrics::new(10, 64, 0, 8);
+        metrics.host_store_outcome(flare_selene::StoreOutcome::Unprofitable);
+        metrics.store(StoreStats {
+            spill_skipped_unprofitable: [3, 5],
+            spill_skipped_unprofitable_bytes: [1024, 4096],
+            ..StoreStats::default()
+        });
+        let text = metrics.render();
+        for expected in [
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n",
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"nvme\"} 3\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"pool\"} 5\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"nvme\"} 1024\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"pool\"} 4096\n",
+            "flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
         }
     }
 }

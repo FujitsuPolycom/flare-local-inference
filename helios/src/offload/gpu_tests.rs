@@ -141,6 +141,7 @@ mod memory {
             chain_pages: sources.iter().map(|id| PageId(*id)).collect(),
             tail_pages: pages as usize,
             slot: StateSlotId(source_slot),
+            prefill_saved_ns: 0,
         };
 
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -302,6 +303,7 @@ mod memory {
             chain_pages: sources.iter().map(|id| PageId(*id)).collect(),
             tail_pages: 3,
             slot: StateSlotId(source_slot),
+            prefill_saved_ns: 0,
         };
 
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -482,6 +484,7 @@ mod memory {
             chain_pages: targets.iter().map(|id| PageId(*id)).collect(),
             tail_pages: 3,
             slot: StateSlotId(target_slot),
+            prefill_saved_ns: 0,
         };
         assert_ne!(second.key, checkpoint.key);
         assert_eq!(store.store(&second).unwrap(), StoreOutcome::Queued);
@@ -517,6 +520,7 @@ mod memory {
             chain_pages: targets.iter().map(|id| PageId(*id)).collect(),
             tail_pages: 3,
             slot: StateSlotId(target_slot),
+            prefill_saved_ns: 0,
         };
         assert_eq!(store.store(&third).unwrap(), StoreOutcome::Queued);
         assert!(!store.index().contains(&second.key));
@@ -701,6 +705,7 @@ mod composite {
                 chain_pages: root_pages.clone(),
                 tail_pages: 3,
                 slot: StateSlotId(1 + pair * 2),
+                prefill_saved_ns: 0,
             };
             let child = PublishedCheckpoint {
                 capture_role: flare_selene::CaptureRole::Endpoint,
@@ -711,6 +716,7 @@ mod composite {
                 chain_pages: root_pages.iter().copied().chain([child_page]).collect(),
                 tail_pages: 1,
                 slot: StateSlotId(2 + pair * 2),
+                prefill_saved_ns: 0,
             };
             let mut events = Vec::new();
             assert_eq!(store.store(&root).unwrap(), StoreOutcome::Queued);
@@ -798,6 +804,7 @@ mod composite {
             chain_pages: root_pages.clone(),
             tail_pages: 3,
             slot: StateSlotId(5),
+            prefill_saved_ns: 0,
         };
         let child = PublishedCheckpoint {
             capture_role: flare_selene::CaptureRole::Endpoint,
@@ -808,6 +815,7 @@ mod composite {
             chain_pages: root_pages.clone(),
             tail_pages: 0,
             slot: StateSlotId(6),
+            prefill_saved_ns: 0,
         };
         let grandchild = PublishedCheckpoint {
             capture_role: flare_selene::CaptureRole::Endpoint,
@@ -822,6 +830,7 @@ mod composite {
                 .collect(),
             tail_pages: 1,
             slot: StateSlotId(5),
+            prefill_saved_ns: 0,
         };
         let mut events = Vec::new();
         for checkpoint in [&root, &child, &grandchild] {
@@ -1045,6 +1054,7 @@ mod composite {
                 },
                 tail_pages: 3,
                 slot: source_slot,
+                prefill_saved_ns: 0,
             })
             .collect();
         let gpu_bytes = 3 * rank.page_bytes() + rank.row.unit_bytes;
