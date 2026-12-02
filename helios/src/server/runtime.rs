@@ -760,12 +760,50 @@ impl ModelRuntime {
                         error: Some(error),
                     };
                 }
+                // Open the host prefix store before RankExecutor::new launches
+                // any persistent GPU worker: GKV1's cuModuleLoadData blocks
+                // waiting for active kernels on the context to quiesce, which
+                // deadlocks against a running persistent worker. Shutdown
+                // already runs in the symmetric LIFO order (executor.close()
+                // before worker.close_store()).
+                let store = match manifest
+                    .offload
+                    .as_ref()
+                    .and_then(|binding| {
+                        let copy_gate = binding.copy_gate();
+                        binding
+                            .take()
+                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                    })
+                    .map(|(prepared, gpu_cubins, copy_gate)| {
+                        if let Some(rank) = prepared.geometry.first() {
+                            worker_metrics.codec_placement(rank.placement);
+                        }
+                        if let Some(warning) = prepared.intake_warning() {
+                            if log_to_stderr { eprintln!("warning: {warning}"); }
+                        }
+                        crate::offload::open(prepared, gpu_cubins, copy_gate)
+                    })
+                    .transpose()
+                {
+                    Ok(store) => store,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.clone()));
+                        return Shutdown {
+                            drained: true,
+                            error: Some(error),
+                        };
+                    }
+                };
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
                 let mut executor = match unsafe { RankExecutor::new(manifest, peers) } {
                     Ok(executor) => executor,
                     Err(error) => {
+                        if let Some(mut store) = store {
+                            let _ = store.close();
+                        }
                         let _ = ready_tx.send(Err(error.clone()));
                         return Shutdown {
                             drained: true,
@@ -782,6 +820,13 @@ impl ModelRuntime {
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
                         let mut shutdown = executor.close();
+                        if shutdown.drained {
+                            if let Some(mut store) = store {
+                                let _ = store.close();
+                            }
+                        } else if let Some(store) = store {
+                            std::mem::forget(store);
+                        }
                         shutdown.error = Some(error);
                         return shutdown;
                     }
@@ -845,40 +890,16 @@ impl ModelRuntime {
                 {
                     let _ = ready_tx.send(Err(error.clone()));
                     let mut shutdown = executor.close();
+                    if shutdown.drained {
+                        if let Some(mut store) = store {
+                            let _ = store.close();
+                        }
+                    } else if let Some(store) = store {
+                        std::mem::forget(store);
+                    }
                     shutdown.error = Some(error);
                     return shutdown;
                 }
-                // The host prefix store opens its transfer threads on every
-                // rank's context, which the loader prepared for this process.
-                let store = match executor
-                    .manifest()
-                    .offload
-                    .as_ref()
-                    .and_then(|binding| {
-                        let copy_gate = binding.copy_gate();
-                        binding
-                            .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
-                    })
-                    .map(|(prepared, gpu_cubins, copy_gate)| {
-                        if let Some(rank) = prepared.geometry.first() {
-                            worker_metrics.codec_placement(rank.placement);
-                        }
-                        if let Some(warning) = prepared.intake_warning() {
-                            if log_to_stderr { eprintln!("warning: {warning}"); }
-                        }
-                        crate::offload::open(prepared, gpu_cubins, copy_gate)
-                    })
-                    .transpose()
-                {
-                    Ok(store) => store,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error.clone()));
-                        let mut shutdown = executor.close();
-                        shutdown.error = Some(error);
-                        return shutdown;
-                    }
-                };
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
