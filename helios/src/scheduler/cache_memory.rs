@@ -1911,4 +1911,68 @@ mod tests {
         assert!(s.take_evictions().is_empty());
         assert!(s.cache.checkpoint(cached).is_ok());
     }
+
+    #[test]
+    fn finish_for_grammar_transition_does_not_self_penalize_decode_growth_under_aliased_snapshots()
+    {
+        let mut s = super::super::tests::scheduler(2, 6, 2);
+        s.enable_evictions();
+        // Row 0 aliases pages 0..2; row 1 aliases pages 4..6.
+        s.share_snapshot_pages(&[0..2, 4..6]).unwrap();
+        let row0 = s.reserve_snapshot(0).unwrap();
+        assert_eq!(row0, SnapshotId(0));
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&vec![7; 64], &[]).unwrap();
+        let tail_page = s.free_pages.pop_first().unwrap();
+        let cached = s
+            .cache
+            .publish_with_retention(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![tail_page],
+                    snapshot: StateSnapshot {
+                        id: row0,
+                        consumed_tokens: 64,
+                    },
+                    ready_after: Fence(0),
+                },
+                crate::cache::RetentionRole::Anchor,
+                1,
+            )
+            .unwrap()
+            .id();
+        // Admit a growable request that consumes all 3 remaining pages (zero spare free pages);
+        // keep 1 private page and 2 reserved pages aliasing row 1 (pages 4..6).
+        let mut spec = super::super::tests::spec(65, 256);
+        spec.prompt.fill(8);
+        spec.growable_output = true;
+        let handle = s.admit(spec).unwrap();
+        assert_eq!(s.free_page_count(), 0);
+        let req = s.request_mut(handle).unwrap();
+        let live_page = req.reserved_pages.pop().unwrap();
+        req.private_pages.push(live_page);
+        assert_eq!(req.reserved_pages.len(), 2);
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 64;
+        req.scheduled_consumed = 64;
+        // Intentionally keep `grammar_draining = false` so this test isolates
+        // `finish_for_grammar_transition` transitioning `phase` to `Finishing` before
+        // `retain_snapshot` computes `decode_growth_pages()`.
+        assert!(!req.grammar_draining);
+
+        let started = s.finish_for_grammar_transition(handle).unwrap();
+        assert!(
+            started,
+            "transitioning request must not charge decode_growth_pages() against itself"
+        );
+        let req = s.request(handle).unwrap();
+        assert_eq!(req.phase, RequestPhase::Snapshot);
+        assert_eq!(req.terminal_snapshot, Some(SnapshotId(1)));
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        assert_eq!(s.stats().preemptions, 0);
+        assert!(s.take_evictions().is_empty());
+        assert!(s.cache.checkpoint(cached).is_ok());
+    }
 }
