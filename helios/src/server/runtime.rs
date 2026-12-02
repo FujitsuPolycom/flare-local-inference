@@ -47,6 +47,9 @@ pub struct Prompt {
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
+    /// Retain the last eligible interior message boundary as the conversation anchor
+    /// under nonzero `checkpoint_extra_work_fraction`.
+    pub preserve_message_anchor: bool,
 }
 
 #[derive(Clone)]
@@ -282,6 +285,7 @@ impl Incoming {
                 && !self.speculative_grammar_reasoning(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
+            preserve_message_anchor: self.prompt.preserve_message_anchor,
         }
     }
 
@@ -3500,6 +3504,7 @@ mod tests {
             grammar_constrained,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -3585,6 +3590,7 @@ mod tests {
                 ignore_eos: false,
                 grammar: None,
                 grammar_reasoning: None,
+                preserve_message_anchor: false,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -3770,6 +3776,7 @@ mod tests {
             grammar_constrained,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         }
     }
 
@@ -4271,6 +4278,7 @@ mod tests {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();
