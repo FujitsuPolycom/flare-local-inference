@@ -53,6 +53,15 @@ pub struct PreparedTables {
     data: Vec<[Arc<reader::Resident>; 2]>,
 }
 
+fn pair_residents(residents: Vec<reader::Resident>) -> Vec<[Arc<reader::Resident>; 2]> {
+    let mut iter = residents.into_iter();
+    let mut data = Vec::with_capacity(iter.len() / 2);
+    while let (Some(weights), Some(scales)) = (iter.next(), iter.next()) {
+        data.push([Arc::new(weights), Arc::new(scales)]);
+    }
+    data
+}
+
 impl PreparedTables {
     fn index(vocabulary: usize, sources: &[TableSource]) -> Result<Arc<Index>> {
         if vocabulary == 0 || sources.is_empty() {
@@ -133,24 +142,47 @@ impl PreparedTables {
     /// opens or reads the checkpoint files after this constructor succeeds.
     pub fn load(vocabulary: usize, sources: &[TableSource]) -> Result<Self> {
         let index = Self::index(vocabulary, sources)?;
-        let mut data = Vec::new();
+        let mut opened: Vec<File> = Vec::new();
+        let mut by_path: HashMap<&std::path::Path, usize> = HashMap::new();
+        let mut specs = Vec::with_capacity(index.tables.len() * 2);
         for (source, table) in sources.iter().zip(&index.tables) {
-            let mut planes = Vec::new();
-            for (source, plane) in source.planes.iter().zip(table.planes) {
-                let segments = source
-                    .segments
-                    .iter()
-                    .map(|segment| {
-                        let file = File::open(&segment.path)
-                            .map_err(|error| format!("open embedding source segment: {error}"))?;
-                        Ok((file, segment.offset, segment.nbytes))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                planes.push(Arc::new(reader::Resident::load_segments(plane, &segments)?));
+            for (plane_source, plane) in source.planes.iter().zip(table.planes) {
+                let mut segments = Vec::with_capacity(plane_source.segments.len());
+                for segment in &plane_source.segments {
+                    let file_index = match by_path.get(segment.path.as_path()) {
+                        Some(&existing) => existing,
+                        None => {
+                            let file = File::open(&segment.path).map_err(|error| {
+                                format!("open embedding source segment: {error}")
+                            })?;
+                            let next = opened.len();
+                            opened.push(file);
+                            by_path.insert(segment.path.as_path(), next);
+                            next
+                        }
+                    };
+                    segments.push((file_index, segment.offset, segment.nbytes));
+                }
+                specs.push((plane, segments));
             }
-            data.push([planes.remove(0), planes.remove(0)]);
         }
-        Ok(Self { index, data })
+        let requests: Vec<(Plane, Vec<(&File, u64, usize)>)> = specs
+            .iter()
+            .map(|(plane, segments)| {
+                (
+                    *plane,
+                    segments
+                        .iter()
+                        .map(|&(file_index, offset, nbytes)| (&opened[file_index], offset, nbytes))
+                        .collect(),
+                )
+            })
+            .collect();
+        let residents = reader::Resident::load_segments_many(&requests)?;
+        Ok(Self {
+            index,
+            data: pair_residents(residents),
+        })
     }
 
     /// Map shared resident planes received during rank setup. The caller keeps
@@ -164,10 +196,10 @@ impl PreparedTables {
         if descriptors.len() != index.tables.len() * 2 {
             return Err("shared embedding descriptor count differs from its catalog".into());
         }
-        let mut data = Vec::new();
+        let mut shared = Vec::with_capacity(descriptors.len());
         for (table, handles) in index.tables.iter().zip(descriptors.chunks_exact(2)) {
-            let mut planes = Vec::new();
             for (plane, descriptor) in table.planes.into_iter().zip(handles) {
+                // SAFETY: `F_DUPFD_CLOEXEC` creates a new owned descriptor from caller fd.
                 let owned = unsafe { libc::fcntl(*descriptor, libc::F_DUPFD_CLOEXEC, 0) };
                 if owned < 0 {
                     return Err(format!(
@@ -176,12 +208,16 @@ impl PreparedTables {
                     )
                     .into());
                 }
+                // SAFETY: `owned` is a freshly duplicated, unshared file descriptor.
                 let file = unsafe { File::from_raw_fd(owned) };
-                planes.push(Arc::new(reader::Resident::from_shared(file, plane)?));
+                shared.push((file, plane));
             }
-            data.push([planes.remove(0), planes.remove(0)]);
         }
-        Ok(Self { index, data })
+        let residents = reader::Resident::from_shared_many(shared)?;
+        Ok(Self {
+            index,
+            data: pair_residents(residents),
+        })
     }
 
     /// Borrowed file descriptors, ordered by table and then weight/scale plane.
@@ -375,5 +411,156 @@ mod tests {
                 .gather(&peer.index.tables[0].planes, &[32], &mut vec![0; 264])
                 .is_err()
         );
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prepared_tables_batch_loads_multi_table_unaligned_segments_across_files_and_shares() {
+        let dir = TempDirGuard::new("helios-prepared-batch");
+        let chunk_rows = (4usize << 20) / 256 + 13;
+        let rows = chunk_rows + 17;
+        let file_paths: Vec<PathBuf> = (0..3).map(|i| dir.0.join(format!("ckpt-{i}.bin"))).collect();
+        let file_data: Vec<Vec<u8>> = (0..3)
+            .map(|f| {
+                let len = 1024 + rows * 256 + rows * 10 + 4096;
+                (0..len)
+                    .map(|i| ((i * 23 + f * 41 + i / 257) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        for (path, data) in file_paths.iter().zip(&file_data) {
+            std::fs::write(path, data).unwrap();
+        }
+        let mut sources = Vec::new();
+        let mut expected_planes = Vec::new();
+        for t in 0..3 {
+            let wf_a = t % 3;
+            let wf_b = (t + 1) % 3;
+            let sf = (t + 2) % 3;
+            let w_off_a = 37 + t as u64 * 19;
+            let w_len_a = chunk_rows * 256;
+            let w_off_b = 109 + t as u64 * 23;
+            let w_len_b = 17 * 256;
+            let s_off_a = 513 + t as u64 * 11;
+            let s_len_a = (rows / 2) * 10;
+            let s_off_b = 43 + t as u64 * 7;
+            let s_len_b = (rows - rows / 2) * 10;
+            let mut w_expected = Vec::with_capacity(rows * 256);
+            w_expected.extend_from_slice(&file_data[wf_a][w_off_a as usize..w_off_a as usize + w_len_a]);
+            w_expected.extend_from_slice(&file_data[wf_b][w_off_b as usize..w_off_b as usize + w_len_b]);
+            let mut s_expected = Vec::with_capacity(rows * 10);
+            s_expected.extend_from_slice(&file_data[sf][s_off_a as usize..s_off_a as usize + s_len_a]);
+            s_expected.extend_from_slice(&file_data[sf][s_off_b as usize..s_off_b as usize + s_len_b]);
+            expected_planes.push((w_expected, s_expected));
+            sources.push(TableSource {
+                planes: [
+                    PlaneSource {
+                        segments: vec![
+                            SourceSegment { path: file_paths[wf_a].clone(), offset: w_off_a, nbytes: w_len_a },
+                            SourceSegment { path: file_paths[wf_b].clone(), offset: w_off_b, nbytes: w_len_b },
+                        ],
+                        row_bytes: 256,
+                    },
+                    PlaneSource {
+                        segments: vec![
+                            SourceSegment { path: file_paths[sf].clone(), offset: s_off_a, nbytes: s_len_a },
+                            SourceSegment { path: file_paths[sf].clone(), offset: s_off_b, nbytes: s_len_b },
+                        ],
+                        row_bytes: 10,
+                    },
+                ],
+                heads: 16,
+                weights: format!("weights_{t}"),
+                scales: format!("scales_{t}"),
+                hashes: format!("hashes_{t}"),
+                event: format!("ready_{t}"),
+                request: Some(format!("requests_{t}")),
+            });
+        }
+        let owner = PreparedTables::load(129280, &sources).unwrap();
+        assert_eq!(owner.nbytes(), 3 * rows * 266);
+        let peer = PreparedTables::from_shared(129280, &sources, &owner.descriptors()).unwrap();
+        let required_seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        for fd in peer.descriptors() {
+            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            assert_eq!(seals & required_seals, required_seals);
+        }
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        drop(owner);
+        let ids = [0i64, (chunk_rows - 1) as i64, chunk_rows as i64, -1, (rows - 1) as i64];
+        for (t, (w_exp, s_exp)) in expected_planes.iter().enumerate() {
+            let mut reader = reader::Reader::resident(peer.data[t].clone(), Arc::default());
+            let mut actual = vec![0x5Au8; ids.len() * 266];
+            reader.gather(&peer.index.tables[t].planes, &ids, &mut actual).unwrap();
+            let mut expected = Vec::with_capacity(actual.len());
+            for (row_bytes, plane_exp) in [(256, w_exp), (10, s_exp)] {
+                for &id in &ids {
+                    if id < 0 {
+                        expected.extend(std::iter::repeat_n(0, row_bytes));
+                    } else {
+                        let start = id as usize * row_bytes;
+                        expected.extend_from_slice(&plane_exp[start..start + row_bytes]);
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "prepared table {t} mismatch");
+        }
+    }
+
+    #[test]
+    fn prepared_tables_load_rejects_truncated_segment_without_panicking() {
+        let dir = TempDirGuard::new("helios-prepared-truncated");
+        let full = dir.0.join("full.bin");
+        let short = dir.0.join("short.bin");
+        std::fs::write(&full, vec![7u8; 4096]).unwrap();
+        std::fs::write(&short, vec![9u8; 1024]).unwrap();
+        let sources: Vec<TableSource> = (0..3)
+            .map(|t| TableSource {
+                planes: [
+                    PlaneSource {
+                        segments: vec![SourceSegment {
+                            path: if t == 2 { short.clone() } else { full.clone() },
+                            offset: 0,
+                            nbytes: 2048,
+                        }],
+                        row_bytes: 256,
+                    },
+                    PlaneSource {
+                        segments: vec![SourceSegment {
+                            path: full.clone(),
+                            offset: 0,
+                            nbytes: 64,
+                        }],
+                        row_bytes: 8,
+                    },
+                ],
+                heads: 8,
+                weights: format!("w_{t}"),
+                scales: format!("s_{t}"),
+                hashes: format!("h_{t}"),
+                event: format!("e_{t}"),
+                request: None,
+            })
+            .collect();
+        let err = match PreparedTables::load(129280, &sources) {
+            Ok(_) => panic!("truncated segment must fail"),
+            Err(error) => error,
+        };
+        assert!(err.to_string().contains("ended before its declared size"));
     }
 }

@@ -12,7 +12,10 @@ use crate::Result;
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
     fs::File,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -29,7 +32,13 @@ const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 4 << 20;
-const LOAD_READERS: usize = 4;
+const MAX_LOAD_THREADS: usize = 16;
+#[cfg(unix)]
+const POPULATE_CHUNK: usize = 256 << 20;
+#[cfg(unix)]
+const MIN_POPULATE_CHUNK: usize = 16 << 20;
+#[cfg(unix)]
+const POPULATE_SLICE_ALIGN: usize = 2 << 20;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 16;
 const PREFETCH_DISTANCE: usize = 8;
@@ -143,7 +152,7 @@ impl ResidentMapping {
         }
     }
 
-    fn new(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
+    fn map_unpopulated(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
         let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
         // Linux kernels prior to 6.7 refuse `MAP_SHARED | PROT_READ` on a write-sealed
         // memfd through an `O_RDWR` descriptor because the VMA retains `VM_MAYWRITE`.
@@ -180,20 +189,42 @@ impl ResidentMapping {
             }
             format!("map resident embedding table: {error}")
         })?;
-        let mapping = Self { address, nbytes };
-        // The sealed read-only remap has its own page tables, even after loading
-        // populated the backing RAM. Prepare them before row delivery starts.
-        if !writable
-            && unsafe {
+        Ok(Self { address, nbytes })
+    }
+
+    fn populate_range(&self, offset: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        debug_assert!(offset <= self.nbytes && len <= self.nbytes - offset);
+        loop {
+            // SAFETY: `[self.address + offset, self.address + offset + len)` lies inside
+            // this active shared mapping and stays mapped while workers join.
+            let rc = unsafe {
                 libc::madvise(
-                    address as *mut libc::c_void,
-                    nbytes,
+                    (self.address + offset) as *mut libc::c_void,
+                    len,
                     libc::MADV_POPULATE_READ,
                 )
-            } != 0
-        {
+            };
+            if rc == 0 {
+                return Ok(());
+            }
             let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
             return Err(format!("populate resident embedding page tables: {error}").into());
+        }
+    }
+
+    #[cfg(test)]
+    fn new(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
+        let mapping = Self::map_unpopulated(file, nbytes, writable)?;
+        // The sealed read-only remap has its own page tables, even after loading
+        // populated the backing RAM. Prepare them before row delivery starts.
+        if !writable {
+            mapping.populate_range(0, nbytes)?;
         }
         Ok(mapping)
     }
@@ -228,170 +259,382 @@ fn seal_resident(file: &File) -> Result<()> {
     unreachable!()
 }
 
+fn max_load_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, MAX_LOAD_THREADS)
+}
+
+fn load_workers(work_items: usize) -> usize {
+    work_items.min(max_load_workers())
+}
+
+#[cfg(unix)]
+fn populate_chunk_bytes(total_bytes: usize, workers: usize) -> usize {
+    if workers <= 1 {
+        return POPULATE_CHUNK;
+    }
+    // Keep slice strides as 2 MiB multiples (divisible by 4 KiB, 16 KiB, and 64 KiB
+    // base pages) so every `madvise` offset stays page-aligned across 4 KiB and 64 KiB
+    // kernels while spreading page-table faults across workers.
+    (total_bytes / (workers * 4))
+        .next_multiple_of(POPULATE_SLICE_ALIGN)
+        .clamp(MIN_POPULATE_CHUNK, POPULATE_CHUNK)
+}
+
+fn run_bounded_work<T: Sync>(
+    items: &[T],
+    thread_prefix: &str,
+    work: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    let workers = load_workers(items.len());
+    if workers == 0 {
+        return Ok(());
+    }
+    if workers == 1 {
+        for item in items {
+            work(item)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let run_worker = || -> Result<()> {
+        while !failed.load(Ordering::Acquire) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= items.len() {
+                break;
+            }
+            if let Err(error) = work(&items[index]) {
+                failed.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        let run_ref = &run_worker;
+        for worker in 1..workers {
+            match std::thread::Builder::new()
+                .name(format!("{thread_prefix}-{worker}"))
+                .spawn_scoped(scope, move || run_ref())
+            {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    failed.store(true, Ordering::Release);
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("start {thread_prefix}: {error}").into());
+                }
+            }
+        }
+        let mut result = run_worker();
+        for handle in handles {
+            let next_result = handle
+                .join()
+                .unwrap_or_else(|_| Err(format!("{thread_prefix} panicked").into()));
+            if result.is_ok() {
+                result = next_result;
+            }
+        }
+        result
+    })
+}
+
+#[cfg(unix)]
+fn populate_read_mappings(residents: &[Resident]) -> Result<()> {
+    let total_bytes: usize = residents.iter().map(|resident| resident.storage.nbytes).sum();
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    let chunk = populate_chunk_bytes(total_bytes, max_load_workers());
+    let mut slices = Vec::new();
+    for (index, resident) in residents.iter().enumerate() {
+        let nbytes = resident.storage.nbytes;
+        // Step slice offsets by 2 MiB multiples from each page-aligned mapping base.
+        for offset in (0..nbytes).step_by(chunk) {
+            slices.push((index, offset, chunk.min(nbytes - offset)));
+        }
+    }
+    run_bounded_work(&slices, "flare-table-fault", |&(index, offset, len)| {
+        residents[index].storage.populate_range(offset, len)
+    })
+}
+
+struct StagedPlane {
+    #[cfg(unix)]
+    backing: File,
+    #[cfg(unix)]
+    storage: ResidentMapping,
+    #[cfg(windows)]
+    storage: Aligned,
+    plane: Plane,
+    skip: usize,
+    extent: usize,
+    required: usize,
+}
+
+impl StagedPlane {
+    fn address(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.storage.address
+        }
+        #[cfg(windows)]
+        {
+            self.storage.0
+        }
+    }
+}
+
+struct LoadChunk<'a> {
+    file: &'a File,
+    source: u64,
+    address: usize,
+    nbytes: usize,
+    required: usize,
+    direct: bool,
+}
+
+fn fill_chunks(chunks: &[LoadChunk<'_>]) -> Result<()> {
+    run_bounded_work(chunks, "flare-table-loader", |chunk| {
+        let mut copied = 0usize;
+        while copied < chunk.required {
+            // SAFETY: Every chunk writes a disjoint writable byte range inside its
+            // staged allocation, and `run_bounded_work` joins all threads before unmapping.
+            let count = unsafe {
+                crate::os::read_at_raw(
+                    chunk.file,
+                    (chunk.address + copied) as *mut u8,
+                    chunk.nbytes - copied,
+                    chunk.source + copied as u64,
+                )
+            }
+            .map_err(|error| {
+                if chunk.direct {
+                    format!("resident Engram read at {}: {error}", chunk.source + copied as u64)
+                } else {
+                    format!("read embedding source segment: {error}")
+                }
+            })?;
+            copied += count;
+            // Never issue an unaligned continuation read on an O_DIRECT file.
+            if count == 0 || (chunk.direct && copied < chunk.required && count % BLOCK != 0) {
+                return Err(if chunk.direct {
+                    format!(
+                        "resident Engram read at {} returned {copied}, requires {} bytes",
+                        chunk.source, chunk.required
+                    )
+                    .into()
+                } else {
+                    "embedding source segment ended before its declared size".into()
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
 impl Resident {
+    #[cfg(test)]
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
-        Self::initialize(plane, |address, extent, required| {
-            let skip = (plane.offset % BLOCK as u64) as usize;
-            let offset = plane.offset - skip as u64;
-            std::thread::scope(|scope| -> Result<()> {
-                let mut workers = Vec::new();
-                for reader in 0..LOAD_READERS.min(extent.div_ceil(LOAD_CHUNK)) {
-                    workers.push(
-                        std::thread::Builder::new()
-                            .name(format!("flare-table-loader-{reader}"))
-                            .spawn_scoped(scope, move || -> Result<()> {
-                                for begin in (reader * LOAD_CHUNK..extent)
-                                    .step_by(LOAD_READERS * LOAD_CHUNK)
-                                {
-                                    let nbytes = LOAD_CHUNK.min(extent - begin);
-                                    let source = offset
-                                        .checked_add(begin as u64)
-                                        .ok_or("resident Engram file offset exceeds range")?;
-                                    // SAFETY: Each reader initializes a disjoint aligned allocation range.
-                                    let count = unsafe { crate::os::read_at_raw(file, (address + begin) as *mut u8, nbytes, source) }
-                                        .map_err(|e| format!("resident Engram read at {source}: {e}"))?;
-                                    let needed = nbytes.min(required - begin);
-                                    if count < needed {
-                                        return Err(format!(
-                                            "resident Engram read at {source} returned {count}, requires {needed} bytes"
-                                        ).into());
-                                    }
-                                }
-                                Ok(())
-                            })
-                            .map_err(|e| format!("start resident Engram loader: {e}"))?,
-                    );
+        Ok(Self::load_many(&[(file, plane)])?.into_iter().next().unwrap())
+    }
+
+    pub(super) fn load_many(requests: &[(&File, Plane)]) -> Result<Vec<Self>> {
+        let planes: Vec<Plane> = requests.iter().map(|&(_, plane)| plane).collect();
+        Self::initialize_many(&planes, |staged| {
+            let mut chunks = Vec::new();
+            for (stage, &(file, plane)) in staged.iter().zip(requests) {
+                let offset = plane.offset - stage.skip as u64;
+                for begin in (0..stage.extent).step_by(LOAD_CHUNK) {
+                    let nbytes = LOAD_CHUNK.min(stage.extent - begin);
+                    let source = offset
+                        .checked_add(begin as u64)
+                        .ok_or("resident Engram file offset exceeds range")?;
+                    chunks.push(LoadChunk {
+                        file,
+                        source,
+                        address: stage.address() + begin,
+                        nbytes,
+                        required: nbytes.min(stage.required.saturating_sub(begin)),
+                        direct: true,
+                    });
                 }
-                for worker in workers {
-                    worker
-                        .join()
-                        .map_err(|_| "resident Engram loader panicked")??;
-                }
-                Ok(())
-            })
+            }
+            fill_chunks(&chunks)
         })
     }
 
     #[cfg(unix)]
-    pub(super) fn load_segments(plane: Plane, segments: &[(File, u64, usize)]) -> Result<Self> {
-        if plane.offset != 0 {
-            return Err("assembled embedding planes must start at offset zero".into());
-        }
-        Self::initialize(plane, |address, _, _| {
+    pub(super) fn load_segments_many(
+        requests: &[(Plane, Vec<(&File, u64, usize)>)],
+    ) -> Result<Vec<Self>> {
+        let mut planes = Vec::with_capacity(requests.len());
+        for (plane, segments) in requests {
+            if plane.offset != 0 {
+                return Err("assembled embedding planes must start at offset zero".into());
+            }
             let mut destination = 0usize;
-            for (file, offset, nbytes) in segments {
-                let end = destination
-                    .checked_add(*nbytes)
-                    .filter(|end| *end <= plane.nbytes)
+            for &(_, offset, nbytes) in segments {
+                destination = destination
+                    .checked_add(nbytes)
+                    .filter(|&end| end <= plane.nbytes)
                     .ok_or("embedding source segments exceed their plane")?;
-                let mut copied = 0;
-                while copied < *nbytes {
-                    let count = (*nbytes - copied).min(LOAD_CHUNK);
-                    // SAFETY: Source segments initialize consecutive, disjoint ranges
-                    // inside the resident allocation before it becomes immutable.
-                    let read = unsafe {
-                        crate::os::read_at_raw(
-                            file,
-                            (address + destination + copied) as *mut u8,
-                            count,
-                            offset + copied as u64,
-                        )
-                    }
-                    .map_err(|error| format!("read embedding source segment: {error}"))?;
-                    if read == 0 {
-                        return Err(
-                            "embedding source segment ended before its declared size".into()
-                        );
-                    }
-                    copied += read;
-                }
-                destination = end;
+                offset
+                    .checked_add(nbytes as u64)
+                    .ok_or("resident Engram file offset exceeds range")?;
             }
             if destination != plane.nbytes {
                 return Err("embedding source segments do not fill their plane".into());
             }
-            Ok(())
+            planes.push(*plane);
+        }
+        Self::initialize_many(&planes, |staged| {
+            let mut chunks = Vec::new();
+            for (stage, (_, segments)) in staged.iter().zip(requests) {
+                let mut destination = 0usize;
+                for &(file, offset, nbytes) in segments {
+                    let mut copied = 0usize;
+                    while copied < nbytes {
+                        let count = (nbytes - copied).min(LOAD_CHUNK);
+                        chunks.push(LoadChunk {
+                            file,
+                            source: offset + copied as u64,
+                            address: stage.address() + destination + copied,
+                            nbytes: count,
+                            required: count,
+                            direct: false,
+                        });
+                        copied += count;
+                    }
+                    destination += nbytes;
+                }
+            }
+            fill_chunks(&chunks)
         })
     }
 
-    fn initialize(
-        plane: Plane,
-        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
-    ) -> Result<Self> {
-        let skip = (plane.offset % BLOCK as u64) as usize;
-        let required = skip
-            .checked_add(plane.nbytes)
-            .ok_or("resident Engram plane exceeds host range")?;
-        let extent = plane.resident_bytes()?;
-        #[cfg(unix)]
-        let backing = {
-            let descriptor = unsafe {
-                libc::memfd_create(
-                    c"flare-embedding-table".as_ptr(),
-                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-                )
+    fn initialize_many(
+        planes: &[Plane],
+        fill: impl FnOnce(&[StagedPlane]) -> Result<()>,
+    ) -> Result<Vec<Self>> {
+        if planes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut staged = Vec::with_capacity(planes.len());
+        for &plane in planes {
+            let skip = (plane.offset % BLOCK as u64) as usize;
+            let required = skip
+                .checked_add(plane.nbytes)
+                .ok_or("resident Engram plane exceeds host range")?;
+            let extent = plane.resident_bytes()?;
+            #[cfg(unix)]
+            let backing = {
+                // SAFETY: Static NUL-terminated name and valid memfd sealing flags.
+                let descriptor = unsafe {
+                    libc::memfd_create(
+                        c"flare-embedding-table".as_ptr(),
+                        libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                    )
+                };
+                if descriptor < 0 {
+                    return Err(format!(
+                        "create resident embedding table: {}",
+                        std::io::Error::last_os_error()
+                    )
+                    .into());
+                }
+                // SAFETY: The descriptor is newly created and owned exclusively until published.
+                let backing = unsafe { File::from_raw_fd(descriptor) };
+                backing
+                    .set_len(extent as u64)
+                    .map_err(|e| format!("size resident embedding table: {e}"))?;
+                backing
             };
-            if descriptor < 0 {
-                return Err(format!(
-                    "create resident embedding table: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into());
-            }
-            // The descriptor is newly created and owned exclusively until published.
-            let backing = unsafe { File::from_raw_fd(descriptor) };
-            backing
-                .set_len(extent as u64)
-                .map_err(|e| format!("size resident embedding table: {e}"))?;
-            backing
-        };
-        #[cfg(unix)]
-        let storage = ResidentMapping::new(&backing, extent, true)?;
-        #[cfg(unix)]
-        let address = storage.address;
-        #[cfg(windows)]
-        let storage = Aligned::new(extent)?;
-        #[cfg(windows)]
-        let address = storage.0;
-        fill(address, extent, required)?;
-        #[cfg(unix)]
-        {
-            drop(storage);
-            seal_resident(&backing)?;
-            Self::from_shared(backing, plane)
-        }
-        #[cfg(windows)]
-        {
-            Ok(Self {
+            #[cfg(unix)]
+            let storage = ResidentMapping::map_unpopulated(&backing, extent, true)?;
+            #[cfg(windows)]
+            let storage = Aligned::new(extent)?;
+            staged.push(StagedPlane {
+                #[cfg(unix)]
+                backing,
                 storage,
+                plane,
                 skip,
-                nbytes: plane.nbytes,
-            })
+                extent,
+                required,
+            });
         }
+        fill(&staged)?;
+        #[cfg(unix)]
+        {
+            // Drop every writable mapping and seal every descriptor before creating
+            // read-only views so page-table population holds only shared read locks
+            // on `mmap_lock` with zero concurrent writers or duplicate backing pages.
+            let mut sealed = Vec::with_capacity(staged.len());
+            for item in staged {
+                drop(item.storage);
+                seal_resident(&item.backing)?;
+                sealed.push((item.backing, item.plane));
+            }
+            Self::from_shared_many(sealed)
+        }
+        #[cfg(windows)]
+        {
+            Ok(staged
+                .into_iter()
+                .map(|item| Self {
+                    storage: item.storage,
+                    skip: item.skip,
+                    nbytes: item.plane.nbytes,
+                })
+                .collect())
+        }
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn from_shared(file: File, plane: Plane) -> Result<Self> {
+        Ok(Self::from_shared_many(vec![(file, plane)])?
+            .into_iter()
+            .next()
+            .unwrap())
     }
 
     #[cfg(unix)]
-    pub(super) fn from_shared(file: File, plane: Plane) -> Result<Self> {
-        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || seals & RESIDENT_SEALS != RESIDENT_SEALS {
-            return Err("resident embedding table must have immutable size and contents".into());
+    pub(super) fn from_shared_many(planes: Vec<(File, Plane)>) -> Result<Vec<Self>> {
+        let mut residents = Vec::with_capacity(planes.len());
+        for (file, plane) in planes {
+            // SAFETY: `file` owns an open descriptor and `F_GET_SEALS` takes no pointer.
+            let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+            if seals < 0 || seals & RESIDENT_SEALS != RESIDENT_SEALS {
+                return Err(
+                    "resident embedding table must have immutable size and contents".into(),
+                );
+            }
+            let skip = (plane.offset % BLOCK as u64) as usize;
+            let extent = plane.resident_bytes()?;
+            if file
+                .metadata()
+                .map_err(|e| format!("inspect resident embedding table: {e}"))?
+                .len()
+                != extent as u64
+            {
+                return Err("shared resident embedding table extent differs from its plane".into());
+            }
+            let storage = ResidentMapping::map_unpopulated(&file, extent, false)?;
+            residents.push(Self {
+                storage,
+                file,
+                skip,
+                nbytes: plane.nbytes,
+            });
         }
-        let skip = (plane.offset % BLOCK as u64) as usize;
-        let extent = plane.resident_bytes()?;
-        if file
-            .metadata()
-            .map_err(|e| format!("inspect resident embedding table: {e}"))?
-            .len()
-            != extent as u64
-        {
-            return Err("shared resident embedding table extent differs from its plane".into());
-        }
-        Ok(Self {
-            storage: ResidentMapping::new(&file, extent, false)?,
-            file,
-            skip,
-            nbytes: plane.nbytes,
-        })
+        populate_read_mappings(&residents)?;
+        Ok(residents)
     }
 
     #[cfg(unix)]
@@ -1281,6 +1524,93 @@ impl Reader {
             false,
         )
     }
+    pub fn from_files_many(
+        files: &[Arc<File>],
+        tables: &[([Plane; 2], usize, usize)],
+        resident: bool,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+    ) -> Result<Vec<Self>> {
+        if resident && tables.iter().any(|&(_, cache_bytes, _)| cache_bytes != 0) {
+            return Err("embedding row cache requires disk table storage".into());
+        }
+        if tables
+            .iter()
+            .flat_map(|(planes, _, _)| planes.iter())
+            .any(|plane| plane.file >= files.len())
+        {
+            return Err("embedding plane references an unknown file".into());
+        }
+        if resident {
+            let requests: Vec<(&File, Plane)> = tables
+                .iter()
+                .flat_map(|(planes, _, _)| {
+                    planes
+                        .iter()
+                        .map(|&plane| (files[plane.file].as_ref(), plane))
+                })
+                .collect();
+            let mut loaded = Resident::load_many(&requests)?.into_iter();
+            return Ok(tables
+                .iter()
+                .map(|_| Self {
+                    data: Data::Ram([
+                        Arc::new(loaded.next().unwrap()),
+                        Arc::new(loaded.next().unwrap()),
+                    ]),
+                    stats: stats.clone(),
+                })
+                .collect());
+        }
+        if !matches!(workers, 1 | 2 | 4 | 8) {
+            return Err("embedding table workers must be 1, 2, 4, or 8".into());
+        }
+        // Load resident scale planes before allocating io_uring staging so scale
+        // read failures never hold pinned memlock budgets across the batch.
+        let mut scales = if resident_scales && !tables.is_empty() {
+            let requests: Vec<_> = tables
+                .iter()
+                .map(|(planes, _, _)| (files[planes[1].file].as_ref(), planes[1]))
+                .collect();
+            Some(Resident::load_many(&requests)?.into_iter())
+        } else {
+            None
+        };
+        let mut scale_bytes = 0u64;
+        let mut readers = Vec::with_capacity(tables.len());
+        for (planes, cache_bytes, max_rows) in tables {
+            let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
+            if let Some(scale) = scales.as_mut().and_then(Iterator::next) {
+                scale_bytes = scale_bytes
+                    .checked_add(planes[1].resident_bytes()? as u64)
+                    .ok_or("resident embedding allocation exceeds host range")?;
+                disk.resident_scales = Some(scale);
+            }
+            let data = if *cache_bytes != 0 {
+                Data::Cached(Box::new(CachedReader::new(
+                    disk,
+                    planes,
+                    *cache_bytes,
+                    *max_rows,
+                )?))
+            } else {
+                Data::Disk(disk)
+            };
+            readers.push(Self {
+                data,
+                stats: stats.clone(),
+            });
+        }
+        if scale_bytes != 0 {
+            stats
+                .resident_scale_bytes
+                .fetch_add(scale_bytes, Ordering::Relaxed);
+        }
+        Ok(readers)
+    }
+
+    #[cfg(test)]
     pub fn from_files(
         files: &[Arc<File>],
         planes: &[Plane; 2],
@@ -1291,35 +1621,17 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
-        if resident && cache_bytes != 0 {
-            return Err("embedding row cache requires disk table storage".into());
-        }
-        if planes.iter().any(|plane| plane.file >= files.len()) {
-            return Err("embedding plane references an unknown file".into());
-        }
-        let data = if resident {
-            Data::Ram([
-                Arc::new(Resident::load(&files[planes[0].file], planes[0])?),
-                Arc::new(Resident::load(&files[planes[1].file], planes[1])?),
-            ])
-        } else {
-            let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
-            if resident_scales {
-                disk.resident_scales = Some(Resident::load(&files[planes[1].file], planes[1])?);
-                stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
-            }
-            if cache_bytes != 0 {
-                Data::Cached(Box::new(CachedReader::new(
-                    disk,
-                    planes,
-                    cache_bytes,
-                    max_rows,
-                )?))
-            } else {
-                Data::Disk(disk)
-            }
-        };
-        Ok(Self { data, stats })
+        Ok(Self::from_files_many(
+            files,
+            &[(*planes, cache_bytes, max_rows)],
+            resident,
+            stats,
+            workers,
+            resident_scales,
+        )?
+        .into_iter()
+        .next()
+        .unwrap())
     }
     #[cfg(unix)]
     pub(super) fn resident(data: [Arc<Resident>; 2], stats: Arc<Stats>) -> Self {
@@ -2447,5 +2759,593 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EACCES)
         );
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn batch_ram_load_handles_unaligned_multichunk_tables_seals_and_gathers_exact_bytes() {
+        let dir = TempDirGuard::new("helios-engram-batch-ram");
+        let rows = LOAD_CHUNK * 3 / 128 + 19;
+        let offsets = [123u64, 4093, 8195, 37];
+        let scale_offsets = [517u64, 4111, 2001, 7999];
+        let mut file_bytes = [Vec::new(), Vec::new(), Vec::new()];
+        let mut tables = Vec::new();
+        for t in 0..4 {
+            let wf = t % 2;
+            let sf = (t + 1) % 3;
+            let w_off = file_bytes[wf].len() as u64 + offsets[t];
+            let w_len = rows * 128;
+            file_bytes[wf].resize(w_off as usize + w_len, 0);
+            for i in 0..w_len {
+                file_bytes[wf][w_off as usize + i] = ((i * 17 + t * 53 + i / 251) & 0xff) as u8;
+            }
+            let s_off = file_bytes[sf].len() as u64 + scale_offsets[t];
+            let s_len = rows * 8;
+            file_bytes[sf].resize(s_off as usize + s_len, 0);
+            for i in 0..s_len {
+                file_bytes[sf][s_off as usize + i] = ((i * 29 + t * 71 + i / 131) & 0xff) as u8;
+            }
+            tables.push((
+                [
+                    Plane { file: wf, offset: w_off, nbytes: w_len, row_bytes: 128 },
+                    Plane { file: sf, offset: s_off, nbytes: s_len, row_bytes: 8 },
+                ],
+                0usize,
+                0usize,
+            ));
+        }
+        let files: Vec<Arc<File>> = file_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let path = dir.0.join(format!("shard-{i}.bin"));
+                std::fs::write(&path, bytes).unwrap();
+                Arc::new(open_file(&path).unwrap())
+            })
+            .collect();
+        let mut readers =
+            Reader::from_files_many(&files, &tables, true, Arc::default(), 1, false).unwrap();
+        let ids: Vec<i64> = (0..PARALLEL_GATHER_MIN_ROWS + 97)
+            .map(|i| if i % 17 == 0 { -1 } else { ((i * 193 + 7) % rows) as i64 })
+            .collect();
+        let mut expected = vec![0u8; ids.len() * 136];
+        let mut actual = vec![0xA5u8; ids.len() * 136];
+        #[cfg(unix)]
+        let fault_ids: Vec<i64> = (0..256).map(|i| ((i * 383 + 17) % rows) as i64).collect();
+        #[cfg(unix)]
+        let mut fault_expected = vec![0u8; fault_ids.len() * 136];
+        #[cfg(unix)]
+        let mut fault_actual = vec![0xA5u8; fault_ids.len() * 136];
+        for (table_index, (reader, (planes, _, _))) in readers.iter_mut().zip(&tables).enumerate() {
+            #[cfg(unix)]
+            if let Data::Ram(pair) = &reader.data {
+                for resident in pair {
+                    let seals = unsafe { libc::fcntl(resident.descriptor(), libc::F_GET_SEALS) };
+                    assert_eq!(seals & RESIDENT_SEALS, RESIDENT_SEALS);
+                    let byte = 0u8;
+                    assert_eq!(
+                        unsafe {
+                            libc::pwrite(resident.descriptor(), (&byte as *const u8).cast(), 1, 0)
+                        },
+                        -1
+                    );
+                }
+            }
+            #[cfg(unix)]
+            {
+                let mut f_base = 0usize;
+                for plane in planes {
+                    for (row, &id) in fault_ids.iter().enumerate() {
+                        let start = plane.offset as usize + id as usize * plane.row_bytes;
+                        fault_expected
+                            [f_base + row * plane.row_bytes..f_base + (row + 1) * plane.row_bytes]
+                            .copy_from_slice(&file_bytes[plane.file][start..start + plane.row_bytes]);
+                    }
+                    f_base += fault_ids.len() * plane.row_bytes;
+                }
+                // Prime single-thread gather code and fault `fault_actual` pages before measuring.
+                reader.gather(planes, &[0], &mut fault_actual[..136]).unwrap();
+                fault_actual.fill(0xA5);
+                let mut before = unsafe { std::mem::zeroed::<libc::rusage>() };
+                let mut after = unsafe { std::mem::zeroed::<libc::rusage>() };
+                assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut before) }, 0);
+                reader.gather(planes, &fault_ids, &mut fault_actual).unwrap();
+                assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut after) }, 0);
+                assert_eq!(
+                    after.ru_minflt, before.ru_minflt,
+                    "table {table_index} gather faulted resident pages"
+                );
+                assert_eq!(after.ru_majflt, before.ru_majflt);
+                assert_eq!(
+                    fault_actual, fault_expected,
+                    "table {table_index} single-thread gather mismatch"
+                );
+            }
+            expected.fill(0);
+            let mut base = 0usize;
+            for plane in planes {
+                for (row, &id) in ids.iter().enumerate() {
+                    if id >= 0 {
+                        let start = plane.offset as usize + id as usize * plane.row_bytes;
+                        expected[base + row * plane.row_bytes..base + (row + 1) * plane.row_bytes]
+                            .copy_from_slice(&file_bytes[plane.file][start..start + plane.row_bytes]);
+                    }
+                }
+                base += ids.len() * plane.row_bytes;
+            }
+            reader.gather(planes, &ids, &mut actual).unwrap();
+            assert_eq!(actual, expected, "table {table_index} mismatch");
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(populate_chunk_bytes(200usize << 30, 16), POPULATE_CHUNK);
+            assert_eq!(populate_chunk_bytes(4usize << 30, 16), 64 << 20);
+            assert_eq!(populate_chunk_bytes(4096, 16), MIN_POPULATE_CHUNK);
+            assert_eq!(populate_chunk_bytes(1usize << 30, 1), POPULATE_CHUNK);
+            for total in [4096usize, 256 << 20, 4usize << 30, 200usize << 30] {
+                let c = populate_chunk_bytes(total, 16);
+                assert_eq!(c % POPULATE_SLICE_ALIGN, 0);
+                assert_eq!(c % 65536, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_disk_resident_scales_accounts_exact_bytes_and_gathers_after_scale_truncation() {
+        let dir = TempDirGuard::new("helios-engram-batch-scales");
+        let rows = LOAD_CHUNK / 8 + 31;
+        let mut weights_bytes = Vec::new();
+        let mut scales_bytes = Vec::new();
+        let mut tables = Vec::new();
+        let mut expected_scale_bytes = 0u64;
+        for t in 0..2 {
+            let w_off = weights_bytes.len() as u64 + 4093;
+            let w_len = rows * 32;
+            weights_bytes.resize(w_off as usize + w_len, 0);
+            for i in 0..w_len {
+                weights_bytes[w_off as usize + i] = ((i * 11 + t * 37) & 0xff) as u8;
+            }
+            let s_off = scales_bytes.len() as u64 + 137 + t as u64 * 17;
+            let s_len = rows * 8;
+            scales_bytes.resize(s_off as usize + s_len, 0);
+            for i in 0..s_len {
+                scales_bytes[s_off as usize + i] = ((i * 23 + t * 59) & 0xff) as u8;
+            }
+            let scale_plane = Plane { file: 1, offset: s_off, nbytes: s_len, row_bytes: 8 };
+            expected_scale_bytes += scale_plane.resident_bytes().unwrap() as u64;
+            let cache_bytes = if t % 2 == 0 { 0 } else { 65536 };
+            tables.push((
+                [
+                    Plane { file: 0, offset: w_off, nbytes: w_len, row_bytes: 32 },
+                    scale_plane,
+                ],
+                cache_bytes,
+                16usize,
+            ));
+        }
+        let w_path = dir.0.join("weights.bin");
+        let s_path = dir.0.join("scales.bin");
+        std::fs::write(&w_path, &weights_bytes).unwrap();
+        std::fs::write(&s_path, &scales_bytes).unwrap();
+        let files = [
+            Arc::new(open_file(&w_path).unwrap()),
+            Arc::new(open_file(&s_path).unwrap()),
+        ];
+        let stats = Arc::new(Stats::default());
+        let mut readers =
+            Reader::from_files_many(&files, &tables, false, stats.clone(), 2, true).unwrap();
+        assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), expected_scale_bytes);
+        // Truncate the scale file on disk to prove every table gathers scales from sealed RAM.
+        OpenOptions::new().write(true).open(&s_path).unwrap().set_len(0).unwrap();
+        let ids = [0i64, (rows - 1) as i64, -1, 17, (rows / 2) as i64, 17];
+        for (reader, (planes, _, _)) in readers.iter_mut().zip(&tables) {
+            let mut expected = Vec::with_capacity(ids.len() * 40);
+            for (plane, src) in planes.iter().zip([&weights_bytes, &scales_bytes]) {
+                for &id in &ids {
+                    if id < 0 {
+                        expected.extend(std::iter::repeat_n(0, plane.row_bytes));
+                    } else {
+                        let start = plane.offset as usize + id as usize * plane.row_bytes;
+                        expected.extend_from_slice(&src[start..start + plane.row_bytes]);
+                    }
+                }
+            }
+            for _ in 0..2 {
+                let mut actual = vec![0x5Au8; expected.len()];
+                reader.gather(planes, &ids, &mut actual).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_ram_load_propagates_truncation_without_leaking_or_polluting_stats() {
+        let dir = TempDirGuard::new("helios-engram-batch-err");
+        let rows = LOAD_CHUNK * 2 / 64 + 7;
+        let full_len = 123 + rows * 64;
+        let full_bytes: Vec<u8> = (0..full_len).map(|i| ((i * 19 + i / 97) & 0xff) as u8).collect();
+        let scale_len = 77 + rows * 8;
+        let scale_bytes: Vec<u8> = (0..scale_len).map(|i| ((i * 31 + 3) & 0xff) as u8).collect();
+        let paths: Vec<_> = (0..4)
+            .map(|i| {
+                let p = dir.0.join(format!("plane-{i}.bin"));
+                std::fs::write(&p, &full_bytes).unwrap();
+                p
+            })
+            .collect();
+        let scale_path = dir.0.join("scales.bin");
+        std::fs::write(&scale_path, &scale_bytes).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&paths[2])
+            .unwrap()
+            .set_len((123 + LOAD_CHUNK + 17) as u64)
+            .unwrap();
+        let mut files: Vec<Arc<File>> = paths.iter().map(|p| Arc::new(open_file(p).unwrap())).collect();
+        files.push(Arc::new(open_file(&scale_path).unwrap()));
+        let tables: Vec<_> = (0..4)
+            .map(|i| {
+                (
+                    [
+                        Plane { file: i, offset: 123, nbytes: rows * 64, row_bytes: 64 },
+                        Plane { file: 4, offset: 77, nbytes: rows * 8, row_bytes: 8 },
+                    ],
+                    0usize,
+                    0usize,
+                )
+            })
+            .collect();
+        let err = match Reader::from_files_many(&files, &tables, true, Arc::default(), 1, false) {
+            Ok(_) => panic!("truncated batch plane must fail"),
+            Err(error) => error,
+        };
+        assert!(err.to_string().contains("requires"));
+
+        // Verify resident_scales failure leaves stats.resident_scale_bytes at 0.
+        OpenOptions::new().write(true).open(&scale_path).unwrap().set_len(4096).unwrap();
+        let stats = Arc::new(Stats::default());
+        let scale_err = match Reader::from_files_many(&files, &tables, false, stats.clone(), 2, true) {
+            Ok(_) => panic!("truncated batch scale plane must fail"),
+            Err(error) => error,
+        };
+        assert!(scale_err.to_string().contains("requires"));
+        assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), 0);
+
+        // Restoring the truncated files allows subsequent batch loading to succeed.
+        std::fs::write(&paths[2], &full_bytes).unwrap();
+        std::fs::write(&scale_path, &scale_bytes).unwrap();
+        let readers = Reader::from_files_many(&files, &tables, true, Arc::default(), 1, false).unwrap();
+        assert_eq!(readers.len(), 4);
+    }
+
+    #[cfg(unix)]
+    fn baseline_load_serial_plane(file: &File, plane: Plane) -> Result<Resident> {
+        let skip = (plane.offset % BLOCK as u64) as usize;
+        let required = skip
+            .checked_add(plane.nbytes)
+            .ok_or("resident Engram plane exceeds host range")?;
+        let extent = plane.resident_bytes()?;
+        let descriptor = unsafe {
+            libc::memfd_create(
+                c"flare-embedding-table-baseline".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if descriptor < 0 {
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()).into());
+        }
+        let backing = unsafe { File::from_raw_fd(descriptor) };
+        backing.set_len(extent as u64).map_err(|e| format!("set_len: {e}"))?;
+        let storage = ResidentMapping::map_unpopulated(&backing, extent, true)?;
+        let address = storage.address;
+        let offset = plane.offset - skip as u64;
+        const BASELINE_LOAD_READERS: usize = 4;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::new();
+            for reader in 0..BASELINE_LOAD_READERS.min(extent.div_ceil(LOAD_CHUNK)) {
+                workers.push(
+                    std::thread::Builder::new()
+                        .name(format!("baseline-loader-{reader}"))
+                        .spawn_scoped(scope, move || -> Result<()> {
+                            for begin in (reader * LOAD_CHUNK..extent)
+                                .step_by(BASELINE_LOAD_READERS * LOAD_CHUNK)
+                            {
+                                let nbytes = LOAD_CHUNK.min(extent - begin);
+                                let source = offset + begin as u64;
+                                let count = unsafe {
+                                    crate::os::read_at_raw(
+                                        file,
+                                        (address + begin) as *mut u8,
+                                        nbytes,
+                                        source,
+                                    )
+                                }
+                                .map_err(|e| format!("read: {e}"))?;
+                                let needed = nbytes.min(required - begin);
+                                if count < needed {
+                                    return Err("short read".into());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| format!("spawn: {e}"))?,
+                );
+            }
+            for worker in workers {
+                worker.join().map_err(|_| "panic")??;
+            }
+            Ok(())
+        })?;
+        drop(storage);
+        seal_resident(&backing)?;
+        Ok(Resident {
+            storage: ResidentMapping::new(&backing, extent, false)?,
+            file: backing,
+            skip,
+            nbytes: plane.nbytes,
+        })
+    }
+
+    #[cfg(unix)]
+    fn baseline_load_segments_serial(plane: Plane, segments: &[(&File, u64, usize)]) -> Result<Resident> {
+        let extent = plane.resident_bytes()?;
+        let descriptor = unsafe {
+            libc::memfd_create(
+                c"flare-embedding-seg-baseline".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if descriptor < 0 {
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()).into());
+        }
+        let backing = unsafe { File::from_raw_fd(descriptor) };
+        backing.set_len(extent as u64).map_err(|e| format!("set_len: {e}"))?;
+        let storage = ResidentMapping::map_unpopulated(&backing, extent, true)?;
+        let address = storage.address;
+        let mut destination = 0usize;
+        for &(file, offset, nbytes) in segments {
+            let mut copied = 0usize;
+            while copied < nbytes {
+                let count = (nbytes - copied).min(LOAD_CHUNK);
+                let read = unsafe {
+                    crate::os::read_at_raw(
+                        file,
+                        (address + destination + copied) as *mut u8,
+                        count,
+                        offset + copied as u64,
+                    )
+                }
+                .map_err(|e| format!("read: {e}"))?;
+                if read == 0 {
+                    return Err("unexpected EOF".into());
+                }
+                copied += read;
+            }
+            destination += nbytes;
+        }
+        drop(storage);
+        seal_resident(&backing)?;
+        Ok(Resident {
+            storage: ResidentMapping::new(&backing, extent, false)?,
+            file: backing,
+            skip: 0,
+            nbytes: plane.nbytes,
+        })
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "component Engram RAM load benchmark"]
+    fn benchmark_resident_engram_batch_load() {
+        use std::io::Write;
+        fn summarize(label: &str, total_bytes: usize, base: &[f64], treat: &[f64]) {
+            let mut b_sorted = base.to_vec();
+            let mut t_sorted = treat.to_vec();
+            b_sorted.sort_by(f64::total_cmp);
+            t_sorted.sort_by(f64::total_cmp);
+            let b_med = b_sorted[b_sorted.len() / 2];
+            let t_med = t_sorted[t_sorted.len() / 2];
+            let gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            println!(
+                "{label}: size={gib:.3} GiB | baseline med={b_med:.2} ms [{:.2}..{:.2}] ({:.2} GiB/s) | treatment med={t_med:.2} ms [{:.2}..{:.2}] ({:.2} GiB/s) | speedup={:.2}x",
+                b_sorted[0],
+                b_sorted[b_sorted.len() - 1],
+                gib / (b_med / 1000.0),
+                t_sorted[0],
+                t_sorted[t_sorted.len() - 1],
+                gib / (t_med / 1000.0),
+                b_med / t_med,
+            );
+        }
+
+        let dir = TempDirGuard::new("helios-engram-bench");
+        let workers = max_load_workers();
+        println!("benchmark_resident_engram_batch_load: bounded_workers={workers}");
+
+        // Arm 1: 8 tables x (512 MiB weights + 16 MiB scales) = 4.125 GiB across 4 O_DIRECT files.
+        let num_tables = 8usize;
+        let w_bytes = 512usize << 20;
+        let s_bytes = 16usize << 20;
+        let w_row = 256usize;
+        let s_row = 8usize;
+        let mut pattern = vec![0u8; LOAD_CHUNK];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = ((i * 17 + i / 257) & 0xff) as u8;
+        }
+        let per_file = 2 * (w_bytes + s_bytes);
+        let mut direct_files = Vec::new();
+        for f in 0..4 {
+            let path = dir.0.join(format!("direct-{f}.bin"));
+            let mut out = File::create(&path).unwrap();
+            let mut rem = per_file;
+            while rem > 0 {
+                let n = rem.min(pattern.len());
+                out.write_all(&pattern[..n]).unwrap();
+                rem -= n;
+            }
+            out.sync_all().unwrap();
+            drop(out);
+            direct_files.push(open_file(&path).unwrap());
+        }
+        let mut direct_requests = Vec::with_capacity(num_tables * 2);
+        for t in 0..num_tables {
+            let f = t / 2;
+            let base = (t % 2) * (w_bytes + s_bytes);
+            direct_requests.push((
+                &direct_files[f],
+                Plane { file: f, offset: base as u64, nbytes: w_bytes, row_bytes: w_row },
+            ));
+            direct_requests.push((
+                &direct_files[f],
+                Plane {
+                    file: f,
+                    offset: (base + w_bytes) as u64,
+                    nbytes: s_bytes,
+                    row_bytes: s_row,
+                },
+            ));
+        }
+        let arm1_bytes = num_tables * (w_bytes + s_bytes);
+        let mut arm1_base = Vec::new();
+        let mut arm1_treat = Vec::new();
+        for trial in 0..=5 {
+            let t0 = Instant::now();
+            let base_res: Vec<Resident> = direct_requests
+                .iter()
+                .map(|&(file, plane)| baseline_load_serial_plane(file, plane).unwrap())
+                .collect();
+            let b_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(base_res[0].bytes()[..4096], pattern[..4096]);
+            drop(base_res);
+
+            let t1 = Instant::now();
+            let treat_res = Resident::load_many(&direct_requests).unwrap();
+            let t_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(treat_res[0].bytes()[..4096], pattern[..4096]);
+            drop(treat_res);
+
+            if trial > 0 {
+                arm1_base.push(b_ms);
+                arm1_treat.push(t_ms);
+            }
+        }
+        summarize("Arm1 O_DIRECT 8-table 16-plane load+populate", arm1_bytes, &arm1_base, &arm1_treat);
+        drop(direct_requests);
+        drop(direct_files);
+
+        // Arm 2: Single 4 GiB sealed memfd read-only mmap + MADV_POPULATE_READ.
+        let pop_bytes = 4usize << 30;
+        let pop_plane = Plane { file: 0, offset: 0, nbytes: pop_bytes, row_bytes: 256 };
+        let pop_fd = unsafe {
+            libc::memfd_create(
+                c"flare-bench-populate".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(pop_fd >= 0);
+        let pop_file = unsafe { File::from_raw_fd(pop_fd) };
+        pop_file.set_len(pop_bytes as u64).unwrap();
+        {
+            let writable = ResidentMapping::map_unpopulated(&pop_file, pop_bytes, true).unwrap();
+            for off in (0..pop_bytes).step_by(4096) {
+                unsafe {
+                    ((writable.address + off) as *mut u8).write_volatile((off >> 12) as u8);
+                }
+            }
+        }
+        seal_resident(&pop_file).unwrap();
+        let mut arm2_base = Vec::new();
+        let mut arm2_treat = Vec::new();
+        for trial in 0..=5 {
+            let t0 = Instant::now();
+            let base_map = ResidentMapping::new(&pop_file, pop_bytes, false).unwrap();
+            let b_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(unsafe { *(base_map.address as *const u8) }, 0);
+            drop(base_map);
+
+            let t1 = Instant::now();
+            let treat_res = Resident::from_shared(pop_file.try_clone().unwrap(), pop_plane).unwrap();
+            let t_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(treat_res.bytes()[0], 0);
+            drop(treat_res);
+
+            if trial > 0 {
+                arm2_base.push(b_ms);
+                arm2_treat.push(t_ms);
+            }
+        }
+        summarize("Arm2 Sealed 4 GiB memfd MADV_POPULATE_READ", pop_bytes, &arm2_base, &arm2_treat);
+        drop(pop_file);
+
+        // Arm 3: 8 tables x (256 MiB weights + 8 MiB scales) = 2.0625 GiB buffered segments.
+        let seg_w = 256usize << 20;
+        let seg_s = 8usize << 20;
+        let seg_path = dir.0.join("segments-src.bin");
+        {
+            let mut out = File::create(&seg_path).unwrap();
+            let mut rem = seg_w + seg_s;
+            while rem > 0 {
+                let n = rem.min(pattern.len());
+                out.write_all(&pattern[..n]).unwrap();
+                rem -= n;
+            }
+            out.sync_all().unwrap();
+        }
+        let seg_files: Vec<File> = (0..num_tables)
+            .map(|_| File::open(&seg_path).unwrap())
+            .collect();
+        let mut seg_requests = Vec::with_capacity(num_tables * 2);
+        for file in &seg_files {
+            seg_requests.push((
+                Plane { file: 0, offset: 0, nbytes: seg_w, row_bytes: w_row },
+                vec![
+                    (file, 0u64, seg_w / 2),
+                    (file, (seg_w / 2) as u64, seg_w / 2),
+                ],
+            ));
+            seg_requests.push((
+                Plane { file: 0, offset: 0, nbytes: seg_s, row_bytes: s_row },
+                vec![(file, seg_w as u64, seg_s)],
+            ));
+        }
+        let arm3_bytes = num_tables * (seg_w + seg_s);
+        let mut arm3_base = Vec::new();
+        let mut arm3_treat = Vec::new();
+        for trial in 0..=5 {
+            let t0 = Instant::now();
+            let base_res: Vec<Resident> = seg_requests
+                .iter()
+                .map(|(plane, segs)| baseline_load_segments_serial(*plane, segs).unwrap())
+                .collect();
+            let b_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(base_res[0].bytes()[..4096], pattern[..4096]);
+            drop(base_res);
+
+            let t1 = Instant::now();
+            let treat_res = Resident::load_segments_many(&seg_requests).unwrap();
+            let t_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(treat_res[0].bytes()[..4096], pattern[..4096]);
+            drop(treat_res);
+
+            if trial > 0 {
+                arm3_base.push(b_ms);
+                arm3_treat.push(t_ms);
+            }
+        }
+        summarize("Arm3 Page-cache-hot buffered 8-table 16-plane segment load+populate", arm3_bytes, &arm3_base, &arm3_treat);
     }
 }
