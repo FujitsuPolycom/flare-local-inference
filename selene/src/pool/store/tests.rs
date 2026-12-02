@@ -60,6 +60,10 @@ struct LocalState {
     copies_in_flight: usize,
     /// Records a shutdown drain finds resident and never sees retire.
     drain_records: Option<usize>,
+    /// Retained clean L1 records that stay in `memory_records` without blocking drain.
+    clean_records: usize,
+    /// Offered slices passed to `retired`, in order.
+    retired_offered: Vec<(PrefixKey, Retirement, Vec<PrefixKey>)>,
 }
 
 #[derive(Clone, Default)]
@@ -96,7 +100,7 @@ impl HostStore for FakeLocal {
         let state = self.0.lock().unwrap();
         StoreStats {
             outbound_in_flight: state.copies_in_flight,
-            memory_records: state.drain_records.unwrap_or(0),
+            memory_records: state.drain_records.unwrap_or(0) + state.clean_records,
             ..StoreStats::default()
         }
     }
@@ -112,6 +116,9 @@ impl crate::store::TierStore for FakeLocal {
             .unwrap()
             .drain_records
             .map(|records| (records, 0))
+    }
+    fn pending_pool_drain(&self) -> usize {
+        self.0.lock().unwrap().drain_records.unwrap_or(0)
     }
     fn announce_to(&mut self, _: Announcer) {
         self.0.lock().unwrap().announced = true;
@@ -145,8 +152,11 @@ impl crate::store::TierStore for FakeLocal {
     fn take_retiring(&mut self) -> Vec<Retiring> {
         std::mem::take(&mut self.0.lock().unwrap().retiring)
     }
-    fn retired(&mut self, key: PrefixKey, _: Tier, how: Retirement) {
-        self.0.lock().unwrap().retired.push((key, how));
+    fn retired(&mut self, key: PrefixKey, _: Tier, how: Retirement, offered: &[Retiring]) {
+        let mut state = self.0.lock().unwrap();
+        state.retired.push((key, how));
+        let keys = offered.iter().map(|r| r.key).collect();
+        state.retired_offered.push((key, how, keys));
     }
 }
 
@@ -202,8 +212,8 @@ impl PoolPort for FakePool {
         let mut state = self.0.lock().unwrap();
         state.residents.push(resident);
         match state.answer.clone() {
-            Some(answer) => LookupTicket::watched(LookupState::Ready(answer), || {}),
-            None => LookupTicket::watched(LookupState::Pending, || {}),
+            Some(answer) => LookupTicket::watched_at(LookupState::Ready(answer), resident, || {}),
+            None => LookupTicket::watched_at(LookupState::Pending, resident, || {}),
         }
     }
     fn fetch(&mut self, fetch: PoolFetch) -> Result<u64> {
@@ -359,6 +369,7 @@ impl Rig {
             pages: (end / PT) as usize,
             bytes: 0,
             tier,
+            pooled: false,
             estimated_seconds: 0.001,
             chain: Match {
                 key,
@@ -646,13 +657,14 @@ fn gpu_publications_are_announced_and_their_evictions_reported() {
 }
 
 #[test]
-fn queued_lookups_do_not_trim_local_prefixes_and_export_events_reach_the_worker() {
+fn queued_lookups_forward_resident_tokens_and_export_events_reach_the_worker() {
     let mut rig = rig();
     rig.local_hit(800, Tier::Dram);
     let history = rig.history.clone();
-    assert!(rig.store.begin_lookup(&history).is_some());
+    let ticket = rig.store.begin_lookup(&history, 128).unwrap();
+    assert_eq!(ticket.resident(), 128);
     let resident = rig.pool.lock().unwrap().residents[0];
-    assert_eq!(resident, 0);
+    assert_eq!(resident, 128);
     let export = ExportId(5);
     rig.pool
         .lock()
@@ -1553,4 +1565,224 @@ fn a_full_copy_queue_tells_the_worker_to_retry_and_the_tiers_answers_pass_throug
         rig.local.0.lock().unwrap().store_outcome = Some(inner);
         assert_eq!(rig.store.store(&checkpoint).unwrap(), inner);
     }
+}
+
+#[test]
+fn lookup_for_ignores_stale_ticket_when_gpu_residency_shrank_and_keeps_covering_tickets() {
+    let mut rig = rig();
+    rig.local_hit(512, Tier::Nvme);
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[800], 0)]);
+    let history = rig.history.clone();
+
+    // Ticket requested at resident=128 covers resident=128 and deeper resident=256.
+    let ticket = rig.store.begin_lookup(&history, 128).unwrap();
+    assert_eq!(ticket.resident(), 128);
+    let exact = rig
+        .store
+        .lookup_for(Some(&ticket), &history, 128, u64::MAX)
+        .unwrap();
+    assert_eq!(exact.key, rig.key(800));
+    let deeper = rig
+        .store
+        .lookup_for(Some(&ticket), &history, 256, u64::MAX)
+        .unwrap();
+    assert_eq!(deeper.key, rig.key(800));
+
+    // When GPU residency shrinks below ticket.resident(), lookup_for ignores the stale
+    // pool answer (returning None when local has no match, and falling back to local
+    // when local has a match).
+    assert!(rig
+        .store
+        .lookup_for(Some(&ticket), &history, 64, u64::MAX)
+        .is_none());
+    let shrank = rig
+        .store
+        .lookup_for(Some(&ticket), &history, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(shrank.key, rig.key(512));
+    assert_eq!(shrank.tier, Tier::Nvme);
+}
+
+#[test]
+fn local_fallback_after_unfetched_pool_hit_fetches_only_from_local() {
+    let mut rig = rig();
+    rig.local_hit(800, Tier::Nvme);
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[800], 0)]);
+    let history = rig.history.clone();
+
+    // First lookup selects the pool candidate and caches a pool plan for (key(800), 0),
+    // but the caller leaves it unfetched (e.g. deferred or rejected on admission cost).
+    let ticket = rig.store.begin_lookup(&history, 0).unwrap();
+    let pool_hit = rig
+        .store
+        .lookup_for(Some(&ticket), &history, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(pool_hit.key, rig.key(800));
+    assert_eq!(pool_hit.tier, Tier::Dram);
+
+    // Second lookup for the same endpoint and resident count falls back to local
+    // (stale ticket or no ticket); fetch() must use ONLY the local store and never
+    // execute the earlier cached pool plan.
+    let stale = LookupTicket::watched_at(
+        LookupState::Ready(Arc::new(Answer {
+            candidates: vec![rig.candidate(Level::HostDram, 1, 0, 0, &[800], 0)],
+        })),
+        128,
+        || {},
+    );
+    let local_hit = rig
+        .store
+        .lookup_for(Some(&stale), &history, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(local_hit.key, rig.key(800));
+    assert_eq!(local_hit.tier, Tier::Nvme);
+    let inbound = rig.ticket(&local_hit);
+    rig.store.fetch(local_hit, inbound).unwrap();
+    assert_eq!(rig.local.0.lock().unwrap().fetches.len(), 1);
+    assert!(
+        rig.pool.lock().unwrap().fetches.is_empty(),
+        "local fallback must not execute an earlier unfetched pool plan"
+    );
+
+    // Also verify direct `HostStore::lookup` leaves an earlier unfetched pool plan intact
+    // while fetching the local hit bypasses that cached pool plan.
+    let pool_hit2 = rig
+        .store
+        .lookup_for(Some(&ticket), &history, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(pool_hit2.tier, Tier::Dram);
+    assert!(pool_hit2.pooled);
+    let direct_local = rig.store.lookup(&history, 0, u64::MAX).unwrap();
+    assert_eq!(direct_local.key, rig.key(800));
+    assert_eq!(direct_local.tier, Tier::Nvme);
+    assert!(!direct_local.pooled);
+    let inbound2 = rig.ticket(&direct_local);
+    rig.store.fetch(direct_local, inbound2).unwrap();
+    assert_eq!(rig.local.0.lock().unwrap().fetches.len(), 2);
+    assert!(
+        rig.pool.lock().unwrap().fetches.is_empty(),
+        "direct lookup local hit must not execute an earlier unfetched pool plan"
+    );
+    let pool_inbound = rig.ticket(&pool_hit2);
+    rig.store.fetch(pool_hit2, pool_inbound).unwrap();
+    assert_eq!(
+        rig.pool.lock().unwrap().fetches.len(),
+        1,
+        "intervening local lookup and fetch must leave the earlier pooled plan usable"
+    );
+}
+
+#[test]
+fn stats_reports_per_level_pool_inbound_rates() {
+    assert_eq!(
+        Ranking::default().rates(),
+        [
+            crate::store::INITIAL_MEMORY_RATE,
+            crate::store::INITIAL_MEMORY_RATE,
+            crate::store::INITIAL_STAGED_DISK_RATE,
+            400.0 * 1024.0 * 1024.0,
+        ]
+    );
+    let mut rig = rig();
+    let initial = rig
+        .store
+        .stats()
+        .pool_inbound_rates
+        .expect("pooled store must populate pool_inbound_rates");
+    assert_eq!(initial, rig.store.rates.rates());
+    rig.store
+        .rates
+        .observe(Level::HostNvme, 2_000_000_000, Duration::from_secs(1));
+    rig.store
+        .rates
+        .observe(Level::RemoteNvme, 800_000_000, Duration::from_secs(1));
+    let updated = rig.store.stats().pool_inbound_rates.unwrap();
+    assert_eq!(updated[0], initial[0]);
+    assert_eq!(updated[1], initial[1]);
+    assert!((updated[2] - 2_000_000_000.0).abs() < 1.0);
+    assert!((updated[3] - 800_000_000.0).abs() < 1.0);
+}
+
+#[test]
+fn shutdown_drain_finishes_promptly_when_only_persisted_clean_l1_records_remain() {
+    let mut rig = rig();
+    rig.ready(true);
+    {
+        let mut local = rig.local.0.lock().unwrap();
+        // 12 clean persisted L1 records stay in `memory_records`, while 0 need drain.
+        local.clean_records = 12;
+        local.drain_records = Some(0);
+    }
+    assert_eq!(rig.store.stats().memory_records, 12);
+    rig.store.drain_on_shutdown = Duration::from_secs(10);
+    let started = Instant::now();
+    rig.store.close().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "clean L1 records must not stall shutdown drain"
+    );
+    assert!(
+        rig.pool.lock().unwrap().puts.is_empty(),
+        "already-persisted clean L1 records must not trigger redundant puts on shutdown"
+    );
+}
+
+#[test]
+fn cascade_passes_full_offered_dram_chain_to_retired() {
+    let mut rig = rig();
+    rig.ready(true);
+    let mut path: Vec<_> = (1..=3).map(|n| rig.retiring(n)).collect();
+    let keys: Vec<_> = path.iter().map(|node| node.key).collect();
+    for (i, node) in path.iter_mut().enumerate() {
+        node.tier = Tier::Dram;
+        node.parent = (i > 0).then(|| keys[i - 1]);
+        node.ancestor_keys = keys[..i].iter().rev().copied().collect();
+        node.child_paths = u32::from(i < 2);
+        node.descendant_row = i < 2;
+    }
+    rig.local.0.lock().unwrap().ancestors = path.clone();
+    rig.offer(&path[2..]);
+    for (i, key) in keys.iter().enumerate() {
+        rig.poll();
+        let (id, offered) = rig.started()[i];
+        assert_eq!(offered, *key);
+        rig.end(id, stored());
+    }
+    rig.poll();
+    assert_eq!(
+        rig.local.0.lock().unwrap().retired_offered,
+        vec![(keys[2], Retirement::Moved, keys)]
+    );
+}
+
+#[test]
+fn lookup_for_sets_pooled_flag_from_selected_source() {
+    let mut rig = rig();
+    // Same key exists in BOTH local DRAM and the pool lookup ticket: planner prefers local DRAM,
+    // so `hit.pooled` must be `false` even though the ticket contains a candidate for the same key.
+    rig.local_hit(800, Tier::Dram);
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[800], 0)]);
+    let local_dram_hit = rig.lookup().unwrap();
+    assert_eq!(local_dram_hit.key, rig.key(800));
+    assert_eq!(local_dram_hit.tier, Tier::Dram);
+    assert!(
+        !local_dram_hit.pooled,
+        "local DRAM selection must set hit.pooled = false even when the pool ticket has the same key"
+    );
+
+    // When local holds only NVMe and the pool holds HostDram for the same key, planner chooses
+    // the pool candidate and sets `hit.pooled = true` with the candidate's tier.
+    rig.local_hit(800, Tier::Nvme);
+    let pool_dram_hit = rig.lookup().unwrap();
+    assert_eq!(pool_dram_hit.key, rig.key(800));
+    assert_eq!(pool_dram_hit.tier, Tier::Dram);
+    assert!(pool_dram_hit.pooled);
+
+    // When only a HostNvme pool candidate is available, `hit.pooled = true` and `hit.tier = Tier::Nvme`.
+    rig.local.0.lock().unwrap().hit = None;
+    rig.answer(vec![rig.candidate(Level::HostNvme, 2, 0, 0, &[800], 0)]);
+    let pool_nvme_hit = rig.lookup().unwrap();
+    assert_eq!(pool_nvme_hit.key, rig.key(800));
+    assert_eq!(pool_nvme_hit.tier, Tier::Nvme);
+    assert!(pool_nvme_hit.pooled);
 }

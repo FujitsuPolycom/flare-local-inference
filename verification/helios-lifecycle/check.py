@@ -514,8 +514,16 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
-                 "let tokens = self.protected_eviction_tokens(node, rank);",
-                 "let tokens = 0;",
+                 """                        let tokens = if role_preserving
+                            || (node.child_count == 0
+                                && node.role == RetentionRole::Endpoint
+                                && node.parent.is_some())
+                        {
+                            0
+                        } else {
+                            self.age_discounted_protected_tokens(node, rank)
+                        };""",
+                 "                        let tokens = 0;",
                  "short terminal endpoint must not evict a larger protected anchor leaf"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [

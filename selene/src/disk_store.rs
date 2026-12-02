@@ -535,6 +535,8 @@ struct OutboundRecord {
     /// Jobs submitted for this record whose replies are awaited.
     outstanding: usize,
     committed: Option<u64>,
+    /// True when a failed publish already overwrote and removed the destination path.
+    invalidated: bool,
     error: Option<Error>,
 }
 
@@ -573,6 +575,7 @@ impl OutboundRecord {
             abort_submitted: false,
             outstanding: 0,
             committed: None,
+            invalidated: false,
             error: None,
         }
     }
@@ -615,6 +618,7 @@ impl OutboundRecord {
                 }
                 Err(error) => {
                     self.file = TemporaryFile::Absent;
+                    self.invalidated |= reply.invalidated;
                     self.fail(error);
                 }
             },
@@ -1749,10 +1753,13 @@ impl Staged {
         if let Some(result) = record.pump(id, &mut self.resources) {
             let record = self.outbound.remove(&id).unwrap();
             self.owners.remove(&record.disk);
-            self.events.push(TransportEvent::Stored {
-                id,
-                result,
-                header: record.committed.map(|_| Box::new(record.header)),
+            self.events.push(match result {
+                Err(error) if record.invalidated => TransportEvent::StoreInvalidated { id, error },
+                result => TransportEvent::Stored {
+                    id,
+                    result,
+                    header: record.committed.map(|_| Box::new(record.header)),
+                },
             });
         }
     }
@@ -2076,6 +2083,9 @@ struct Inbound {
     /// Tokens the restore saves over prefill.
     tokens: u64,
     started: Instant,
+    /// True when the restore fetches at least one KV page; row-only restores
+    /// do not train the bulk NVMe `inbound_rate` estimator.
+    has_pages: bool,
     /// True when an in-flight restore already read a shared segment at
     /// submission time; followers may ride pre-existing staged windows, so they
     /// skip `inbound_rate.started()` and observe `inbound_rate` only downward
@@ -2083,13 +2093,41 @@ struct Inbound {
     rode_preexisting: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairedUnlink {
+    /// Record is still indexed; no unlink has been submitted for it.
+    None,
+    /// Record was removed before truncate finished; unlink job is still in flight.
+    Pending(JobId),
+    /// Paired unlink succeeded, removing the file regardless of truncate outcome.
+    Succeeded,
+    /// Paired unlink failed; file survived, so a failed truncate must also charge its row bytes.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimKind {
+    Truncate {
+        unlink: PairedUnlink,
+    },
+    Unlink {
+        truncate: Option<JobId>,
+        /// Row bytes carried over when a paired truncate already failed before this unlink settled.
+        failed_truncate_bytes: u64,
+    },
+}
+
 /// Bytes charged until the unlink or truncate succeeds.
 struct Reclaim {
-    /// The compacted record, for a truncate; `None` for an unlink.
-    key: Option<PrefixKey>,
+    key: PrefixKey,
+    kind: ReclaimKind,
     bytes: u64,
-    /// Set if the compacted record was subsequently unlinked before truncate finished.
-    unlinked: bool,
+}
+
+/// Prior state saved before an in-place replacement write overwrites an indexed record.
+struct Replacement {
+    location: DiskRecord,
+    row: bool,
 }
 
 pub struct DiskStore {
@@ -2099,6 +2137,10 @@ pub struct DiskStore {
     limit: u64,
     budget: Option<Arc<super::input::DiskBudget>>,
     used: u64,
+    committed_records: usize,
+    committed_bytes: u64,
+    reserved_records: usize,
+    reserved_bytes: u64,
     transport: Box<dyn DiskTransport>,
     stats: StoreStats,
     next_job: u64,
@@ -2108,7 +2150,7 @@ pub struct DiskStore {
     inbound: HashMap<JobId, Inbound>,
     /// Unlink and truncate jobs whose replies are awaited.
     maintenance: HashMap<JobId, Reclaim>,
-    replacements: HashMap<PrefixKey, DiskRecord>,
+    replacements: HashMap<PrefixKey, Replacement>,
     /// Keys whose files were unlinked since the last `take_evicted`.
     evicted: Vec<PrefixKey>,
     outbound_rate: Rate,
@@ -2208,6 +2250,10 @@ impl DiskStore {
             limit,
             budget: None,
             used,
+            committed_records: scanned.len(),
+            committed_bytes: used,
+            reserved_records: 0,
+            reserved_bytes: 0,
             transport,
             stats: StoreStats::default(),
             next_job: 1,
@@ -2467,6 +2513,10 @@ impl DiskStore {
         self.outbound.get(&id).map(|job| job.key)
     }
 
+    pub(crate) fn has_pending_reclaim(&self, key: PrefixKey) -> bool {
+        self.maintenance.values().any(|job| job.key == key)
+    }
+
     pub fn next_job(&mut self) -> super::JobId {
         let id = super::JobId(self.next_job);
         self.next_job += 1;
@@ -2586,13 +2636,12 @@ impl DiskStore {
                 || writing
                 || (node.row && covers)
                 || node.pinned()
-                || self
-                    .maintenance
-                    .values()
-                    .any(|job| job.key == Some(checkpoint.key))
             {
                 return Ok(Some(StoreOutcome::Retry(StoreReason::Inflight)));
             }
+        }
+        if self.has_pending_reclaim(checkpoint.key) {
+            return Ok(Some(StoreOutcome::Retry(StoreReason::Inflight)));
         }
         if self.outbound.len() >= RECORDS_IN_FLIGHT {
             return Ok(Some(StoreOutcome::Retry(StoreReason::Queue)));
@@ -2645,6 +2694,9 @@ impl DiskStore {
         reserve: bool,
         capture_role: crate::CaptureRole,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        if self.has_pending_reclaim(key) {
+            return Ok(None);
+        }
         let parked = self
             .index
             .node(&key)
@@ -2658,11 +2710,7 @@ impl DiskStore {
                 return Err(invalid("host record key is already indexed"));
             }
             let writing = self.outbound.values().any(|write| write.key == key);
-            if (!node.ready && !node.location.failed)
-                || writing
-                || node.pinned()
-                || self.maintenance.values().any(|job| job.key == Some(key))
-            {
+            if (!node.ready && !node.location.failed) || writing || node.pinned() {
                 return Ok(None);
             }
             if node.parent != parent || node.tail_pages != tail_pages {
@@ -2670,7 +2718,10 @@ impl DiskStore {
                     "replacement must preserve the stored parent and page tail",
                 ));
             }
-            Some(node.location.clone())
+            Some(Replacement {
+                location: node.location.clone(),
+                row: node.row,
+            })
         } else {
             None
         };
@@ -2732,13 +2783,23 @@ impl DiskStore {
         };
         if parked {
             self.index.node_mut(&key).unwrap().location = location;
+            self.reserved_bytes += bytes;
         } else if let Some(old) = replacement {
+            let was_ready = self.index.node(&key).unwrap().ready;
+            if was_ready {
+                self.committed_records -= 1;
+                self.committed_bytes -= old.location.bytes;
+            }
             self.replacements.insert(key, old);
             self.index.node_mut(&key).unwrap().location = location;
             self.index.set_ready(&key, false)?;
+            self.reserved_records += 1;
+            self.reserved_bytes += bytes;
         } else {
             self.index
                 .insert(key, parent, bucket, tail_pages, row, false, location)?;
+            self.reserved_records += 1;
+            self.reserved_bytes += bytes;
         }
         if !parked {
             self.index.pin(&key)?;
@@ -2781,8 +2842,11 @@ impl DiskStore {
             } else {
                 self.stats.per_rank_records[1] += 1;
             }
-            self.used -= node.location.bytes;
+            let prev_bytes = node.location.bytes;
+            self.used -= prev_bytes;
             self.used += *bytes;
+            self.reserved_bytes -= prev_bytes;
+            self.reserved_bytes += *bytes;
             node.location.bytes = *bytes;
             node.row = node.location.header.row_present(*bytes);
             if let Some(parent) = node.parent {
@@ -2791,9 +2855,14 @@ impl DiskStore {
         }
         if let Some(old) = self.replacements.remove(&key) {
             let node = self.index.node_mut(&key).unwrap();
+            let reserved_bytes = node.location.bytes;
+            self.reserved_records -= 1;
+            self.reserved_bytes -= reserved_bytes;
             let ready = if result.is_ok() {
                 self.thinning.remove(&key);
-                self.used -= old.bytes;
+                self.used -= old.location.bytes;
+                self.committed_records += 1;
+                self.committed_bytes += reserved_bytes;
                 self.stats.row_refills += 1;
                 self.stats.stored += 1;
                 self.stats.bytes_out += result.as_ref().copied().unwrap();
@@ -2801,21 +2870,23 @@ impl DiskStore {
                 true
             } else {
                 self.stats.store_failed += 1;
-                if prior_readable && !old.failed {
+                if prior_readable && !old.location.failed {
                     self.used -= node.location.bytes;
-                    node.row = old.header.row_present(old.bytes);
-                    node.location = old;
+                    self.committed_records += 1;
+                    self.committed_bytes += old.location.bytes;
+                    node.row = old.row;
+                    node.location = old.location;
                     true
                 } else if prior_readable {
                     // Replacement failed before overwriting the corrupt file; restore the
                     // failed record's accounting without making it readable again.
                     self.used -= node.location.bytes;
-                    node.location = old;
+                    node.location = old.location;
                     node.row = false;
                     false
                 } else {
                     // A failed cleanup can leave a complete replacement on one rank.
-                    self.used -= old.bytes;
+                    self.used -= old.location.bytes;
                     node.location.failed = true;
                     node.row = false;
                     false
@@ -2826,9 +2897,8 @@ impl DiskStore {
             if !prior_readable {
                 self.evicted.push(key);
                 if self.index.node(&key).unwrap().children() == 0 {
-                    for removed in self.index.remove(&key, |_| false)? {
-                        self.unlink(removed)?;
-                    }
+                    let removed = self.index.remove(&key, |_| false)?;
+                    self.unlink_batch(removed)?;
                 }
             }
             self.sync_budget();
@@ -2838,6 +2908,10 @@ impl DiskStore {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
                 self.index.unpin(&key)?;
+                self.reserved_records -= 1;
+                self.reserved_bytes -= bytes;
+                self.committed_records += 1;
+                self.committed_bytes += bytes;
                 self.stats.stored += 1;
                 self.stats.bytes_out += bytes;
             }
@@ -2928,9 +3002,7 @@ impl DiskStore {
             ) {
                 Some(Eviction::Leaves(nodes)) => {
                     self.stats.dropped[3] += nodes.len() as u64;
-                    for node in nodes {
-                        self.unlink(node)?;
-                    }
+                    self.unlink_batch(nodes)?;
                 }
                 Some(Eviction::Compacted(key)) => {
                     self.stats.dropped[3] += 1;
@@ -2960,7 +3032,16 @@ impl DiskStore {
     }
 
     fn pending_bytes(&self) -> u64 {
-        self.maintenance.values().map(|reclaim| reclaim.bytes).sum()
+        self.maintenance
+            .values()
+            .map(|reclaim| match reclaim.kind {
+                ReclaimKind::Unlink {
+                    failed_truncate_bytes,
+                    ..
+                } => reclaim.bytes.saturating_add(failed_truncate_bytes),
+                ReclaimKind::Truncate { .. } => reclaim.bytes,
+            })
+            .sum()
     }
 
     pub(crate) fn maintain(&mut self) {
@@ -3068,25 +3149,60 @@ impl DiskStore {
         result
     }
 
+    fn remove_node_accounting(&mut self, ready: bool, failed: bool, bytes: u64) {
+        if ready {
+            self.committed_records -= 1;
+            self.committed_bytes = self.committed_bytes.saturating_sub(bytes);
+        } else if !failed {
+            self.reserved_records -= 1;
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn adjust_node_bytes(&mut self, ready: bool, failed: bool, bytes: u64, add: bool) {
+        let target = if ready {
+            &mut self.committed_bytes
+        } else if !failed {
+            &mut self.reserved_bytes
+        } else {
+            return;
+        };
+        *target = if add {
+            target.saturating_add(bytes)
+        } else {
+            target.saturating_sub(bytes)
+        };
+    }
+
     /// Return a removed node's bytes to the budget and unlink its file.
     fn unlink(&mut self, node: Node<DiskRecord>) -> Result<()> {
         self.thinning.remove(&node.key);
+        self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
         self.used = self.used.saturating_sub(node.location.bytes);
         if node.location.bytes == 0 {
             return Ok(());
         }
-        for pending in self.maintenance.values_mut() {
-            if pending.key == Some(node.key) {
-                pending.unlinked = true;
+        let id = self.next_job();
+        let mut paired_truncate = None;
+        for (&pending_id, pending) in &mut self.maintenance {
+            if pending.key == node.key
+                && let ReclaimKind::Truncate { unlink } = &mut pending.kind
+                && *unlink == PairedUnlink::None
+            {
+                *unlink = PairedUnlink::Pending(id);
+                paired_truncate = Some(pending_id);
+                break;
             }
         }
-        let id = self.next_job();
         self.maintenance.insert(
             id,
             Reclaim {
-                key: None,
+                key: node.key,
+                kind: ReclaimKind::Unlink {
+                    truncate: paired_truncate,
+                    failed_truncate_bytes: 0,
+                },
                 bytes: node.location.bytes,
-                unlinked: false,
             },
         );
         self.sync_budget();
@@ -3104,16 +3220,28 @@ impl DiskStore {
         Ok(())
     }
 
+    /// Unlink every removed node in a batch, preserving the first submission error
+    /// so counters stay synchronized with `self.index` even when an earlier unlink fails.
+    fn unlink_batch(&mut self, nodes: Vec<Node<DiskRecord>>) -> Result<()> {
+        let mut first_error = None;
+        for node in nodes {
+            if let Err(error) = self.unlink(node) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn expire(&mut self, key: PrefixKey) -> Result<()> {
-        for node in self.index.remove(&key, |_| false)? {
+        let removed = self.index.remove(&key, |_| false)?;
+        for node in &removed {
             if node.location.bytes == 0 {
                 self.evicted.push(node.key);
             }
             // Unready records are parked memory copies in a composite.
             self.stats.expired[usize::from(node.ready)] += 1;
-            self.unlink(node)?;
         }
-        Ok(())
+        self.unlink_batch(removed)
     }
 
     /// Drop a compacted node's row segment from its file and the budget.
@@ -3122,18 +3250,23 @@ impl DiskStore {
             .index
             .node_mut(key)
             .ok_or_else(|| invalid("cannot compact an unindexed host record"))?;
+        let ready = node.ready;
+        let failed = node.location.failed;
         let length = node.location.header.row_segment;
         let freed = node.location.bytes.saturating_sub(length);
         node.location.bytes = length;
         let path = node.location.path.clone();
         self.used = self.used.saturating_sub(freed);
+        self.adjust_node_bytes(ready, failed, freed, false);
         let id = self.next_job();
         self.maintenance.insert(
             id,
             Reclaim {
-                key: Some(*key),
+                key: *key,
+                kind: ReclaimKind::Truncate {
+                    unlink: PairedUnlink::None,
+                },
                 bytes: freed,
-                unlinked: false,
             },
         );
         self.sync_budget();
@@ -3159,6 +3292,10 @@ impl DiskStore {
     /// while marking it `failed` so a subsequent capture can replace it in place
     /// once outstanding pins drain (instead of spinning in `Retry(Inflight)`).
     pub(crate) fn quarantine_corrupt(&mut self, key: &PrefixKey) {
+        if let Some(node) = self.index.node(key) {
+            let (ready, failed, bytes) = (node.ready, node.location.failed, node.location.bytes);
+            self.remove_node_accounting(ready, failed, bytes);
+        }
         let _ = self.index.set_ready(key, false);
         self.index.drop_row(key);
         if let Some(node) = self.index.node_mut(key) {
@@ -3176,13 +3313,17 @@ impl DiskStore {
             .index
             .node_mut(key)
             .ok_or_else(|| invalid("cannot discard an unindexed host record"))?;
+        let ready = node.ready;
+        let failed = node.location.failed;
         node.location.failed = true;
         let bytes = std::mem::take(&mut node.location.bytes);
+        let children = node.children();
+        self.remove_node_accounting(ready, failed, bytes);
+        let _ = self.index.set_ready(key, false);
         self.used = self.used.saturating_sub(bytes);
-        if node.children() == 0 {
-            for removed in self.index.remove(key, |_| false)? {
-                self.unlink(removed)?;
-            }
+        if children == 0 {
+            let removed = self.index.remove(key, |_| false)?;
+            self.unlink_batch(removed)?;
         } else {
             self.index.drop_row(key);
         }
@@ -3239,6 +3380,7 @@ impl DiskStore {
             pages: chain.pages,
             bytes,
             tier: Tier::Nvme,
+            pooled: false,
             estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
             chain,
         }
@@ -3280,7 +3422,7 @@ impl DiskStore {
                         self.stats.restores_by_tier[crate::Tier::Nvme as usize] += 1;
                         self.stats.bytes_in += bytes;
                         self.stats.reused_tokens += job.tokens;
-                        if *bytes > 0 {
+                        if *bytes > 0 && job.has_pages {
                             let elapsed = job.started.elapsed();
                             let should_observe = !job.rode_preexisting
                                 || (!elapsed.is_zero()
@@ -3313,25 +3455,73 @@ impl DiskStore {
                 let Some(reclaim) = self.maintenance.remove(&id) else {
                     return;
                 };
-                let Reclaim {
-                    key,
-                    bytes,
-                    unlinked,
-                } = reclaim;
-                if result.is_ok() || unlinked {
-                    self.sync_budget();
-                    return;
+                match reclaim.kind {
+                    ReclaimKind::Truncate { unlink } => match unlink {
+                        PairedUnlink::None | PairedUnlink::Failed => {
+                            if result.is_err() {
+                                // The file keeps its row bytes until the next startup scan
+                                // reconciles the directory. For `PairedUnlink::Failed`, the
+                                // record is already out of the index, so only `self.used` updates.
+                                if let Some(node) = self.index.node_mut(&reclaim.key)
+                                    && node.location.bytes == node.location.header.row_segment
+                                {
+                                    let (ready, failed) = (node.ready, node.location.failed);
+                                    node.location.bytes += reclaim.bytes;
+                                    self.adjust_node_bytes(ready, failed, reclaim.bytes, true);
+                                }
+                                self.used = self.used.saturating_add(reclaim.bytes);
+                            }
+                        }
+                        PairedUnlink::Pending(unlink_id) => {
+                            if let Some(Reclaim {
+                                kind:
+                                    ReclaimKind::Unlink {
+                                        truncate,
+                                        failed_truncate_bytes,
+                                    },
+                                ..
+                            }) = self.maintenance.get_mut(&unlink_id)
+                            {
+                                *truncate = None;
+                                if result.is_err() {
+                                    *failed_truncate_bytes =
+                                        failed_truncate_bytes.saturating_add(reclaim.bytes);
+                                }
+                            }
+                        }
+                        PairedUnlink::Succeeded => {}
+                    },
+                    ReclaimKind::Unlink {
+                        truncate,
+                        failed_truncate_bytes,
+                    } => {
+                        if result.is_ok() {
+                            if let Some(truncate_id) = truncate
+                                && let Some(pending) = self.maintenance.get_mut(&truncate_id)
+                            {
+                                if let ReclaimKind::Truncate { unlink, .. } = &mut pending.kind {
+                                    *unlink = PairedUnlink::Succeeded;
+                                }
+                                pending.bytes = 0;
+                            }
+                        } else {
+                            // Unlink failed: the surviving file still occupies its shortened
+                            // length plus any row bytes from an already-failed truncate.
+                            self.used = self
+                                .used
+                                .saturating_add(reclaim.bytes)
+                                .saturating_add(failed_truncate_bytes);
+                            if let Some(truncate_id) = truncate
+                                && let Some(Reclaim {
+                                    kind: ReclaimKind::Truncate { unlink, .. },
+                                    ..
+                                }) = self.maintenance.get_mut(&truncate_id)
+                            {
+                                *unlink = PairedUnlink::Failed;
+                            }
+                        }
+                    }
                 }
-                // The file keeps the bytes, so they stay charged against the
-                // limit until the next startup scan reconciles the directory.
-                // Only an accepted compaction makes the row unmatchable. An
-                // unlinked record is already out of the index.
-                if let Some(node) = key.and_then(|key| self.index.node_mut(&key))
-                    && node.location.bytes == node.location.header.row_segment
-                {
-                    node.location.bytes += bytes;
-                }
-                self.used = self.used.saturating_add(bytes);
                 self.sync_budget();
             }
         }
@@ -3370,6 +3560,27 @@ impl DiskStore {
                 result,
             }
         });
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn assert_disk_accounting(&self) {
+        let mut committed_records = 0usize;
+        let mut committed_bytes = 0u64;
+        let mut reserved_records = 0usize;
+        let mut reserved_bytes = 0u64;
+        for node in self.index.nodes() {
+            if node.ready {
+                committed_records += 1;
+                committed_bytes += node.location.bytes;
+            } else if !node.location.failed {
+                reserved_records += 1;
+                reserved_bytes += node.location.bytes;
+            }
+        }
+        assert_eq!(self.committed_records, committed_records);
+        assert_eq!(self.committed_bytes, committed_bytes);
+        assert_eq!(self.reserved_records, reserved_records);
+        assert_eq!(self.reserved_bytes, reserved_bytes);
     }
 }
 
@@ -3483,7 +3694,8 @@ impl HostStore for DiskStore {
             }
             return Err(error);
         }
-        if !rode_preexisting {
+        let has_pages = pages > 0;
+        if has_pages && !rode_preexisting {
             self.inbound_rate.started();
         }
         self.inbound.insert(
@@ -3495,6 +3707,7 @@ impl HostStore for DiskStore {
                 logical_bytes: self.layout.record_bytes(chain.pages as u64),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 started,
+                has_pages,
                 rode_preexisting,
             },
         );
@@ -3518,6 +3731,8 @@ impl HostStore for DiskStore {
     }
 
     fn stats(&self) -> StoreStats {
+        #[cfg(any(debug_assertions, test))]
+        self.assert_disk_accounting();
         let pool = self.transport.staged().and_then(Staged::pool);
         let decode = self
             .transport
@@ -3531,8 +3746,10 @@ impl HostStore for DiskStore {
             intake_slots: pool.map_or(0, |pool| pool.intake_slots()),
             outbound_in_flight: self.outbound.len(),
             inbound_in_flight: self.inbound.len(),
-            disk_records: self.index.len(),
-            disk_bytes: self.used,
+            disk_records: self.committed_records,
+            disk_bytes: self.committed_bytes,
+            disk_reserved_records: self.reserved_records,
+            disk_reserved_bytes: self.reserved_bytes,
             progress: self.stats.progress
                 + self.budget.as_ref().map_or(0, |budget| budget.progress()),
             outbound_rate: self.outbound_rate.get(),
@@ -3606,7 +3823,7 @@ impl crate::store::TierStore for DiskStore {
                 ),
         })
     }
-    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement) {
+    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement, _: &[Retiring]) {
         if tier == PoolTier::Nvme {
             let _ = DiskStore::retired(self, &key, how);
         }
@@ -3734,6 +3951,7 @@ mod tests {
         events: Vec<TransportEvent>,
         closed: bool,
         fail_truncate: bool,
+        fail_next_unlink: bool,
     }
 
     /// A transport that records what the store asks of it and replies with
@@ -3801,6 +4019,11 @@ mod tests {
 
         fn unlink(&mut self, id: JobId, path: PathBuf) -> Result<()> {
             self.0.borrow_mut().calls.push(Call::Unlink { id, path });
+            let mut log = self.0.borrow_mut();
+            if log.fail_next_unlink {
+                log.fail_next_unlink = false;
+                return Err(invalid("unlink submission failed"));
+            }
             Ok(())
         }
 
@@ -4318,6 +4541,15 @@ mod tests {
         store.index.pin(&parent.key).unwrap();
         store.poll(&mut Vec::new()).unwrap();
         store.expire(child.key).unwrap();
+        let unlink_id = *store.maintenance.keys().next().unwrap();
+        complete(
+            &log,
+            TransportEvent::Unlinked {
+                id: unlink_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
         store
             .reserve_capture(
                 child.key,
@@ -5814,10 +6046,17 @@ mod tests {
         );
         let stats = store.stats();
         assert_eq!(
-            (stats.disk_records, stats.disk_bytes),
             (
-                2,
-                root.length_with_row() + reserved.length_with_row() + child.row_segment
+                stats.disk_records,
+                stats.disk_bytes,
+                stats.disk_reserved_records,
+                stats.disk_reserved_bytes,
+            ),
+            (
+                1,
+                root.length_with_row(),
+                1,
+                reserved.length_with_row(),
             )
         );
         assert!(store.maintenance.is_empty());
@@ -7081,14 +7320,26 @@ mod tests {
         assert!(store.take_retiring().is_empty());
 
         // A failed move keeps the file, which is offered again.
-        crate::store::TierStore::retired(&mut store, cold.key, PoolTier::Nvme, Retirement::Failed);
+        crate::store::TierStore::retired(
+            &mut store,
+            cold.key,
+            PoolTier::Nvme,
+            Retirement::Failed,
+            &[],
+        );
         assert!(unlinked(&log).is_empty());
         assert!(!store.index.node(&cold.key).unwrap().pinned());
         assert!(!store.make_room(PAGE_RECORD).unwrap());
         assert_eq!(store.take_retiring()[0].key, cold.key);
 
         // Once moved, the file is unlinked and its bytes are free.
-        crate::store::TierStore::retired(&mut store, cold.key, PoolTier::Nvme, Retirement::Moved);
+        crate::store::TierStore::retired(
+            &mut store,
+            cold.key,
+            PoolTier::Nvme,
+            Retirement::Moved,
+            &[],
+        );
         assert_eq!(unlinked(&log).len(), 1);
         assert!(!store.index.contains(&cold.key));
         assert_eq!(store.take_evicted(), [cold.key]);
@@ -7168,7 +7419,13 @@ mod tests {
         assert_eq!(store.take_retiring().remove(0).key, leaf.key);
         let pin = store.pin_export(PoolTier::Nvme, leaf.key, 0, true).unwrap();
 
-        crate::store::TierStore::retired(&mut store, leaf.key, PoolTier::Nvme, Retirement::Moved);
+        crate::store::TierStore::retired(
+            &mut store,
+            leaf.key,
+            PoolTier::Nvme,
+            Retirement::Moved,
+            &[],
+        );
         assert!(unlinked(&log).is_empty(), "a pin still reads the file");
         drop(pin);
         store.flush_announcements();
@@ -8592,5 +8849,661 @@ mod tests {
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn disk_accounting(store: &DiskStore) -> (usize, u64, usize, u64) {
+        let stats = store.stats();
+        (
+            stats.disk_records,
+            stats.disk_bytes,
+            stats.disk_reserved_records,
+            stats.disk_reserved_bytes,
+        )
+    }
+
+    fn last_job_id(log: &Rc<RefCell<Log>>) -> JobId {
+        match log.borrow().calls.last().expect("expected transport call") {
+            Call::Empty { id, .. }
+            | Call::Store { id, .. }
+            | Call::Fetch { id, .. }
+            | Call::Truncate { id, .. }
+            | Call::Unlink { id, .. } => *id,
+        }
+    }
+
+    fn parent_child_store(
+        parent_row: bool,
+    ) -> (PrefixHistory, Header, Header, DiskStore, Rc<RefCell<Log>>) {
+        let full = history(192);
+        let parent_header = if parent_row {
+            endpoint_header(&geometry(), &full, 64, None)
+        } else {
+            header(&geometry(), &full, 64, None)
+        };
+        let child_header = endpoint_header(&geometry(), &full, 128, Some(64));
+        let (store, log) = store_with(
+            vec![
+                scanned(&directory(), parent_header.clone(), 0, parent_row),
+                scanned(
+                    &directory(),
+                    child_header.clone(),
+                    u64::from(parent_row),
+                    true,
+                ),
+            ],
+            1 << 30,
+        );
+        (full, parent_header, child_header, store, log)
+    }
+
+    #[test]
+    fn stats_separate_reserved_from_committed_across_commit_compaction_and_removal() {
+        let full = history(1200);
+        let key = full.key_at(640).unwrap();
+        let bucket = full.bucket_at(640).unwrap();
+        let (mut store, log) = store_with(Vec::new(), 1 << 30);
+        let directory = store.directory().to_path_buf();
+
+        // Reserve without committing: counted only as reserved.
+        let (header, _, _) = store
+            .reserve_capture(
+                key,
+                None,
+                bucket,
+                10,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+            )
+            .unwrap()
+            .unwrap();
+        let full_len = header.length_with_row();
+        assert_eq!(disk_accounting(&store), (0, 0, 1, full_len));
+
+        // Commit: moves from reserved to committed.
+        store.commit_record(key, Ok(full_len), None).unwrap();
+        assert_eq!(disk_accounting(&store), (1, full_len, 0, 0));
+        assert_eq!(store.stats().disk_bytes, store.used());
+
+        // Compact row segment, then simulate failed truncate restoring the bytes.
+        store.compact(&key).unwrap();
+        assert_eq!(store.stats().disk_bytes, header.row_segment);
+        assert_eq!(store.used(), header.row_segment);
+        let events = complete(
+            &log,
+            TransportEvent::Truncated {
+                id: JobId(1),
+                result: Err("io error".into()),
+            },
+            &mut store,
+        );
+        assert!(events.is_empty());
+        assert_eq!(store.stats().disk_bytes, full_len);
+        assert_eq!(store.used(), full_len);
+
+        // Successful compact followed by removal drops committed counts to zero.
+        store.compact(&key).unwrap();
+        let events = complete(
+            &log,
+            TransportEvent::Truncated {
+                id: JobId(2),
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(events.is_empty());
+        assert_eq!(store.stats().disk_bytes, header.row_segment);
+
+        store.expire(key).unwrap();
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        assert_eq!(store.used(), 0);
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unlink_failure_on_first_cascaded_node_keeps_disk_accounting_exact() {
+        let (_full, parent_header, child_header, mut store, log) = parent_child_store(false);
+        let parent_len = parent_header.row_segment;
+        let child_len = child_header.length_with_row();
+        let directory = store.directory().to_path_buf();
+
+        assert_eq!(disk_accounting(&store), (2, parent_len + child_len, 0, 0));
+        assert_eq!(store.used(), parent_len + child_len);
+
+        // Fail the first unlink in the 2-node cascade (the leaf); the newly childless
+        // page-only parent must still be unlinked and all four gauges must match the index.
+        log.borrow_mut().fail_next_unlink = true;
+        let err = store.expire(child_header.key).unwrap_err();
+        assert!(err.to_string().contains("unlink submission failed"), "{err}");
+
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        // The failed leaf unlink retains its budget charge; the succeeded parent unlink releases its charge.
+        assert_eq!(store.used(), child_len);
+        assert_eq!(
+            log.borrow()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Unlink { .. }))
+                .count(),
+            2
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn store_invalidated_unlink_failure_on_first_cascaded_node_keeps_disk_accounting_exact() {
+        let (full, parent_header, child_header, mut store, log) = parent_child_store(false);
+        let parent_len = parent_header.row_segment;
+        let child_len = child_header.length_with_row();
+        let directory = store.directory().to_path_buf();
+
+        // Start a replacement of the leaf (same key with upgraded capture role).
+        let mut ids = Ids::new();
+        let mut replacement = checkpoint(
+            &mut ids,
+            &full,
+            128,
+            Some(64),
+            pages(0..2),
+            1,
+            StateSlotId(1),
+        );
+        replacement.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let job_id = last_job_id(&log);
+
+        // Fail the first unlink when StoreInvalidated cascades across the leaf and its
+        // newly childless page-only parent.
+        log.borrow_mut().fail_next_unlink = true;
+        let events = complete(
+            &log,
+            TransportEvent::StoreInvalidated {
+                id: job_id,
+                error: invalid("rank 1: disk full"),
+            },
+            &mut store,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == child_header.key
+        ));
+
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        // The parent's unlink succeeded and released its budget; the leaf's failed unlink kept its charge.
+        assert_eq!(store.used(), child_len);
+        assert!(store.used() < parent_len + child_len);
+        assert_eq!(
+            log.borrow()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Unlink { .. }))
+                .count(),
+            2
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn local_replacement_dir_sync_failure_emits_store_invalidated_and_evicts_record() {
+        let Some(directory) = test_directory("disk-store", "replace-dir-sync-fail") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let slots = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(layout.page_record_bytes, slots, slots).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let fail_dir_sync = directory.join("fail-dir-sync");
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start_with_faults(
+                    "replace-dir-sync-fail",
+                    disk::Faults {
+                        fail_dir_sync: Some(fail_dir_sync.clone()),
+                        ..disk::Faults::default()
+                    },
+                )
+                .unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let full = history(128);
+        for page in 0..2u32 {
+            gpu.pages.lock().unwrap().insert(
+                page,
+                vec![(page as u8).wrapping_add(17); layout.page_record_bytes as usize],
+            );
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(0, vec![0x42; layout.row_record_bytes as usize]);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+        let initial = checkpoint(&mut ids, &full, 128, None, pages(0..2), 2, StateSlotId(0));
+        assert_eq!(store.store(&initial).unwrap(), StoreOutcome::Queued);
+        assert!(matches!(
+            &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+            [StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        let path = directory.join(record::file_name(&initial.key));
+        assert!(path.exists());
+        assert!(store.lookup(&full, 0, u64::MAX).is_some());
+
+        // Arm post-rename directory-sync failure and start an actual replacement of the key.
+        fs::write(&fail_dir_sync, b"fail").unwrap();
+        let mut replacement =
+            checkpoint(&mut ids, &full, 128, None, pages(0..2), 2, StateSlotId(0));
+        replacement.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+
+        // Poll transport events directly so we assert `StoreInvalidated` is emitted by `Staged`.
+        let mut saw_invalidated = false;
+        let mut store_events = Vec::new();
+        while !saw_invalidated {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for replacement StoreInvalidated"
+            );
+            let mut transport_events = Vec::new();
+            store.poll_transport(&mut transport_events).unwrap();
+            for event in transport_events {
+                if matches!(event, TransportEvent::StoreInvalidated { .. }) {
+                    saw_invalidated = true;
+                }
+                store.apply(event, &mut store_events);
+            }
+            if !saw_invalidated {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(saw_invalidated);
+        assert!(matches!(
+            store_events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == initial.key
+        ));
+        // Drain the follow-up unlink maintenance submitted by `finish_record`.
+        while store.pending_bytes() > 0 {
+            assert!(Instant::now() < deadline, "timed out draining follow-up unlink");
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            !path.exists(),
+            "post-rename directory-sync failure removed the replaced file"
+        );
+        assert!(
+            store.index().node(&initial.key).is_none(),
+            "invalidated leaf must be removed instead of reinstated as ready"
+        );
+        assert!(store.lookup(&full, 0, u64::MAX).is_none());
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        assert_eq!(store.used(), 0);
+        store.assert_disk_accounting();
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn paired_truncate_and_unlink_failures_retain_full_budget_in_both_orders() {
+        let full = history(192);
+        let parent_header = endpoint_header(&geometry(), &full, 64, None);
+        let full_len = parent_header.length_with_row();
+        let short_len = parent_header.row_segment;
+        let row_len = full_len - short_len;
+        assert!(row_len > 0);
+
+        // Exercise both completion orders when both truncate and unlink fail, plus mixed outcomes.
+        for (truncate_first, truncate_ok, unlink_ok, expected_used) in [
+            (true, false, false, full_len),
+            (false, false, false, full_len),
+            (true, true, false, short_len),
+            (false, true, false, short_len),
+            (true, false, true, 0),
+            (false, false, true, 0),
+        ] {
+            let (mut store, log) = store_with(
+                vec![scanned(&directory(), parent_header.clone(), 0, true)],
+                full_len,
+            );
+            let directory = store.directory().to_path_buf();
+            let budget = super::super::input::DiskBudget::new(full_len, full_len);
+            store.share_budget(budget.clone());
+
+            store.compact(&parent_header.key).unwrap();
+            let truncate_id = last_job_id(&log);
+            let removed = store.index.remove(&parent_header.key, |_| false).unwrap();
+            store.unlink_batch(removed).unwrap();
+            let unlink_id = last_job_id(&log);
+
+            assert_eq!(store.used(), 0);
+            assert_eq!(store.pending_bytes(), full_len);
+            assert!(!budget.reserve_checkpoint(1));
+
+            let truncate_event = TransportEvent::Truncated {
+                id: truncate_id,
+                result: if truncate_ok {
+                    Ok(())
+                } else {
+                    Err(invalid("truncate failed"))
+                },
+            };
+            let unlink_event = TransportEvent::Unlinked {
+                id: unlink_id,
+                result: if unlink_ok {
+                    Ok(())
+                } else {
+                    Err(invalid("unlink failed"))
+                },
+            };
+            if truncate_first {
+                complete(&log, truncate_event, &mut store);
+                complete(&log, unlink_event, &mut store);
+            } else {
+                complete(&log, unlink_event, &mut store);
+                complete(&log, truncate_event, &mut store);
+            }
+
+            assert!(store.maintenance.is_empty());
+            assert_eq!(store.pending_bytes(), 0);
+            assert_eq!(
+                store.used(),
+                expected_used,
+                "case (truncate_first={truncate_first}, truncate_ok={truncate_ok}, unlink_ok={unlink_ok})"
+            );
+            assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+            store.assert_disk_accounting();
+            let free = full_len - expected_used;
+            if free > 0 {
+                assert!(budget.reserve_checkpoint(free));
+            }
+            assert!(!budget.reserve_checkpoint(1));
+
+            drop(store);
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn row_only_fetch_does_not_train_bulk_inbound_rate() {
+        let full = history(200);
+        let record_header = header(&geometry(), &full, 150, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), record_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let directory = store.directory().to_path_buf();
+        let initial_rate = store.stats().inbound_rate;
+        assert_eq!(initial_rate, INITIAL_STAGED_DISK_RATE);
+
+        // Resident=128 covers both complete 64-token pages of the 150-token record, yielding a
+        // row-only restore (`hit.pages == 0`).
+        let row_hit = store.lookup(&full, 128, u64::MAX).unwrap();
+        assert_eq!(row_hit.pages, 0);
+        store
+            .fetch(
+                row_hit,
+                InboundTicket {
+                    key: record_header.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(0),
+                },
+            )
+            .unwrap();
+        let row_fetch_id = last_job_id(&log);
+        std::thread::sleep(Duration::from_millis(5));
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: row_fetch_id,
+                result: Ok(store.layout().row_record_bytes),
+            },
+            &mut store,
+        );
+        assert_eq!(
+            store.stats().inbound_rate,
+            initial_rate,
+            "row-only restore must not update bulk inbound_rate"
+        );
+
+        // A page-bearing restore still observes and updates `inbound_rate`.
+        let page_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert_eq!(page_hit.pages, 2);
+        let logical_bytes = page_hit.bytes;
+        store
+            .fetch(
+                page_hit,
+                InboundTicket {
+                    key: record_header.key,
+                    pages: pages(0..2),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let page_fetch_id = last_job_id(&log);
+        std::thread::sleep(Duration::from_millis(5));
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: page_fetch_id,
+                result: Ok(logical_bytes),
+            },
+            &mut store,
+        );
+        assert_ne!(
+            store.stats().inbound_rate,
+            initial_rate,
+            "page-bearing restore should observe bulk inbound_rate"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn pending_reclaim_blocks_readmission_until_maintenance_completes() {
+        let (full, root_header, child_header, mut store, log) = parent_child_store(true);
+        let directory = store.directory().to_path_buf();
+        let mut ids = Ids::new();
+
+        // Case 1: Eviction/expiry removes the index entry while its unlink is still pending.
+        // Re-admission via `store()` or `reserve_capture()` must be deferred without leaking
+        // pins, reservations, or issuing an outbound write ahead of the queued unlink.
+        store.expire(child_header.key).unwrap();
+        assert!(store.index().node(&child_header.key).is_none());
+        assert!(store.has_pending_reclaim(child_header.key));
+        let unlink_id = *store.maintenance.keys().next().unwrap();
+
+        let calls_before = log.borrow().calls.len();
+        let readmit = checkpoint(
+            &mut ids,
+            &full,
+            128,
+            Some(64),
+            pages(0..2),
+            1,
+            StateSlotId(1),
+        );
+        assert_eq!(
+            store.store(&readmit).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert!(
+            store
+                .reserve_capture(
+                    child_header.key,
+                    Some(root_header.key),
+                    child_header.bucket,
+                    1,
+                    true,
+                    true,
+                    crate::CaptureRole::Endpoint,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(log.borrow().calls.len(), calls_before);
+        assert!(!store.index().node(&root_header.key).unwrap().pinned());
+        store.assert_disk_accounting();
+
+        // Completing the unlink clears the pending reclaim and allows re-admission.
+        complete(
+            &log,
+            TransportEvent::Unlinked {
+                id: unlink_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(!store.has_pending_reclaim(child_header.key));
+        assert_eq!(store.store(&readmit).unwrap(), StoreOutcome::Queued);
+        let write_id = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id: write_id,
+                result: Ok(child_header.length_with_row()),
+                header: None,
+            },
+            &mut store,
+        );
+
+        // Case 2: Both a Truncate and a paired Unlink are pending for the same key.
+        // Re-admission must stay blocked until BOTH maintenance replies complete.
+        store.compact(&child_header.key).unwrap();
+        store.index_mut().drop_row(&child_header.key);
+        let truncate_id = *store.maintenance.keys().next().unwrap();
+        store.expire(child_header.key).unwrap();
+        let paired_unlink_id = *store
+            .maintenance
+            .keys()
+            .find(|&&id| id != truncate_id)
+            .unwrap();
+        assert!(store.has_pending_reclaim(child_header.key));
+
+        // After only the unlink finishes, the paired truncate is still pending -> still blocked.
+        complete(
+            &log,
+            TransportEvent::Unlinked {
+                id: paired_unlink_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(store.has_pending_reclaim(child_header.key));
+        assert_eq!(
+            store.store(&readmit).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert!(
+            store
+                .reserve_capture(
+                    child_header.key,
+                    Some(root_header.key),
+                    child_header.bucket,
+                    1,
+                    true,
+                    true,
+                    crate::CaptureRole::Endpoint,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Once the paired truncate also finishes, re-admission succeeds cleanly.
+        complete(
+            &log,
+            TransportEvent::Truncated {
+                id: truncate_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(!store.has_pending_reclaim(child_header.key));
+        assert_eq!(store.store(&readmit).unwrap(), StoreOutcome::Queued);
+        store.assert_disk_accounting();
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn failed_pre_rename_replacement_after_failed_truncate_does_not_readvertise_row() {
+        let full = history(192);
+        let record_header = endpoint_header(&geometry(), &full, 128, None);
+        let key = record_header.key;
+        let full_len = record_header.length_with_row();
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), record_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let directory = store.directory().to_path_buf();
+
+        // Compact withdraws the row logically, then a failed truncate restores full
+        // physical byte charge while leaving `node.row == false`.
+        store.compact(&key).unwrap();
+        store.index_mut().drop_row(&key);
+        let truncate_id = *store.maintenance.keys().next().unwrap();
+        complete(
+            &log,
+            TransportEvent::Truncated {
+                id: truncate_id,
+                result: Err(invalid("rank 1: truncate io error")),
+            },
+            &mut store,
+        );
+        assert_eq!(store.record(&key).unwrap().bytes, full_len);
+        assert!(!store.index().node(&key).unwrap().row);
+        assert!(store.lookup(&full, 0, u64::MAX).is_none());
+
+        // Start a replacement of the withdrawn-row key, then fail it pre-rename.
+        let mut ids = Ids::new();
+        let replacement = checkpoint(&mut ids, &full, 128, None, pages(0..2), 2, StateSlotId(1));
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let store_id = last_job_id(&log);
+        let events = complete(
+            &log,
+            TransportEvent::Stored {
+                id: store_id,
+                result: Err(invalid("pre-rename write failure")),
+                header: None,
+            },
+            &mut store,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key: event_key, result: Err(_), .. }] if *event_key == key
+        ));
+
+        // Rollback preserves readiness and physical byte charge, but must NOT
+        // reconstruct `node.row = true` from `old.bytes` or re-advertise the row.
+        let node = store.index().node(&key).unwrap();
+        assert!(node.ready);
+        assert!(!node.row);
+        assert_eq!(node.location.bytes, full_len);
+        assert!(store.lookup(&full, 0, u64::MAX).is_none());
+        let stats = store.stats();
+        assert_eq!((stats.disk_records, stats.disk_bytes), (1, full_len));
+        store.assert_disk_accounting();
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
     }
 }

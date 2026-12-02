@@ -247,7 +247,7 @@ impl Cascade {
                     predecessor_candidates: None,
                 });
             } else {
-                inner.retired(record.key, record.tier, Retirement::Failed);
+                inner.retired(record.key, record.tier, Retirement::Failed, &[]);
             }
         }
         while ready && self.moving.len() < MOVES_MAX && self.now() >= self.retry_after {
@@ -258,7 +258,7 @@ impl Cascade {
         }
         if !up {
             for Move { record, .. } in self.pending.drain(..) {
-                inner.retired(record.key, record.tier, Retirement::Failed);
+                inner.retired(record.key, record.tier, Retirement::Failed, &[]);
             }
         }
     }
@@ -345,7 +345,7 @@ impl Cascade {
     fn failed<S: crate::store::TierStore>(&mut self, inner: &mut S, record: &Retiring) {
         self.back_off();
         inner.set_spill(false);
-        inner.retired(record.key, record.tier, Retirement::Failed);
+        inner.retired(record.key, record.tier, Retirement::Failed, &[]);
     }
 
     /// A put ended. False when it was not one of the cascade's.
@@ -407,12 +407,12 @@ impl Cascade {
                         self.latency_ns += elapsed;
                         self.max_latency_ns = self.max_latency_ns.max(elapsed);
                     }
-                    let how = if entry.leaf_only {
-                        Retirement::MovedLeaf
+                    let (how, offered) = if entry.leaf_only {
+                        (Retirement::MovedLeaf, &[][..])
                     } else {
-                        Retirement::Moved
+                        (Retirement::Moved, entry.offered.as_slice())
                     };
-                    inner.retired(record.key, record.tier, how);
+                    inner.retired(record.key, record.tier, how, offered);
                 }
             }
             PutOutcome::Refused(
@@ -447,7 +447,7 @@ impl Cascade {
                 }
                 if entry.path.is_empty() {
                     self.dropped[usize::from(record.tier == Tier::Nvme)] += 1;
-                    inner.retired(record.key, record.tier, Retirement::Dropped);
+                    inner.retired(record.key, record.tier, Retirement::Dropped, &[]);
                 } else {
                     entry.path.clear();
                     entry.offered.clear();
@@ -883,7 +883,7 @@ mod tests {
             fn take_retiring(&mut self) -> Vec<Retiring> {
                 std::mem::take(&mut self.retiring)
             }
-            fn retired(&mut self, k: PrefixKey, _: Tier, how: Retirement) {
+            fn retired(&mut self, k: PrefixKey, _: Tier, how: Retirement, _: &[Retiring]) {
                 self.retired.push((k, how));
             }
         }

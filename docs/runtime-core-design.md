@@ -817,7 +817,7 @@ If those spans still exceed the mapping range, the planner groups KV pages in
 successively wider bands derived from CUDA allocation granularity and bytes per
 page, stopping as soon as the aggregate fits. It measures each geometry's handle
 count before creating any GPU backing and keeps reductions in that count. If
-even whole-plane grouping remains at or above the limit, startup fails
+no searched grouping layout fits below the limit, startup fails
 explicitly with the handle shortfall before creating GPU allocations. The
 scheduler receives the actual intersection of each snapshot with its KV planes
 as an enclosing page range. Wider bands can exclude more pages while a snapshot
@@ -845,11 +845,17 @@ checks do not constitute model-quality evaluation.
 
 Immutable snapshot capacity is bounded by borrowable KV backing and the prepared
 virtual extent. At load, CUDA virtual mappings expose the same allocation chunks
-through the page planes and the snapshot part of the continuation range. Small
-interleaved runs of dense page planes keep each snapshot's conflicting page range
-close to its byte cost. Planes whose allocation granules span more pages than a
-row's byte cost remain dedicated to KV; the densest planes always participate.
-Across ranks, the scheduler uses the union of conflicting ranges.
+through the page planes and the snapshot part of the continuation range. Small interleaved runs of eligible page planes keep each snapshot's conflicting
+page range close to its byte cost. Capacity planning and virtual mapping apply
+identical plane eligibility: the densest planes always participate, planes whose
+mapping granules span at most a row's ideal page cost participate, and when a
+single row already spans at least two mapping-granule bands of the densest
+planes, exact half-width planes (`largest == 2 * unit`) also participate.
+Eligible plane chunks are ordered by descending logical-page interval midpoint so
+half-width granules sit centered within the matching densest-plane band rather
+than widening single-row conflict spans across adjacent bands; planes excluded by
+these eligibility criteria remain dedicated to KV. Across ranks, the scheduler uses
+the union of conflicting ranges.
 Ranks loaded in separate processes must report identical cache capacities and
 snapshot exclusions during the control-channel handshake; a mismatch rejects
 startup before replay. Before cache allocation, hosts agree on the smallest row
@@ -860,8 +866,17 @@ alignment padding excludes no pages. Execution rows never alias KV pages.
 
 Admission reserves the request's KV pages. System, prompt, and terminal snapshots
 acquire backing at their capture boundaries, evicting unpinned checkpoints when
-needed. If active requests or transfers hold all suitable backing, optional
-retention is skipped. An inbound host restore reserves both its row and pages
+needed. Under page pressure (`need_pages > 0`), victim selection prioritizes
+checkpoints that can release usable KV pages (leaf tail pages, or
+snapshot-backing pages not held by any non-evictable owner) over rows whose
+entire backing span is blocked by non-evictable owners. Among candidates with
+equal page-release potential, selection preserves reuse protection and demand
+recency, and within the same protection tier and recency epoch prefers
+role-preserving single-child compactions that retain all cached KV pages in
+their heir. When free KV pages already suffice and only a non-conflicting
+snapshot row is needed, normal recency and protection eviction runs so a free
+snapshot row is reclaimed without displacing hotter leaf pages. If active
+requests or transfers hold all suitable backing, optional retention is skipped. An inbound host restore reserves both its row and pages
 before transfer. A capacity-blocked restore waits while requests, transfers,
 or fenced retirement may release backing and its accumulated wait plus estimated
 transfer time remains below half the estimated prefill time it replaces. Wait-budget expiry

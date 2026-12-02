@@ -50,7 +50,7 @@ pub use store::{
     ExportChain, ExportId, ExportNode, ExportRefusal, HostHit, HostStore, INITIAL_MEMORY_RATE,
     INITIAL_PREFILL_RATE, INITIAL_STAGED_DISK_RATE, InboundTicket, JobId, MAX_PUBLISHED_ANCESTORS,
     PublishedCheckpoint, RETIREMENT_LATENCY_MS, Retirement, Retiring, RootReason, StoreEvent,
-    StoreOutcome, StoreReason, StoreStats, worth_fetching, worth_transfer,
+    StoreOutcome, StoreReason, StoreStats, worth_fetching, worth_restore, worth_transfer,
 };
 pub use vocab::{CheckpointId, HASH_BLOCK_TOKENS, History, PageId, PrefixKey, StateSlotId};
 

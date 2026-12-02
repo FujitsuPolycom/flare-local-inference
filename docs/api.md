@@ -344,7 +344,7 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `host_hits` | Requests attached to a successfully restored host prefix | `flare_host_cache_hits_total` |
 | `host_reused_tokens` | Successfully restored tokens beyond each request's admission GPU prefix | `flare_host_cache_reused_tokens_total` |
 | `host_memory_records` | Checkpoint records in the host store's registered memory | `flare_host_cache_memory_records` |
-| `host_disk_records` | Checkpoint records in the host store's record directory | `flare_host_cache_disk_records` |
+| `host_disk_records` | Ready indexed checkpoint records in the host store's record directory | `flare_host_cache_disk_records` |
 | `host_bytes_out` | Bytes copied from GPU checkpoints to the host store | `flare_host_cache_bytes_out_total` |
 | `host_bytes_in` | Bytes copied from the host store into GPU pages and rows | `flare_host_cache_bytes_in_total` |
 | `learned_drafter` | Boolean: the model has a learned drafter | none |
@@ -388,8 +388,17 @@ a disk-only store's local writes contribute zero. The gauge
 writes. `flare_host_cache_store_skipped_total` includes duplicates and
 retries; it is not a dropped-record counter. Local checkpoint pool capacity is
 reported by `flare_host_cache_slots_in_use`, `flare_host_cache_slots_total`
-(including automatic intake), and `flare_host_cache_intake_slots`. Used slots
-include pages, row pieces, and staging allocations.
+(including automatic intake when local disk is enabled), and
+`flare_host_cache_intake_slots`. Used slots include pages, row pieces, and
+staging allocations. On-disk storage separates ready indexed records and their logical lengths
+(`flare_host_cache_disk_records` and `flare_host_cache_disk_bytes`) from
+uncommitted reservations for parked or in-flight writes
+(`flare_host_cache_disk_reserved_records` and
+`flare_host_cache_disk_reserved_bytes`). Pooled deployments also export
+`flare_host_cache_pool_inbound_bytes_per_second{level}` with `neighbour_gpu`,
+`host_dram`, `host_nvme`, and `remote_nvme` source levels for the pool's source
+ranking estimates, leaving `flare_host_cache_inbound_bytes_per_second` for the
+local store's measured restore rate.
 
 Dashboard DEPTH is the change in `verification_drafts` divided by the change in
 `verification_rounds` over the sampling window. It averages each request's planned

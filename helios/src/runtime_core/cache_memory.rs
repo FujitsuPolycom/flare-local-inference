@@ -56,7 +56,7 @@ impl Chunk {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Layout {
     alignment: u64,
     fixed_bytes: u64,
@@ -64,15 +64,64 @@ pub(super) struct Layout {
     pub aliases: Vec<Range<u32>>,
 }
 
-pub(super) fn alias_plane(unit: u64, largest: u64, row: u64, page: u64, alignment: u64) -> bool {
+pub(super) fn alias_plane(
+    unit: u64,
+    largest: u64,
+    largest_count: u64,
+    row: u64,
+    page: u64,
+    alignment: u64,
+) -> bool {
     // A tiny plane can exclude hundreds of pages for one mapping granule. Borrow
     // from planes whose granules span at most a row's page cost, including the densest.
-    unit == largest || alignment.div_ceil(unit) <= row.div_ceil(page)
+    // When a single row already spans at least two mapping-granule bands of the densest
+    // planes, a half-width plane (largest == 2 * unit) aligns every granule boundary to
+    // an even densest-plane granule boundary; midpoint-ordered placement pairs it with
+    // the enclosing densest-plane band without widening any row's conflict span.
+    unit == largest
+        || alignment.div_ceil(unit) <= row.div_ceil(page)
+        || (largest == unit.saturating_mul(2)
+            && row.div_ceil(largest_count.saturating_mul(alignment).max(1)) >= 2)
+}
+
+pub(super) fn eligible_planes(geometry: &CacheGeometry, row_alignment: u64) -> Vec<bool> {
+    let largest = geometry.planes.iter().map(|p| p.unit_bytes).max().unwrap();
+    let largest_count = geometry
+        .planes
+        .iter()
+        .filter(|p| p.unit_bytes == largest)
+        .count() as u64;
+    let row_bytes = geometry.row.unit_bytes;
+    let page_bytes = geometry.page_bytes();
+    geometry
+        .planes
+        .iter()
+        .map(|p| alias_plane(p.unit_bytes, largest, largest_count, row_bytes, page_bytes, row_alignment))
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn union_aliases(layouts: &[Layout], snapshots: usize) -> Vec<Range<u32>> {
+    let mut union = vec![u32::MAX..0; snapshots];
+    for layout in layouts {
+        for (u, range) in union.iter_mut().zip(&layout.aliases) {
+            if !range.is_empty() {
+                u.start = u.start.min(range.start);
+                u.end = u.end.max(range.end);
+            }
+        }
+    }
+    for u in &mut union {
+        if *u == (u32::MAX..0) {
+            *u = 0..0;
+        }
+    }
+    union
 }
 
 impl Layout {
     /// Backing handles and per-device address mappings created by this layout.
-    fn handle_charge(&self, row_readers: u64, plane_readers: &[u64]) -> Result<u64> {
+    pub(super) fn handle_charge(&self, row_readers: u64, plane_readers: &[u64]) -> Result<u64> {
         self.chunks
             .iter()
             .try_fold(1 + row_readers, |total, chunk| {
@@ -82,6 +131,69 @@ impl Layout {
                     .and_then(|n| n.checked_add(if chunk.row_bytes == 0 { 0 } else { row_readers }))
                     .ok_or_else(|| invalid("mapping handle count overflow"))
             })
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_conflicts(&self, geometry: &CacheGeometry, row: u64) -> BTreeSet<u64> {
+        let start = row * geometry.row.unit_bytes;
+        let end = start + geometry.row.unit_bytes;
+        let mut pages = BTreeSet::new();
+        for chunk in &self.chunks {
+            let low = start.max(chunk.row_offset);
+            let high = end.min(chunk.row_offset + chunk.row_bytes);
+            if low < high {
+                let unit = geometry.planes[chunk.plane].unit_bytes;
+                pages.extend(
+                    (chunk.offset + low - chunk.row_offset) / unit
+                        ..(chunk.offset + high - chunk.row_offset)
+                            .div_ceil(unit)
+                            .min(geometry.page_capacity),
+                );
+            }
+        }
+        pages
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_physical_invariants(&self, geometry: &CacheGeometry, execution: u64) {
+        for (plane, p) in geometry.planes.iter().enumerate() {
+            let mut pieces: Vec<_> = self.chunks.iter().filter(|c| c.plane == plane).collect();
+            pieces.sort_by_key(|c| c.offset);
+            let mut end = 0;
+            for piece in pieces {
+                assert_eq!(piece.offset, end, "plane {plane} gap/overlap");
+                assert_eq!(piece.bytes % self.alignment, 0);
+                assert_eq!(piece.row_offset % self.alignment, 0);
+                assert!(piece.row_bytes == 0 || piece.row_bytes == piece.bytes);
+                end += piece.bytes;
+            }
+            assert_eq!(
+                end,
+                (geometry.page_capacity * p.unit_bytes).div_ceil(self.alignment) * self.alignment,
+                "plane {plane} total coverage"
+            );
+        }
+        let mut mapped: Vec<_> = self.chunks.iter().filter(|c| c.row_bytes != 0).collect();
+        mapped.sort_by_key(|c| c.row_offset);
+        let mut cursor = self.fixed_bytes;
+        for chunk in mapped {
+            assert_eq!(chunk.row_offset, cursor);
+            cursor += chunk.row_bytes;
+        }
+        assert_eq!(
+            cursor.max(self.fixed_bytes),
+            (geometry.row_capacity * geometry.row.unit_bytes).div_ceil(self.alignment)
+                * self.alignment
+        );
+        for (snapshot, range) in self.aliases.iter().enumerate() {
+            let touched = self.row_conflicts(geometry, execution + snapshot as u64);
+            if touched.is_empty() {
+                assert_eq!(range, &(0..0));
+            } else {
+                assert!((range.start as u64) <= *touched.first().unwrap());
+                assert!((range.end as u64) > *touched.last().unwrap());
+            }
+        }
     }
 
     pub fn new(
@@ -133,90 +245,107 @@ impl Layout {
         let mut aliases = vec![u32::MAX..0; snapshots as usize];
         let mut cursor = fixed_bytes;
         let mut chunks = Vec::new();
-        let largest = geometry.planes.iter().map(|p| p.unit_bytes).max().unwrap();
-        let eligible: Vec<_> = geometry
+        let eligible = eligible_planes(geometry, row_alignment);
+        let mut remaining_prefix: Vec<u64> = geometry
             .planes
             .iter()
             .map(|p| {
-                alias_plane(
-                    p.unit_bytes,
-                    largest,
-                    row_bytes,
-                    geometry.page_bytes(),
-                    row_alignment,
-                )
+                (geometry.page_capacity * p.unit_bytes).div_ceil(row_alignment) * row_alignment
             })
             .collect();
+        // Order eligible backing chunks by descending logical-page interval midpoint so
+        // wider granules sit centered within the matching page band of denser planes
+        // rather than extending a row's enclosing conflict range across adjacent bands.
+        struct PlannedChunk {
+            midpoint: u64,
+            page_end: u64,
+            unit_bytes: u64,
+            plane: usize,
+            offset: u64,
+            bytes: u64,
+        }
+        let mut planned = Vec::new();
         for (plane, p) in geometry.planes.iter().enumerate() {
             if !eligible[plane] {
-                chunks.push(Chunk {
-                    plane,
-                    offset: 0,
-                    bytes: (geometry.page_capacity * p.unit_bytes).div_ceil(row_alignment)
-                        * row_alignment,
-                    row_offset: cursor,
-                    row_bytes: 0,
-                });
+                continue;
             }
-        }
-        for group_id in (0..geometry.page_capacity.div_ceil(group)).rev() {
-            let first = group_id * group;
-            let last = (first + group).min(geometry.page_capacity);
-            for (plane, p) in geometry.planes.iter().enumerate() {
-                if !eligible[plane] {
-                    continue;
-                }
+            let plane_aligned = remaining_prefix[plane];
+            for group_id in 0..geometry.page_capacity.div_ceil(group) {
+                let first = group_id * group;
+                let last = (first + group).min(geometry.page_capacity);
                 let offset = first * p.unit_bytes / row_alignment * row_alignment;
                 let end = if last == geometry.page_capacity {
-                    (last * p.unit_bytes).div_ceil(row_alignment) * row_alignment
+                    plane_aligned
                 } else {
                     last * p.unit_bytes / row_alignment * row_alignment
                 };
                 if end == offset {
                     continue;
                 }
-                let bytes = end - offset;
-                let mapped = bytes.min(row_end.saturating_sub(cursor));
-                let chunk = Chunk {
+                let page_start = offset / p.unit_bytes;
+                let page_end = end.div_ceil(p.unit_bytes).min(geometry.page_capacity);
+                planned.push(PlannedChunk {
+                    midpoint: page_start.saturating_add(page_end),
+                    page_end,
+                    unit_bytes: p.unit_bytes,
                     plane,
                     offset,
-                    bytes: if mapped == 0 { bytes } else { mapped },
-                    row_offset: cursor,
-                    row_bytes: mapped,
-                };
-                chunk.record_conflicts(geometry, execution, &mut aliases);
-                chunks.push(chunk);
-                cursor += mapped;
-                if mapped > 0 && mapped < bytes {
-                    // NVIDIA Linux driver 615.71.10 rejects partial-handle cuMemMap aliases on
-                    // Blackwell VMM allocations when a trailing unaliased tail shares the handle.
-                    // Keep the unaliased plane tail as an independent physical handle.
-                    chunks.push(Chunk {
-                        plane,
-                        offset: offset + mapped,
-                        bytes: bytes - mapped,
-                        row_offset: cursor,
-                        row_bytes: 0,
-                    });
-                }
+                    bytes: end - offset,
+                });
             }
+        }
+        // Within each plane, chunks partition [0, plane_aligned) contiguously and both
+        // midpoint and page_end are monotone in offset, so sorting visits each eligible
+        // plane in strictly descending offset order.
+        planned.sort_unstable_by_key(|c| {
+            (
+                std::cmp::Reverse(c.midpoint),
+                std::cmp::Reverse(c.page_end),
+                std::cmp::Reverse(c.unit_bytes),
+                c.plane,
+                std::cmp::Reverse(c.offset),
+            )
+        });
+        for item in planned {
             if cursor == row_end {
-                for (plane, p) in geometry.planes.iter().enumerate() {
-                    if !eligible[plane] {
-                        continue;
-                    }
-                    let bytes = first * p.unit_bytes / row_alignment * row_alignment;
-                    if bytes != 0 {
-                        chunks.push(Chunk {
-                            plane,
-                            offset: 0,
-                            bytes,
-                            row_offset: cursor,
-                            row_bytes: 0,
-                        });
-                    }
-                }
                 break;
+            }
+            debug_assert_eq!(remaining_prefix[item.plane], item.offset + item.bytes);
+            let mapped = item.bytes.min(row_end - cursor);
+            let chunk = Chunk {
+                plane: item.plane,
+                offset: item.offset,
+                bytes: mapped,
+                row_offset: cursor,
+                row_bytes: mapped,
+            };
+            chunk.record_conflicts(geometry, execution, &mut aliases);
+            chunks.push(chunk);
+            cursor += mapped;
+            remaining_prefix[item.plane] = item.offset;
+            if mapped < item.bytes {
+                // NVIDIA Linux driver 615.71.10 rejects partial-handle cuMemMap aliases on
+                // Blackwell VMM allocations when a trailing unaliased tail shares the handle.
+                // Keep the unaliased plane tail as an independent physical handle.
+                chunks.push(Chunk {
+                    plane: item.plane,
+                    offset: item.offset + mapped,
+                    bytes: item.bytes - mapped,
+                    row_offset: cursor,
+                    row_bytes: 0,
+                });
+                break;
+            }
+        }
+        for (plane, bytes) in remaining_prefix.into_iter().enumerate() {
+            if bytes > 0 {
+                chunks.push(Chunk {
+                    plane,
+                    offset: 0,
+                    bytes,
+                    row_offset: cursor,
+                    row_bytes: 0,
+                });
             }
         }
         if cursor < row_end {
@@ -523,7 +652,7 @@ fn compact_cache_layouts_with_readers(
     Ok((before, after))
 }
 
-fn plan_mapping_handles(
+pub(super) fn plan_mapping_handles(
     geometry: &[CacheGeometry],
     layouts: &mut [Layout],
     execution: u64,
@@ -534,54 +663,178 @@ fn plan_mapping_handles(
     // Preserve individual alias ranges when the normal plan fits, then
     // preserve all occupied low-page prefixes where longer runs suffice.
     // Only explore larger page groups if that plan still exhausts the range.
-    // Stop modifying further ranks as soon as the aggregate drops below limit.
-    let mut granules = 0u64;
-    while total >= limit {
-        let mut whole_planes = granules > 0;
-        for ((layout, g), (row, planes, charge)) in
-            layouts.iter_mut().zip(geometry).zip(&mut counts)
-        {
-            if total < limit {
-                break;
-            }
-            let candidate = if granules == 0 {
-                layout.pack_prefixes(g, execution)
-            } else {
-                let densest = g.planes.iter().map(|p| p.unit_bytes).max().unwrap();
-                let group = granules
-                    .saturating_mul(layout.alignment)
-                    .div_ceil(densest)
-                    .min(g.page_capacity);
-                whole_planes &= group == g.page_capacity;
-                let mut candidate = Layout::grouped(g, execution, layout.alignment, group)?;
-                candidate.pack_rows(g)?;
-                Some(candidate)
-            };
-            if let Some(candidate) = candidate {
-                let cost = candidate.handle_charge(*row, planes)?;
-                if cost < *charge {
-                    total -= *charge - cost;
-                    *charge = cost;
-                    *layout = candidate;
+    if total < limit {
+        return Ok(total);
+    }
+    for ((layout, g), (row, planes, charge)) in
+        layouts.iter_mut().zip(geometry).zip(&mut counts)
+    {
+        if let Some(candidate) = layout.pack_prefixes(g, execution) {
+            let cost = candidate.handle_charge(*row, planes)?;
+            if cost < *charge {
+                total -= *charge - cost;
+                *charge = cost;
+                *layout = candidate;
+                if total < limit {
+                    return Ok(total);
                 }
             }
         }
-        if whole_planes {
-            break;
-        }
-        granules = if granules == 0 {
-            2
-        } else {
-            granules.saturating_mul(2)
-        };
     }
-    if total >= limit {
+
+    // Prefix packing alone still exceeds the local handle limit. Search uniformly across
+    // ranks for the smallest granule multiple that fits under `limit` so identical ranks
+    // stay symmetric and a near-miss does not double conflict spans by jumping 2x.
+    let cache_sum: u64 = counts.iter().map(|(_, _, charge)| *charge).sum();
+    let fixed = total.saturating_sub(cache_sum);
+    if fixed >= limit {
         let shortfall = total - limit + 1;
         return Err(invalid(format!(
-            "estimated VMM mapping handles ({total}) exceed local handle limit ({limit}) by {shortfall} after compaction"
+            "KV and snapshot mappings require {total} handles (fixed allocations alone need {fixed}), \
+             {shortfall} over the {limit}-handle driver limit; reduce the KV cache or snapshot budget"
         )));
     }
-    Ok(total)
+    let mut best_rank_layouts: Vec<(u64, Layout)> = counts
+        .iter()
+        .zip(layouts.iter())
+        .map(|((_, _, charge), orig)| (*charge, orig.clone()))
+        .collect();
+    let mut evaluate = |granules: u64| -> Result<(u64, Vec<Layout>, bool)> {
+        let mut candidate_total = fixed;
+        let mut candidate_layouts = Vec::with_capacity(layouts.len());
+        let mut all_whole = true;
+        let mut cached: Option<(usize, u64, Layout)> = None;
+        for (rank, ((orig, g), (row, planes, charge))) in
+            layouts.iter().zip(geometry).zip(&counts).enumerate()
+        {
+            let densest = g.planes.iter().map(|p| p.unit_bytes).max().unwrap();
+            let group = granules
+                .saturating_mul(orig.alignment)
+                .div_ceil(densest)
+                .min(g.page_capacity);
+            all_whole &= group == g.page_capacity;
+            let candidate = if let Some((prev_rank, prev_alignment, prev_layout)) = &cached
+                && geometry[*prev_rank] == *g
+                && *prev_alignment == orig.alignment
+            {
+                prev_layout.clone()
+            } else {
+                let mut built = Layout::grouped(g, execution, orig.alignment, group)?;
+                built.pack_rows(g)?;
+                cached = Some((rank, orig.alignment, built.clone()));
+                built
+            };
+            let cost = candidate.handle_charge(*row, planes)?;
+            if cost < best_rank_layouts[rank].0 {
+                best_rank_layouts[rank] = (cost, candidate.clone());
+            }
+            let (chosen_cost, chosen_layout) = if cost < *charge {
+                (cost, candidate)
+            } else {
+                (*charge, orig.clone())
+            };
+            candidate_total = candidate_total
+                .checked_add(chosen_cost)
+                .ok_or_else(|| invalid("mapping handle count overflow"))?;
+            candidate_layouts.push(chosen_layout);
+        }
+        Ok((candidate_total, candidate_layouts, all_whole))
+    };
+
+    let max_granules = layouts
+        .iter()
+        .zip(geometry)
+        .map(|(orig, g)| {
+            if g.page_capacity == 0 {
+                1u64
+            } else {
+                let densest = g.planes.iter().map(|p| p.unit_bytes).max().unwrap() as u128;
+                let needed = (g.page_capacity - 1) as u128 * densest + 1;
+                needed
+                    .div_ceil(orig.alignment as u128)
+                    .clamp(1, u64::MAX as u128) as u64
+            }
+        })
+        .max()
+        .unwrap_or(1);
+
+    let mut lo = 0u64;
+    let mut hi = 1u64;
+    let mut best_total = total;
+    let mut winning: Option<(u64, Vec<Layout>)> = None;
+    loop {
+        let (candidate_total, candidate_layouts, all_whole) = evaluate(hi)?;
+        best_total = best_total.min(candidate_total);
+        if candidate_total < limit {
+            winning = Some((candidate_total, candidate_layouts));
+            break;
+        }
+        if all_whole {
+            break;
+        }
+        lo = hi;
+        hi = hi.saturating_mul(2);
+    }
+
+    let Some((mut winning_total, mut winning_layouts)) = winning else {
+        // `Layout::grouped` followed by `pack_rows` is non-monotonic in `granules`, so a
+        // non-power-of-two width (or per-rank best widths on asymmetric ranks) can fit under
+        // `limit` even when every uniform power of two exceeds it.
+        let mut fallback: Option<(u64, Vec<Layout>)> = None;
+        for g in 3..=max_granules.min(hi) {
+            if g.is_power_of_two() {
+                continue;
+            }
+            let (candidate_total, candidate_layouts, _) = evaluate(g)?;
+            best_total = best_total.min(candidate_total);
+            if candidate_total < limit {
+                fallback = Some((candidate_total, candidate_layouts));
+                break;
+            }
+        }
+        if let Some((fallback_total, fallback_layouts)) = fallback {
+            layouts.clone_from_slice(&fallback_layouts);
+            return Ok(fallback_total);
+        }
+        let mut per_rank_total = fixed;
+        for (cost, _) in &best_rank_layouts {
+            per_rank_total = per_rank_total
+                .checked_add(*cost)
+                .ok_or_else(|| invalid("mapping handle count overflow"))?;
+        }
+        best_total = best_total.min(per_rank_total);
+        if per_rank_total < limit {
+            for (slot, (_, layout)) in layouts.iter_mut().zip(best_rank_layouts) {
+                *slot = layout;
+            }
+            return Ok(per_rank_total);
+        }
+        let shortfall = best_total - limit + 1;
+        return Err(invalid(format!(
+            "estimated VMM mapping handles ({best_total}) exceed local handle limit ({limit}) by {shortfall} after compaction"
+        )));
+    };
+
+    // `Layout::grouped` followed by `pack_rows` is not strictly monotone in `granules`
+    // because changing group width can change cross-band alignment and split counts.
+    // Because `winning` is only replaced when `candidate_total < limit`, the binary search
+    // safely finds a feasible `granules <= hi` without assuming strict monotonicity.
+    let mut left = lo.saturating_add(1);
+    let mut right = hi.saturating_sub(1);
+    while left <= right {
+        let mid = left + (right - left) / 2;
+        let (candidate_total, candidate_layouts, _) = evaluate(mid)?;
+        if candidate_total < limit {
+            winning_total = candidate_total;
+            winning_layouts = candidate_layouts;
+            right = mid - 1;
+        } else {
+            left = mid + 1;
+        }
+    }
+
+    layouts.clone_from_slice(&winning_layouts);
+    Ok(winning_total)
 }
 
 #[cfg(test)]
@@ -611,26 +864,6 @@ mod tests {
             codec_fields: Vec::new(),
             snapshot_pages: Vec::new(),
         }
-    }
-
-    fn conflicts(layout: &Layout, geometry: &CacheGeometry, row: u64) -> BTreeSet<u64> {
-        let start = row * geometry.row.unit_bytes;
-        let end = start + geometry.row.unit_bytes;
-        let mut pages = BTreeSet::new();
-        for chunk in &layout.chunks {
-            let low = start.max(chunk.row_offset);
-            let high = end.min(chunk.row_offset + chunk.row_bytes);
-            if low < high {
-                let unit = geometry.planes[chunk.plane].unit_bytes;
-                pages.extend(
-                    (chunk.offset + low - chunk.row_offset) / unit
-                        ..(chunk.offset + high - chunk.row_offset)
-                            .div_ceil(unit)
-                            .min(geometry.page_capacity),
-                );
-            }
-        }
-        pages
     }
 
     #[test]
@@ -670,8 +903,8 @@ mod tests {
             assert!(packed.chunks.len() <= before.chunks.len());
             for row in 0..rows {
                 assert_eq!(
-                    conflicts(&before, &geometry, row),
-                    conflicts(&packed, &geometry, row),
+                    before.row_conflicts(&geometry, row),
+                    packed.row_conflicts(&geometry, row),
                     "row {row}"
                 );
             }
@@ -728,8 +961,8 @@ mod tests {
                     assert!(packed.chunks.len() <= before.chunks.len());
                     for row in 0..geometry.row_capacity {
                         assert_eq!(
-                            conflicts(&before, &geometry, row),
-                            conflicts(&packed, &geometry, row)
+                            before.row_conflicts(&geometry, row),
+                            packed.row_conflicts(&geometry, row)
                         );
                     }
                     for plane in 0..8 {
@@ -804,7 +1037,7 @@ mod tests {
             let mut old_prefix = BTreeSet::new();
             let mut new_prefix = BTreeSet::new();
             for (index, (before, after)) in old.aliases.iter().zip(&candidate.aliases).enumerate() {
-                let touched = conflicts(&candidate, &g, index as u64 + 2);
+                let touched = candidate.row_conflicts(&g, index as u64 + 2);
                 assert_eq!(touched.first().copied(), Some(after.start as u64));
                 assert_eq!(touched.last().copied(), Some((after.end - 1) as u64));
                 assert!(after.start >= before.start);
@@ -853,7 +1086,7 @@ mod tests {
                 .collect();
             pieces.sort_unstable();
             assert_eq!(pieces, [(0, a, a), (a, a, 0)]);
-            assert_eq!(conflicts(&layout, &g, 1), BTreeSet::from([0]));
+            assert_eq!(layout.row_conflicts(&g, 1), BTreeSet::from([0]));
         }
     }
 
@@ -900,7 +1133,7 @@ mod tests {
                     .all(|c| c.row_bytes == 0 || c.row_bytes == c.bytes)
             );
             for (row, range) in layout.aliases.iter().enumerate() {
-                let touched = conflicts(&layout, g, row as u64 + 2);
+                let touched = layout.row_conflicts(g, row as u64 + 2);
                 assert_eq!(touched.first().copied(), Some(range.start as u64));
                 assert_eq!(touched.last().copied(), Some((range.end - 1) as u64));
             }
@@ -1057,7 +1290,7 @@ mod tests {
         assert_eq!(layout.aliases.len(), 16);
         let mut unconflicted = 0usize;
         for (snapshot, range) in layout.aliases.iter().enumerate() {
-            let pages = conflicts(&layout, &geometry, 8 + snapshot as u64);
+            let pages = layout.row_conflicts(&geometry, 8 + snapshot as u64);
             if pages.is_empty() {
                 assert_eq!(range, &(0..0));
                 unconflicted += 1;
@@ -1323,6 +1556,132 @@ mod tests {
                         <= 2 * row_bytes.div_ceil(geometry.page_bytes()) + 16
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pure_attention_and_heterogeneous_rank_unions_prevent_physical_aliasing_overlap() {
+        let alignment = 2 << 20;
+        // Pure-attention geometry: 64 equal K/V planes of 64 KiB, small 256 KiB continuation row.
+        let pure_units = vec![65_536; 64];
+        let pure_geo = geometry(262_144, &pure_units, 4_096, 65 + 512);
+        let pure_layout = Layout::new(&pure_geo, 65, &vec![alignment; 64], alignment).unwrap();
+        pure_layout.verify_physical_invariants(&pure_geo, 65);
+        assert!(
+            pure_layout
+                .aliases
+                .iter()
+                .all(|range| range.end - range.start <= 4)
+        );
+
+        // Heterogeneous TP2 rank union: rank 0 has 1x36864 + 3x18432 + 4 small planes,
+        // rank 1 reverses plane ordering; union must cover every physical page conflict on both ranks.
+        let r0_units = [4_352, 18_432, 4_352, 18_432, 8_704, 36_864, 4_352, 18_432];
+        let r1_units = [18_432, 4_352, 36_864, 8_704, 18_432, 4_352, 18_432, 4_352];
+        let pages = 20_000u64;
+        let execution = 65u64;
+        let snapshots = 500u64;
+        let g0 = geometry(3_043_840, &r0_units, pages, execution + snapshots);
+        let g1 = geometry(3_043_840, &r1_units, pages, execution + snapshots);
+        let l0 = Layout::new(&g0, execution, &vec![alignment; 8], alignment).unwrap();
+        let l1 = Layout::new(&g1, execution, &vec![alignment; 8], alignment).unwrap();
+        l0.verify_physical_invariants(&g0, execution);
+        l1.verify_physical_invariants(&g1, execution);
+        let check_union = |geos: &[CacheGeometry; 2], layouts: &[Layout; 2], max_span: u32| {
+            let union = union_aliases(layouts, snapshots as usize);
+            for (snapshot, range) in union.iter().enumerate() {
+                assert!(
+                    range.end - range.start <= max_span,
+                    "snapshot {snapshot}: {range:?} > {max_span}"
+                );
+                for (geo, layout) in geos.iter().zip(layouts) {
+                    let touched = layout.row_conflicts(geo, execution + snapshot as u64);
+                    for page in touched {
+                        assert!(
+                            range.contains(&(page as u32)),
+                            "live KV page {page} outside TP union {range:?} aliases active snapshot {snapshot}"
+                        );
+                    }
+                }
+            }
+        };
+        let geos = [g0, g1];
+        let mut layouts = [l0, l1];
+        check_union(&geos, &layouts, 172);
+        // Also verify physical invariants and rank-union coverage after handle compaction.
+        let plane_readers = vec![2u64; 8];
+        let c0 = layouts[0].handle_charge(1, &plane_readers).unwrap();
+        let c1 = layouts[1].handle_charge(1, &plane_readers).unwrap();
+        let before = c0 + c1;
+        let tight = before / 2;
+        let after = plan_mapping_handles(
+            &geos,
+            &mut layouts,
+            execution,
+            before,
+            vec![(1, plane_readers.clone(), c0), (1, plane_readers, c1)],
+            tight,
+        )
+        .unwrap();
+        assert!(after < tight);
+        layouts[0].verify_physical_invariants(&geos[0], execution);
+        layouts[1].verify_physical_invariants(&geos[1], execution);
+        check_union(&geos, &layouts, u32::MAX);
+    }
+
+    #[test]
+    fn plan_mapping_handles_finds_non_power_of_two_granule_width_when_all_powers_of_two_exceed_limit() {
+        let alignment = 2 << 20;
+        let pages = 13u64;
+        let execution = 3u64;
+        let snapshots = 1u64;
+        let units = [3 * alignment / 4, alignment / 2];
+        let plane_readers = vec![4u64, 1];
+        let row_bytes = 3 * alignment / 2;
+        let row_readers = 1u64;
+        let g = geometry(row_bytes, &units, pages, execution + snapshots);
+        let densest = units[0];
+
+        // Confirm the non-monotonic counterexample: every power-of-two granule width
+        // (1, 2, 4, 8, 16) charges >= 15 handles/rank (>= 60 across 4 ranks), whereas
+        // granules = 7 (10-page group) charges 14 handles/rank (56 < 60).
+        for pow2 in [1u64, 2, 4, 8, 16] {
+            let group = (pow2 * alignment).div_ceil(densest).min(pages);
+            let mut built = Layout::grouped(&g, execution, alignment, group).unwrap();
+            built.pack_rows(&g).unwrap();
+            let charge = built.handle_charge(row_readers, &plane_readers).unwrap();
+            assert!(
+                charge >= 15,
+                "power-of-two granules {pow2} (group {group}) unexpectedly fit: {charge} < 15"
+            );
+        }
+        let group7 = (7 * alignment).div_ceil(densest).min(pages);
+        assert_eq!(group7, 10);
+        let mut expected = Layout::grouped(&g, execution, alignment, group7).unwrap();
+        expected.pack_rows(&g).unwrap();
+        assert_eq!(
+            expected.handle_charge(row_readers, &plane_readers).unwrap(),
+            14
+        );
+
+        let geos = vec![g.clone(); 4];
+        let initial = Layout::new(&g, execution, &[alignment; 2], alignment).unwrap();
+        let initial_charge = initial.handle_charge(row_readers, &plane_readers).unwrap();
+        let mut layouts = vec![initial; 4];
+        let counts = vec![(row_readers, plane_readers.clone(), initial_charge); 4];
+        let before = initial_charge * 4;
+        let limit = 60u64;
+
+        let after =
+            plan_mapping_handles(&geos, &mut layouts, execution, before, counts, limit).unwrap();
+        assert_eq!(after, 56);
+        for (geo, layout) in geos.iter().zip(&layouts) {
+            assert_eq!(
+                layout.handle_charge(row_readers, &plane_readers).unwrap(),
+                14
+            );
+            assert_eq!(layout.aliases, expected.aliases);
+            layout.verify_physical_invariants(geo, execution);
         }
     }
 }

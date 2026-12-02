@@ -37,6 +37,10 @@ impl crate::store::TierStore for Hooks {
     fn drain_on_shutdown(&mut self) {
         self.0.lock().unwrap().push("drain".into());
     }
+    fn pending_pool_drain(&self) -> usize {
+        self.0.lock().unwrap().push("pending_pool_drain".into());
+        3
+    }
     fn pin_export(
         &mut self,
         tier: crate::pool::Tier,
@@ -54,11 +58,17 @@ impl crate::store::TierStore for Hooks {
         self.0.lock().unwrap().push("take_retiring".into());
         Vec::new()
     }
-    fn retired(&mut self, _: PrefixKey, tier: crate::pool::Tier, how: crate::Retirement) {
+    fn retired(
+        &mut self,
+        _: PrefixKey,
+        tier: crate::pool::Tier,
+        how: crate::Retirement,
+        offered: &[crate::Retiring],
+    ) {
         self.0
             .lock()
             .unwrap()
-            .push(format!("retired {tier:?} {how:?}"));
+            .push(format!("retired {tier:?} {how:?} {}", offered.len()));
     }
 }
 
@@ -71,9 +81,10 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         digest: [1; 16],
     };
     tiers.drain_on_shutdown();
+    assert_eq!(tiers.pending_pool_drain(), 3);
     tiers.set_spill(true);
     assert!(tiers.take_retiring().is_empty());
-    tiers.retired(key, crate::pool::Tier::Dram, crate::Retirement::Moved);
+    tiers.retired(key, crate::pool::Tier::Dram, crate::Retirement::Moved, &[]);
     assert!(matches!(
         tiers.pin_export(crate::pool::Tier::Dram, key, 0, true),
         Err(ExportRefusal::ChainGap)
@@ -82,14 +93,16 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         *hooks.0.lock().unwrap(),
         [
             "drain",
+            "pending_pool_drain",
             "spill true",
             "take_retiring",
-            "retired Dram Moved",
+            "retired Dram Moved 0",
             "pin Dram"
         ]
     );
     // With no tiers there is nothing to reach.
     let mut none = Tiers::new(None);
+    assert_eq!(none.pending_pool_drain(), 0);
     assert!(none.take_retiring().is_empty());
     assert!(matches!(
         none.pin_export(crate::pool::Tier::Dram, key, 0, true),

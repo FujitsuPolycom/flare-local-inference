@@ -84,6 +84,7 @@ struct Inbound {
     disk_started: Option<Instant>,
     used_disk: bool,
     disk_bytes: u64,
+    disk_pages: usize,
     error: Option<Error>,
     /// The upload from memory slots has been handed to the memory store.
     uploading: bool,
@@ -372,6 +373,7 @@ impl CompositeStore {
             } else {
                 Tier::Nvme
             },
+            pooled: false,
             estimated_seconds: disk_bytes as f64 / self.disk_inbound_rate.get().max(1.0)
                 + bytes as f64 / memory_rate,
             chain,
@@ -467,18 +469,21 @@ impl CompositeStore {
         self.drop_evicted_copies();
         let reserved_file = matches!(&reserved, Ok(Some(_)));
         let reserved = match reserved {
-            Ok(None) => self
-                .disk
-                .reserve_capture(
-                    key,
-                    parent,
-                    outbound.bucket,
-                    outbound.tail_pages,
-                    row,
-                    false,
-                    role,
-                )
-                .map(|_| ()),
+            Ok(None) => match self.disk.reserve_capture(
+                key,
+                parent,
+                outbound.bucket,
+                outbound.tail_pages,
+                row,
+                false,
+                role,
+            ) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(invalid(
+                    "host record cannot be indexed while reclamation or another write is pending",
+                )),
+                Err(error) => Err(error),
+            },
             Ok(Some(_)) => Ok(()),
             Err(error) => Err(error),
         };
@@ -753,7 +758,9 @@ impl CompositeStore {
                 .is_some_and(|parked| !parked.writing);
             return if idle { self.spill(ancestor) } else { None };
         }
-        if self.retry_after.is_some_and(|at| Instant::now() < at) {
+        if self.retry_after.is_some_and(|at| Instant::now() < at)
+            || self.disk.has_pending_reclaim(key)
+        {
             return None;
         }
         let parked = self.parked.get(&key)?;
@@ -869,6 +876,16 @@ impl CompositeStore {
             .ok_or_else(|| invalid("host chain names a record that is not indexed on disk"))?;
         let path = source.path.clone();
         let header = source.header.clone();
+        if needed > 0 {
+            if !self.memory.fits(needed) {
+                return Err(invalid("no host memory slots could be freed for the record"));
+            }
+            let short = self.memory.shortfall(needed);
+            if short > 0 {
+                self.spill_parked(short);
+                return Err(invalid("no host memory slots could be freed for the record"));
+            }
+        }
         let record = self
             .memory
             .allocate_record(key, bucket, tail_pages, row)?
@@ -949,9 +966,12 @@ impl CompositeStore {
                 Ok(()) => {
                     inbound.disk_started.get_or_insert_with(Instant::now);
                     inbound.used_disk = true;
+                    inbound.disk_pages += tail_pages;
                     inbound.nodes[index].state = NodeState::Reading;
                     inbound.reads += 1;
-                    self.disk_inbound_rate.started();
+                    if inbound.chain.pages > 0 && tail_pages > 0 {
+                        self.disk_inbound_rate.started();
+                    }
                 }
                 Err(error) => {
                     inbound.error.get_or_insert(error);
@@ -1058,10 +1078,13 @@ impl CompositeStore {
                 if inbound.reads == 0
                     && let Some(started) = inbound.disk_started
                 {
-                    self.disk_inbound_rate
-                        .observe(inbound.disk_bytes, started.elapsed());
+                    if inbound.chain.pages > 0 && inbound.disk_pages > 0 {
+                        self.disk_inbound_rate
+                            .observe(inbound.disk_bytes, started.elapsed());
+                    }
                     inbound.disk_started = None;
                     inbound.disk_bytes = 0;
+                    inbound.disk_pages = 0;
                 }
                 // The copy is complete: a durable resident, pinned for the upload.
                 let completed = if let Some((header, payload)) = packed_read {
@@ -1266,11 +1289,19 @@ impl HostStore for CompositeStore {
             return Ok(StoreOutcome::Retry(StoreReason::Inflight));
         }
         let (parent, tail) = self.disk.plan_record(checkpoint);
-        let needed = self.memory.layout().record_slots(tail.len(), !covered);
-        if self.memory.fits(needed) && self.memory.free_retention_slots() < needed {
+        let needed = if covered {
+            0
+        } else {
+            self.memory.layout().record_slots(tail.len(), true)
+        };
+        if needed > 0 && self.memory.fits(needed) && self.memory.free_retention_slots() < needed {
             self.thin_rows_for(needed);
         }
-        let short = self.memory.shortfall(needed);
+        let short = if needed > 0 {
+            self.memory.shortfall(needed)
+        } else {
+            0
+        };
         if short > 0 && short > self.spillable_slots() {
             if let Some(parent) = &parent
                 && (self.outbound.contains_key(parent) || self.unwritten_ancestor(parent).is_some())
@@ -1290,6 +1321,11 @@ impl HostStore for CompositeStore {
             }
             self.drop_evicted_copies();
             return result;
+        }
+        if short > 0 {
+            self.stats.store_skipped += 1;
+            self.spill_parked(short);
+            return Ok(StoreOutcome::Retry(StoreReason::Slabs));
         }
         // The parent stays in the disk index while the memory copy is in
         // flight, so the record can be reserved under it once its tail lands.
@@ -1402,6 +1438,7 @@ impl HostStore for CompositeStore {
             disk_started: None,
             used_disk: false,
             disk_bytes: 0,
+            disk_pages: 0,
             error: None,
             uploading: false,
         };
@@ -1491,6 +1528,9 @@ impl HostStore for CompositeStore {
                 TransportEvent::Stored { id, result, header } if self.jobs.contains_key(&id) => {
                     self.disk_stored(id, result, header)
                 }
+                TransportEvent::StoreInvalidated { id, error } if self.jobs.contains_key(&id) => {
+                    self.disk_stored(id, Err(error), None)
+                }
                 TransportEvent::Fetched { id, result } if self.jobs.contains_key(&id) => {
                     self.disk_read(id, result, events)
                 }
@@ -1574,6 +1614,8 @@ impl HostStore for CompositeStore {
             memory_bytes: memory.memory_bytes,
             disk_records: disk.disk_records,
             disk_bytes: disk.disk_bytes,
+            disk_reserved_records: disk.disk_reserved_records,
+            disk_reserved_bytes: disk.disk_reserved_bytes,
             row_refills: disk.row_refills,
             packed_records: std::array::from_fn(|i| {
                 disk.packed_records[i] + memory.packed_records[i]
@@ -1766,8 +1808,8 @@ impl crate::store::TierStore for CompositeStore {
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         self.disk.retirement_predecessor(key, candidates)
     }
-    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement) {
-        self.disk.retired(key, tier, how);
+    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement, offered: &[Retiring]) {
+        self.disk.retired(key, tier, how, offered);
     }
 }
 
@@ -4345,7 +4387,7 @@ mod tests {
                 } else {
                     Retirement::Failed
                 };
-                store.retired(r.key, r.tier, how);
+                store.retired(r.key, r.tier, how, &[]);
             }
             if old.iter().all(|r| !store.disk.index().contains(&r.key)) {
                 store.set_spill(false);
@@ -4405,7 +4447,7 @@ mod tests {
         let retiring = store.take_retiring();
         assert_eq!(retiring.len(), 1);
         assert_eq!(retiring[0].key, root.key);
-        store.retired(root.key, PoolTier::Nvme, Retirement::Failed);
+        store.retired(root.key, PoolTier::Nvme, Retirement::Failed, &[]);
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
@@ -4589,9 +4631,10 @@ mod tests {
                 (
                     stats.memory_records,
                     stats.disk_records,
+                    stats.disk_reserved_records,
                     stats.parked_records
                 ),
-                (2, 2, 1)
+                (2, 1, 1, 1)
             );
             println!("published");
             std::io::stdout().flush().unwrap();
@@ -5312,7 +5355,7 @@ mod tests {
         assert!(store.disk.index().contains(&roots[0].key));
 
         // When the manager holds it, the file and its memory copy go.
-        store.retired(roots[0].key, PoolTier::Nvme, Retirement::Moved);
+        store.retired(roots[0].key, PoolTier::Nvme, Retirement::Moved, &[]);
         store.poll(&mut events).unwrap();
         assert!(!store.disk.index().contains(&roots[0].key));
         poll_until(&mut store, &mut events, |store| {
@@ -6159,6 +6202,332 @@ mod tests {
         }
         store.close().unwrap();
         drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn populate_durable_and_parked(
+        store: &mut CompositeStore,
+        ids: &mut Ids,
+    ) -> (PublishedCheckpoint, PublishedCheckpoint) {
+        let durable = parked_root(store, ids, 1, 640);
+        store.spill_parked(13);
+        let mut events = Vec::new();
+        poll_until(store, &mut events, |s| s.outbound.is_empty());
+        assert!(store.memory.record(&durable.key).unwrap().durable);
+        let parked = parked_root(store, ids, 2, 640);
+        assert!(!store.parked[&parked.key].writing);
+        (durable, parked)
+    }
+
+    #[test]
+    fn doomed_store_preserves_durable_l1_records_and_spills_parked() {
+        let Some(directory) = test_directory("composite", "doomed-store") else {
+            return;
+        };
+        // 28 warm slots: 13 (durable clean) + 13 (unspilled parked) + 2 free.
+        let mut store = composite(&directory, 22, 2, 1 << 30);
+        let mut ids = Ids::new();
+        let (durable, parked) = populate_durable_and_parked(&mut store, &mut ids);
+        assert_eq!(store.spillable_slots(), 13);
+
+        // Incoming 16-slot record (13 pages + 3 row slots): free+clean=15 < 16,
+        // so short=1 <= spillable_slots=13.
+        let incoming_history = history(832);
+        let incoming = checkpoint(
+            &mut ids,
+            &incoming_history,
+            832,
+            None,
+            pages(0..13),
+            13,
+            StateSlotId(3),
+        );
+        assert_eq!(
+            store.store(&incoming).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        assert!(store.parked[&parked.key].writing);
+        assert!(
+            store.memory.record(&durable.key).is_some(),
+            "doomed store must not evict durable clean L1 records"
+        );
+        assert_eq!(store.stats().memory_records, 2);
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn doomed_start_read_preserves_durable_l1_records_and_spills_parked() {
+        let Some(directory) = test_directory("composite", "doomed-start-read") else {
+            return;
+        };
+        // 28 warm slots: 13 (durable clean) + 13 (unspilled parked) + 2 free.
+        let mut store = composite(&directory, 22, 2, 1 << 30);
+        let mut ids = Ids::new();
+
+        // Commit a 16-slot record to disk and drop its L1 copy so it must be read from disk.
+        let cold = parked_root(&mut store, &mut ids, 3, 832);
+        store.spill_parked(16);
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
+        assert!(store.disk.index().node(&cold.key).unwrap().ready);
+        store.remove_copy(cold.key);
+        assert!(store.memory.record(&cold.key).is_none());
+
+        // Populate L1 with 13-slot durable clean + 13-slot unspilled parked.
+        let (durable, parked) = populate_durable_and_parked(&mut store, &mut ids);
+
+        // Reading `cold` (16 slots) cannot fit without spilling `parked` (short=1).
+        let err = store
+            .start_read(cold.key, cold.key, 13, cold.bucket, true)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no host memory slots could be freed for the record"),
+            "{err}"
+        );
+        assert!(store.parked[&parked.key].writing);
+        assert!(
+            store.memory.record(&durable.key).is_some(),
+            "doomed start_read must not evict durable clean L1 records"
+        );
+        assert_eq!(store.stats().memory_records, 2);
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn disk_stats_separate_committed_records_from_reserved_entries() {
+        let Some(directory) = test_directory("composite", "disk-stats-sep") else {
+            return;
+        };
+        let mut store = composite(&directory, 32, 4, 1 << 30);
+        let mut ids = Ids::new();
+        let accounting = |store: &CompositeStore| {
+            let stats = store.stats();
+            (
+                stats.disk_records,
+                stats.disk_bytes,
+                stats.disk_reserved_records,
+                stats.disk_reserved_bytes,
+                stats.parked_records,
+            )
+        };
+
+        assert_eq!(accounting(&store), (0, 0, 0, 0, 0));
+
+        // Parked before spill: counted in disk_reserved_*, not disk_records/disk_bytes.
+        let first = parked_root(&mut store, &mut ids, 1, 640);
+        let first_len = store
+            .disk
+            .record(&first.key)
+            .unwrap()
+            .header
+            .length_with_row();
+        assert_eq!(accounting(&store), (0, 0, 1, first_len, 1));
+
+        // After spill commits: moved to disk_records/disk_bytes; reserved returns to 0.
+        store.spill_parked(13);
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
+        assert_eq!(accounting(&store), (1, first_len, 0, 0, 0));
+
+        // Expire/remove committed record: both committed and reserved drop to 0.
+        store.disk.expire(first.key).unwrap();
+        assert_eq!(accounting(&store), (0, 0, 0, 0, 0));
+        assert_eq!(store.disk.used(), 0);
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn covered_zero_slot_endpoint_stores_while_staged_io_occupies_intake() {
+        let Some(directory) = test_directory("composite", "covered-zero-slot-intake") else {
+            return;
+        };
+        let mut store = composite(&directory, 16, 2, 1 << 30);
+        let full = history(256);
+        let mut ids = Ids::new();
+        let mut message = checkpoint(
+            &mut ids,
+            &full,
+            128,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        message.capture_role = crate::CaptureRole::Message;
+        written(&mut store, &message, None, 1);
+        store.memory.pin_record(&message.key).unwrap();
+
+        // Occupy every free slab to simulate staged I/O consuming intake headroom so
+        // shortfall(0) > 0 while spillable_slots() == 0.
+        let free = store.memory.pool().free_slots();
+        let staged = store.memory.pool().allocate(free).unwrap();
+        assert!(store.memory.shortfall(0) > 0);
+        assert_eq!(store.spillable_slots(), 0);
+
+        // A same-page Endpoint covered by the ready Message requires 0 slots and must
+        // queue through memory.store_empty without taking the direct-to-disk bypass.
+        let mut endpoint = checkpoint(
+            &mut ids,
+            &full,
+            134,
+            Some(128),
+            pages(0..2),
+            0,
+            StateSlotId(2),
+        );
+        endpoint.capture_role = crate::CaptureRole::Endpoint;
+        assert_eq!(store.store(&endpoint).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store.stats().store_skipped, 0);
+        assert!(store.outbound.contains_key(&endpoint.key));
+        assert!(store.memory.index().node(&endpoint.key).is_some());
+        assert_eq!(store.disk.stats().outbound_in_flight, 0);
+
+        store.memory.pool().release(staged);
+        store.memory.unpin_record(&message.key).unwrap();
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn row_only_disk_restore_does_not_train_bulk_disk_inbound_rate() {
+        let Some(directory) = test_directory("composite", "row-only-disk-rate") else {
+            return;
+        };
+        let mut store = composite(&directory, 48, 4, 1 << 30);
+        let full = history(1000);
+        let mut ids = Ids::new();
+        let root = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS + 5,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        written(&mut store, &root, None, 1);
+        store.memory.remove_record(&root.key).unwrap();
+
+        // Lookup from `2 * PAGE_TOKENS` requires 0 KV pages (row-only disk restore).
+        let hit = store.lookup(&full, 2 * PAGE_TOKENS, u64::MAX).unwrap();
+        assert_eq!((hit.key, hit.tier, hit.pages), (root.key, Tier::Nvme, 0));
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: root.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |store| store.inbound.is_empty());
+        assert_eq!(
+            store.disk_inbound_rate.get(),
+            INITIAL_STAGED_DISK_RATE,
+            "row-only disk restore must not train bulk disk_inbound_rate"
+        );
+
+        // A bulk disk restore (`pages > 0`) still trains `disk_inbound_rate`.
+        store.memory.remove_record(&root.key).unwrap();
+        let bulk_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert_eq!(
+            (bulk_hit.key, bulk_hit.tier, bulk_hit.pages),
+            (root.key, Tier::Nvme, 2)
+        );
+        store
+            .fetch(
+                bulk_hit,
+                InboundTicket {
+                    key: root.key,
+                    pages: vec![PageId(100), PageId(101)],
+                    slot: StateSlotId(3),
+                },
+            )
+            .unwrap();
+        events.clear();
+        poll_until(&mut store, &mut events, |store| store.inbound.is_empty());
+        assert!(store.disk_inbound_rate.get() != INITIAL_STAGED_DISK_RATE);
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn spill_store_invalidated_completes_through_disk_stored_and_cleans_up() {
+        let Some(directory) = test_directory("composite", "spill-store-invalidated") else {
+            return;
+        };
+        for recovers in [true, false] {
+            let sub = directory.join(if recovers { "recovers" } else { "drops" });
+            fs::create_dir_all(&sub).unwrap();
+            let fail_dir_sync = sub.join("fail-dir-sync");
+            let mut store = composite_with_faults(
+                &sub,
+                32,
+                4,
+                1 << 30,
+                crate::disk::Faults {
+                    fail_dir_sync: Some(fail_dir_sync.clone()),
+                    ..crate::disk::Faults::default()
+                },
+            );
+            // Drive spill retries explicitly so `poll()` does not auto-launch the
+            // second attempt before we inspect the post-first-failure state.
+            store.disk.preserve_committed = true;
+            let mut ids = Ids::new();
+            let root = parked_root(&mut store, &mut ids, 1, 640);
+            let mut events = Vec::new();
+
+            // Arm post-rename directory-sync failure so `Staged` emits `StoreInvalidated`
+            // for the composite spill job.
+            fs::write(&fail_dir_sync, b"fail").unwrap();
+            store.spill_parked(10);
+            assert!(store.parked[&root.key].writing);
+            assert_eq!(store.jobs.len(), 1);
+
+            poll_until(&mut store, &mut events, |s| {
+                !s.parked.get(&root.key).is_some_and(|p| p.writing)
+            });
+            assert_eq!(store.parked[&root.key].failures, 1);
+            assert!(store.jobs.is_empty());
+            assert!(store.outbound[&root.key].write.is_none());
+            assert_eq!(store.stats().store_failed, 0);
+
+            if recovers {
+                fs::remove_file(&fail_dir_sync).unwrap();
+            }
+            store.spill_parked(10);
+            assert!(store.parked[&root.key].writing);
+            poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
+            assert!(store.jobs.is_empty());
+            assert!(store.parked.is_empty());
+            if recovers {
+                assert!(store.disk.index().node(&root.key).unwrap().ready);
+                assert!(store.memory.record(&root.key).unwrap().durable);
+                assert_eq!(store.stats().store_failed, 0);
+            } else {
+                assert!(store.memory.record(&root.key).is_none());
+                assert!(store.disk.index().node(&root.key).is_none());
+                assert_eq!(store.stats().store_failed, 1);
+            }
+
+            store.close().unwrap();
+            drop(store);
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 }

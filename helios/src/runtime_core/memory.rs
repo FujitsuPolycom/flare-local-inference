@@ -526,6 +526,10 @@ fn capacities(
             })
             .collect();
         let largest = planes.iter().map(|(_, s)| s.unit_bytes).max().unwrap();
+        let largest_count = planes
+            .iter()
+            .filter(|(_, s)| s.unit_bytes == largest)
+            .count() as u64;
         let page: u64 = planes.iter().map(|(_, s)| s.unit_bytes).sum();
         let borrowed: u64 = planes
             .iter()
@@ -533,6 +537,7 @@ fn capacities(
                 super::cache_memory::alias_plane(
                     s.unit_bytes,
                     largest,
+                    largest_count,
                     unit,
                     page,
                     a.alignment as u64,
