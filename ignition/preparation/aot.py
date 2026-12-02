@@ -1221,8 +1221,11 @@ class ForwardCache:
         if any(errors):
             raise RuntimeError(f"compiled forward materialization failed: {errors}")
         ordered_names = allocation_order(functions, sizes, coordinator)
+        from .inductor_tuning import _unchanged_frozen, _uses_default_portable_freeze
+
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
+        default_freeze = _uses_default_portable_freeze(selections)
         published, released = [], 0
         with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
@@ -1256,10 +1259,11 @@ class ForwardCache:
                     raise
                 failure = None
                 try:
+                    unchanged = bound.cache_hit and default_freeze and _unchanged_frozen(selections, bound)
                     selections.freeze(bound)
                     rel_path, _ = paths[name, variant]
                     local_path = _resolve_shared_path(self.root, rel_path)
-                    if compilers[name, variant] == share:
+                    if compilers[name, variant] == share and not unchanged:
                         bound.artifact.save_compiled_function(str(local_path))
                         published.append(rel_path)
                     if stream:
@@ -1375,13 +1379,14 @@ class ForwardCache:
             if progress is not None:
                 progress.update(f"{name} · {operation}")
 
-        from .inductor_tuning import InductorSelections
+        from .inductor_tuning import InductorSelections, _unchanged_frozen, _uses_default_portable_freeze
 
         if selections is None:
             selections = InductorSelections(self.device, lock_gpu_clocks=self.lock_gpu_clocks,
                                         source_identity=self.root.name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not hasattr(bound.artifact._artifacts.compiled_fn.artifact, '_flare_graph'):
+        rewritten = not hasattr(bound.artifact._artifacts.compiled_fn.artifact, '_flare_graph')
+        if rewritten:
             bound.artifact.save_compiled_function(str(path))
             cached = bound.cache_hit
             bound = self._load(bound.owner, path, required=True, before_run=before_run)
@@ -1389,7 +1394,11 @@ class ForwardCache:
         report("warming restored forward" if bound.cache_hit else "warming compiled forward")
         selections.register(bound)
         selections.warm(bound, warmup, before_run=before_run)
+        unchanged = (bound.cache_hit and not rewritten
+                     and _uses_default_portable_freeze(selections)
+                     and _unchanged_frozen(selections, bound))
         selections.freeze(bound)
-        report("saving compiled forward")
-        bound.artifact.save_compiled_function(str(path))
+        if not unchanged:
+            report("saving compiled forward")
+            bound.artifact.save_compiled_function(str(path))
         return bound
