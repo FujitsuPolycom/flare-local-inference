@@ -837,7 +837,9 @@ impl NativeModel {
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
             if !engram.is_empty() {
-                let phase = progress.phase("Prepare embedding tables", None);
+                let progress_total = (resident_bytes != 0).then_some(resident_bytes);
+                let phase = progress.phase("Prepare embedding tables", progress_total);
+                phase.advance_bytes(0);
                 let storage = options.embedding_table_storage.unwrap_or_default();
                 let group_budget = embedding_table_cache_bytes / engram.len() as u64;
                 // Open direct-I/O handles only for containers that actually carry embedding
@@ -865,26 +867,54 @@ impl NativeModel {
                     .iter()
                     .flat_map(|(index, _)| &index.tables)
                     .any(|table| table.prefetch.is_some());
+                // Shard groups are independent. Load them concurrently, then join in
+                // group order so binding order and final state remain deterministic.
                 let mut bindings = Vec::new();
-                for ((index, ranks), tokens) in engram.into_iter().zip(engram_tokens) {
-                    let first = ranks[0];
-                    let shared = crate::engram::Shared::new(
-                        index,
-                        &direct_files,
-                        ranks.len(),
-                        tokens,
-                        model.ranks[first].context as usize,
-                        devices[first],
-                        storage,
-                        group_budget,
-                        options.embedding_workers(),
-                        embedding_table_resident_scales,
-                        embedding_table_prefetch,
-                    )?;
-                    for (delivery_rank, local) in ranks.into_iter().enumerate() {
-                        bindings.push((local, shared.clone(), delivery_rank));
+                let groups: Vec<_> = engram.into_iter().zip(engram_tokens).collect();
+                let direct_files = &direct_files;
+                let embedding_workers = options.embedding_workers();
+                let phase_ref = &phase;
+                thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(groups.len());
+                    for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
+                        let first = ranks[0];
+                        let context = model.ranks[first].context as usize;
+                        let device = devices[first];
+                        handles.push(
+                            thread::Builder::new()
+                                .name(format!("flare-engram-rank-{group}"))
+                                .spawn_scoped(scope, move || {
+                                    crate::engram::Shared::new(
+                                        index,
+                                        direct_files,
+                                        ranks.len(),
+                                        tokens,
+                                        context,
+                                        device,
+                                        storage,
+                                        group_budget,
+                                        embedding_workers,
+                                        embedding_table_resident_scales,
+                                        embedding_table_prefetch,
+                                        Some(phase_ref),
+                                    )
+                                    .map(|shared| (ranks, shared))
+                                })
+                                .map_err(|error| {
+                                    invalid(format!("start Engram rank loader: {error}"))
+                                })?,
+                        );
                     }
-                }
+                    for handle in handles {
+                        let (ranks, shared) = handle
+                            .join()
+                            .map_err(|_| invalid("Engram rank loader panicked"))??;
+                        for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                            bindings.push((local, shared.clone(), delivery_rank));
+                        }
+                    }
+                    Ok(())
+                })?;
                 bindings.sort_by_key(|(local, _, _)| *local);
                 model.engram = bindings
                     .into_iter()

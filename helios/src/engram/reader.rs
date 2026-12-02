@@ -7,7 +7,7 @@
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
 use super::{Stats, cache::RowCache};
-use crate::Result;
+use crate::{Result, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
@@ -181,6 +181,15 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
+        // Ask shmem to back the resident tables with transparent huge pages.
+        // This is only a hint: kernels or host policies that do not enable shmem
+        // THP, including `shmem_enabled=never`, keep the existing 4 KiB backing.
+        #[cfg(target_os = "linux")]
+        if writable {
+            unsafe {
+                libc::madvise(address as *mut libc::c_void, nbytes, libc::MADV_HUGEPAGE);
+            }
+        }
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -210,13 +219,19 @@ impl Drop for ResidentMapping {
 const RESIDENT_SEALS: i32 =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 
+// F_SEAL_FUTURE_WRITE requires Linux 5.1+. The read-only resident mapping also
+// uses MADV_POPULATE_READ (Linux 5.14), so this does not raise the existing
+// minimum kernel dependency.
+#[cfg(target_os = "linux")]
+const RESIDENT_FUTURE_SEALS: i32 =
+    libc::F_SEAL_FUTURE_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+
 #[cfg(unix)]
-fn seal_resident(file: &File) -> Result<()> {
-    // The loading threads have joined and their writable mapping is gone.
-    // Kernel-held page references can still make F_SEAL_WRITE temporarily busy.
+fn seal_resident_seals(file: &File, seals: i32) -> Result<()> {
+    // Kernel-held page references can still make the write seal temporarily busy.
     // Publish only after every required seal succeeds; persistent busy state fails.
     for attempt in 0..4 {
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, RESIDENT_SEALS) } == 0 {
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } == 0 {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
@@ -228,8 +243,37 @@ fn seal_resident(file: &File) -> Result<()> {
     unreachable!()
 }
 
+#[cfg(unix)]
+fn seal_resident(file: &File) -> Result<()> {
+    seal_resident_seals(file, RESIDENT_SEALS)
+}
+
+#[cfg(target_os = "linux")]
+fn seal_resident_future(file: &File) -> Result<()> {
+    seal_resident_seals(file, RESIDENT_FUTURE_SEALS)
+}
+
+#[cfg(unix)]
+fn has_resident_seals(seals: i32) -> bool {
+    if seals & RESIDENT_SEALS == RESIDENT_SEALS {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        seals & RESIDENT_FUTURE_SEALS == RESIDENT_FUTURE_SEALS
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 impl Resident {
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
+        Self::load_with_progress(file, plane, None)
+    }
+
+    fn load_with_progress(file: &File, plane: Plane, progress: Option<&Phase>) -> Result<Self> {
         Self::initialize(plane, |address, extent, required| {
             let skip = (plane.offset % BLOCK as u64) as usize;
             let offset = plane.offset - skip as u64;
@@ -255,6 +299,9 @@ impl Resident {
                                         return Err(format!(
                                             "resident Engram read at {source} returned {count}, requires {needed} bytes"
                                         ).into());
+                                    }
+                                    if let Some(phase) = progress {
+                                        phase.advance_bytes(nbytes as u64);
                                     }
                                 }
                                 Ok(())
@@ -354,7 +401,28 @@ impl Resident {
         #[cfg(windows)]
         let address = storage.0;
         fill(address, extent, required)?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            // Keep the populated mapping and make it read-only before sealing.
+            // Remapping a sealed file would discard every populated page table,
+            // requiring a second full populate pass over the resident tables.
+            if unsafe { libc::mprotect(address as *mut libc::c_void, extent, libc::PROT_READ) } != 0
+            {
+                return Err(format!(
+                    "make resident embedding table read-only: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into());
+            }
+            seal_resident_future(&backing)?;
+            Ok(Self {
+                storage,
+                file: backing,
+                skip,
+                nbytes: plane.nbytes,
+            })
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             drop(storage);
             seal_resident(&backing)?;
@@ -373,7 +441,7 @@ impl Resident {
     #[cfg(unix)]
     pub(super) fn from_shared(file: File, plane: Plane) -> Result<Self> {
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || seals & RESIDENT_SEALS != RESIDENT_SEALS {
+        if seals < 0 || !has_resident_seals(seals) {
             return Err("resident embedding table must have immutable size and contents".into());
         }
         let skip = (plane.offset % BLOCK as u64) as usize;
@@ -1291,6 +1359,30 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
+        Self::from_files_with_progress(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            None,
+        )
+    }
+
+    pub(super) fn from_files_with_progress(
+        files: &[Arc<File>],
+        planes: &[Plane; 2],
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        progress: Option<&Phase>,
+    ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
@@ -1299,13 +1391,25 @@ impl Reader {
         }
         let data = if resident {
             Data::Ram([
-                Arc::new(Resident::load(&files[planes[0].file], planes[0])?),
-                Arc::new(Resident::load(&files[planes[1].file], planes[1])?),
+                Arc::new(Resident::load_with_progress(
+                    &files[planes[0].file],
+                    planes[0],
+                    progress,
+                )?),
+                Arc::new(Resident::load_with_progress(
+                    &files[planes[1].file],
+                    planes[1],
+                    progress,
+                )?),
             ])
         } else {
             let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
             if resident_scales {
-                disk.resident_scales = Some(Resident::load(&files[planes[1].file], planes[1])?);
+                disk.resident_scales = Some(Resident::load_with_progress(
+                    &files[planes[1].file],
+                    planes[1],
+                    progress,
+                )?);
                 stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
             }
             if cache_bytes != 0 {

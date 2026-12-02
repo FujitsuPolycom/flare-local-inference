@@ -14,6 +14,7 @@ use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
     execution::{ExecutionManifest, GraphKind, Upload},
+    startup::Phase,
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
@@ -612,6 +613,7 @@ impl Shared {
         workers: usize,
         resident_scales: bool,
         prefetch: bool,
+        progress: Option<&Phase>,
     ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -634,7 +636,7 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files(
+                reader::Reader::from_files_with_progress(
                     files,
                     &table.planes,
                     storage == Storage::Ram,
@@ -643,6 +645,7 @@ impl Shared {
                     stats.clone(),
                     workers,
                     resident_scales,
+                    progress,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

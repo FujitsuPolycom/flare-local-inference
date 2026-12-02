@@ -2927,6 +2927,7 @@ impl Worker {
             }
         };
         phase.finish(format!("http://{}", session.server().address()));
+        progress.complete();
         // A failed advertisement leaves the session serving; the Ready detail reports it.
         let (advertisement, advertisement_error) = match self.settings.advertise {
             true => match crate::mdns::Advertisement::start(session.server()) {

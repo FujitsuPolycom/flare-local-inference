@@ -665,6 +665,7 @@ fn serve(
         "http://{} · {context_tokens} tokens/request",
         server.address()
     ));
+    progress.complete();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
@@ -733,6 +734,7 @@ fn serve_local(
     let session = loaded.start().map_err(|failure| failure.message)?;
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
+    progress.complete();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
