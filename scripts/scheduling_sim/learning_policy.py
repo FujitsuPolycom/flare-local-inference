@@ -77,8 +77,8 @@ class PolicyConfig:
             raise ValueError("peer service-delay fraction must be in [0, 1)")
         if self.harm_alpha is not None and self.probe_harm_ms is not None:
             raise ValueError("hard and funded peer service-delay controls are mutually exclusive")
-        if self.initial_discovery not in ("productive", "native"):
-            raise ValueError("initial discovery must be productive or native")
+        if self.initial_discovery not in ("productive", "native", "interpolated"):
+            raise ValueError("initial discovery must be productive, native, or interpolated")
         if self.mean_estimator not in ("arithmetic", "ema"):
             raise ValueError("operational mean must be arithmetic or ema")
         if type(self.partial_blocks) is not bool:
@@ -196,17 +196,58 @@ class LearningScheduler:
             result.append(action)
         return result
 
+    def _natural_fit_prefill_capacity(self, remaining: int) -> int | None:
+        best = None
+        for graph in self.catalog:
+            if graph.prefill_capacity and not graph.decode_capacity:
+                work = min(remaining, graph.prefill_capacity)
+                if work and (best is None or work > best[0] or (work == best[0] and graph.prefill_capacity < best[1])):
+                    best = (work, graph.prefill_capacity)
+        return best[1] if best is not None else None
+
+    def _interpolated_prefill_duration(self, target: GraphSpec, means: dict[str, float | None]) -> float | None:
+        if not target.prefill_capacity or target.decode_capacity:
+            return None
+        lo = hi = decode_floor = None
+        for graph in self.catalog:
+            duration = means[graph.name]
+            if duration is None or duration <= 0:
+                continue
+            if graph.decode_capacity and not graph.prefill_capacity:
+                decode_floor = duration if decode_floor is None else min(decode_floor, duration)
+                continue
+            if not graph.prefill_capacity or graph.decode_capacity or graph.prefill_capacity == target.prefill_capacity:
+                continue
+            cap = graph.prefill_capacity
+            if cap > target.prefill_capacity:
+                if hi is None or cap < hi[0] or (cap == hi[0] and duration < hi[1]):
+                    hi = (cap, duration)
+            elif lo is None or cap > lo[0] or (cap == lo[0] and duration < lo[1]):
+                lo = (cap, duration)
+        if hi is None:
+            return None
+        c_hi, t_hi = hi
+        if lo is not None:
+            c_lo, t_lo = lo
+        elif decode_floor is not None:
+            c_lo, t_lo = 0, min(decode_floor, t_hi)
+        else:
+            return None
+        if t_hi <= t_lo:
+            return t_hi
+        return t_lo + (t_hi - t_lo) * (target.prefill_capacity - c_lo) / (c_hi - c_lo)
+
     def _rank_key(self, action: Action, clocks: dict[str, float]):
         return (-self.utility.score(action), action.graph.duration_ms,
-                min(clocks[l.name] for l in action.lanes),
+                min(clocks[lane.name] for lane in action.lanes),
                 action.graph.prefill_capacity + action.graph.decode_capacity * action.graph.width,
-                action.graph.name, tuple(l.name for l in action.lanes))
+                action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _bootstrap_key(self, action: Action, clocks: dict[str, float]):
         return (-sum(self._unknown_lane_value(lane) for lane in action.lanes),
-                min(clocks[l.name] for l in action.lanes),
+                min(clocks[lane.name] for lane in action.lanes),
                 action.graph.prefill_capacity + action.graph.decode_capacity * action.graph.width,
-                action.graph.name, tuple(l.name for l in action.lanes))
+                action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _ensure_estimates(self, names: set[str], means: dict[str, float | None],
                           incumbent: Action | None):
@@ -232,7 +273,8 @@ class LearningScheduler:
         if not isfinite(now_ms) or now_ms < self._now_ms:
             raise ValueError("learning scheduler clock must be finite and monotonic")
         means = self._means(now_ms)
-        native_discovery = (self.config.initial_discovery == "native"
+        interpolated_discovery = self.config.initial_discovery == "interpolated"
+        native_discovery = (self.config.initial_discovery in ("native", "interpolated")
                             or self.config.policy == "retained-refresh")
         graphs = tuple(self._graph(g, means[g.name]) for g in self.catalog)
         self.utility.prepare(views, graphs, now_ms,
@@ -252,9 +294,43 @@ class LearningScheduler:
         targeted = {}
         unknown = [a for a in actions if means[a.graph.name] is None]
         native_unknown = []
+        interpolated: dict[str, float] = {}
+        interpolated_actions: list[Action] = []
+        active_age_price = (interpolated_discovery
+                            and self.utility.config.age_price > 0.0
+                            and bool(self.utility.ages))
         if native_discovery:
-            native_unknown = [a for a in self._actions(views, means)
-                              if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
+            raw_native = [a for a in self._actions(views, means)
+                          if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
+            if active_age_price:
+                nat_fit = {v.name: self._natural_fit_prefill_capacity(v.remaining_prefill)
+                           for v in views if v.remaining_prefill}
+                raw_native_names = {a.graph.name for a in raw_native}
+                for graph in self.catalog:
+                    if graph.name in raw_native_names and graph.prefill_capacity and not graph.decode_capacity:
+                        estimate = self._interpolated_prefill_duration(graph, means)
+                        if estimate is not None:
+                            interpolated[graph.name] = estimate
+                for action in raw_native:
+                    graph = action.graph
+                    if graph.prefill_capacity and not graph.decode_capacity:
+                        if graph.name in interpolated:
+                            continue
+                        if graph.prefill_capacity != nat_fit.get(action.lanes[0].name):
+                            continue
+                    native_unknown.append(action)
+                if interpolated:
+                    interp_graphs = tuple(self._graph(g, interpolated[g.name])
+                                          for g in self.catalog if g.name in interpolated)
+                    interpolated_actions = [
+                        action for action in candidates(views, interp_graphs, self.value,
+                                                        lane_value=self.utility.action_lane_value)
+                        if action.graph.prefill_capacity <= (nat_fit.get(action.lanes[0].name) or 0)
+                    ]
+            else:
+                native_unknown = raw_native
+        best_scored = (min(measured + interpolated_actions, key=lambda a: self._rank_key(a, clocks))
+                       if (measured or interpolated_actions) else None)
         soft_harm = self.config.policy == "targeted" and self.config.harm_alpha is not None
         phases = {"prefill" if lane.prefill else "decode" for lane in incumbent.lanes} if incumbent else set()
         unfunded_phases = sorted(phase for phase in phases if self.harm_credit_ms[phase] < HARM_CAP_MS)
@@ -271,6 +347,9 @@ class LearningScheduler:
         elif native_unknown:
             selected = min(native_unknown, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "bootstrap", "initial_unknown_graph"
+        elif best_scored is not None and best_scored.graph.name in interpolated:
+            selected = best_scored
+            category, reason = "bootstrap", "interpolated_prefill_discovery"
         elif self.config.policy == "retained-refresh":
             selected = incumbent
             stale = [action for action in measured if action.graph.name != incumbent.graph.name
@@ -298,16 +377,20 @@ class LearningScheduler:
                     selected, reason = incumbent, "incumbent"
                 else:
                     category = "probe"
-        score = (sum(self._unknown_lane_value(lane) for lane in selected.lanes)
-                 if means[selected.graph.name] is None and not sampled
-                 else self.utility.score(selected))
+        priced = (means[selected.graph.name] is not None
+                  or selected.graph.name in sampled
+                  or selected.graph.name in interpolated)
+        score = (self.utility.score(selected) if priced
+                 else sum(self._unknown_lane_value(lane) for lane in selected.lanes))
         metadata = {"now_ms": now_ms, "opportunity": opportunity,
                     "opportunity_index": self.opportunities + int(opportunity),
                     "balance_before_ms": self.credit_ms, "mean_costs_ms": means,
                     "sampled_costs_ms": sampled, "log_scale": self.utility.log_scale,
                     "incumbent_graph": incumbent.graph.name if incumbent else None,
                     "incumbent_score": self.utility.score(incumbent) if incumbent else None,
-                    "score_kind": "unknown_value" if means[selected.graph.name] is None and not sampled else "value_rate"}
+                    "score_kind": "value_rate" if priced else "unknown_value"}
+        if interpolated:
+            metadata["interpolated_costs_ms"] = interpolated
         if self.config.policy == "targeted":
             metadata["targeted"] = {"occupied_ms": self._occupied_ms,
                                     "refresh_busy_ms": self.config.refresh_busy_ms, **targeted}
@@ -700,7 +783,7 @@ class LearningScheduler:
                                          "balances_ms": dict(self.harm_credit_ms),
                                          "ordinary_lane_request_ms": dict(self.harm_ordinary_ms),
                                          "charged_request_ms": dict(self.harm_charged_ms)}
-        if self.config.initial_discovery == "native" or self.config.policy == "retained-refresh":
+        if self.config.initial_discovery in ("native", "interpolated") or self.config.policy == "retained-refresh":
             result["initial_discovery_count"] = self.bootstrap_count
             result["initial_discovery_ms"] = self.bootstrap_ms
         return result

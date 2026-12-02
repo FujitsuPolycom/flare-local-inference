@@ -53,3 +53,54 @@ def workloads() -> dict[str, list[Request]]:
         "burst_four_low": [Request(f"b{i}", 4096, 256, acceptance=(0.0,) * 7) for i in range(4)],
         "burst_eight_low": [Request(f"b{i}", 4096, 256, acceptance=(0.0,) * 7) for i in range(8)],
     }
+
+
+def gb10_catalog(max_chunk: int = 16_384) -> tuple[Graph, ...]:
+    """Synthetic 16K prefill and speculative decode timings modeled after 4x GB10 TP4."""
+    prefill_ms = {
+        128: 45.0,
+        256: 65.0,
+        512: 98.0,
+        1024: 150.0,
+        2048: 227.0,
+        4096: 380.0,
+        6144: 534.0,
+        8192: 687.0,
+        10240: 841.0,
+        12288: 995.0,
+        14336: 1148.0,
+        16384: 1302.0,
+    }
+    graphs = [
+        Graph(f"prefill-{cap}", duration_ms, prefill_capacity=cap)
+        for cap, duration_ms in prefill_ms.items()
+        if cap <= max_chunk
+    ]
+    decode_ms = {
+        1:  {1: 18.0, 3: 28.0, 4: 32.0, 8: 48.0},
+        2:  {1: 22.0, 3: 36.0, 4: 41.0, 8: 62.0},
+        4:  {1: 28.0, 3: 49.0, 4: 56.0, 8: 84.0},
+        8:  {1: 42.0, 3: 72.0, 4: 82.0, 8: 120.0},
+        12: {1: 58.0, 3: 94.0, 4: 108.0, 8: 158.0},
+        16: {1: 72.0, 3: 108.0, 4: 124.0, 8: 182.0},
+    }
+    for batch, widths in decode_ms.items():
+        for width, duration_ms in widths.items():
+            graphs.append(Graph(f"decode-b{batch}-w{width}", duration_ms,
+                                decode_capacity=batch, width=width))
+    return tuple(graphs)
+
+
+def prefill_storm_gb10() -> list[Request]:
+    """Twelve active interactive decode streams contending with four 24K-30K cold prompts."""
+    acc = (0.736,) * 7
+    decoders = [
+        Request(f"interactive-{i}", 0, 340, acceptance=acc, max_new_tokens=512)
+        for i in range(12)
+    ]
+    heavy_prompts = (24_000, 26_000, 28_000, 30_000)
+    prefillers = [
+        Request(f"heavy-{i}", prompt, 96, arrival_ms=200.0 * i, acceptance=acc, max_new_tokens=256)
+        for i, prompt in enumerate(heavy_prompts)
+    ]
+    return decoders + prefillers

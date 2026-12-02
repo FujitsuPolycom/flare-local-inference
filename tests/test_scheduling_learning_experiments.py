@@ -758,3 +758,21 @@ def test_retained_refresh_defaults_to_retaining_idle_credit_and_validate_rejects
     with pytest.raises(SystemExit) as error:
         main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"), "--retain-idle-credit"])
     assert error.value.code == 2
+
+
+def test_interpolated_initial_discovery_cli_and_validate_rejection(tmp_path):
+    from scripts.scheduling_sim.learning import build_configurations, configuration_id, main, parser
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+
+    cfg = build_configurations(parser().parse_args([
+        "--policies", "retained-refresh", "--alpha", "0.002", "--initial-discovery", "interpolated",
+    ]), PolicyConfig)[-1]
+    assert cfg.config.initial_discovery == "interpolated"
+    assert cfg.id == "retained-refresh:funded:cumulative:alpha=0.002:initial_discovery=interpolated"
+    assert configuration_id(PolicyConfig(policy="retained-refresh", alpha=0.002)) == (
+        "retained-refresh:funded:cumulative:alpha=0.002"
+    )
+    with pytest.raises(SystemExit) as error:
+        main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
+              "--initial-discovery", "interpolated"])
+    assert error.value.code == 2
