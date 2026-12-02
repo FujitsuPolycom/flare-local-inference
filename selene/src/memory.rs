@@ -58,7 +58,7 @@ use super::{
     Retirement, Retiring, StoreEvent, StoreOutcome, StoreReason, StoreStats, Tier,
     copier::{CLOSE_TIMEOUT, Direction, Job, Reply, SharedCopier},
     geometry::invalid,
-    index::{Eviction, Index, Match, Node},
+    index::{Index, Match, Node},
     slab::{SlabPool, Slot, WINDOW_PAGES},
 };
 
@@ -214,6 +214,7 @@ pub struct MemoryRecord {
     pub durable: bool,
     pub replication: crate::record::Replication,
     pub packed: Option<Arc<PackedMemory>>,
+    pub(crate) drain_skip_counted: bool,
 }
 
 impl MemoryRecord {
@@ -337,6 +338,19 @@ struct PoolHandover {
     descendant_row: bool,
 }
 
+/// Cached top-down pool eligibility state for one indexed record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoolCoverage {
+    /// Whether this node is eligible for pool spill (standalone or fork-dedup).
+    eligible: bool,
+    /// Covered pages propagated to children (`self_pages` when persisted or
+    /// eligible, otherwise the nearest pool-anchor ancestor's pages).
+    covered_pages: u64,
+    /// Whether this node or an ancestor carries a row or is already persisted in
+    /// the pool, so a cold manager can anchor a put chain at or above it.
+    has_row_ancestor: bool,
+}
+
 /// The store's bookkeeping: the index, the pool, the per-record transfer
 /// state, and the counters. It submits windows through a caller-supplied
 /// function, so it is exercised without transfer threads.
@@ -345,6 +359,11 @@ struct Core {
     pool: SlabPool,
     /// Ready, unpinned, durable slots eligible for local eviction.
     clean_slots: usize,
+    /// Clean slots whose subtrees contain no un-evictable descendants (maintained when `!flat && spill`).
+    reclaimable_clean_slots: usize,
+    /// Per-node count of direct children whose subtree contains a `!locally_evictable` node
+    /// (maintained when `!flat && spill`; empty otherwise).
+    blocked_children: HashMap<PrefixKey, u32>,
     layout: Arc<Layout>,
     identity: [u8; 32],
     /// Every node is a root; the composite's disk index owns the tree.
@@ -381,6 +400,12 @@ struct Core {
     /// Announced records whose current local shape and role were acknowledged by
     /// the pool manager and are retained as cheaply-evictable clean L1 copies.
     persisted_in_pool: HashMap<PrefixKey, PoolHandover>,
+    /// Pool spill destination level and measured restore rate when attached to a pool.
+    pool_spill_policy: Option<crate::store::PoolSpillPolicy>,
+    /// Per-node top-down pool coverage and spill eligibility (populated iff `pool_spill_policy.is_some()`).
+    pool_coverage: HashMap<PrefixKey, PoolCoverage>,
+    /// Keys evicted from a flat memory store since the last `take_evicted` call.
+    evicted: Vec<PrefixKey>,
 }
 
 /// Where a standalone store puts a publication, from its offered ancestors.
@@ -394,8 +419,28 @@ enum ParentChoice<'a> {
     Root,
 }
 
-fn evictable(node: &Node<MemoryRecord>, spill: bool, announced: bool, persisted: bool) -> bool {
-    node.location.durable && !(spill && announced && !persisted)
+/// Uncompressed logical chain bytes restored from the pool when starting at zero
+/// resident tokens, matching pool admission's byte-rate denominator in O(1).
+fn memory_pool_chain_bytes(layout: &Layout, node: &Node<MemoryRecord>) -> u64 {
+    let pages = node.key.consumed_tokens / layout.page_tokens;
+    layout.record_bytes_for(pages, node.row)
+}
+
+fn memory_pool_standalone_profitable(
+    layout: &Layout,
+    policy: Option<crate::store::PoolSpillPolicy>,
+    node: &Node<MemoryRecord>,
+) -> bool {
+    let Some(policy) = policy else {
+        return true;
+    };
+    let saved_ns = node.prefill_saved_ns;
+    if saved_ns == 0 {
+        return true;
+    }
+    let bytes = memory_pool_chain_bytes(layout, node);
+    let transfer_seconds = bytes as f64 / policy.rate_bytes_per_sec.max(1.0);
+    crate::store::standalone_spill_profitable(transfer_seconds, saved_ns)
 }
 
 impl Core {
@@ -409,6 +454,8 @@ impl Core {
             index: Index::new(layout.page_tokens),
             pool,
             clean_slots: 0,
+            reclaimable_clean_slots: 0,
+            blocked_children: HashMap::new(),
             layout: Arc::new(layout),
             identity,
             flat,
@@ -433,6 +480,9 @@ impl Core {
             thinning: HashSet::new(),
             announced: Default::default(),
             persisted_in_pool: HashMap::new(),
+            pool_spill_policy: None,
+            pool_coverage: HashMap::new(),
+            evicted: Vec::new(),
         }
     }
 
@@ -613,6 +663,10 @@ impl Core {
             return Ok(false);
         };
         self.index[&checkpoint.key].location.capture_role = checkpoint.capture_role;
+        self.update_clean_slots(&checkpoint.key, |core| {
+            core.index
+                .set_prefill_saved_ns(&checkpoint.key, checkpoint.prefill_saved_ns);
+        });
         self.index.set_published_ancestors(&checkpoint.key, parent, &checkpoint.ancestors);
         let id = self.next_job();
         let pages = tail
@@ -695,6 +749,7 @@ impl Core {
             durable,
             replication: Default::default(),
             packed: None,
+            drain_skip_counted: false,
         };
         // The index requires a root's tail to cover its whole chain; a flat
         // store's roots hold only their checkpoint's tail, so their count is
@@ -710,6 +765,18 @@ impl Core {
         {
             self.release(&record);
             return Err(error);
+        }
+        if self.pool_spill_policy.is_some() {
+            let (parent_cov, parent_has_row) = parent
+                .and_then(|p| self.pool_coverage.get(&p))
+                .map_or((0, false), |cov| (cov.covered_pages, cov.has_row_ancestor));
+            let cov = self.eval_node_coverage(&self.index[&key], parent_cov, parent_has_row);
+            self.pool_coverage.insert(key, cov);
+        }
+        // The newly inserted node starts unready (`!locally_evictable`), so its subtree is dirty.
+        self.propagate_subtree_dirty(parent, 1);
+        if let Some(p) = parent {
+            self.update_clean_slots(&p, |_| {});
         }
         self.refresh_ancestors(parent);
         self.pin_record(&key)?;
@@ -732,38 +799,64 @@ impl Core {
             return None;
         }
         while self.pool.free_slots() < needed + self.pool.intake_slots() {
-            let announced = &self.announced;
-            let persisted = &self.persisted_in_pool;
-            let spill = self.spill;
-            let can_evict = |node: &Node<MemoryRecord>| {
-                evictable(
-                    node,
-                    spill,
-                    announced.contains(&node.key),
-                    persisted.contains_key(&node.key),
-                )
+            let Some(candidate) = self.index.candidate(row, |node| {
+                self.evictable(node)
+                    && (node.children() == 0
+                        || (node.parent.is_some()
+                            && node.ready_children() == 1
+                            && node.location.capture_role == crate::CaptureRole::Endpoint))
+            }) else {
+                return None;
             };
-            match self.index.evict(
-                row,
-                |node| {
-                    can_evict(node)
-                        && (node.children() == 0
-                            || (node.parent.is_some()
-                                && node.ready_children() == 1
-                                && node.location.capture_role == crate::CaptureRole::Endpoint))
-                },
-                |node| !can_evict(node),
-            ) {
-                Some(Eviction::Leaves(nodes)) => {
-                    self.stats.dropped[0] += if self.flat { 0 } else { nodes.len() as u64 };
-                    self.release_removed(&nodes);
+            if self.index[&candidate].children() == 0 {
+                let spill = self.spill;
+                let announced = &self.announced;
+                let persisted_in_pool = &self.persisted_in_pool;
+                let pool_coverage = &self.pool_coverage;
+                let layout = &self.layout;
+                let policy = self.pool_spill_policy;
+                let Ok(nodes) = self.index.remove(&candidate, |node| {
+                    let can_persist = pool_coverage
+                        .get(&node.key)
+                        .map_or(node.parent.is_some() || node.row, |cov| cov.has_row_ancestor);
+                    let needs_spill = spill
+                        && announced.contains(&node.key)
+                        && !persisted_in_pool.contains_key(&node.key)
+                        && can_persist
+                        && memory_pool_standalone_profitable(layout, policy, node);
+                    !(node.location.durable && !needs_spill)
+                }) else {
+                    return None;
+                };
+                if self.spill && !self.flat {
+                    for node in &nodes {
+                        let can_persist = self
+                            .pool_coverage
+                            .get(&node.key)
+                            .map_or(node.parent.is_some() || node.row, |cov| cov.has_row_ancestor);
+                        if !node.location.drain_skip_counted
+                            && self.announced.contains(&node.key)
+                            && !self.persisted_in_pool.contains_key(&node.key)
+                            && can_persist
+                            && !memory_pool_standalone_profitable(
+                                &self.layout,
+                                self.pool_spill_policy,
+                                node,
+                            )
+                        {
+                            self.stats.spill_skipped_unprofitable[1] += 1;
+                            self.stats.spill_skipped_unprofitable_bytes[1] +=
+                                self.layout
+                                    .record_bytes_for(node.tail_pages as u64, node.row);
+                        }
+                    }
                 }
-                Some(Eviction::Compacted(compacted)) => {
-                    self.stats.dropped[0] += u64::from(!self.flat);
-                    let dropped = self.drop_row(&compacted);
-                    debug_assert!(dropped);
-                }
-                None => return None,
+                self.stats.dropped[0] += if self.flat { 0 } else { nodes.len() as u64 };
+                self.release_removed(&nodes);
+            } else {
+                self.stats.dropped[0] += u64::from(!self.flat);
+                let dropped = self.drop_row(&candidate);
+                debug_assert!(dropped);
             }
         }
         self.pool.allocate(needed)
@@ -777,7 +870,9 @@ impl Core {
             return Ok(StoreOutcome::Retry(StoreReason::Slabs));
         };
         self.index.set_ready(&key, false)?;
-        self.persisted_in_pool.remove(&key);
+        self.update_clean_slots(&key, |core| {
+            core.persisted_in_pool.remove(&key);
+        });
         #[cfg(any(debug_assertions, test))]
         self.assert_clean_slots_invariant();
         let addresses = self.pool.addresses(&slots);
@@ -823,6 +918,22 @@ impl Core {
         Ok(StoreOutcome::Queued)
     }
 
+    /// Whether `node` can be persisted to the pool: either `node` itself or an
+    /// ancestor carries a row or is already acknowledged in the pool.
+    fn can_persist_in_pool(&self, node: &Node<MemoryRecord>) -> bool {
+        if let Some(cov) = self.pool_coverage.get(&node.key) {
+            return cov.has_row_ancestor;
+        }
+        let mut cursor = Some(node);
+        while let Some(curr) = cursor {
+            if curr.row || self.persisted_in_pool.contains_key(&curr.key) {
+                return true;
+            }
+            cursor = curr.parent.and_then(|p| self.index.node(&p));
+        }
+        false
+    }
+
     /// Whether `key` has an announced, durable, ready ancestor that has not yet
     /// been cleanly handed off at its current shape and role.
     fn has_unpersisted_ancestor(&self, key: &PrefixKey) -> bool {
@@ -835,7 +946,8 @@ impl Core {
                 && node.location.durable
                 && self.announced.contains(&ancestor)
                 && !self.persisted_in_pool.contains_key(&ancestor)
-                && !(node.parent.is_none() && !node.row)
+                && self.can_persist_in_pool(node)
+                && self.spill_eligible_pool_node(node)
             {
                 return true;
             }
@@ -844,11 +956,113 @@ impl Core {
         false
     }
 
+    /// Prune locally evictable, unprofitable leaves during shutdown drain and
+    /// account each uncounted pruned node once in `spill_skipped_unprofitable[1]`.
+    fn prune_unprofitable_drain_leaves(&mut self) {
+        if !self.spill || self.flat {
+            return;
+        }
+        while let Some(key) = self.index.candidate(false, |node| {
+            self.locally_evictable(node) && !self.spill_eligible_pool_node(node)
+        }) {
+            let skipped_bytes = self.index.node(&key).and_then(|node| {
+                (!node.location.drain_skip_counted
+                    && self.announced.contains(&key)
+                    && !self.persisted_in_pool.contains_key(&key)
+                    && self.can_persist_in_pool(node))
+                .then(|| {
+                    self.layout
+                        .record_bytes_for(node.tail_pages as u64, node.row)
+                })
+            });
+            if self.remove_single_record(&key).is_err() {
+                break;
+            }
+            if let Some(bytes) = skipped_bytes {
+                self.stats.spill_skipped_unprofitable[1] += 1;
+                self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
+            }
+            self.stats.progress += 1;
+        }
+    }
+
+    /// Account any remaining announced, unpersisted, non-retiring, unprofitable
+    /// records during shutdown drain whose final disposition is known (no active
+    /// or pending-drain descendant can still pull them into a cascade as a
+    /// required predecessor).
+    fn count_unprofitable_drain_skips(&mut self) {
+        if !self.spill || self.flat {
+            return;
+        }
+        let mut active_ancestors = HashSet::new();
+        for node in self.index.nodes() {
+            let active = !node.ready
+                || self.held.contains_key(&node.key)
+                || self.finishing.contains(&node.key)
+                || (node.location.durable
+                    && (!self.announced.contains(&node.key)
+                        || (!self.persisted_in_pool.contains_key(&node.key)
+                            && self.can_persist_in_pool(node)
+                            && self.spill_eligible_pool_node(node))));
+            if active {
+                let mut cursor = node.parent;
+                while let Some(anc) = cursor {
+                    if !active_ancestors.insert(anc) {
+                        break;
+                    }
+                    cursor = self.index.node(&anc).and_then(|n| n.parent);
+                }
+            }
+        }
+        for (parent_key, _) in &self.deferred {
+            let mut cursor = Some(*parent_key);
+            while let Some(anc) = cursor {
+                if !active_ancestors.insert(anc) {
+                    break;
+                }
+                cursor = self.index.node(&anc).and_then(|n| n.parent);
+            }
+        }
+        let skipped: Vec<(PrefixKey, u64)> = self
+            .index
+            .nodes()
+            .filter(|node| {
+                node.ready
+                    && node.location.durable
+                    && !node.location.drain_skip_counted
+                    && !active_ancestors.contains(&node.key)
+                    && self.announced.contains(&node.key)
+                    && !self.persisted_in_pool.contains_key(&node.key)
+                    && !self.held.contains_key(&node.key)
+                    && !self.finishing.contains(&node.key)
+                    && self.can_persist_in_pool(node)
+                    && !self.spill_eligible_pool_node(node)
+            })
+            .map(|node| {
+                (
+                    node.key,
+                    self.layout
+                        .record_bytes_for(node.tail_pages as u64, node.row),
+                )
+            })
+            .collect();
+        for (key, bytes) in skipped {
+            if let Some(node) = self.index.node_mut(&key) {
+                node.location.drain_skip_counted = true;
+                self.stats.spill_skipped_unprofitable[1] += 1;
+                self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
+            }
+        }
+    }
+
     /// Hold bounded cold leaves until they cover the missing slots.
     /// A full tier waits while any such records remain held.
     fn retire_for(&mut self, need_slots: usize) -> bool {
         if need_slots == 0 {
             return false;
+        }
+        if self.draining {
+            self.prune_unprofitable_drain_leaves();
         }
         let mut slots: usize = self.held.values().sum();
         for _ in 0..crate::pool::cascade::MOVES_MAX {
@@ -858,6 +1072,8 @@ impl Core {
             let Some(key) = self.index.candidate(false, |node| {
                 node.location.durable
                     && self.announced.contains(&node.key)
+                    && self.can_persist_in_pool(node)
+                    && self.spill_eligible_pool_node(node)
                     && (!self.persisted_in_pool.contains_key(&node.key)
                         || self.has_unpersisted_ancestor(&node.key))
             }) else {
@@ -911,13 +1127,194 @@ impl Core {
             .has_row_below(key, |n| n.ready && self.offers_row(n))
     }
 
-    fn evictable(&self, node: &Node<MemoryRecord>) -> bool {
-        evictable(
-            node,
-            self.spill,
-            self.announced.contains(&node.key),
-            self.persisted_in_pool.contains_key(&node.key),
+    #[cfg(test)]
+    fn pool_chain_bytes(&self, key: &PrefixKey) -> u64 {
+        self.index
+            .node(key)
+            .map_or(0, |node| memory_pool_chain_bytes(&self.layout, node))
+    }
+
+    fn eval_node_coverage(
+        &self,
+        node: &Node<MemoryRecord>,
+        parent_covered_pages: u64,
+        parent_has_row_ancestor: bool,
+    ) -> PoolCoverage {
+        let self_pages = node.key.consumed_tokens / self.layout.page_tokens;
+        let persisted = self.persisted_in_pool.contains_key(&node.key);
+        let has_row_ancestor = parent_has_row_ancestor || node.row || persisted;
+        let eligible = if !has_row_ancestor {
+            false
+        } else {
+            let standalone =
+                memory_pool_standalone_profitable(&self.layout, self.pool_spill_policy, node);
+            standalone
+                || (node.children() >= 2
+                    && crate::store::fork_dedup_profitable(
+                        self_pages.saturating_sub(parent_covered_pages),
+                        node.children(),
+                        self.layout.page_record_bytes,
+                        self.layout.row_record_bytes,
+                    ))
+        };
+        let is_anchor = eligible || persisted;
+        let covered_pages = if is_anchor {
+            self_pages
+        } else {
+            parent_covered_pages
+        };
+        PoolCoverage {
+            eligible,
+            covered_pages,
+            has_row_ancestor,
+        }
+    }
+
+    fn spill_eligible_pool_node(&self, node: &Node<MemoryRecord>) -> bool {
+        if self.pool_spill_policy.is_none() {
+            return true;
+        }
+        self.pool_coverage.get(&node.key).map_or_else(
+            || {
+                let (parent_cov, parent_has_row) = node
+                    .parent
+                    .and_then(|p| self.pool_coverage.get(&p))
+                    .map_or((0, false), |cov| (cov.covered_pages, cov.has_row_ancestor));
+                self.eval_node_coverage(node, parent_cov, parent_has_row)
+                    .eligible
+            },
+            |cov| cov.eligible,
         )
+    }
+
+    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
+        self.index
+            .node(&key)
+            .is_none_or(|node| self.spill_eligible_pool_node(node))
+    }
+
+    fn is_blocked(&self, key: &PrefixKey) -> bool {
+        self.blocked_children.get(key).copied().unwrap_or(0) > 0
+    }
+
+    fn propagate_subtree_dirty(&mut self, mut parent: Option<PrefixKey>, delta: i32) {
+        if self.flat || !self.spill || delta == 0 {
+            return;
+        }
+        while let Some(key) = parent {
+            let Some(node) = self.index.node(&key) else {
+                break;
+            };
+            let next_parent = node.parent;
+            let node_clean = self.clean_slots(node);
+            let node_dirty = !self.locally_evictable(node);
+            let old_count = self.blocked_children.get(&key).copied().unwrap_or(0);
+            let new_count = if delta > 0 {
+                old_count + 1
+            } else {
+                old_count
+                    .checked_sub(1)
+                    .expect("blocked_children underflow")
+            };
+            if new_count == 0 {
+                self.blocked_children.remove(&key);
+            } else {
+                self.blocked_children.insert(key, new_count);
+            }
+            let was_blocked = old_count > 0;
+            let now_blocked = new_count > 0;
+            if was_blocked != now_blocked {
+                if now_blocked {
+                    self.reclaimable_clean_slots -= node_clean;
+                } else {
+                    self.reclaimable_clean_slots += node_clean;
+                }
+                let was_subtree_dirty = node_dirty || was_blocked;
+                let now_subtree_dirty = node_dirty || now_blocked;
+                if was_subtree_dirty != now_subtree_dirty {
+                    parent = next_parent;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn recompute_clean_slots_unchecked(&mut self) {
+        self.pool_coverage.clear();
+        if self.pool_spill_policy.is_some() {
+            // Single top-down O(n) traversal from roots to leaves carrying
+            // `(covered_pages, has_row_ancestor)`.
+            let mut stack: Vec<(PrefixKey, u64, bool)> = self
+                .index
+                .nodes()
+                .filter(|node| node.parent.is_none())
+                .map(|node| (node.key, 0u64, false))
+                .collect();
+            while let Some((key, parent_covered, parent_has_row)) = stack.pop() {
+                let Some(node) = self.index.node(&key) else {
+                    continue;
+                };
+                let cov = self.eval_node_coverage(node, parent_covered, parent_has_row);
+                self.pool_coverage.insert(key, cov);
+                for &child in node.child_keys() {
+                    stack.push((child, cov.covered_pages, cov.has_row_ancestor));
+                }
+            }
+        }
+        self.clean_slots = self.index.nodes().map(|node| self.clean_slots(node)).sum();
+        self.blocked_children.clear();
+        if self.flat || !self.spill {
+            self.reclaimable_clean_slots = self.clean_slots;
+            return;
+        }
+        // Each node is inserted into `marked` at most once -> strictly O(n) total work.
+        let mut marked = HashSet::new();
+        for node in self.index.nodes() {
+            if !self.locally_evictable(node) {
+                let mut cur = node.key;
+                while marked.insert(cur) {
+                    let Some(parent) = self.index.node(&cur).and_then(|n| n.parent) else {
+                        break;
+                    };
+                    *self.blocked_children.entry(parent).or_insert(0) += 1;
+                    cur = parent;
+                }
+            }
+        }
+        self.reclaimable_clean_slots = self
+            .index
+            .nodes()
+            .filter(|node| !self.blocked_children.contains_key(&node.key))
+            .map(|node| self.clean_slots(node))
+            .sum();
+    }
+
+    fn recompute_clean_slots(&mut self) {
+        self.recompute_clean_slots_unchecked();
+        #[cfg(any(debug_assertions, test))]
+        self.assert_clean_slots_invariant();
+    }
+
+    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
+        if self.pool_spill_policy == policy {
+            return;
+        }
+        self.pool_spill_policy = policy;
+        self.recompute_clean_slots();
+    }
+
+    fn evictable_with_persist(&self, node: &Node<MemoryRecord>, can_persist: bool) -> bool {
+        let needs_spill = self.spill
+            && self.announced.contains(&node.key)
+            && !self.persisted_in_pool.contains_key(&node.key)
+            && can_persist
+            && self.spill_eligible_pool_node(node);
+        node.location.durable && !needs_spill
+    }
+
+    fn evictable(&self, node: &Node<MemoryRecord>) -> bool {
+        self.evictable_with_persist(node, self.can_persist_in_pool(node))
     }
 
     fn locally_evictable(&self, node: &Node<MemoryRecord>) -> bool {
@@ -948,21 +1345,182 @@ impl Core {
         true
     }
 
+    fn propagate_pool_coverage_children(
+        &mut self,
+        parent_key: PrefixKey,
+        parent_covered: u64,
+        parent_has_row: bool,
+    ) {
+        if self.pool_spill_policy.is_none() {
+            return;
+        }
+        let Some(children) = self
+            .index
+            .node(&parent_key)
+            .map(|node| node.child_keys().to_vec())
+        else {
+            return;
+        };
+        let mut stack: Vec<(PrefixKey, u64, bool)> = children
+            .into_iter()
+            .map(|child| (child, parent_covered, parent_has_row))
+            .collect();
+        while let Some((key, inherited_covered, inherited_has_row)) = stack.pop() {
+            let Some(node) = self.index.node(&key) else {
+                continue;
+            };
+            let old_cov = self.pool_coverage.get(&key).copied();
+            let new_cov = self.eval_node_coverage(node, inherited_covered, inherited_has_row);
+            if old_cov == Some(new_cov) {
+                continue;
+            }
+            let before_clean = self.clean_slots(node);
+            let before_dirty = !self.locally_evictable(node);
+            let blocked = self.is_blocked(&key);
+            let parent = node.parent;
+            let children = if old_cov.map(|c| (c.covered_pages, c.has_row_ancestor))
+                != Some((new_cov.covered_pages, new_cov.has_row_ancestor))
+            {
+                node.child_keys().to_vec()
+            } else {
+                Vec::new()
+            };
+            self.pool_coverage.insert(key, new_cov);
+            let node = self.index.node(&key).unwrap();
+            let after_clean = self.clean_slots(node);
+            let after_dirty = !self.locally_evictable(node);
+            self.clean_slots = self.clean_slots - before_clean + after_clean;
+            if !self.flat && self.spill {
+                if !blocked {
+                    self.reclaimable_clean_slots =
+                        self.reclaimable_clean_slots - before_clean + after_clean;
+                }
+                let delta =
+                    i32::from(after_dirty || blocked) - i32::from(before_dirty || blocked);
+                self.propagate_subtree_dirty(parent, delta);
+            }
+            for child in children {
+                stack.push((child, new_cov.covered_pages, new_cov.has_row_ancestor));
+            }
+        }
+    }
+
     fn update_clean_slots<R>(&mut self, key: &PrefixKey, mutate: impl FnOnce(&mut Self) -> R) -> R {
-        let before = self.index.node(key).map_or(0, |node| self.clean_slots(node));
+        let before = self.index.node(key).map(|node| {
+            (
+                self.clean_slots(node),
+                !self.locally_evictable(node),
+                self.is_blocked(key),
+                node.parent,
+                self.pool_coverage.get(key).copied(),
+                self.can_persist_in_pool(node),
+            )
+        });
         let out = mutate(self);
-        let after = self.index.node(key).map_or(0, |node| self.clean_slots(node));
-        self.clean_slots = self.clean_slots - before + after;
+        if let Some((before_clean, before_dirty, blocked, parent, before_cov, before_can_persist)) =
+            before
+        {
+            let new_cov = if self.pool_spill_policy.is_some() {
+                self.index.node(key).map(|node| {
+                    let (parent_cov, parent_has_row) = node
+                        .parent
+                        .and_then(|p| self.pool_coverage.get(&p))
+                        .map_or((0, false), |cov| (cov.covered_pages, cov.has_row_ancestor));
+                    self.eval_node_coverage(node, parent_cov, parent_has_row)
+                })
+            } else {
+                None
+            };
+            if let Some(cov) = new_cov {
+                self.pool_coverage.insert(*key, cov);
+            } else {
+                self.pool_coverage.remove(key);
+            }
+            let (after_clean, after_dirty, after_can_persist) = self
+                .index
+                .node(key)
+                .map_or((0, true, false), |node| {
+                    (
+                        self.clean_slots(node),
+                        !self.locally_evictable(node),
+                        self.can_persist_in_pool(node),
+                    )
+                });
+            self.clean_slots = self.clean_slots - before_clean + after_clean;
+            if !self.flat && self.spill {
+                if !blocked {
+                    self.reclaimable_clean_slots =
+                        self.reclaimable_clean_slots - before_clean + after_clean;
+                }
+                let delta =
+                    i32::from(after_dirty || blocked) - i32::from(before_dirty || blocked);
+                self.propagate_subtree_dirty(parent, delta);
+            }
+            if let Some(cov) = new_cov {
+                if before_cov.map(|c| (c.covered_pages, c.has_row_ancestor))
+                    != Some((cov.covered_pages, cov.has_row_ancestor))
+                {
+                    self.propagate_pool_coverage_children(
+                        *key,
+                        cov.covered_pages,
+                        cov.has_row_ancestor,
+                    );
+                }
+            } else if after_can_persist != before_can_persist {
+                self.recompute_clean_slots_unchecked();
+            }
+        }
         out
     }
 
     fn release_removed(&mut self, nodes: &[Node<MemoryRecord>]) {
+        if nodes.is_empty() {
+            return;
+        }
         let surviving_parent = nodes.last().and_then(|node| node.parent);
-        for node in nodes {
+        let surviving_has_anchor = surviving_parent
+            .and_then(|p| self.index.node(&p))
+            .is_some_and(|node| self.can_persist_in_pool(node));
+        let mut top_was_subtree_dirty = false;
+        for (idx, node) in nodes.iter().enumerate() {
             self.thinning.remove(&node.key);
-            self.clean_slots -= self.clean_slots(node);
+            let was_blocked = self.blocked_children.remove(&node.key).unwrap_or(0) > 0;
+            let can_persist = self.pool_coverage.get(&node.key).map_or_else(
+                || {
+                    surviving_has_anchor
+                        || nodes[idx..]
+                            .iter()
+                            .any(|anc| anc.row || self.persisted_in_pool.contains_key(&anc.key))
+                },
+                |cov| cov.has_row_ancestor,
+            );
+            let locally_evictable =
+                node.ready && !node.pinned() && self.evictable_with_persist(node, can_persist);
+            let node_clean = if locally_evictable {
+                node.location.slots()
+            } else {
+                0
+            };
+            let node_dirty = !locally_evictable;
+            self.clean_slots -= node_clean;
+            if !self.flat && self.spill && !was_blocked {
+                self.reclaimable_clean_slots -= node_clean;
+            }
+            if idx + 1 == nodes.len() {
+                top_was_subtree_dirty = node_dirty || was_blocked;
+            }
+            self.pool_coverage.remove(&node.key);
             self.persisted_in_pool.remove(&node.key);
+            if self.flat {
+                self.evicted.push(node.key);
+            }
             self.release(&node.location);
+        }
+        if top_was_subtree_dirty {
+            self.propagate_subtree_dirty(surviving_parent, -1);
+        }
+        if let Some(parent_key) = surviving_parent {
+            self.update_clean_slots(&parent_key, |_| {});
         }
         self.refresh_ancestors(surviving_parent);
         #[cfg(any(debug_assertions, test))]
@@ -1071,11 +1629,66 @@ impl Core {
                 "persisted_in_pool key {key:?} no longer matches acknowledged handover {handover:?}"
             );
         }
+        if self.pool_spill_policy.is_some() {
+            let mut expected_coverage = HashMap::new();
+            let mut stack: Vec<(PrefixKey, u64, bool)> = self
+                .index
+                .nodes()
+                .filter(|node| node.parent.is_none())
+                .map(|node| (node.key, 0u64, false))
+                .collect();
+            while let Some((key, parent_covered, parent_has_row)) = stack.pop() {
+                let Some(node) = self.index.node(&key) else {
+                    continue;
+                };
+                let cov = self.eval_node_coverage(node, parent_covered, parent_has_row);
+                expected_coverage.insert(key, cov);
+                for &child in node.child_keys() {
+                    stack.push((child, cov.covered_pages, cov.has_row_ancestor));
+                }
+            }
+            assert_eq!(
+                self.pool_coverage, expected_coverage,
+                "pool_coverage drifted from top-down index scan"
+            );
+        } else {
+            assert!(
+                self.pool_coverage.is_empty(),
+                "pool_coverage must be empty without a pool_spill_policy"
+            );
+        }
         let scanned: usize = self.index.nodes().map(|node| self.clean_slots(node)).sum();
         assert_eq!(
             self.clean_slots, scanned,
             "clean_slots counter ({}) drifted from index scan ({scanned})",
             self.clean_slots
+        );
+        let scanned_reclaimable = if self.flat || !self.spill || scanned == 0 {
+            scanned
+        } else {
+            let mut blocked = HashSet::new();
+            for node in self.index.nodes() {
+                if !self.locally_evictable(node) {
+                    let mut cursor = node.parent;
+                    while let Some(parent) = cursor {
+                        if !blocked.insert(parent) {
+                            break;
+                        }
+                        cursor = self.index.node(&parent).and_then(|n| n.parent);
+                    }
+                }
+            }
+            self.index
+                .nodes()
+                .filter(|node| !blocked.contains(&node.key))
+                .map(|node| self.clean_slots(node))
+                .sum()
+        };
+        assert_eq!(
+            self.reclaimable_clean_slots(),
+            scanned_reclaimable,
+            "reclaimable_clean_slots ({}) drifted from index scan ({scanned_reclaimable})",
+            self.reclaimable_clean_slots()
         );
     }
 
@@ -1093,26 +1706,7 @@ impl Core {
         if self.flat || !self.spill || self.clean_slots == 0 {
             return self.clean_slots;
         }
-        let mut blocked = HashSet::new();
-        for node in self.index.nodes() {
-            if !self.locally_evictable(node) {
-                let mut cursor = node.parent;
-                while let Some(parent) = cursor {
-                    if !blocked.insert(parent) {
-                        break;
-                    }
-                    cursor = self.index.node(&parent).and_then(|n| n.parent);
-                }
-            }
-        }
-        if blocked.is_empty() {
-            return self.clean_slots;
-        }
-        self.index
-            .nodes()
-            .filter(|node| !blocked.contains(&node.key))
-            .map(|node| self.clean_slots(node))
-            .sum()
+        self.reclaimable_clean_slots
     }
 
     fn pin_record(&mut self, key: &PrefixKey) -> Result<()> {
@@ -1136,18 +1730,8 @@ impl Core {
         if self.spill == enabled {
             return;
         }
-        let clean = |core: &Self| -> usize {
-            core.announced
-                .iter()
-                .filter_map(|key| core.index.node(key))
-                .map(|node| core.clean_slots(node))
-                .sum()
-        };
-        self.clean_slots -= clean(self);
         self.spill = enabled;
-        self.clean_slots += clean(self);
-        #[cfg(any(debug_assertions, test))]
-        self.assert_clean_slots_invariant();
+        self.recompute_clean_slots();
     }
 
     fn fits(&self, slots: usize) -> bool {
@@ -1177,13 +1761,49 @@ impl Core {
         match how {
             Retirement::Failed => {}
             Retirement::Dropped | Retirement::MovedLeaf => {
+                for item in offered {
+                    if item.key == *key {
+                        continue;
+                    }
+                    if let Some(node) = self.index.node_mut(&item.key) {
+                        node.location.drain_skip_counted = true;
+                    }
+                    if !self.pass_through {
+                        self.mark_persisted_in_pool(item);
+                    }
+                }
                 self.finishing.push(*key);
                 self.finish_retired();
             }
             Retirement::Moved => {
+                for item in offered {
+                    if let Some(node) = self.index.node_mut(&item.key) {
+                        node.location.drain_skip_counted = true;
+                    }
+                }
                 if self.pass_through {
                     let mut cursor = Some(*key);
                     while let Some(k) = cursor {
+                        let skip_bytes = self.index.node(&k).and_then(|node| {
+                            (self.spill
+                                && !self.flat
+                                && !node.location.drain_skip_counted
+                                && self.announced.contains(&k)
+                                && !self.persisted_in_pool.contains_key(&k)
+                                && self.can_persist_in_pool(node)
+                                && !self.spill_eligible_pool_node(node))
+                            .then(|| {
+                                self.layout
+                                    .record_bytes_for(node.tail_pages as u64, node.row)
+                            })
+                        });
+                        if let Some(bytes) = skip_bytes {
+                            if let Some(node) = self.index.node_mut(&k) {
+                                node.location.drain_skip_counted = true;
+                            }
+                            self.stats.spill_skipped_unprofitable[1] += 1;
+                            self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
+                        }
                         self.finishing.push(k);
                         cursor = self
                             .index
@@ -1195,6 +1815,9 @@ impl Core {
                 } else {
                     for item in offered {
                         self.mark_persisted_in_pool(item);
+                    }
+                    if self.draining {
+                        self.count_unprofitable_drain_skips();
                     }
                 }
             }
@@ -1220,12 +1843,38 @@ impl Core {
                 }
                 return true;
             }
-            if node.children() == 0 && self.remove_record(key).is_ok() {
-                self.stats.progress += 1;
+            if node.children() == 0 {
+                if let Ok(removed) = self.index.remove(key, |_| false) {
+                    if self.draining {
+                        for pruned in &removed {
+                            if pruned.key != *key
+                                && pruned.ready
+                                && pruned.location.durable
+                                && !pruned.location.drain_skip_counted
+                                && !self.persisted_in_pool.contains_key(&pruned.key)
+                                && self.announced.contains(&pruned.key)
+                                && self.can_persist_in_pool(pruned)
+                                && !self.spill_eligible_pool_node(pruned)
+                            {
+                                let bytes = self
+                                    .layout
+                                    .record_bytes_for(pruned.tail_pages as u64, pruned.row);
+                                self.stats.spill_skipped_unprofitable[1] += 1;
+                                self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
+                            }
+                        }
+                    }
+                    self.release_removed(&removed);
+                    self.stats.progress += 1;
+                }
             }
             false
         });
         self.finishing = finishing;
+        if self.draining {
+            self.prune_unprofitable_drain_leaves();
+            self.count_unprofitable_drain_skips();
+        }
     }
 
     fn release(&mut self, record: &MemoryRecord) {
@@ -1427,6 +2076,103 @@ impl Core {
     fn remove_record(&mut self, key: &PrefixKey) -> Result<()> {
         let removed = self.index.remove(key, |_| false)?;
         self.release_removed(&removed);
+        Ok(())
+    }
+
+    /// Batch-remove unpinned, childless-closure records in one index pass,
+    /// returning keys from `keys` that remain indexed because they are pinned
+    /// or still have surviving children.
+    fn remove_records(&mut self, keys: &[PrefixKey]) -> Vec<PrefixKey> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut unique = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
+        for &key in keys {
+            if seen.insert(key) && self.index.contains(&key) {
+                unique.push(key);
+            }
+        }
+        if unique.is_empty() {
+            return Vec::new();
+        }
+        let mut removable = Vec::with_capacity(unique.len());
+        let mut removable_set = HashSet::with_capacity(unique.len());
+        let mut deferred = Vec::new();
+        if !self.flat {
+            unique.sort_unstable_by_key(|k| std::cmp::Reverse(k.consumed_tokens));
+        }
+        for key in unique {
+            let Some(node) = self.index.node(&key) else {
+                continue;
+            };
+            if !node.pinned()
+                && node
+                    .child_keys()
+                    .iter()
+                    .all(|child| removable_set.contains(child))
+            {
+                removable_set.insert(key);
+                removable.push(key);
+            } else {
+                deferred.push(key);
+            }
+        }
+        if !removable.is_empty() {
+            let pre: HashMap<PrefixKey, (usize, bool)> = removable
+                .iter()
+                .filter_map(|key| {
+                    let node = self.index.node(key)?;
+                    Some((*key, (self.clean_slots(node), !self.locally_evictable(node))))
+                })
+                .collect();
+            let nodes = self
+                .index
+                .remove_nodes(&removable)
+                .expect("validated removable memory batch");
+            let mut surviving_parents = HashSet::new();
+            let mut dirty_removed_per_parent: HashMap<PrefixKey, usize> = HashMap::new();
+            for node in &nodes {
+                self.thinning.remove(&node.key);
+                let was_blocked = self.blocked_children.remove(&node.key).unwrap_or(0) > 0;
+                let (node_clean, node_dirty) = pre[&node.key];
+                self.clean_slots -= node_clean;
+                if !self.flat && self.spill && !was_blocked {
+                    self.reclaimable_clean_slots -= node_clean;
+                }
+                if let Some(parent) = node.parent
+                    && !removable_set.contains(&parent)
+                {
+                    surviving_parents.insert(parent);
+                    if node_dirty || was_blocked {
+                        *dirty_removed_per_parent.entry(parent).or_insert(0) += 1;
+                    }
+                }
+                self.pool_coverage.remove(&node.key);
+                self.persisted_in_pool.remove(&node.key);
+                if self.flat {
+                    self.evicted.push(node.key);
+                }
+                self.release(&node.location);
+            }
+            for (parent, count) in dirty_removed_per_parent {
+                for _ in 0..count {
+                    self.propagate_subtree_dirty(Some(parent), -1);
+                }
+            }
+            for parent in surviving_parents {
+                self.update_clean_slots(&parent, |_| {});
+                self.refresh_ancestors(Some(parent));
+            }
+            #[cfg(any(debug_assertions, test))]
+            self.assert_clean_slots_invariant();
+        }
+        deferred
+    }
+
+    fn remove_single_record(&mut self, key: &PrefixKey) -> Result<()> {
+        let node = self.index.remove_node(key)?;
+        self.release_removed(std::slice::from_ref(&node));
         Ok(())
     }
 
@@ -1863,7 +2609,9 @@ impl Core {
                             }
                         }
                     }
-                    self.index[&key].row = true;
+                    self.update_clean_slots(&key, |core| {
+                        core.index[&key].row = true;
+                    });
                     self.stats.row_refills += 1;
                     self.stats.bytes_out += pending.bytes;
                     Ok(pending.bytes)
@@ -1879,6 +2627,8 @@ impl Core {
                 .set_ready(&key, true)
                 .expect("refill holds the indexed record");
             self.unpin_record(&key).expect("refill owns a pin");
+            #[cfg(any(debug_assertions, test))]
+            self.assert_clean_slots_invariant();
             result
         } else {
             match pending.error {
@@ -2676,7 +3426,9 @@ impl MemoryStore {
                             Arc::make_mut(packed).row = Some(row_dir);
                         }
                     }
-                    self.core.index[&rec.key].row = true;
+                    self.core.update_clean_slots(&rec.key, |core| {
+                        core.index[&rec.key].row = true;
+                    });
                     self.core.stats.row_refills += 1;
                     self.core.stats.bytes_out += rec.raw_bytes;
                     Ok(rec.raw_bytes)
@@ -2691,6 +3443,8 @@ impl MemoryStore {
             };
             let _ = self.core.index.set_ready(&rec.key, true);
             let _ = self.core.unpin_record(&rec.key);
+            #[cfg(any(debug_assertions, test))]
+            self.core.assert_clean_slots_invariant();
             events.push(StoreEvent::Stored {
                 checkpoint: rec.checkpoint,
                 key: rec.key,
@@ -2924,16 +3678,35 @@ impl MemoryStore {
     }
 
     /// A copy-out that landed in a composite is not durable until its file
-    /// commits; tests that allocate records directly say so with this.
-    #[cfg(test)]
+    /// commits; promoted DRAM-only records and tests clear durability with this.
     pub(crate) fn mark_volatile(&mut self, key: &PrefixKey) {
         if self.core.index.contains(key) {
             self.core.update_clean_slots(key, |core| {
                 core.persisted_in_pool.remove(key);
                 core.index.node_mut(key).unwrap().location.durable = false;
             });
+            #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
         }
+    }
+
+    /// Backfill `prefill_saved_ns` on an already-indexed record whose stored savings are zero.
+    pub(crate) fn backfill_prefill_saved_ns(&mut self, key: &PrefixKey, prefill_saved_ns: u64) {
+        if prefill_saved_ns > 0
+            && self.core.index.contains(key)
+            && self.core.index.prefill_saved_ns(key) == 0
+        {
+            self.core.update_clean_slots(key, |core| {
+                core.index.set_prefill_saved_ns(key, prefill_saved_ns);
+            });
+            #[cfg(any(debug_assertions, test))]
+            self.core.assert_clean_slots_invariant();
+        }
+    }
+
+    /// Keys evicted from a flat memory store since the previous call.
+    pub(crate) fn take_evicted(&mut self) -> Vec<PrefixKey> {
+        std::mem::take(&mut self.core.evicted)
     }
 
     /// The checksums committed with a ready, announced record. A removed
@@ -2975,10 +3748,13 @@ impl MemoryStore {
         if self.core.held.contains_key(&node.key) || self.core.finishing.contains(&node.key) {
             return true;
         }
-        if node.parent.is_none() && !node.row {
+        if !self.core.can_persist_in_pool(node) {
             return false;
         }
-        !self.core.persisted_in_pool.contains_key(&node.key)
+        if self.core.persisted_in_pool.contains_key(&node.key) {
+            return false;
+        }
+        self.core.spill_eligible_pool_node(node)
     }
 
     /// The slots of a ready record.
@@ -2997,6 +3773,12 @@ impl MemoryStore {
     /// Remove an unpinned childless record and release its slots.
     pub fn remove_record(&mut self, key: &PrefixKey) -> Result<()> {
         self.core.remove_record(key)
+    }
+
+    /// Batch-remove unpinned, childless-closure copies in one index pass,
+    /// returning keys that remain indexed because they are pinned or have children.
+    pub(crate) fn remove_copies(&mut self, keys: &[PrefixKey]) -> Vec<PrefixKey> {
+        self.core.remove_records(keys)
     }
 
     /// Hold a record in place while a job outside this store references its
@@ -3345,6 +4127,14 @@ impl HostStore for MemoryStore {
             .is_some_and(|node| !self.core.needs_row(checkpoint, node.parent));
         if self.core.index.contains(&checkpoint.key) {
             self.core.promote_role(&checkpoint.key, checkpoint.capture_role);
+            if checkpoint.prefill_saved_ns > 0
+                && self.core.index.prefill_saved_ns(&checkpoint.key) == 0
+            {
+                self.core.update_clean_slots(&checkpoint.key, |core| {
+                    core.index
+                        .set_prefill_saved_ns(&checkpoint.key, checkpoint.prefill_saved_ns);
+                });
+            }
             let node = &self.core.index[&checkpoint.key];
             if node.ready && (node.row || covered) {
                 self.core.stats.store_skipped += 1;
@@ -3490,29 +4280,35 @@ impl crate::store::TierStore for MemoryStore {
             return None;
         }
         self.core.draining = true;
-        let core = &self.core;
-        let record_bytes = |pages: usize, row: bool| {
-            pages as u64 * core.layout.page_record_bytes
-                + u64::from(row) * core.layout.row_record_bytes
-        };
+        self.core.prune_unprofitable_drain_leaves();
+        self.core.count_unprofitable_drain_skips();
         let mut count = 0usize;
         let mut resident = 0u64;
-        for node in core.index.nodes() {
-            if self.node_pending_pool_drain(node) {
-                count += 1;
-                resident += if let Some(packed) = &node.location.packed {
-                    packed.stored_bytes(node.row)
-                } else {
-                    record_bytes(node.tail_pages, node.row)
-                };
+        {
+            let core = &self.core;
+            let record_bytes = |pages: usize, row: bool| {
+                pages as u64 * core.layout.page_record_bytes
+                    + u64::from(row) * core.layout.row_record_bytes
+            };
+            for node in core.index.nodes() {
+                if self.node_pending_pool_drain(node) {
+                    count += 1;
+                    resident += if let Some(packed) = &node.location.packed {
+                        packed.stored_bytes(node.row)
+                    } else {
+                        record_bytes(node.tail_pages, node.row)
+                    };
+                }
             }
+            let deferred: u64 = core
+                .deferred
+                .iter()
+                .map(|(_, copy)| record_bytes(copy.tail_pages, true))
+                .sum();
+            resident += deferred;
+            count += core.deferred.len();
         }
-        let deferred: u64 = core
-            .deferred
-            .iter()
-            .map(|(_, copy)| record_bytes(copy.tail_pages, true))
-            .sum();
-        Some((count + core.deferred.len(), resident + deferred))
+        Some((count, resident))
     }
     fn pending_pool_drain(&self) -> usize {
         if self.core.flat || self.announce.is_none() {
@@ -3547,6 +4343,23 @@ impl crate::store::TierStore for MemoryStore {
         let enabled = enabled && !self.core.flat && self.announce.is_some();
         self.core.stats.progress += u64::from(self.core.spill != enabled);
         self.core.set_spill(enabled);
+    }
+    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
+        if !self.core.flat {
+            self.core.set_pool_spill_policy(policy);
+        }
+    }
+    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
+        self.core.spill_eligible_pool(key)
+    }
+    fn persisted_in_pool(&self, key: PrefixKey) -> bool {
+        self.core.persisted_in_pool.contains_key(&key)
+    }
+    fn record_is_packed(&self, key: PrefixKey) -> bool {
+        self.core
+            .index
+            .node(&key)
+            .is_some_and(|node| node.location.packed.is_some())
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         let mut record = self.core.retirement_record(key)?;
@@ -3630,6 +4443,7 @@ mod tests {
             chain_pages: (first_page..first_page + chain).map(PageId).collect(),
             tail_pages: tail as usize,
             slot: StateSlotId(slot),
+            prefill_saved_ns: 0,
         }
     }
 
@@ -5506,7 +6320,9 @@ mod tests {
                     || !node.location.durable
                     || (core.spill
                         && core.announced.contains(&node.key)
-                        && !core.persisted_in_pool.contains_key(&node.key))
+                        && !core.persisted_in_pool.contains_key(&node.key)
+                        && core.can_persist_in_pool(node)
+                        && core.spill_eligible_pool_node(node))
             })
             .map(|node| {
                 core.layout
@@ -7350,5 +8166,862 @@ mod tests {
         events.clear();
         core.settle(&mut events);
         assert!(core.stats().inbound_rate != INITIAL_MEMORY_RATE);
+    }
+
+    #[test]
+    fn pool_spill_profitability_evicts_unprofitable_leaf_locally_and_skips_shutdown_drain() {
+        use crate::store::TierStore;
+
+        // Retention holds 2 slots (1 page + 1 row = 2 slots): fits one 1-page record.
+        let (mut store, _) = announced_store(2, 0, false);
+        store.set_spill(true);
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::HostNvme,
+            rate_bytes_per_sec: crate::INITIAL_STAGED_DISK_RATE,
+        }));
+
+        // 1 page (8 KiB) + 1 row (4 KiB) = 12 KiB -> ~4 us at 3 GB/s.
+        // With prefill_saved_ns = 5_000 ns (half = 2.5 us), pool spill is unprofitable.
+        let h1 = history(2 * PT, 1);
+        let mut short = published(&h1, PT, None, 0, 1);
+        short.prefill_saved_ns = 5_000;
+        store_and_announce(&mut store, &[&short]);
+
+        assert!(!store.spill_eligible_pool(short.key));
+        assert!(store.core.evictable(&store.index()[&short.key]));
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert!(!store.core.retire_for(10));
+        assert!(store.take_retiring().is_empty());
+
+        // Storing a second record evicts `short` locally without sending a Put to the pool.
+        let h2 = history(2 * PT, 2);
+        let mut next = published(&h2, PT, None, 1, 2);
+        next.prefill_saved_ns = 5_000;
+        assert_eq!(store.store(&next).unwrap(), StoreOutcome::Queued);
+        assert!(!store.index().contains(&short.key));
+        assert!(store.take_retiring().is_empty());
+        let stats = store.stats();
+        assert_eq!(stats.spill_skipped_unprofitable, [0, 1]);
+        assert_eq!(stats.spill_skipped_unprofitable_bytes, [0, PAGE + ROW]);
+
+        // Finish `next` and verify shutdown drain skips it cleanly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !store.core.announced.contains(&next.key) {
+            assert!(Instant::now() < deadline, "checkpoint {:?} was not announced", next.key);
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_eq!(store.begin_pool_drain(), Some((0, 0)));
+        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 2]);
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn pool_spill_profitability_promotes_shared_ancestor_on_fork_dedup() {
+        use crate::store::TierStore;
+
+        let (mut store, _) = announced_store(32, 0, false);
+        store.set_spill(true);
+        // Slow remote pool rate makes standalone 1-page record unprofitable.
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+
+        // In test geometry: PAGE = 8192, ROW = 4096.
+        // For 1-page shared prefix A: fork_dedup_profitable(1, 1, 8192, 4096) == false,
+        // fork_dedup_profitable(1, 2, 8192, 4096) == true (8192 > 4096).
+        let h1 = history(3 * PT, 1);
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let mut toks: Vec<u32> = (0..PT as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(1))
+            .collect();
+        toks.extend((0..PT as u32).map(|t| t + 99_999));
+        h2.append(&toks, &[]).unwrap();
+
+        let mut shared = published(&h1, PT, None, 0, 1);
+        shared.prefill_saved_ns = 1_000_000; // 1 ms, transfer ~12 ms -> unprofitable
+        let mut c1 = published(&h1, 2 * PT, Some(PT), 0, 2);
+        c1.prefill_saved_ns = 1_000_000_000; // 1 s -> profitable
+        store_and_announce(&mut store, &[&shared, &c1]);
+
+        assert!(!store.spill_eligible_pool(shared.key));
+        assert!(store.spill_eligible_pool(c1.key));
+        assert_eq!(store.pending_pool_drain(), 1);
+        // Persisting only `c1` (root Put carrying `shared`'s page) leaves `has_unpersisted_ancestor`
+        // false while `shared` has only 1 child.
+        let c1_offer = store.core.retirement_record(c1.key).unwrap();
+        store.core.mark_persisted_in_pool(&c1_offer);
+        assert!(!store.core.has_unpersisted_ancestor(&c1.key));
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_clean_slots(&store.core);
+
+        // Adding a second branch under `shared` crosses `fork_dedup_profitable` and promotes it.
+        let mut c2 = published(&h2, 2 * PT, Some(PT), 10, 3);
+        c2.prefill_saved_ns = 1_000_000_000;
+        store_and_announce(&mut store, &[&c2]);
+        assert!(store.spill_eligible_pool(shared.key));
+        assert!(store.core.has_unpersisted_ancestor(&c1.key));
+        assert_eq!(store.pending_pool_drain(), 2); // `shared` + `c2`
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn pool_shutdown_drain_evicts_unprofitable_child_to_retire_profitable_parent() {
+        use crate::store::TierStore;
+
+        let (mut store, _) = announced_store(32, 0, false);
+        store.set_spill(true);
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+
+        let h = history(3 * PT, 7);
+        let mut parent = published(&h, PT, None, 0, 1);
+        parent.prefill_saved_ns = 1_000_000_000; // 1 s -> profitable
+        let mut child = published(&h, 2 * PT, Some(PT), 0, 2);
+        child.prefill_saved_ns = 1_000_000; // 1 ms, transfer ~20 ms -> unprofitable
+        store_and_announce(&mut store, &[&parent, &child]);
+
+        assert!(store.spill_eligible_pool(parent.key));
+        assert!(!store.spill_eligible_pool(child.key));
+        assert_eq!(store.pending_pool_drain(), 1);
+        assert_eq!(store.begin_pool_drain(), Some((1, PAGE + ROW)));
+
+        // During drain, `retire_for` evicts the unprofitable child leaf and immediately selects
+        // the profitable parent instead of stalling until the shutdown deadline.
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(!store.index().contains(&child.key));
+        let retiring = store.take_retiring();
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].key, parent.key);
+        store.retired(parent.key, PoolTier::Dram, Retirement::Moved, &retiring);
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn pool_spill_estimate_excludes_row_bytes_for_raw_rowless_node() {
+        let mut core = store_core(16, 4, false);
+        // At 1 MB/s (1000 ns/byte):
+        // - 2 raw pages + row = 20_480 B -> 20.480 ms (> 18 ms half of 36 ms -> unprofitable)
+        // - 2 raw pages only  = 16_384 B -> 16.384 ms (< 18 ms half of 36 ms -> profitable)
+        // Root carries a row so the rowless child remains anchorable on a cold manager.
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+
+        let full = history(2 * PT, 11);
+        let mut root = published(&full, PT, None, 0, 1);
+        root.prefill_saved_ns = 1_000_000;
+        assert!(core.store(&root).unwrap());
+        finish(&mut core);
+
+        let mut cp = published(&full, 2 * PT, Some(PT), 1, 2);
+        cp.prefill_saved_ns = 36_000_000;
+        assert!(core.store(&cp).unwrap());
+        finish(&mut core);
+
+        assert_eq!(core.pool_chain_bytes(&cp.key), 2 * PAGE + ROW);
+        assert!(!core.spill_eligible_pool(cp.key));
+
+        assert!(core.drop_row(&cp.key));
+        assert!(!core.index[&cp.key].row);
+        assert_eq!(core.pool_chain_bytes(&cp.key), 2 * PAGE);
+        assert!(core.spill_eligible_pool(cp.key));
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn pool_shutdown_drain_preserves_profitable_rowless_parent_when_pruning_unprofitable_leaf() {
+        use crate::store::TierStore;
+
+        let (mut store, _) = announced_store(32, 0, false);
+        store.set_spill(true);
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+
+        // Chain: grandparent (root, row=true, profitable) -> parent (non-root, row thinned,
+        // profitable) -> child (leaf, row=true, unprofitable).
+        let h = history(4 * PT, 13);
+        let mut grandparent = published(&h, PT, None, 0, 1);
+        grandparent.prefill_saved_ns = 1_000_000_000;
+        let mut parent = published(&h, 2 * PT, Some(PT), 0, 2);
+        parent.prefill_saved_ns = 1_000_000_000;
+        let mut child = published(&h, 3 * PT, Some(2 * PT), 0, 3);
+        child.prefill_saved_ns = 1_000_000; // 1 ms, transfer ~28 ms -> unprofitable
+        store_and_announce(&mut store, &[&grandparent, &parent, &child]);
+
+        assert!(store.drop_row(&parent.key));
+        assert!(!store.index()[&parent.key].row);
+        assert!(store.spill_eligible_pool(parent.key));
+        assert!(!store.spill_eligible_pool(child.key));
+        assert_eq!(store.pending_pool_drain(), 2); // grandparent + parent
+        assert!(store.begin_pool_drain().is_some());
+
+        // Pruning the unprofitable leaf must remove ONLY `child`, leaving the profitable
+        // rowless non-root `parent` intact to be retired to the pool.
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(!store.index().contains(&child.key));
+        assert!(store.index().contains(&parent.key));
+        let retiring = store.take_retiring();
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].key, parent.key);
+        let offered = offered_path(&store.core, parent.key);
+        store.retired(parent.key, PoolTier::Dram, Retirement::Moved, &offered);
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn announced_unpersisted_rowless_root_counts_as_clean_and_evictable() {
+        use crate::store::TierStore;
+
+        let (mut store, _) = announced_store(16, 0, false);
+        store.set_spill(true);
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+
+        let h = history(2 * PT, 17);
+        let mut root = published(&h, PT, None, 0, 1);
+        root.prefill_saved_ns = 1_000_000_000; // profitable by price
+        store_and_announce(&mut store, &[&root]);
+        assert!(store.spill_eligible_pool(root.key));
+        assert!(!store.core.evictable(&store.index()[&root.key]));
+        assert_eq!(store.core.clean_slots, 0);
+
+        // Once the root loses its row, it cannot persist to the pool (`!can_persist_in_pool`),
+        // so eligibility, clean-slot accounting, `evictable`, `pending_pool_drain`, and
+        // `retire_for` all agree.
+        assert!(store.drop_row(&root.key));
+        assert!(!store.core.can_persist_in_pool(&store.index()[&root.key]));
+        assert!(!store.spill_eligible_pool(root.key));
+        assert!(store.core.evictable(&store.index()[&root.key]));
+        assert_eq!(
+            store.core.clean_slots,
+            store.index()[&root.key].location.slots()
+        );
+        assert_eq!(store.pending_pool_drain(), 0);
+        assert!(!store.core.retire_for(10));
+        assert!(store.take_retiring().is_empty());
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn memory_packed_record_pool_profitability_uses_logical_bytes() {
+        use crate::shared::wire::{
+            PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+
+        let mut core = store_core(16, 4, false);
+        // Logical size is PAGE + ROW = 12_288 B -> 12.288 ms at 1 MB/s logical pool rate.
+        // Compressed stored_bytes is 128 B -> would falsely estimate 0.128 ms and pass!
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+
+        let full = history(2 * PT, 19);
+        let mut cp = published(&full, PT, None, 0, 1);
+        cp.prefill_saved_ns = 10_000_000; // half = 5 ms < 12.288 ms logical restore
+        assert!(core.store(&cp).unwrap());
+        finish(&mut core);
+
+        let node = core.index.node_mut(&cp.key).unwrap();
+        node.location.packed = Some(Arc::new(PackedMemory {
+            first_page: 0,
+            page_count: 1,
+            pages: vec![(
+                PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![1u8; 32],
+                    original_length: PAGE,
+                    stored_length: 64,
+                    stored_crc: 1,
+                    original_crc: 2,
+                    raw_xxh3: 0,
+                    replicas: Vec::new(),
+                },
+                0,
+            )],
+            row: Some(vec![(
+                PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![1u8; 32],
+                    original_length: ROW,
+                    stored_length: 64,
+                    stored_crc: 3,
+                    original_crc: 4,
+                    raw_xxh3: 0,
+                    replicas: Vec::new(),
+                },
+                0,
+            )]),
+        }));
+        assert_eq!(core.pool_chain_bytes(&cp.key), PAGE + ROW);
+        assert!(!core.spill_eligible_pool(cp.key));
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn shutdown_drain_counts_both_initial_and_exposed_unprofitable_nodes_once() {
+        use crate::store::TierStore;
+
+        // (a) Unprofitable chain A -> B pruned immediately at `begin_pool_drain`; subsequent
+        // polling must not double-count.
+        {
+            let (mut store, _) = announced_store(32, 0, false);
+            store.set_spill(true);
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 1_000_000.0,
+            }));
+
+            let h = history(3 * PT, 21);
+            let mut a = published(&h, PT, None, 0, 1);
+            a.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
+            let mut b = published(&h, 2 * PT, Some(PT), 0, 2);
+            b.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
+            store_and_announce(&mut store, &[&a, &b]);
+
+            assert_eq!(store.begin_pool_drain(), Some((0, 0)));
+            store.poll(&mut Vec::new()).unwrap();
+
+            assert!(!store.index().contains(&a.key));
+            assert!(!store.index().contains(&b.key));
+            let stats = store.stats();
+            assert_eq!(stats.spill_skipped_unprofitable, [0, 2]);
+            assert_eq!(
+                stats.spill_skipped_unprofitable_bytes,
+                [0, 2 * (PAGE + ROW)]
+            );
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+
+        // (b) Production shutdown drain lifecycle: unprofitable A -> unprofitable B ->
+        // profitable C keeps `pending_pool_drain() == 1` until C retires via `retire_for` and
+        // `finish_retired`, which exposes B and A and prunes/counts each once without any
+        // post-drain unpin.
+        {
+            let (mut store, _) = announced_store(32, 0, false);
+            store.set_spill(true);
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 1_000_000.0,
+            }));
+
+            let h = history(4 * PT, 23);
+            let mut a = published(&h, PT, None, 0, 1);
+            a.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
+            let mut b = published(&h, 2 * PT, Some(PT), 0, 2);
+            b.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
+            let mut c = published(&h, 3 * PT, Some(2 * PT), 0, 3);
+            c.prefill_saved_ns = 1_000_000_000; // 1 s -> profitable
+            store_and_announce(&mut store, &[&a, &b, &c]);
+
+            assert_eq!(store.begin_pool_drain(), Some((1, PAGE + ROW)));
+            assert_eq!(store.pending_pool_drain(), 1);
+            assert_eq!(
+                store.stats().spill_skipped_unprofitable,
+                [0, 0],
+                "interior ancestors A and B must not be counted before pending descendant C retires"
+            );
+
+            // Drain loop polls while `pending_pool_drain() > 0`: selects profitable child C.
+            store.poll(&mut Vec::new()).unwrap();
+            let retiring = store.take_retiring();
+            assert_eq!(retiring.len(), 1);
+            assert_eq!(retiring[0].key, c.key);
+
+            // Retiring C removes C and immediately prunes newly-exposed unprofitable B and A
+            // without double-counting them.
+            store.retired(c.key, PoolTier::Dram, Retirement::MovedLeaf, &[]);
+            assert_eq!(store.pending_pool_drain(), 0);
+            store.poll(&mut Vec::new()).unwrap();
+
+            assert!(!store.index().contains(&a.key));
+            assert!(!store.index().contains(&b.key));
+            assert!(!store.index().contains(&c.key));
+            let stats = store.stats();
+            assert_eq!(
+                stats.spill_skipped_unprofitable,
+                [0, 2],
+                "newly-exposed unprofitable B and A must be counted once each during shutdown drain"
+            );
+            assert_eq!(
+                stats.spill_skipped_unprofitable_bytes,
+                [0, 2 * (PAGE + ROW)]
+            );
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+
+        // (c) Externally pinned unprofitable leaf: cannot be pruned at `begin_pool_drain()`,
+        // leaves `pending_pool_drain() == 0` so shutdown drain exits immediately while the pin is
+        // still held, yet MUST be counted immediately at `begin_pool_drain()` and NOT
+        // double-counted if later unpinned and pruned.
+        {
+            let (mut store, _) = announced_store(32, 0, false);
+            store.set_spill(true);
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 1_000_000.0,
+            }));
+
+            let h = history(2 * PT, 29);
+            let mut leaf = published(&h, PT, None, 0, 1);
+            leaf.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
+            store_and_announce(&mut store, &[&leaf]);
+            store.pin_record(&leaf.key).unwrap();
+
+            assert_eq!(store.begin_pool_drain(), Some((0, 0)));
+            assert_eq!(store.pending_pool_drain(), 0);
+            assert!(store.index().contains(&leaf.key));
+            assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
+            assert_eq!(
+                store.stats().spill_skipped_unprofitable_bytes,
+                [0, PAGE + ROW]
+            );
+
+            // Unpinning and polling later prunes `leaf` without double-counting it.
+            store.unpin_record(&leaf.key).unwrap();
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(!store.index().contains(&leaf.key));
+            assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
+            assert_eq!(
+                store.stats().spill_skipped_unprofitable_bytes,
+                [0, PAGE + ROW]
+            );
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn pool_fork_promotion_credits_only_marginal_pages_above_held_ancestor() {
+        use crate::store::TierStore;
+
+        // Geometry with PAGE = 8 KiB, ROW = 32 KiB (4 * PAGE):
+        // - 1 marginal page with 2 children: (2 - 1) * 8 KiB = 8 KiB <= 32 KiB -> false
+        // - 101 total pages with 2 children: (2 - 1) * 101 * 8 KiB > 32 KiB -> true
+        const BIG_ROW: u64 = 32 * 1024;
+        let big_layout = Layout::new(&[geometry(PT, &[("k", 4096), ("v", 4096)], BIG_ROW)]).unwrap();
+        let make_store = || {
+            let intake = crate::offload::intake_slots(&big_layout, 1);
+            let warm = 256;
+            let pool = SlabPool::new(PAGE, warm + intake, intake).unwrap();
+            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&[geometry(
+                PT,
+                &[("k", 4096), ("v", 4096)],
+                BIG_ROW,
+            )])
+            .unwrap();
+            let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+            store.set_spill(true);
+            // At 1 MB/s: 100 pages + 32 KiB row = 851_968 B -> ~852 ms transfer.
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 1_000_000.0,
+            }));
+            store
+        };
+
+        let base_toks: Vec<u32> = (0..(101 * PT) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(41))
+            .collect();
+        let mut h1 = PrefixHistory::new(IDENTITY);
+        let mut t1 = base_toks.clone();
+        t1.extend((0..PT as u32).map(|t| t + 100_000));
+        h1.append(&t1, &[]).unwrap();
+
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let mut t2 = base_toks;
+        t2.extend((0..PT as u32).map(|t| t + 200_000));
+        h2.append(&t2, &[]).unwrap();
+
+        // (a) Standalone-profitable 100-page ancestor P with 1-marginal-page unprofitable fork A
+        // (2 children) must NOT promote A by crediting all 101 pages.
+        {
+            let mut store = make_store();
+            let mut p = published(&h1, 100 * PT, None, 0, 1);
+            p.prefill_saved_ns = 10_000_000_000; // 10 s -> standalone profitable
+            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
+            a.prefill_saved_ns = 1_000_000; // 1 ms -> standalone unprofitable
+            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
+            c1.prefill_saved_ns = 10_000_000_000;
+            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
+            c2.prefill_saved_ns = 10_000_000_000;
+            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
+
+            assert!(store.spill_eligible_pool(p.key));
+            assert_eq!(store.index()[&a.key].children(), 2);
+            assert!(
+                !store.spill_eligible_pool(a.key),
+                "fork child A with 1 marginal page above standalone-profitable P must not be promoted"
+            );
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+
+        // (b) When P is NOT standalone-profitable: A is promoted while P is unpersisted (101
+        // marginal pages), then flips to ineligible once P is marked persisted in the pool
+        // (1 marginal page), keeping clean-slot invariants intact.
+        {
+            let mut store = make_store();
+            let mut p = published(&h1, 100 * PT, None, 0, 1);
+            p.prefill_saved_ns = 1_000_000; // 1 ms -> standalone unprofitable
+            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
+            a.prefill_saved_ns = 1_000_000; // 1 ms -> standalone unprofitable
+            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
+            c1.prefill_saved_ns = 10_000_000_000;
+            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
+            c2.prefill_saved_ns = 10_000_000_000;
+            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
+
+            assert!(!store.spill_eligible_pool(p.key));
+            assert!(
+                store.spill_eligible_pool(a.key),
+                "without any held/profitable ancestor, A's 101 marginal pages justify fork promotion"
+            );
+
+            let p_offer = store.core.retirement_record(p.key).unwrap();
+            store.core.mark_persisted_in_pool(&p_offer);
+            assert!(store.core.persisted_in_pool.contains_key(&p.key));
+            assert!(
+                !store.spill_eligible_pool(a.key),
+                "once ancestor P is persisted in pool, A has only 1 marginal page and must not be promoted"
+            );
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn refilling_ancestor_row_updates_descendant_fork_clean_slots() {
+        use crate::store::TierStore;
+
+        // Geometry with PAGE = 8 KiB, ROW = 32 KiB (4 * PAGE):
+        // At 1 MB/s:
+        // - P (100 pages, row=false) = 819_200 B -> 819.2 ms
+        // - P (100 pages, row=true)  = 851_968 B -> 851.968 ms
+        // With `prefill_saved_ns = 1_660_000_000` (half = 830 ms):
+        // P is standalone-profitable WITHOUT its row and standalone-unprofitable WITH its row.
+        const BIG_ROW: u64 = 32 * 1024;
+        let big_layout = Layout::new(&[geometry(PT, &[("k", 4096), ("v", 4096)], BIG_ROW)]).unwrap();
+        let make_store = || {
+            let intake = crate::offload::intake_slots(&big_layout, 1);
+            let warm = 256;
+            let pool = SlabPool::new(PAGE, warm + intake, intake).unwrap();
+            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&[geometry(
+                PT,
+                &[("k", 4096), ("v", 4096)],
+                BIG_ROW,
+            )])
+            .unwrap();
+            let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+            store.set_spill(true);
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 1_000_000.0,
+            }));
+            store
+        };
+
+        let base_toks: Vec<u32> = (0..(101 * PT) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(73))
+            .collect();
+        let mut h1 = PrefixHistory::new(IDENTITY);
+        let mut t1 = base_toks.clone();
+        t1.extend((0..PT as u32).map(|t| t + 100_000));
+        h1.append(&t1, &[]).unwrap();
+
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let mut t2 = base_toks;
+        t2.extend((0..PT as u32).map(|t| t + 200_000));
+        h2.append(&t2, &[]).unwrap();
+
+        // (a) An unpersisted rowless root cannot start a put on a cold manager, so dropping
+        // the root's row must NOT cover descendant fork A (A keeps full 101-page dedup credit).
+        {
+            let mut store = make_store();
+            let mut p = published(&h1, 100 * PT, None, 0, 1);
+            p.prefill_saved_ns = 1_660_000_000;
+            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
+            a.prefill_saved_ns = 1_000_000;
+            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
+            c1.prefill_saved_ns = 10_000_000_000;
+            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
+            c2.prefill_saved_ns = 10_000_000_000;
+            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
+
+            assert!(store.drop_row(&p.key));
+            assert!(!store.spill_eligible_pool(p.key));
+            assert!(
+                store.spill_eligible_pool(a.key),
+                "rowless unpersisted root P must not cover descendant fork A"
+            );
+            assert!(!store.core.locally_evictable(&store.index()[&a.key]));
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+
+        // (b) Synchronous row refill path below a row-bearing root R.
+        {
+            let mut store = make_store();
+            let mut r = published(&h1, PT, None, 0, 1);
+            r.prefill_saved_ns = 1_000_000;
+            let mut p = published(&h1, 100 * PT, Some(PT), 0, 2);
+            p.prefill_saved_ns = 1_660_000_000;
+            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 3);
+            a.prefill_saved_ns = 1_000_000;
+            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 4);
+            c1.prefill_saved_ns = 10_000_000_000;
+            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 5);
+            c2.prefill_saved_ns = 10_000_000_000;
+            store_and_announce(&mut store, &[&r, &p, &a, &c1, &c2]);
+            assert!(store.index()[&r.key].row);
+
+            // Drop P's row: R keeps a row-bearing anchor above P, so P flips to
+            // standalone-profitable and covers 100 pages, making descendant fork A
+            // ineligible (cleanly evictable).
+            assert!(store.drop_row(&p.key));
+            assert!(store.spill_eligible_pool(p.key));
+            assert!(!store.spill_eligible_pool(a.key));
+            assert!(store.core.locally_evictable(&store.index()[&a.key]));
+            assert_clean_slots(&store.core);
+
+            // Refill P's row synchronously: P becomes standalone-unprofitable again, flipping A
+            // back to fork-eligible (requiring spill) without corrupting clean-slot accounting.
+            p.capture_role = crate::CaptureRole::Message;
+            assert_eq!(store.store(&p).unwrap(), StoreOutcome::Queued);
+            while !store.index()[&p.key].ready || !store.index()[&p.key].row {
+                store.poll(&mut Vec::new()).unwrap();
+                std::thread::yield_now();
+            }
+            assert!(!store.spill_eligible_pool(p.key));
+            assert!(store.spill_eligible_pool(a.key));
+            assert!(!store.core.locally_evictable(&store.index()[&a.key]));
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+
+        // (c) Asynchronous row refill path (`apply_compressed` with `refill = true`).
+        #[cfg(feature = "codec")]
+        {
+            let mut store = make_store();
+            let mut r = published(&h1, PT, None, 0, 1);
+            r.prefill_saved_ns = 1_000_000;
+            let mut p = published(&h1, 100 * PT, Some(PT), 0, 2);
+            p.prefill_saved_ns = 1_660_000_000;
+            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 3);
+            a.prefill_saved_ns = 1_000_000;
+            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 4);
+            c1.prefill_saved_ns = 10_000_000_000;
+            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 5);
+            c2.prefill_saved_ns = 10_000_000_000;
+            store_and_announce(&mut store, &[&r, &p, &a, &c1, &c2]);
+            assert!(store.index()[&r.key].row);
+
+            assert!(store.drop_row(&p.key));
+            assert!(store.spill_eligible_pool(p.key));
+            assert!(!store.spill_eligible_pool(a.key));
+            assert_clean_slots(&store.core);
+
+            // Put P into the exact state right before async refill compression completes.
+            store.core.pin_record(&p.key).unwrap();
+            let row_slots = store
+                .core
+                .pool
+                .allocate(store.core.layout.row_slots())
+                .unwrap();
+            store.core.index.set_ready(&p.key, false).unwrap();
+            store.core.index[&p.key].location.row = Some(row_slots);
+            store.core.compressing.insert(p.key);
+
+            let mut events = Vec::new();
+            store.apply_compressed(
+                CompressedRecord {
+                    checkpoint: p.id,
+                    key: p.key,
+                    refill: true,
+                    raw_bytes: BIG_ROW,
+                    first_page: 0,
+                    tail_pages: 0,
+                    scratch: CompressScratch::default(),
+                    result: Ok(PackedDirs {
+                        page_dir: Vec::new(),
+                        page_keep: 0,
+                        row_dir: None,
+                    }),
+                },
+                &mut events,
+            );
+            assert!(store.index()[&p.key].row);
+            assert!(!store.spill_eligible_pool(p.key));
+            assert!(store.spill_eligible_pool(a.key));
+            assert!(!store.core.locally_evictable(&store.index()[&a.key]));
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn nested_pool_forks_do_not_double_count_and_rate_rebuild_stays_consistent() {
+        use crate::store::TierStore;
+
+        // Geometry with PAGE = 8 KiB, ROW = 32 KiB (4 * PAGE):
+        // - P (100 pages, 2 children): 100 * 8 KiB > 32 KiB -> fork-eligible
+        // - A (101 pages, 2 children, under P): only 1 marginal page above P (8 KiB <= 32 KiB) -> ineligible
+        const BIG_ROW: u64 = 32 * 1024;
+        let big_layout = Layout::new(&[geometry(PT, &[("k", 4096), ("v", 4096)], BIG_ROW)]).unwrap();
+        let make_store = |warm: usize| {
+            let intake = crate::offload::intake_slots(&big_layout, 1);
+            let pool = SlabPool::new(PAGE, warm + intake, intake).unwrap();
+            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&[geometry(
+                PT,
+                &[("k", 4096), ("v", 4096)],
+                BIG_ROW,
+            )])
+            .unwrap();
+            let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+            store.set_spill(true);
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 1_000_000.0,
+            }));
+            store
+        };
+
+        // (a) Nested forks P (100 pages) -> A (101 pages), neither standalone-profitable.
+        {
+            let mut store = make_store(256);
+            let base_toks: Vec<u32> = (0..(101 * PT) as u32)
+                .map(|t| t.wrapping_mul(2654435761).wrapping_add(89))
+                .collect();
+            let mut h1 = PrefixHistory::new(IDENTITY);
+            let mut t1 = base_toks.clone();
+            t1.extend((0..PT as u32).map(|t| t + 100_000));
+            h1.append(&t1, &[]).unwrap();
+
+            let mut h2 = PrefixHistory::new(IDENTITY);
+            let mut t2 = base_toks.clone();
+            t2.extend((0..PT as u32).map(|t| t + 200_000));
+            h2.append(&t2, &[]).unwrap();
+
+            let mut hp_side = PrefixHistory::new(IDENTITY);
+            let mut tp_side = base_toks[..(100 * PT) as usize].to_vec();
+            tp_side.extend((0..PT as u32).map(|t| t + 300_000));
+            hp_side.append(&tp_side, &[]).unwrap();
+
+            let mut p = published(&h1, 100 * PT, None, 0, 1);
+            p.prefill_saved_ns = 1_000_000; // standalone unprofitable
+            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
+            a.prefill_saved_ns = 1_000_000; // standalone unprofitable
+            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
+            c1.prefill_saved_ns = 10_000_000_000;
+            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
+            c2.prefill_saved_ns = 10_000_000_000;
+            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
+
+            // Before P forks, P has 1 child (ineligible) so A gets 101 marginal pages (eligible).
+            assert!(!store.spill_eligible_pool(p.key));
+            assert!(store.spill_eligible_pool(a.key));
+            assert_clean_slots(&store.core);
+
+            // Adding a second child under P promotes P via fork deduplication (100 pages) and
+            // simultaneously flips nested child fork A to ineligible (1 marginal page above P).
+            let mut p_side = published(&hp_side, 101 * PT, Some(100 * PT), 0, 5);
+            p_side.prefill_saved_ns = 1_000_000; // standalone unprofitable leaf
+            store_and_announce(&mut store, &[&p_side]);
+            assert!(store.spill_eligible_pool(p.key));
+            assert!(
+                !store.spill_eligible_pool(a.key),
+                "nested fork A must not double-count fork-eligible ancestor P's 100 pages"
+            );
+            assert_clean_slots(&store.core);
+
+            // Removing P's side branch drops P back to 1 child (ineligible) and restores A's
+            // 101 marginal pages (eligible), keeping clean-slot accounting exact.
+            store.core.remove_single_record(&p_side.key).unwrap();
+            assert!(!store.spill_eligible_pool(p.key));
+            assert!(store.spill_eligible_pool(a.key));
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
+
+        // (b) Deep side-branch chain rebuild via `set_pool_spill_policy` runs in a single
+        // top-down pass and preserves exact coverage and clean-slot invariants.
+        {
+            const DEPTH: usize = 256;
+            let mut store = make_store(DEPTH * 16);
+            let spine_toks: Vec<u32> = (0..((DEPTH + 1) as u64 * PT) as u32)
+                .map(|t| t.wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
+                .collect();
+            let mut h_spine = PrefixHistory::new(IDENTITY);
+            h_spine.append(&spine_toks, &[]).unwrap();
+
+            let mut next_slot = 1u32;
+            let mut parent_tokens = None;
+            let mut spine_keys = Vec::with_capacity(DEPTH);
+            for level in 1..=DEPTH {
+                let end = level as u64 * PT;
+                let mut cp = published(&h_spine, end, parent_tokens, 0, next_slot);
+                next_slot += 1;
+                cp.prefill_saved_ns = 1_000; // standalone unprofitable
+                store_and_announce(&mut store, &[&cp]);
+                spine_keys.push(cp.key);
+                parent_tokens = Some(end);
+            }
+            for level in 1..DEPTH {
+                let parent_end = level as u64 * PT;
+                let mut h_side = PrefixHistory::new(IDENTITY);
+                let mut toks = spine_toks[..(parent_end as usize)].to_vec();
+                toks.extend((0..PT as u32).map(|t| t + 500_000 + level as u32 * 1_000));
+                h_side.append(&toks, &[]).unwrap();
+                let mut side = published(&h_side, parent_end + PT, Some(parent_end), 0, next_slot);
+                next_slot += 1;
+                side.prefill_saved_ns = 1_000;
+                store_and_announce(&mut store, &[&side]);
+            }
+
+            // Trigger synchronous pool-rate rebuild across the entire 256-level fork chain.
+            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+                level: crate::levels::Level::RemoteNvme,
+                rate_bytes_per_sec: 2_000_000.0,
+            }));
+            // With ROW = 4 * PAGE and 2 children per fork, every 5th spine level (5, 10, 15, ...)
+            // exceeds `4 * PAGE` marginal savings above the previous selected fork; levels 1..=4
+            // and levels 6..=9 are NOT eligible.
+            assert!(!store.spill_eligible_pool(spine_keys[3])); // 4 pages <= 4
+            assert!(store.spill_eligible_pool(spine_keys[4])); // 5 pages > 4 -> selected
+            assert!(!store.spill_eligible_pool(spine_keys[5])); // 1 marginal page above level 5
+            assert!(!store.spill_eligible_pool(spine_keys[8])); // 4 marginal pages above level 5
+            assert!(store.spill_eligible_pool(spine_keys[9])); // 5 marginal pages above level 5
+            assert_clean_slots(&store.core);
+            store.close().unwrap();
+        }
     }
 }

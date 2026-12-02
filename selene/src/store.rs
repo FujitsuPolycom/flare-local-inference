@@ -39,6 +39,10 @@ pub struct PublishedCheckpoint {
     pub tail_pages: usize,
     /// State slot holding the checkpoint's row.
     pub slot: StateSlotId,
+    /// Estimated GPU prefill time saved by restoring this checkpoint from zero
+    /// resident tokens, in nanoseconds. `0` disables the write-side spill
+    /// profitability gate (unpriced).
+    pub prefill_saved_ns: u64,
 }
 
 /// Limits the length and memory of each publication's ancestor list.
@@ -254,6 +258,11 @@ pub struct StoreStats {
     /// Pool restore rate estimates used for source ranking by source level:
     /// `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]`. `None` for non-pooled stores.
     pub pool_inbound_rates: Option<[f64; 4]>,
+    /// Spill writes skipped because standalone restore latency exceeds the profitability
+    /// threshold, by destination tier `[local_nvme, pool]`.
+    pub spill_skipped_unprofitable: [u64; 2],
+    /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`.
+    pub spill_skipped_unprofitable_bytes: [u64; 2],
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
@@ -263,6 +272,24 @@ pub enum StoreOutcome {
     Present,
     Retry(StoreReason),
     Oversize,
+    Unprofitable,
+}
+
+/// Pool spill destination level and measured restore rate, supplied by [`crate::pool::PooledStore`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoolSpillPolicy {
+    pub level: crate::levels::Level,
+    pub rate_bytes_per_sec: f64,
+}
+
+impl PoolSpillPolicy {
+    /// Whether `self` differs meaningfully from `other` (level change or >= 5% rate change),
+    /// avoiding clean-slot rescans on small floating-point rate-recovery ticks.
+    pub(crate) fn materially_differs_from(&self, other: &Self) -> bool {
+        self.level != other.level
+            || (self.rate_bytes_per_sec - other.rate_bytes_per_sec).abs()
+                >= 0.05 * other.rate_bytes_per_sec.max(1.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +393,10 @@ pub trait HostStore {
     /// removed it as an endpoint; `heir` is the single child that took over its
     /// pages, with its updated publication.
     fn evicted(&mut self, _key: PrefixKey, _heir: Option<&PublishedCheckpoint>) {}
+    /// Records GPU compaction lineage when `evicted` was compacted into a
+    /// surviving descendant `heir` that was not announced as a pool heir
+    /// because it was unready or deferred.
+    fn compacted(&mut self, _evicted: PrefixKey, _heir: PrefixKey) {}
     /// Some eviction notices were dropped because they queued faster than the
     /// worker delivered them, so the announced holdings may be stale and must be
     /// announced again in full.
@@ -420,6 +451,20 @@ pub trait TierStore: HostStore {
     /// Whether the last tier may hand its records on to the pool's manager
     /// instead of dropping them. Set whenever the manager's availability changes.
     fn set_spill(&mut self, _enabled: bool) {}
+    /// Update the pool spill destination level and measured restore rate.
+    fn set_pool_spill_policy(&mut self, _policy: Option<PoolSpillPolicy>) {}
+    /// Whether a local record is eligible to spill to the pool under the active policy.
+    fn spill_eligible_pool(&self, _key: PrefixKey) -> bool {
+        true
+    }
+    /// Whether a local record is already acknowledged as persisted in the pool.
+    fn persisted_in_pool(&self, _key: PrefixKey) -> bool {
+        false
+    }
+    /// Whether a local record is stored in packed (compressed) representation.
+    fn record_is_packed(&self, _key: PrefixKey) -> bool {
+        false
+    }
     /// Records the last local tier wants to move to the manager, coldest first.
     /// Each stays in place until [`TierStore::retired`] reports its move.
     fn take_retiring(&mut self) -> Vec<Retiring> {
@@ -478,6 +523,32 @@ pub fn worth_transfer(
     )
 }
 
+/// Whether persisting a checkpoint whose standalone restore takes `transfer_seconds`
+/// beats half of its saved GPU prefill time (`prefill_saved_ns`).
+/// `prefill_saved_ns == 0` disables the gate (unpriced).
+pub fn standalone_spill_profitable(transfer_seconds: f64, prefill_saved_ns: u64) -> bool {
+    if prefill_saved_ns == 0 {
+        return true;
+    }
+    worth_restore(transfer_seconds, prefill_saved_ns as f64 * 1e-9)
+}
+
+/// Whether persisting a shared fork prefix once as a parent saves net write bytes
+/// compared with duplicating its `pages` across `child_paths` independent roots.
+pub fn fork_dedup_profitable(
+    pages: u64,
+    child_paths: u32,
+    page_record_bytes: u64,
+    row_record_bytes: u64,
+) -> bool {
+    pages > 0
+        && child_paths >= 2
+        && (u64::from(child_paths) - 1)
+            .saturating_mul(pages)
+            .saturating_mul(page_record_bytes)
+            > row_record_bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +588,52 @@ mod tests {
         assert!(!worth_restore(0.50, 1.0));
         assert!(!worth_restore(0.1, f64::INFINITY));
         assert!(!worth_restore(f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn spill_profitability_predicates_and_policy_hysteresis() {
+        // `prefill_saved_ns == 0` disables the gate (unpriced).
+        assert!(standalone_spill_profitable(10.0, 0));
+        assert!(standalone_spill_profitable(f64::NAN, 0));
+        // With positive `prefill_saved_ns`, transfer must beat half the saved prefill time.
+        assert!(standalone_spill_profitable(0.049, 100_000_000));
+        assert!(!standalone_spill_profitable(0.050, 100_000_000));
+        assert!(!standalone_spill_profitable(0.080, 100_000_000));
+        assert!(!standalone_spill_profitable(f64::NAN, 100_000_000));
+        assert!(!standalone_spill_profitable(f64::INFINITY, 100_000_000));
+
+        // Fork dedup requires pages > 0, child_paths >= 2, and strict net write savings.
+        assert!(!fork_dedup_profitable(0, 100, 16384, 4096));
+        assert!(!fork_dedup_profitable(8, 1, 905_216, 122_014_720));
+        // qwen38-tp1 geometry: 8 pages * 905,216 B vs 122,014,720 B row -> breaks even at 18 children.
+        assert!(!fork_dedup_profitable(8, 17, 905_216, 122_014_720));
+        assert!(fork_dedup_profitable(8, 18, 905_216, 122_014_720));
+        // deepseek41 geometry: 8 pages * 135,168 B vs 3,043,840 B row -> breaks even at 4 children.
+        assert!(!fork_dedup_profitable(8, 3, 135_168, 3_043_840));
+        assert!(fork_dedup_profitable(8, 4, 135_168, 3_043_840));
+        // Exact equality does not promote.
+        assert!(!fork_dedup_profitable(1, 4, 16_384, 49_152));
+        assert!(fork_dedup_profitable(1, 5, 16_384, 49_152));
+
+        // PoolSpillPolicy hysteresis ignores <5% rate jitter and triggers on >=5% or level change.
+        let base = PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000_000.0,
+        };
+        assert!(!PoolSpillPolicy {
+            rate_bytes_per_sec: 1_049_000_000.0,
+            ..base
+        }
+        .materially_differs_from(&base));
+        assert!(PoolSpillPolicy {
+            rate_bytes_per_sec: 1_050_000_000.0,
+            ..base
+        }
+        .materially_differs_from(&base));
+        assert!(PoolSpillPolicy {
+            level: crate::levels::Level::HostNvme,
+            ..base
+        }
+        .materially_differs_from(&base));
     }
 }

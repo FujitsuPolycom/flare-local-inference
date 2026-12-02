@@ -26,6 +26,24 @@ impl HostStore for Tiers {
         }
     }
 
+    fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
+        if let Some(tiers) = &mut self.0 {
+            tiers.evicted(key, heir);
+        }
+    }
+
+    fn compacted(&mut self, evicted: PrefixKey, heir: PrefixKey) {
+        if let Some(tiers) = &mut self.0 {
+            tiers.compacted(evicted, heir);
+        }
+    }
+
+    fn evictions_lost(&mut self) {
+        if let Some(tiers) = &mut self.0 {
+            tiers.evictions_lost();
+        }
+    }
+
     fn lookup(
         &mut self,
         history: &dyn crate::History,
@@ -109,6 +127,26 @@ impl crate::store::TierStore for Tiers {
         if let Some(tiers) = &mut self.0 {
             tiers.set_spill(enabled);
         }
+    }
+    fn set_pool_spill_policy(&mut self, policy: Option<crate::PoolSpillPolicy>) {
+        if let Some(tiers) = &mut self.0 {
+            tiers.set_pool_spill_policy(policy);
+        }
+    }
+    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|tiers| tiers.spill_eligible_pool(key))
+    }
+    fn persisted_in_pool(&self, key: PrefixKey) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|tiers| tiers.persisted_in_pool(key))
+    }
+    fn record_is_packed(&self, key: PrefixKey) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|tiers| tiers.record_is_packed(key))
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<crate::Retiring> {
         self.0.as_ref()?.retirement_predecessor(key, candidates)
