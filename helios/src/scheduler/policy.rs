@@ -95,6 +95,40 @@ struct PrefillSlotPlan {
     nat_fit: Option<usize>,
 }
 
+/// Per-slot memoization of powered speculative survival curves within one pricing pass.
+/// Each cache instance is bound to one `optimistic` mode so optimistic and ordinary curves never mix.
+pub(super) struct CurveCache {
+    optimistic: bool,
+    entries: [Option<Vec<f64>>; REQUEST_LANES],
+}
+
+impl CurveCache {
+    pub(super) fn new(optimistic: bool) -> Self {
+        Self {
+            optimistic,
+            entries: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub(super) fn get_or_insert_with(
+        &mut self,
+        slot: usize,
+        optimistic: bool,
+        build: impl FnOnce() -> Vec<f64>,
+    ) -> &[f64] {
+        debug_assert_eq!(
+            self.optimistic, optimistic,
+            "CurveCache cannot mix optimistic and non-optimistic survival curves"
+        );
+        self.entries[slot].get_or_insert_with(build)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached(&self, slot: usize) -> bool {
+        self.entries[slot].is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Candidate {
     pub draft_tokens: usize,
@@ -865,7 +899,12 @@ impl RequestScheduler {
         (values, age_price, scale)
     }
 
-    fn next_progress(&self, r: &LiveRequest, value: LaneValue) -> Option<(u64, f64)> {
+    fn next_progress(
+        &self,
+        r: &LiveRequest,
+        value: LaneValue,
+        curves: &mut CurveCache,
+    ) -> Option<(u64, f64)> {
         let mut best: Option<(ValueRate, f64)> = None;
         let mut consider = |ns, work| {
             let rate = ValueRate::new(ns, work, 0.0);
@@ -911,7 +950,6 @@ impl RequestScheduler {
                 }
             }
         } else {
-            let mut curve = None;
             if r.generated_tokens == 0 || self.speculative_widths.is_empty() {
                 let kind = if r.generated_tokens == 0 {
                     GraphKind::Resume
@@ -927,15 +965,18 @@ impl RequestScheduler {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &width in widths {
                         if let Some(ns) = self.speculative_duration(r, batch, width) {
-                            let curve = curve.get_or_insert_with(|| self.powered_curve(r, false));
-                            let expected = super::rounds::forecast_tokens(curve, self.speculative_tokens(r, width));
+                            let expected = self.cached_expected_tokens(
+                                r,
+                                self.speculative_tokens(r, width),
+                                false,
+                                curves,
+                            );
                             consider(ns, value.decode(expected, ns as f64 / 1e6));
                         }
                     }
                 }
             }
         }
-        let mut mixed_curve = None;
         for &(batch, width, prefill) in &self.mixed_catalog {
             let Some(ns) = self
                 .costs
@@ -963,12 +1004,15 @@ impl RequestScheduler {
                     );
                 }
             } else if r.consumed_tokens >= r.prompt_tokens as u64 && r.generated_tokens > 0 {
-                let tokens = self.speculative_tokens(r, width);
                 let expected = if self.speculative_widths.is_empty() {
                     1.0
                 } else {
-                    let curve = mixed_curve.get_or_insert_with(|| self.powered_curve(r, false));
-                    super::rounds::forecast_tokens(curve, tokens)
+                    self.cached_expected_tokens(
+                        r,
+                        self.speculative_tokens(r, width),
+                        false,
+                        curves,
+                    )
                 };
                 consider(ns, value.decode(expected, ns as f64 / 1e6));
             }
@@ -982,12 +1026,13 @@ impl RequestScheduler {
         kind: GraphKind,
         duration_ns: u64,
         value: LaneValue,
+        curves: &mut CurveCache,
     ) -> f64 {
         if terminal_cleanup(r) {
             let ms = duration_ns as f64 / 1e6;
             return value.finish(ms, ms);
         }
-        let Some((mut following, work)) = self.next_progress(r, value) else {
+        let Some((mut following, work)) = self.next_progress(r, value, curves) else {
             return 0.0;
         };
         if duration_ns == 0 || following == 0 {
@@ -1060,6 +1105,7 @@ impl RequestScheduler {
         first_offers: &[(usize, f64)],
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        curves: &mut CurveCache,
     ) -> Option<(u64, ValueRate)> {
         if !matches!(
             kind,
@@ -1130,7 +1176,7 @@ impl RequestScheduler {
                     };
                     let total_ms = horizon as f64 / 1e6;
                     let mut value =
-                        self.lane_value_for_tokens(request, following, work, horizon, values[slot]);
+                        self.prefill_lane_value(request, following, work, values[slot]);
                     let mut selected = 1u64 << slot;
                     if capacity > 1 {
                         let mut finishing = [(0usize, 0.0); REQUEST_LANES];
@@ -1233,7 +1279,15 @@ impl RequestScheduler {
                 let preceding = if horizon == 0 { 0 } else { duration_ns };
                 let offer = (
                     slot,
-                    self.lane_value_within(request, role, extent, preceding, horizon, values[slot]),
+                    self.cached_lane_value_within(
+                        request,
+                        role,
+                        extent,
+                        preceding,
+                        horizon,
+                        values[slot],
+                        curves,
+                    ),
                 );
                 if mixed && role == GraphKind::Prefill {
                     let best = &mut prompts[usize::from(promoted)];
@@ -1338,18 +1392,66 @@ impl RequestScheduler {
         }
     }
 
-    fn lane_value(
+    fn cached_expected_tokens(
+        &self,
+        r: &LiveRequest,
+        tokens: usize,
+        optimistic: bool,
+        curves: &mut CurveCache,
+    ) -> f64 {
+        if tokens <= 1 {
+            return f64::from(tokens != 0);
+        }
+        let curve = curves.get_or_insert_with(
+            r.handle.slot as usize,
+            optimistic,
+            || self.powered_curve(r, optimistic),
+        );
+        super::rounds::forecast_tokens(curve, tokens)
+    }
+
+    fn prefill_lane_value(
+        &self,
+        r: &LiveRequest,
+        kind: GraphKind,
+        tokens: usize,
+        value: LaneValue,
+    ) -> f64 {
+        let end = r.scheduled_consumed as usize + tokens;
+        let first_output = end == r.prompt_tokens;
+        let initial = r.initial_prefill_tokens();
+        let mut val = value.prefill_within(tokens, initial, first_output);
+        if !first_output
+            && kind == GraphKind::TerminalPrefill
+            && r.deferred_prefill
+            && value.first_output_value > 0.0
+            && tokens > 0
+            && self.estimated_checkpoint_cut(r) == Some(end)
+            && self.fits_single_prefill_from(r, r.admission_reused_tokens as usize)
+        {
+            let reconciled = end.saturating_sub(r.prefix_tokens as usize);
+            if reconciled > tokens {
+                let old_frac = tokens as f64 / initial.max(tokens).max(1) as f64;
+                let new_frac = reconciled as f64 / initial.max(reconciled).max(1) as f64;
+                val += value.first_output_value * (new_frac - old_frac).max(0.0);
+            }
+        }
+        val
+    }
+
+    pub(super) fn cached_lane_value(
         &self,
         r: &LiveRequest,
         kind: GraphKind,
         capacity: usize,
         duration_ns: u64,
         value: LaneValue,
+        curves: &mut CurveCache,
     ) -> f64 {
-        self.lane_value_within(r, kind, capacity, 0, duration_ns, value)
+        self.cached_lane_value_within(r, kind, capacity, 0, duration_ns, value, curves)
     }
 
-    fn lane_value_within(
+    fn cached_lane_value_within(
         &self,
         r: &LiveRequest,
         kind: GraphKind,
@@ -1357,28 +1459,20 @@ impl RequestScheduler {
         preceding_ns: u64,
         horizon_ns: u64,
         value: LaneValue,
+        curves: &mut CurveCache,
     ) -> f64 {
-        self.lane_value_for_tokens_within(
+        self.cached_lane_value_for_tokens_within(
             r,
             kind,
             self.lane_tokens(r, kind, capacity),
             preceding_ns,
             horizon_ns,
             value,
+            curves,
         )
     }
 
-    fn lane_value_for_tokens(
-        &self,
-        r: &LiveRequest,
-        kind: GraphKind,
-        tokens: usize,
-        duration_ns: u64,
-        value: LaneValue,
-    ) -> f64 {
-        self.lane_value_for_tokens_within(r, kind, tokens, 0, duration_ns, value)
-    }
-
+    #[cfg(test)]
     pub(super) fn lane_value_for_tokens_within(
         &self,
         r: &LiveRequest,
@@ -1388,38 +1482,41 @@ impl RequestScheduler {
         horizon_ns: u64,
         value: LaneValue,
     ) -> f64 {
+        let mut curves = CurveCache::new(false);
+        self.cached_lane_value_for_tokens_within(
+            r,
+            kind,
+            tokens,
+            preceding_ns,
+            horizon_ns,
+            value,
+            &mut curves,
+        )
+    }
+
+    fn cached_lane_value_for_tokens_within(
+        &self,
+        r: &LiveRequest,
+        kind: GraphKind,
+        tokens: usize,
+        preceding_ns: u64,
+        horizon_ns: u64,
+        value: LaneValue,
+        curves: &mut CurveCache,
+    ) -> f64 {
         match kind {
             GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
-                let end = r.scheduled_consumed as usize + tokens;
-                let first_output = end == r.prompt_tokens;
-                let initial = r.initial_prefill_tokens();
-                let mut val = value.prefill_within(tokens, initial, first_output);
-                if !first_output
-                    && kind == GraphKind::TerminalPrefill
-                    && r.deferred_prefill
-                    && value.first_output_value > 0.0
-                    && tokens > 0
-                    && self.estimated_checkpoint_cut(r) == Some(end)
-                    && self.fits_single_prefill_from(r, r.admission_reused_tokens as usize)
-                {
-                    let reconciled = end.saturating_sub(r.prefix_tokens as usize);
-                    if reconciled > tokens {
-                        let old_frac = tokens as f64 / initial.max(tokens).max(1) as f64;
-                        let new_frac = reconciled as f64 / initial.max(reconciled).max(1) as f64;
-                        val += value.first_output_value * (new_frac - old_frac).max(0.0);
-                    }
-                }
-                val
+                self.prefill_lane_value(r, kind, tokens, value)
             }
             GraphKind::Decode | GraphKind::Speculative => value.decode_within(
-                self.expected_speculative_tokens(r, tokens),
+                self.cached_expected_tokens(r, tokens, false, curves),
                 preceding_ns as f64 / 1e6,
                 horizon_ns as f64 / 1e6,
             ),
             GraphKind::Resume => {
                 value.decode_within(1.0, preceding_ns as f64 / 1e6, horizon_ns as f64 / 1e6)
             }
-            _ => self.prerequisite_value(r, kind, horizon_ns, value),
+            _ => self.prerequisite_value(r, kind, horizon_ns, value, curves),
         }
     }
 
@@ -1442,7 +1539,7 @@ impl RequestScheduler {
             ) else {
                 continue;
             };
-            let rate = ValueRate::new(slot_ns, self.lane_value_for_tokens(r, kind, work, slot_ns, values[slot]), age_price);
+            let rate = ValueRate::new(slot_ns, self.prefill_lane_value(r, kind, work, values[slot]), age_price);
             if winner.is_none_or(|(best_slot, _, _, best_rate)| match rate.compare(best_rate) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Equal => slot < best_slot,
@@ -1470,6 +1567,7 @@ impl RequestScheduler {
         mask: u64,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        curves: &mut CurveCache,
     ) {
         let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
             return;
@@ -1483,7 +1581,7 @@ impl RequestScheduler {
             }
             offers[count] = (
                 slot,
-                self.lane_value(r, kind, capacity, duration_ns, values[slot]),
+                self.cached_lane_value(r, kind, capacity, duration_ns, values[slot], curves),
             );
             count += 1;
         }
@@ -1513,6 +1611,7 @@ impl RequestScheduler {
                 &offers[..count],
                 values,
                 age_price,
+                curves,
             )
             .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
         output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
@@ -1536,8 +1635,10 @@ impl RequestScheduler {
         age_price: f64,
     ) {
         output.clear();
-        self.mixed_candidates(output, values, age_price, false);
-        self.packed_round_candidates(output, values, age_price, false);
+        // Request and forecast state stay fixed within a candidate pass; evaluate each lane curve at most once.
+        let mut curves = CurveCache::new(false);
+        self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves);
+        self.packed_round_candidates_with_curves(output, values, age_price, false, &mut curves);
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
         for kind in [
             GraphKind::Prefill,
@@ -1578,17 +1679,23 @@ impl RequestScheduler {
                 }
             } else if kind == GraphKind::Vision {
                 for &capacity in &self.capabilities.vision.patch_capacities {
-                    self.add_candidate(output, kind, 1, capacity, mask, values, age_price);
+                    self.add_candidate(
+                        output, kind, 1, capacity, mask, values, age_price, &mut curves,
+                    );
                 }
             } else if kind == GraphKind::Speculative {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &capacity in widths {
-                        self.add_candidate(output, kind, batch, capacity, mask, values, age_price);
+                        self.add_candidate(
+                            output, kind, batch, capacity, mask, values, age_price, &mut curves,
+                        );
                     }
                 }
             } else {
                 for &batch in self.costs.batches(kind) {
-                    self.add_candidate(output, kind, batch, 1, mask, values, age_price);
+                    self.add_candidate(
+                        output, kind, batch, 1, mask, values, age_price, &mut curves,
+                    );
                 }
             }
         }
@@ -1600,6 +1707,18 @@ impl RequestScheduler {
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
         optimistic: bool,
+    ) {
+        let mut curves = CurveCache::new(optimistic);
+        self.mixed_candidates_with_curves(output, values, age_price, optimistic, &mut curves);
+    }
+
+    fn mixed_candidates_with_curves(
+        &self,
+        output: &mut Vec<Candidate>,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        optimistic: bool,
+        curves: &mut CurveCache,
     ) {
         let decode = if self.speculative_widths.is_empty() {
             GraphKind::Decode
@@ -1631,11 +1750,10 @@ impl RequestScheduler {
                         }) {
                             continue;
                         }
-                        let value = self.lane_value(
+                        let value = self.prefill_lane_value(
                             r,
                             GraphKind::Prefill,
-                            prefill,
-                            duration_ns,
+                            self.prefill_work(r, prefill),
                             values[slot],
                         );
                         if prompt.is_none_or(|(_, best)| value > best) {
@@ -1645,8 +1763,22 @@ impl RequestScheduler {
                     Some(kind) if kind == decode => {
                         decoders[count] = (
                             slot,
-                            if optimistic { values[slot].decode(self.optimistic_tokens(r, self.speculative_tokens(r, width)), duration_ns as f64 / 1e6) }
-                            else { self.lane_value(r, decode, width, duration_ns, values[slot]) },
+                            if optimistic {
+                                let tokens = self.speculative_tokens(r, width);
+                                values[slot].decode(
+                                    self.cached_expected_tokens(r, tokens, true, curves),
+                                    duration_ns as f64 / 1e6,
+                                )
+                            } else {
+                                self.cached_lane_value(
+                                    r,
+                                    decode,
+                                    width,
+                                    duration_ns,
+                                    values[slot],
+                                    curves,
+                                )
+                            },
                         );
                         count += 1;
                     }
@@ -1868,12 +2000,16 @@ impl RequestScheduler {
         candidate.feedback = !kind.pipelines();
         let slot = request.handle.slot as usize;
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
-        let mut expected = self.lane_value_for_tokens(request, kind, work, duration_ns, values[slot]);
+        let mut expected = self.prefill_lane_value(request, kind, work, values[slot]);
         if mixed {
             let decode = if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative };
             expected += bits(candidate.mask & !(1 << slot)).map(|slot| {
-                self.lane_value(self.slots[slot].request.as_ref().unwrap(), decode,
-                    candidate.capacity, duration_ns, values[slot])
+                let r = self.slots[slot].request.as_ref().unwrap();
+                let tokens = self.lane_tokens(r, decode, candidate.capacity);
+                values[slot].decode(
+                    self.expected_speculative_tokens(r, tokens),
+                    duration_ns as f64 / 1e6,
+                )
             }).sum::<f64>();
         }
         candidate.rate = ValueRate::new(
@@ -1993,8 +2129,11 @@ impl RequestScheduler {
                 );
             }
         } else {
+            let mut curves = CurveCache::new(false);
             for &batch in self.costs.batches(kind) {
-                self.add_candidate(&mut candidates, kind, batch, 1, mask, &values, age_price);
+                self.add_candidate(
+                    &mut candidates, kind, batch, 1, mask, &values, age_price, &mut curves,
+                );
             }
         }
         let candidate = *candidates

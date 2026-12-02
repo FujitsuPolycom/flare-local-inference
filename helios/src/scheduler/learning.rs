@@ -8,8 +8,9 @@
 use super::{policy::{Candidate, bits}, utility::LaneValue, *};
 
 impl RequestScheduler {
+    #[cfg(test)]
     pub(super) fn optimistic_tokens(&self, request: &LiveRequest, width: usize) -> f64 {
-        super::rounds::forecast_tokens(&self.powered_curve(request, true), width)
+        self.proposal_forecast_tokens(request, width, true)
     }
 
     pub(super) fn acceptance_probe(&self, ordinary: Candidate,
