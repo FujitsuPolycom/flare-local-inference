@@ -1578,3 +1578,142 @@ def test_retained_refresh_retain_idle_credit_recovers_across_short_bursts_withou
     assert probed[:2] == ["large", "small"]
     assert large_reexpired_before_small
     assert s.choose([view("p", 65_536)], now).action.graph.name == "small"
+
+
+
+def test_interpolated_prefill_discovery_prices_smaller_shapes_under_active_age_price():
+    graphs = (
+        GraphSpec("prefill-256", prefill_capacity=256),
+        GraphSpec("prefill-512", prefill_capacity=512),
+        GraphSpec("prefill-2048", prefill_capacity=2048),
+        GraphSpec("prefill-4096", prefill_capacity=4096),
+        GraphSpec("prefill-16384", prefill_capacity=16384),
+        GraphSpec("decode-4", decode_capacity=4),
+    )
+    s = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated", alpha=0.002)
+    # Without a larger measured prefill peer or decode floor, interpolation returns None.
+    assert s._interpolated_prefill_duration(graphs[2], s._means(0)) is None
+    seed(s, "prefill-16384", 1302.0)
+    assert s._interpolated_prefill_duration(graphs[2], s._means(0)) is None
+    seed(s, "decode-4", 28.0)
+    # Linear interpolation from decode floor (0, 28) to prefill-16384 (16384, 1302).
+    assert s._interpolated_prefill_duration(graphs[3], s._means(0)) == pytest.approx(
+        28.0 + (1302.0 - 28.0) * 4096 / 16384
+    )
+    decs = [View(f"dec-{i}", 0, 128, (0.0,) * 7, last_service_ms=0.0) for i in range(4)]
+    prompt = View("prompt", 24_000, 64, (0.0,) * 7, last_service_ms=0.0)
+    # Baseline native discovery immediately preempts decode with unknown-first bootstrap;
+    # interpolated discovery lets ordinary decode serve active streams first.
+    native = scheduler("retained-refresh", catalog=graphs, initial_discovery="native", alpha=0.002)
+    seed(native, "prefill-16384", 1302.0)
+    seed(native, "decode-4", 28.0)
+    assert native.choose(decs + [prompt], 0.0).category == "bootstrap"
+    first = s.choose(decs + [prompt], 0.0)
+    assert first.category == "ordinary"
+    assert first.action.graph.name == "decode-4"
+    assert "prefill-2048" in first.metadata["interpolated_costs_ms"]
+    # Step decode until prompt fairness rises; interpolated smaller prefill beats the 1302 ms
+    # 16384 chunk and launches as bootstrap without spending or earning exploration credit.
+    now = 0.0
+    chosen = None
+    for op in range(1, 25):
+        decision = s.choose(decs + [prompt], now)
+        if decision.reason == "interpolated_prefill_discovery":
+            chosen = decision
+            break
+        now = finish(s, decision, 28.0, op)
+        decs = [View(v.name, 0, v.output_budget - 1, v.acceptance, last_service_ms=now) for v in decs]
+    assert chosen is not None
+    assert chosen.category == "bootstrap"
+    assert chosen.estimate_ms is None
+    assert chosen.metadata["score_kind"] == "value_rate"
+    assert chosen.action.graph.prefill_capacity < 16384
+    credit_before = s.credit_ms
+    finish(s, chosen, 227.0, 99)
+    assert s.credit_ms == credit_before
+    assert s.probe_ms == 0.0
+    assert s.bootstrap_count == 1
+    assert s.snapshot()["initial_discovery_count"] == 1
+
+
+def test_interpolated_prefill_discovery_blocks_refresh_displacement_padding_and_nonmonotonic():
+    graphs = (
+        GraphSpec("prefill-512", prefill_capacity=512),
+        GraphSpec("prefill-2048", prefill_capacity=2048),
+        GraphSpec("prefill-4096", prefill_capacity=4096),
+        GraphSpec("prefill-16384", prefill_capacity=16384),
+        GraphSpec("decode-4", decode_capacity=4),
+    )
+    s = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated", alpha=0.002)
+    # Seed stale prefill-16384 and fresh decode-4; once prompt wins via interpolation while full
+    # refresh credit is available, bootstrap must return directly without stale-refresh displacement.
+    seed(s, "prefill-16384", 1302.0, end=0.0)
+    seed(s, "decode-4", 28.0, end=40_000.0)
+    decs = [View(f"dec-{i}", 0, 128, (0.0,) * 7, last_service_ms=40_000.0) for i in range(4)]
+    prompt = View("prompt", 24_000, 64, (0.0,) * 7, last_service_ms=40_000.0)
+    now = 40_000.0
+    for op in range(1, 25):
+        s.credit_ms = 0.0 if op < 15 else s.config.credit_cap_ms
+        decision = s.choose(decs + [prompt], now)
+        if decision.action.graph.prefill_capacity:
+            assert decision.category == "bootstrap"
+            assert decision.reason == "interpolated_prefill_discovery"
+            assert decision.action.graph.prefill_capacity < 16384
+            break
+        now = finish(s, decision, 28.0, op)
+        decs = [View(v.name, 0, v.output_budget - 1, v.acceptance, last_service_ms=now) for v in decs]
+    else:
+        raise AssertionError("interpolated prefill discovery did not trigger")
+
+    # Oversized padded unmeasured prefill (> nat_fit) is never interpolated or selected.
+    s_pad = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(s_pad, "prefill-512", 500.0)
+    seed(s_pad, "prefill-16384", 600.0)
+    seed(s_pad, "decode-4", 28.0)
+    short_views = [View("dec", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+                   View("short", 512, 64, (0.0,) * 7, last_service_ms=0.0)]
+    d_pad = s_pad.choose(short_views, 0.0)
+    assert d_pad.action.graph.prefill_capacity <= 512
+
+    # Non-monotonic measured peer timings (t_lo > t_hi) clamp safely to t_hi.
+    s_inv = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(s_inv, "prefill-512", 500.0)
+    seed(s_inv, "prefill-16384", 300.0)
+    assert s_inv._interpolated_prefill_duration(graphs[2], s_inv._means(0)) == 300.0
+
+
+def test_interpolated_prefill_discovery_preserves_native_baseline_when_zero_age_or_solo():
+    graphs = (
+        GraphSpec("prefill-256", prefill_capacity=256),
+        GraphSpec("prefill-2048", prefill_capacity=2048),
+        GraphSpec("prefill-16384", prefill_capacity=16384),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    # 1. age_price == 0.0 with active decoders strictly matches baseline native discovery.
+    zero_age = UtilityConfig(16, 4, 100, 0.0, "service")
+    native_zero = LearningScheduler(Value(64), zero_age, graphs,
+                                    PolicyConfig(policy="retained-refresh", initial_discovery="native"), seed=7)
+    interp_zero = LearningScheduler(Value(64), zero_age, graphs,
+                                    PolicyConfig(policy="retained-refresh", initial_discovery="interpolated"), seed=7)
+    for sched in (native_zero, interp_zero):
+        seed(sched, "prefill-16384", 1302.0)
+        seed(sched, "decode-1", 18.0)
+    views = [View("dec", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+             View("prompt", 24_000, 64, (0.0,) * 7, last_service_ms=0.0)]
+    d_nat, d_int = native_zero.choose(views, 100.0), interp_zero.choose(views, 100.0)
+    assert d_nat.action == d_int.action
+    assert d_nat.category == d_int.category == "bootstrap"
+    assert d_nat.reason == d_int.reason == "initial_unknown_graph"
+    assert d_nat.score == d_int.score
+
+    # 2. Solo prefill (age_price > 0, no active decoders) strictly matches baseline native discovery.
+    native_solo = scheduler("retained-refresh", catalog=graphs, initial_discovery="native")
+    interp_solo = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    for sched in (native_solo, interp_solo):
+        seed(sched, "prefill-16384", 1302.0)
+        seed(sched, "decode-1", 18.0)
+    solo_views = [View("prompt", 24_000, 64, (0.0,) * 7, last_service_ms=0.0)]
+    s_nat, s_int = native_solo.choose(solo_views, 0.0), interp_solo.choose(solo_views, 0.0)
+    assert s_nat.action == s_int.action
+    assert s_nat.category == s_int.category == "bootstrap"
+    assert s_nat.reason == s_int.reason == "initial_unknown_graph"

@@ -433,7 +433,7 @@ def parser():
                         help="targeted probe peer-delay budget in request-ms; omitted disables the bound")
     result.add_argument("--harm-alpha", dest="harm_alpha", type=float,
                         help="targeted peer-delay credit fraction; omitted disables peer-delay financing")
-    result.add_argument("--initial-discovery", choices=("productive", "native"))
+    result.add_argument("--initial-discovery", choices=("productive", "native", "interpolated"))
     result.add_argument("--mean-estimator", choices=("arithmetic", "ema"))
     result.add_argument("--partial-blocks", action="store_true", default=None,
                         help="condition timing uncertainty on fractional unfinished blocks")

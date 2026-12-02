@@ -12,7 +12,7 @@ from scripts.scheduling_sim.analysis import fair_allocation
 from scripts.scheduling_sim.model import Action, Graph, Lane, Request, Value, View, expected_output
 from scripts.scheduling_sim.simulator import run
 from scripts.scheduling_sim.utility import ServicePrice, UtilityConfig, UtilityScheduler
-from scripts.scheduling_sim.workloads import catalog, workloads
+from scripts.scheduling_sim.workloads import catalog, gb10_catalog, prefill_storm_gb10, workloads
 
 
 def scheduler(*, beta=64, token=4, delivery=4, age=0, adaptation=100):
@@ -533,3 +533,26 @@ def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget(
     prefills = [View(f"p{i}", 512, 256, ()) for i in range(4)]
     policy.prepare([*decoders, *prefills], graphs_jump)
     assert all(policy._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)
+
+
+def test_gb10_prefill_storm_decode_age_pricing_avoids_one_second_stalls():
+    graphs = gb10_catalog()
+    requests = prefill_storm_gb10()
+    balanced = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    throughput = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.0, "service"))
+    res_bal = run(requests, graphs, Value(64), scheduler=balanced, horizon_ms=30_000)
+    res_tp = run(requests, graphs, Value(64), scheduler=throughput, horizon_ms=30_000)
+    assert res_tp.summary["max_output_gap_ms"] > 1000.0
+    assert res_bal.summary["max_output_gap_ms"] < 800.0
+    assert res_bal.summary["max_output_gap_ms"] < res_tp.summary["max_output_gap_ms"] * 0.6
+    first_interactive_done = min(
+        row["completion_ms"]
+        for row in res_bal.requests
+        if row["name"].startswith("interactive-") and row["completion_ms"] is not None
+    )
+    contended_prefill_caps = {
+        e["prefill_capacity"]
+        for e in res_bal.trace
+        if e["prefill_capacity"] and e["start_ms"] < first_interactive_done
+    }
+    assert contended_prefill_caps and max(contended_prefill_caps) <= 4096

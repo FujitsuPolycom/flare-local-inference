@@ -282,8 +282,9 @@ subranges into a free host frame, enqueues asynchronous uploads and graph
 execution, records a production event, and queues the completion transfer on
 the copy stream behind that event. Omitted input ranges preserve device state.
 `poll` returns ordered `FrameCompletion` records after transfer completion and
-then permits frame reuse. Only ordinary decode and complete speculative
-generation can share the two-frame window; other operations drain it. A third
+then permits frame reuse. Only ordinary decode, complete speculative generation, and non-terminal
+`PREFILL` without active age-priced streams (or checkpoint and completion
+barriers) can share the two-frame window; other operations drain it. A third
 submission receives backpressure; a grammar submission requires an empty window and blocks further submissions until its
 completion is consumed. The direct executor has no Python calls or per-step
 CUDA allocation.
@@ -422,8 +423,12 @@ the cost becomes stale but remains available for selection. The next valid
 observation replaces the stale estimate. Tensor-parallel observations use the
 maximum positive rank interval, with measured embedding-readiness waits subtracted
 when available. Host delays and queue wait do not enter graph estimates. An
-unmeasured candidate ranks ahead of every measured candidate; unmeasured
-candidates compete among themselves by expected useful value. Both
+unmeasured candidate with no duration estimate ranks ahead of every measured
+candidate and competes with other indeterminate candidates by expected useful
+value; when active age-priced streams exist and measured GPU timings provide a
+sibling or bracketing estimate, unmeasured pure-prefill capacities up to the
+natural fit instead compete by interpolated `ValueRate` while still draining on
+their first execution. Both
 unmeasured and stale physical dispatches require an empty queue and completion
 before another submission. When multiple packed speculative shapes cover a
 `(batch, width)` duration lookup, Helios uses the minimum positive measured
