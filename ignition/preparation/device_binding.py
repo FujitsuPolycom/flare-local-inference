@@ -38,8 +38,17 @@ def restore_prepared_device(kind, state):
     target = _DEVICE.get()
     if target is not None:
         state["ordinal"] = target.index
+        properties = None
         if isinstance(state.get("uuid"), str):
-            state["uuid"] = str(torch.cuda.get_device_properties(target).uuid).strip()
+            properties = torch.cuda.get_device_properties(target)
+            state["uuid"] = str(properties.uuid).strip()
+        if type(state.get("l2_cache_size")) is int:
+            if properties is None:
+                properties = torch.cuda.get_device_properties(target)
+            raw_l2 = getattr(properties, "L2_cache_size", None)
+            if isinstance(raw_l2, bool) or not isinstance(raw_l2, int) or raw_l2 <= 0:
+                raise RuntimeError("CUDA L2 cache size is unavailable")
+            state["l2_cache_size"] = int(raw_l2)
     value.__dict__.update(state)
     return value
 
