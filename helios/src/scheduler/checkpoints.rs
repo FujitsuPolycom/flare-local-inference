@@ -466,12 +466,19 @@ impl RequestScheduler {
         Some((whole, split_ns))
     }
 
+    fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
+        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+    }
+
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
         if self.limits.snapshots == 0 {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
-        if raw_anchor >= request.prompt_tokens || request.prefix_tokens == raw_anchor as u64 {
+        if raw_anchor >= request.prompt_tokens
+            || request.prefix_tokens == raw_anchor as u64
+            || !self.budget_interior_anchor(request)
+        {
             return Some(raw_anchor);
         }
         if let Some((latched_raw, latched_prompt, chosen)) = request.checkpoints.budgeted_anchor
@@ -600,13 +607,21 @@ impl RequestScheduler {
             );
         }
         let fraction = self.policy.checkpoint_extra_work_fraction;
-        // An interior message boundary is kept as the conversation anchor only
-        // when its predicted prefill split overhead fits the request's extra-work
-        // allowance (reducing to exact zero split cost when `fraction == 0.0`).
-        // Unknown prefill costs retain best-effort interior anchors under nonzero
-        // fractions and fall back to the zero-split prompt end under zero fraction.
+        // Under a nonzero fraction, requests whose generation prompt opens a
+        // reasoning block (`preserve_message_anchor`, set when
+        // `output.content.start == OutputStart::Reasoning`) retain `raw_anchor`
+        // without charging its split so stripped reasoning tags do not break
+        // multi-turn reuse.
+        // Otherwise an interior message boundary is kept only when its predicted
+        // split overhead fits the request's extra-work allowance (reducing to
+        // exact zero split cost when `fraction == 0.0`). Unknown prefill costs
+        // retain best-effort interior anchors under nonzero fractions and fall
+        // back to the zero-split prompt end under zero fraction.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
-            if raw_anchor > start {
+            if !self.budget_interior_anchor(request) {
+                accounting.budgeted_anchor = None;
+                (raw_anchor, 0)
+            } else if raw_anchor > start {
                 let (chosen, split_ns) = match Self::anchor_split_ns(
                     request,
                     &catalog,
@@ -890,7 +905,8 @@ impl RequestScheduler {
             return Ok(());
         }
         let prompt_tokens = request.prompt_tokens;
-        let latch = (raw_anchor < prompt_tokens
+        let latch = (self.budget_interior_anchor(request)
+            && raw_anchor < prompt_tokens
             && request.prefix_tokens != raw_anchor as u64
             && request.consumed_tokens >= prompt_tokens as u64)
             .then_some((raw_anchor, prompt_tokens, anchor));
@@ -4768,5 +4784,144 @@ mod tests {
         assert_eq!(zero_sel.cuts[0].endpoint, 512);
         assert_eq!(scheduler.request_anchor_endpoint(zero_req), Some(512));
         scheduler.cancel(zero_handle).unwrap();
+    }
+
+    #[test]
+    fn preserved_message_anchor_retains_interior_boundary_and_respects_zero_fraction() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Prompt 0..1024 with interior boundary 896:
+        // whole = 200 + 200 = 400 ns (allowance at 0.05 = 20 ns),
+        // split_ns = (200 + 110 + 100) + 100 - 400 = 110 ns > 20 ns.
+        let mut spec = super::super::tests::spec(1024, 3);
+        spec.message_boundaries = vec![896];
+        spec.preserve_message_anchor = true;
+        let handle = scheduler.admit(spec).unwrap();
+
+        // Nonzero fraction retains raw_anchor without charging split_ns or setting budgeted_anchor,
+        // leaving the full 20 ns extra-work allowance available for the optional Endpoint copy (5 ns).
+        let req = scheduler.request(handle).unwrap();
+        let (sel, _, _) = scheduler.checkpoint_selection(req);
+        assert_eq!(sel.cuts[0].endpoint, 896);
+        assert_eq!(sel.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(sel.cuts[0].split_ns, 0);
+        assert_eq!(sel.cuts.len(), 2);
+        assert_eq!(sel.cuts[1].endpoint, 1024);
+        assert_eq!(sel.cuts[1].role, RetentionRole::Endpoint);
+        assert_eq!(sel.reserved_ns, 5);
+        assert_eq!(sel.budgeted_anchor, None);
+        assert_eq!(scheduler.request_anchor_endpoint(req), Some(896));
+
+        // Even with a stale fallback latch and exhausted extra_spent_ns, both paths agree on 896
+        // and checkpoint_selection clears budgeted_anchor.
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.checkpoints.extra_spent_ns = 1_000;
+            req.checkpoints.budgeted_anchor = Some((896, 1024, 1024));
+        }
+        let req = scheduler.request(handle).unwrap();
+        let (sel, _, _) = scheduler.checkpoint_selection(req);
+        assert_eq!(sel.cuts[0].endpoint, 896);
+        assert_eq!(sel.cuts[0].split_ns, 0);
+        assert_eq!(sel.budgeted_anchor, None);
+        assert_eq!(scheduler.request_anchor_endpoint(req), Some(896));
+
+        scheduler.cancel(handle).unwrap();
+
+        // Zero fraction strictly enforces zero-split fallback even when preserve_message_anchor is true.
+        let mut zero_scheduler = super::super::tests::scheduler(2, 128, 16);
+        zero_scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut zero_scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut zero_scheduler, GraphKind::Snapshot, 1, 5);
+        zero_scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut zero_spec = super::super::tests::spec(1024, 3);
+        zero_spec.message_boundaries = vec![896];
+        zero_spec.preserve_message_anchor = true;
+        let zero_handle = zero_scheduler.admit(zero_spec).unwrap();
+        let zero_req = zero_scheduler.request(zero_handle).unwrap();
+        let (sel, _, _) = zero_scheduler.checkpoint_selection(zero_req);
+        assert_eq!(sel.cuts[0].endpoint, 1024);
+        assert_eq!(sel.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(zero_scheduler.request_anchor_endpoint(zero_req), Some(1024));
+        zero_scheduler.cancel(zero_handle).unwrap();
+    }
+
+    #[test]
+    fn non_preserved_continuation_with_reused_prefix_still_budgets_interior_anchor() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Publish a reusable 512-token prefix checkpoint so Turn 2 enters with admission_reused_tokens == 512.
+        let prefix_tokens: Vec<u32> = (0..512).map(|i| (i % 100) as u32 + 1).collect();
+        let mut turn1_spec = super::super::tests::spec(512, 3);
+        turn1_spec.prompt = prefix_tokens.clone();
+        let turn1 = scheduler.admit(turn1_spec).unwrap();
+        let mut fence = 1u64;
+        while scheduler.request(turn1).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        scheduler.cancel(turn1).unwrap();
+
+        // Turn 2 extends the cached 512-token prefix to 1024 tokens with interior boundary 896.
+        // Uncached interval 512..1024: whole = 200 ns (allowance at 0.05 = 10 ns),
+        // split_ns = (110 + 100) + 100 - 200 = 110 ns > 10 ns.
+        let mut turn2_prompt = prefix_tokens;
+        turn2_prompt.extend((512..1024).map(|i| (i % 100) as u32 + 1));
+
+        let mut non_preserved = super::super::tests::spec(1024, 3);
+        non_preserved.prompt = turn2_prompt.clone();
+        non_preserved.message_boundaries = vec![896];
+        non_preserved.preserve_message_anchor = false;
+        let h_non = scheduler.admit(non_preserved).unwrap();
+        let req_non = scheduler.request(h_non).unwrap();
+        assert_eq!(req_non.admission_reused_tokens, 512);
+        let (sel_non, _, _) = scheduler.checkpoint_selection(req_non);
+        assert_eq!(sel_non.cuts[0].endpoint, 1024);
+        assert_eq!(scheduler.request_anchor_endpoint(req_non), Some(1024));
+        scheduler.cancel(h_non).unwrap();
+
+        let mut preserved = super::super::tests::spec(1024, 3);
+        preserved.prompt = turn2_prompt;
+        preserved.message_boundaries = vec![896];
+        preserved.preserve_message_anchor = true;
+        let h_pres = scheduler.admit(preserved).unwrap();
+        let req_pres = scheduler.request(h_pres).unwrap();
+        assert_eq!(req_pres.admission_reused_tokens, 512);
+        let (sel_pres, _, _) = scheduler.checkpoint_selection(req_pres);
+        assert_eq!(sel_pres.cuts[0].endpoint, 896);
+        assert_eq!(sel_pres.cuts[0].split_ns, 0);
+        assert_eq!(scheduler.request_anchor_endpoint(req_pres), Some(896));
+        scheduler.cancel(h_pres).unwrap();
     }
 }

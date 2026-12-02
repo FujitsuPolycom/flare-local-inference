@@ -144,6 +144,7 @@ fn add(s: &mut RequestScheduler, id: u32, prompt: usize, output: u32) -> Request
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        preserve_message_anchor: false,
     })
     .unwrap()
 }
@@ -1214,6 +1215,7 @@ fn long_conversations_use_work_budget_and_cross_unselected_messages() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         }).unwrap());
     }
     let mut full_chunks = 0;
@@ -1800,6 +1802,7 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     for handle in [decode, prefill] {
@@ -2431,6 +2434,7 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .is_err()
     );
@@ -3185,7 +3189,7 @@ fn terminal_snapshot_publishes_exact_partial_page_for_shared_cache_geometries() 
         s.commit(&plan, fence).unwrap();
         let spec = RequestSpec { prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
             conditioning: vec![], max_new_tokens: 1, grammar_constrained: false,
-            prompt_logprobs: false, growable_output: false };
+            prompt_logprobs: false, growable_output: false, preserve_message_anchor: false };
         assert_eq!(s.plan_admission(&spec).unwrap().resident_tokens(), 0);
         assert_eq!(s.stats().snapshot_publications, publications);
         complete_timed(&mut s, &plan, fence, 0, true, gpu_time(MS / 10));
@@ -3280,6 +3284,7 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
                         grammar_constrained: false,
                         prompt_logprobs: false,
                         growable_output: true,
+                        preserve_message_anchor: false,
                     })
                     .unwrap()
                 })
@@ -3541,6 +3546,7 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut s, handle);
@@ -4844,6 +4850,7 @@ fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let init = s.plan().unwrap();
@@ -5013,6 +5020,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut s, handle);
@@ -5158,6 +5166,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let (scored_rate, _) = s.service_rates(s.request(scored).unwrap());
@@ -6175,6 +6184,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     assert_eq!(measured_step(&mut scored, 150_000, 0).kind, GraphKind::Init);
@@ -6202,6 +6212,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     assert_eq!(measured_step(&mut cut_sched, 150_000, 0).kind, GraphKind::Init);
@@ -6291,6 +6302,7 @@ fn run_turn_to_completion(
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let reused = s.request(h).unwrap().admission_reused_tokens;
@@ -7284,6 +7296,7 @@ fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_onl
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut scored, score_only);
@@ -7361,6 +7374,7 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let arrival_ns = s.now_ns;
@@ -7406,6 +7420,7 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let long_arrival = s.now_ns;
@@ -7588,6 +7603,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let arrival_a = s.now_ns;
@@ -7620,6 +7636,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let arrival_m = s.now_ns;
@@ -7694,6 +7711,7 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut s, handle);
@@ -9156,6 +9174,7 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let msg_arrival = plain.now_ns;
@@ -9271,6 +9290,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let arrival = s.now_ns;
@@ -9373,6 +9393,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut s, multi);
@@ -9421,6 +9442,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut s, fresh_cut);
