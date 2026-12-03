@@ -13,7 +13,7 @@ import pickle
 import sys
 import tempfile
 import zlib
-from concurrent.futures import FIRST_COMPLETED, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -41,6 +41,7 @@ _GUARD_LOCK = RLock()
 _GUARD_TENSOR_MODE = ContextVar("flare_guard_tensor_mode", default=None)
 _DEFERRED_BINDINGS = ContextVar("flare_deferred_bindings", default=False)
 _CHECK_BINDINGS = ContextVar("flare_check_bindings", default=False)
+_RETAIN_SERIALIZED_ARTIFACT = ContextVar("flare_retain_serialized_artifact", default=True)
 
 
 def _load_inductor(data, original, *, frozen=False):
@@ -62,7 +63,11 @@ def _load_inductor(data, original, *, frozen=False):
         for tuner in entry.compiled_fw.result._triton_bundle.static_autotuners:
             for result in tuner.kernel.compile_results:
                 _materialize_selected_cubin(result)
-    serialized = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
+    if _RETAIN_SERIALIZED_ARTIFACT.get():
+        serialized = zlib.compress(
+            pickle.dumps((entry, kernels, constants), protocol=pickle.HIGHEST_PROTOCOL), level=1)
+    else:
+        serialized = None
     compiled = deserialize_bundled_cache_entry(entry)
     serializer = getattr(compiled.serialize, "__self__", None)
     if (not isinstance(serializer, SerializableCompiledFunction)
@@ -498,6 +503,8 @@ class StorageBackend(SerializableCallable):
 
     @classmethod
     def serialize_compile_artifacts(cls, fn):
+        if fn._serialized_artifact is None and hasattr(fn.artifact, "_flare_graph"):
+            raise RuntimeError("portable serialized artifact was already released")
         with _artifact_kernel_table():
             artifact = (fn.artifact.serialize() if fn._serialized_artifact is None
                         else zlib.decompress(fn._serialized_artifact))
@@ -685,8 +692,12 @@ class DeferredCompiledForward:
         return 0
 
     def materialize_for_capture(self):
-        with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
-            bound = self.cache._load(self.owner, self.path, required=True, before_run=self.before_run)
+        token = _RETAIN_SERIALIZED_ARTIFACT.set(False)
+        try:
+            with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
+                bound = self.cache._load(self.owner, self.path, required=True, before_run=self.before_run)
+        finally:
+            _RETAIN_SERIALIZED_ARTIFACT.reset(token)
         bound.cache_hit = self.cache_hit
         bound.execution_identity = self.execution_identity
         bound.prepare_capture()
@@ -773,47 +784,364 @@ def _resolve_shared_path(root, name):
     candidate = Path(name)
     if root is None:
         return candidate
-    if candidate.is_absolute() or ".." in candidate.parts:
+    if candidate.is_absolute() or candidate.anchor or ".." in candidate.parts:
         raise ValueError(f"shared forward artifact path must stay relative to cache root: {name!r}")
     return Path(root) / candidate
 
 
-def _share_artifacts(owned, group, ranks, root=None):
+_HASH_CHUNK_BYTES = 4 << 20
+_SHARE_BATCH_BYTES = 64 << 20
+
+
+def _share_hash_workers(hosts, me, *, cpu_count=None):
+    """Bound per-rank SHA-256 worker threads by host CPU count and co-located rank count."""
+    local_ranks = hosts.count(hosts[me]) if hosts is not None else 1
+    cpus = os.cpu_count() if cpu_count is None else cpu_count
+    return max(1, min(8, (cpus or 1) // local_ranks))
+
+
+def _file_meta(path, root=None):
+    target = _resolve_shared_path(root, path)
+    digest = hashlib.sha256()
+    size = 0
+    with target.open("rb") as file:
+        while chunk := file.read(_HASH_CHUNK_BYTES):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _write_shared_file(path, slab, offset, size, expected_digest, root=None):
+    target = _resolve_shared_path(root, path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = memoryview(slab.numpy())[offset:offset + size]
+    actual_digest = hashlib.sha256(payload).hexdigest()
+    if actual_digest != expected_digest:
+        raise RuntimeError(
+            f"received compiled forward artifact {path} digest mismatch: "
+            f"expected {expected_digest}, got {actual_digest}"
+        )
+    file = tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            if size:
+                file.write(payload)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+class _ChunkedSharedWriter:
+    """Stage a multi-chunk forward artifact into a sibling `.tmp` file and replace after digest verification."""
+
+    def __init__(self, path, expected_size, expected_digest, root=None):
+        self.path = path
+        self.target = _resolve_shared_path(root, path)
+        self.expected_size = expected_size
+        self.expected_digest = expected_digest
+        self.digest = hashlib.sha256()
+        self.written = 0
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.file = tempfile.NamedTemporaryFile(dir=self.target.parent, suffix=".tmp", delete=False)
+        self.temporary = Path(self.file.name)
+
+    def append(self, view):
+        if len(view):
+            self.digest.update(view)
+            self.file.write(view)
+            self.written += len(view)
+
+    def finish(self):
+        try:
+            self.file.close()
+            actual_digest = self.digest.hexdigest()
+            if self.written != self.expected_size or actual_digest != self.expected_digest:
+                raise RuntimeError(
+                    f"received compiled forward artifact {self.path} verification failed: "
+                    f"expected ({self.expected_size}, {self.expected_digest}), "
+                    f"got ({self.written}, {actual_digest})"
+                )
+            os.replace(self.temporary, self.target)
+        except BaseException:
+            self.abort()
+            raise
+
+    def abort(self):
+        try:
+            self.file.close()
+        except Exception:
+            pass
+        self.temporary.unlink(missing_ok=True)
+
+
+def _share_artifacts(owned, group, ranks, root=None, *, hosts=None):
     """Copy every rank's compiled forwards to ranks on other hosts, resolved under each host's `root`.
 
     `owned[i]` lists the artifacts rank `ranks[i]` compiled. When `root` is provided,
     entries are cache-root-relative POSIX paths so hosts with different cache directories
-    exchange artifacts without assuming identical absolute paths.
+    exchange artifacts without assuming identical absolute paths. When `hosts` names each
+    rank's host, only the first rank on each host checks and writes shared files on that
+    host's filesystem, and per-rank hashing concurrency scales down by co-located ranks.
     """
     import torch.distributed as dist
 
     me = ranks.index(dist.get_rank())
-    digests = [None] * len(ranks)
-    dist.all_gather_object(digests, {path: hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest()
-                                     for path in owned[me]}, group=group)
+    if len(owned) != len(ranks):
+        raise ValueError("owned must match ranks when sharing compiled forward artifacts")
+    if hosts is not None:
+        if isinstance(hosts, (str, bytes)):
+            raise ValueError("hosts must be a sequence of host identifiers, not a bare string")
+        hosts = tuple(hosts)
+        if len(hosts) != len(ranks):
+            raise ValueError("hosts must match ranks when sharing compiled forward artifacts")
+        if any(not isinstance(host, str) or not host.strip() for host in hosts):
+            raise ValueError("hosts must contain non-empty host identifiers")
 
-    def current(path, digest):
+    local_paths = list(dict.fromkeys(owned[me]))
+    hash_workers = _share_hash_workers(hosts, me)
+    local_manifest = {}
+    meta_error = None
+    try:
+        if len(local_paths) <= 1 or hash_workers <= 1:
+            local_manifest = {path: _file_meta(path, root) for path in local_paths}
+        else:
+            with ThreadPoolExecutor(max_workers=min(hash_workers, len(local_paths))) as pool:
+                local_manifest = dict(
+                    zip(local_paths, pool.map(lambda path: _file_meta(path, root), local_paths),
+                        strict=True))
+    except Exception as failure:
+        meta_error = f"{type(failure).__name__}: {failure}"
+    gathered_manifests = [None] * len(ranks)
+    dist.all_gather_object(gathered_manifests, (local_manifest, meta_error), group=group)
+    meta_failures = [(ranks[index], failure) for index, (_, failure) in enumerate(gathered_manifests)
+                     if failure is not None]
+    if meta_failures:
+        raise RuntimeError(f"compiled forward artifact manifest collection failed: {meta_failures}")
+    manifests = [compiled for compiled, _ in gathered_manifests]
+
+    owners_by_path = {}
+    for index, compiled in enumerate(manifests):
+        for path, meta in compiled.items():
+            previous = owners_by_path.get(path)
+            if previous is None:
+                owners_by_path[path] = (index, meta)
+            elif previous[1] != meta:
+                raise RuntimeError(f"conflicting compiled forward artifacts for {path}")
+
+    resolved_paths = {path: _resolve_shared_path(root, path) for path in owners_by_path}
+    host_leader = hosts is None or hosts.index(hosts[me]) == me
+    same_host_manifest = dict(local_manifest)
+    if hosts is not None:
+        for index, compiled in enumerate(manifests):
+            if hosts[index] == hosts[me]:
+                same_host_manifest.update(compiled)
+
+    def current(item):
+        path, (expected_size, expected_digest) = item
+        if same_host_manifest.get(path) == (expected_size, expected_digest):
+            return True
         try:
-            return hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest() == digest
+            target = resolved_paths[path]
+            if target.stat().st_size != expected_size:
+                return False
+            digest = hashlib.sha256()
+            with target.open("rb") as file:
+                while chunk := file.read(_HASH_CHUNK_BYTES):
+                    digest.update(chunk)
+            return digest.hexdigest() == expected_digest
         except OSError:
             return False
 
-    missing = {path for index, compiled in enumerate(digests) if index != me
-               for path, digest in compiled.items() if not current(path, digest)}
+    if host_leader:
+        checks = [
+            (path, meta)
+            for path, (owner_index, meta) in owners_by_path.items()
+            if owner_index != me and (hosts is None or hosts[owner_index] != hosts[me])
+        ]
+        if len(checks) <= 1 or hash_workers <= 1:
+            results = [current(item) for item in checks]
+        else:
+            with ThreadPoolExecutor(max_workers=min(hash_workers, len(checks))) as pool:
+                results = list(pool.map(current, checks))
+        missing = {path for (path, _), ok in zip(checks, results, strict=True) if not ok}
+    else:
+        missing = set()
     wanted = [None] * len(ranks)
     dist.all_gather_object(wanted, sorted(missing), group=group)
     wanted = set().union(*wanted)
-    for index, compiled in enumerate(digests):
-        for path in sorted(wanted.intersection(compiled)):
-            payload = [_resolve_shared_path(root, path).read_bytes() if index == me else None]
-            dist.broadcast_object_list(payload, src=ranks[index], group=group)
-            if path in missing:
-                target = _resolve_shared_path(root, path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as file:
-                    file.write(payload[0])
-                os.replace(file.name, target)
-                missing.discard(path)
+    if not wanted:
+        return
+
+    transfer_error = None
+    write_error = None
+    in_flight_batches = []
+    chunk_writers = {}
+
+    def drain_batch(batch_futures):
+        nonlocal write_error
+        for future in batch_futures:
+            try:
+                future.result()
+            except Exception as failure:
+                if write_error is None:
+                    write_error = f"{type(failure).__name__}: {failure}"
+
+    steps = []
+    for index, compiled in enumerate(manifests):
+        paths = sorted(
+            path for path in wanted.intersection(compiled)
+            if owners_by_path[path][0] == index
+        )
+        if not paths:
+            continue
+        batch = []
+        batch_bytes = 0
+        for path in paths:
+            size, expected_digest = compiled[path]
+            if size > _SHARE_BATCH_BYTES:
+                if batch:
+                    steps.append((index, "batch", batch, batch_bytes))
+                    batch = []
+                    batch_bytes = 0
+                file_offset = 0
+                while file_offset < size:
+                    chunk_len = min(_SHARE_BATCH_BYTES, size - file_offset)
+                    is_last = file_offset + chunk_len == size
+                    steps.append((
+                        index,
+                        "chunk",
+                        (path, file_offset, chunk_len, size, expected_digest, is_last),
+                        chunk_len,
+                    ))
+                    file_offset += chunk_len
+                continue
+            if batch and batch_bytes + size > _SHARE_BATCH_BYTES:
+                steps.append((index, "batch", batch, batch_bytes))
+                batch = []
+                batch_bytes = 0
+            batch.append((path, size, expected_digest))
+            batch_bytes += size
+        if batch:
+            steps.append((index, "batch", batch, batch_bytes))
+
+    write_pool_cm = ThreadPoolExecutor(max_workers=min(4, len(missing))) if missing else nullcontext()
+    with write_pool_cm as write_pool:
+        try:
+            for index, kind, payload_spec, total_bytes in steps:
+                slab = None
+                while len(in_flight_batches) > 1:
+                    drain_batch(in_flight_batches.pop(0))
+                setup_error = None
+                try:
+                    slab = torch.zeros(1 + total_bytes, dtype=torch.uint8)
+                except Exception as failure:
+                    setup_error = f"{type(failure).__name__}: {failure}"
+                step_errors = [None] * len(ranks)
+                dist.all_gather_object(step_errors, setup_error, group=group)
+                step_failures = [
+                    (ranks[rank_idx], failure)
+                    for rank_idx, failure in enumerate(step_errors)
+                    if failure is not None
+                ]
+                if step_failures:
+                    raise RuntimeError(f"compiled forward artifact sharing failed: {step_failures}")
+
+                if index == me:
+                    try:
+                        view = memoryview(slab.numpy())[1:]
+                        if kind == "batch":
+                            offset = 0
+                            for path, size, _ in payload_spec:
+                                with resolved_paths[path].open("rb") as file:
+                                    if size:
+                                        read = 0
+                                        target_view = view[offset:offset + size]
+                                        while read < size:
+                                            count = file.readinto(target_view[read:])
+                                            if not count:
+                                                raise OSError(
+                                                    f"truncated read while sharing {path}: {read} of {size} bytes")
+                                            read += count
+                                        offset += size
+                        else:
+                            path, file_offset, chunk_len, size, _, _ = payload_spec
+                            with resolved_paths[path].open("rb") as file:
+                                file.seek(file_offset)
+                                read = 0
+                                target_view = view[:chunk_len]
+                                while read < chunk_len:
+                                    count = file.readinto(target_view[read:])
+                                    if not count:
+                                        raise OSError(
+                                            f"truncated read while sharing {path}: "
+                                            f"{file_offset + read} of {size} bytes"
+                                        )
+                                    read += count
+                    except Exception as failure:
+                        slab[0] = 1
+                        if transfer_error is None:
+                            transfer_error = f"{type(failure).__name__}: {failure}"
+                dist.broadcast(slab, src=ranks[index], group=group)
+
+                if int(slab[0].item()) != 0:
+                    if kind == "chunk":
+                        writer = chunk_writers.pop(payload_spec[0], None)
+                        if writer is not None:
+                            writer.abort()
+                        missing.discard(payload_spec[0])
+                    continue
+
+                if write_error is not None:
+                    continue
+
+                if kind == "batch":
+                    batch_futures = []
+                    offset = 0
+                    for path, size, expected_digest in payload_spec:
+                        if path in missing:
+                            batch_futures.append(
+                                write_pool.submit(
+                                    _write_shared_file, path, slab, 1 + offset, size, expected_digest, root
+                                )
+                            )
+                            missing.discard(path)
+                        offset += size
+                    if batch_futures:
+                        in_flight_batches.append(batch_futures)
+                else:
+                    path, file_offset, chunk_len, expected_size, expected_digest, is_last = payload_spec
+                    if path in missing:
+                        try:
+                            writer = chunk_writers.get(path)
+                            if writer is None:
+                                writer = _ChunkedSharedWriter(path, expected_size, expected_digest, root)
+                                chunk_writers[path] = writer
+                            writer.append(memoryview(slab.numpy())[1:1 + chunk_len])
+                            if is_last:
+                                chunk_writers.pop(path, None)
+                                writer.finish()
+                                missing.discard(path)
+                        except Exception as failure:
+                            writer = chunk_writers.pop(path, None)
+                            if writer is not None:
+                                writer.abort()
+                            missing.discard(path)
+                            if write_error is None:
+                                write_error = f"{type(failure).__name__}: {failure}"
+        finally:
+            for writer in chunk_writers.values():
+                writer.abort()
+            chunk_writers.clear()
+            while in_flight_batches:
+                drain_batch(in_flight_batches.pop(0))
+
+    errors = [None] * len(ranks)
+    dist.all_gather_object(errors, transfer_error or write_error, group=group)
+    failures = [(ranks[index], failure) for index, failure in enumerate(errors) if failure is not None]
+    if failures:
+        raise RuntimeError(f"compiled forward artifact sharing failed: {failures}")
 
 
 class ForwardCache:
@@ -949,10 +1277,14 @@ class ForwardCache:
                 stage.update(advance=1)
 
             for name, forward in functions.items():
-                with _guard_code_cache(self.root / 'guards'):
-                    bound, path = self._prepare(forward, name=name, signature=signatures[name], compiler=compiler,
-                                                deferred=materialize is not None,
-                                                before_run=None if before_run is None else lambda name=name: before_run(name))
+                serialized_token = _RETAIN_SERIALIZED_ARTIFACT.set(not stream)
+                try:
+                    with _guard_code_cache(self.root / 'guards'):
+                        bound, path = self._prepare(forward, name=name, signature=signatures[name], compiler=compiler,
+                                                    deferred=materialize is not None,
+                                                    before_run=None if before_run is None else lambda name=name: before_run(name))
+                finally:
+                    _RETAIN_SERIALIZED_ARTIFACT.reset(serialized_token)
                 pending.append((name, bound, path))
                 if len(pending) >= compiler.workers:
                     finish()
@@ -1058,10 +1390,14 @@ class ForwardCache:
             restored, sizes_cache, missing = {}, {}, []
             try:
                 for index, (name, variant, forward) in enumerate(work):
-                    with _guard_code_cache(self.root / 'guards'):
-                        bound, path = self._restore(forward, name=f"{name}.{variant}", signature=signatures[name],
-                                                    deferred=materialize is not None,
-                                                    before_run=None if before_run is None else lambda name=name: before_run(name))
+                    serialized_token = _RETAIN_SERIALIZED_ARTIFACT.set(not stream)
+                    try:
+                        with _guard_code_cache(self.root / 'guards'):
+                            bound, path = self._restore(forward, name=f"{name}.{variant}", signature=signatures[name],
+                                                        deferred=materialize is not None,
+                                                        before_run=None if before_run is None else lambda name=name: before_run(name))
+                    finally:
+                        _RETAIN_SERIALIZED_ARTIFACT.reset(serialized_token)
                     if bound is None:
                         missing.append(index)
                     elif stream:
@@ -1201,7 +1537,7 @@ class ForwardCache:
         # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
         if coordinator.spans_hosts:
             _share_artifacts([sorted({path for path, _ in compiled.values()}) for compiled, _ in outcomes],
-                             group, ranks, root=self.root)
+                             group, ranks, root=self.root, hosts=coordinator.hosts)
         error, sizes = None, None
         try:
             release_unused()
@@ -1221,13 +1557,17 @@ class ForwardCache:
         if any(errors):
             raise RuntimeError(f"compiled forward materialization failed: {errors}")
         ordered_names = allocation_order(functions, sizes, coordinator)
+        from .inductor_tuning import _uses_default_portable_freeze
+
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
+        default_freeze = _uses_default_portable_freeze(selections)
         published, released = [], 0
         with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
                 variant = getattr(forward, "compilation_variant", "shared")
+                owns_variant = compilers[name, variant] == share
                 call_before_run = None if before_run is None else (lambda name=name: before_run(name))
                 failure = None
                 bound = None
@@ -1237,9 +1577,13 @@ class ForwardCache:
                     else:
                         rel_path, compiled = paths[name, variant]
                         local_path = _resolve_shared_path(self.root, rel_path)
-                        with _guard_code_cache(self.root / 'guards'):
-                            bound = self._load(forward, local_path, required=True,
-                                               before_run=call_before_run)
+                        token = _RETAIN_SERIALIZED_ARTIFACT.set(owns_variant or not default_freeze)
+                        try:
+                            with _guard_code_cache(self.root / 'guards'):
+                                bound = self._load(forward, local_path, required=True,
+                                                   before_run=call_before_run)
+                        finally:
+                            _RETAIN_SERIALIZED_ARTIFACT.reset(token)
                         bound.cache_hit = not compiled
                     selections.register(bound)
                 except Exception as error:
@@ -1256,10 +1600,20 @@ class ForwardCache:
                     raise
                 failure = None
                 try:
+                    if not owns_variant and default_freeze:
+                        serialized = getattr(bound.backend, "_serialized_artifact", None)
+                        if serialized is not None:
+                            released += len(serialized)
+                            bound.backend._serialized_artifact = None
                     selections.freeze(bound)
+                    if not owns_variant:
+                        serialized = getattr(bound.backend, "_serialized_artifact", None)
+                        if serialized is not None:
+                            released += len(serialized)
+                            bound.backend._serialized_artifact = None
                     rel_path, _ = paths[name, variant]
                     local_path = _resolve_shared_path(self.root, rel_path)
-                    if compilers[name, variant] == share:
+                    if owns_variant:
                         bound.artifact.save_compiled_function(str(local_path))
                         published.append(rel_path)
                     if stream:
@@ -1291,7 +1645,7 @@ class ForwardCache:
                 stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
         release_unused()
         if coordinator.spans_hosts:
-            _share_artifacts(selections._gather(published), group, ranks, root=self.root)
+            _share_artifacts(selections._gather(published), group, ranks, root=self.root, hosts=coordinator.hosts)
         return selected
 
     def _allocation_sizes(self, path):
@@ -1347,9 +1701,12 @@ class ForwardCache:
         if report is not None:
             report("restoring compiled forward")
         token = _DEFERRED_BINDINGS.set(deferred)
+        serialized_token = _RETAIN_SERIALIZED_ARTIFACT.set(
+            _RETAIN_SERIALIZED_ARTIFACT.get() and not deferred)
         try:
             bound = self._load(forward, path, before_run=before_run)
         finally:
+            _RETAIN_SERIALIZED_ARTIFACT.reset(serialized_token)
             _DEFERRED_BINDINGS.reset(token)
         if report is not None:
             report("checking compiled bindings")

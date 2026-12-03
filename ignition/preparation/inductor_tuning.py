@@ -316,14 +316,16 @@ class InductorSelections:
         import zlib
 
         backend, graph, bindings = self.forwards[id(bound)]
-        snapshots = [_snapshot(entry, tuner) for _, entry, tuner in bindings.values()]
-        bundle = graph._triton_bundle
-        if bundle is not None:
-            bundle = replace(bundle, static_autotuners=snapshots)
-            _freeze_tuning_winners(bundle)
-        entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
-        entry.compiled_fw.result._triton_bundle = bundle
-        backend._serialized_artifact = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
+        if backend._serialized_artifact is not None:
+            snapshots = [_snapshot(entry, tuner) for _, entry, tuner in bindings.values()]
+            bundle = graph._triton_bundle
+            if bundle is not None:
+                bundle = replace(bundle, static_autotuners=snapshots)
+                _freeze_tuning_winners(bundle)
+            entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
+            entry.compiled_fw.result._triton_bundle = bundle
+            backend._serialized_artifact = zlib.compress(
+                pickle.dumps((entry, kernels, constants), protocol=pickle.HIGHEST_PROTOCOL), level=1)
         backend._tuning_frozen = True
         if self.source_identity is not None:
             from torch.utils._pytree import tree_map
@@ -344,3 +346,14 @@ class InductorSelections:
         self.forwards.pop(id(bound))
         if not self.forwards:
             self.instances.clear()
+
+
+_DEFAULT_INDUCTOR_SELECTIONS = InductorSelections
+_DEFAULT_FREEZE = InductorSelections.freeze
+
+
+def _uses_default_portable_freeze(selections):
+    """Whether `selections.freeze` runs `InductorSelections.freeze` without subclass or instance hooks."""
+    return (type(selections) is _DEFAULT_INDUCTOR_SELECTIONS
+            and type(selections).freeze is _DEFAULT_FREEZE
+            and "freeze" not in vars(selections))
