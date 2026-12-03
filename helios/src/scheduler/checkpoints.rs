@@ -786,7 +786,10 @@ impl RequestScheduler {
             .filter(|&end| start < end && end < raw_anchor && request.checkpoint_endpoint_eligible(end))
             .map(|end| (end, RetentionRole::Message))
             .collect();
-        if start < request.prompt_tokens && request.prompt_tokens != anchor {
+        if start < request.prompt_tokens
+            && request.prompt_tokens != anchor
+            && self.budget_interior_anchor(request)
+        {
             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
         }
         // The interval between accepted cuts is shared by every candidate inside it.
@@ -1176,6 +1179,12 @@ impl RequestScheduler {
             return Ok(None);
         }
         if request.deferred_prefill {
+            return Ok(None);
+        }
+        if !self.budget_interior_anchor(request)
+            && request.checkpoint_anchor() < request.prompt_tokens
+            && request.consumed_tokens == request.prompt_tokens as u64
+        {
             return Ok(None);
         }
         let (mut accounting, _, _) = self.checkpoint_selection(request);
@@ -4959,18 +4968,46 @@ mod tests {
         let handle = scheduler.admit(spec).unwrap();
 
         // Nonzero fraction retains raw_anchor without charging split_ns or setting budgeted_anchor,
-        // leaving the full 20 ns extra-work allowance available for the optional Endpoint copy (5 ns).
+        // and omits the prompt-end Endpoint capture at prompt_tokens (unreusable stripped suffix).
         let req = scheduler.request(handle).unwrap();
         let (sel, _, _) = scheduler.checkpoint_selection(req);
+        assert_eq!(sel.cuts.len(), 1);
         assert_eq!(sel.cuts[0].endpoint, 896);
         assert_eq!(sel.cuts[0].role, RetentionRole::Anchor);
         assert_eq!(sel.cuts[0].split_ns, 0);
-        assert_eq!(sel.cuts.len(), 2);
-        assert_eq!(sel.cuts[1].endpoint, 1024);
-        assert_eq!(sel.cuts[1].role, RetentionRole::Endpoint);
-        assert_eq!(sel.reserved_ns, 5);
+        assert_eq!(sel.reserved_ns, 0);
         assert_eq!(sel.budgeted_anchor, None);
         assert_eq!(scheduler.request_anchor_endpoint(req), Some(896));
+
+        // Even after reaching raw_anchor, no prompt-end Endpoint cut is emitted and terminal
+        // capture at consumed_tokens == prompt_tokens is skipped (while post-decode EOS still captures).
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 896;
+            req.scheduled_consumed = 896;
+        }
+        let (sel_after_anchor, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(sel_after_anchor.cuts.is_empty());
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 1024;
+            req.scheduled_consumed = 1024;
+        }
+        assert_eq!(scheduler.allocate_terminal_capture(handle).unwrap(), None);
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 1026;
+            req.scheduled_consumed = 1026;
+        }
+        assert!(scheduler.allocate_terminal_capture(handle).unwrap().is_some());
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 0;
+            req.scheduled_consumed = 0;
+            req.checkpoints.cuts.clear();
+            req.checkpoints.reserved_ns = 0;
+            req.checkpoints.extra_spent_ns = 0;
+        }
 
         // Even with a stale fallback latch and exhausted extra_spent_ns, both paths agree on 896
         // and checkpoint_selection clears budgeted_anchor.
@@ -5011,6 +5048,18 @@ mod tests {
         assert_eq!(sel.cuts[0].role, RetentionRole::Anchor);
         assert_eq!(zero_scheduler.request_anchor_endpoint(zero_req), Some(1024));
         zero_scheduler.cancel(zero_handle).unwrap();
+
+        // Non-preserved interior anchors that fit the extra-work budget still retain Endpoint at prompt_tokens.
+        let mut non_pres_spec = super::super::tests::spec(1024, 3);
+        non_pres_spec.message_boundaries = vec![512];
+        non_pres_spec.preserve_message_anchor = false;
+        let non_pres_handle = scheduler.admit(non_pres_spec).unwrap();
+        let non_pres_req = scheduler.request(non_pres_handle).unwrap();
+        let (sel_np, _, _) = scheduler.checkpoint_selection(non_pres_req);
+        assert_eq!(sel_np.cuts.len(), 2);
+        assert_eq!((sel_np.cuts[0].endpoint, sel_np.cuts[0].role), (512, RetentionRole::Anchor));
+        assert_eq!((sel_np.cuts[1].endpoint, sel_np.cuts[1].role), (1024, RetentionRole::Endpoint));
+        scheduler.cancel(non_pres_handle).unwrap();
     }
 
     #[test]

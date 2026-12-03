@@ -229,7 +229,10 @@ per-round expected output similarly clamped per decoder and averaged across the
 cohort),
 amortized uniformly across the prefiller's uncached prompt tokens so total
 credit sums to 1× regardless of chunking and chunk sizing stays smooth under
-active decoder waiting age. The surplus is valued at intrinsic
+active decoder waiting age, except when the remaining suffix is an indivisible
+completing tail (at most the smallest eligible prefill capacity with no
+remaining interior cut or prefill limit), where the single completing launch
+receives the full unlocked coalescing surplus. The surplus is valued at intrinsic
 `output_token_value`, avoiding amplification of low-rate fairness prices, and
 vanishes when active decode capacity is already saturated or when a queued
 prefiller cannot enter decode (`max_new_tokens == 1`).
@@ -297,10 +300,10 @@ no measured decoder is active); `A_first` is elapsed milliseconds from
 two-stage continuation scoring (`Init`, `Restore`, `Vision`, `Snapshot`). See
 `scheduling-utility.md` for anchor-split preservation, readmission anchoring,
 and inertness conditions. Under an active age-priced stream
-(`decode_age_price > 0`), non-terminal `Prefill` chunks without a checkpoint
-capture also preserve `first_output_wait_ns` across chunks whenever the
-request's uncached prompt at admission fits in one eligible prefill graph
-(`TerminalPrefill` on `TERMINAL_PREFILL` cores). When such a prompt holds
+(`decode_age_price > 0`), intermediate `Prefill` and `TerminalPrefill` chunks
+without a checkpoint capture also preserve `first_output_wait_ns` across chunks
+whenever the request's uncached prompt at admission fits in one eligible prefill
+graph (`TerminalPrefill` on `TERMINAL_PREFILL` cores). When such a prompt holds
 deferred prefill state and a `TerminalPrefill` chunk lands on an interior
 checkpoint cut before `prompt_tokens`, `first_output_value` credits the
 reconciled segment since `prefix_tokens` (`(end - prefix_tokens) / initial_prefill`)
@@ -686,7 +689,8 @@ its split if the generation prompt opens a reasoning block
 do not invalidate multi-turn prefix reuse), and otherwise is retained only when
 its predicted prefill split fits that allowance (charging the split while
 leaving the anchor snapshot copy uncharged); earlier messages plus a distinct
-prompt end compete within that same allowance.
+prompt end (omitted when an open-reasoning interior anchor is preserved)
+compete within that same allowance.
 Prefill predictions use measured costs, including stale
 estimates retained for dispatch ranking. Pricing skips unmeasured capacities
 that consume no additional tokens over a smaller capacity, and unmeasured

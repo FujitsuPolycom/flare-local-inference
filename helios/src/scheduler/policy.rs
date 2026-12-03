@@ -505,11 +505,11 @@ impl RequestScheduler {
     /// capacities to the same work, and when `TerminalPrefill` clears `deferred_prefill`
     /// at an interior anchor, `fits_single_prefill_from` runs against the pre-completion
     /// `deferred_prefill` state so it checks the terminal prefill catalog), and
-    /// (2) an age-priced non-terminal `Prefill` chunk without a checkpoint capture
-    /// under an active age-priced stream (`decode_age_price > 0.0`) whose full uncached
-    /// prompt `[request.admission_reused_tokens, request.prompt_tokens)` fit in one
-    /// eligible prefill graph, including subsequent chunks while `deferred_prefill` is
-    /// set. Multi-chunk prompts exceeding max capacity at admission keep resetting on
+    /// (2) an age-priced intermediate `Prefill` or `TerminalPrefill` chunk without a
+    /// checkpoint capture under an active age-priced stream (`decode_age_price > 0.0`)
+    /// whose full uncached prompt `[request.admission_reused_tokens, request.prompt_tokens)`
+    /// fit in one eligible prefill graph, including subsequent chunks while
+    /// `deferred_prefill` is set or reconciled before an interior anchor. Multi-chunk prompts exceeding max capacity at admission keep resetting on
     /// chunk progress so their tail cannot jump to a large `TerminalPrefill`.
     pub(super) fn preserves_first_output_wait(
         &self,
@@ -533,7 +533,7 @@ impl RequestScheduler {
             })
             && self.fits_single_prefill_from(request, request.consumed_tokens as usize);
         let age_priced_chunk = request.checkpoint_capture.is_none()
-            && kind == GraphKind::Prefill
+            && matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
             && self.policy.decode_age_price > 0.0
             && self.has_active_age_priced_stream()
             && self.fits_single_prefill_from(request, request.admission_reused_tokens as usize);
@@ -610,7 +610,7 @@ impl RequestScheduler {
     /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
     /// unlocked over a bounded output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
+    pub(super) fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
         let mut bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return bonus_log;
@@ -643,11 +643,30 @@ impl RequestScheduler {
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
                 let initial_prefill = r.initial_prefill_tokens();
+                let remaining = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+                let amortize = if remaining < initial_prefill && r.prefill_limit() == r.prompt_tokens {
+                    let terminal_only =
+                        self.prefill_must_complete_terminally_from(r, r.scheduled_consumed as usize, None);
+                    let pure_min = self.prefill_catalog_for_terminal(r.prefill_kind(), terminal_only).first().copied();
+                    let mixed_min = (!r.deferred_prefill)
+                        .then(|| self.mixed_catalog.iter().map(|&(_, _, p)| p).min())
+                        .flatten();
+                    let min_cap = pure_min.into_iter().chain(mixed_min).min().unwrap_or(0);
+                    if remaining <= min_cap
+                        && self.estimated_checkpoint_cut(r).is_none_or(|cut| cut >= r.prompt_tokens)
+                    {
+                        remaining
+                    } else {
+                        initial_prefill
+                    }
+                } else {
+                    initial_prefill
+                };
                 let post_prefill = (r.max_new_tokens as usize)
                     .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
                     .saturating_sub(1);
                 if post_prefill > 0 {
-                    prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
+                    prefillers[prefiller_count] = (slot, amortize, post_prefill);
                     prefiller_count += 1;
                 }
             }

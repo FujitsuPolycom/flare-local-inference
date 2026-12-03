@@ -871,3 +871,35 @@ def test_heavy_prefill_swap_guards_single_chunk_aging_and_tiny_duration():
     p_tiny.prices["h_short"].tokens.log_fraction = -2.0  # q_short = 16 * e^2 ~= 118.2
     p_tiny.prepare(tiny_views, tiny_cat, now_ms=1e20)
     assert p_tiny._assigned_donor["h_long"] == "h_short"
+
+
+def test_coalescing_indivisible_tail_gets_full_surplus_while_chunks_stay_amortized():
+    graphs = (
+        Graph("P128", 12.0, prefill_capacity=128),
+        Graph("P512", 18.0, prefill_capacity=512),
+        Graph("P2048", 40.0, prefill_capacity=2048),
+        Graph("D1", 9.0, decode_capacity=1, width=4),
+        Graph("D2", 10.0, decode_capacity=2, width=4),
+    )
+    acc = (0.8, 0.8, 0.8)
+    config = UtilityConfig(16, 4, 100, 0.1, "service", coalescing_horizon_tokens=64.0)
+    sched = UtilityScheduler(Value(64), config)
+    dec = View("dec", remaining_prefill=0, output_budget=256, acceptance=acc)
+
+    # Initial prompt (1349 > min_prefill_cap 128) amortizes over initial_prefill.
+    p_init = View("p0", remaining_prefill=1349, output_budget=256, acceptance=acc)
+    sched.prepare([dec, p_init], graphs, 0.0)
+    base = sched._coalesce_token["p0"] * exp(sched.log_scale)
+    assert base > 0.0
+
+    # Multi-chunk intermediate position (325 > 128) keeps initial_prefill.
+    p_mid = View("p0", remaining_prefill=325, output_budget=256, acceptance=acc)
+    sched.prepare([dec, p_mid], graphs, 26.0)
+    mid = sched._coalesce_token["p0"] * exp(sched.log_scale)
+    assert abs(mid - base) < 1e-9
+
+    # Indivisible completing tail (1 <= 128) receives the full unlocked surplus.
+    p_tail = View("p0", remaining_prefill=1, output_budget=256, acceptance=acc)
+    sched.prepare([dec, p_tail], graphs, 53.0)
+    tail = sched._coalesce_token["p0"] * exp(sched.log_scale)
+    assert abs(tail / base - 1349.0) < 1e-6
