@@ -640,9 +640,234 @@ def test_gb10_prefill_storm_decode_age_pricing_avoids_one_second_stalls():
         for row in res_bal.requests
         if row["name"].startswith("interactive-") and row["completion_ms"] is not None
     )
-    contended_prefill_caps = {
-        e["prefill_capacity"]
+    contended_prefill_events = [
+        e
         for e in res_bal.trace
         if e["prefill_capacity"] and e["start_ms"] < first_interactive_done
+    ]
+    non_terminal_contended_caps = {
+        e["prefill_capacity"]
+        for e in contended_prefill_events
+        if all(lane["expected_output"] == 0 for lane in e["lanes"])
     }
-    assert contended_prefill_caps and max(contended_prefill_caps) <= 4096
+    contended_prefill_caps = {e["prefill_capacity"] for e in contended_prefill_events}
+    assert non_terminal_contended_caps and max(non_terminal_contended_caps) <= 4096
+    assert contended_prefill_caps and max(contended_prefill_caps) <= 8192
+
+
+def test_heavy_prefill_swap_serializes_multi_chunk_prefills_with_active_decoders():
+    cat = catalog()
+    reqs = [
+        Request("d0", prompt_tokens=64, output_tokens=512, max_new_tokens=512, arrival_ms=0.0, acceptance=(0.75,) * 7),
+        Request("d1", prompt_tokens=64, output_tokens=512, max_new_tokens=512, arrival_ms=0.0, acceptance=(0.75,) * 7),
+        Request("h1", prompt_tokens=16384, output_tokens=64, max_new_tokens=64, arrival_ms=10.0, acceptance=(0.75,) * 7),
+        Request("h2", prompt_tokens=16384, output_tokens=64, max_new_tokens=64, arrival_ms=10.0, acceptance=(0.75,) * 7),
+    ]
+    balanced = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    res = run(reqs, cat, Value(64), scheduler=balanced, horizon_ms=15000)
+    ttfts = sorted(row["ttft_ms"] for row in res.requests if row["name"].startswith("h"))
+    assert len(ttfts) == 2
+    assert ttfts[1] - ttfts[0] >= 150.0, f"expected sequential multi-chunk completion, got {ttfts}"
+    assert res.summary["unfinished"] == 0
+    assert res.summary["max_output_gap_ms"] <= 220.0, f"decode gap regressed: {res.summary['max_output_gap_ms']}"
+    assert res.summary["output_tok_s"] > 100.0, f"decode throughput regressed: {res.summary['output_tok_s']}"
+
+
+def test_heavy_prefill_swap_parity_mixed_filter_weights_and_observe():
+    cfg = UtilityConfig(16, 4, 100, 0.1, "service")
+
+    # Mixed-only catalog (no pure prefill graphs) must leave _assigned_donor empty.
+    mixed_only = (
+        Graph("mixed-512-b4", 25.0, prefill_capacity=512, decode_capacity=4),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+    )
+    p_mix = UtilityScheduler(Value(64), cfg)
+    p_mix.prepare(
+        [
+            View("d0", 0, 256, ()),
+            View("h1", 4096, 64, ()),
+            View("h2", 4096, 64, ()),
+        ],
+        mixed_only,
+    )
+    assert p_mix._assigned_donor == {}
+
+    # A faster mixed graph must not pollute pref_best (t_max / tau_age must use pure prefill only).
+    pure_and_faster_mixed = (
+        Graph("prefill-4096", 100.0, prefill_capacity=4096),
+        Graph("mixed-4096-b4", 20.0, prefill_capacity=4096, decode_capacity=4),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+    )
+    p_pm = UtilityScheduler(Value(64), cfg)
+    p_pm.prepare([View("d0", 0, 512, ()), View("old_long", 16384, 64, (), last_service_ms=0.0)], pure_and_faster_mixed, now_ms=0.0)
+    p_pm.prices["old_long"].tokens.log_fraction = -2.0  # higher share
+    p_pm.prepare(
+        [
+            View("d0", 0, 512, (), last_service_ms=40.0),
+            View("old_long", 16384, 64, (), last_service_ms=0.0),
+            View("fresh_short", 12288, 64, (), last_service_ms=40.0),
+        ],
+        pure_and_faster_mixed,
+        now_ms=40.0,
+    )
+    p_pm.prices["fresh_short"].tokens.log_fraction = 0.0  # lower share
+    p_pm.prepare(
+        [
+            View("d0", 0, 512, (), last_service_ms=40.0),
+            View("old_long", 16384, 64, (), last_service_ms=0.0),
+            View("fresh_short", 12288, 64, (), last_service_ms=40.0),
+        ],
+        pure_and_faster_mixed,
+        now_ms=40.0,
+    )
+    assert p_pm._assigned_donor["fresh_short"] == "old_long"
+
+    # Weighted donor ranking & exact entitlement conservation (w_h1=4, w_h2=1):
+    # h2 holds higher total normalized price q_i = exp(log_price) than drained h1.
+    # Exchanging log_price conserves q_h1 + q_h2 exactly across unequal weights.
+    pure_cat = (
+        Graph("prefill-4096", 100.0, prefill_capacity=4096),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+    )
+    policy = UtilityScheduler(Value(64), cfg)
+    views = [
+        View("d0", 0, 512, ()),
+        View("h1", 12288, 64, (), weight=4.0),
+        View("h2", 16384, 64, (), weight=1.0),
+    ]
+    policy.prepare(views, pure_cat, now_ms=0.0)
+    policy.prices["h1"].tokens.log_fraction = -0.6897  # q_h1 = 64 * exp(0.6897) ~= 127.6
+    policy.prices["h2"].tokens.log_fraction = -1.3083  # q_h2 = 16 * exp(1.3083) ~= 59.2
+    policy.prepare(views, pure_cat, now_ms=5.0)
+    assert policy._assigned_donor["h1"] == "h1", "by_e must rank by total normalized price log_price, not raw log_fraction"
+    policy.prices["h1"].tokens.log_fraction = 0.0    # q_h1 = 64 * exp(0) = 64.0
+    policy.prices["h2"].tokens.log_fraction = -2.0   # q_h2 = 16 * exp(2) ~= 118.225
+    assert policy.prices["h2"].tokens.log_price > policy.prices["h1"].tokens.log_price
+    policy.prepare(views, pure_cat, now_ms=10.0)
+    assert policy._assigned_donor["h1"] == "h2"
+
+    rp = policy.prices["h1"].tokens
+    dp = policy.prices["h2"].tokens
+    mr = policy._token_max_rate["h1"]
+    lane = Lane("h1", prefill=4096, expected_output=0.0, width=0, weight=4.0)
+    expected_fairness = exp(dp.log_price - log(mr) - policy.log_scale) * 4096
+    expected_total = (
+        exp(-policy.log_scale) * lane.useful_work(policy.value)
+        + policy._coalesce_token.get("h1", 0.0) * 4096
+        + policy._first_output_value.get("h1", 0.0) * (4096 / 12288)
+        + expected_fairness
+    )
+    assert abs(policy.lane_value(lane) - expected_total) < 1e-9
+
+    # UtilityScheduler requires an explicit UtilityConfig.
+    with pytest.raises(TypeError):
+        UtilityScheduler(Value(64))  # type: ignore[call-arg]
+
+    # Invalid observe() durations must reject without mutating stored prices or clearing donors.
+    saved_h1, saved_h2 = rp.log_fraction, dp.log_fraction
+    for bad_dur in (0.0, -1.0, float("nan")):
+        with pytest.raises(ValueError):
+            policy.observe(bad_dur, [{"request": "h1", "prefill": 4096, "emitted": 0}])
+        assert rp.log_fraction == saved_h1
+        assert dp.log_fraction == saved_h2
+        assert policy._assigned_donor.get("h1") == "h2"
+
+    # End-to-end observe() must exchange total normalized price log_price (conserving sum q_i) before observing.
+    pre_q_sum = exp(rp.log_price) + exp(dp.log_price)
+    pre_h1_lp = rp.log_price
+    pre_h2_lp = dp.log_price
+    swapped_h1_lf = log(rp.coefficient) - pre_h2_lp
+    swapped_h2_lf = log(dp.coefficient) - pre_h1_lp
+    ctrl_h1 = ServicePrice(rp.coefficient, rp.maximum_rate, swapped_h1_lf, rp.elapsed_ms)
+    ctrl_h2 = ServicePrice(dp.coefficient, dp.maximum_rate, swapped_h2_lf, dp.elapsed_ms)
+    assert abs((exp(ctrl_h1.log_price) + exp(ctrl_h2.log_price)) - pre_q_sum) < 1e-12
+    ctrl_h1.observe(100.0, 4096.0, cfg.adaptation_ms, history=cfg.rate_history)
+    ctrl_h2.observe(100.0, 0.0, cfg.adaptation_ms, history=cfg.rate_history)
+    policy.observe(100.0, [{"request": "h1", "prefill": 4096, "emitted": 0}])
+    assert abs(policy.prices["h1"].tokens.log_fraction - ctrl_h1.log_fraction) < 1e-12
+    assert abs(policy.prices["h2"].tokens.log_fraction - ctrl_h2.log_fraction) < 1e-12
+    assert policy._assigned_donor == {}
+
+
+def test_heavy_prefill_swap_guards_single_chunk_aging_and_tiny_duration():
+    pure_cat = (
+        Graph("prefill-2048", 20.0, prefill_capacity=2048),  # 102.4 tok/ms (c_max = 2048)
+        Graph("prefill-4096", 50.0, prefill_capacity=4096),  # 81.92 tok/ms (max_prefill_cap = 4096)
+        Graph("decode-b4", 20.0, decode_capacity=4),
+    )
+    cfg = UtilityConfig(16, 4, 100, 0.1, "service")
+    views = [
+        View("d0", 0, 512, ()),
+        View("h1", 12288, 64, ()),
+        View("h2", 16384, 64, ()),
+    ]
+
+    # Unmeasured decode catalog (reference is None) must leave _assigned_donor empty.
+    p_noref = UtilityScheduler(Value(64), cfg)
+    p_noref.prepare(views, pure_cat, known_graphs={"prefill-2048", "prefill-4096"})
+    assert p_noref._assigned_donor == {}
+
+    # Zero active decoders must leave _assigned_donor empty.
+    p_nodec = UtilityScheduler(Value(64), cfg)
+    p_nodec.prepare(views[1:], pure_cat)
+    assert p_nodec._assigned_donor == {}
+
+    # throughput policy (age_price=0), token_fairness=0, and non-service rate_history disable pairing.
+    for disabled_cfg in (
+        UtilityConfig(16, 0, 100, 0.0, "service"),
+        UtilityConfig(0, 4, 100, 0.1, "service"),
+        UtilityConfig(16, 4, 100, 0.1, "exponential"),
+        UtilityConfig(16, 4, 100, 0.1, "cumulative"),
+    ):
+        p_dis = UtilityScheduler(Value(64), disabled_cfg)
+        p_dis.prepare(views, pure_cat)
+        assert p_dis._assigned_donor == {}, f"expected empty donors for {disabled_cfg}"
+
+    # Single-chunk exclusion uses max_prefill_cap (4096) even when c_max=2048 < 4096.
+    p_single = UtilityScheduler(Value(64), cfg)
+    p_single.prepare(
+        [
+            View("d0", 0, 512, ()),
+            View("single3k", 3072, 64, ()),
+            View("heavy16k", 16384, 64, ()),
+        ],
+        pure_cat,
+    )
+    assert p_single._assigned_donor == {}
+
+    # Arrival-wait aging lets an older longer prompt outrank a fresh shorter prompt.
+    p_age = UtilityScheduler(Value(64), cfg)
+    simple_cat = (
+        Graph("prefill-4096", 100.0, prefill_capacity=4096),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+    )
+    p_age.prepare([View("d0", 0, 512, ()), View("old_long", 16384, 64, (), last_service_ms=0.0)], simple_cat, now_ms=0.0)
+    p_age.prices["old_long"].tokens.log_fraction = 0.0  # drained share
+    p_age.prepare(
+        [
+            View("d0", 0, 512, (), last_service_ms=400.0),
+            View("old_long", 16384, 64, (), last_service_ms=0.0),
+            View("fresh_short", 12288, 64, (), last_service_ms=400.0),
+        ],
+        simple_cat,
+        now_ms=400.0,
+    )
+    assert p_age._assigned_donor["old_long"] == "fresh_short"
+
+    # Tiny duration_ms (1e-300) with large wait (1e20 -> w / tau_age > 1e308) must not overflow urgency to inf.
+    # h_long (weight=4) has higher urgency than h_short (weight=1), whereas +inf overflow collapses to rem_ms tie-break.
+    tiny_cat = (
+        Graph("prefill-4096", 1e-300, prefill_capacity=4096),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+    )
+    p_tiny = UtilityScheduler(Value(64), cfg)
+    tiny_views = [
+        View("d0", 0, 512, (), last_service_ms=1e20),
+        View("h_short", 12288, 64, (), last_service_ms=0.0, weight=1.0),
+        View("h_long", 16384, 64, (), last_service_ms=0.0, weight=4.0),
+    ]
+    p_tiny.prepare(tiny_views, tiny_cat, now_ms=1e20)
+    p_tiny.prices["h_long"].tokens.log_fraction = 0.0   # q_long = 64.0
+    p_tiny.prices["h_short"].tokens.log_fraction = -2.0  # q_short = 16 * e^2 ~= 118.2
+    p_tiny.prepare(tiny_views, tiny_cat, now_ms=1e20)
+    assert p_tiny._assigned_donor["h_long"] == "h_short"

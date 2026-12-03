@@ -9979,6 +9979,53 @@ fn decode_only_candidate_pass_builds_no_forecast_curve() {
 }
 
 #[test]
+fn service_price_swap_normalized_share_conserves_shares_across_rates() {
+    use super::utility::ServicePrice;
+    let mut a = ServicePrice::initial(10.0);
+    let mut b = ServicePrice::initial(40.0);
+    a.observe(100.0, 0.0, 10.0, 100.0);
+    let (share_a, share_b) = (a.log_normalized_share(10.0), b.log_normalized_share(40.0));
+    ServicePrice::swap_normalized_share(&mut a, 10.0, &mut b, 40.0);
+    assert!((a.log_normalized_share(10.0) - share_b).abs() < 1e-12);
+    assert!((b.log_normalized_share(40.0) - share_a).abs() < 1e-12);
+}
+
+#[test]
+fn heavy_prefill_swap_serializes_multi_chunk_prefills_when_decoders_active() {
+    let mut s = interactive_engine(16, false);
+    s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+    set_cost(&mut s, GraphKind::Decode, 2, 1, 16 * MS);
+    set_cost(&mut s, GraphKind::Decode, 4, 1, 18 * MS);
+    let dec = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[dec]);
+    let p1 = add(&mut s, 2, 16384, 64);
+    let p2 = add(&mut s, 3, 16384, 64);
+    initialize(&mut s, p1);
+    initialize(&mut s, p2);
+
+    let mut trailing_at_first_done: Option<u64> = None;
+    for _ in 0..300 {
+        let _ = step(&mut s, 0);
+        let c1 = s.request(p1).map_or(16384, |r| r.consumed_tokens);
+        let c2 = s.request(p2).map_or(16384, |r| r.consumed_tokens);
+        if trailing_at_first_done.is_none() && (c1 >= 16384 || c2 >= 16384) {
+            trailing_at_first_done = Some(c1.min(c2));
+            break;
+        }
+    }
+    let trailing = trailing_at_first_done.expect("first heavy prompt completes prefill");
+    assert!(
+        trailing <= 4096,
+        "multi-chunk prefills should serialize rather than lockstep: trailing consumed {trailing} when first reached 16384"
+    );
+}
+
+#[test]
 fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
     let shapes = [
         (2, 1, 64, MS),
@@ -10212,5 +10259,621 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
                 winner_repeat.selection_value_rate.to_bits(),
             )
         );
+    }
+}
+
+#[test]
+fn heavy_prefill_swap_serializes_across_deferred_terminal_prefill_chunks() {
+    let mut s = interactive_engine(16, false);
+    s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    s.terminal_prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(16);
+    for cap in [512usize, 1024, 2048, 4096] {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: format!("terminal-prefill-{cap}"),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1000 + cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 100 * MS,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 512, 22 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 1024, 38 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 2048, 64 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 4096, 106 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+    set_cost(&mut s, GraphKind::Decode, 2, 1, 16 * MS);
+    set_cost(&mut s, GraphKind::Decode, 4, 1, 18 * MS);
+    let dec = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[dec]);
+    let p1 = add(&mut s, 2, 16384, 64);
+    let p2 = add(&mut s, 3, 16384, 64);
+    initialize(&mut s, p1);
+    initialize(&mut s, p2);
+
+    let mut saw_deferred = false;
+    let mut trailing_at_first_done: Option<u64> = None;
+    for _ in 0..300 {
+        let _ = step(&mut s, 0);
+        if s.request(p1).is_ok_and(|r| r.deferred_prefill)
+            || s.request(p2).is_ok_and(|r| r.deferred_prefill)
+        {
+            saw_deferred = true;
+        }
+        let c1 = s.request(p1).map_or(16384, |r| r.consumed_tokens);
+        let c2 = s.request(p2).map_or(16384, |r| r.consumed_tokens);
+        if trailing_at_first_done.is_none() && (c1 >= 16384 || c2 >= 16384) {
+            trailing_at_first_done = Some(c1.min(c2));
+            break;
+        }
+    }
+    assert!(saw_deferred, "expected deferred_prefill=true on intermediate TerminalPrefill chunks");
+    let trailing = trailing_at_first_done.expect("first heavy prompt completes prefill");
+    assert!(
+        trailing <= 4096,
+        "deferred TerminalPrefill chunks must keep serializing: trailing consumed {trailing} when first reached 16384"
+    );
+}
+
+#[test]
+fn heavy_prefill_swap_exchanges_shares_on_completion_and_excludes_single_chunk_and_snapshot() {
+    use super::utility::ServicePrice;
+    let mut s = interactive_engine(16, false);
+    s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+    set_cost(&mut s, GraphKind::Decode, 2, 1, 16 * MS);
+    let dec = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[dec]);
+    let p1 = add(&mut s, 2, 12288, 64);
+    let p2 = add(&mut s, 3, 16384, 64);
+    let single = add(&mut s, 4, 4096, 64);
+    initialize(&mut s, p1);
+    initialize(&mut s, p2);
+    initialize(&mut s, single);
+
+    // Run one chunk of p1 so p1 has lower normalized share than untouched p2 while remaining more urgent.
+    let first_plan = s.phase_plan(GraphKind::Prefill, Some(p1));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first_plan, f1).unwrap();
+    s.advance_to(s.now_ns + first_plan.estimated_duration_ns()).unwrap();
+    complete_timed(&mut s, &first_plan, f1, 0, true, gpu_time(first_plan.estimated_duration_ns()));
+
+    let rates = std::array::from_fn(|slot| {
+        s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| s.service_rates(r).0)
+    });
+    let prices = std::array::from_fn(|slot| {
+        s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| r.accounting.service.tokens)
+    });
+    let donors = s.heavy_prefill_donors(&rates, &prices, true);
+    assert_eq!(donors[p1.slot as usize], Some(p2.slot as usize));
+    assert_eq!(donors[single.slot as usize], None, "single-chunk prefill (remaining <= prefill_chunk_size) must be excluded");
+
+    let r1 = rates[p1.slot as usize].unwrap();
+    let r2 = rates[p2.slot as usize].unwrap();
+    let pre_p1 = prices[p1.slot as usize].unwrap();
+    let pre_p2 = prices[p2.slot as usize].unwrap();
+    let before_p1 = pre_p1.log_normalized_share(r1);
+    let before_p2 = pre_p2.log_normalized_share(r2);
+    assert!(before_p2 > before_p1, "untouched donor p2 should hold higher share: {before_p2} vs {before_p1}");
+
+    // Submitting p1's next chunk records the swap on Submission without mutating stored prices.
+    let second_plan = s.phase_plan(GraphKind::Prefill, Some(p1));
+    let dt_ns = second_plan.estimated_duration_ns();
+    let dt_ms = dt_ns as f64 / 1e6;
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&second_plan, f2).unwrap();
+    assert_eq!(s.submissions[&f2].prefill_share_swap, Some((p1, p2)));
+    let stored_after_commit_p1 = s.slots[p1.slot as usize].request.as_ref().unwrap().accounting.service.tokens.unwrap().log_normalized_share(r1);
+    let stored_after_commit_p2 = s.slots[p2.slot as usize].request.as_ref().unwrap().accounting.service.tokens.unwrap().log_normalized_share(r2);
+    assert!((stored_after_commit_p1 - before_p1).abs() < 1e-12, "commit must not mutate stored p1 share");
+    assert!((stored_after_commit_p2 - before_p2).abs() < 1e-12, "commit must not mutate stored p2 share");
+
+    // Expected post-completion shares: swap first, then observe(dt_ms, chunk/0).
+    let mut ctrl_p1 = pre_p1;
+    let mut ctrl_p2 = pre_p2;
+    ServicePrice::swap_normalized_share(&mut ctrl_p1, r1, &mut ctrl_p2, r2);
+    ctrl_p1.observe(dt_ms, second_plan.lanes[0].tokens as f64, r1, s.policy.adaptation_ms);
+    ctrl_p2.observe(dt_ms, 0.0, r2, s.policy.adaptation_ms);
+
+    // Depth-2 projection must match the post-swap post-observe expected prices before completion.
+    let proj_p1 = s.projected_service(s.request(p1).unwrap()).tokens.unwrap();
+    let proj_p2 = s.projected_service(s.request(p2).unwrap()).tokens.unwrap();
+    assert!((proj_p1.log_normalized_share(r1) - ctrl_p1.log_normalized_share(r1)).abs() < 1e-12);
+    assert!((proj_p2.log_normalized_share(r2) - ctrl_p2.log_normalized_share(r2)).abs() < 1e-12);
+
+    // Validated completion applies the swap and then observes the interval.
+    s.advance_to(s.now_ns + dt_ns).unwrap();
+    complete_timed(&mut s, &second_plan, f2, 0, true, gpu_time(dt_ns));
+    let done_p1 = s.slots[p1.slot as usize].request.as_ref().unwrap().accounting.service.tokens.unwrap();
+    let done_p2 = s.slots[p2.slot as usize].request.as_ref().unwrap().accounting.service.tokens.unwrap();
+    assert!((done_p1.log_normalized_share(r1) - ctrl_p1.log_normalized_share(r1)).abs() < 1e-12);
+    assert!((done_p2.log_normalized_share(r2) - ctrl_p2.log_normalized_share(r2)).abs() < 1e-12);
+
+    // Retiring Snapshot with zero active decoders must NOT record or apply a share swap.
+    let mut snap_s = interactive_engine(16, false);
+    snap_s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut snap_s, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut snap_s, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut snap_s, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut snap_s, GraphKind::Prefill, 1, 4096, 100 * MS);
+    let retiring = add(&mut snap_s, 1, 64, 1);
+    let h1 = add(&mut snap_s, 2, 12288, 64);
+    let h2 = add(&mut snap_s, 3, 16384, 64);
+    for h in [retiring, h1, h2] {
+        initialize(&mut snap_s, h);
+    }
+    let ret_pref = snap_s.phase_plan(GraphKind::Prefill, Some(retiring));
+    let rf = Fence(snap_s.submitted.0 + 1);
+    snap_s.commit(&ret_pref, rf).unwrap();
+    snap_s.advance_to(snap_s.now_ns + ret_pref.estimated_duration_ns()).unwrap();
+    complete_timed(&mut snap_s, &ret_pref, rf, 0, true, gpu_time(ret_pref.estimated_duration_ns()));
+    assert_eq!(snap_s.request(retiring).unwrap().phase, RequestPhase::Snapshot);
+
+    let h1_chunk = snap_s.phase_plan(GraphKind::Prefill, Some(h1));
+    let hf1 = Fence(snap_s.submitted.0 + 1);
+    snap_s.commit(&h1_chunk, hf1).unwrap();
+    snap_s.advance_to(snap_s.now_ns + h1_chunk.estimated_duration_ns()).unwrap();
+    complete_timed(&mut snap_s, &h1_chunk, hf1, 0, true, gpu_time(h1_chunk.estimated_duration_ns()));
+
+    let h1_next = snap_s.phase_plan(GraphKind::Prefill, Some(h1));
+    let hf2 = Fence(snap_s.submitted.0 + 1);
+    snap_s.commit(&h1_next, hf2).unwrap();
+    assert_eq!(
+        snap_s.submissions[&hf2].prefill_share_swap, None,
+        "retiring Snapshot must not enable share swap"
+    );
+}
+
+#[test]
+fn heavy_prefill_donors_disabled_for_zero_fairness_throughput_policy_prompt_logprobs_and_single_chunk_below_limit() {
+    // 1. token_fairness == 0.0 and PolicyConfig::throughput() (decode_age_price == 0.0) both disable pairing and swaps.
+    for cfg in [
+        PolicyConfig { token_fairness: 0.0, ..PolicyConfig::default() },
+        PolicyConfig::throughput(),
+    ] {
+        let mut s = interactive_engine(16, false);
+        s.configure_policy(cfg).unwrap();
+        s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+        let dec = add(&mut s, 1, 64, 512);
+        ready(&mut s, &[dec]);
+        let p1 = add(&mut s, 2, 12288, 64);
+        let p2 = add(&mut s, 3, 16384, 64);
+        initialize(&mut s, p1);
+        initialize(&mut s, p2);
+        let first = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&first, f1).unwrap();
+        s.advance_to(s.now_ns + first.estimated_duration_ns()).unwrap();
+        complete_timed(&mut s, &first, f1, 0, true, gpu_time(first.estimated_duration_ns()));
+
+        let rates = std::array::from_fn(|slot| {
+            s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| s.service_rates(r).0)
+        });
+        let prices = std::array::from_fn(|slot| {
+            s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| r.accounting.service.tokens)
+        });
+        assert!(
+            s.heavy_prefill_donors(&rates, &prices, true).iter().all(Option::is_none),
+            "heavy_prefill_donors must be disabled for {cfg:?}"
+        );
+        let second = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&second, f2).unwrap();
+        assert_eq!(s.submissions[&f2].prefill_share_swap, None);
+    }
+
+    // 2. prompt_logprobs requests are excluded from heavy_prefill_donors.
+    let mut s = interactive_engine(16, false);
+    s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    s.scored_prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    let mut s_graphs = super::tests::duration_graphs(16);
+    for cap in [512usize, 1024, 2048, 4096] {
+        s_graphs.push(crate::execution::GraphDescriptor {
+            name: format!("scored-prefill-{cap}"),
+            kind: GraphKind::ScoredPrefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 2000 + cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 100 * MS,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&s_graphs).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut s, GraphKind::ScoredPrefill, 1, 4096, 100 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+    let dec = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[dec]);
+    let regular = add(&mut s, 2, 16384, 64);
+    let mut scored_spec = super::tests::spec(16384, 64);
+    scored_spec.prompt_logprobs = true;
+    let scored = s.admit(scored_spec).unwrap();
+    initialize(&mut s, regular);
+    initialize(&mut s, scored);
+    let rates = std::array::from_fn(|slot| {
+        s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| s.service_rates(r).0)
+    });
+    let prices = std::array::from_fn(|slot| {
+        rates[slot].map(|r| super::utility::ServicePrice::initial(r / 3.0))
+    });
+    let donors = s.heavy_prefill_donors(&rates, &prices, true);
+    assert!(
+        donors.iter().all(Option::is_none),
+        "prompt_logprobs request must not form a 2-request heavy pool with one regular request"
+    );
+
+    // 3. Single-chunk exclusion uses prefill_chunk_size even when c_max < prefill_chunk_size.
+    let mut sc = interactive_engine(16, false);
+    sc.prefill_graphs(&[512, 2048, 4096]).unwrap();
+    set_cost(&mut sc, GraphKind::Prefill, 1, 512, 20 * MS);
+    // 2048 has higher tok/ms (102.4) than 4096 (81.92), so best_prefill_chunk returns c_max = 2048.
+    set_cost(&mut sc, GraphKind::Prefill, 1, 2048, 20 * MS);
+    set_cost(&mut sc, GraphKind::Prefill, 1, 4096, 50 * MS);
+    set_cost(&mut sc, GraphKind::Decode, 1, 1, 15 * MS);
+    let sc_dec = add(&mut sc, 1, 64, 512);
+    ready(&mut sc, &[sc_dec]);
+    let single_3k = add(&mut sc, 2, 3072, 64);
+    let heavy_16k = add(&mut sc, 3, 16384, 64);
+    initialize(&mut sc, single_3k);
+    initialize(&mut sc, heavy_16k);
+    let sc_rates = std::array::from_fn(|slot| {
+        sc.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| sc.service_rates(r).0)
+    });
+    let sc_prices = std::array::from_fn(|slot| {
+        sc_rates[slot].map(|r| super::utility::ServicePrice::initial(r / 3.0))
+    });
+    let sc_donors = sc.heavy_prefill_donors(&sc_rates, &sc_prices, true);
+    assert_eq!(
+        sc_donors[single_3k.slot as usize], None,
+        "remaining=3072 <= prefill_chunk_size=4096 must be excluded even though c_max=2048"
+    );
+    assert_eq!(sc_donors[heavy_16k.slot as usize], None);
+}
+
+#[test]
+fn heavy_prefill_donors_respects_wait_aging_and_tie_breakers() {
+    use super::utility::ServicePrice;
+    let mut s = interactive_engine(16, false);
+    s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+    let dec = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[dec]);
+
+    // Older longer prompt (16384 tokens, arrived at t=0) vs fresh shorter prompt (12288 tokens, arrived at t=400ms).
+    // At t=400ms with t_max=100ms (tau_age=150ms):
+    //   old urgency = (1 + 400/150) / 400 = 0.009167 > fresh urgency = 1 / 300 = 0.003333.
+    let old_long = add(&mut s, 2, 16384, 64);
+    initialize(&mut s, old_long);
+    s.advance_to(s.now_ns + 400 * MS).unwrap();
+    let fresh_short = add(&mut s, 3, 12288, 64);
+    initialize(&mut s, fresh_short);
+    let rates = std::array::from_fn(|slot| {
+        s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| s.service_rates(r).0)
+    });
+    let mut prices = [None; REQUEST_LANES];
+    let r_old = rates[old_long.slot as usize].unwrap();
+    let r_fresh = rates[fresh_short.slot as usize].unwrap();
+    let mut p_old = ServicePrice::initial(r_old / 3.0);
+    p_old.observe(100.0, 4096.0, r_old, 100.0); // lower share
+    let p_fresh = ServicePrice::initial(r_fresh / 3.0); // higher share
+    prices[old_long.slot as usize] = Some(p_old);
+    prices[fresh_short.slot as usize] = Some(p_fresh);
+
+    let donors = s.heavy_prefill_donors(&rates, &prices, true);
+    assert_eq!(
+        donors[old_long.slot as usize],
+        Some(fresh_short.slot as usize),
+        "aged older longer prompt must outrank fresh shorter prompt and claim higher share"
+    );
+
+    // Exact urgency tie broken by ascending rem_ms:
+    //   short_tie: remaining=8192 (rem_ms=200), wait=0ms -> urgency = 1 / 200 = 0.005
+    //   long_tie: remaining=16384 (rem_ms=400), wait=150ms -> urgency = (1 + 150/150) / 400 = 0.005
+    let mut t = interactive_engine(16, false);
+    t.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut t, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut t, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut t, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut t, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut t, GraphKind::Decode, 1, 1, 15 * MS);
+    let t_dec = add(&mut t, 1, 64, 512);
+    ready(&mut t, &[t_dec]);
+    let long_tie = add(&mut t, 2, 16384, 64);
+    initialize(&mut t, long_tie);
+    let t_long_arr = t.request(long_tie).unwrap().accounting.arrival_ns;
+    t.advance_to(t_long_arr + 150 * MS).unwrap();
+    let short_tie = add(&mut t, 3, 8192, 64);
+    initialize(&mut t, short_tie);
+    let t_short_arr = t.request(short_tie).unwrap().accounting.arrival_ns;
+    // Align exact arrival difference to 150 ms so both urgencies are bitwise identical.
+    t.slots[long_tie.slot as usize].request.as_mut().unwrap().accounting.arrival_ns = t_short_arr - 150 * MS;
+    t.now_ns = t_short_arr;
+    let t_rates = std::array::from_fn(|slot| {
+        t.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| t.service_rates(r).0)
+    });
+    let mut t_prices = [None; REQUEST_LANES];
+    let rl = t_rates[long_tie.slot as usize].unwrap();
+    let rs = t_rates[short_tie.slot as usize].unwrap();
+    let p_l = ServicePrice::initial(rl / 3.0); // higher share
+    let mut p_s = ServicePrice::initial(rs / 3.0);
+    p_s.observe(100.0, 4096.0, rs, 100.0); // lower share
+    t_prices[long_tie.slot as usize] = Some(p_l);
+    t_prices[short_tie.slot as usize] = Some(p_s);
+    let t_donors = t.heavy_prefill_donors(&t_rates, &t_prices, true);
+    assert_eq!(
+        t_donors[short_tie.slot as usize],
+        Some(long_tie.slot as usize),
+        "equal urgency must tie-break toward smaller rem_ms"
+    );
+
+    // Identical remaining, arrival_ns, and wait_ms tie-breaks by ascending slot.
+    let mut u = interactive_engine(16, false);
+    u.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut u, GraphKind::Prefill, 1, 512, 20 * MS);
+    set_cost(&mut u, GraphKind::Prefill, 1, 1024, 35 * MS);
+    set_cost(&mut u, GraphKind::Prefill, 1, 2048, 60 * MS);
+    set_cost(&mut u, GraphKind::Prefill, 1, 4096, 100 * MS);
+    set_cost(&mut u, GraphKind::Decode, 1, 1, 15 * MS);
+    let u_dec = add(&mut u, 1, 64, 512);
+    ready(&mut u, &[u_dec]);
+    let slot_lo = add(&mut u, 2, 16384, 64);
+    let slot_hi = add(&mut u, 3, 16384, 64);
+    initialize(&mut u, slot_lo);
+    initialize(&mut u, slot_hi);
+    assert!(slot_lo.slot < slot_hi.slot);
+    let arr = u.request(slot_lo).unwrap().accounting.arrival_ns;
+    u.slots[slot_hi.slot as usize].request.as_mut().unwrap().accounting.arrival_ns = arr;
+    let u_rates = std::array::from_fn(|slot| {
+        u.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| u.service_rates(r).0)
+    });
+    let mut u_prices = [None; REQUEST_LANES];
+    let r_lo = u_rates[slot_lo.slot as usize].unwrap();
+    let r_hi = u_rates[slot_hi.slot as usize].unwrap();
+    let mut p_lo = ServicePrice::initial(r_lo / 3.0);
+    p_lo.observe(100.0, 4096.0, r_lo, 100.0); // lower share
+    let p_hi = ServicePrice::initial(r_hi / 3.0); // higher share
+    u_prices[slot_lo.slot as usize] = Some(p_lo);
+    u_prices[slot_hi.slot as usize] = Some(p_hi);
+    let u_donors = u.heavy_prefill_donors(&u_rates, &u_prices, true);
+    assert_eq!(
+        u_donors[slot_lo.slot as usize],
+        Some(slot_hi.slot as usize),
+        "identical urgency/rem_ms/arrival_ns must tie-break toward smaller slot"
+    );
+}
+
+#[test]
+fn heavy_prefill_swap_completion_only_depth2_pipeline_error_zero_timing_and_mixed() {
+    use super::utility::ServicePrice;
+
+    // Helper: set up active decoder + p1 (drained 1 chunk) + p2 (untouched).
+    let make_pair = || {
+        let mut s = interactive_engine(16, false);
+        s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+        let dec = add(&mut s, 1, 64, 512);
+        ready(&mut s, &[dec]);
+        let p1 = add(&mut s, 2, 16384, 64);
+        let p2 = add(&mut s, 3, 20480, 64);
+        initialize(&mut s, p1);
+        initialize(&mut s, p2);
+        let c1 = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&c1, f1).unwrap();
+        s.advance_to(s.now_ns + c1.estimated_duration_ns()).unwrap();
+        complete_timed(&mut s, &c1, f1, 0, true, gpu_time(c1.estimated_duration_ns()));
+        (s, dec, p1, p2)
+    };
+
+    // 1. Missing/zero GPU timing must leave stored shares completely unchanged (no leaked swap).
+    {
+        let (mut s, _dec, p1, p2) = make_pair();
+        let r1 = s.service_rates(s.request(p1).unwrap()).0.unwrap();
+        let r2 = s.service_rates(s.request(p2).unwrap()).0.unwrap();
+        let pre1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let pre2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        let plan = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert_eq!(s.submissions[&f].prefill_share_swap, Some((p1, p2)));
+        s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
+        complete_timed(&mut s, &plan, f, 0, true, ExecutionTiming::default());
+        let post1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let post2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        assert!((post1.log_normalized_share(r1) - pre1.log_normalized_share(r1)).abs() < 1e-12);
+        assert!((post2.log_normalized_share(r2) - pre2.log_normalized_share(r2)).abs() < 1e-12);
+    }
+
+    // 2. status == 3 completion with positive timing must NOT apply the share swap.
+    {
+        let (mut s, _dec, p1, p2) = make_pair();
+        let r1 = s.service_rates(s.request(p1).unwrap()).0.unwrap();
+        let r2 = s.service_rates(s.request(p2).unwrap()).0.unwrap();
+        let pre1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let pre2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        let plan = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let dt_ns = plan.estimated_duration_ns();
+        let dt_ms = dt_ns as f64 / 1e6;
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert_eq!(s.submissions[&f].prefill_share_swap, Some((p1, p2)));
+        s.advance_to(s.now_ns + dt_ns).unwrap();
+        let mut records = completion_records(&s, &plan, f, 0);
+        records[p1.slot as usize].status = 3;
+        records[p1.slot as usize].error_code = 7;
+        records[p1.slot as usize].consumed_tokens = s.request(p1).unwrap().consumed_tokens as i64;
+        s.complete(f, &records, gpu_time(dt_ns)).unwrap();
+
+        let mut no_swap_p1 = pre1;
+        let mut no_swap_p2 = pre2;
+        no_swap_p1.observe(dt_ms, 0.0, r1, s.policy.adaptation_ms);
+        no_swap_p2.observe(dt_ms, 0.0, r2, s.policy.adaptation_ms);
+        let post1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let post2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        assert!((post1.log_normalized_share(r1) - no_swap_p1.log_normalized_share(r1)).abs() < 1e-12);
+        assert!((post2.log_normalized_share(r2) - no_swap_p2.log_normalized_share(r2)).abs() < 1e-12);
+    }
+
+    // 3. In-flight projection, rejected commit under feedback barrier, and consecutive completion swaps:
+    // while Frame 1 is in flight, projected_services applies Frame 1's swap+observe without mutating
+    // stored prices, rejected Frame 2 commit under active-decoder feedback drain mutates nothing, and
+    // completing Frame 1 then submitting and completing Frame 2 matches two sequential swap+observe steps.
+    {
+        let (mut s, _dec, p1, p2) = make_pair();
+        let r1 = s.service_rates(s.request(p1).unwrap()).0.unwrap();
+        let r2 = s.service_rates(s.request(p2).unwrap()).0.unwrap();
+        let pre1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let pre2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+
+        let plan1 = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let dt1_ns = plan1.estimated_duration_ns();
+        let dt1_ms = dt1_ns as f64 / 1e6;
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&plan1, f1).unwrap();
+        assert_eq!(s.submissions[&f1].prefill_share_swap, Some((p1, p2)));
+
+        // While Frame 1 is in flight, projected_services projects swap+observe so donors still pair (p1, p2).
+        let projected = s.projected_services();
+        let proj_rates = std::array::from_fn(|slot| {
+            s.slots.get(slot).and_then(|e| e.request.as_ref()).and_then(|r| s.service_rates(r).0)
+        });
+        let proj_prices = std::array::from_fn(|slot| projected[slot].tokens);
+        assert_eq!(
+            s.heavy_prefill_donors(&proj_rates, &proj_prices, true)[p1.slot as usize],
+            Some(p2.slot as usize),
+            "in-flight projection must apply Frame 1 swap+observe so p1 still pairs with p2"
+        );
+
+        // Under active age-priced decoders, non-terminal Prefill drains on feedback; a rejected
+        // pipelined commit must leave stored prices completely unmutated.
+        let blocked_plan = s.phase_plan(GraphKind::Prefill, Some(p1));
+        assert!(s.commit(&blocked_plan, Fence(s.submitted.0 + 1)).is_err());
+        assert_eq!(s.submissions.len(), 1);
+        assert!((s.request(p1).unwrap().accounting.service.tokens.unwrap().log_normalized_share(r1) - pre1.log_normalized_share(r1)).abs() < 1e-12);
+        assert!((s.request(p2).unwrap().accounting.service.tokens.unwrap().log_normalized_share(r2) - pre2.log_normalized_share(r2)).abs() < 1e-12);
+
+        // Complete Frame 1, then submit and complete Frame 2.
+        s.advance_to(s.now_ns + dt1_ns).unwrap();
+        complete_timed(&mut s, &plan1, f1, 0, true, gpu_time(dt1_ns));
+
+        let plan2 = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let dt2_ns = plan2.estimated_duration_ns();
+        let dt2_ms = dt2_ns as f64 / 1e6;
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&plan2, f2).unwrap();
+        assert_eq!(
+            s.submissions[&f2].prefill_share_swap,
+            Some((p1, p2)),
+            "second chunk commit must record a second swap rather than skipping"
+        );
+
+        let mut ctrl1 = pre1;
+        let mut ctrl2 = pre2;
+        ServicePrice::swap_normalized_share(&mut ctrl1, r1, &mut ctrl2, r2);
+        ctrl1.observe(dt1_ms, plan1.lanes[0].tokens as f64, r1, s.policy.adaptation_ms);
+        ctrl2.observe(dt1_ms, 0.0, r2, s.policy.adaptation_ms);
+        ServicePrice::swap_normalized_share(&mut ctrl1, r1, &mut ctrl2, r2);
+        ctrl1.observe(dt2_ms, plan2.lanes[0].tokens as f64, r1, s.policy.adaptation_ms);
+        ctrl2.observe(dt2_ms, 0.0, r2, s.policy.adaptation_ms);
+
+        s.advance_to(s.now_ns + dt2_ns).unwrap();
+        complete_timed(&mut s, &plan2, f2, 0, true, gpu_time(dt2_ns));
+
+        let done1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let done2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        assert!((done1.log_normalized_share(r1) - ctrl1.log_normalized_share(r1)).abs() < 1e-12);
+        assert!((done2.log_normalized_share(r2) - ctrl2.log_normalized_share(r2)).abs() < 1e-12);
+    }
+
+    // 4. GraphKind::Mixed prefill step selected by plan() records and applies the share swap at validated completion.
+    {
+        let mut s = mixed_engine(16, false, &[(2, 1, 4096, 70 * MS)]);
+        s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 20 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 1024, 35 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 2048, 60 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 100 * MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+        let dec = add(&mut s, 1, 64, 512);
+        ready(&mut s, &[dec]);
+        let p1 = add(&mut s, 2, 16384, 64);
+        let p2 = add(&mut s, 3, 20480, 64);
+        initialize(&mut s, p1);
+        initialize(&mut s, p2);
+        // Drain p1 once so p2 holds strictly higher share.
+        let c1 = s.phase_plan(GraphKind::Prefill, Some(p1));
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&c1, f1).unwrap();
+        s.advance_to(s.now_ns + c1.estimated_duration_ns()).unwrap();
+        complete_timed(&mut s, &c1, f1, 0, true, gpu_time(c1.estimated_duration_ns()));
+
+        let r1 = s.service_rates(s.request(p1).unwrap()).0.unwrap();
+        let r2 = s.service_rates(s.request(p2).unwrap()).0.unwrap();
+        let pre1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let pre2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        assert!(pre2.log_normalized_share(r2) > pre1.log_normalized_share(r1));
+
+        // Real planner selects GraphKind::Mixed with p1 in the prefill row and dec in the decode row.
+        let mixed_plan = s.plan().unwrap();
+        assert_eq!(mixed_plan.kind, GraphKind::Mixed);
+        let prefill_row = mixed_plan.mixed.as_ref().and_then(|m| m.prefill_row).expect("mixed plan has prefill row");
+        assert_eq!(mixed_plan.lanes[prefill_row].request, p1);
+        let dt_ns = mixed_plan.estimated_duration_ns();
+        let dt_ms = dt_ns as f64 / 1e6;
+        let fm = Fence(s.submitted.0 + 1);
+        s.commit(&mixed_plan, fm).unwrap();
+        assert_eq!(s.submissions[&fm].prefill_share_swap, Some((p1, p2)));
+
+        let mut ctrl1 = pre1;
+        let mut ctrl2 = pre2;
+        ServicePrice::swap_normalized_share(&mut ctrl1, r1, &mut ctrl2, r2);
+        ctrl1.observe(dt_ms, mixed_plan.lanes[prefill_row].tokens as f64, r1, s.policy.adaptation_ms);
+        ctrl2.observe(dt_ms, 0.0, r2, s.policy.adaptation_ms);
+
+        s.advance_to(s.now_ns + dt_ns).unwrap();
+        complete_timed(&mut s, &mixed_plan, fm, 0, true, gpu_time(dt_ns));
+        let done1 = s.request(p1).unwrap().accounting.service.tokens.unwrap();
+        let done2 = s.request(p2).unwrap().accounting.service.tokens.unwrap();
+        assert!((done1.log_normalized_share(r1) - ctrl1.log_normalized_share(r1)).abs() < 1e-12);
+        assert!((done2.log_normalized_share(r2) - ctrl2.log_normalized_share(r2)).abs() < 1e-12);
     }
 }

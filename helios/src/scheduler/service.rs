@@ -399,47 +399,86 @@ impl RequestScheduler {
         )
     }
 
-    pub(super) fn projected_service(&self, request: &LiveRequest) -> ServiceAccounting {
-        let mut service = request.accounting.service;
+    pub(super) fn projected_services(&self) -> [ServiceAccounting; REQUEST_LANES] {
+        let mut services = std::array::from_fn(|slot| {
+            self.slots
+                .get(slot)
+                .and_then(|s| s.request.as_ref())
+                .map_or_else(ServiceAccounting::default, |r| r.accounting.service)
+        });
         for submission in self.submissions.values() {
-            let Some(participant) = submission.participants[request.handle.slot as usize]
-                .filter(|p| p.handle == request.handle)
-            else {
-                continue;
-            };
             let dt = submission.estimated_duration_ns as f64 / 1e6;
             if dt <= 0.0 {
                 continue;
             }
-            let lane = submission
-                .lanes
-                .iter()
-                .enumerate()
-                .find(|(_, l)| l.request == request.handle);
-            let (tokens, delivery) = match lane {
-                Some((row, l)) if submission.lane_kind(row).is_prefill() => (l.tokens as f64, 0.0),
-                Some((row, _))
-                    if matches!(
-                        submission.lane_kind(row),
-                        GraphKind::Decode | GraphKind::Speculative
-                    ) =>
-                {
-                    (submission.expected_tokens[request.handle.slot as usize], dt)
-                }
-                _ => (0.0, 0.0),
-            };
-            if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate) {
-                price.observe(dt, tokens, rate, self.policy.adaptation_ms);
-            }
-            if let (Some(price), Some(_)) = (&mut service.deliveries, participant.delivery_rate)
+            if self.policy.decode_age_price > 0.0
+                && let Some((rec_h, don_h)) = submission.prefill_share_swap
+                && rec_h != don_h
+                && let (Some(rec_part), Some(don_part)) = (
+                    submission.participants[rec_h.slot as usize].filter(|p| p.handle == rec_h),
+                    submission.participants[don_h.slot as usize].filter(|p| p.handle == don_h),
+                )
+                && let (Some(rec_rate), Some(don_rate)) = (rec_part.token_rate, don_part.token_rate)
+                && self.slots.get(rec_h.slot as usize).and_then(|s| s.request.as_ref()).is_some_and(|r| r.handle == rec_h)
+                && self.slots.get(don_h.slot as usize).and_then(|s| s.request.as_ref()).is_some_and(|r| r.handle == don_h)
+                && let (Some(mut rp), Some(mut dp)) = (
+                    services[rec_h.slot as usize].tokens,
+                    services[don_h.slot as usize].tokens,
+                )
             {
-                price.observe(dt, delivery, 1.0, self.policy.adaptation_ms);
+                ServicePrice::swap_normalized_share(&mut rp, rec_rate, &mut dp, don_rate);
+                services[rec_h.slot as usize].tokens = Some(rp);
+                services[don_h.slot as usize].tokens = Some(dp);
+            }
+            for participant in submission.participants.iter().flatten() {
+                let slot = participant.handle.slot as usize;
+                if !self.slots
+                    .get(slot)
+                    .and_then(|s| s.request.as_ref())
+                    .is_some_and(|r| r.handle == participant.handle)
+                {
+                    continue;
+                }
+                let lane = submission
+                    .lanes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, l)| l.request == participant.handle);
+                let (tokens, delivery) = match lane {
+                    Some((row, l)) => match submission.lane_kind(row) {
+                        GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                            (l.tokens as f64, 0.0)
+                        }
+                        GraphKind::Decode | GraphKind::Speculative => {
+                            (submission.expected_tokens[slot], dt)
+                        }
+                        _ => (0.0, 0.0),
+                    },
+                    None => (0.0, 0.0),
+                };
+                if let (Some(price), Some(rate)) = (&mut services[slot].tokens, participant.token_rate) {
+                    price.observe(dt, tokens, rate, self.policy.adaptation_ms);
+                }
+                if let (Some(price), Some(_)) = (&mut services[slot].deliveries, participant.delivery_rate) {
+                    price.observe(dt, delivery, 1.0, self.policy.adaptation_ms);
+                }
             }
         }
-        service
+        services
     }
 
-    pub(super) fn service_participants(&mut self) -> [Option<ServiceParticipant>; REQUEST_LANES] {
+    #[cfg(test)]
+    pub(super) fn projected_service(&self, request: &LiveRequest) -> ServiceAccounting {
+        self.projected_services()[request.handle.slot as usize]
+    }
+
+    pub(super) fn service_participants(
+        &mut self,
+        step: &ScheduledStep,
+    ) -> (
+        [Option<ServiceParticipant>; REQUEST_LANES],
+        Option<(RequestHandle, RequestHandle)>,
+    ) {
         let mut participants = [None; REQUEST_LANES];
         let mut count = 0;
         for (slot, entry) in self.slots.iter().enumerate() {
@@ -492,13 +531,50 @@ impl RequestScheduler {
                     .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
             }
         }
-        participants
+        let has_decoders = references.iter().enumerate().any(|(slot, r)| {
+            r.is_some()
+                && self.slots
+                    .get(slot)
+                    .and_then(|s| s.request.as_ref())
+                    .is_some_and(|req| !policy::terminal_cleanup(req))
+        });
+        let mut prefill_share_swap = None;
+        if has_decoders
+            && self.policy.decode_age_price > 0.0
+            && step
+                .lanes
+                .iter()
+                .enumerate()
+                .any(|(i, _)| step.lane_kind(i).is_prefill())
+        {
+            let token_rates = participants.map(|p| p.and_then(|p| p.token_rate));
+            let projected = self.projected_services();
+            let token_prices = std::array::from_fn(|slot| projected[slot].tokens);
+            let donors = self.heavy_prefill_donors(&token_rates, &token_prices, true);
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if !step.lane_kind(row).is_prefill() {
+                    continue;
+                }
+                let rec = lane.request.slot as usize;
+                if let Some(don) = donors[rec]
+                    && don != rec
+                    && let Some(don_part) = participants[don]
+                    && token_rates[rec].is_some()
+                    && don_part.token_rate.is_some()
+                {
+                    prefill_share_swap = Some((lane.request, don_part.handle));
+                    break;
+                }
+            }
+        }
+        (participants, prefill_share_swap)
     }
 
     pub(super) fn observe_service(
         &mut self,
         fence: Fence,
         participants: &[Option<ServiceParticipant>; REQUEST_LANES],
+        prefill_share_swap: Option<(RequestHandle, RequestHandle)>,
         useful_tokens: &[u64; REQUEST_LANES],
         timing: ExecutionTiming,
     ) {
@@ -508,6 +584,32 @@ impl RequestScheduler {
         let Some(ns) = cost::observed_duration_ns(timing) else {
             return;
         };
+        if self.policy.decode_age_price > 0.0
+            && let Some((rec_h, don_h)) = prefill_share_swap
+            && rec_h != don_h
+            && useful_tokens[rec_h.slot as usize] > 0
+            && let (Some(rec_part), Some(don_part)) = (
+                participants[rec_h.slot as usize].filter(|p| p.handle == rec_h),
+                participants[don_h.slot as usize].filter(|p| p.handle == don_h),
+            )
+            && let (Some(rec_rate), Some(don_rate)) = (rec_part.token_rate, don_part.token_rate)
+            && let (Some(mut rp), Some(mut dp)) = (
+                self.slots
+                    .get(rec_h.slot as usize)
+                    .and_then(|s| s.request.as_ref())
+                    .filter(|r| r.handle == rec_h && r.error_code.is_none())
+                    .and_then(|r| r.accounting.service.tokens),
+                self.slots
+                    .get(don_h.slot as usize)
+                    .and_then(|s| s.request.as_ref())
+                    .filter(|r| r.handle == don_h)
+                    .and_then(|r| r.accounting.service.tokens),
+            )
+        {
+            ServicePrice::swap_normalized_share(&mut rp, rec_rate, &mut dp, don_rate);
+            self.slots[rec_h.slot as usize].request.as_mut().unwrap().accounting.service.tokens = Some(rp);
+            self.slots[don_h.slot as usize].request.as_mut().unwrap().accounting.service.tokens = Some(dp);
+        }
         let duration_ms = ns as f64 / 1e6;
         let adaptation_ms = self.policy.adaptation_ms;
         for participant in participants.iter().flatten() {
