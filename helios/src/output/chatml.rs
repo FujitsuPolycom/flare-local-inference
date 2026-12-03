@@ -1470,7 +1470,7 @@ mod tests {
                             .apply(parser.finish(Termination::Eos).unwrap())
                             .unwrap();
                     }
-                    output.finish().unwrap();
+                    output.finish(crate::output::Termination::Eos).unwrap();
                     let message = output.message();
                     let calls = message["tool_calls"].as_array().unwrap();
                     assert_eq!(calls.len(), expected_calls.len(), "split {split} compact {compact}");
@@ -1497,7 +1497,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(crate::output::Termination::Eos).unwrap();
         let args: Value = serde_json::from_str(
             output.message()["tool_calls"][0]["function"]["arguments"]
                 .as_str()
@@ -1536,7 +1536,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(crate::output::Termination::Eos).unwrap();
         assert_eq!(
             output.message()["tool_calls"][0]["function"]["arguments"],
             r#"{"city":"a</tool_call>b"}"#
@@ -1567,7 +1567,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(crate::output::Termination::Eos).unwrap();
         let args: Value = serde_json::from_str(
             output.message()["tool_calls"][0]["function"]["arguments"]
                 .as_str()

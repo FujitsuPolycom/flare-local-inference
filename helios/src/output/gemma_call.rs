@@ -390,7 +390,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(crate::output::Termination::Eos).unwrap();
             let calls = output.message()["tool_calls"].as_array().unwrap().clone();
             assert_eq!(calls.len(), 1, "split {split}");
             let args: Value =
@@ -417,7 +417,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(crate::output::Termination::Eos).unwrap();
         let args: Value = serde_json::from_str(
             output.message()["tool_calls"][0]["function"]["arguments"]
                 .as_str()
@@ -456,7 +456,7 @@ mod tests {
         output
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
-        output.finish().unwrap();
+        output.finish(crate::output::Termination::Eos).unwrap();
         let args: Value = serde_json::from_str(
             output.message()["tool_calls"][0]["function"]["arguments"]
                 .as_str()

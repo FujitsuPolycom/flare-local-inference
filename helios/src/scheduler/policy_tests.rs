@@ -9685,6 +9685,7 @@ fn mixed_terminal_checkpoint_grammar_and_completion_input_steps_force_feedback()
             conditioning: vec![],
             max_new_tokens: 128,
             grammar_constrained: false,
+            preserve_message_anchor: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -9712,6 +9713,7 @@ fn mixed_terminal_checkpoint_grammar_and_completion_input_steps_force_feedback()
             conditioning: vec![],
             max_new_tokens: 128,
             grammar_constrained: true,
+            preserve_message_anchor: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -9738,6 +9740,7 @@ fn mixed_terminal_checkpoint_grammar_and_completion_input_steps_force_feedback()
             conditioning: vec![],
             max_new_tokens: 128,
             grammar_constrained: true,
+            preserve_message_anchor: false,
             prompt_logprobs: false,
             growable_output: false,
         })

@@ -4145,6 +4145,8 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
     syntax.reasoning = None;
     syntax.tools = Some(ToolParser {
         kind: ToolParserKind::Dsml,
+        open: String::new(),
+        close: String::new(),
         wrapping_newlines: 0,
         tag_separator: String::new(),
     });

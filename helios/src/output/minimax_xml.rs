@@ -472,7 +472,7 @@ mod tests {
             output
                 .apply(parser.finish(Termination::Eos).unwrap())
                 .unwrap();
-            output.finish().unwrap();
+            output.finish(crate::output::Termination::Eos).unwrap();
             let args: Value = serde_json::from_str(
                 output.message()["tool_calls"][0]["function"]["arguments"]
                     .as_str()
