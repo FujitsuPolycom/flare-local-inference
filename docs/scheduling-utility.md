@@ -168,9 +168,11 @@ as `log(p/f)`. For physical service rate `y`, its equivalent update is
 dp/dt = (f - p*y)/(m*tau).
 ```
 
-The normalizer controls adaptation speed but cannot change `p` without an
-observed service interval. Python stores the normalized fraction and rebases it
-when `m` changes, preserving the same physical price.
+The normalizer controls adaptation speed, and rebasing `m` preserves `p`
+without an observed service interval. The only non-interval redistribution of
+individual token prices is the validated-completion entitlement share exchange
+among competing multi-chunk prefills specified below, which conserves aggregate
+normalized entitlement across the participating prefill requests.
 
 An unserved interval increases price linearly. Received service turns over its
 history. Unlike an exponential rate estimator, this rule does not exponentially
@@ -281,8 +283,10 @@ without underutilizing hardware to protect unarrived requests. Duration
 trade-offs arise strictly in proportion to active decoders excluded by the
 candidate: a prefill shrinks its chunk size when decoders wait, and an
 oversubscribed decode batch (`K > b`) trades round duration against the waiting
-cost of its excluded peers. No duration filter, preferred chunk size, or
-request-count branch is involved.
+cost of its excluded peers, without a duration filter or preferred chunk size.
+When active decoders exist and multiple multi-chunk prefills compete under
+positive decode-age pricing, the entitlement share exchange specified below
+pairs those prefills against existing prefill shares.
 
 ### First-output waiting age against active decoders
 
@@ -326,6 +330,55 @@ not cohort membership. Its best cohort therefore contains the largest additive
 lane values. Rust uses a bounded array to select these lanes; it does not
 enumerate joint speculative outcomes or every subset.
 
+## Multi-chunk prefill share exchange
+
+When active non-terminal decoders exist (excluding retiring `Snapshot`
+requests), `token_fairness > 0`, and `decode_age_price > 0` (`age_price > 0`
+and `rate_history == "service"` in the simulator), competing multi-chunk
+prefills exchange normalized prefill entitlement to avoid lockstep progress.
+Eligible requests are non-terminal, non-`prompt_logprobs` prefills (including
+deferred intermediate chunks on `TerminalPrefill` cores) whose remaining prompt
+tokens exceed the maximum single-step pure-prefill capacity
+(`remaining > prefill_chunk_size`, excluding single-chunk prefills). When at
+least two eligible requests have measured token rates and a highest-throughput
+measured pure-prefill chunk `(c_max, t_max)`, the scheduler estimates each
+request's remaining prefill time `rem_ms = (remaining / c_max) * t_max` and
+aged urgency:
+
+```text
+urgency_i = weight_i * (1 + wait_ms_i / (1.5 * t_max)) / rem_ms_i
+```
+
+with `weight_i = 1` in Helios. It sorts eligible requests by descending
+urgency (breaking ties by ascending `rem_ms`, arrival time, and request slot or
+name) and pairs them one-to-one with eligible requests sorted by descending
+normalized prefill entitlement (`ln(p_i * m_i / f)` in Helios; total normalized
+price `ln(q_i)` in the weighted simulator, where `q_i = f_i * exp(-log_fraction)`).
+
+Planning prices each paired recipient at its donor's normalized entitlement
+rebased to the recipient's feasible token rate. Submission does not mutate
+stored service prices: a committed pure-prefill or mixed step with a non-self
+pair records `(recipient, donor)` on the submission, and depth-2 planning
+projects any pending swap before projecting queued frame observations. At
+validated completion, only after confirming a positive measured duration,
+non-error status, positive committed tokens on the recipient, and matching live
+handles, the scheduler exchanges the recipient's and donor's normalized
+entitlements immediately before applying that frame's service-price updates.
+Exchanging `q_rec` and `q_don` conserves aggregate normalized prefill
+entitlement `sum_i q_i` relative to active decoders even under unequal request
+weights. Under `--scheduler-policy throughput` (`decode_age_price == 0`),
+multi-chunk share exchange is inactive.
+
+Linear arrival-time aging prevents permanent livelock against a fixed queue
+(`wait_ms > (rem_old / rem_new - 1) * 1.5 * t_max` overtakes a fresh arrival),
+and Helios preserves arrival time across preemption and readmission. However,
+as wait time grows large, the common `wait_ms / (1.5 * t_max)` factor cancels
+across waiting requests and urgency asymptotically approaches
+shortest-remaining-processing-time (`1 / rem_ms`): a fresh shorter multi-chunk
+prompt overtakes an older prompt that has waited `W` after
+`(rem_new / rem_old) * W`, so this rule does not guarantee strict
+non-preemption or a hard wait bound.
+
 ## Terminal retirement
 
 Native terminal retirement uses an intrinsic value `v` and linear age-cost
@@ -367,8 +420,13 @@ interval and the host wall interval from dispatch through observed completion,
 which includes input staging and completion delivery. Graph cost estimates use
 the GPU interval alone, less measured embedding-readiness delay. Two queued
 decode frames each credit their own completion delta. Publication delay does
-not add a service interval. A missing or zero device interval leaves prices and
-graph costs unchanged.
+not add a service interval. When a prefill submission carries a planned
+multi-chunk share swap and completes with a positive measured interval,
+non-error status, positive committed recipient tokens, and matching live
+handles, `complete` exchanges those two requests' normalized shares immediately
+before applying that frame's service-price updates. A missing or zero device
+interval leaves prices and graph costs unchanged, and an error completion
+skips the share swap.
 
 An unselected participant receives zero service over the measured interval.
 Requests admitted after dispatch and requests waiting for an external restore

@@ -870,16 +870,21 @@ credit scaled by the incumbent decode round work-time `b_served * T_dec` (see
 volume and one delivery. The delivery reference accounts for feasible batching;
 changing a rate normalizer preserves marginal service prices across phases.
 Helios adds a value and an age price for terminal retirement, which the
-simulator does not model.
+simulator does not model. When active decoders and multiple multi-chunk
+prefills compete under positive decode-age pricing, arrival-wait aging orders
+which multi-chunk prefill holds the highest existing normalized prefill share
+without adding an independent first-token age penalty or changing aggregate
+prefill entitlement (see
+[scheduling-utility.md](scheduling-utility.md#multi-chunk-prefill-share-exchange)).
 
 The runtime uses no EOS-length prior. Exact conditional completion schedules
 are an offline reference. Native prerequisite selection uses bounded
 lookahead to include a following shared inference graph, with individual
 continuation values for longer chains. The stationary allocation results do not
 prove that approximation optimal. The runtime queues at most two frames. When
-it selects the second, it projects the queued frame's expected service into
-copies of the service prices; observed service history changes only at
-validated completion. It pauses dispatch at feedback dependencies.
+it selects the second, it projects the queued frame's planned share exchange
+and expected service into copies of the service prices; observed service
+history changes only at validated completion. It pauses dispatch at feedback dependencies.
 
 Unknown duration cannot be divided into reward as a numerical zero. The native
 contract uses zero to mean indeterminate, requiring an explicit exploration

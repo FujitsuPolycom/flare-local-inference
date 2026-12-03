@@ -472,14 +472,17 @@ runnable request carries a token-service price, and a request that can deliver
 output also carries a delivery-service price. A price grows with elapsed
 execution time while the request is unserved and decays as it receives service,
 normalized by its individually feasible service rate. `commit` records the
-participating requests with rate normalizers from measured graph costs;
-unmeasured graphs contribute none. `complete` updates each
-participant's prices from the frame's measured interval and the tokens that
-request committed, so a participant the frame did not serve observes zero
-service. A delivery is credited when `published_output` reports visible output
-for that completion, once per completion regardless of token count. Selection
-projects the expected service of queued submissions into copies of the prices
-without changing observed history. A missing token price initializes from the
+participating requests with rate normalizers from measured graph costs
+(unmeasured graphs contribute none) and any planned multi-chunk prefill
+share-swap pair, without mutating stored prices. `complete` applies any
+planned normalized-share exchange whose measured interval and committed
+recipient tokens are positive, then updates each participant's prices from the
+frame's measured interval and committed tokens, so a participant the frame did
+not serve observes zero service. A delivery is credited when
+`published_output` reports visible output for that completion, once per
+completion regardless of token count. Selection projects queued share swaps and
+expected service into copies of the prices without changing observed history.
+A missing token price initializes from the
 request's feasible token rate divided by the participant count; a missing
 delivery price initializes from its reference delivery interval. See
 [service accounting and publication](../docs/scheduling-runtime-design.md#service-accounting-and-publication).
