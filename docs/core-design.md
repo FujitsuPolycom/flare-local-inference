@@ -1436,16 +1436,22 @@ to earlier tokens cannot reuse a checkpoint for different tokens.
 The scheduler chooses the last eligible complete-message boundary as the request's
 candidate conversation anchor, or the prompt end if no message boundary is
 eligible. When snapshot storage has zero capacity, the scheduler emits no
-checkpoint cuts. An interior message boundary before the prompt end is retained as
-the conversation anchor only when splitting prefill there adds predicted prefill
-work within the request's extra-work allowance (`scheduler_checkpoint_extra_work_fraction`
-times estimated uncached prefill work, reducing to exact zero split cost when the
-fraction is zero); otherwise the zero-split prompt end serves as the anchor. When
-an interior anchor is retained, its predicted split overhead is charged against
-that same extra-work allowance while its single anchor snapshot copy remains
-uncharged. Earlier complete-message boundaries before that candidate anchor
-compete in reverse message order; a distinct prompt end follows them. There is no
-capture-count limit or allocation of a fixed snapshot share to each request.
+checkpoint cuts. When `scheduler_checkpoint_extra_work_fraction > 0` and the
+generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`), an interior message
+boundary before the prompt end is retained as the conversation anchor without
+charging its split so stripped reasoning tags do not invalidate multi-turn
+prefix reuse. Otherwise an interior message boundary is retained only when
+splitting prefill there adds predicted prefill work within the request's
+extra-work allowance (`scheduler_checkpoint_extra_work_fraction` times
+estimated uncached prefill work, reducing to exact zero split cost when the
+fraction is zero), with the zero-split prompt end serving as the anchor when it
+does not; when such a budgeted interior anchor is retained, its predicted split
+overhead is charged against that same extra-work allowance while its single
+anchor snapshot copy remains uncharged. Earlier complete-message boundaries
+before that candidate anchor compete in reverse message order; a distinct
+prompt end follows them. There is no capture-count limit or allocation of a
+fixed snapshot share to each request.
 
 Extra captures share this request-local work allowance, with a default fraction of
 0.05. An extra endpoint charges the additional predicted prefill time caused by

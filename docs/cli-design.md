@@ -696,18 +696,25 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. An interior message endpoint before the prompt end serves as the conversation
-anchor only when splitting prefill there adds predicted prefill work within the
-request's extra-work allowance (reducing to zero added prefill work when the
-fraction is zero), and otherwise the zero-split prompt end acts as the anchor.
+`[server] scheduler_checkpoint_extra_work_fraction`. Under a nonzero fraction,
+an interior message endpoint before the prompt end is retained without charging
+its split when the generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`). Otherwise an interior
+message endpoint serves as the conversation anchor only when splitting prefill
+there adds predicted prefill work within the request's extra-work allowance
+(reducing to zero added prefill work when the fraction is zero), and the
+zero-split prompt end acts as the anchor when it does not.
 When timing estimates are unavailable, a nonzero fraction keeps the last eligible
 message endpoint as a best-effort anchor while zero falls back to the prompt end.
-Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
-split, earlier messages, and a distinct prompt end share the fraction of estimated
-uncached prefill work; a distinct terminal endpoint earns its allowance from
-completed productive decode. Extra work includes snapshot copies and additional prefill caused by
-splitting chunks. Snapshot storage remains globally shared and reclaimable for
-mandatory execution. This option requires no core re-export.
+Zero snapshot capacity disables all checkpoint cuts. Any budgeted interior
+anchor split, earlier messages, and a distinct prompt end share the fraction of
+estimated uncached prefill work; a distinct terminal endpoint earns its
+allowance from completed productive decode. Budgeted extra work
+(`flare_checkpoint_extra_work_nanoseconds_total`) counts snapshot copies and
+additional prefill caused by splitting chunks, excluding uncharged anchor copies
+and preserved open-reasoning anchor splits. Snapshot storage remains globally
+shared and reclaimable for mandatory execution. This option requires no core
+re-export.
 
 `flare run CORE` loads an exported file and reads host defaults from
 `~/.config/flare/config.toml` using its Rust configuration reader. `--config PATH`

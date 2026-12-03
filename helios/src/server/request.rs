@@ -405,13 +405,16 @@ pub(super) fn prepare_validated_inference(
     if ignore_eos && grammar.is_some() {
         return Err("structured output cannot ignore end-of-sequence tokens".into());
     }
+    let opens_reasoning = output
+        .as_ref()
+        .is_some_and(|out| out.content.start == crate::output::tagged::OutputStart::Reasoning);
     let grammar_reasoning = grammar
         .is_some()
         .then(|| {
             output
                 .as_ref()
                 .filter(|out| {
-                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                    opens_reasoning
                         || envelope.as_ref().is_some_and(|env| {
                             env.recipient.is_some()
                                 && matches!(
@@ -446,6 +449,7 @@ pub(super) fn prepare_validated_inference(
                 .as_ref()
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
+            preserve_message_anchor: opens_reasoning,
         },
         output,
         rendered_prompt: rendered.text,

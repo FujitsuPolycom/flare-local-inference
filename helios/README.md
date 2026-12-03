@@ -370,11 +370,15 @@ capacity. Among candidates of one graph kind and cohort that perform the same
 logical work, selection first discards any shape whose capacities are all at
 least as large as another candidate's and larger in at least one. An unmeasured
 prefill graph is not explored when a smaller loaded capacity consumes the same
-tokens. Checkpoint selection uses the last eligible message boundary as the
-conversation anchor only when its predicted prefill split fits the request-local
-`scheduler_checkpoint_extra_work_fraction` allowance (defaulting to 0.05),
-otherwise falling back to the prompt end. A retained interior anchor charges its
-split against that allowance (leaving its snapshot copy uncharged), and earlier
+tokens. Checkpoint selection retains the last eligible interior message
+boundary as the conversation anchor without charging its split when
+`scheduler_checkpoint_extra_work_fraction > 0` (defaulting to 0.05) and the
+generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`), so stripped reasoning tags
+do not invalidate multi-turn prefix reuse. Otherwise an interior message
+boundary is kept only when its predicted prefill split fits that request-local
+allowance (charging the split while leaving the anchor snapshot copy
+uncharged), falling back to the prompt end when it does not, and earlier
 messages plus a distinct prompt end compete for the remaining headroom.
 Productive completed decode earns the same fraction of measured time for a
 distinct terminal capture. There is no capture-count cap or per-request share of
