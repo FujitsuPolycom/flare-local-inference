@@ -1450,7 +1450,9 @@ does not; when such a budgeted interior anchor is retained, its predicted split
 overhead is charged against that same extra-work allowance while its single
 anchor snapshot copy remains uncharged. Earlier complete-message boundaries
 before that candidate anchor compete in reverse message order; a distinct
-prompt end follows them. There is no capture-count limit or allocation of a
+prompt end follows them except when an interior anchor is preserved for an
+open-reasoning prompt (where the unstripped prompt end is omitted from
+checkpoint selection and zero-decode terminal capture). There is no capture-count limit or allocation of a
 fixed snapshot share to each request.
 
 Extra captures share this request-local work allowance, with a default fraction of
