@@ -463,7 +463,8 @@ class PreparedSampling:
     """Captured FlashInfer sampling with explicit request-owned Philox state.
 
     Penalties and grammar precede temperature and FlashInfer top-k, softmax,
-    and top-p. Both cutoff filters retain boundary ties. Min-p keeps equality
+    and top-p (on <=16-SM GPUs, multi-CTA top-k runs in probability space
+    after softmax). Both cutoff filters retain boundary ties. Min-p keeps equality
     against the largest remaining probability, then renormalizes. Temperature
     must be positive.
 
