@@ -414,11 +414,18 @@ impl RequestScheduler {
             let lane = submission
                 .lanes
                 .iter()
-                .find(|l| l.request == request.handle);
-            let (tokens, delivery) = match (submission.kind, lane) {
-                (GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill, Some(l)) => (l.tokens as f64, 0.0),
-                (GraphKind::Decode | GraphKind::Speculative, Some(_)) =>
-                    (submission.expected_tokens[request.handle.slot as usize], dt),
+                .enumerate()
+                .find(|(_, l)| l.request == request.handle);
+            let (tokens, delivery) = match lane {
+                Some((row, l)) if submission.lane_kind(row).is_prefill() => (l.tokens as f64, 0.0),
+                Some((row, _))
+                    if matches!(
+                        submission.lane_kind(row),
+                        GraphKind::Decode | GraphKind::Speculative
+                    ) =>
+                {
+                    (submission.expected_tokens[request.handle.slot as usize], dt)
+                }
                 _ => (0.0, 0.0),
             };
             if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate) {

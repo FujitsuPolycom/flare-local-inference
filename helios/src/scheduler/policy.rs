@@ -802,8 +802,13 @@ impl RequestScheduler {
                 values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                 values[slot].age_price = self.policy.decode_age_price;
                 let last_delivery = self.submissions.values().filter(|submission|
-                    matches!(submission.kind, GraphKind::Decode | GraphKind::Speculative)
-                    && submission.lanes.iter().any(|lane| lane.request == r.handle))
+                    submission.lanes.iter().enumerate().any(|(row, lane)| {
+                        lane.request == r.handle
+                            && matches!(
+                                submission.lane_kind(row),
+                                GraphKind::Decode | GraphKind::Speculative
+                            )
+                    }))
                     .map(|submission| submission.expected_finish_ns).max()
                     .unwrap_or_else(|| r.accounting.last_output_ns.unwrap_or(r.accounting.last_progress_ns));
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns)
@@ -1681,7 +1686,7 @@ impl RequestScheduler {
                     work: 0,
                     duration_ns,
                     rate: ValueRate::new(duration_ns, expected, age_price),
-                    feedback: true,
+                    feedback: !GraphKind::Mixed.pipelines(),
                 });
             }
         }

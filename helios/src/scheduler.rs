@@ -1216,11 +1216,42 @@ impl RequestScheduler {
         })
     }
 
+    fn mixed_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
+        if plan
+            .checkpoint_plans
+            .iter()
+            .any(checkpoints::CapturePlan::requires_feedback)
+        {
+            return true;
+        }
+        let Some(mixed) = &plan.mixed else {
+            return true;
+        };
+        if let Some(row) = mixed.prefill_row {
+            let Some(lane) = plan.lanes.get(row) else {
+                return true;
+            };
+            let Ok(request) = self.request(lane.request) else {
+                return true;
+            };
+            let end = lane.start_position.saturating_add(lane.tokens as u64);
+            if request.prompt_logprobs
+                || request.checkpoint_capture.is_some()
+                || end >= request.prompt_tokens as u64
+                || end >= request.prefill_limit() as u64
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn plan_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (plan.kind, plan.batch_capacity, plan.draft_tokens, plan.token_capacity,
             plan.packed_token_capacity, plan.prefill_capacity());
         let kind_requires_feedback = match plan.kind {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
+            GraphKind::Mixed => self.mixed_step_requires_feedback(plan),
             kind => !kind.pipelines(),
         };
         plan.requires_feedback
