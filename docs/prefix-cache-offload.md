@@ -678,6 +678,7 @@ directory. The disk store's startup scan reads each file's header, validates the
 version, identity, fingerprint, and name, derives row presence from the size,
 seeds the access order from the modification time, deletes temporary files,
 and deletes any node whose parent is missing together with its descendants.
+An unreadable `.ckpt` entry fails the scan before deleting temporary or invalid files.
 Leaf-first eviction never unlinks a parent before its children, so orphans
 arise only from interrupted operations or external changes.
 
@@ -1195,8 +1196,11 @@ the required input. Concurrent lookups share disk work, and bounded source
 locks prevent repeated decoding of a retained source during concurrent
 frontend preparation.
 
-Startup fails if scanning or cleanup cannot establish the owned files' disk
-usage. If a failed write leaves a temporary file that cannot be removed, its
+Startup fails before removing temporary, corrupt, or over-budget `.input` files
+if scanning cannot establish the owned files' disk usage, and also fails if
+removing any of those files fails. Otherwise, `.input` recovery admits valid
+files in lexicographic path order up to the record count and disk budget
+limits. If a failed write leaves a temporary file that cannot be removed, its
 reservation remains charged and input disk writes stop until restart.
 
 Both record kinds share disk reservations. Pressure can reclaim either
