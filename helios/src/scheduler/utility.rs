@@ -24,6 +24,22 @@ impl ServicePrice {
         coefficient.ln() + self.log_inverse_rate
     }
 
+    /// Dimensionless log inverse share `ln(p * m / f)`, invariant to physical rate `m`.
+    pub fn log_normalized_share(&self, rate: f64) -> f64 {
+        debug_assert!(rate.is_finite() && rate > 0.0);
+        self.log_inverse_rate + rate.ln()
+    }
+
+    /// Conserves total prefill entitlement by exchanging dimensionless GPU-time
+    /// shares between two requests while preserving each request's physical rate.
+    pub fn swap_normalized_share(a: &mut Self, rate_a: f64, b: &mut Self, rate_b: f64) {
+        debug_assert!(rate_a.is_finite() && rate_a > 0.0 && rate_b.is_finite() && rate_b > 0.0);
+        let share_a = a.log_normalized_share(rate_a);
+        let share_b = b.log_normalized_share(rate_b);
+        a.log_inverse_rate = share_b - rate_a.ln();
+        b.log_inverse_rate = share_a - rate_b.ln();
+    }
+
     /// Rescales a stored physical price when a request's feasible rate changes
     /// across prefill chunks, preserving its normalized GPU-time share `p * m`.
     pub fn rebase(&mut self, previous_rate: f64, current_rate: f64) {
