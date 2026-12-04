@@ -646,3 +646,34 @@ def test_gb10_prefill_storm_decode_age_pricing_avoids_one_second_stalls():
         if e["prefill_capacity"] and e["start_ms"] < first_interactive_done
     }
     assert contended_prefill_caps and max(contended_prefill_caps) <= 4096
+
+def test_coalescing_indivisible_tail_gets_full_surplus_while_chunks_stay_amortized():
+    graphs = (
+        Graph("P128", 12.0, prefill_capacity=128),
+        Graph("P512", 18.0, prefill_capacity=512),
+        Graph("P2048", 40.0, prefill_capacity=2048),
+        Graph("D1", 9.0, decode_capacity=1, width=4),
+        Graph("D2", 10.0, decode_capacity=2, width=4),
+    )
+    acc = (0.8, 0.8, 0.8)
+    config = UtilityConfig(16, 4, 100, 0.1, "service", coalescing_horizon_tokens=64.0)
+    sched = UtilityScheduler(Value(64), config)
+    dec = View("dec", remaining_prefill=0, output_budget=256, acceptance=acc)
+
+    # Initial prompt (1349 > min_prefill_cap 128) amortizes over initial_prefill.
+    p_init = View("p0", remaining_prefill=1349, output_budget=256, acceptance=acc)
+    sched.prepare([dec, p_init], graphs, 0.0)
+    base = sched._coalesce_token["p0"] * exp(sched.log_scale)
+    assert base > 0.0
+
+    # Multi-chunk intermediate position (325 > 128) keeps initial_prefill.
+    p_mid = View("p0", remaining_prefill=325, output_budget=256, acceptance=acc)
+    sched.prepare([dec, p_mid], graphs, 26.0)
+    mid = sched._coalesce_token["p0"] * exp(sched.log_scale)
+    assert abs(mid - base) < 1e-9
+
+    # Indivisible completing tail (1 <= 128) receives the full unlocked surplus.
+    p_tail = View("p0", remaining_prefill=1, output_budget=256, acceptance=acc)
+    sched.prepare([dec, p_tail], graphs, 53.0)
+    tail = sched._coalesce_token["p0"] * exp(sched.log_scale)
+    assert abs(tail / base - 1349.0) < 1e-6

@@ -379,7 +379,8 @@ do not invalidate multi-turn prefix reuse. Otherwise an interior message
 boundary is kept only when its predicted prefill split fits that request-local
 allowance (charging the split while leaving the anchor snapshot copy
 uncharged), falling back to the prompt end when it does not, and earlier
-messages plus a distinct prompt end compete for the remaining headroom.
+messages plus a distinct prompt end (omitted when an open-reasoning interior
+anchor is preserved) compete for the remaining headroom.
 Productive completed decode earns the same fraction of measured time for a
 distinct terminal capture. Both prefill and snapshot-copy estimates retain
 measured costs after expiry; unknown prefill or unmeasured snapshot costs

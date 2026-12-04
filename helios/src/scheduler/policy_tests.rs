@@ -9506,3 +9506,237 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         );
     }
 }
+
+#[test]
+fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
+    fn mk_graph(kind: GraphKind, batch: usize, tokens: usize, ms: u64) -> crate::execution::GraphDescriptor {
+        crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: if kind == GraphKind::Speculative { tokens.saturating_sub(1) } else { 0 },
+            packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
+            name: format!("{kind:?}-{batch}-{tokens}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: tokens,
+            prefill_capacity: 0,
+            estimated_duration_ns: ms * MS,
+            input_bindings: vec![],
+        }
+    }
+
+    for with_terminal in [false, true] {
+        let mut s = RequestScheduler::new(
+            [7; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 32768,
+                prefill_chunk_size: 16384,
+                pages: 2048,
+                snapshots: 256,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+            },
+        )
+        .unwrap();
+        let prefill_caps = [128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+        let prefill_ms = [12, 14, 18, 26, 40, 70, 130, 230];
+        s.prefill_graphs(&prefill_caps).unwrap();
+        if with_terminal {
+            s.terminal_prefill_graphs(&[256, 512, 1024, 2048, 4096, 8192, 16384]).unwrap();
+        }
+        s.enable_speculation(&[1, 4]).unwrap();
+        s.configure_policy(PolicyConfig::default()).unwrap();
+
+        let mut graphs = Vec::new();
+        for (&cap, &ms) in prefill_caps.iter().zip(prefill_ms.iter()) {
+            graphs.push(mk_graph(GraphKind::Prefill, 1, cap, ms));
+            if with_terminal && cap >= 256 {
+                graphs.push(mk_graph(GraphKind::TerminalPrefill, 1, cap, ms));
+            }
+        }
+        for (kind, batch, cap, ms) in [
+            (GraphKind::Init, 1, 1, 1),
+            (GraphKind::Snapshot, 1, 1, 1),
+            (GraphKind::Restore, 1, 1, 1),
+            (GraphKind::Resume, 1, 1, 9),
+            (GraphKind::Decode, 1, 1, 9),
+            (GraphKind::Speculative, 1, 1, 9),
+            (GraphKind::Speculative, 1, 4, 9),
+            (GraphKind::Decode, 2, 1, 10),
+            (GraphKind::Speculative, 2, 1, 10),
+            (GraphKind::Speculative, 2, 4, 10),
+        ] {
+            graphs.push(mk_graph(kind, batch, cap, ms));
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+
+        let dec = add(&mut s, 1, 512, 1024);
+        ready(&mut s, &[dec]);
+        for _ in 0..10 {
+            step(&mut s, 2);
+        }
+        let anchors_before = s.stats.checkpoint_anchor_captures;
+        let endpoints_before = s.stats.checkpoint_endpoint_captures;
+
+        let arrival_ns = s.now_ns;
+        let req = s
+            .admit(RequestSpec {
+                prompt: vec![42; 1349],
+                message_boundaries: vec![1348],
+                conditioning: vec![],
+                max_new_tokens: 256,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: true,
+            })
+            .unwrap();
+
+        let mut ttft_ns = None;
+        let mut saw_anchor_snapshot = false;
+        let mut dec_steps_during_anchor_tail = 0usize;
+        let mut saw_intermediate_terminal_prefill = false;
+
+        for _ in 0..40 {
+            let plan = s.plan().unwrap();
+            let r_before = s.request(req).unwrap();
+            if r_before.consumed_tokens == 1348 && ttft_ns.is_none() && plan.kind == GraphKind::Speculative {
+                dec_steps_during_anchor_tail += 1;
+            }
+            if plan.kind == GraphKind::Snapshot && plan.lanes.iter().any(|l| l.request == req && l.start_position == 1348) {
+                saw_anchor_snapshot = true;
+            }
+            let is_mid_terminal = plan.kind == GraphKind::TerminalPrefill
+                && plan.lanes.iter().any(|l| l.request == req && (l.start_position as usize + l.tokens) < 1348);
+
+            let fence = Fence(s.submitted.0 + 1);
+            s.commit(&plan, fence).unwrap();
+            s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
+            complete_timed(&mut s, &plan, fence, 2, true, gpu_time(plan.estimated_duration_ns()));
+
+            if is_mid_terminal {
+                saw_intermediate_terminal_prefill = true;
+                assert_eq!(
+                    s.request(req).unwrap().accounting.first_output_wait_ns,
+                    arrival_ns,
+                    "intermediate TerminalPrefill without checkpoint capture must preserve first_output_wait_ns"
+                );
+            }
+            if ttft_ns.is_none() && s.request(req).unwrap().generated_tokens > 0 {
+                ttft_ns = Some(s.now_ns - arrival_ns);
+                assert_eq!(
+                    s.request(req).unwrap().phase,
+                    RequestPhase::Decode,
+                    "open-reasoning prompt end must enter Decode directly without redundant Endpoint snapshot"
+                );
+            }
+            if let Some(t0) = ttft_ns {
+                if s.now_ns - arrival_ns > t0 + 25 * MS {
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_anchor_snapshot, "interior Anchor at 1348 must still be captured (term={with_terminal})");
+        if with_terminal {
+            assert!(saw_intermediate_terminal_prefill, "expected intermediate TerminalPrefill(256) chunk on l46");
+        }
+        assert_eq!(
+            dec_steps_during_anchor_tail, 0,
+            "indivisible 1-token reasoning tail must not starve behind active decoder rounds (term={with_terminal})"
+        );
+        assert_eq!(
+            s.stats.checkpoint_anchor_captures - anchors_before,
+            1,
+            "exactly one Anchor capture at raw_anchor=1348 (term={with_terminal})"
+        );
+        assert_eq!(
+            s.stats.checkpoint_endpoint_captures - endpoints_before,
+            0,
+            "zero redundant Endpoint captures at prompt_tokens=1349 (term={with_terminal})"
+        );
+        assert!(
+            ttft_ns.unwrap() <= 70 * MS,
+            "l46 simulated TTFT should stay <= 70ms (got {}ms, term={with_terminal})",
+            ttft_ns.unwrap() / MS
+        );
+    }
+}
+
+#[test]
+fn coalescing_indivisible_tail_receives_full_surplus_without_inflating_multi_chunk() {
+    let mut s = interactive_engine(4, true);
+    s.prefill_graphs(&[128, 256, 512, 1024, 2048, 4096]).unwrap();
+    s.enable_speculation(&[1, 4]).unwrap();
+    set_cost(&mut s, GraphKind::Speculative, 1, 4, 9 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 2, 4, 10 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 1 * MS);
+    for (cap, ms) in [(128, 12), (256, 14), (512, 18), (1024, 26), (2048, 40), (4096, 70)] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, ms * MS);
+    }
+    s.configure_policy(PolicyConfig::default()).unwrap();
+
+    let dec = add(&mut s, 1, 256, 1024);
+    ready(&mut s, &[dec]);
+
+    let req = s
+        .admit(RequestSpec {
+            prompt: vec![7; 1349],
+            message_boundaries: vec![1348],
+            conditioning: vec![],
+            max_new_tokens: 256,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, req);
+    let slot = req.slot as usize;
+
+    // 1. At start (remaining = 1349 > min_cap 128), amortized over initial_prefill = 1349.
+    let base_log = s.coalescing_prefill_log_bonus()[slot];
+    assert!(base_log.is_finite());
+
+    // 2. Multi-chunk intermediate position (remaining = 325 > 128) keeps initial_prefill denominator.
+    {
+        let r = s.request_mut(req).unwrap();
+        r.consumed_tokens = 1024;
+        r.scheduled_consumed = 1024;
+    }
+    let mid_log = s.coalescing_prefill_log_bonus()[slot];
+    assert!((mid_log - base_log).abs() < 1e-12);
+
+    // 3. Before interior anchor cut (remaining = 69 <= 128, but cut = Some(1348) < 1349):
+    //    not yet the completing tail, so keeps initial_prefill denominator.
+    {
+        let r = s.request_mut(req).unwrap();
+        r.consumed_tokens = 1280;
+        r.scheduled_consumed = 1280;
+    }
+    let pre_cut_log = s.coalescing_prefill_log_bonus()[slot];
+    assert!((pre_cut_log - base_log).abs() < 1e-12);
+
+    // 4. After interior anchor (remaining = 1 <= 128, no interior cut before prompt_tokens):
+    //    indivisible completing tail receives full unlocked coalescing surplus (1349x per-token).
+    {
+        let r = s.request_mut(req).unwrap();
+        r.consumed_tokens = 1348;
+        r.scheduled_consumed = 1348;
+    }
+    let tail_log = s.coalescing_prefill_log_bonus()[slot];
+    let ratio = (tail_log - base_log).exp();
+    assert!((ratio - 1349.0).abs() < 1e-6, "expected 1349x ratio, got {ratio}");
+}

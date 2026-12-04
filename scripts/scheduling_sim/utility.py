@@ -230,6 +230,10 @@ class UtilityScheduler:
                                 best_surplus_per_horizon, self.value.decode_value * multiplier
                             )
                 if best_surplus_per_horizon > 0:
+                    min_prefill_cap = min(
+                        (g.prefill_capacity for g in catalog if g.prefill_capacity > 0),
+                        default=0,
+                    )
                     for view in prefillers:
                         ph = min(self.config.coalescing_horizon_tokens, float(view.output_budget - 1))
                         horizon = sum(min(float(v.output_budget), ph) for v in decoders) / k
@@ -238,9 +242,14 @@ class UtilityScheduler:
                                 self._initial_prefill.get(view.name, view.remaining_prefill),
                                 view.remaining_prefill,
                             )
+                            denom = (
+                                view.remaining_prefill
+                                if view.remaining_prefill <= min_prefill_cap
+                                else initial_prefill
+                            )
                             raw_coalesce[view.name] = (
                                 view.weight * best_surplus_per_horizon * horizon
-                                / initial_prefill
+                                / denom
                             )
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
