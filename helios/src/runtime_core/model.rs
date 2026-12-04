@@ -820,7 +820,7 @@ impl NativeModel {
             }
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
-            model.ranks[0].reserve(&cores[0])?;
+            model.ranks[0].reserve_for(&cores)?;
             model.parallel(&cores, &files, |rank, core, _| {
                 rank.allocate(core, &phase)
             })?;

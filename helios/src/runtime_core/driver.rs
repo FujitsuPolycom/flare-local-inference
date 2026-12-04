@@ -106,6 +106,8 @@ pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
 /// `CU_MEMHOSTREGISTER_DEVICEMAP`: map registered host memory into the device address space.
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
+/// `CUDA_ERROR_INVALID_VALUE`: parameter lies outside the device or driver limit.
+pub const CUDA_ERROR_INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_NOT_READY`: asynchronous stream or event operation has not completed.
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
 /// `CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE`: primary context flags were already fixed by an active user.
