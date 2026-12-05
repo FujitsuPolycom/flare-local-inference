@@ -25,6 +25,33 @@ const REQUEST_CALIBRATION_ANCHOR_FLOOR: f64 = 0.05;
 const SURPLUS_HISTORY_CAPACITY: usize = 256;
 const SURPLUS_MIN_SAMPLES: usize = 4;
 const SURPLUS_FACTOR_MAX: f64 = 2.0;
+const UTILIZATION_PRIOR_WEIGHT: f64 = 2.0;
+const UTILIZATION_MAX_WEIGHT: f64 = 16.0;
+
+#[derive(Clone, Copy)]
+struct UtilizationEstimate {
+    mean: f64,
+    weight: f64,
+    observed_at_ns: u64,
+}
+
+impl UtilizationEstimate {
+    fn observe(&mut self, ratio: f64, now_ns: u64, ttl_ns: u64) {
+        if now_ns.saturating_sub(self.observed_at_ns) >= ttl_ns {
+            *self = Self { mean: ratio, weight: 1.0, observed_at_ns: now_ns };
+        } else {
+            self.weight = (self.weight + 1.0).min(UTILIZATION_MAX_WEIGHT);
+            self.mean += (ratio - self.mean) / self.weight;
+            self.observed_at_ns = now_ns;
+        }
+    }
+
+    fn effective(self, now_ns: u64, ttl_ns: u64, optimistic: bool) -> f64 {
+        if !optimistic { return self.mean.clamp(0.0, 1.0); }
+        if now_ns.saturating_sub(self.observed_at_ns) >= ttl_ns { return 1.0; }
+        (self.mean + (20.0f64.ln() / (2.0 * self.weight.max(1e-9))).sqrt()).clamp(0.0, 1.0)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DepthCalibration {
@@ -248,11 +275,16 @@ pub(super) struct SurplusTable {
 }
 
 impl SurplusTable {
+    #[cfg(test)]
     pub(super) fn factor(&self, lanes: usize, draft_budget: usize, alpha: f64) -> f64 {
-        if lanes < 2 || draft_budget == 0 || draft_budget >= lanes * self.depth {
+        self.factor_fractional(lanes, draft_budget as f64, alpha)
+    }
+
+    pub(super) fn factor_fractional(&self, lanes: usize, draft_budget: f64, alpha: f64) -> f64 {
+        if lanes < 2 || !draft_budget.is_finite() || draft_budget <= 0.0 || draft_budget >= (lanes * self.depth) as f64 {
             return 1.0;
         }
-        let quota = draft_budget as f64 / lanes as f64;
+        let quota = draft_budget / lanes as f64;
         let pos = (quota * self.samples as f64).clamp(0.0, (self.samples * self.depth) as f64);
         let actual = interp_prefix(&self.actual_prefix, pos);
         let forecast = interp_prefix(&self.forecast_prefix, pos);
@@ -299,13 +331,14 @@ impl Forecast {
             return entry.factor();
         }
         // Unobserved deeper prefixes inherit the deepest verified step's calibration
-        // rather than defaulting to unity, preventing upward drift when shallow shapes run.
+        // downward (preventing upward drift on overconfident drafters) without
+        // geometrically amplifying upward (> 1.0) across unobserved depths.
         for prev in (0..depth).rev() {
             if let Some(factor) = self.calibration.get(prev).and_then(|entry| entry.local_factor()) {
-                return factor;
+                return factor.min(1.0);
             }
             if let Some(entry) = global.get(prev).filter(|entry| entry.observed) {
-                return entry.factor();
+                return entry.factor().min(1.0);
             }
         }
         global.get(depth).map_or(1.0, |entry| entry.factor())
@@ -336,6 +369,7 @@ pub(super) struct Forecasts {
     population_weight: Vec<f32>,
     calibration: Vec<DepthCalibration>,
     surplus: SurplusHistory,
+    utilization: HashMap<(usize, usize, usize, usize), UtilizationEstimate>,
 }
 
 impl Forecasts {
@@ -351,6 +385,7 @@ impl Forecasts {
             population_weight,
             calibration,
             surplus: SurplusHistory::new(),
+            utilization: HashMap::new(),
         }
     }
 
@@ -416,10 +451,25 @@ impl Forecasts {
         }
         for prev in (0..depth).rev() {
             if let Some(entry) = self.calibration.get(prev).filter(|entry| entry.observed) {
-                return entry.factor();
+                return entry.factor().min(1.0);
             }
         }
         self.calibration.get(depth).map_or(1.0, |entry| entry.factor())
+    }
+
+    pub(super) fn observe_shape_utilization(&mut self, shape: (usize, usize, usize, usize),
+        ratio: f64, now_ns: u64, ttl_ns: u64) {
+        let ratio = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 1.0 };
+        if ratio >= 1.0 - 1e-9 && !self.utilization.contains_key(&shape) { return; }
+        self.utilization
+            .entry(shape)
+            .or_insert(UtilizationEstimate { mean: 1.0, weight: UTILIZATION_PRIOR_WEIGHT, observed_at_ns: now_ns })
+            .observe(ratio, now_ns, ttl_ns);
+    }
+
+    pub(super) fn shape_utilization(&self, shape: (usize, usize, usize, usize),
+        now_ns: u64, ttl_ns: u64, optimistic: bool) -> f64 {
+        self.utilization.get(&shape).map_or(1.0, |e| e.effective(now_ns, ttl_ns, optimistic))
     }
 
     #[cfg(test)]
@@ -664,6 +714,29 @@ impl RequestScheduler {
         self.costs.packed_round_shapes().filter(|shape| shape.batch == batch && shape.width == width
             && shape.drafts + 1 >= length && shape.tokens >= length)
             .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
+    }
+
+    /// Records realized offered-draft utilization for a completed GPU-allocated packed round
+    /// and reports whether spare physical draft slots were left unallocated (self-truncation).
+    pub(super) fn observe_gpu_shape_utilization(&mut self, step: &ScheduledStep,
+        records: &[CompletionRecord], now_ns: u64) -> bool {
+        let (mut active_lanes, mut ceiling_drafts, mut offered_drafts) = (0usize, 0usize, 0usize);
+        for lane in &step.lanes {
+            let record = &records[lane.request.slot as usize];
+            if record.status == 3 { return false; }
+            let Some(vector) = record.vector.as_ref() else { continue; };
+            if matches!(record.status, 1 | 2) && vector.emitted_count > 0 {
+                active_lanes += 1;
+                ceiling_drafts += lane.tokens.saturating_sub(1).min(step.draft_tokens);
+                offered_drafts += vector.offered_drafts as usize;
+            }
+        }
+        let allocated = step.packed_token_capacity.saturating_sub(active_lanes).min(ceiling_drafts);
+        if allocated == 0 { return false; }
+        let shape = (step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity);
+        self.forecasts.observe_shape_utilization(
+            shape, offered_drafts as f64 / allocated as f64, now_ns, self.policy.estimate_ttl_ns);
+        offered_drafts < allocated
     }
 
     pub(super) fn observe_packed_forecasts(&mut self, step: &ScheduledStep,
@@ -934,6 +1007,10 @@ impl RequestScheduler {
                 Some(host_rankings.entry((shape.drafts, shape.width)).or_insert_with(||
                     self.host_prefix_ranking(&available, shape.drafts, shape.width, values, optimistic)))
             };
+            let shape_util = if gpu_alloc {
+                self.forecasts.shape_utilization((shape.batch, shape.drafts, shape.width, shape.tokens),
+                    self.now_ns, self.policy.estimate_ttl_ns, optimistic)
+            } else { 1.0 };
             let nanos = shape.nanos;
             let mut base = [0.0; REQUEST_LANES];
             let mut full = [0.0; REQUEST_LANES];
@@ -992,17 +1069,27 @@ impl RequestScheduler {
                         total_ceiling_drafts += ranks[slot].len();
                         let lanes = count + 1;
                         let draft_budget = shape.tokens - lanes;
-                        while frontier.len() > draft_budget {
+                        let eff_budget = (draft_budget as f64 * shape_util).clamp(0.0, draft_budget as f64);
+                        let keep_slots = eff_budget.ceil() as usize;
+                        while frontier.len() > keep_slots {
                             let evicted = frontier.pop().unwrap();
                             draft_value -= gains[evicted];
                             draft_cap -= slot_prices[evicted];
                         }
-                        let effective_draft = if lanes >= 2 && draft_budget > 0 && draft_budget < total_ceiling_drafts {
+                        let (mut priced_val, mut priced_cap) = (draft_value, draft_cap);
+                        if frontier.len() == keep_slots && (keep_slots as f64) > eff_budget
+                            && let Some(&tail) = frontier.peek() {
+                            let excess = keep_slots as f64 - eff_budget;
+                            priced_val = (priced_val - excess * gains[tail]).max(0.0);
+                            priced_cap = (priced_cap - excess * slot_prices[tail]).max(0.0);
+                        }
+                        let effective_draft = if lanes >= 2 && draft_budget > 0
+                            && draft_budget < total_ceiling_drafts && eff_budget > 0.0 {
                             let surplus = surplus_table.as_ref().map_or(1.0, |t|
-                                t.factor(lanes, draft_budget, self.policy.adaptive_verification_alpha));
-                            (draft_value * surplus).min(draft_cap)
+                                t.factor_fractional(lanes, eff_budget, self.policy.adaptive_verification_alpha));
+                            (priced_val * surplus).min(priced_cap)
                         } else {
-                            draft_value
+                            priced_val
                         };
                         pending_value + effective_draft
                     };

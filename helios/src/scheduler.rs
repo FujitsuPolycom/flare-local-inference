@@ -2864,6 +2864,14 @@ impl RequestScheduler {
         let gpu_confidence = self.gpu_confidence();
         let host_population = !gpu_confidence;
         let collect_calibration = confidence.is_some() && gpu_confidence;
+        let gpu_alloc = step.kind == GraphKind::Speculative
+            && self.gpu_prefix_allocation(step.batch_capacity, step.draft_tokens,
+                step.token_capacity, step.packed_token_capacity);
+        let gpu_self_truncated = if gpu_alloc {
+            self.observe_gpu_shape_utilization(&step, records, now_ns)
+        } else {
+            false
+        };
         let mut population = Vec::new();
         let mut calibration = Vec::new();
         let mut useful_tokens = [0u64; REQUEST_LANES];
@@ -2945,10 +2953,16 @@ impl RequestScheduler {
             {
                 let vector = record.vector.as_ref().unwrap();
                 let offered = vector.offered_drafts as usize;
+                let truncated_ceiling = if record.status == 1 && !finished && (!gpu_alloc || gpu_self_truncated) {
+                    lane.tokens.saturating_sub(1)
+                } else {
+                    offered
+                };
                 let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
-                request.acceptance.observe(
+                request.acceptance.observe_with_ceiling(
                     record.generated_tokens as u32,
                     offered,
+                    truncated_ceiling,
                     vector.accepted_drafts as usize,
                     vector.emitted_count > vector.accepted_drafts,
                     survival,

@@ -148,6 +148,7 @@ impl AcceptanceProfile {
         self.steps[depth].weight_at(generated)
     }
 
+    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
         generated: u32,
@@ -156,18 +157,42 @@ impl AcceptanceProfile {
         rejected: bool,
         survival: Option<&[f32]>,
     ) {
+        self.observe_with_ceiling(generated, offered, offered, accepted, rejected, survival);
+    }
+
+    /// Updates request-local conditional acceptance estimates. When `truncated_ceiling > offered`
+    /// on an active non-terminal round where the model declined deeper draft positions (rather
+    /// than hitting a packed capacity limit), records zero conditional survival at the truncation
+    /// boundary without altering shared population statistics.
+    pub(super) fn observe_with_ceiling(
+        &mut self,
+        generated: u32,
+        offered: usize,
+        truncated_ceiling: usize,
+        accepted: usize,
+        rejected: bool,
+        survival: Option<&[f32]>,
+    ) {
+        let ceiling = truncated_ceiling.max(offered).min(self.steps.len());
         debug_assert!(accepted <= offered && offered <= self.steps.len());
-        if offered == 0 {
+        if offered == 0 && ceiling == 0 {
             return;
         }
         let mut prev = 1.0f64;
         for (depth, value) in observed_prefixes(offered, accepted, rejected, survival) {
+            let value = if value.is_finite() { value } else { 0.0 };
             let sample_weight = prev.clamp(0.0, 1.0);
             if sample_weight > 1e-6 {
                 let conditional = (value / sample_weight).clamp(0.0, 1.0);
                 self.steps[depth].observe_weighted(conditional, sample_weight, generated);
             }
             prev = value.clamp(0.0, prev);
+        }
+        if ceiling > offered && (rejected || accepted == offered) {
+            let sample_weight = prev.clamp(0.0, 1.0);
+            if sample_weight > 1e-6 {
+                self.steps[offered].observe_weighted(0.0, sample_weight, generated);
+            }
         }
         self.rounds = self.rounds.saturating_add(1);
     }
@@ -291,4 +316,39 @@ fn acceptance_profiles_follow_core_capacity() {
         assert_eq!(profile.rounds(), u64::from(capacity > 1));
         assert!(profile.prefix_probability(capacity - 1).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn self_truncated_ceiling_updates_truncation_boundary_and_guards_zero_limit_and_nan() {
+    // orig_limit == 0 (offered == 0, ceiling == 0) is a strict no-op.
+    let mut noop = AcceptanceProfile::new(8);
+    let before = noop.curve(0, false);
+    noop.observe_with_ceiling(1, 0, 0, 0, true, None);
+    assert_eq!(noop.rounds(), 0);
+    assert_eq!(noop.curve(1, false), before);
+
+    // Full self-truncation on an active wide round (offered == 0, ceiling == 7) drives depth 0 down.
+    let mut full_cut = AcceptanceProfile::new(8);
+    for step in 1..=16 {
+        full_cut.observe_with_ceiling(step, 0, 7, 0, true, None);
+    }
+    assert_eq!(full_cut.rounds(), 16);
+    assert!(full_cut.prefix_probability(0).unwrap() < 0.10);
+
+    // Partial self-truncation (offered == 1, ceiling == 7) preserves depth 0 while lowering depth 1..6.
+    let mut partial = AcceptanceProfile::new(8);
+    let surv = [0.75f32, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0];
+    for step in 1..=24 {
+        partial.observe_with_ceiling(step, 1, 7, 1, true, Some(&surv));
+    }
+    let curve = partial.curve(24, false);
+    assert!(curve[0] > 0.70, "offered depth 0 should track ~0.75, got {:?}", &curve[..4]);
+    assert!(curve[1] < 0.10, "self-truncated boundary depth 1 should drop toward 0, got {:?}", &curve[..4]);
+
+    // Non-finite survival values fail closed to 0.0 without introducing NaN.
+    let mut nan_guard = AcceptanceProfile::new(8);
+    let bad = [f32::NAN, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0];
+    nan_guard.observe_with_ceiling(1, 1, 7, 0, true, Some(&bad));
+    assert!(nan_guard.curve(1, false).iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
 }

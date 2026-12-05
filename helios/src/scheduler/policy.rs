@@ -687,6 +687,9 @@ impl RequestScheduler {
         fn mean_capped(rems: &[usize], cap: f64) -> f64 {
             rems.iter().map(|&rem| (rem as f64).min(cap)).sum::<f64>() / rems.len() as f64
         }
+        let surplus_tables: Vec<_> = if self.gpu_confidence() {
+            (0..=max_drafts).map(|d| self.forecasts.surplus_table(d)).collect()
+        } else { Vec::new() };
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
@@ -708,14 +711,28 @@ impl RequestScheduler {
                         continue;
                     }
                     let served = n_streams.min(shape.batch);
-                    let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
-                    let packed_per_lane = if shape.tokens > 0 {
-                        shape.tokens as f64 / served as f64
+                    let max_drafts_lane = shape.drafts.min(shape.width.saturating_sub(1));
+                    let gpu_alloc = self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens);
+                    let expected = if shape.tokens > 0 {
+                        let draft_budget = shape.tokens.saturating_sub(served);
+                        let shape_util = if gpu_alloc {
+                            self.forecasts.shape_utilization((shape.batch, shape.drafts, shape.width, shape.tokens),
+                                self.now_ns, self.policy.estimate_ttl_ns, false)
+                        } else { 1.0 };
+                        let eff_budget = (draft_budget as f64 * shape_util).clamp(0.0, draft_budget as f64);
+                        let eff_drafts_lane = (max_drafts_lane as f64).min(eff_budget / served as f64);
+                        let raw_drafts = expected_at(1.0 + eff_drafts_lane) - 1.0;
+                        let eff_drafts = if gpu_alloc && served >= 2 && draft_budget > 0
+                            && draft_budget < served * max_drafts_lane && eff_budget > 0.0 {
+                            let surplus = surplus_tables.get(max_drafts_lane).and_then(Option::as_ref)
+                                .map_or(1.0, |t| t.factor_fractional(served, eff_budget, self.policy.adaptive_verification_alpha));
+                            (raw_drafts * surplus).min(eff_drafts_lane)
+                        } else { raw_drafts };
+                        1.0 + eff_drafts
                     } else {
-                        max_per_lane
+                        expected_at((max_drafts_lane + 1) as f64)
                     };
-                    let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
+                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected);
                     let ms = shape.nanos as f64 / 1e6;
                     best = best.max(served as f64 * mean_out / ms);
                 }

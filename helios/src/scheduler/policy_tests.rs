@@ -9974,3 +9974,287 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         );
     }
 }
+
+
+#[test]
+fn gpu_offered_utilization_stops_truncated_wide_shape_promotion_and_preserves_full_utilization() {
+    let mut s = engine(8, true);
+    throughput_only(&mut s);
+    let mut graphs = super::tests::duration_graphs(8);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Init | GraphKind::Prefill, _, _) => MS,
+            (GraphKind::Speculative, 8, 1) => 9 * MS,
+            _ => 50 * MS,
+        };
+    }
+    let mut push_packed = |name: &str, tokens: usize, ns: u64| {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: graphs.len() + 1,
+            batch_capacity: 8,
+            draft_tokens: 7,
+            token_capacity: 8,
+            packed_token_capacity: tokens,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            confidence_width: 7,
+            tuned_bindings: vec![],
+            input_bindings: vec![],
+        });
+    };
+    push_packed("packed-8x8-p24", 24, 11_500_000);
+    push_packed("packed-8x8-p31", 31, 12_600_000);
+    s.measured_graph_durations(&graphs).unwrap();
+    s.capabilities.speculative_allocations = vec![
+        (8, 7, 8, 24, crate::execution::PrefixAllocation::Gpu),
+        (8, 7, 8, 31, crate::execution::PrefixAllocation::Gpu),
+    ];
+    let handles: Vec<_> = (0..8).map(|i| add(&mut s, i + 1, 64, 512)).collect();
+    ready(&mut s, &handles);
+
+    // Populate surplus history and moderate survival so P=31 beats P=24 when all 23 drafts are offered.
+    let easy = vec![0.92f32, 0.84, 0.72, 0.58, 0.42, 0.28, 0.16];
+    let hard = vec![0.40f32, 0.16, 0.05, 0.01, 0.0, 0.0, 0.0];
+    let mean: Vec<f32> = easy.iter().zip(&hard).map(|(a, b)| 0.5 * (a + b)).collect();
+    s.forecasts.population = mean.clone();
+    for i in 0..64 {
+        let actual = if i % 2 == 0 { easy.clone() } else { hard.clone() };
+        s.forecasts.observe_surplus(actual, mean.clone());
+    }
+
+    // With full utilization (offered == allocated), utilization stays 1.0 and P=31 wins.
+    let baseline = s.plan().unwrap();
+    assert_eq!((baseline.batch_capacity, baseline.packed_token_capacity), (8, 31));
+    assert_eq!(s.forecasts.shape_utilization((8, 7, 8, 31), s.now_ns, s.policy.estimate_ttl_ns, false), 1.0);
+
+    // Complete rounds on P=31 where the GPU allocator declines deep tail slots (16 offered of 23 allocated).
+    let slots = s.limits.request_capacity();
+    for round in 0..12 {
+        let plan = s.plan().unwrap();
+        if plan.packed_token_capacity != 31 {
+            break;
+        }
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&s, &plan, fence, 1);
+        for lane in &plan.lanes {
+            records[lane.request.slot as usize].vector.as_mut().unwrap().offered_drafts = 2;
+        }
+        let confidence = vec![vec![0.70f32; 15]; plan.batch_capacity];
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        for lane in &plan.lanes {
+            surv[lane.request.slot as usize][0] = 0.70;
+            surv[lane.request.slot as usize][1] = 0.49;
+        }
+        let _ = round;
+        s.advance_to(s.now_ns + MS).unwrap();
+        s.complete_packed_round_with_survival(fence, &records, gpu_time(12_600_000), &confidence, Some(&surv))
+            .unwrap();
+    }
+
+    let util = s.forecasts.shape_utilization((8, 7, 8, 31), s.now_ns, s.policy.estimate_ttl_ns, false);
+    assert!(util < 0.95, "truncated P=31 utilization should drop below 0.95, got {util}");
+    let after = s.plan().unwrap();
+    assert_eq!(
+        (after.batch_capacity, after.packed_token_capacity),
+        (8, 24),
+        "discounted utilization must stop perverse promotion onto slower truncated P=31"
+    );
+
+    // Optimistic probe / TTL expiry allows recovery back to 1.0 when full offers return.
+    let stale_at = s.now_ns + s.policy.estimate_ttl_ns + MS;
+    assert_eq!(s.forecasts.shape_utilization((8, 7, 8, 31), stale_at, s.policy.estimate_ttl_ns, true), 1.0);
+    s.forecasts.observe_shape_utilization((8, 7, 8, 31), 1.0, stale_at, s.policy.estimate_ttl_ns);
+    assert_eq!(s.forecasts.shape_utilization((8, 7, 8, 31), stale_at, s.policy.estimate_ttl_ns, false), 1.0);
+}
+
+#[test]
+fn unobserved_deeper_calibration_holds_flat_when_underconfident_and_scales_down_when_overconfident() {
+    // Underconfident shallow drafter (pred 0.45 vs realized 0.80 => f ~ 1.78 > 1.0) verified only at depths 0..=1.
+    // Unobserved depths 2..=6 must hold cumulative_factor flat instead of compounding 1.78^k geometrically.
+    let mut s = joined_round_engine(crate::execution::PrefixAllocation::Gpu);
+    let req = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[req]);
+    let slots = s.limits.request_capacity();
+    for _ in 0..32 {
+        let plan = s.plan().unwrap();
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&s, &plan, fence, 1);
+        let offered = plan.lanes[0].tokens.saturating_sub(1).min(2);
+        records[req.slot as usize].vector.as_mut().unwrap().offered_drafts = offered as i64;
+        let confidence = vec![vec![0.45f32; 15]; plan.batch_capacity];
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        let mut prefix = 1.0f32;
+        for d in 0..offered {
+            prefix *= 0.80;
+            surv[req.slot as usize][d] = prefix;
+        }
+        s.complete_packed_round_with_survival(fence, &records, gpu_time(MS), &confidence, Some(&surv))
+            .unwrap();
+    }
+    let curve = s.speculative_curve(s.request(req).unwrap(), false);
+    assert!(curve[0] > 0.72, "observed depth 0 should calibrate up to ~0.80, got {:?}", &curve[..5]);
+    assert!(curve[1] > 0.56, "observed depth 1 should calibrate up to ~0.64, got {:?}", &curve[..5]);
+    // With flat cumulative_factor past depth 1, curve[2] ~= curve[1] * 0.45 ~= 0.29 (NOT 0.80^3 = 0.512).
+    assert!(
+        curve[2] < 0.36 && curve[3] < 0.18,
+        "unobserved deeper depths must not compound f > 1.0 geometrically, got {:?}",
+        &curve[..5]
+    );
+    assert!(
+        (s.forecasts.request_calibration_factor(req, 2) - 1.0).abs() < 1e-12,
+        "unobserved depth 2 factor must clamp upward inheritance at 1.0"
+    );
+}
+
+#[test]
+fn self_truncated_host_round_updates_request_without_poisoning_population_or_packed_starvation() {
+    // 1. Host-allocated W=8 round where active request self-truncates to offered=1:
+    //    request acceptance drops at depth 1 while shared population remains unbiased at deeper depths.
+    let mut s = engine(1, true);
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    for (w, ms) in [(1, 30), (2, 42), (4, 62), (8, 95)] {
+        set_cost(&mut s, GraphKind::Speculative, 1, w, ms * MS);
+    }
+    let prior = vec![0.80f32, 0.64, 0.51, 0.41, 0.33, 0.26, 0.21];
+    s.forecasts.population = prior.clone();
+    s.fixed_speculative_width(Some(8)).unwrap();
+    let req1 = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[req1]);
+    let slots = s.limits.request_capacity();
+    for _ in 0..24 {
+        let plan = s.plan().unwrap();
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&s, &plan, fence, 1);
+        records[req1.slot as usize].vector.as_mut().unwrap().offered_drafts = 1;
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        surv[req1.slot as usize][0] = 0.80;
+        s.complete_with_survival(fence, &records, gpu_time(65 * MS), Some(&surv)).unwrap();
+    }
+    let r1_curve = s.request(req1).unwrap().acceptance.curve(24, false);
+    assert!(r1_curve[0] > 0.72, "offered depth 0 should stay near 0.80, got {:?}", &r1_curve[..4]);
+    assert!(r1_curve[1] < 0.12, "self-truncated depth 1 must drop on request profile, got {:?}", &r1_curve[..4]);
+    assert!(
+        s.forecasts.population[1] > 0.58,
+        "shared population depth 1 must not be poisoned by un-offered self-truncation, got {:?}",
+        &s.forecasts.population[..4]
+    );
+    // A newly admitted request seeded from population still picks a wide shape (not trapped in w=2).
+    let mut fresh = engine(1, true);
+    fresh.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    fresh.forecasts.population = s.forecasts.population.clone();
+    for (w, ms) in [(1, 30), (2, 42), (4, 62), (8, 95)] {
+        set_cost(&mut fresh, GraphKind::Speculative, 1, w, ms * MS);
+    }
+    let req2 = add(&mut fresh, 2, 64, 1024);
+    ready(&mut fresh, &[req2]);
+    let plan2 = fresh.plan().unwrap();
+    assert!(plan2.token_capacity >= 4, "fresh request should inherit unbiased population, got w={}", plan2.token_capacity);
+
+    // 2. Budget-saturated GPU-allocated packed round (total_offered == allocated):
+    //    a lane receiving offered=0 due to cross-lane packing contention must NOT record synthetic 0.0.
+    let mut packed = joined_round_engine(crate::execution::PrefixAllocation::Gpu);
+    let a = add(&mut packed, 1, 64, 512);
+    let b = add(&mut packed, 2, 64, 512);
+    ready(&mut packed, &[a, b]);
+    let before_b = packed.request(b).unwrap().acceptance.curve(0, false);
+    let p_slots = packed.limits.request_capacity();
+    let plan = packed.plan().unwrap();
+    assert_eq!((plan.lanes.len(), plan.packed_token_capacity), (2, 5));
+    let fence = Fence(packed.submitted.0 + 1);
+    packed.commit(&plan, fence).unwrap();
+    let mut records = completion_records(&packed, &plan, fence, 0);
+    // Lane a consumes all 3 physical draft slots (P=5, 2 active lanes => allocated=3); lane b gets 0.
+    records[a.slot as usize].vector.as_mut().unwrap().offered_drafts = 3;
+    records[b.slot as usize].vector.as_mut().unwrap().offered_drafts = 0;
+    let confidence = vec![vec![0.80f32; 15]; plan.batch_capacity];
+    let mut surv = vec![vec![-1.0f32; 15]; p_slots];
+    surv[a.slot as usize][..3].copy_from_slice(&[0.80, 0.64, 0.51]);
+    packed.complete_packed_round_with_survival(fence, &records, gpu_time(MS), &confidence, Some(&surv)).unwrap();
+    assert_eq!(
+        packed.request(b).unwrap().acceptance.curve(0, false),
+        before_b,
+        "packing-starved lane in a budget-saturated GPU round must not record synthetic 0.0"
+    );
+}
+
+#[test]
+fn packed_burst_coalescing_prices_gpu_allocation_surplus_and_utilization() {
+    let mut s = engine(4, true);
+    s.configure_policy(PolicyConfig {
+        token_fairness: 0.0,
+        delivery_fairness: 0.0,
+        decode_age_price: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut graphs = super::tests::duration_graphs(4);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match (g.kind, g.batch_capacity, g.token_capacity) {
+            (GraphKind::Init | GraphKind::Prefill, _, _) => 60 * MS,
+            (GraphKind::Speculative, 1, 1) => 6 * MS,
+            (GraphKind::Speculative, 1, 8) => {
+                g.confidence_width = 7;
+                6_400_000
+            }
+            (GraphKind::Speculative, 4, 1) => 12 * MS,
+            _ => 80 * MS,
+        };
+    }
+    // Crowded B=4 P=13 (budget 9 < 28) at 10.5 ms competing with fast solo B=1 P=8 (6.4 ms).
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "packed-4x8-p13".into(),
+        kind: GraphKind::Speculative,
+        sampling_mode: SamplingMode::General,
+        handle: graphs.len() + 1,
+        batch_capacity: 4,
+        draft_tokens: 7,
+        token_capacity: 8,
+        packed_token_capacity: 13,
+        prefill_capacity: 0,
+        estimated_duration_ns: 10_500_000,
+        confidence_width: 7,
+        tuned_bindings: vec![],
+        input_bindings: vec![],
+    });
+    s.measured_graph_durations(&graphs).unwrap();
+    s.capabilities.speculative_allocations = vec![
+        (1, 7, 8, 8, crate::execution::PrefixAllocation::Gpu),
+        (4, 7, 8, 13, crate::execution::PrefixAllocation::Gpu),
+    ];
+    let easy = vec![0.95f32, 0.90, 0.85, 0.78, 0.70, 0.60, 0.50];
+    let hard = vec![0.25f32, 0.05, 0.01, 0.0, 0.0, 0.0, 0.0];
+    let mean: Vec<f32> = easy.iter().zip(&hard).map(|(a, b)| 0.5 * (a + b)).collect();
+    s.forecasts.population = mean.clone();
+
+    let _d1 = add_active_decoder(&mut s, 1, 64, 256);
+    let p2 = add(&mut s, 2, 512, 256);
+    let _p3 = add(&mut s, 3, 512, 256);
+    let _p4 = add(&mut s, 4, 512, 256);
+
+    let bonus_without_surplus = coalescing_bonus(&mut s, p2.slot as usize);
+    for i in 0..64 {
+        let actual = if i % 2 == 0 { easy.clone() } else { hard.clone() };
+        s.forecasts.observe_surplus(actual, mean.clone());
+    }
+    let bonus_with_surplus = coalescing_bonus(&mut s, p2.slot as usize);
+    assert!(
+        bonus_with_surplus > bonus_without_surplus * 1.05,
+        "GPU allocation surplus on crowded 4x8-p13 must increase coalescing bonus: without={bonus_without_surplus}, with={bonus_with_surplus}"
+    );
+
+    // Discounting self-truncated solo 1x8-p8 utilization further raises the B=4/B=1 coalescing incentive.
+    for _ in 0..12 {
+        s.forecasts.observe_shape_utilization((1, 7, 8, 8), 0.35, s.now_ns, s.policy.estimate_ttl_ns);
+    }
+    let bonus_with_solo_truncation = coalescing_bonus(&mut s, p2.slot as usize);
+    assert!(
+        bonus_with_solo_truncation > bonus_with_surplus,
+        "discounted solo 1x8-p8 utilization should further raise coalescing bonus: before={bonus_with_surplus}, after={bonus_with_solo_truncation}"
+    );
+}

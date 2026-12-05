@@ -115,7 +115,11 @@ estimates seed their conditional steps from the population with weight two;
 with GPU confidence, they start at conditional `0.5` (`0.5^d` cumulative).
 Forecast and acceptance step estimates start with weight two, cap at 128, and
 age with a half-life of 128 generated tokens. Unobserved suffixes retain their
-conditional means.
+conditional means. When an active, non-terminal speculative round self-truncates
+below its lane draft ceiling without hitting a packed capacity limit, the
+request's own acceptance profile records zero conditional survival at the
+truncation boundary (`depth = offered`) while shared population statistics and
+calibration continue to learn strictly from offered depths `0..offered`.
 
 When pricing candidate shapes on a GPU-confidence model, the stored per-request
 confidence forecast is adjusted by two online corrections derived solely from
@@ -150,8 +154,10 @@ completed rounds:
    escape stale priors. When a depth has no request-local observation, its
    per-step factor (and first-observation seed `prior_factor`) uses the global
    `DepthCalibration` at that depth if observed; otherwise it inherits the
-   deepest observed shallower depth (`prev` from `depth - 1` down to `0`,
-   preferring the request's local factor over the global factor at each depth),
+   deepest observed shallower depth clamped to at most `1.0` (`prev` from
+   `depth - 1` down to `0`, preferring the request's local factor over the
+   global factor at each depth), scaling downward on overconfident drafters
+   without geometrically amplifying upward across unobserved depths, and
    defaulting to `1.0` when no shallower depth has been observed. Pricing
    multiplies each depth's stored cumulative prefix mean by the cumulative
    product of per-step calibration factors across `0..=depth`, adds the
@@ -184,6 +190,14 @@ completed rounds:
    (`P - b >= total_ceiling_drafts` or `r >= eff_depth`), pure mean shifts, and
    pure between-request heterogeneity (preventing double-counting of
    per-request forecasts).
+3. **Per-shape offered-draft utilization (`UtilizationEstimate`):** For
+   GPU-allocated packed shapes, Helios tracks a TTL-bounded EWMA (prior weight
+   `2.0`, cap `16.0`, optimistic Hoeffding upper bound during funded acceptance
+   probes) of realized `offered_drafts / min(P - active_lanes,
+   total_ceiling_drafts)` whenever a completed round declines drafts below its
+   allocated budget. Pricing scales the shape's effective draft budget and
+   surplus quota by this utilization (remaining identical to `1.0` when all
+   allocated slots are offered).
 
 Ordinary selection uses the calibrated historical means (plus cross-lane
 allocation surplus on crowded GPU-allocated shapes); funded acceptance learning
@@ -228,7 +242,9 @@ decode-batch throughput surplus over a bounded cohort-mean decode horizon
 (`coalescing_horizon_tokens`, default `64.0`, averaged across active decoders
 after clamping each decoder's remaining output budget to the prefiller's
 post-prefill output budget and the configured horizon, with speculative
-per-round expected output similarly clamped per decoder and averaged across the
+per-round expected output similarly clamped per decoder, priced with each
+packed GPU-allocated shape's offered-draft utilization and cross-lane
+allocation surplus factor to match candidate selection, and averaged across the
 cohort),
 amortized uniformly across the prefiller's uncached prompt tokens so total
 credit sums to 1× regardless of chunking and chunk sizing stays smooth under
