@@ -4,7 +4,7 @@
  */
 
 // Vendored from FlashInfer's pinned preparation dependency
-// (flashinfer/experimental/b12x/comm/roce/_roce_proxy.c, proxy ABI 14).
+// (flashinfer/experimental/b12x/comm/roce/_roce_proxy.c @ eeb1234d8346, proxy ABI 14).
 // Keep the source below identical so preparation and serving share the transport ABI.
 
 // RDMA proxy for the b12x RoCE one-shot all-reduce.
