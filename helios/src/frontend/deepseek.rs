@@ -435,12 +435,12 @@ pub(super) fn render(
             _ => Err(invalid("image input requires a data URL")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut token_ids = Vec::new();
-    let mut offsets = Vec::new();
-    let mut start = 0;
-    let mut image_count = 0;
+    let mut special_ids = Vec::with_capacity(rendered.special_ranges.len());
+    let mut ordinary_spans = Vec::new();
+    let (mut start, mut image_count) = (0, 0);
+    let added = frontend.tokenizer.get_added_vocabulary().get_vocab();
     for range in &rendered.special_ranges {
-        frontend.push_ordinary(&rendered.prompt, start..range.start, &mut token_ids, &mut offsets)?;
+        if start < range.start { ordinary_spans.push((&rendered.prompt[start..range.start], false)); }
         let special = &rendered.prompt[range.clone()];
         let id = if special == IMAGE_SPECIAL_TOKEN {
             image_count += 1;
@@ -448,23 +448,31 @@ pub(super) fn render(
                 invalid("image inputs require a prepared image placeholder token ID")
             })?
         } else {
-            frontend.tokenizer.get_added_vocabulary().get_vocab().get(special).copied()
+            added.get(special).copied()
                 .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
         };
-        token_ids.push(id);
-        offsets.push((range.start, range.end));
+        special_ids.push(id);
         start = range.end;
     }
-    frontend.push_ordinary(
-        &rendered.prompt,
-        start..rendered.prompt.len(),
-        &mut token_ids,
-        &mut offsets,
-    )?;
+    if start < rendered.prompt.len() { ordinary_spans.push((&rendered.prompt[start..], false)); }
     if image_count != image_sources.len() {
-        return Err(invalid(
-            "image placeholder count does not match image sources",
-        ));
+        return Err(invalid("image placeholder count does not match image sources"));
+    }
+    let encoded = frontend.encode_spans(&ordinary_spans)?;
+    let total = special_ids.len() + encoded.iter().map(super::SpanEncoding::len).sum::<usize>();
+    let (mut token_ids, mut offsets) = (Vec::with_capacity(total), Vec::with_capacity(total));
+    let (mut span_idx, mut pos) = (0, 0);
+    for (range, id) in rendered.special_ranges.iter().zip(special_ids) {
+        if pos < range.start {
+            encoded[span_idx].extend_into(pos, &mut token_ids, &mut offsets);
+            span_idx += 1;
+        }
+        token_ids.push(id);
+        offsets.push((range.start, range.end));
+        pos = range.end;
+    }
+    if pos < rendered.prompt.len() {
+        encoded[span_idx].extend_into(pos, &mut token_ids, &mut offsets);
     }
     let mut checkpoint_hints = rendered.checkpoint_hints.clone();
     if assistant_hints.iter().any(|(_, hints)| !hints.is_empty()) {

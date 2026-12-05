@@ -133,8 +133,11 @@ reading JSON bodies. Admitted requests await one of `frontend_workers` CPU
 preparation permits (two by default), so at most `frontend_workers` requests
 prepare concurrently. `frontend_workers` also caps the shared thread budget
 (`min(frontend_workers, available_parallelism(), 16)`) for parallel long-prompt
-tokenization, bounding the helper threads any preparing request can borrow
-alongside its own worker thread.
+and multi-span tokenization, bounding the helper threads any preparing request
+can borrow alongside its own worker thread. Each `Frontend` retains bounded
+in-memory span and prompt-prefix token caches (64 MiB combined cap: 32 MiB for
+independent spans and 32 MiB / 32 entries for verified single-string prefixes)
+within `HOST_SERVICE_HEADROOM_BYTES` to reuse bit-exact encodings across turns.
 `ignition` cores set the queue to four times the concurrency limit, one worker per
 concurrent request, and a body limit of the recipe's per-image byte allowance
 times its image limit plus 32 bytes per context token.
