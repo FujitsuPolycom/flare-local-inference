@@ -1984,7 +1984,7 @@ fn write_allocation(
         *scanned += data.len() as u64;
         phase.advance_bytes(data.len() as u64);
         for (block, bytes) in data.chunks(64 << 10).enumerate() {
-            if !bytes.iter().any(|&b| b != 0) {
+            if weight_payload::is_zero_block(bytes) {
                 continue;
             }
             let begin = offset + (block * (64 << 10)) as u64;
@@ -2542,7 +2542,7 @@ where
             let block = &mut buffer[..nbytes as usize];
             block.fill(0);
             read_into(&span.allocation, destination, block)?;
-            if block.iter().any(|byte| *byte != 0) {
+            if !weight_payload::is_zero_block(block) {
                 emit(&span.allocation, destination, block)?;
             }
             offset += nbytes;
@@ -2714,7 +2714,7 @@ where
                 self.span += 1;
                 self.offset = 0;
             }
-            if self.block.iter().any(|byte| *byte != 0) {
+            if !weight_payload::is_zero_block(&self.block) {
                 self.position = 0;
                 self.length = nbytes as usize;
                 return Ok(true);
@@ -3452,21 +3452,33 @@ pub(crate) fn capture_rank(
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
-    for (index, (name, image)) in modules.into_iter().enumerate() {
-        let file = format!("module-{index}.cubin");
-        let keep_functions: BTreeSet<&str> = output.index.ranks[0]
-            .functions
-            .iter()
-            .filter(|f| f.module == name)
-            .map(|f| f.symbol.as_str())
-            .collect();
-        let exported = cubin::strip_and_prune(&image, &keep_functions)?;
-        module_bytes += exported.len() as u64;
-        module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), &exported)?;
+    let strip_workers = module_strip_workers(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+        local_ranks,
+    );
+    let mut keep_by_module: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for function in &output.index.ranks[0].functions {
+        keep_by_module
+            .entry(function.module.as_str())
+            .or_default()
+            .insert(function.symbol.as_str());
+    }
+    let prepared = prepare_exported_modules(modules, &keep_by_module, &stage.path, strip_workers)?;
+    drop(keep_by_module);
+    for (index, module_info) in prepared.into_iter().enumerate() {
+        let PreparedModule {
+            name,
+            file,
+            len: exported_len,
+            symbols,
+        } = module_info;
+        module_bytes += exported_len;
+        module_phase.advance_bytes(exported_len);
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&exported)?.is_empty() {
+            if !symbols.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
@@ -3487,7 +3499,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&exported)? {
+        for symbol in symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
@@ -3779,6 +3791,129 @@ pub(crate) fn reset_peer_storage(context: usize, ranges: &[(u64, u64)]) -> Expor
     cuda.synchronize()
 }
 
+const MAX_MODULE_STRIP_WORKERS: usize = 8;
+
+fn module_strip_workers(available_parallelism: usize, local_ranks: usize) -> usize {
+    (available_parallelism / local_ranks.max(1)).clamp(1, MAX_MODULE_STRIP_WORKERS)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreparedModule {
+    name: String,
+    file: String,
+    len: u64,
+    symbols: Vec<String>,
+}
+
+fn prepare_exported_modules(
+    modules: BTreeMap<String, Arc<[u8]>>,
+    keep_by_module: &BTreeMap<&str, BTreeSet<&str>>,
+    stage_path: &Path,
+    workers: usize,
+) -> ExportResult<Vec<PreparedModule>> {
+    let entries: Vec<(String, Arc<[u8]>)> = modules.into_iter().collect();
+    let count = entries.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let empty_keep: BTreeSet<&str> = BTreeSet::new();
+    let write_one = |index: usize, name: String, image: Arc<[u8]>| -> ExportResult<PreparedModule> {
+        let keep = keep_by_module.get(name.as_str()).unwrap_or(&empty_keep);
+        let (exported, symbols) = cubin::prepare_module_export(&image, keep)?;
+        let file = format!("module-{index}.cubin");
+        let len = exported.len() as u64;
+        fs::write(stage_path.join(&file), &*exported)?;
+        drop(exported);
+        drop(image);
+        Ok(PreparedModule {
+            name,
+            file,
+            len,
+            symbols,
+        })
+    };
+    let cleanup = || {
+        for index in 0..count {
+            let _ = fs::remove_file(stage_path.join(format!("module-{index}.cubin")));
+        }
+    };
+    let worker_count = workers.max(1).min(count);
+    if worker_count <= 1 {
+        let mut prepared = Vec::with_capacity(count);
+        for (index, (name, image)) in entries.into_iter().enumerate() {
+            match write_one(index, name, image) {
+                Ok(module) => prepared.push(module),
+                Err(error) => {
+                    cleanup();
+                    return Err(error);
+                }
+            }
+        }
+        return Ok(prepared);
+    }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let slots: Vec<Mutex<Option<(String, Arc<[u8]>)>>> = entries
+        .into_iter()
+        .map(|entry| Mutex::new(Some(entry)))
+        .collect();
+    let results: Vec<Mutex<Option<PreparedModule>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let first_error: Mutex<Option<Box<dyn std::error::Error + Send + Sync>>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                while !cancelled.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let Some((name, image)) = slots[index]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    match write_one(index, name, image) {
+                        Ok(prepared) => {
+                            *results[index].lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(prepared);
+                        }
+                        Err(error) => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            let mut slot =
+                                first_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(error);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        cleanup();
+        return Err(error);
+    }
+
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| invalid("module preparation worker terminated without output"))
+        })
+        .collect()
+}
+
 pub(crate) fn drain_context(context: usize) -> ExportResult<()> {
     let cuda = Cuda::new()?;
     let _context = ContextGuard::enter(&cuda, context)?;
@@ -3801,6 +3936,485 @@ mod tests {
             snapshot_spans: None,
             sizing: None,
         }
+    }
+
+    #[test]
+    fn module_strip_workers_respects_local_ranks_and_worker_ceiling() {
+        assert_eq!(module_strip_workers(64, 1), MAX_MODULE_STRIP_WORKERS);
+        assert_eq!(module_strip_workers(64, 4), MAX_MODULE_STRIP_WORKERS);
+        assert_eq!(module_strip_workers(48, 4), MAX_MODULE_STRIP_WORKERS);
+        assert_eq!(module_strip_workers(20, 1), MAX_MODULE_STRIP_WORKERS);
+        assert_eq!(module_strip_workers(16, 0), MAX_MODULE_STRIP_WORKERS);
+        assert_eq!(module_strip_workers(20, 4), 5);
+        assert_eq!(module_strip_workers(8, 4), 2);
+        assert_eq!(module_strip_workers(2, 8), 1);
+        assert_eq!(module_strip_workers(1, 1), 1);
+        assert_eq!(module_strip_workers(0, 1), 1);
+    }
+
+    fn build_test_cubin(
+        seed: u8,
+        live_bytes: usize,
+        dead_bytes: usize,
+        debug_bytes: usize,
+    ) -> Arc<[u8]> {
+        let with_dead = dead_bytes > 0;
+        let with_debug = debug_bytes > 0;
+        let mut shstrtab = b"\0.shstrtab\0.strtab\0.symtab\0.nv.global\0.text.live_kernel\0".to_vec();
+        if with_dead {
+            shstrtab.extend_from_slice(b".text.dead_kernel\0");
+        }
+        if with_debug {
+            shstrtab.extend_from_slice(b".debug_info\0");
+        }
+        let mut strtab = b"\0global_sym\0live_kernel\0".to_vec();
+        if with_dead {
+            strtab.extend_from_slice(b"dead_kernel\0");
+        }
+        let find = |hay: &[u8], needle: &[u8]| {
+            hay.windows(needle.len()).position(|w| w == needle).unwrap() as u32
+        };
+        let mut symtab = vec![0u8; 24];
+        let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16, size: u64| {
+            let mut s = [0u8; 24];
+            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[4] = info;
+            s[6..8].copy_from_slice(&shndx.to_le_bytes());
+            s[16..24].copy_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&s);
+        };
+        push_sym(&mut symtab, find(&strtab, b"global_sym"), 0x11, 4, 8);
+        push_sym(&mut symtab, find(&strtab, b"live_kernel"), 0x12, 5, live_bytes as u64);
+        if with_dead {
+            push_sym(&mut symtab, find(&strtab, b"dead_kernel"), 0x12, 6, dead_bytes as u64);
+        }
+
+        let make_text = |len: usize, tag: u8| {
+            let mut buf = vec![seed ^ tag; len];
+            for i in (0..buf.len()).step_by(64) {
+                buf[i] = seed.wrapping_add((i >> 6) as u8);
+            }
+            buf
+        };
+        // (name_off, kind, flags, link, info, align, stride, data)
+        let mut sections: Vec<(u32, u32, u64, u32, u32, u64, u64, Vec<u8>)> = vec![
+            (0, 0, 0, 0, 0, 0, 0, vec![]),
+            (find(&shstrtab, b".shstrtab"), 3, 0, 0, 0, 1, 0, shstrtab.clone()),
+            (find(&shstrtab, b".strtab"), 3, 0, 0, 0, 1, 0, strtab),
+            (find(&shstrtab, b".symtab"), 2, 0, 2, 1, 8, 24, symtab),
+            (find(&shstrtab, b".nv.global"), 1, 3, 0, 0, 8, 0, vec![seed; 8]),
+            (find(&shstrtab, b".text.live_kernel"), 1, 6, 3, (16 << 24) | 1, 128, 0, make_text(live_bytes, 0x5A)),
+        ];
+        if with_dead {
+            sections.push((
+                find(&shstrtab, b".text.dead_kernel"),
+                1,
+                6,
+                3,
+                (16 << 24) | 2,
+                128,
+                0,
+                make_text(dead_bytes, 0xA5),
+            ));
+        }
+        if with_debug {
+            sections.push((
+                find(&shstrtab, b".debug_info"),
+                1,
+                0,
+                0,
+                0,
+                1,
+                0,
+                vec![0xEE; debug_bytes],
+            ));
+        }
+
+        let mut elf = vec![0u8; 64];
+        let mut offsets = vec![0usize; sections.len()];
+        let pad = |buf: &mut Vec<u8>, align: usize| {
+            let target = buf.len().next_multiple_of(align.max(1));
+            buf.resize(target, 0);
+        };
+        // Non-alloc sections (indices 1..4 and optional debug at end).
+        for idx in 1..sections.len() {
+            if (sections[idx].2 & 2) == 0 {
+                pad(&mut elf, sections[idx].5 as usize);
+                offsets[idx] = elf.len();
+                elf.extend_from_slice(&sections[idx].7);
+            }
+        }
+        // RX PT_LOAD (flags & 2 != 0 && flags & 1 == 0).
+        pad(&mut elf, 128);
+        let rx_start = elf.len();
+        for idx in 1..sections.len() {
+            if (sections[idx].2 & 2) != 0 && (sections[idx].2 & 1) == 0 {
+                pad(&mut elf, sections[idx].5 as usize);
+                offsets[idx] = elf.len();
+                elf.extend_from_slice(&sections[idx].7);
+            }
+        }
+        let rx_size = elf.len() - rx_start;
+        // RW PT_LOAD (flags & 3 == 3).
+        pad(&mut elf, 8);
+        let rw_start = elf.len();
+        for idx in 1..sections.len() {
+            if (sections[idx].2 & 3) == 3 {
+                pad(&mut elf, sections[idx].5 as usize);
+                offsets[idx] = elf.len();
+                elf.extend_from_slice(&sections[idx].7);
+            }
+        }
+        let rw_size = elf.len() - rw_start;
+
+        pad(&mut elf, 8);
+        let shoff = elf.len();
+        for (idx, (name, kind, flags, link, info, align, stride, data)) in
+            sections.iter().enumerate()
+        {
+            let mut sh = [0u8; 64];
+            if idx != 0 {
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(offsets[idx] as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[44..48].copy_from_slice(&info.to_le_bytes());
+                sh[48..56].copy_from_slice(&align.to_le_bytes());
+                sh[56..64].copy_from_slice(&stride.to_le_bytes());
+            }
+            elf.extend_from_slice(&sh);
+        }
+
+        pad(&mut elf, 8);
+        let phoff = elf.len();
+        let ph_bytes = 4 * 56;
+        let push_ph = |buf: &mut Vec<u8>, p_type: u32, p_flags: u32, off: usize, sz: usize, align: usize| {
+            let mut ph = [0u8; 56];
+            ph[0..4].copy_from_slice(&p_type.to_le_bytes());
+            ph[4..8].copy_from_slice(&p_flags.to_le_bytes());
+            ph[8..16].copy_from_slice(&(off as u64).to_le_bytes());
+            ph[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            ph[40..48].copy_from_slice(&(sz as u64).to_le_bytes());
+            ph[48..56].copy_from_slice(&(align as u64).to_le_bytes());
+            buf.extend_from_slice(&ph);
+        };
+        push_ph(&mut elf, 6, 5, phoff, ph_bytes, 8);
+        push_ph(&mut elf, 1, 5, rx_start, rx_size, 128);
+        push_ph(&mut elf, 1, 6, rw_start, rw_size, 8);
+        push_ph(&mut elf, 1, 5, phoff, ph_bytes, 8);
+
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[18..20].copy_from_slice(&190u16.to_le_bytes()); // EM_CUDA
+        elf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&4u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+        Arc::from(elf)
+    }
+
+    #[test]
+    fn prepare_exported_modules_matches_serial_order_and_cleans_up_on_error() -> ExportResult<()> {
+        let modules: BTreeMap<String, Arc<[u8]>> = (0u8..12)
+            .map(|i| {
+                (
+                    format!("mod-{i:02}"),
+                    build_test_cubin(
+                        i + 1,
+                        64,
+                        if i % 3 == 0 { 256 } else { 0 },
+                        if i % 2 == 0 { 48 } else { 0 },
+                    ),
+                )
+            })
+            .collect();
+        let keep_by_module: BTreeMap<&str, BTreeSet<&str>> = modules
+            .keys()
+            .map(|name| (name.as_str(), BTreeSet::from(["live_kernel"])))
+            .collect();
+        let serial_dir = tempfile::tempdir()?;
+        let bounded_dir = tempfile::tempdir()?;
+        let serial =
+            prepare_exported_modules(modules.clone(), &keep_by_module, serial_dir.path(), 1)?;
+        let bounded =
+            prepare_exported_modules(modules.clone(), &keep_by_module, bounded_dir.path(), 4)?;
+        assert_eq!(serial, bounded);
+        assert_eq!(bounded.len(), 12);
+        for (index, prepared) in bounded.iter().enumerate() {
+            assert_eq!(prepared.file, format!("module-{index}.cubin"));
+            assert_eq!(prepared.symbols, vec!["global_sym".to_string()]);
+            let serial_bytes = fs::read(serial_dir.path().join(&prepared.file))?;
+            let bounded_bytes = fs::read(bounded_dir.path().join(&prepared.file))?;
+            assert_eq!(serial_bytes, bounded_bytes);
+            assert_eq!(bounded_bytes.len() as u64, prepared.len);
+        }
+
+        let mut broken = modules;
+        broken.insert("mod-05".into(), Arc::from(&b"not-an-elf"[..]));
+        let broken_keep: BTreeMap<&str, BTreeSet<&str>> = broken
+            .keys()
+            .map(|name| (name.as_str(), BTreeSet::from(["live_kernel"])))
+            .collect();
+        for workers in [1, 4] {
+            let fail_dir = tempfile::tempdir()?;
+            assert!(
+                prepare_exported_modules(broken.clone(), &broken_keep, fail_dir.path(), workers)
+                    .is_err()
+            );
+            assert_eq!(fs::read_dir(fail_dir.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "component CPU microbenchmark"]
+    fn benchmark_zero_scan_and_cubin_strip() -> ExportResult<()> {
+        use std::borrow::Cow;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn summarize(mut samples_ms: Vec<f64>) -> (f64, f64, f64) {
+            samples_ms.sort_by(f64::total_cmp);
+            (
+                samples_ms[samples_ms.len() / 2],
+                samples_ms[0],
+                samples_ms[samples_ms.len() - 1],
+            )
+        }
+
+        const TRIALS: usize = 7;
+        const GIB4: usize = 4 * 1024 * 1024 * 1024;
+        const BLOCK: usize = 64 << 10;
+
+        // 1. Zero-block scan across 4 GiB of 64 KiB blocks (dense byte-0 nonzero, then all-zero).
+        let mut buf = vec![0u8; GIB4];
+        for (i, page) in buf.chunks_mut(4096).enumerate() {
+            page[0] = ((i & 0x7f) as u8) | 1;
+            page[1] = 0x3f;
+        }
+        let scan_base = |data: &[u8]| -> usize {
+            data.chunks(BLOCK)
+                .filter(|chunk| !black_box(*chunk).iter().any(|&b| b != 0))
+                .count()
+        };
+        let scan_treat = |data: &[u8]| -> usize {
+            data.chunks(BLOCK)
+                .filter(|chunk| weight_payload::is_zero_block(black_box(*chunk)))
+                .count()
+        };
+
+        assert_eq!(black_box(scan_base(&buf)), 0);
+        assert_eq!(black_box(scan_treat(&buf)), 0);
+        let mut base_dense = Vec::with_capacity(TRIALS);
+        let mut treat_dense = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let t0 = Instant::now();
+            assert_eq!(black_box(scan_base(black_box(&buf))), 0);
+            base_dense.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = Instant::now();
+            assert_eq!(black_box(scan_treat(black_box(&buf))), 0);
+            treat_dense.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+
+        // Physical pages are already faulted by the dense initialization above; zero in place.
+        buf.fill(0);
+        assert_eq!(black_box(scan_base(&buf)), GIB4 / BLOCK);
+        assert_eq!(black_box(scan_treat(&buf)), GIB4 / BLOCK);
+        let mut base_zero = Vec::with_capacity(TRIALS);
+        let mut treat_zero = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let t0 = Instant::now();
+            assert_eq!(black_box(scan_base(black_box(&buf))), GIB4 / BLOCK);
+            base_zero.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = Instant::now();
+            assert_eq!(black_box(scan_treat(black_box(&buf))), GIB4 / BLOCK);
+            treat_zero.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        drop(buf);
+
+        let (bd_m, bd_lo, bd_hi) = summarize(base_dense);
+        let (td_m, td_lo, td_hi) = summarize(treat_dense);
+        let (bz_m, bz_lo, bz_hi) = summarize(base_zero);
+        let (tz_m, tz_lo, tz_hi) = summarize(treat_zero);
+        println!(
+            "SCAN_ZERO_4GIB: base={bz_m:.3}ms [{bz_lo:.3}..{bz_hi:.3}] ({:.2} GiB/s) treat={tz_m:.3}ms [{tz_lo:.3}..{tz_hi:.3}] ({:.2} GiB/s) speedup={:.2}x",
+            4.0 / (bz_m / 1e3),
+            4.0 / (tz_m / 1e3),
+            bz_m / tz_m,
+        );
+        println!(
+            "SCAN_DENSE_4GIB: base={bd_m:.3}ms [{bd_lo:.3}..{bd_hi:.3}] treat={td_m:.3}ms [{td_lo:.3}..{td_hi:.3}] delta={:+.3}ms",
+            td_m - bd_m,
+        );
+
+        // 2. Cubin preparation and single-process staged module export (vs strip_and_prune + global_symbols).
+        let keep_live = BTreeSet::from(["live_kernel"]);
+        let clean_cubins: Vec<Arc<[u8]>> = (0u8..64)
+            .map(|i| build_test_cubin(i + 1, (1 << 20) - 1024, 0, 0))
+            .collect();
+        let prunable_cubins: Vec<Arc<[u8]>> = (0u8..64)
+            .map(|i| build_test_cubin(i + 65, 256 << 10, (704 << 10) - 1024, 64 << 10))
+            .collect();
+        let clean_bytes: usize = clean_cubins.iter().map(|c| c.len()).sum();
+
+        let run_in_memory = |cubins: &[Arc<[u8]>],
+                             expect_borrowed: bool|
+         -> ExportResult<((f64, f64, f64), (f64, f64, f64), usize)> {
+            for img in cubins {
+                let s0 = cubin::strip_and_prune(black_box(img), &keep_live)?;
+                let g0 = cubin::global_symbols(black_box(&s0))?;
+                let (s1, g1) = cubin::prepare_module_export(black_box(img), &keep_live)?;
+                assert_eq!(s0.as_slice(), s1.as_ref());
+                assert_eq!(g0, g1);
+                assert_eq!(matches!(s1, Cow::Borrowed(_)), expect_borrowed);
+            }
+            let mut base_ms = Vec::with_capacity(TRIALS);
+            let mut treat_ms = Vec::with_capacity(TRIALS);
+            let mut copied = 0usize;
+            for _ in 0..TRIALS {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for img in cubins {
+                    let s = cubin::strip_and_prune(black_box(img), &keep_live)?;
+                    let g = cubin::global_symbols(black_box(&s))?;
+                    acc += s.len() + g.len();
+                }
+                black_box(acc);
+                base_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+                let t1 = Instant::now();
+                let mut acc2 = 0usize;
+                let mut pass_copied = 0usize;
+                for img in cubins {
+                    let (s, g) = cubin::prepare_module_export(black_box(img), &keep_live)?;
+                    if matches!(s, Cow::Owned(_)) {
+                        pass_copied += s.len();
+                    }
+                    acc2 += s.len() + g.len();
+                }
+                black_box(acc2);
+                copied = pass_copied;
+                treat_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok((summarize(base_ms), summarize(treat_ms), copied))
+        };
+
+        let ((bc_m, bc_lo, bc_hi), (tc_m, tc_lo, tc_hi), clean_copied) =
+            run_in_memory(&clean_cubins, true)?;
+        let ((bp_m, bp_lo, bp_hi), (tp_m, tp_lo, tp_hi), pruned_bytes) =
+            run_in_memory(&prunable_cubins, false)?;
+        assert_eq!(clean_copied, 0);
+        println!(
+            "CUBIN_CLEAN_64x1MIB ({clean_bytes} B): base={bc_m:.3}ms [{bc_lo:.3}..{bc_hi:.3}] copied={clean_bytes} B treat={tc_m:.3}ms [{tc_lo:.3}..{tc_hi:.3}] copied={clean_copied} B speedup={:.2}x",
+            bc_m / tc_m,
+        );
+        println!(
+            "CUBIN_PRUNE_DEBUG_64x1MIB (pruned={pruned_bytes} B): base={bp_m:.3}ms [{bp_lo:.3}..{bp_hi:.3}] treat={tp_m:.3}ms [{tp_lo:.3}..{tp_hi:.3}] speedup={:.2}x",
+            bp_m / tp_m,
+        );
+
+        let mut mixed: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for (i, img) in clean_cubins.iter().enumerate() {
+            mixed.insert(format!("clean-{i:03}"), Arc::clone(img));
+        }
+        for (i, img) in prunable_cubins.iter().enumerate() {
+            mixed.insert(format!("prune-{i:03}"), Arc::clone(img));
+        }
+        let keep_by_module: BTreeMap<&str, BTreeSet<&str>> = mixed
+            .keys()
+            .map(|name| (name.as_str(), keep_live.clone()))
+            .collect();
+
+        let stage_serial_baseline =
+            |modules: BTreeMap<String, Arc<[u8]>>, stage_path: &Path| -> ExportResult<()> {
+                for (index, (name, image)) in modules.into_iter().enumerate() {
+                    let keep = keep_by_module.get(name.as_str()).unwrap_or(&keep_live);
+                    let file = format!("module-{index}.cubin");
+                    let exported = cubin::strip_and_prune(&image, keep)?;
+                    fs::write(stage_path.join(&file), &exported)?;
+                    black_box(cubin::global_symbols(&exported)?);
+                }
+                Ok(())
+            };
+        {
+            let dir = tempfile::tempdir()?;
+            stage_serial_baseline(mixed.clone(), dir.path())?;
+        }
+        let mut base_stage = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let dir = tempfile::tempdir()?;
+            let batch = mixed.clone();
+            let t0 = Instant::now();
+            stage_serial_baseline(batch, dir.path())?;
+            let elapsed = t0.elapsed();
+            drop(dir);
+            base_stage.push(elapsed.as_secs_f64() * 1e3);
+        }
+        let (bs_m, bs_lo, bs_hi) = summarize(base_stage);
+        println!("STAGE_128x1MIB_BASE_SERIAL: base={bs_m:.3}ms [{bs_lo:.3}..{bs_hi:.3}]");
+
+        let avail = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        for (label, workers) in [
+            ("1 worker (serial)".to_string(), 1usize),
+            (
+                format!(
+                    "{} workers (module_strip_workers({avail}, 8))",
+                    module_strip_workers(avail, 8)
+                ),
+                module_strip_workers(avail, 8),
+            ),
+            (
+                format!(
+                    "{} workers (module_strip_workers({avail}, 4))",
+                    module_strip_workers(avail, 4)
+                ),
+                module_strip_workers(avail, 4),
+            ),
+            (
+                format!(
+                    "{} workers (module_strip_workers({avail}, 1))",
+                    module_strip_workers(avail, 1)
+                ),
+                module_strip_workers(avail, 1),
+            ),
+        ] {
+            {
+                let dir = tempfile::tempdir()?;
+                black_box(prepare_exported_modules(
+                    mixed.clone(),
+                    &keep_by_module,
+                    dir.path(),
+                    workers,
+                )?);
+            }
+            let mut samples = Vec::with_capacity(TRIALS);
+            for _ in 0..TRIALS {
+                let dir = tempfile::tempdir()?;
+                let batch = mixed.clone();
+                let t0 = Instant::now();
+                black_box(prepare_exported_modules(
+                    batch,
+                    &keep_by_module,
+                    dir.path(),
+                    workers,
+                )?);
+                let elapsed = t0.elapsed();
+                drop(dir);
+                samples.push(elapsed.as_secs_f64() * 1e3);
+            }
+            let (m, lo, hi) = summarize(samples);
+            println!(
+                "STAGE_128x1MIB_SINGLE_PROCESS {label}: {m:.3}ms [{lo:.3}..{hi:.3}] speedup_vs_base={:.2}x",
+                bs_m / m,
+            );
+        }
+        Ok(())
     }
 
     #[test]

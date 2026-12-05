@@ -189,6 +189,13 @@ pub(crate) fn strip_global_source(symbol: &str, data: &[u8]) -> ExportResult<Vec
 
 pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
     let elf = Elf::parse(image)?;
+    Ok(strip_parsed_debug(&elf, image)?.into_owned())
+}
+
+fn strip_parsed_debug<'a>(
+    elf: &Elf<'a>,
+    image: &'a [u8],
+) -> ExportResult<std::borrow::Cow<'a, [u8]>> {
     let mut debug = BTreeSet::new();
     for (i, s) in elf.sections.iter().enumerate() {
         let name = elf.string(elf.names, s.name)?;
@@ -196,7 +203,6 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
             debug.insert(i);
         }
     }
-    let mut result = image.to_vec();
     for &i in &debug {
         let s = &elf.sections[i];
         if (s.flags & SHF_ALLOC) != 0
@@ -214,8 +220,13 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
                 return Err(invalid("cubin debug section overlaps executable metadata"));
             }
         }
-        result[s.offset..s.offset + s.size].fill(0);
-        put(&mut result, elf.offset + i * 64 + 32, 0, 8);
+    }
+    let mut result: Option<Vec<u8>> = None;
+    for &i in &debug {
+        let s = &elf.sections[i];
+        let owned = result.get_or_insert_with(|| image.to_vec());
+        owned[s.offset..s.offset + s.size].fill(0);
+        put(owned, elf.offset + i * 64 + 32, 0, 8);
     }
     for (_, _, name, kind, index, value, size) in elf.symbols(true)? {
         if kind != 1
@@ -236,13 +247,23 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
         elf.contents(index)?;
         let start = s.offset + value as usize;
         let clean = strip_global_source(std::str::from_utf8(name)?, &image[start..start + size])?;
-        result[start..start + size].copy_from_slice(&clean);
+        if clean.as_slice() != &image[start..start + size] {
+            let owned = result.get_or_insert_with(|| image.to_vec());
+            owned[start..start + size].copy_from_slice(&clean);
+        }
     }
-    Ok(result)
+    Ok(match result {
+        Some(owned) => std::borrow::Cow::Owned(owned),
+        None => std::borrow::Cow::Borrowed(image),
+    })
 }
 
 pub(crate) fn global_symbols(image: &[u8]) -> ExportResult<Vec<String>> {
     let elf = Elf::parse(image)?;
+    parsed_global_symbols(&elf)
+}
+
+fn parsed_global_symbols(elf: &Elf<'_>) -> ExportResult<Vec<String>> {
     let mut result = BTreeSet::new();
     for (_, _, name, kind, index, _, size) in elf.symbols(false)? {
         if kind != 1 || size == 0 || index == 0 || index >= elf.sections.len() {
@@ -1003,8 +1024,14 @@ fn emit_pruned_cubin(
     Ok(Some(out))
 }
 
+#[cfg(test)]
 fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
     let elf = Elf::parse(image)?;
+    validate_parsed_pruned_cubin(&elf)
+}
+
+fn validate_parsed_pruned_cubin(elf: &Elf<'_>) -> ExportResult<()> {
+    let image = elf.image;
     let phoff = number(image, 32, 8)? as usize;
     let phentsize = number(image, 54, 2)? as usize;
     let phnum = number(image, 56, 2)? as usize;
@@ -1105,6 +1132,38 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
     Ok(())
 }
 
+/// Strip debug sections and assertion filenames, compact out unreferenced
+/// kernel sections when the cubin follows standard NVIDIA ELF64 layout, and
+/// collect global `.nv.global` / `.nv.constant` symbol names for the exported
+/// image.
+///
+/// Borrows `image` without cloning when no debug sections, unredacted
+/// `assertFile_` symbols, or prunable kernels modify the image.
+pub(crate) fn prepare_module_export<'a>(
+    image: &'a [u8],
+    keep_functions: &BTreeSet<&str>,
+) -> ExportResult<(std::borrow::Cow<'a, [u8]>, Vec<String>)> {
+    let elf = Elf::parse(image)?;
+    let clean = strip_parsed_debug(&elf, image)?;
+    if !keep_functions.is_empty() {
+        let pruned = match &clean {
+            std::borrow::Cow::Borrowed(_) => try_prune_parsed(&elf, keep_functions)?,
+            std::borrow::Cow::Owned(owned) => {
+                let clean_elf = Elf::parse(owned)?;
+                try_prune_parsed(&clean_elf, keep_functions)?
+            }
+        };
+        if let Some(pruned) = pruned {
+            let pruned_elf = Elf::parse(&pruned)?;
+            validate_parsed_pruned_cubin(&pruned_elf)?;
+            let globals = parsed_global_symbols(&pruned_elf)?;
+            return Ok((std::borrow::Cow::Owned(pruned), globals));
+        }
+    }
+    let globals = parsed_global_symbols(&elf)?;
+    Ok((clean, globals))
+}
+
 /// Strip debug sections and assertion filenames, then compact out unreferenced
 /// kernel sections when the cubin follows standard NVIDIA ELF64 layout.
 ///
@@ -1112,6 +1171,7 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
 /// names, missing program headers, Mercury sections, indirect-call metadata, or
 /// non-standard segment layouts are returned debug-stripped without structural
 /// pruning.
+#[cfg(test)]
 pub(crate) fn strip_and_prune(
     image: &[u8],
     keep_functions: &BTreeSet<&str>,
@@ -1120,7 +1180,8 @@ pub(crate) fn strip_and_prune(
     if keep_functions.is_empty() {
         return Ok(clean);
     }
-    match try_prune_unused_kernels(&clean, keep_functions)? {
+    let elf = Elf::parse(&clean)?;
+    match try_prune_parsed(&elf, keep_functions)? {
         Some(pruned) => {
             validate_pruned_cubin(&pruned)?;
             Ok(pruned)
@@ -1129,18 +1190,17 @@ pub(crate) fn strip_and_prune(
     }
 }
 
-fn try_prune_unused_kernels(
-    image: &[u8],
+fn try_prune_parsed(
+    elf: &Elf<'_>,
     keep_functions: &BTreeSet<&str>,
 ) -> ExportResult<Option<Vec<u8>>> {
-    let elf = Elf::parse(image)?;
-    let Some(layout) = parse_prunable_layout(&elf, keep_functions)? else {
+    let Some(layout) = parse_prunable_layout(elf, keep_functions)? else {
         return Ok(None);
     };
-    let Some(keep_text) = compute_reachable_text(&elf, &layout)? else {
+    let Some(keep_text) = compute_reachable_text(elf, &layout)? else {
         return Ok(None);
     };
-    emit_pruned_cubin(&elf, &layout, &keep_text)
+    emit_pruned_cubin(elf, &layout, &keep_text)
 }
 
 #[cfg(test)]
@@ -1744,5 +1804,117 @@ mod tests {
         // Corrupt RX PT_LOAD p_filesz past image end.
         put(&mut bad_ph, phoff + 56 + 32, bad_filesz, 8);
         assert!(validate_pruned_cubin(&bad_ph).is_err());
+    }
+
+    #[test]
+    fn prepare_module_export_borrows_clean_cubins_and_matches_strip_and_prune() {
+        let empty = BTreeSet::new();
+        let with_debug = cubin();
+        let (stripped, globals) = prepare_module_export(&with_debug, &empty).unwrap();
+        assert!(matches!(stripped, std::borrow::Cow::Owned(_)));
+        assert_eq!(stripped.as_ref(), strip_debug(&with_debug).unwrap().as_slice());
+        assert_eq!(globals, global_symbols(&with_debug).unwrap());
+
+        // Rename `.debug_info` -> `.nv.extra00` (same length) so no debug sections or
+        // `assertFile_` symbols remain; `prepare_module_export` must borrow in-place.
+        let mut clean_only = with_debug;
+        let pos = clean_only
+            .windows(11)
+            .position(|w| w == b".debug_info")
+            .unwrap();
+        clean_only[pos..pos + 11].copy_from_slice(b".nv.extra00");
+        let (borrowed, clean_globals) = prepare_module_export(&clean_only, &empty).unwrap();
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(borrowed.as_ptr(), clean_only.as_ptr()));
+        assert_eq!(clean_globals, vec![".nv.reservedSmem.offset0", "weight_layout"]);
+
+        // An `assertFile_` symbol without debug sections still allocates and redacts.
+        let mut assert_only = clean_only;
+        let sym = assert_only
+            .windows(13)
+            .position(|w| w == b"weight_layout")
+            .unwrap();
+        assert_only[sym..sym + 13].copy_from_slice(b"assertFile_1\0");
+        let start = Elf::parse(&assert_only).unwrap().sections[5].offset;
+        assert_only[start..start + 8].copy_from_slice(b"/src/k\0\0");
+        let (redacted, _) = prepare_module_export(&assert_only, &empty).unwrap();
+        assert!(matches!(redacted, std::borrow::Cow::Owned(_)));
+        assert_eq!(&redacted[start..start + 8], b"kernel\0\0");
+        assert_eq!(redacted.as_ref(), strip_debug(&assert_only).unwrap().as_slice());
+
+        // Multi-kernel cubin pruning returns owned compacted bytes + surviving globals;
+        // once already pruned (no dead kernels, no debug sections), re-exporting borrows.
+        let multi = multi_kernel_cubin(false);
+        let keep_live = BTreeSet::from(["live_kernel"]);
+        let (pruned, pruned_globals) = prepare_module_export(&multi, &keep_live).unwrap();
+        assert!(matches!(pruned, std::borrow::Cow::Owned(_)));
+        assert_eq!(pruned.as_ref(), strip_and_prune(&multi, &keep_live).unwrap().as_slice());
+        assert_eq!(pruned_globals, vec!["shared_lut"]);
+
+        let (re_exported, re_globals) = prepare_module_export(&pruned, &keep_live).unwrap();
+        assert!(matches!(re_exported, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(re_exported.as_ptr(), pruned.as_ptr()));
+        assert_eq!(re_globals, vec!["shared_lut"]);
+    }
+
+    #[test]
+    fn prepare_module_export_validates_all_debug_sections_before_cloning() {
+        let shstrtab = b"\0.shstrtab\0.text\0.debug_info\0.debug_line\0";
+        let find = |needle: &[u8]| {
+            shstrtab
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap() as u32
+        };
+        let build = |second_flags: u64, overlap_text: bool| {
+            let mut elf = vec![0u8; 64 + 5 * 64];
+            elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            put(&mut elf, 40, 64, 8);
+            put(&mut elf, 58, 64, 2);
+            put(&mut elf, 60, 5, 2);
+            put(&mut elf, 62, 1, 2);
+            let mut add =
+                |i: usize, name: u32, kind: u32, flags: u64, data: &[u8], off: Option<u64>| -> u64 {
+                    let offset = off.unwrap_or(elf.len() as u64);
+                    let h = 64 + i * 64;
+                    put(&mut elf, h, name as u64, 4);
+                    put(&mut elf, h + 4, kind as u64, 4);
+                    put(&mut elf, h + 8, flags, 8);
+                    put(&mut elf, h + 24, offset, 8);
+                    put(&mut elf, h + 32, data.len() as u64, 8);
+                    if off.is_none() {
+                        elf.extend_from_slice(data);
+                    }
+                    offset
+                };
+            add(1, find(b".shstrtab"), 3, 0, shstrtab, None);
+            let text_off = add(2, find(b".text"), 1, 6, &[0x90; 16], None);
+            add(3, find(b".debug_info"), 1, 0, &[0xAA; 16], None);
+            add(
+                4,
+                find(b".debug_line"),
+                1,
+                second_flags,
+                &[0xBB; 16],
+                overlap_text.then_some(text_off),
+            );
+            elf
+        };
+
+        let empty = BTreeSet::new();
+        let alloc_debug = build(2, false);
+        assert!(
+            prepare_module_export(&alloc_debug, &empty)
+                .unwrap_err()
+                .to_string()
+                .contains("device-allocated")
+        );
+        let overlapping_debug = build(0, true);
+        assert!(
+            prepare_module_export(&overlapping_debug, &empty)
+                .unwrap_err()
+                .to_string()
+                .contains("overlaps executable metadata")
+        );
     }
 }

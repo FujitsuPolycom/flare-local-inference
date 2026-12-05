@@ -407,6 +407,36 @@ pub(crate) fn extract_retained(
     })
 }
 
+/// Whether `bytes` is empty or contains only zero bytes.
+///
+/// Folds each 64-byte cacheline into native-endian 64-bit words so dense
+/// blocks short-circuit on their first nonzero cacheline without per-byte
+/// branching, while all-zero blocks vectorize cleanly.
+#[inline]
+pub(crate) fn is_zero_block(bytes: &[u8]) -> bool {
+    let mut cachelines = bytes.chunks_exact(64);
+    for line in &mut cachelines {
+        let w0 = u64::from_ne_bytes(line[0..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(line[8..16].try_into().unwrap());
+        let w2 = u64::from_ne_bytes(line[16..24].try_into().unwrap());
+        let w3 = u64::from_ne_bytes(line[24..32].try_into().unwrap());
+        let w4 = u64::from_ne_bytes(line[32..40].try_into().unwrap());
+        let w5 = u64::from_ne_bytes(line[40..48].try_into().unwrap());
+        let w6 = u64::from_ne_bytes(line[48..56].try_into().unwrap());
+        let w7 = u64::from_ne_bytes(line[56..64].try_into().unwrap());
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
+            return false;
+        }
+    }
+    let mut words = cachelines.remainder().chunks_exact(8);
+    for word in &mut words {
+        if u64::from_ne_bytes(word.try_into().unwrap()) != 0 {
+            return false;
+        }
+    }
+    words.remainder().iter().all(|&byte| byte == 0)
+}
+
 /// Stream the nonzero 64 KiB blocks of every span, anchored at the span start
 /// rather than at the containing allocation. Blocks that are entirely zero are
 /// omitted, so a group's stored bytes do not depend on allocation placement.
@@ -431,7 +461,7 @@ where
                 .checked_add(offset)
                 .ok_or_else(|| invalid("weight span offset overflow"))?;
             read(&span.allocation, destination, block)?;
-            if block.iter().any(|byte| *byte != 0) {
+            if !is_zero_block(block) {
                 emit(span, offset, block)?;
             }
             offset += nbytes;
@@ -1227,5 +1257,90 @@ mod tests {
         assert_eq!(claimed.claim("device-0", 45, 60), vec![(45, 60)]);
         assert_eq!(claimed.ranges("device-0"), vec![(5, 60)]);
         assert!(claimed.claim("device-0", 10, 50).is_empty());
+    }
+
+    #[test]
+    fn is_zero_block_matches_byte_scan_across_cachelines_remainders_and_alignments() {
+        let lengths = [
+            0usize,
+            1,
+            7,
+            8,
+            9,
+            15,
+            63,
+            64,
+            65,
+            71,
+            72,
+            73,
+            127,
+            128,
+            129,
+            4095,
+            ELIDE_BLOCK as usize,
+            (ELIDE_BLOCK as usize) + 13,
+        ];
+        for &nbytes in &lengths {
+            let mut bytes = vec![0u8; nbytes];
+            assert!(is_zero_block(&bytes), "zero {nbytes}-byte slice");
+            if nbytes == 0 {
+                continue;
+            }
+            for index in [0, 7, 8, 63, 64, 127, 128, nbytes / 2, nbytes - 1] {
+                if index < nbytes {
+                    bytes[index] = 0x80;
+                    assert!(!is_zero_block(&bytes), "nonzero at {index} of {nbytes}");
+                    bytes[index] = 0;
+                }
+            }
+            assert!(is_zero_block(&bytes), "restored {nbytes}-byte slice");
+        }
+
+        let mut backing = vec![0u8; 160];
+        for shift in 0..16 {
+            let view = &mut backing[shift..shift + 131];
+            assert!(is_zero_block(view));
+            for pos in [0, 63, 64, 128, 130] {
+                view[pos] = 1;
+                assert!(!is_zero_block(view));
+                view[pos] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn for_each_owner_block_elides_all_zero_blocks_and_emits_nonzero_tails() {
+        let block = ELIDE_BLOCK as usize;
+        let mut backing = vec![0u8; 3 * block + 19];
+        backing[block + 63] = 0x42;
+        backing[3 * block + 18] = 0x01;
+        let spans = [PayloadSpan {
+            payload_offset: 0,
+            allocation: "arena".into(),
+            destination_offset: 0,
+            nbytes: backing.len() as u64,
+        }];
+        let mut emitted = Vec::new();
+        for_each_owner_block(
+            &spans,
+            &mut |_alloc, offset, out| {
+                let start = offset as usize;
+                out.copy_from_slice(&backing[start..start + out.len()]);
+                Ok(())
+            },
+            &mut |_span, offset, bytes| {
+                emitted.push((offset, bytes.len(), bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].0, block as u64);
+        assert_eq!(emitted[0].1, block);
+        assert_eq!(emitted[0].2[63], 0x42);
+        assert_eq!(emitted[1].0, (3 * block) as u64);
+        assert_eq!(emitted[1].1, 19);
+        assert_eq!(emitted[1].2[18], 0x01);
     }
 }
