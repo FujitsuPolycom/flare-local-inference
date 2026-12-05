@@ -26,51 +26,197 @@ use super::{
 };
 
 type Handle = *mut c_void;
+
+macro_rules! cuda_api {
+    (
+        $(
+            $(#[$meta:meta])*
+            $field:ident : $symbol:literal ( $($arg:ty),* )
+        );* $(;)?
+    ) => {
+        pub(crate) struct CudaApi {
+            $(
+                $(#[$meta])*
+                pub(crate) $field: unsafe extern "C" fn($($arg),*) -> c_int,
+            )*
+        }
+
+        impl CudaApi {
+            fn load(library: &Library) -> ExportResult<Self> {
+                // SAFETY: Each signature matches the NVIDIA CUDA driver ABI, and
+                // `Cuda` retains `library` for the lifetime of this function table.
+                unsafe {
+                    Ok(Self {
+                        $(
+                            $(#[$meta])*
+                            $field: *library.get(concat!($symbol, "\0").as_bytes())?,
+                        )*
+                    })
+                }
+            }
+        }
+    };
+}
+
+cuda_api! {
+    get_error_string: "cuGetErrorString"(c_int, *mut *const c_char);
+    ctx_get_current: "cuCtxGetCurrent"(*mut Handle);
+    ctx_set_current: "cuCtxSetCurrent"(Handle);
+    ctx_synchronize: "cuCtxSynchronize"();
+    ctx_get_device: "cuCtxGetDevice"(*mut c_int);
+    ctx_get_flags: "cuCtxGetFlags"(*mut c_uint);
+    ctx_get_cache_config: "cuCtxGetCacheConfig"(*mut c_int);
+    ctx_get_limit: "cuCtxGetLimit"(*mut usize, c_int);
+    device_get_attribute: "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
+    pointer_get_attribute: "cuPointerGetAttribute"(*mut c_void, c_int, u64);
+    mem_alloc: "cuMemAlloc_v2"(*mut u64, usize);
+    mem_free: "cuMemFree_v2"(u64);
+    mem_host_alloc: "cuMemHostAlloc"(*mut Handle, usize, c_uint);
+    mem_free_host: "cuMemFreeHost"(Handle);
+    memcpy_htod_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
+    memcpy_dtoh_async: "cuMemcpyDtoHAsync_v2"(Handle, u64, usize, Handle);
+    memset_d8: "cuMemsetD8_v2"(u64, u8, usize);
+    stream_create: "cuStreamCreate"(*mut Handle, c_uint);
+    stream_synchronize: "cuStreamSynchronize"(Handle);
+    stream_destroy: "cuStreamDestroy_v2"(Handle);
+    event_create: "cuEventCreate"(*mut Handle, c_uint);
+    event_record: "cuEventRecord"(Handle, Handle);
+    event_synchronize: "cuEventSynchronize"(Handle);
+    event_destroy: "cuEventDestroy_v2"(Handle);
+    func_get_module: "cuFuncGetModule"(*mut Handle, Handle);
+    func_get_name: "cuFuncGetName"(*mut *const c_char, Handle);
+    func_get_attribute: "cuFuncGetAttribute"(*mut c_int, c_int, Handle);
+    func_get_param_info: "cuFuncGetParamInfo"(Handle, usize, *mut usize, *mut usize);
+    kernel_get_function: "cuKernelGetFunction"(*mut Handle, Handle);
+    library_get_module: "cuLibraryGetModule"(*mut Handle, Handle);
+    module_get_global: "cuModuleGetGlobal_v2"(*mut u64, *mut usize, Handle, *const c_char);
+    tensor_map_replace_address: "cuTensorMapReplaceAddress"(*mut c_void, *mut c_void);
+    graph_exec_get_flags: "cuGraphExecGetFlags"(Handle, *mut u64);
+    graph_get_nodes: "cuGraphGetNodes"(Handle, *mut Handle, *mut usize);
+    graph_node_get_type: "cuGraphNodeGetType"(Handle, *mut c_int);
+    graph_kernel_node_get_params: "cuGraphKernelNodeGetParams_v2"(Handle, *mut KernelParams);
+    graph_kernel_node_get_attribute: "cuGraphKernelNodeGetAttribute"(Handle, c_int, *mut c_void);
+    graph_memcpy_node_get_params: "cuGraphMemcpyNodeGetParams"(Handle, *mut CopyParams);
+    graph_memset_node_get_params: "cuGraphMemsetNodeGetParams"(Handle, *mut MemsetParams);
+    graph_event_wait_node_get_event: "cuGraphEventWaitNodeGetEvent"(Handle, *mut Handle);
+    graph_get_edges: "cuGraphGetEdges_v2"(Handle, *mut Handle, *mut Handle, *mut [u8; 8], *mut usize);
+    #[cfg(test)]
+    init: "cuInit"(u32);
+    #[cfg(test)]
+    ctx_create: "cuCtxCreate_v2"(*mut Handle, u32, c_int);
+    #[cfg(test)]
+    memcpy_htod: "cuMemcpyHtoD_v2"(u64, *const u8, usize);
+    #[cfg(test)]
+    ctx_destroy: "cuCtxDestroy_v2"(Handle);
+}
+
+macro_rules! cuda_api_field {
+    ($api:expr, "cuCtxGetCurrent") => { $api.ctx_get_current };
+    ($api:expr, "cuCtxSetCurrent") => { $api.ctx_set_current };
+    ($api:expr, "cuCtxSynchronize") => { $api.ctx_synchronize };
+    ($api:expr, "cuCtxGetDevice") => { $api.ctx_get_device };
+    ($api:expr, "cuCtxGetFlags") => { $api.ctx_get_flags };
+    ($api:expr, "cuCtxGetCacheConfig") => { $api.ctx_get_cache_config };
+    ($api:expr, "cuCtxGetLimit") => { $api.ctx_get_limit };
+    ($api:expr, "cuDeviceGetAttribute") => { $api.device_get_attribute };
+    ($api:expr, "cuPointerGetAttribute") => { $api.pointer_get_attribute };
+    ($api:expr, "cuMemAlloc_v2") => { $api.mem_alloc };
+    ($api:expr, "cuMemFree_v2") => { $api.mem_free };
+    ($api:expr, "cuMemHostAlloc") => { $api.mem_host_alloc };
+    ($api:expr, "cuMemFreeHost") => { $api.mem_free_host };
+    ($api:expr, "cuMemcpyHtoDAsync_v2") => { $api.memcpy_htod_async };
+    ($api:expr, "cuMemcpyDtoHAsync_v2") => { $api.memcpy_dtoh_async };
+    ($api:expr, "cuMemsetD8_v2") => { $api.memset_d8 };
+    ($api:expr, "cuStreamCreate") => { $api.stream_create };
+    ($api:expr, "cuStreamSynchronize") => { $api.stream_synchronize };
+    ($api:expr, "cuStreamDestroy_v2") => { $api.stream_destroy };
+    ($api:expr, "cuEventCreate") => { $api.event_create };
+    ($api:expr, "cuEventRecord") => { $api.event_record };
+    ($api:expr, "cuEventSynchronize") => { $api.event_synchronize };
+    ($api:expr, "cuEventDestroy_v2") => { $api.event_destroy };
+    ($api:expr, "cuFuncGetModule") => { $api.func_get_module };
+    ($api:expr, "cuFuncGetName") => { $api.func_get_name };
+    ($api:expr, "cuFuncGetAttribute") => { $api.func_get_attribute };
+    ($api:expr, "cuFuncGetParamInfo") => { $api.func_get_param_info };
+    ($api:expr, "cuKernelGetFunction") => { $api.kernel_get_function };
+    ($api:expr, "cuLibraryGetModule") => { $api.library_get_module };
+    ($api:expr, "cuModuleGetGlobal_v2") => { $api.module_get_global };
+    ($api:expr, "cuTensorMapReplaceAddress") => { $api.tensor_map_replace_address };
+    ($api:expr, "cuGraphExecGetFlags") => { $api.graph_exec_get_flags };
+    ($api:expr, "cuGraphGetNodes") => { $api.graph_get_nodes };
+    ($api:expr, "cuGraphNodeGetType") => { $api.graph_node_get_type };
+    ($api:expr, "cuGraphKernelNodeGetParams_v2") => { $api.graph_kernel_node_get_params };
+    ($api:expr, "cuGraphKernelNodeGetAttribute") => { $api.graph_kernel_node_get_attribute };
+    ($api:expr, "cuGraphMemcpyNodeGetParams") => { $api.graph_memcpy_node_get_params };
+    ($api:expr, "cuGraphMemsetNodeGetParams") => { $api.graph_memset_node_get_params };
+    ($api:expr, "cuGraphEventWaitNodeGetEvent") => { $api.graph_event_wait_node_get_event };
+    ($api:expr, "cuGraphGetEdges_v2") => { $api.graph_get_edges };
+    ($api:expr, "cuInit") => { $api.init };
+    ($api:expr, "cuCtxCreate_v2") => { $api.ctx_create };
+    ($api:expr, "cuMemcpyHtoD_v2") => { $api.memcpy_htod };
+    ($api:expr, "cuCtxDestroy_v2") => { $api.ctx_destroy };
+}
+
 macro_rules! status {
-    ($cuda:expr, $name:literal, ($($ty:ty),*), $($arg:expr),* $(,)?) => {{
-        let function = unsafe { $cuda.symbol::<unsafe extern "C" fn($($ty),*) -> c_int>(concat!($name, "\0").as_bytes())? };
+    ($cuda:expr, $name:tt, ($($ty:ty),*), $($arg:expr),* $(,)?) => {{
+        let api = $cuda.api()?;
+        let function: unsafe extern "C" fn($($ty),*) -> c_int = cuda_api_field!(api, $name);
         unsafe { function($($arg),*) }
     }};
-    ($cuda:expr, $name:literal, ()) => {{
-        let function = unsafe { $cuda.symbol::<unsafe extern "C" fn() -> c_int>(concat!($name, "\0").as_bytes())? };
+    ($cuda:expr, $name:tt, ()) => {{
+        let api = $cuda.api()?;
+        let function: unsafe extern "C" fn() -> c_int = cuda_api_field!(api, $name);
         unsafe { function() }
     }};
 }
 macro_rules! cu {
-    ($cuda:expr, $name:literal, ($($ty:ty),*), $($arg:expr),* $(,)?) => {{
+    ($cuda:expr, $name:tt, ($($ty:ty),*), $($arg:expr),* $(,)?) => {{
         let status = status!($cuda, $name, ($($ty),*), $($arg),*);
         $cuda.check($name, status)
     }};
-    ($cuda:expr, $name:literal, ()) => {{ $cuda.check($name, status!($cuda, $name, ())) }};
+    ($cuda:expr, $name:tt, ()) => {{ $cuda.check($name, status!($cuda, $name, ())) }};
 }
 
-struct Cuda {
+pub(crate) struct Cuda {
     library: Library,
+    api: std::sync::OnceLock<CudaApi>,
 }
 impl Cuda {
-    fn new() -> ExportResult<Self> {
+    pub(crate) fn new() -> ExportResult<Self> {
         #[cfg(windows)]
         let library =
             unsafe { libloading::os::windows::Library::load_with_flags("nvcuda.dll", 0x800)? }
                 .into();
         #[cfg(not(windows))]
         let library = unsafe { Library::new("libcuda.so.1")? };
-        Ok(Self { library })
+        Ok(Self {
+            library,
+            api: std::sync::OnceLock::new(),
+        })
     }
-    unsafe fn symbol<T: Copy>(&self, name: &[u8]) -> ExportResult<T> {
-        Ok(*unsafe { self.library.get::<T>(name)? })
+    pub(crate) fn api(&self) -> ExportResult<&CudaApi> {
+        if let Some(api) = self.api.get() {
+            return Ok(api);
+        }
+        let loaded = CudaApi::load(&self.library)?;
+        let _ = self.api.set(loaded);
+        Ok(self.api.get().unwrap())
     }
     fn check(&self, name: &str, status: c_int) -> ExportResult<()> {
         if status == 0 {
             return Ok(());
         }
         let mut message = std::ptr::null();
-        let text = unsafe {
-            self.symbol::<unsafe extern "C" fn(c_int, *mut *const c_char) -> c_int>(
-                b"cuGetErrorString\0",
-            )
-        };
-        if let Ok(function) = text {
+        if let Some(api) = self.api.get() {
+            unsafe {
+                (api.get_error_string)(status, &mut message);
+            }
+        } else if let Ok(function) = unsafe {
+            self.library
+                .get::<unsafe extern "C" fn(c_int, *mut *const c_char) -> c_int>(
+                    b"cuGetErrorString\0",
+                )
+        } {
             unsafe {
                 function(status, &mut message);
             }
@@ -133,7 +279,7 @@ impl Drop for ContextGuard<'_> {
 
 #[repr(C)]
 #[derive(Default)]
-struct KernelParams {
+pub(crate) struct KernelParams {
     function: Handle,
     grid: [u32; 3],
     block: [u32; 3],
@@ -145,7 +291,7 @@ struct KernelParams {
 }
 #[repr(C)]
 #[derive(Default)]
-struct MemsetParams {
+pub(crate) struct MemsetParams {
     destination: u64,
     pitch: usize,
     value: u32,
@@ -170,7 +316,7 @@ struct CopyEndpoint {
 }
 #[repr(C)]
 #[derive(Default)]
-struct CopyParams {
+pub(crate) struct CopyParams {
     source: CopyEndpoint,
     destination: CopyEndpoint,
     width: usize,
@@ -435,18 +581,11 @@ unsafe fn argument_data(
 }
 
 fn function_layout(cuda: &Cuda, function: usize) -> ExportResult<Vec<(usize, usize)>> {
+    let get_param_info = cuda.api()?.func_get_param_info;
     let mut layout = Vec::new();
     for index in 0..4096usize {
         let (mut offset, mut size) = (0usize, 0usize);
-        let status = status!(
-            cuda,
-            "cuFuncGetParamInfo",
-            (Handle, usize, *mut usize, *mut usize),
-            function as Handle,
-            index,
-            &mut offset,
-            &mut size
-        );
+        let status = unsafe { get_param_info(function as Handle, index, &mut offset, &mut size) };
         if status == 1 {
             return Ok(layout);
         }
@@ -554,31 +693,106 @@ fn executable_flags(cuda: &Cuda, executable: usize) -> ExportResult<u64> {
     Ok(flags)
 }
 
-fn record_kernel(
+#[allow(clippy::type_complexity)]
+fn record_kernel_arguments(
     cuda: &Cuda,
+    context: usize,
     node: Handle,
     layouts: &mut BTreeMap<usize, Vec<(usize, usize)>>,
-) -> ExportResult<RecordedKernel> {
-    let (params, function) = kernel_params(cuda, node)?;
-    if let std::collections::btree_map::Entry::Vacant(entry) = layouts.entry(function) {
-        entry.insert(function_layout(cuda, function)?);
+    recorder: Option<&Recorder>,
+) -> ExportResult<(KernelParams, usize, Vec<u8>)> {
+    let (params, function, layout, arguments) = match recorder.filter(|r| r.is_active()) {
+        Some(recorder) => {
+            let mut outcome = None;
+            for _ in 0..8 {
+                let pre_epoch = recorder.unload_epoch();
+                let (params, function) = kernel_params(cuda, node)?;
+                if let Some(cached) = recorder.with_cached_function_layout(
+                    context,
+                    function,
+                    pre_epoch,
+                    |layout| unsafe { argument_data(&params, layout) },
+                ) {
+                    let (layout, parts) = cached?;
+                    outcome = Some((
+                        params,
+                        function,
+                        layout,
+                        parts.into_iter().flatten().collect(),
+                    ));
+                    break;
+                }
+                let mut module = std::ptr::null_mut();
+                cu!(
+                    cuda,
+                    "cuFuncGetModule",
+                    (*mut Handle, Handle),
+                    &mut module,
+                    function as Handle
+                )?;
+                let layout = function_layout(cuda, function)?;
+                if let Some((layout, parts)) = recorder.finish_missed_function_layout(
+                    context,
+                    module as usize,
+                    function,
+                    pre_epoch,
+                    layout,
+                    |layout| unsafe { argument_data(&params, layout) },
+                )? {
+                    outcome = Some((
+                        params,
+                        function,
+                        layout,
+                        parts.into_iter().flatten().collect(),
+                    ));
+                    break;
+                }
+            }
+            outcome.ok_or_else(|| invalid("captured function's module was unloaded during export"))?
+        }
+        None => {
+            let (params, function) = kernel_params(cuda, node)?;
+            let layout = match layouts.get(&function) {
+                Some(existing) => existing.clone(),
+                None => function_layout(cuda, function)?,
+            };
+            let arguments = unsafe { argument_data(&params, &layout)? }
+                .into_iter()
+                .flatten()
+                .collect();
+            (params, function, layout, arguments)
+        }
+    };
+    match layouts.entry(function) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(layout);
+        }
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            if entry.get() != &layout {
+                return Err(invalid(
+                    "captured function's module was unloaded during export",
+                ));
+            }
+        }
     }
-    let arguments = unsafe { argument_data(&params, &layouts[&function])? }
-        .into_iter()
-        .flatten()
-        .collect();
+    Ok((params, function, arguments))
+}
+
+fn record_kernel(
+    cuda: &Cuda,
+    context: usize,
+    node: Handle,
+    layouts: &mut BTreeMap<usize, Vec<(usize, usize)>>,
+    recorder: Option<&Recorder>,
+) -> ExportResult<RecordedKernel> {
+    let (params, function, arguments) =
+        record_kernel_arguments(cuda, context, node, layouts, recorder)?;
+    let get_attribute = cuda.api()?.graph_kernel_node_get_attribute;
     let mut attributes = Vec::new();
     let mut attribute_11 = false;
     for id in KERNEL_ATTRIBUTES {
         let mut value = [0u64; 8];
-        let status = status!(
-            cuda,
-            "cuGraphKernelNodeGetAttribute",
-            (Handle, c_int, *mut c_void),
-            node,
-            id,
-            value.as_mut_ptr().cast()
-        );
+        let status = unsafe { get_attribute(node, id, value.as_mut_ptr().cast()) };
         if id == 11 && status == 1 {
             continue;
         }
@@ -611,6 +825,7 @@ fn record_graph(
     cuda: &Cuda,
     graph: usize,
     flags: u64,
+    recorder: Option<&Recorder>,
     mut node_id: impl FnMut(usize) -> ExportResult<u64>,
 ) -> ExportResult<RecordedGraph> {
     let context = cuda.current()?;
@@ -633,7 +848,7 @@ fn record_graph(
     let mut result = Vec::with_capacity(ordered.len());
     for (_, node) in ordered {
         let operation = match node_kind(cuda, node)? {
-            0 => RecordedNode::Kernel(record_kernel(cuda, node, &mut layouts)?),
+            0 => RecordedNode::Kernel(record_kernel(cuda, context, node, &mut layouts, recorder)?),
             1 => {
                 let mut params = CopyParams::default();
                 cu!(
@@ -770,10 +985,14 @@ pub(crate) fn record_prepared_graph(
             "graph recording requires live template and executable handles",
         ));
     }
-    let cuda = Cuda::new()?;
-    record_graph(&cuda, graph, executable_flags(&cuda, executable)?, |node| {
-        recorder.graph_node_id(node)
-    })
+    let cuda = recorder.cuda()?;
+    record_graph(
+        cuda,
+        graph,
+        executable_flags(cuda, executable)?,
+        Some(recorder),
+        |node| recorder.graph_node_id(node),
+    )
 }
 
 pub(crate) fn record_prepared_template(
@@ -781,8 +1000,10 @@ pub(crate) fn record_prepared_template(
     flags: u64,
     recorder: &Recorder,
 ) -> ExportResult<RecordedGraph> {
-    let cuda = Cuda::new()?;
-    record_graph(&cuda, graph, flags, |node| recorder.graph_node_id(node))
+    let cuda = recorder.cuda()?;
+    record_graph(cuda, graph, flags, Some(recorder), |node| {
+        recorder.graph_node_id(node)
+    })
 }
 
 fn graph_metadata(
@@ -813,30 +1034,46 @@ fn graph_metadata(
         }
         return Ok(recorded);
     }
+    let flags = match graph.instantiate_flags {
+        Some(flags) => flags,
+        None => executable_flags(cuda, graph.executable)?,
+    };
+    if let Some(recorder) = recorder {
+        return Ok(Arc::new(record_graph(
+            cuda,
+            graph.graph,
+            flags,
+            Some(recorder),
+            |node| recorder.graph_node_id(node),
+        )?));
+    }
+    let mut get_node_id = None;
     Ok(Arc::new(record_graph(
         cuda,
         graph.graph,
-        match graph.instantiate_flags {
-            Some(flags) => flags,
-            None => executable_flags(cuda, graph.executable)?,
-        },
+        flags,
+        None,
         |node| {
-            if let Some(recorder) = recorder {
-                recorder.graph_node_id(node)
-            } else {
-                let library = cupti.ok_or_else(|| invalid("graph node ordering requires CUPTI"))?;
-                let function = unsafe {
-                    library.get::<unsafe extern "C" fn(Handle, *mut u64) -> c_int>(
-                        b"cuptiGetGraphNodeId\0",
-                    )?
-                };
-                let mut id = 0u64;
-                let status = unsafe { function(node as Handle, &mut id) };
-                if status != 0 {
-                    return Err(invalid(format!("cuptiGetGraphNodeId: CUPTI {status}")));
+            let function = match get_node_id {
+                Some(function) => function,
+                None => {
+                    let library =
+                        cupti.ok_or_else(|| invalid("graph node ordering requires CUPTI"))?;
+                    let resolved = unsafe {
+                        *library.get::<unsafe extern "C" fn(Handle, *mut u64) -> c_int>(
+                            b"cuptiGetGraphNodeId\0",
+                        )?
+                    };
+                    get_node_id = Some(resolved);
+                    resolved
                 }
-                Ok(id)
+            };
+            let mut id = 0u64;
+            let status = unsafe { function(node as Handle, &mut id) };
+            if status != 0 {
+                return Err(invalid(format!("cuptiGetGraphNodeId: CUPTI {status}")));
             }
+            Ok(id)
         },
     )?))
 }
@@ -2152,23 +2389,23 @@ fn write_record(output: &mut impl Write, message: &impl Message) -> ExportResult
 /// mapping table itself lives in Helios and is shared with Flare.
 fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
     let mut device: c_int = -1;
-    unsafe {
-        let get = cuda.symbol::<unsafe extern "C" fn(*mut c_int) -> c_int>(b"cuCtxGetDevice\0")?;
-        cuda.check("cuCtxGetDevice", get(&mut device))?;
-    }
-    let attribute = |name: &str, number: c_int, what: &[u8]| -> ExportResult<c_uint> {
+    cu!(cuda, "cuCtxGetDevice", (*mut c_int), &mut device)?;
+    let attribute = |number: c_int| -> ExportResult<c_uint> {
         let mut value: c_int = 0;
-        unsafe {
-            let get = cuda
-                .symbol::<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>(what)?;
-            cuda.check(name, get(&mut value, number, device))?;
-        }
+        cu!(
+            cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut value,
+            number,
+            device
+        )?;
         Ok(value as c_uint)
     };
-    let integrated = attribute("cuDeviceGetAttribute", 18, b"cuDeviceGetAttribute\0")?;
+    let integrated = attribute(18)?;
     if integrated != 0 {
-        let major = attribute("cuDeviceGetAttribute", 75, b"cuDeviceGetAttribute\0")?;
-        let minor = attribute("cuDeviceGetAttribute", 76, b"cuDeviceGetAttribute\0")?;
+        let major = attribute(75)?;
+        let minor = attribute(76)?;
         if let Some(platform) = helios_core::core::naming::platform_from_capability(major, minor) {
             return Ok(Some(platform.to_string()));
         }
@@ -2176,9 +2413,9 @@ fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
     // 33/34/50 are the PCI bus, slot, and domain of the device location; the
     // NVML product id comes from that device's PCI information, never from
     // these attributes.
-    let bus = attribute("cuDeviceGetAttribute", 33, b"cuDeviceGetAttribute\0")?;
-    let slot = attribute("cuDeviceGetAttribute", 34, b"cuDeviceGetAttribute\0")?;
-    let domain = attribute("cuDeviceGetAttribute", 50, b"cuDeviceGetAttribute\0")?;
+    let bus = attribute(33)?;
+    let slot = attribute(34)?;
+    let domain = attribute(50)?;
     let bus_id = std::ffi::CString::new(format!("{domain:04x}:{bus:02x}:{slot:02x}.0"))?;
     let nvml = helios_core::nvml::Nvml::load()
         .map_err(|error| invalid(format!("NVML is required to name an export: {error}")))?;
@@ -4867,7 +5104,581 @@ mod tests {
         let library = libloading::os::unix::Library::this().into();
         #[cfg(windows)]
         let library = libloading::os::windows::Library::this().unwrap().into();
-        Cuda { library }
+        Cuda {
+            library,
+            api: std::sync::OnceLock::new(),
+        }
+    }
+
+    mod stub_driver {
+        use super::*;
+        use std::cell::RefCell;
+
+        pub(super) struct StubKernel {
+            pub function: usize,
+            _arg_storage: Vec<Vec<u8>>,
+            pub param_ptrs: Vec<Handle>,
+        }
+
+        impl StubKernel {
+            pub(super) fn new(function: usize, _module: usize, args: Vec<Vec<u8>>) -> Self {
+                let mut param_ptrs: Vec<Handle> = args
+                    .iter()
+                    .map(|bytes| bytes.as_ptr() as *mut c_void)
+                    .collect();
+                // Trailing null sentinel traps any stale layout that indexes past `args.len()`.
+                param_ptrs.push(std::ptr::null_mut());
+                param_ptrs.push(std::ptr::null_mut());
+                Self {
+                    function,
+                    _arg_storage: args,
+                    param_ptrs,
+                }
+            }
+        }
+
+        #[derive(Default)]
+        pub(super) struct StubState {
+            pub context: usize,
+            pub exec_flags: u64,
+            pub nodes_by_graph: HashMap<usize, Vec<usize>>,
+            pub kernels_by_node: HashMap<usize, StubKernel>,
+            pub retired_kernels: Vec<StubKernel>,
+            pub layouts_by_func: HashMap<usize, Vec<(usize, usize)>>,
+            pub modules_by_func: HashMap<usize, usize>,
+            pub param_info_calls: usize,
+            pub on_get_nodes: Option<Box<dyn FnMut(&mut StubState)>>,
+            pub on_kernel_params: Option<Box<dyn FnMut(&mut StubState, usize)>>,
+            pub on_func_get_module: Option<Box<dyn FnMut(&mut StubState, usize)>>,
+        }
+
+        thread_local! {
+            pub(super) static STATE: RefCell<StubState> = RefCell::new(StubState::default());
+        }
+
+        unsafe extern "C" fn unimplemented() -> c_int {
+            999
+        }
+        unsafe extern "C" fn stub_error_string(_code: c_int, out: *mut *const c_char) -> c_int {
+            unsafe {
+                *out = c"stub error".as_ptr();
+            }
+            0
+        }
+        unsafe extern "C" fn stub_ctx_get_current(out: *mut Handle) -> c_int {
+            STATE.with(|cell| {
+                unsafe {
+                    *out = cell.borrow().context as Handle;
+                }
+                0
+            })
+        }
+        unsafe extern "C" fn stub_exec_get_flags(_exec: Handle, out: *mut u64) -> c_int {
+            STATE.with(|cell| {
+                unsafe {
+                    *out = cell.borrow().exec_flags;
+                }
+                0
+            })
+        }
+        unsafe extern "C" fn stub_graph_get_nodes(
+            graph: Handle,
+            nodes: *mut Handle,
+            count: *mut usize,
+        ) -> c_int {
+            STATE.with(|cell| {
+                if nodes.is_null() {
+                    let mut guard = cell.borrow_mut();
+                    if let Some(mut hook) = guard.on_get_nodes.take() {
+                        hook(&mut guard);
+                        guard.on_get_nodes = Some(hook);
+                    }
+                }
+                let guard = cell.borrow();
+                let Some(list) = guard.nodes_by_graph.get(&(graph as usize)) else {
+                    return 400;
+                };
+                unsafe {
+                    if !nodes.is_null() {
+                        let n = (*count).min(list.len());
+                        for (index, &handle) in list.iter().take(n).enumerate() {
+                            *nodes.add(index) = handle as Handle;
+                        }
+                        *count = n;
+                    } else {
+                        *count = list.len();
+                    }
+                }
+                0
+            })
+        }
+        unsafe extern "C" fn stub_node_get_type(_node: Handle, kind: *mut c_int) -> c_int {
+            unsafe {
+                *kind = 0;
+            }
+            0
+        }
+        unsafe extern "C" fn stub_kernel_node_get_params(
+            node: Handle,
+            out: *mut KernelParams,
+        ) -> c_int {
+            STATE.with(|cell| {
+                {
+                    let mut guard = cell.borrow_mut();
+                    if let Some(mut hook) = guard.on_kernel_params.take() {
+                        hook(&mut guard, node as usize);
+                        guard.on_kernel_params = Some(hook);
+                    }
+                }
+                let guard = cell.borrow();
+                let Some(kernel) = guard.kernels_by_node.get(&(node as usize)) else {
+                    return 400;
+                };
+                unsafe {
+                    *out = KernelParams {
+                        function: kernel.function as Handle,
+                        grid: [1, 1, 1],
+                        block: [32, 1, 1],
+                        shared: 0,
+                        params: kernel.param_ptrs.as_ptr() as *mut Handle,
+                        extra: std::ptr::null_mut(),
+                        kernel: std::ptr::null_mut(),
+                        context: guard.context as Handle,
+                    };
+                }
+                0
+            })
+        }
+        unsafe extern "C" fn stub_kernel_node_get_attribute(
+            _node: Handle,
+            id: c_int,
+            out: *mut c_void,
+        ) -> c_int {
+            if id == 11 {
+                return 1;
+            }
+            unsafe {
+                std::ptr::write_bytes(out.cast::<u8>(), 0, 64);
+            }
+            0
+        }
+        unsafe extern "C" fn stub_func_get_module(out: *mut Handle, function: Handle) -> c_int {
+            STATE.with(|cell| {
+                {
+                    let mut guard = cell.borrow_mut();
+                    if let Some(mut hook) = guard.on_func_get_module.take() {
+                        hook(&mut guard, function as usize);
+                        guard.on_func_get_module = Some(hook);
+                    }
+                }
+                let guard = cell.borrow();
+                let Some(&module) = guard.modules_by_func.get(&(function as usize)) else {
+                    return 400;
+                };
+                unsafe {
+                    *out = module as Handle;
+                }
+                0
+            })
+        }
+        unsafe extern "C" fn stub_func_get_param_info(
+            function: Handle,
+            index: usize,
+            offset: *mut usize,
+            size: *mut usize,
+        ) -> c_int {
+            STATE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                guard.param_info_calls += 1;
+                let Some(layout) = guard.layouts_by_func.get(&(function as usize)) else {
+                    return 400;
+                };
+                let Some(&(off, sz)) = layout.get(index) else {
+                    return 1;
+                };
+                unsafe {
+                    *offset = off;
+                    *size = sz;
+                }
+                0
+            })
+        }
+        unsafe extern "C" fn stub_graph_get_edges(
+            _graph: Handle,
+            _from: *mut Handle,
+            _to: *mut Handle,
+            _data: *mut [u8; 8],
+            count: *mut usize,
+        ) -> c_int {
+            unsafe {
+                *count = 0;
+            }
+            0
+        }
+        pub(super) unsafe extern "C" fn stub_cupti_node_id(node: usize, out: *mut u64) -> i32 {
+            unsafe {
+                *out = node as u64;
+            }
+            0
+        }
+
+        macro_rules! stub_fn {
+            ($($arg:ty),*) => {{
+                unsafe extern "C" fn f($(_: $arg),*) -> c_int {
+                    unsafe { unimplemented() }
+                }
+                f
+            }};
+        }
+
+        pub(super) fn cuda() -> Cuda {
+            let base = super::metadata_cuda();
+            let api = CudaApi {
+                get_error_string: stub_error_string,
+                ctx_get_current: stub_ctx_get_current,
+                ctx_set_current: stub_fn!(Handle),
+                ctx_synchronize: stub_fn!(),
+                ctx_get_device: stub_fn!(*mut c_int),
+                ctx_get_flags: stub_fn!(*mut c_uint),
+                ctx_get_cache_config: stub_fn!(*mut c_int),
+                ctx_get_limit: stub_fn!(*mut usize, c_int),
+                device_get_attribute: stub_fn!(*mut c_int, c_int, c_int),
+                pointer_get_attribute: stub_fn!(*mut c_void, c_int, u64),
+                mem_alloc: stub_fn!(*mut u64, usize),
+                mem_free: stub_fn!(u64),
+                mem_host_alloc: stub_fn!(*mut Handle, usize, c_uint),
+                mem_free_host: stub_fn!(Handle),
+                memcpy_htod_async: stub_fn!(u64, *const c_void, usize, Handle),
+                memcpy_dtoh_async: stub_fn!(Handle, u64, usize, Handle),
+                memset_d8: stub_fn!(u64, u8, usize),
+                stream_create: stub_fn!(*mut Handle, c_uint),
+                stream_synchronize: stub_fn!(Handle),
+                stream_destroy: stub_fn!(Handle),
+                event_create: stub_fn!(*mut Handle, c_uint),
+                event_record: stub_fn!(Handle, Handle),
+                event_synchronize: stub_fn!(Handle),
+                event_destroy: stub_fn!(Handle),
+                func_get_module: stub_func_get_module,
+                func_get_name: stub_fn!(*mut *const c_char, Handle),
+                func_get_attribute: stub_fn!(*mut c_int, c_int, Handle),
+                func_get_param_info: stub_func_get_param_info,
+                kernel_get_function: stub_fn!(*mut Handle, Handle),
+                library_get_module: stub_fn!(*mut Handle, Handle),
+                module_get_global: stub_fn!(*mut u64, *mut usize, Handle, *const c_char),
+                tensor_map_replace_address: stub_fn!(*mut c_void, *mut c_void),
+                graph_exec_get_flags: stub_exec_get_flags,
+                graph_get_nodes: stub_graph_get_nodes,
+                graph_node_get_type: stub_node_get_type,
+                graph_kernel_node_get_params: stub_kernel_node_get_params,
+                graph_kernel_node_get_attribute: stub_kernel_node_get_attribute,
+                graph_memcpy_node_get_params: stub_fn!(Handle, *mut CopyParams),
+                graph_memset_node_get_params: stub_fn!(Handle, *mut MemsetParams),
+                graph_event_wait_node_get_event: stub_fn!(Handle, *mut Handle),
+                graph_get_edges: stub_graph_get_edges,
+                init: stub_fn!(u32),
+                ctx_create: stub_fn!(*mut Handle, u32, c_int),
+                memcpy_htod: stub_fn!(u64, *const u8, usize),
+                ctx_destroy: stub_fn!(Handle),
+            };
+            let _ = base.api.set(api);
+            base
+        }
+    }
+
+    #[test]
+    fn cuda_api_caches_typed_function_table_and_rejects_missing_symbols() {
+        let missing = metadata_cuda();
+        assert!(missing.api().is_err());
+        assert!(missing.api.get().is_none());
+
+        stub_driver::STATE.with(|cell| {
+            *cell.borrow_mut() = stub_driver::StubState {
+                context: 0x1000,
+                exec_flags: 9,
+                layouts_by_func: HashMap::from([(0x11, vec![(0, 8), (8, 4)])]),
+                ..Default::default()
+            };
+        });
+        let cuda = stub_driver::cuda();
+        let first = cuda.api().unwrap() as *const CudaApi;
+        let second = cuda.api().unwrap() as *const CudaApi;
+        assert_eq!(first, second);
+        assert_eq!(cuda.current().unwrap(), 0x1000);
+        assert_eq!(executable_flags(&cuda, 0x77).unwrap(), 9);
+        assert_eq!(function_layout(&cuda, 0x11).unwrap(), vec![(0, 8), (8, 4)]);
+    }
+
+    #[test]
+    fn record_prepared_template_reuses_cached_layouts_and_ignores_unrelated_unloads() {
+        stub_driver::STATE.with(|cell| {
+            let mut state = stub_driver::StubState {
+                context: 0x1000,
+                exec_flags: 1,
+                ..Default::default()
+            };
+            state
+                .layouts_by_func
+                .insert(0x1001, vec![(0, 8), (8, 4)]);
+            state.layouts_by_func.insert(0x1002, vec![(0, 16)]);
+            state.modules_by_func.insert(0x1001, 0x5001);
+            state.modules_by_func.insert(0x1002, 0x5002);
+
+            state.nodes_by_graph.insert(0xA1, vec![1, 2, 3]);
+            state.kernels_by_node.insert(
+                1,
+                stub_driver::StubKernel::new(
+                    0x1001,
+                    0x5001,
+                    vec![0x1122_3344_5566_7788u64.to_le_bytes().to_vec(), 7u32.to_le_bytes().to_vec()],
+                ),
+            );
+            state.kernels_by_node.insert(
+                2,
+                stub_driver::StubKernel::new(
+                    0x1001,
+                    0x5001,
+                    vec![0x8877_6655_4433_2211u64.to_le_bytes().to_vec(), 9u32.to_le_bytes().to_vec()],
+                ),
+            );
+            state.kernels_by_node.insert(
+                3,
+                stub_driver::StubKernel::new(0x1002, 0x5002, vec![vec![0xAB; 16]]),
+            );
+
+            state.nodes_by_graph.insert(0xA2, vec![4, 5]);
+            state.kernels_by_node.insert(
+                4,
+                stub_driver::StubKernel::new(
+                    0x1001,
+                    0x5001,
+                    vec![0xCAFE_BABE_0000_0001u64.to_le_bytes().to_vec(), 42u32.to_le_bytes().to_vec()],
+                ),
+            );
+            state.kernels_by_node.insert(
+                5,
+                stub_driver::StubKernel::new(0x1002, 0x5002, vec![vec![0xCD; 16]]),
+            );
+            *cell.borrow_mut() = state;
+        });
+
+        let recorder = Arc::new(Recorder::test_active(
+            stub_driver::cuda(),
+            stub_driver::stub_cupti_node_id,
+        ));
+        recorder.test_register_standalone_module(0x5001, 0x1000);
+        recorder.test_register_standalone_module(0x5002, 0x1000);
+
+        let first = record_prepared_template(0xA1, 1, &recorder).unwrap();
+        assert_eq!(first.nodes.len(), 3);
+        let calls_after_first = stub_driver::STATE.with(|c| c.borrow().param_info_calls);
+        // 3 calls for 2-param 0x1001 (0, 1, sentinel) + 2 calls for 1-param 0x1002 (0, sentinel) = 5.
+        assert_eq!(calls_after_first, 5);
+
+        // Second graph hits the cross-graph cache with zero additional cuFuncGetParamInfo calls.
+        let second = record_prepared_template(0xA2, 1, &recorder).unwrap();
+        assert_eq!(
+            stub_driver::STATE.with(|c| c.borrow().param_info_calls),
+            calls_after_first
+        );
+        let RecordedNode::Kernel(ref k4) = second.nodes[0] else {
+            panic!("expected kernel node");
+        };
+        let mut expected_k4 = 0xCAFE_BABE_0000_0001u64.to_le_bytes().to_vec();
+        expected_k4.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(k4.arguments, expected_k4);
+
+        // Unrelated module, library, and context unloads — including one firing mid-recording —
+        // must neither abort recording nor evict unrelated standalone modules.
+        recorder.test_unload_module_enter(0x9999, 0x1000);
+        recorder.test_unload_module_exit(0x9999, 0x1000);
+        recorder.test_unload_library_enter(0x8888, 0x1000);
+        recorder.test_destroy_context(0x2000);
+
+        let hook_recorder = Arc::clone(&recorder);
+        stub_driver::STATE.with(|cell| {
+            cell.borrow_mut().on_kernel_params = Some(Box::new(move |_, node| {
+                if node == 4 {
+                    hook_recorder.test_unload_module_enter(0x7777, 0x1000);
+                    hook_recorder.test_unload_module_exit(0x7777, 0x1000);
+                }
+            }));
+        });
+        let third = record_prepared_grid_check(&recorder);
+        assert_eq!(third.nodes.len(), 2);
+        assert_eq!(
+            stub_driver::STATE.with(|c| c.borrow().param_info_calls),
+            calls_after_first
+        );
+        stub_driver::STATE.with(|c| *c.borrow_mut() = Default::default());
+
+        fn record_prepared_grid_check(recorder: &Recorder) -> RecordedGraph {
+            record_prepared_template(0xA2, 1, recorder).unwrap()
+        }
+    }
+
+    #[test]
+    fn record_prepared_template_prevents_stale_layout_read_when_cufunction_is_reused() {
+        stub_driver::STATE.with(|cell| {
+            let mut state = stub_driver::StubState {
+                context: 0x1000,
+                exec_flags: 1,
+                ..Default::default()
+            };
+            // Initial module 0x5001 at CUfunction 0x1001 has 3 × 16-byte parameters (48 bytes).
+            state
+                .layouts_by_func
+                .insert(0x1001, vec![(0, 16), (16, 16), (32, 16)]);
+            state.modules_by_func.insert(0x1001, 0x5001);
+            state.nodes_by_graph.insert(0xB1, vec![10]);
+            state.kernels_by_node.insert(
+                10,
+                stub_driver::StubKernel::new(
+                    0x1001,
+                    0x5001,
+                    vec![vec![0x11; 16], vec![0x22; 16], vec![0x33; 16]],
+                ),
+            );
+            state.nodes_by_graph.insert(0xB2, vec![20]);
+            *cell.borrow_mut() = state;
+        });
+
+        let recorder = Arc::new(Recorder::test_active(
+            stub_driver::cuda(),
+            stub_driver::stub_cupti_node_id,
+        ));
+        let first = record_prepared_template(0xB1, 1, &recorder).unwrap();
+        let RecordedNode::Kernel(ref k10) = first.nodes[0] else {
+            panic!("expected kernel");
+        };
+        assert_eq!(k10.arguments.len(), 48);
+
+        // Mid-recording of 0xB2 (inside `cuGraphGetNodes`, after `record_graph` starts),
+        // unload module 0x5001 and reuse the exact same CUfunction handle 0x1001 for a
+        // replacement 1-parameter 4-byte kernel whose `params` array has a null slot at index 1.
+        // Passing the stale 3-parameter cached layout to `argument_data` would hit null/OOB.
+        let hook_recorder = Arc::clone(&recorder);
+        stub_driver::STATE.with(|cell| {
+            cell.borrow_mut().on_get_nodes = Some(Box::new(move |state| {
+                hook_recorder.test_unload_module_enter(0x5001, 0x1000);
+                hook_recorder.test_unload_module_exit(0x5001, 0x1000);
+                state.modules_by_func.insert(0x1001, 0x5009);
+                state.layouts_by_func.insert(0x1001, vec![(0, 4)]);
+                state.kernels_by_node.insert(
+                    20,
+                    stub_driver::StubKernel::new(
+                        0x1001,
+                        0x5009,
+                        vec![0xDEAD_BEEFu32.to_le_bytes().to_vec()],
+                    ),
+                );
+            }));
+        });
+
+        let second = record_prepared_template(0xB2, 1, &recorder).unwrap();
+        let RecordedNode::Kernel(ref k20) = second.nodes[0] else {
+            panic!("expected kernel");
+        };
+        assert_eq!(k20.arguments, 0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(second.layouts[&0x1001], vec![(0, 4)]);
+
+        // If the kernel's own module unloads repeatedly between `kernel_params` and
+        // `finish_missed_function_layout`, recording fails cleanly without calling `argument_data`
+        // on mismatched parameters.
+        let fail_recorder = Arc::clone(&recorder);
+        stub_driver::STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.on_get_nodes = None;
+            state.nodes_by_graph.insert(0xB3, vec![30]);
+            state.modules_by_func.insert(0x2002, 0x6001);
+            state.layouts_by_func.insert(0x2002, vec![(0, 16), (16, 16)]);
+            // Only 1 parameter pointer is populated (index 1 is null), so calling `argument_data`
+            // with the 2-parameter layout would return `"null argument"` instead of `"unloaded"`.
+            state.kernels_by_node.insert(
+                30,
+                stub_driver::StubKernel::new(0x2002, 0x6001, vec![vec![0x55; 16]]),
+            );
+            state.on_func_get_module = Some(Box::new(move |_, func| {
+                if func == 0x2002 {
+                    fail_recorder.test_unload_module_enter(0x6001, 0x1000);
+                }
+            }));
+        });
+        let err = record_prepared_template(0xB3, 1, &recorder).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("captured function's module was unloaded during export"),
+            "unexpected error: {err}"
+        );
+
+        // Post-`kernel_params` cache-miss ABA swap: `kernel_params` reads a 1-parameter
+        // `params` array for module 0x7001 at `CUfunction` 0x3003 (cold miss), and before
+        // `cuFuncGetModule` / `finish_missed_function_layout` run, module 0x7001 unloads and
+        // fresh module 0x7002 reuses `CUfunction` 0x3003 with a 3-parameter layout.
+        // Passing 0x7002's 3-parameter layout to 0x7001's 1-parameter `params` would read
+        // the null sentinel at index 1; `finish_missed_function_layout` must reject the
+        // stale `pre_epoch` and retry `kernel_params` cleanly.
+        let aba_recorder = Arc::clone(&recorder);
+        let mut swapped_once = false;
+        let calls_before_aba = stub_driver::STATE.with(|c| c.borrow().param_info_calls);
+        stub_driver::STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.on_func_get_module = None;
+            state.nodes_by_graph.insert(0xB4, vec![40]);
+            state.modules_by_func.insert(0x3003, 0x7001);
+            state.layouts_by_func.insert(0x3003, vec![(0, 8)]);
+            state.kernels_by_node.insert(
+                40,
+                stub_driver::StubKernel::new(
+                    0x3003,
+                    0x7001,
+                    vec![0x1111_2222_3333_4444u64.to_le_bytes().to_vec()],
+                ),
+            );
+            state.on_func_get_module = Some(Box::new(move |state, func| {
+                if func == 0x3003 && !swapped_once {
+                    swapped_once = true;
+                    aba_recorder.test_unload_module_enter(0x7001, 0x1000);
+                    aba_recorder.test_unload_module_exit(0x7001, 0x1000);
+                    aba_recorder.test_register_standalone_module(0x7002, 0x1000);
+                    state.modules_by_func.insert(0x3003, 0x7002);
+                    state
+                        .layouts_by_func
+                        .insert(0x3003, vec![(0, 8), (8, 8), (16, 8)]);
+                    if let Some(previous) = state.kernels_by_node.insert(
+                        40,
+                        stub_driver::StubKernel::new(
+                            0x3003,
+                            0x7002,
+                            vec![
+                                10u64.to_le_bytes().to_vec(),
+                                20u64.to_le_bytes().to_vec(),
+                                30u64.to_le_bytes().to_vec(),
+                            ],
+                        ),
+                    ) {
+                        state.retired_kernels.push(previous);
+                    }
+                }
+            }));
+        });
+        recorder.test_register_standalone_module(0x7001, 0x1000);
+        let recovered = record_prepared_template(0xB4, 1, &recorder).unwrap();
+        let RecordedNode::Kernel(ref k40) = recovered.nodes[0] else {
+            panic!("expected kernel");
+        };
+        let mut expected_k40 = Vec::new();
+        expected_k40.extend_from_slice(&10u64.to_le_bytes());
+        expected_k40.extend_from_slice(&20u64.to_le_bytes());
+        expected_k40.extend_from_slice(&30u64.to_le_bytes());
+        assert_eq!(k40.arguments, expected_k40);
+        assert_eq!(recovered.layouts[&0x3003], vec![(0, 8), (8, 8), (16, 8)]);
+        // 4 calls on the rejected first attempt + 4 calls on the clean retry = 8 calls.
+        assert_eq!(
+            stub_driver::STATE.with(|c| c.borrow().param_info_calls) - calls_before_aba,
+            8
+        );
+
+        stub_driver::STATE.with(|c| *c.borrow_mut() = Default::default());
     }
 
     fn recorded_kernel_graph() -> (RecordedGraph, Vec<Kernel>, Vec<Vec<(usize, usize)>>) {
