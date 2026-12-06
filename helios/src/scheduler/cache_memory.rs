@@ -832,6 +832,36 @@ impl RequestScheduler {
             }
         }
     }
+
+    /// Unique KV page ids excluded by the aliased backing ranges of `snapshots`.
+    pub(super) fn snapshot_backing_pages(
+        &self,
+        snapshots: impl IntoIterator<Item = SnapshotId>,
+    ) -> usize {
+        if self.snapshot_pages.is_empty() {
+            return 0;
+        }
+        let mut ranges: Vec<(u32, u32)> = snapshots
+            .into_iter()
+            .filter_map(|id| self.snapshot_pages.get(id.0 as usize))
+            .filter(|r| r.start < r.end)
+            .map(|r| (r.start, r.end))
+            .collect();
+        if ranges.is_empty() {
+            return 0;
+        }
+        ranges.sort_unstable();
+        let (mut total, mut lo, mut hi) = (0usize, ranges[0].0, ranges[0].1);
+        for &(start, end) in &ranges[1..] {
+            if start <= hi {
+                hi = hi.max(end);
+            } else {
+                total += (hi - lo) as usize;
+                (lo, hi) = (start, end);
+            }
+        }
+        total + (hi - lo) as usize
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -2858,5 +2888,481 @@ mod tests {
             assert_eq!(scratch.capacity(), cap_after_first);
         }
         s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn solo_growable_decoder_with_aliased_prefix_snapshot_finishes_instead_of_preempting() {
+        let mut s = super::super::tests::scheduler(1, 10, 2);
+        s.share_snapshot_pages(&[6..10, 6..10]).unwrap();
+        let seed_spec = super::super::tests::spec(128, 1);
+        let seed_prompt = seed_spec.prompt.clone();
+        let seed = s.admit(seed_spec).unwrap();
+        let mut fence = 1;
+        while s.request(seed).unwrap().phase != RequestPhase::Finishing {
+            super::super::tests::sample_round(&mut s, fence);
+            fence += 1;
+            assert!(fence < 200);
+        }
+        let checkpoint = s.finish(seed).unwrap().unwrap();
+        assert_eq!(s.stats().snapshot_backing_pages, 4);
+
+        let mut prompt = seed_prompt;
+        prompt.extend(std::iter::repeat_n(9u32, 12));
+        let handle = s
+            .admit(RequestSpec {
+                prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 400)
+            })
+            .unwrap();
+        assert_eq!(s.request(handle).unwrap().prefix(), Some(checkpoint));
+
+        while s.request(handle).unwrap().phase != RequestPhase::Finishing {
+            super::super::tests::sample_round(&mut s, fence);
+            fence += 1;
+            assert!(fence < 1000, "request never finished");
+            assert!(
+                !s.request(handle).unwrap().preempted(),
+                "solo decoder pinned by its own aliased snapshot must finish early rather than self-preempt"
+            );
+        }
+        let request = s.request(handle).unwrap();
+        assert!(!request.preempted());
+        assert!(request.consumed_tokens + 2 > 6 * 64);
+        assert_eq!(s.stats().preemptions, 0);
+    }
+
+    #[test]
+    fn overlapping_ancestor_chain_compacts_and_steps_down_by_deduplicated_alias_backing() {
+        use crate::cache::RetentionRole;
+        // 10-page pool with overlapping snapshot ranges:
+        // s0 = 8..10 (2 backing pages, ancestor A) and s1 = 4..10 (6 backing pages, child B).
+        let mut s = super::super::tests::scheduler(1, 10, 2);
+        s.share_snapshot_pages(&[8..10, 4..10]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let mut history = PrefixHistory::new([9; 32]);
+        let prompt_tokens: Vec<u32> = (0..128).collect();
+        history.append(&prompt_tokens, &[]).unwrap();
+        let anc_a = publish_at(
+            &mut s,
+            &history,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let child_b = publish_at(
+            &mut s,
+            &history,
+            Some(anc_a),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        assert_eq!(s.stats().snapshot_backing_pages, 6);
+        // Direct union deduplication: 8..10 ∪ 4..10 = 6 (not 2 + 6 = 8), identical ranges = 6.
+        assert_eq!(s.snapshot_backing_pages([SnapshotId(0)]), 2);
+        assert_eq!(s.snapshot_backing_pages([SnapshotId(1)]), 6);
+        assert_eq!(s.snapshot_backing_pages([SnapshotId(0), SnapshotId(1)]), 6);
+        assert_eq!(s.snapshot_backing_pages([SnapshotId(1), SnapshotId(0)]), 6);
+
+        // Prompt needs 7 KV pages + 1 growable output page = 8 total KV pages:
+        // - With child_b (6 backing pages): 8 + 6 = 14 > 10 (does not fit).
+        // - Stepping down to anc_a (2 backing pages): 8 + 2 = 10 <= 10 (fits!).
+        // Admission must evict child_b (reclaiming 4..8 + PageId(1)) and reuse anc_a.
+        let mut long_prompt = prompt_tokens.clone();
+        long_prompt.extend(std::iter::repeat_n(42u32, 64 * 5));
+        let handle = s
+            .admit(RequestSpec {
+                prompt: long_prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 400)
+            })
+            .unwrap();
+        let req = s.request(handle).unwrap();
+        assert_eq!(req.prefix(), Some(anc_a));
+        assert_eq!(req.phase, RequestPhase::Restore);
+        assert!(s.cache.checkpoint(child_b).is_err());
+        assert_eq!(s.stats().snapshot_backing_pages, 2);
+        s.cancel(handle).unwrap();
+
+        // Now verify overlapping chain compaction under solo decode:
+        // s0 = 4..8 (4 pages), s1 = 6..10 (4 pages, overlaps 6..8 -> union = 6 pages).
+        let mut s2 = super::super::tests::scheduler(1, 10, 2);
+        s2.share_snapshot_pages(&[4..8, 6..10]).unwrap();
+        s2.reserve_snapshot_id(SnapshotId(0));
+        s2.reserve_snapshot_id(SnapshotId(1));
+        assert!(s2.free_pages.remove(&PageId(0)));
+        assert!(s2.free_pages.remove(&PageId(1)));
+        let a2 = publish_at(
+            &mut s2,
+            &history,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let b2 = publish_at(
+            &mut s2,
+            &history,
+            Some(a2),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        assert_eq!(s2.stats().snapshot_backing_pages, 6);
+        // Request reusing b2 starts with 2 shared + 2 reserved = 4 KV pages;
+        // compacting a2 releases 4..6 so only b2's 6..10 (4 backing pages) remain,
+        // letting it decode up to 10 - 4 = 6 pages (384 tokens) and finish without preempting.
+        let mut p2 = prompt_tokens;
+        p2.extend(std::iter::repeat_n(7u32, 12));
+        let h2 = s2
+            .admit(RequestSpec {
+                prompt: p2,
+                growable_output: true,
+                ..super::super::tests::spec(1, 400)
+            })
+            .unwrap();
+        assert_eq!(s2.request(h2).unwrap().prefix(), Some(b2));
+        let mut fence = 1;
+        while s2.request(h2).unwrap().phase != RequestPhase::Finishing {
+            super::super::tests::sample_round(&mut s2, fence);
+            fence += 1;
+            assert!(fence < 1000, "request never finished");
+            assert!(!s2.request(h2).unwrap().preempted());
+        }
+        assert!(s2.request(h2).unwrap().consumed_tokens + 2 > 6 * 64);
+        assert_eq!(s2.stats().preemptions, 0);
+    }
+
+    #[test]
+    fn admission_with_aliased_prefix_exceeding_pool_falls_back_cold_and_preserves_cache_on_impossible_request() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(1, 10, 3);
+        s.share_snapshot_pages(&[6..10, 6..10, 6..10]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        assert!(s.free_pages.remove(&PageId(2)));
+        let mut h_prefix = PrefixHistory::new([9; 32]);
+        let prefix_tokens: Vec<u32> = (0..128).collect();
+        h_prefix.append(&prefix_tokens, &[]).unwrap();
+        let cached_prefix = publish_at(
+            &mut s,
+            &h_prefix,
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let unrelated = publish_at(
+            &mut s,
+            &history_fill(99, 64),
+            None,
+            64,
+            vec![PageId(2)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+
+        // (1) Request exceeding total pool (> 10 pages) must return Context without evicting cache.
+        let mut huge_prompt = prefix_tokens.clone();
+        huge_prompt.extend(std::iter::repeat_n(5u32, 64 * 8)); // 10 pages + 1 growable = 11 > 10
+        let err = s
+            .admit(RequestSpec {
+                prompt: huge_prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 400)
+            })
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Admission(crate::AdmissionError::Context(_))));
+        assert_eq!(s.stats().snapshot_evictions, 0);
+        assert!(s.cache.checkpoint(cached_prefix).is_ok());
+        assert!(s.cache.checkpoint(unrelated).is_ok());
+
+        // (2) Inbound restore whose own snapshot backing makes total_kv_pages + 4 > 10
+        // must fail Capacity immediately without wiping unrelated checkpoints.
+        let mut mid_prompt = prefix_tokens.clone();
+        mid_prompt.extend(std::iter::repeat_n(6u32, 64 * 5)); // 7 pages + 1 growable = 8 <= 10, 8+4=12 > 10
+        let mid_spec = RequestSpec {
+            prompt: mid_prompt,
+            growable_output: true,
+            ..super::super::tests::spec(1, 400)
+        };
+        let plan = s.plan_admission(&mid_spec).unwrap();
+        let inbound_key = plan.history().key_at(192).unwrap();
+        let inbound_err = s
+            .admit_planned(
+                mid_spec.clone(),
+                plan.clone(),
+                Some(InboundRequest {
+                    key: inbound_key,
+                    consumed_tokens: 192,
+                    pages: 1,
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            inbound_err,
+            crate::Error::Admission(crate::AdmissionError::Capacity(_))
+        ));
+        assert_eq!(
+            s.stats().snapshot_evictions,
+            0,
+            "impossible inbound restore must not evict unrelated checkpoints"
+        );
+        assert!(s.cache.checkpoint(unrelated).is_ok());
+
+        // (3) Non-inbound admission of the same 7-page prompt (8 total KV pages <= 10,
+        // 8 + 4 = 12 > 10 with cached_prefix) must step down to cold and admit cleanly.
+        let admitted = s.admit_planned(mid_spec, plan, None).unwrap();
+        let req = s.request(admitted.handle).unwrap();
+        assert_eq!(req.prefix(), None);
+        assert_eq!(req.phase, RequestPhase::Initialize);
+        assert_eq!(req.consumed_tokens, 0);
+        s.cancel(admitted.handle).unwrap();
+    }
+
+    #[test]
+    fn two_active_growable_decoders_with_aliased_snapshots_still_preempt_newest() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 12, 2);
+        s.share_snapshot_pages(&[8..10, 10..12]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let mut h = PrefixHistory::new([9; 32]);
+        let base_tokens: Vec<u32> = (0..128).collect();
+        h.append(&base_tokens, &[]).unwrap();
+        // Ancestor A (s0 = 8..10, 2 backing pages) -> Child B (s1 = 10..12, 2 backing pages).
+        let anc_a = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let child_b = publish_at(
+            &mut s,
+            &h,
+            Some(anc_a),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        // Older pins child_b (2 shared + 2 backing = 4 own pages);
+        // Newer pins anc_a (blocking compaction of anc_a while newer is live).
+        let mut older_prompt = base_tokens;
+        older_prompt.extend(std::iter::repeat_n(11u32, 12));
+        let older = s
+            .admit(RequestSpec {
+                prompt: older_prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 600)
+            })
+            .unwrap();
+        assert_eq!(s.request(older).unwrap().prefix(), Some(child_b));
+
+        let mut newer_prompt: Vec<u32> = (0..64).collect();
+        newer_prompt.extend(std::iter::repeat_n(22u32, 12));
+        let newer = s
+            .admit(RequestSpec {
+                prompt: newer_prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 400)
+            })
+            .unwrap();
+        assert_eq!(s.request(newer).unwrap().prefix(), Some(anc_a));
+
+        let mut fence = 1;
+        while !s.request(newer).unwrap().preempted() {
+            super::super::tests::sample_round(&mut s, fence);
+            fence += 1;
+            assert!(fence < 1000, "newer request was never preempted");
+            assert!(
+                !s.request(older).unwrap().preempted(),
+                "older request must not be preempted before newer"
+            );
+            assert_ne!(
+                s.request(older).unwrap().phase,
+                RequestPhase::Finishing,
+                "older request must preempt newer rather than prematurely finishing"
+            );
+        }
+        assert_eq!(s.stats().preemptions, 1);
+        // Once newer cancels/finishes and releases anc_a's direct pin, anc_a compacts into child_b
+        // and older continues decoding up to 12 - 2 = 10 pages (640 tokens) without self-preempting.
+        s.cancel(newer).unwrap();
+        while s.request(older).unwrap().phase != RequestPhase::Finishing {
+            super::super::tests::sample_round(&mut s, fence);
+            fence += 1;
+            assert!(fence < 2000, "older request never finished");
+            assert!(!s.request(older).unwrap().preempted());
+        }
+        assert!(s.request(older).unwrap().consumed_tokens + 2 > 10 * 64);
+        assert_eq!(s.stats().preemptions, 1);
+    }
+
+    #[test]
+    fn inbound_alias_fit_excludes_parent_pages_and_checks_existing_ticket_waiters() {
+        use crate::cache::RetentionRole;
+
+        // (1) creating == true: 12-page pool, s0 = 6..9 (3 pages), s1 = 9..12 (3 pages),
+        // s2 = 2..9 (7 pages). Parent C holds s0 and KV page 9 (inside s1), while unrelated U
+        // holds s2 and KV page 0. An inbound restore needing 6 total KV pages fits with s1 by
+        // backing count alone (6 + 6 <= 12), but s1 is blocked by C's pinned page 9 and s2
+        // exceeds the pool (6 + 7 > 12). Admission must reject Capacity with 0 evictions.
+        let mut s = super::super::tests::scheduler(1, 12, 3);
+        s.share_snapshot_pages(&[6..9, 9..12, 2..9]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert!(s.free_pages.remove(&PageId(9)));
+        assert!(s.free_pages.remove(&PageId(0)));
+        let mut h = PrefixHistory::new([9; 32]);
+        let prefix_tokens: Vec<u32> = (0..128).collect();
+        h.append(&prefix_tokens, &[]).unwrap();
+        let parent_c = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(9)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let unrelated_u = publish_at(
+            &mut s,
+            &history_fill(77, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let mut prompt = prefix_tokens.clone();
+        prompt.extend(std::iter::repeat_n(3u32, 64 * 3)); // 5 prompt pages + 1 growable = 6 KV pages
+        let spec_6 = RequestSpec {
+            prompt,
+            growable_output: true,
+            ..super::super::tests::spec(1, 400)
+        };
+        let plan = s.plan_admission(&spec_6).unwrap();
+        assert_eq!(plan.lookup.checkpoint, Some(parent_c));
+        let key_128 = plan.history().key_at(128).unwrap();
+        let err = s
+            .admit_planned(
+                spec_6,
+                plan,
+                Some(InboundRequest {
+                    key: key_128,
+                    consumed_tokens: 128,
+                    pages: 1,
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))));
+        assert_eq!(s.stats().snapshot_evictions, 0);
+        assert!(s.cache.checkpoint(unrelated_u).is_ok());
+
+        // (2) creating == false: 10-page pool, 3 snapshots aliased to 6..10 (4 pages).
+        // Request 1 creates an inbound ticket for key_128 (3 + 4 <= 10); request 2 joins
+        // the same ticket with 7 total KV pages (7 + 4 = 11 > 10) and must fail Capacity
+        // before ensure_resources without evicting unrelated checkpoint U2.
+        let mut s2 = super::super::tests::scheduler(2, 10, 3);
+        s2.share_snapshot_pages(&[6..10, 6..10, 6..10]).unwrap();
+        s2.reserve_snapshot_id(SnapshotId(0));
+        s2.reserve_snapshot_id(SnapshotId(1));
+        assert!(s2.free_pages.remove(&PageId(0)));
+        assert!(s2.free_pages.remove(&PageId(1)));
+        let _parent2 = publish_at(
+            &mut s2,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let unrelated_u2 = publish_at(
+            &mut s2,
+            &history_fill(88, 64),
+            None,
+            64,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let short_spec = RequestSpec {
+            prompt: prefix_tokens.clone(), // 2 prompt pages + 1 growable = 3 KV pages
+            growable_output: true,
+            ..super::super::tests::spec(1, 400)
+        };
+        let short_plan = s2.plan_admission(&short_spec).unwrap();
+        let key2 = short_plan.history().key_at(128).unwrap();
+        let first = s2
+            .admit_planned(
+                short_spec,
+                short_plan,
+                Some(InboundRequest {
+                    key: key2,
+                    consumed_tokens: 128,
+                    pages: 1,
+                }),
+            )
+            .unwrap();
+        assert!(first.ticket.is_some());
+        assert!(s2.cache.checkpoint(unrelated_u2).is_ok());
+
+        let mut long_prompt = prefix_tokens;
+        long_prompt.extend(std::iter::repeat_n(4u32, 64 * 4)); // 6 prompt pages + 1 growable = 7 KV pages
+        let long_spec = RequestSpec {
+            prompt: long_prompt,
+            growable_output: true,
+            ..super::super::tests::spec(1, 400)
+        };
+        let long_plan = s2.plan_admission(&long_spec).unwrap();
+        let join_err = s2
+            .admit_planned(
+                long_spec,
+                long_plan,
+                Some(InboundRequest {
+                    key: key2,
+                    consumed_tokens: 128,
+                    pages: 1,
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            join_err,
+            crate::Error::Admission(crate::AdmissionError::Capacity(_))
+        ));
+        assert_eq!(s2.stats().snapshot_evictions, 0);
+        assert!(s2.cache.checkpoint(unrelated_u2).is_ok());
+        assert_eq!(s2.stats().inbound_waiting, 1);
     }
 }

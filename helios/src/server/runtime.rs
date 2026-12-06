@@ -1635,9 +1635,7 @@ impl<'a> Worker<'a> {
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
-                self.metrics
-                    .pending
-                    .store(self.pending.len() as u64, Ordering::Relaxed);
+                self.update_pending_metric();
             }
             self.metrics.scheduler_trace.details(|| {
                 use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
@@ -1682,6 +1680,13 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    fn update_pending_metric(&self) {
+        self.metrics.pending.store(
+            (self.pending.len() + self.parked.len()) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
     fn idle_wait(&self) -> std::time::Duration {
         if self
             .store
@@ -1720,6 +1725,7 @@ impl<'a> Worker<'a> {
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
         self.begin_pool_lookups(&mut requests);
         self.pending.extend(requests);
+        self.update_pending_metric();
     }
 
     /// Starts a pool lookup for each request that will consult the store. Nothing
@@ -1887,10 +1893,12 @@ impl<'a> Worker<'a> {
                 } else {
                     incoming.record_cancelled();
                 }
+                progress = true;
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
                 incoming.reject_admission("logprobs are not available in this model core".into());
+                progress = true;
                 continue;
             }
             let plan_refreshed = if let Some(store) =
@@ -1961,6 +1969,7 @@ impl<'a> Worker<'a> {
                 Ok(handle) => handle,
                 // Pages are short: wait for running requests to finish or yield theirs.
                 Err(Error::Admission(AdmissionError::Capacity(_))) => {
+                    self.metrics.scheduler(self.scheduler.stats());
                     incoming.blocked = Some(resources);
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -1970,6 +1979,7 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => {
                     incoming.reject_admission(error);
+                    progress = true;
                     continue;
                 }
             };
@@ -1986,6 +1996,7 @@ impl<'a> Worker<'a> {
             {
                 self.scheduler.cancel(handle)?;
                 incoming.fail(error);
+                progress = true;
                 continue;
             }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
@@ -2008,6 +2019,7 @@ impl<'a> Worker<'a> {
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                    self.metrics.scheduler(self.scheduler.stats());
                     incoming.blocked = Some(resources);
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -2015,6 +2027,7 @@ impl<'a> Worker<'a> {
                     }
                 } else {
                     incoming.fail(error);
+                    progress = true;
                 }
                 continue;
             }
@@ -4058,8 +4071,20 @@ fn admit_with_host_store(
         }
         Ok((admitted.handle, Some(LookupOutcome::Admitted)))
     })();
-    if result.is_ok() && let Some(key) = reused {
-        store.reused(key);
+    if let Ok((handle, outcome)) = &result {
+        let reused_key = if *outcome == Some(crate::offload::LookupOutcome::Admitted) {
+            reused
+        } else {
+            scheduler
+                .request(*handle)
+                .ok()
+                .and_then(|request| request.prefix())
+                .and_then(|id| scheduler.cache().checkpoint(id).ok())
+                .map(|node| node.prefix())
+        };
+        if let Some(key) = reused_key {
+            store.reused(key);
+        }
     }
     result
 }

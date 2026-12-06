@@ -12441,3 +12441,227 @@ fn fresh_and_deferred_collision_with_progress_processes_once_and_credits_retry_s
         1
     );
 }
+
+#[test]
+fn parked_readmission_with_aliased_prefix_avoids_livelock_and_handles_midstream_context() {
+    use crate::frontend::images::{
+        ImageEncoding, ImageInput, ImageLimits, ImageProcessor, ImageSettings, PreparedImageInput,
+        RgbImage,
+    };
+
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 1024;
+    fixture.config.limits.max_active = 1;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 10;
+    fixture.config.limits.snapshots = 2;
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 64,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+    };
+    let vision_contract: crate::model::contract::PreparedContract =
+        serde_json::from_str(include_str!("../../../tests/support/contracts/qwen38.json")).unwrap();
+    fixture.config.contract.frontend = vision_contract.frontend;
+
+    let processor =
+        Arc::new(ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap());
+    let rgb = RgbImage::new(32, 32, vec![128; 32 * 32 * 3]).unwrap();
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 32, 32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(rgb.pixels()).unwrap();
+    }
+    let desc = processor.describe_image(&rgb).unwrap();
+    let tokens = desc.geometry.tokens;
+    fixture.config.contract.vision.features_per_request = tokens.max(64);
+    fixture.config.contract.vision.patch_capacities = vec![desc.geometry.patches.max(256)];
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.share_snapshot_pages(&[6..10, 6..10]).unwrap();
+
+    // Seed two cached checkpoints: prefix C (2 pages = 128 tokens, 4 backing pages) and unrelated U (1 page).
+    let _prefix_c = unpinned_checkpoint(&mut worker, 1, 128);
+    let unrelated_u = unpinned_checkpoint(&mut worker, 2, 64);
+    assert_eq!(worker.scheduler.stats().snapshot_backing_pages, 4);
+
+    // (1) Parked continuation whose prompt (10 pages = 640 tokens + 1 growable = 11 > 10) exceeds
+    // the entire pool must emit AdmissionRejected(Context), increment failed, clear parked,
+    // and NOT evict unrelated_u.
+    let (mut huge_in, mut huge_gen) = fixture.incoming(vec![1; 640], 16);
+    huge_in.readmitted = true;
+    huge_in.notify_admission(Ok(()));
+    huge_in.emit(GenerationEvent::Token(3));
+    worker.parked.push_back((
+        huge_in,
+        Parked {
+            last_token: Some(3),
+            stops: super::super::stops::TokenStops::new(vec![], fixture.config.contract.vocabulary)
+                .unwrap(),
+            text_stops: None,
+            carried: Carried {
+                prompt_tokens: Some(64),
+                reused_prompt_tokens: Some(0),
+                generated_tokens: 1,
+                seed: Some(7),
+                last_output_ns: None,
+            },
+            checkpoint_accounting: Default::default(),
+            held_logprobs: VecDeque::new(),
+            reasoning: None,
+        },
+    ));
+    worker.update_pending_metric();
+    assert_eq!(worker.metrics.pending.load(Ordering::Relaxed), 1);
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.update_pending_metric();
+    assert!(worker.parked.is_empty());
+    assert_eq!(worker.metrics.pending.load(Ordering::Relaxed), 0);
+    assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.scheduler.stats().snapshot_evictions, 0);
+    assert!(worker.scheduler.cache().checkpoint(unrelated_u).is_ok());
+    assert!(matches!(
+        huge_gen.events.try_recv(),
+        Ok(GenerationEvent::Token(3))
+    ));
+    assert!(matches!(
+        huge_gen.events.try_recv(),
+        Ok(GenerationEvent::AdmissionRejected(Error::Admission(
+            AdmissionError::Context(_)
+        )))
+    ));
+
+    // (2) Parked multimodal continuation with 7 pages (8 total KV pages <= 10, 8 + 4 = 12 > 10)
+    // whose decoded image lease was already released on prior admission must fall back to cold
+    // readmission (consumed = 0) instead of livelocking, retain the image in selected_images,
+    // and materialize it cleanly from its encoded bytes.
+    let encoded_source = processor.encoded_source(
+        ImageEncoding::Png,
+        Arc::from(png_bytes.into_boxed_slice()),
+        Some(rgb),
+    );
+    let image_input = PreparedImageInput::new(
+        ImageInput {
+            description: desc,
+            source: encoded_source,
+        },
+        0..tokens,
+        0..tokens,
+        processor,
+    );
+    // Simulate prior admission having released the cached decoded image bytes.
+    image_input.release_decoded();
+
+    let (mut parked_in, _parked_gen) = fixture.incoming(vec![1; 448], 16);
+    parked_in.readmitted = true;
+    parked_in.notify_admission(Ok(()));
+    parked_in.prompt.conditioned_inputs = vec![image_input];
+    worker.parked.push_back((
+        parked_in,
+        Parked {
+            last_token: Some(1),
+            stops: super::super::stops::TokenStops::new(vec![], fixture.config.contract.vocabulary)
+                .unwrap(),
+            text_stops: None,
+            carried: Carried {
+                prompt_tokens: Some(128),
+                reused_prompt_tokens: Some(128),
+                generated_tokens: 320,
+                seed: Some(7),
+                last_output_ns: None,
+            },
+            checkpoint_accounting: Default::default(),
+            held_logprobs: VecDeque::new(),
+            reasoning: None,
+        },
+    ));
+    worker.update_pending_metric();
+    assert_eq!(worker.metrics.pending.load(Ordering::Relaxed), 1);
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.update_pending_metric();
+    assert!(
+        worker.parked.is_empty(),
+        "parked continuation exceeding limits.pages - pinned_backing must readmit cold rather than livelock"
+    );
+    assert_eq!(worker.metrics.pending.load(Ordering::Relaxed), 0);
+    let active = worker.active[0].as_ref().expect("parked request admitted");
+    let live = worker.scheduler.request(active.request).unwrap();
+    assert_eq!(live.prefix(), None);
+    assert_eq!(live.consumed_tokens, 0);
+    assert_eq!(active.selected_images.len(), 1);
+    assert!(active.selected_images[0].materialize().is_ok());
+}
+
+#[test]
+fn idle_enqueue_updates_pending_metric_and_host_store_fallback_skips_evicted_reuse() {
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 1024;
+    fixture.config.limits.max_active = 1;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 10;
+    fixture.config.limits.snapshots = 3;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    worker
+        .scheduler
+        .share_snapshot_pages(&[6..10, 6..10, 6..10])
+        .unwrap();
+
+    // Seed resident prefix C (128 tokens, 4 backing pages) and unrelated U (64 tokens).
+    let _prefix_c = unpinned_checkpoint(&mut worker, 1, 128);
+    let _unrelated_u = unpinned_checkpoint(&mut worker, 2, 64);
+
+    // Build a host hit extending C to 192 tokens (+1 page) for a 448-token prompt
+    // (7 prompt pages + 1 growable = 8 KV pages; 8 + 4 = 12 > 10 for both inbound and C).
+    let (incoming, _gen, mut hit) = incoming_with_hit(&fixture, vec![1; 448], 16, 192);
+    hit.pages = 1;
+    hit.estimated_seconds = 0.001;
+    let mut store = FakeStore::new(Some(hit));
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+
+    // Simulate idle Worker::run recv_timeout -> enqueue while pool lookup is still pending:
+    // metrics.pending must reflect the queued item immediately and stay 1 after Continue(false).
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.metrics.pending.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(
+        worker.metrics.pending.load(Ordering::Relaxed),
+        1,
+        "idle enqueue followed by deferred admit must not leave flare_pending_requests at 0"
+    );
+
+    // Clear the pending pool wait and admit: impossible aliased inbound returns Capacity,
+    // falls back to cold admission (CapacityRejected) without fetching, and must not mark
+    // evicted prefix C as reused in the host store.
+    worker.pending[0].pool_lookup = None;
+    fake_store(&mut worker).pooled = false;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.update_pending_metric();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.metrics.pending.load(Ordering::Relaxed), 0);
+    let active = worker.active[0].as_ref().expect("fallback request admitted");
+    let live = worker.scheduler.request(active.request).unwrap();
+    assert_eq!(live.prefix(), None);
+    assert_eq!(live.consumed_tokens, 0);
+    assert_eq!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CapacityRejected)
+    );
+    let store = fake_store(&mut worker);
+    assert!(store.fetched.is_empty());
+    assert!(
+        store.reused.is_empty(),
+        "stepping down past resident prefix C must not report C as reused to host store"
+    );
+}

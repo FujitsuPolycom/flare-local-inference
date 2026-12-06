@@ -3800,7 +3800,7 @@ fn shutdown_release_drops_inbound_tickets_and_their_ancestor_pins() {
 
 /// Plans, commits, and completes one step: state transfers complete as copies, and every
 /// other lane consumes its tokens and samples one more.
-fn sample_round(scheduler: &mut RequestScheduler, fence: u64) -> ScheduledStep {
+pub(super) fn sample_round(scheduler: &mut RequestScheduler, fence: u64) -> ScheduledStep {
     let plan = scheduler.plan().unwrap();
     let step = plan.step.clone();
     scheduler.commit(&plan, Fence(fence)).unwrap();

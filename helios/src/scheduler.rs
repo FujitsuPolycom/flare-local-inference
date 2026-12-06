@@ -1508,11 +1508,12 @@ impl RequestScheduler {
             }
             let held = request.shared_pages.len()
                 + request.private_pages.len()
-                + request.reserved_pages.len();
+                + request.reserved_pages.len()
+                + self.request_own_snapshot_backing_pages(request);
             let missing = self
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
-            if held + missing <= self.limits.pages as usize {
+            if held.saturating_add(missing) <= self.limits.pages as usize {
                 if self.pending_page_count() < missing {
                     starved = true;
                 }
@@ -1720,6 +1721,40 @@ impl RequestScheduler {
         self.admit_planned_with_checkpoint_accounting(spec, plan, inbound, None)
     }
 
+    /// Aliased KV backing pages irreversibly excluded by snapshots owned or directly
+    /// pinned by `request` (excluding revocable anchor guards and compactable ancestors).
+    fn request_own_snapshot_backing_pages(&self, request: &LiveRequest) -> usize {
+        let snapshots = [
+            request.prefix_snapshot,
+            request.window_snapshot,
+            request.terminal_snapshot,
+            request.message_snapshot,
+            request.prompt_snapshot,
+            request.checkpoint_capture.map(|capture| capture.snapshot),
+        ];
+        self.snapshot_backing_pages(snapshots.into_iter().flatten())
+    }
+
+    /// Walks up from `id` to the deepest ready ancestor whose own aliased snapshot backing
+    /// leaves room for `total_kv_pages`, or falls back to a cold miss if none fits.
+    fn fit_lookup_to_pool(&self, id: CheckpointId, total_kv_pages: usize) -> Result<Lookup> {
+        for ancestor in self.cache.chain(id)?.into_iter().skip(1) {
+            let node = self.cache.checkpoint(ancestor)?;
+            if node.ready()
+                && total_kv_pages.saturating_add(self.snapshot_backing_pages([node.snapshot()]))
+                    <= self.limits.pages as usize
+            {
+                return Ok(Lookup {
+                    checkpoint: Some(ancestor),
+                    consumed_tokens: node.prefix().consumed_tokens,
+                    pages: self.cache.page_chain(ancestor)?,
+                    snapshot: Some(node.snapshot()),
+                });
+            }
+        }
+        Ok(Lookup::default())
+    }
+
     pub fn admit_planned_with_checkpoint_accounting(
         &mut self,
         spec: RequestSpec,
@@ -1729,11 +1764,9 @@ impl RequestScheduler {
     ) -> Result<Admitted> {
         let AdmissionPlan {
             history,
-            lookup,
+            mut lookup,
             core_parameters,
         } = plan;
-        // Lookups count once per admitted request, not per attempt of a waiting one.
-        let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = &inbound {
             let consumed = inbound.consumed_tokens;
@@ -1749,12 +1782,60 @@ impl RequestScheduler {
             }
         }
         let slot = self.free_slot()?;
+        let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
+        let total_kv_pages =
+            self.admission_pages(spec.prompt.len(), spec.max_new_tokens, spec.growable_output, 0);
+        if total_kv_pages > self.limits.pages as usize {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Context,
+                "request needs more KV pages than this server holds",
+            ));
+        }
+        if inbound.is_none()
+            && let Some(id) = lookup.checkpoint
+            && total_kv_pages.saturating_add(self.snapshot_backing_pages(lookup.snapshot))
+                > self.limits.pages as usize
+        {
+            lookup = self.fit_lookup_to_pool(id, total_kv_pages)?;
+        }
+        // Lookups count once per admitted request, not per attempt of a waiting one.
+        let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let consumed = inbound
             .as_ref()
             .map_or(lookup.consumed_tokens, |inbound| inbound.consumed_tokens);
         let creating = inbound
             .as_ref()
             .is_some_and(|inbound| !self.tickets.contains_key(&inbound.key));
+        if let Some(inbound) = &inbound {
+            let limit = self.limits.pages as usize;
+            let fits_pool = if creating {
+                (0..self.limits.snapshots).map(SnapshotId).any(|s| {
+                    lookup.snapshot != Some(s)
+                        && self
+                            .snapshot_pages
+                            .get(s.0 as usize)
+                            .is_none_or(|range| !lookup.pages.iter().any(|page| range.contains(&page.0)))
+                        && total_kv_pages.saturating_add(
+                            self.snapshot_backing_pages(lookup.snapshot.into_iter().chain([s])),
+                        ) <= limit
+                })
+            } else {
+                let ticket = &self.tickets[&inbound.key];
+                let parent_snap = ticket
+                    .parent
+                    .and_then(|p| self.cache.checkpoint(p).ok())
+                    .map(|n| n.snapshot());
+                total_kv_pages.saturating_add(
+                    self.snapshot_backing_pages(parent_snap.into_iter().chain([ticket.snapshot])),
+                ) <= limit
+            };
+            if !fits_pool {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Capacity,
+                    "inbound checkpoint snapshot backing exceeds pool capacity",
+                ));
+            }
+        }
         // The request pins its own prefix; a new ticket pins the ancestor instead.
         let pinned = if inbound.is_none() || creating {
             lookup.checkpoint
@@ -1764,22 +1845,12 @@ impl RequestScheduler {
         if let Some(id) = pinned {
             self.cache.pin(id)?;
         }
-        let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
             spec.prompt.len(),
             spec.max_new_tokens,
             spec.growable_output,
             consumed,
         );
-        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
-            if let Some(id) = pinned {
-                self.cache.unpin(id)?;
-            }
-            return Err(crate::Error::admission(
-                crate::AdmissionError::Context,
-                "request needs more KV pages than this server holds",
-            ));
-        }
         let (ticket_pages, ticket_snapshots) = match &inbound {
             Some(inbound) if creating => (inbound.pages, 1),
             _ => (0, 0),
