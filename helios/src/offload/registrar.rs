@@ -24,6 +24,18 @@ impl HostRegistrar for CudaRegistrar {
         Ok(Box::new(registration))
     }
 
+    fn try_register(
+        &self,
+        context: usize,
+        address: usize,
+        bytes: usize,
+    ) -> Result<Option<Box<dyn Registration>>> {
+        // SAFETY: Same lifetime invariant as `register`; returns `Ok(None)` when
+        // host pinning is unavailable on an integrated-memory GPU.
+        let registration = unsafe { cuda::try_register_host(context, address, bytes) }?;
+        Ok(registration.map(|reg| Box::new(reg) as Box<dyn Registration>))
+    }
+
     fn map_split(&self, requests: &[(usize, i32, usize)]) -> Result<Box<dyn SplitMapping>> {
         Ok(Box::new(cuda::map_device_host_parts(requests)?))
     }

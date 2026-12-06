@@ -184,13 +184,19 @@ impl PrefixCacheOffload {
                 Some(budget) => budget,
                 None => host_pool_budget(memory)?,
             } / layout.page_record_bytes;
-            (target_intake_slots(
-                layout,
-                inputs.max_active,
-                inputs.integrated,
-            ) as u64)
-                .min(budget)
-                .max(intake_slots(layout, 1) as u64)
+            let two_window = intake_slots(layout, 1) as u64;
+            if inputs.integrated {
+                let compact = compact_intake_slots(layout) as u64;
+                if budget < two_window {
+                    compact
+                } else {
+                    two_window
+                }
+            } else {
+                (intake_slots(layout, inputs.max_active) as u64)
+                    .min(budget)
+                    .max(two_window)
+            }
         } else {
             0
         };
@@ -226,6 +232,13 @@ impl PrefixCacheOffload {
 /// disk streaming reserve when local disk is configured).
 pub fn intake_slots(layout: &Layout, max_active: usize) -> usize {
     2 * max_active * layout.row_slots() + 2 * slab::WINDOW_PAGES
+}
+
+/// Minimum slots for compact single-window disk streaming on memory-constrained
+/// integrated-memory GPUs: one continuation row plus one
+/// [`slab::COMPACT_WINDOW_PAGES`] page window.
+pub fn compact_intake_slots(layout: &Layout) -> usize {
+    layout.row_slots() + slab::COMPACT_WINDOW_PAGES
 }
 
 /// Bounded foreground capture headroom inside the warm retention region
@@ -441,6 +454,9 @@ impl Prepared {
                     details.push(format!("allocate {}", elapsed_seconds(allocate)));
                 }
             } else {
+                if pool.unpinned() {
+                    details.push("unpinned".to_owned());
+                }
                 if let Some(populate) = self.timings.slab_populate {
                     details.push(format!("populate {}", elapsed_seconds(populate)));
                 }
@@ -788,10 +804,23 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
                 let started = Instant::now();
                 let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
                 timings.slab_populate = Some(started.elapsed());
-                on_step(&format!("registering {size_label} host slab with CUDA"));
-                let started = Instant::now();
-                pool.register(registrar, context)?;
-                timings.cuda_register = Some(started.elapsed());
+                if integrated && directory.is_some() && intake < required_intake {
+                    // Compact disk intake activates only on tight unified-memory hosts;
+                    // keep staging pageable so integrated pinned-memory headroom stays
+                    // free for runtime buffers allocated during server startup.
+                    pool.mark_unpinned()?;
+                } else {
+                    on_step(&format!("registering {size_label} host slab with CUDA"));
+                    let started = Instant::now();
+                    if integrated {
+                        if pool.try_register(registrar, context)? {
+                            timings.cuda_register = Some(started.elapsed());
+                        }
+                    } else {
+                        pool.register(registrar, context)?;
+                        timings.cuda_register = Some(started.elapsed());
+                    }
+                }
                 pool
             }
         };

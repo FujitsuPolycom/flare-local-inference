@@ -21,11 +21,14 @@ use std::{
 
 use crate::{Error, InboundTicket, JobId, PageId, Result, StateSlotId};
 
+#[cfg(test)]
+use super::plan_windows;
 use super::{
-    Buffers, FetchSegment, Owner, Resources, TransportEvent, WINDOWS_IN_FLIGHT, WindowPlan,
+    Buffers, FetchSegment, Owner, Resources, TransportEvent, WINDOW_PAGES, WINDOWS_IN_FLIGHT,
+    WindowPlan,
     copier::{self, Direction},
     disk::{self, Operation},
-    invalid, is_packed_content_error, lock, plan_windows,
+    invalid, is_packed_content_error, lock, plan_windows_sized,
     record::Header,
 };
 
@@ -320,11 +323,64 @@ impl DeviceCoalescer {
         }
     }
 
-    fn staged_slots(&self) -> usize {
+    pub(super) fn staged_slots(&self) -> usize {
         self.shared_windows
             .values()
             .map(|win| win.buffers.slot_count())
             .sum()
+    }
+
+    fn record_has_slot_blocked_raw(
+        &self,
+        id: JobId,
+        resources: &Resources,
+        outbound_slots: usize,
+    ) -> bool {
+        if !self.has_window_credit(id) {
+            return false;
+        }
+        let Some(record) = self.device_inbound.get(&id) else {
+            return false;
+        };
+        if resources.pool.is_none() {
+            return false;
+        }
+        let free = resources.free_slots();
+        let reachable_free =
+            free.saturating_add(self.staged_slots().saturating_add(outbound_slots));
+        if reachable_free <= free {
+            return false;
+        }
+        let transfers = lock(&resources.transfers);
+        let layout = transfers.layout();
+        record.plans.iter().enumerate().any(|(idx, plan)| {
+            if record.started[idx] {
+                return false;
+            }
+            let packed = record.segments[plan.segment]
+                .segment
+                .expected
+                .header()
+                .packed
+                .is_some();
+            if packed {
+                return false;
+            }
+            let needed = layout.record_slots(plan.count, plan.row);
+            needed > free && needed <= reachable_free
+        })
+    }
+
+    /// True when at least one active device fetch is waiting for in-flight
+    /// staging slots to drain before allocating its next raw window.
+    pub(super) fn has_slot_blocked_window(
+        &self,
+        resources: &Resources,
+        outbound_slots: usize,
+    ) -> bool {
+        self.device_inbound
+            .keys()
+            .any(|&id| self.record_has_slot_blocked_raw(id, resources, outbound_slots))
     }
 
     fn next_shared_segment_id(&mut self) -> SharedSegmentId {
@@ -384,6 +440,7 @@ impl DeviceCoalescer {
         id: JobId,
         plan: Vec<FetchSegment>,
         ticket: &InboundTicket,
+        raw_window_pages: usize,
     ) -> Result<()> {
         let pages: usize = plan.iter().map(|segment| segment.pages as usize).sum();
         if pages != ticket.pages.len() {
@@ -398,9 +455,20 @@ impl DeviceCoalescer {
                 "fetch plan must take the row from its last record only",
             ));
         }
-        let plans = plan_windows(
-            plan.iter()
-                .map(|segment| (segment.first_page, segment.pages as usize, segment.row)),
+        let plans = plan_windows_sized(
+            plan.iter().map(|segment| {
+                let window_pages = if segment.header.packed.is_some() {
+                    WINDOW_PAGES
+                } else {
+                    raw_window_pages
+                };
+                (
+                    segment.first_page,
+                    segment.pages as usize,
+                    segment.row,
+                    window_pages,
+                )
+            }),
             true,
         );
         let mut segments = Vec::with_capacity(plan.len());
@@ -706,6 +774,7 @@ impl DeviceCoalescer {
         demand: &HashMap<WindowKey, usize>,
         resources: &Resources,
         outbound_slots: usize,
+        allow_raw: bool,
     ) -> Option<usize> {
         let record = self.device_inbound.get(&id)?;
         resources.pool.as_ref()?;
@@ -726,6 +795,9 @@ impl DeviceCoalescer {
                 .header()
                 .packed
                 .is_some();
+            if !packed && !allow_raw {
+                continue;
+            }
             let needed = if packed {
                 0
             } else {
@@ -834,12 +906,15 @@ impl DeviceCoalescer {
         outbound_slots: usize,
     ) {
         let mut demand = None;
+        let mut raw_alloc_blocked = false;
         for &id in ids {
             while self.has_window_credit(id) {
                 if self.attach_pending(id, demand.as_mut(), resources) {
                     continue;
                 }
-                if resources.free_slots() == 0 && !self.device_inbound[&id].has_unstarted_packed() {
+                if (raw_alloc_blocked || resources.free_slots() == 0)
+                    && !self.device_inbound[&id].has_unstarted_packed()
+                {
                     break;
                 }
                 if demand.is_none() {
@@ -850,6 +925,7 @@ impl DeviceCoalescer {
                     demand.as_ref().unwrap(),
                     resources,
                     outbound_slots,
+                    !raw_alloc_blocked,
                 ) else {
                     break;
                 };
@@ -862,6 +938,10 @@ impl DeviceCoalescer {
                 ) {
                     break;
                 }
+            }
+            if !raw_alloc_blocked && self.record_has_slot_blocked_raw(id, resources, outbound_slots)
+            {
+                raw_alloc_blocked = true;
             }
         }
     }

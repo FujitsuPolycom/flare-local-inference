@@ -448,15 +448,18 @@ impl Drop for HostRegistration {
     }
 }
 
-/// Register `nbytes` at `address`, which must be page aligned, as portable
-/// page-locked memory with `context` current. The range stays mapped and
-/// unchanged in size until the registration is dropped. The context must stay live
-/// through unregistration.
-pub(crate) unsafe fn register_host(
+/// `CUDA_ERROR_OUT_OF_MEMORY` (2) or `CUDA_ERROR_NOT_SUPPORTED` (801), returned
+/// when `cuMemHostRegister_v2` cannot pin a host slab on an integrated GPU.
+fn is_host_register_fallback(status: c_int) -> bool {
+    matches!(status, 2 | 801)
+}
+
+unsafe fn register_host_inner(
     context: usize,
     address: usize,
     nbytes: usize,
-) -> Result<HostRegistration> {
+    allow_fallback: bool,
+) -> Result<Option<HostRegistration>> {
     let page = crate::os::page_size();
     if address == 0 || !address.is_multiple_of(page) || nbytes == 0 {
         return Err(Error::execution(
@@ -472,10 +475,11 @@ pub(crate) unsafe fn register_host(
     // guarantees the range stays mapped until the registration is dropped.
     unsafe {
         driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
-        driver.check(
-            "cuMemHostRegister_v2",
-            (driver.host_register)(address as Handle, nbytes, HOST_REGISTER_PORTABLE),
-        )?;
+        let status = (driver.host_register)(address as Handle, nbytes, HOST_REGISTER_PORTABLE);
+        if allow_fallback && is_host_register_fallback(status) {
+            return Ok(None);
+        }
+        driver.check("cuMemHostRegister_v2", status)?;
     }
     // Own the registration before querying its device alias so a failed query
     // unregisters the range. Registered memory can have disjoint CPU and GPU
@@ -500,7 +504,31 @@ pub(crate) unsafe fn register_host(
             ),
         )?;
     }
-    Ok(registration)
+    Ok(Some(registration))
+}
+
+/// Register `nbytes` at `address`, which must be page aligned, as portable
+/// page-locked memory with `context` current. The range stays mapped and
+/// unchanged in size until the registration is dropped. The context must stay live
+/// through unregistration.
+pub(crate) unsafe fn register_host(
+    context: usize,
+    address: usize,
+    nbytes: usize,
+) -> Result<HostRegistration> {
+    unsafe { register_host_inner(context, address, nbytes, false) }
+        .map(|reg| reg.expect("register_host without fallback returns Some on Ok"))
+}
+
+/// Like [`register_host`], returning `Ok(None)` when `cuMemHostRegister_v2`
+/// returns `CUDA_ERROR_OUT_OF_MEMORY` or `CUDA_ERROR_NOT_SUPPORTED` so callers
+/// on integrated-memory GPUs can fall back to unpinned host transfers.
+pub(crate) unsafe fn try_register_host(
+    context: usize,
+    address: usize,
+    nbytes: usize,
+) -> Result<Option<HostRegistration>> {
+    unsafe { register_host_inner(context, address, nbytes, true) }
 }
 
 /// Pinned host memory in one reserved address range, split into parts that
@@ -883,6 +911,41 @@ impl Stream {
             self.driver.check("cuMemcpyAsync", unsafe {
                 (self.driver.copy_async)(dst, src, size, self.handle as Handle)
             })?;
+        }
+        Ok(())
+    }
+
+    /// Issue one batch of stream-ordered copies where the host side is unpinned
+    /// (pageable) process memory, using `cuMemcpyHtoDAsync_v2` or
+    /// `cuMemcpyDtoHAsync_v2` so drivers without pinned DMA tables (such as
+    /// memory-constrained Tegra integrated GPUs) never rely on UVA registration.
+    ///
+    /// # Safety
+    /// Every device address must lie in valid GPU memory, every host address must
+    /// point to valid readable or writable process memory, and all ranges must
+    /// remain live and untouched until this stream synchronizes past the batch.
+    pub(crate) unsafe fn copy_batch_unpinned_host(
+        &self,
+        host_to_device: bool,
+        destinations: &[u64],
+        sources: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        check_batch(destinations, sources, sizes)?;
+        let to_host = |addr: u64| {
+            usize::try_from(addr).map_err(|_| {
+                Error::execution(
+                    ExecutionError::State,
+                    "unpinned host address exceeds pointer width",
+                )
+            })
+        };
+        for ((&dst, &src), &size) in destinations.iter().zip(sources.iter()).zip(sizes.iter()) {
+            if host_to_device {
+                unsafe { self.copy_htod_async(dst, to_host(src)? as *const c_void, size)? };
+            } else {
+                unsafe { self.copy_dtoh_async(to_host(dst)? as *mut c_void, src, size)? };
+            }
         }
         Ok(())
     }
@@ -1890,5 +1953,15 @@ mod tests {
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn host_register_fallback_matches_oom_and_not_supported_only() {
+        assert!(is_host_register_fallback(2)); // CUDA_ERROR_OUT_OF_MEMORY
+        assert!(is_host_register_fallback(801)); // CUDA_ERROR_NOT_SUPPORTED
+        assert!(!is_host_register_fallback(0)); // CUDA_SUCCESS
+        assert!(!is_host_register_fallback(1)); // CUDA_ERROR_INVALID_VALUE
+        assert!(!is_host_register_fallback(201)); // CUDA_ERROR_INVALID_CONTEXT
+        assert!(!is_host_register_fallback(700)); // CUDA_ERROR_ILLEGAL_ADDRESS
     }
 }

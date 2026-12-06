@@ -972,14 +972,49 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         bounded_bytes.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
     );
 
-    // Integrated disk-only stays bounded at two streaming windows across tight (`0`),
-    // small-SoC (`8 GiB`), and generous explicit `--memory-limit` (`128 GiB`) budgets,
-    // without post-KV shrinkage or false warnings.
+    // Integrated disk-only keeps two streaming windows when budget fits (`>= bounded_bytes`)
+    // without post-KV shrinkage or false warnings, and switches to compact single-window intake
+    // (`compact_intake_slots`) with an informative warning when budget is tighter (`0`).
     let mib = 1u64 << 20;
     let gib = 1u64 << 30;
+    let compact = super::compact_intake_slots(&layout);
+    let compact_bytes = compact as u64 * layout.page_record_bytes;
     let soc_budget = host_pool_budget_from(3 * gib, 8 * gib, 0, true);
     let explicit_limit_budget = host_pool_budget_from(80 * gib, 128 * gib, 512 * mib, false);
-    for budget in [0, bounded_bytes, soc_budget, explicit_limit_budget] {
+    assert_eq!(
+        disk_only
+            .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, 0)
+            .unwrap()
+            .1,
+        compact_bytes
+    );
+    let Preparation::Store(compact_prepared) = super::prepare_with_inputs_budget(
+        &disk_only,
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        integrated_inputs,
+        Some(0),
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("no compact disk store")
+    };
+    assert_eq!(compact_prepared.required_intake, bounded);
+    assert_eq!(compact_prepared.sized_concurrency, 1);
+    let compact_warning = compact_prepared.intake_warning().unwrap();
+    assert!(
+        compact_warning.contains(&format!("shrunk to {compact} slots")),
+        "{compact_warning}"
+    );
+    let compact_pool = compact_prepared.memory_pool.as_ref().unwrap();
+    assert_eq!(
+        (compact_pool.slot_count(), compact_pool.intake_slots()),
+        (compact, compact)
+    );
+    drop(compact_prepared);
+
+    for budget in [bounded_bytes, soc_budget, explicit_limit_budget] {
         assert_eq!(
             disk_only
                 .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, budget)
@@ -1587,4 +1622,233 @@ fn cgroup_v2_memory_limit_clamps_host_budget_with_reclaimable_file_cache() {
         ),
         (8 * gib, 32 * gib)
     );
+}
+
+#[test]
+fn compact_single_window_intake_and_unpinned_fallback_on_tight_integrated_memory() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRegistrar {
+        register_calls: AtomicUsize,
+        try_register_calls: AtomicUsize,
+    }
+    impl CountingRegistrar {
+        fn new() -> Self {
+            Self {
+                register_calls: AtomicUsize::new(0),
+                try_register_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+    impl crate::HostRegistrar for CountingRegistrar {
+        fn register(
+            &self,
+            context: usize,
+            address: usize,
+            bytes: usize,
+        ) -> crate::Result<Box<dyn crate::Registration>> {
+            self.register_calls.fetch_add(1, Ordering::Relaxed);
+            crate::testing::IdentityRegistrar.register(context, address, bytes)
+        }
+        fn try_register(
+            &self,
+            context: usize,
+            address: usize,
+            bytes: usize,
+        ) -> crate::Result<Option<Box<dyn crate::Registration>>> {
+            self.try_register_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(
+                crate::testing::IdentityRegistrar.register(context, address, bytes)?,
+            ))
+        }
+        fn map_split(
+            &self,
+            _requests: &[(usize, i32, usize)],
+        ) -> crate::Result<Box<dyn crate::SplitMapping>> {
+            Err("unsupported".into())
+        }
+    }
+
+    struct OomPinRegistrar;
+    impl crate::HostRegistrar for OomPinRegistrar {
+        fn register(
+            &self,
+            _context: usize,
+            _address: usize,
+            _bytes: usize,
+        ) -> crate::Result<Box<dyn crate::Registration>> {
+            Err("cuMemHostRegister_v2 failed (2, CUDA_ERROR_OUT_OF_MEMORY)".into())
+        }
+        fn try_register(
+            &self,
+            _context: usize,
+            _address: usize,
+            _bytes: usize,
+        ) -> crate::Result<Option<Box<dyn crate::Registration>>> {
+            Ok(None)
+        }
+        fn map_split(
+            &self,
+            _requests: &[(usize, i32, usize)],
+        ) -> crate::Result<Box<dyn crate::SplitMapping>> {
+            Err("unsupported".into())
+        }
+    }
+
+    // Compact unified-RAM geometry: 2,252,800 B page record (1,638,400 global + 614,400 draft)
+    // and 102,483,200 B continuation row (`row_slots = 46`).
+    let geometry = vec![crate::testing::geometry(
+        128,
+        &[("global_kv", 1_638_400), ("draft_kv", 614_400)],
+        102_483_200,
+    )];
+    let layout = Layout::new(&geometry).unwrap();
+    assert_eq!(layout.page_record_bytes, 2_252_800);
+    assert_eq!(layout.row_slots(), 46);
+
+    let two_window = intake_slots(&layout, 1);
+    let two_window_bytes = two_window as u64 * layout.page_record_bytes;
+    let compact = super::compact_intake_slots(&layout);
+    assert_eq!(two_window, 220);
+    assert_eq!(two_window_bytes, 495_616_000);
+    assert_eq!(compact, 62);
+    let compact_bytes = compact as u64 * layout.page_record_bytes;
+    assert_eq!(compact_bytes, 139_673_600);
+    assert!(compact_bytes <= 140 << 20);
+
+    let directory = test_directory();
+    let disk_only = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        disk: Some(directory.clone()),
+        disk_limit: Some(2 << 30),
+        ..Default::default()
+    };
+    let integrated_inputs = PrepareInputs {
+        integrated: true,
+        ..inputs(1)
+    };
+    let discrete_inputs = PrepareInputs {
+        integrated: false,
+        ..inputs(4)
+    };
+
+    // 8 GB unified-RAM budget after min KV reserve & 25% cap (~161.5 MB < 495.6 MB two-window).
+    let tight_budget = 161_500_000u64;
+    let (dev_bytes, host_bytes) = disk_only
+        .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, tight_budget)
+        .unwrap();
+    assert_eq!(host_bytes, compact_bytes);
+    assert_eq!(
+        dev_bytes,
+        compact_bytes.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
+    );
+
+    // Compact integrated disk intake skips CUDA host pinning proactively even when
+    // registration would succeed, preserving integrated pinned headroom for server startup.
+    let counting = CountingRegistrar::new();
+    let mut steps = Vec::new();
+    let Preparation::Store(prepared) = super::prepare_with_inputs_budget_with_progress(
+        &disk_only,
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        integrated_inputs,
+        Some(host_bytes),
+        &counting,
+        |step| steps.push(step.to_owned()),
+    )
+    .unwrap() else {
+        panic!("expected compact unpinned disk store")
+    };
+    assert_eq!(counting.register_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(counting.try_register_calls.load(Ordering::Relaxed), 0);
+    assert!(
+        !steps.iter().any(|step| step.contains("registering")),
+        "compact unpinned intake should not emit a CUDA registration step: {steps:?}"
+    );
+    let slab = prepared.memory_pool.as_ref().unwrap();
+    assert_eq!((slab.slot_count(), slab.intake_slots()), (62, 62));
+    assert!(slab.unpinned());
+    assert!(!slab.registered());
+    assert!(prepared.timings.cuda_register.is_none());
+    assert!(prepared.summary().contains("unpinned"), "{}", prepared.summary());
+    assert!(prepared.intake_warning().is_some());
+    let parts = slab.device_parts(&layout).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(parts[0].is_unpinned());
+    drop(prepared);
+
+    // Spacious integrated hosts (two full windows fit) still attempt CUDA pinning and
+    // pin when supported, or fall back to unpinned when `cuMemHostRegister_v2` returns OOM.
+    let Preparation::Store(pinned_full) = super::prepare_with_inputs_budget(
+        &disk_only,
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        integrated_inputs,
+        Some(two_window_bytes),
+        &counting,
+    )
+    .unwrap() else {
+        panic!("expected full integrated disk store")
+    };
+    assert_eq!(counting.register_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(counting.try_register_calls.load(Ordering::Relaxed), 1);
+    let full_slab = pinned_full.memory_pool.as_ref().unwrap();
+    assert_eq!((full_slab.slot_count(), full_slab.intake_slots()), (220, 220));
+    assert!(full_slab.registered());
+    assert!(!full_slab.unpinned());
+    assert!(pinned_full.timings.cuda_register.is_some());
+    assert!(pinned_full.intake_warning().is_none());
+    drop(pinned_full);
+
+    let Preparation::Store(unpinned_full) = super::prepare_with_inputs_budget(
+        &disk_only,
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        integrated_inputs,
+        Some(two_window_bytes),
+        &OomPinRegistrar,
+    )
+    .unwrap() else {
+        panic!("expected full unpinned fallback disk store")
+    };
+    let fallback_slab = unpinned_full.memory_pool.as_ref().unwrap();
+    assert_eq!(
+        (fallback_slab.slot_count(), fallback_slab.intake_slots()),
+        (220, 220)
+    );
+    assert!(fallback_slab.unpinned());
+    assert!(!fallback_slab.registered());
+    assert!(unpinned_full.timings.cuda_register.is_none());
+    assert!(
+        unpinned_full.summary().contains("unpinned"),
+        "{}",
+        unpinned_full.summary()
+    );
+    drop(unpinned_full);
+
+    // Discrete GPUs keep the two-window floor and still fail on `cuMemHostRegister_v2` OOM.
+    let (_, discrete_host) = disk_only
+        .headroom_with_inputs_for_budget(1, &layout, discrete_inputs, None, tight_budget)
+        .unwrap();
+    assert_eq!(discrete_host, two_window_bytes);
+    let err = super::prepare_with_inputs_budget(
+        &disk_only,
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        discrete_inputs,
+        Some(discrete_host),
+        &OomPinRegistrar,
+    )
+    .err()
+    .expect("discrete GPU must fail on cuMemHostRegister_v2 OOM");
+    assert!(
+        err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY"),
+        "{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(directory);
 }

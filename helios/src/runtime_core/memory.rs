@@ -540,6 +540,19 @@ fn integrated_offload_host_budget(
     }
 }
 
+/// Maximum host bytes allocated to local disk staging intake on an integrated
+/// (unified-memory) GPU before GPU KV cache sizing.
+///
+/// Reserves the minimum execution rows and minimum KV pages required by cache
+/// planning and caps disk intake at one quarter of the remaining unified budget
+/// so full two-window intake yields to compact single-window intake before
+/// crowding out GPU KV capacity.
+fn integrated_disk_intake_budget(remaining_unified: u64, min_kv_bytes: u64) -> u64 {
+    remaining_unified
+        .saturating_sub(min_kv_bytes)
+        .min(remaining_unified / 4)
+}
+
 /// Account for loaded storage and observed module/graph growth. The device observation is
 /// taken before loading model resources; on integrated GPUs it includes host allocations too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1207,6 +1220,23 @@ impl NativeModel {
             } else {
                 options.prefix_cache.memory_bytes.unwrap_or(0)
             })?;
+            let offload_budget = if integrated > 0 && has_disk {
+                let execution_rows = 1 + active as u64 * width;
+                let min_kv_total = cores
+                    .iter()
+                    .zip(&self.ranks)
+                    .filter(|(_, rank)| rank.integrated)
+                    .try_fold(0u64, |acc, (core, _)| {
+                        let req = row_backing_bytes(core, execution_rows)?
+                            .checked_add(bytes(core, 1, minimum_pages)?)
+                            .ok_or_else(|| invalid("minimum cache footprint overflow"))?;
+                        acc.checked_add(req)
+                            .ok_or_else(|| invalid("minimum cache footprint overflow"))
+                    })?;
+                integrated_disk_intake_budget(initial_budget, min_kv_total)
+            } else {
+                initial_budget
+            };
             let (device, tier_host) = options.prefix_cache.headroom_with_inputs_for_budget(
                 self.ranks.len(),
                 &layout,
@@ -1218,7 +1248,7 @@ impl NativeModel {
                     max_sequence_pages: Some(max_sequence_pages),
                 },
                 capture.then_some(minimum_pages),
-                initial_budget,
+                offload_budget,
             )?;
             let device = device
                 .checked_add(codec_device)
@@ -2193,7 +2223,7 @@ mod tests {
         let warm_bytes = 64 * mib;
         let warm_and_disk = crate::offload::PrefixCacheOffload {
             memory_bytes: Some(warm_bytes),
-            ..disk_only
+            ..disk_only.clone()
         };
         let orin_warm_budget = integrated_offload_host_budget(orin8, 4 * gib, None, warm_bytes);
         let (_, warm_host) = warm_and_disk
@@ -2208,6 +2238,48 @@ mod tests {
             .headroom_with_inputs_for_budget(1, &layout, discrete_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(discrete_warm_host, warm_bytes + full);
+
+        // 8 GB unified-RAM geometry (2,252,800 B/page, 102,483,200 B row -> 46 row slots,
+        // 251,658,240 B min GPU KV) at `--memory-limit 0.95`:
+        // `integrated_disk_intake_budget` switches disk intake from 220 slabs (472.7 MiB)
+        // to compact single-window 62 slabs (133.2 MiB), leaving > 450 MiB for GPU KV cache.
+        let compact_geom = vec![flare_selene::testing::geometry(
+            128,
+            &[("global_kv", 1_638_400), ("draft_kv", 614_400)],
+            102_483_200,
+        )];
+        let compact_layout = flare_selene::Layout::new(&compact_geom).unwrap();
+        let orin_remaining = 646_320_296u64; // ~616.4 MiB remaining after 6.76 GiB loaded core
+        let min_kv = 251_658_240u64; // 2 execution rows + 64 minimum KV pages
+        let intake_budget = integrated_disk_intake_budget(orin_remaining, min_kv);
+        let (compact_dev, compact_host) = disk_only
+            .headroom_with_inputs_for_budget(
+                1,
+                &compact_layout,
+                crate::offload::PrepareInputs {
+                    max_active: 1,
+                    input_staging: 0,
+                    shard: None,
+                    integrated: true,
+                    max_sequence_pages: None,
+                },
+                None,
+                intake_budget,
+            )
+            .unwrap();
+        assert_eq!(compact_host, 62 * 2_252_800);
+        let remaining_kv = orin_remaining.saturating_sub(compact_dev + compact_host);
+        assert!(
+            remaining_kv >= min_kv + 200 * mib,
+            "compact intake must leave ample GPU KV headroom: {remaining_kv} vs min {min_kv}"
+        );
+
+        // Spacious 128 GiB GB10 still keeps full two-window intake unchanged.
+        let gb10_intake_budget = integrated_disk_intake_budget(initial_disk_budget, 1 * gib);
+        let (_, gb10_host) = disk_only
+            .headroom_with_inputs_for_budget(1, &compact_layout, inputs, None, gb10_intake_budget)
+            .unwrap();
+        assert_eq!(gb10_host, 220 * 2_252_800);
     }
 
     #[test]

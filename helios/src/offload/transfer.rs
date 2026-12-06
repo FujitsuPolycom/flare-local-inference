@@ -347,6 +347,7 @@ pub(super) struct GatedCopies<'a> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'a>>,
+    unpinned_direction: Option<Direction>,
     needs_drain: bool,
 }
 
@@ -356,11 +357,40 @@ impl<'a> GatedCopies<'a> {
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'a>>,
     ) -> Self {
+        Self::with_unpinned(stream, event, copy_gate, None)
+    }
+
+    pub(super) fn with_unpinned(
+        stream: &'a Stream,
+        event: &'a Event,
+        copy_gate: Option<&'a TimedGate<'a>>,
+        unpinned_direction: Option<Direction>,
+    ) -> Self {
         Self {
             stream,
             event,
             copy_gate,
+            unpinned_direction,
             needs_drain: false,
+        }
+    }
+
+    unsafe fn issue_batch(
+        &self,
+        destinations: &[u64],
+        sources: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        match self.unpinned_direction {
+            Some(direction) => unsafe {
+                Ok(self.stream.copy_batch_unpinned_host(
+                    direction == Direction::In,
+                    destinations,
+                    sources,
+                    sizes,
+                )?)
+            },
+            None => unsafe { Ok(self.stream.copy_batch(destinations, sources, sizes)?) },
         }
     }
 
@@ -377,7 +407,7 @@ impl<'a> GatedCopies<'a> {
             let _ce = gate.enter_offload_batch();
             let result = (|| -> Result<()> {
                 unsafe {
-                    self.stream.copy_batch(destinations, sources, sizes)?;
+                    self.issue_batch(destinations, sources, sizes)?;
                 }
                 self.stream.record(self.event)?;
                 self.event.synchronize()?;
@@ -390,7 +420,7 @@ impl<'a> GatedCopies<'a> {
         } else {
             self.needs_drain = true;
             unsafe {
-                self.stream.copy_batch(destinations, sources, sizes)?;
+                self.issue_batch(destinations, sources, sizes)?;
             }
             Ok(())
         }
@@ -511,7 +541,13 @@ impl RankWorker {
             job,
             &mut self.descriptors,
         )?;
-        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate);
+        let unpinned_direction = self
+            .part
+            .as_ref()
+            .is_some_and(RankPart::is_unpinned)
+            .then_some(job.direction);
+        let mut copies =
+            GatedCopies::with_unpinned(&self.stream, &self.event, copy_gate, unpinned_direction);
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
@@ -2832,6 +2868,81 @@ mod tests {
                         &mut copies
                     )
                     .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unpinned_rank_part_expands_host_addresses_and_sets_unpinned_flag() {
+        struct UnpinnedRegistrar;
+        impl flare_selene::HostRegistrar for UnpinnedRegistrar {
+            fn register(
+                &self,
+                _context: usize,
+                _address: usize,
+                _bytes: usize,
+            ) -> flare_selene::Result<Box<dyn flare_selene::Registration>> {
+                Err("oom".into())
+            }
+            fn try_register(
+                &self,
+                _context: usize,
+                _address: usize,
+                _bytes: usize,
+            ) -> flare_selene::Result<Option<Box<dyn flare_selene::Registration>>> {
+                Ok(None)
+            }
+            fn map_split(
+                &self,
+                _requests: &[(usize, i32, usize)],
+            ) -> flare_selene::Result<Box<dyn flare_selene::SplitMapping>> {
+                Err("unsupported".into())
+            }
+        }
+
+        let ranks = [
+            geometry(64, &[("kv", 8192)], 12_288),
+            geometry(64, &[("kv", 8192)], 12_288),
+        ];
+        let layout = Layout::new(&ranks).unwrap();
+        let mut pool = SlabPool::new(layout.page_record_bytes, 4, 4).unwrap();
+        assert!(!pool.try_register(&UnpinnedRegistrar, 0).unwrap());
+        let parts = pool.device_parts(&layout).unwrap();
+        let page_slot = pool.slot_address(pool.allocate_page().unwrap());
+        let row_slot_0 = pool.slot_address(pool.allocate_page().unwrap());
+        let row_slot_1 = pool.slot_address(pool.allocate_page().unwrap());
+
+        for (rank, part) in parts.iter().enumerate() {
+            assert!(part.is_unpinned());
+            let mut job = Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(7),
+                window: 0,
+                direction: Direction::Out,
+                pages: vec![(PageId(2), page_slot)],
+                row: Some((StateSlotId(1), vec![row_slot_0, row_slot_1])),
+            };
+            let mut outbound = Vec::new();
+            expand(&ranks[rank], &layout.ranks[rank], Some(part), &job, &mut outbound).unwrap();
+            assert_eq!(
+                outbound[0],
+                Descriptor {
+                    destination: page_slot as u64 + layout.ranks[rank].page_offset,
+                    source: ranks[rank].planes[0].unit_address(2),
+                    bytes: 8192,
+                }
+            );
+            assert_eq!(outbound.len(), 3); // 1 page + 2 row pieces (8192 + 4096)
+
+            job.direction = Direction::In;
+            let mut inbound = Vec::new();
+            expand(&ranks[rank], &layout.ranks[rank], Some(part), &job, &mut inbound).unwrap();
+            for (out, incoming) in outbound.iter().zip(&inbound) {
+                assert_eq!(
+                    (incoming.source, incoming.destination, incoming.bytes),
+                    (out.destination, out.source, out.bytes)
                 );
             }
         }

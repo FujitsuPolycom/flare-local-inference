@@ -19,6 +19,20 @@ pub trait HostRegistrar {
         bytes: usize,
     ) -> Result<Box<dyn Registration>>;
 
+    /// Like [`HostRegistrar::register`], returning `Ok(None)` when the device or
+    /// driver cannot pin the range (for example, `CUDA_ERROR_OUT_OF_MEMORY` or
+    /// `CUDA_ERROR_NOT_SUPPORTED` on an integrated-memory GPU), allowing callers
+    /// on unified memory to fall back to unpinned host transfers. Alignment and
+    /// context errors still return `Err`.
+    fn try_register(
+        &self,
+        context: usize,
+        address: usize,
+        bytes: usize,
+    ) -> Result<Option<Box<dyn Registration>>> {
+        self.register(context, address, bytes).map(Some)
+    }
+
     /// Reserve one range of pinned host memory made of one part per
     /// `(context, device, bytes)` request, in request order, each accessible
     /// to its own device and the host only. The host cannot address a record

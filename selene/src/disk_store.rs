@@ -262,6 +262,22 @@ impl Resources {
         self.pool.as_ref().map_or(0, SlabPool::free_slots)
     }
 
+    /// Maximum pages per raw staging window that fits alongside one continuation
+    /// row in the shared pool. Packed records and caller-owned host buffers do not
+    /// allocate staging slots and always use [`WINDOW_PAGES`].
+    fn raw_window_pages(&self) -> usize {
+        let Some(pool) = self.pool.as_ref() else {
+            return WINDOW_PAGES;
+        };
+        let capacity = if pool.intake_slots() > 0 {
+            pool.intake_slots()
+        } else {
+            pool.slot_count()
+        };
+        let row_slots = lock(&self.transfers).layout().row_slots();
+        capacity.saturating_sub(row_slots).clamp(1, WINDOW_PAGES)
+    }
+
     /// Slots for `pages` page records and, when `row`, all row pieces;
     /// `None` leaves the pool unchanged when it cannot supply all of them.
     fn allocate(&mut self, pages: usize, row: bool) -> Option<Buffers> {
@@ -528,6 +544,7 @@ struct OutboundRecord {
     path: PathBuf,
     source: Source,
     packed: bool,
+    window_pages: usize,
     captures: Vec<Arc<crate::codec_copy::CaptureWindow>>,
     windows: u32,
     next_window: u32,
@@ -552,11 +569,17 @@ impl OutboundRecord {
         path: PathBuf,
         source: Source,
         packed: bool,
+        raw_window_pages: usize,
     ) -> Self {
+        let window_pages = if packed || !matches!(source, Source::Device { .. }) {
+            WINDOW_PAGES
+        } else {
+            raw_window_pages.clamp(1, WINDOW_PAGES)
+        };
         let windows = if matches!(source, Source::HostPacked { .. }) {
             0
         } else {
-            (header.tail_pages as usize).div_ceil(WINDOW_PAGES).max(1) as u32
+            (header.tail_pages as usize).div_ceil(window_pages).max(1) as u32
         };
         Self {
             disk,
@@ -565,6 +588,7 @@ impl OutboundRecord {
             path,
             source,
             packed,
+            window_pages,
             captures: Vec::new(),
             windows,
             next_window: 0,
@@ -647,9 +671,31 @@ impl OutboundRecord {
         }
     }
 
+    /// Staging slots needed by the next unstarted raw device window, if this
+    /// record has window credit and is eligible to allocate one.
+    fn next_raw_slots(&self, layout: &Layout) -> Option<usize> {
+        if self.error.is_some()
+            || self.packed
+            || !matches!(self.source, Source::Device { .. })
+            || self.active.len() >= WINDOWS_IN_FLIGHT
+            || self.next_window >= self.windows
+        {
+            return None;
+        }
+        let first = self.next_window as usize * self.window_pages;
+        let count = (self.header.tail_pages as usize - first).min(self.window_pages);
+        let last = self.next_window + 1 == self.windows;
+        Some(layout.record_slots(count, last))
+    }
+
     /// Advance as far as slots and queue space allow; `Some` when the record
     /// is finished and nothing references its buffers or its temporary file.
-    fn pump(&mut self, id: JobId, resources: &mut Resources) -> Option<Result<u64>> {
+    fn pump(
+        &mut self,
+        id: JobId,
+        resources: &mut Resources,
+        allow_raw_alloc: bool,
+    ) -> Option<Result<u64>> {
         if let Some(bytes) = self.committed {
             return Some(Ok(bytes));
         }
@@ -785,6 +831,9 @@ impl OutboundRecord {
             }
         }
         while self.active.len() < WINDOWS_IN_FLIGHT && self.next_window < self.windows {
+            if !allow_raw_alloc && !self.packed && matches!(self.source, Source::Device { .. }) {
+                break;
+            }
             match self.start_window(id, resources) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -831,8 +880,8 @@ impl OutboundRecord {
     /// or queue space free up.
     fn start_window(&mut self, id: JobId, resources: &mut Resources) -> Result<bool> {
         let index = self.next_window;
-        let first = index as usize * WINDOW_PAGES;
-        let count = (self.header.tail_pages as usize - first).min(WINDOW_PAGES);
+        let first = index as usize * self.window_pages;
+        let count = (self.header.tail_pages as usize - first).min(self.window_pages);
         let last = index + 1 == self.windows;
         let (buffers, phase, referenced) = match &self.source {
             Source::Device { pages, slot, .. } if self.packed => {
@@ -1042,16 +1091,30 @@ struct WindowPlan {
     row: bool,
 }
 
-/// Split segments of `(first page, page count, row)` into staging windows.
-/// Caller-owned `read_into` keeps `align_to_window = false` so each host read packs
-/// segment-relative windows without splitting an unaligned suffix into an extra job.
+/// Split segments of `(first page, page count, row)` into [`WINDOW_PAGES`] staging windows.
 fn plan_windows(
     segments: impl IntoIterator<Item = (u32, usize, bool)>,
     align_to_window: bool,
 ) -> Vec<WindowPlan> {
+    plan_windows_sized(
+        segments
+            .into_iter()
+            .map(|(first, pages, row)| (first, pages, row, WINDOW_PAGES)),
+        align_to_window,
+    )
+}
+
+/// Split segments of `(first page, page count, row, window_pages)` into staging windows.
+/// Caller-owned `read_into` keeps `align_to_window = false` so each host read packs
+/// segment-relative windows without splitting an unaligned suffix into an extra job.
+fn plan_windows_sized(
+    segments: impl IntoIterator<Item = (u32, usize, bool, usize)>,
+    align_to_window: bool,
+) -> Vec<WindowPlan> {
     let mut plans = Vec::new();
     let mut offset = 0;
-    for (segment, (first, pages, row)) in segments.into_iter().enumerate() {
+    for (segment, (first, pages, row, window_pages)) in segments.into_iter().enumerate() {
+        let step = window_pages.clamp(1, WINDOW_PAGES);
         if pages == 0 {
             if row {
                 plans.push(WindowPlan {
@@ -1070,9 +1133,9 @@ fn plan_windows(
         let mut dst_offset = offset;
         while cursor < end {
             let limit = if align_to_window {
-                ((cursor / WINDOW_PAGES) + 1) * WINDOW_PAGES
+                ((cursor / step) + 1) * step
             } else {
-                cursor + WINDOW_PAGES
+                cursor + step
             };
             let chunk_end = end.min(limit);
             let count = chunk_end - cursor;
@@ -1742,19 +1805,35 @@ impl Staged {
             Source::Host { .. } => false,
         };
         let disk = self.resources.disk_id();
+        let raw_window_pages = self.resources.raw_window_pages();
         self.owners.insert(disk, Owner::Outbound(id));
         self.outbound.insert(
             id,
-            OutboundRecord::new(disk, header, temporary, path, source, packed),
+            OutboundRecord::new(
+                disk,
+                header,
+                temporary,
+                path,
+                source,
+                packed,
+                raw_window_pages,
+            ),
         );
-        self.pump_outbound(id);
+        let allow_raw_alloc = !self.inbound_needs_raw_slots();
+        self.pump_outbound(id, allow_raw_alloc);
     }
 
-    fn pump_outbound(&mut self, id: JobId) {
+    fn inbound_needs_raw_slots(&self) -> bool {
+        let outbound_slots = self.outbound_staged_slots();
+        self.device
+            .has_slot_blocked_window(&self.resources, outbound_slots)
+    }
+
+    fn pump_outbound(&mut self, id: JobId, allow_raw_alloc: bool) {
         let Some(record) = self.outbound.get_mut(&id) else {
             return;
         };
-        if let Some(result) = record.pump(id, &mut self.resources) {
+        if let Some(result) = record.pump(id, &mut self.resources, allow_raw_alloc) {
             let record = self.outbound.remove(&id).unwrap();
             self.owners.remove(&record.disk);
             self.events.push(match result {
@@ -1838,8 +1917,26 @@ impl Staged {
         }
         let mut ids: Vec<JobId> = self.outbound.keys().copied().collect();
         ids.sort_unstable();
+        let mut allow_raw_outbound = !self.inbound_needs_raw_slots();
         for id in ids {
-            self.pump_outbound(id);
+            self.pump_outbound(id, allow_raw_outbound);
+            if allow_raw_outbound
+                && let Some(record) = self.outbound.get(&id)
+            {
+                let needed = {
+                    let transfers = lock(&self.resources.transfers);
+                    record.next_raw_slots(transfers.layout())
+                };
+                if let Some(needed) = needed {
+                    let free = self.resources.free_slots();
+                    let reachable_free = free
+                        .saturating_add(self.device.staged_slots())
+                        .saturating_add(self.outbound_staged_slots());
+                    if needed > free && needed <= reachable_free {
+                        allow_raw_outbound = false;
+                    }
+                }
+            }
         }
         let mut drained_maintenance = false;
         while self.resources.disk_space()
@@ -1963,7 +2060,9 @@ impl DiskTransport for Staged {
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
         }
-        self.device.start_fetch(id, plan, ticket)?;
+        let raw_window_pages = self.resources.raw_window_pages();
+        self.device
+            .start_fetch(id, plan, ticket, raw_window_pages)?;
         self.pump_device_inbound();
         Ok(())
     }
@@ -10669,5 +10768,598 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compact_single_window_streams_long_chain_and_interleaved_store_fetch_without_deadlock() {
+        let Some(directory) = test_directory("disk-store", "compact-single-window") else {
+            return;
+        };
+        // Multi-slot row (`row_slots = 8`) + `COMPACT_WINDOW_PAGES = 16` -> 24 slots total,
+        // exercising a 128-page chain (8 windows, > both COMPACT_WINDOW_PAGES and WINDOW_PAGES)
+        // plus concurrent interleaved outbound stores and inbound restores.
+        let geom = vec![crate::testing::geometry(
+            PAGE_TOKENS,
+            &[("k", 4096), ("v", 4096)],
+            8 * 8192,
+        )];
+        let layout = Layout::new(&geom).unwrap();
+        assert_eq!(layout.row_slots(), 8);
+        let compact = crate::offload::compact_intake_slots(&layout);
+        assert_eq!(compact, 8 + crate::slab::COMPACT_WINDOW_PAGES);
+        assert!(compact < crate::offload::intake_slots(&layout, 1));
+
+        let pool = SlabPool::new(layout.page_record_bytes, compact, compact).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geom.clone(),
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool.clone()),
+                copier,
+                DiskThread::start("compact-single-window").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        const LONG_PAGES: usize = 128; // 8 x 16-page windows (16K tokens at 128 tok/page)
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+
+        // 1. Store a 128-page root checkpoint through the 24-slot single-window pool.
+        let mut h_long = PrefixHistory::new(IDENTITY);
+        h_long
+            .append(&vec![77u32; LONG_PAGES * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        let mut expected_pages = Vec::with_capacity(LONG_PAGES);
+        for p in 0..LONG_PAGES as u32 {
+            let data = vec![((p * 17 + 3) % 251) as u8; layout.page_record_bytes as usize];
+            gpu.pages.lock().unwrap().insert(p, data.clone());
+            expected_pages.push(data);
+        }
+        let expected_row = vec![0xA5u8; layout.row_record_bytes as usize];
+        gpu.rows.lock().unwrap().insert(1, expected_row.clone());
+        let cp_long = checkpoint(
+            &mut ids,
+            &h_long,
+            LONG_PAGES as u64 * PAGE_TOKENS,
+            None,
+            pages(0..LONG_PAGES as u32),
+            LONG_PAGES,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&cp_long).unwrap(), StoreOutcome::Queued);
+        assert!(matches!(
+            &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+            [StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        assert_eq!(store.stats().dropped[4], 0, "compact mode must not drop oversize");
+        assert_eq!(pool.free_slots(), compact);
+
+        // 2. Evict GPU pages/row and restore all 128 pages + row byte-for-byte.
+        let hit = store.lookup(&h_long, 0, u64::MAX).unwrap();
+        assert_eq!(hit.pages, LONG_PAGES);
+        let dst_base = 1000u32;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_long.key,
+                    pages: pages(dst_base..dst_base + LONG_PAGES as u32),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Fetched { .. }))[..],
+            [StoreEvent::Fetched { result: Ok(_), .. }]
+        ));
+        {
+            let gpu_pages = gpu.pages.lock().unwrap();
+            let gpu_rows = gpu.rows.lock().unwrap();
+            for (idx, expected) in expected_pages.iter().enumerate() {
+                assert_eq!(&gpu_pages[&(dst_base + idx as u32)], expected);
+            }
+            assert_eq!(&gpu_rows[&2], &expected_row);
+        }
+        assert_eq!(pool.free_slots(), compact);
+
+        // 3. Interleaved concurrent outbound stores (2 x 48-page chains) + inbound restores
+        //    (2 x 128-page restores) contending on the exact single-window compact pool.
+        let mut out_cps = Vec::new();
+        for seq in 0..2u32 {
+            let pages_n = 48usize;
+            let mut h = PrefixHistory::new(IDENTITY);
+            h.append(
+                &vec![200 + seq; pages_n * PAGE_TOKENS as usize],
+                &[],
+            )
+            .unwrap();
+            let base = 5000 + seq * 100;
+            for p in 0..pages_n as u32 {
+                gpu.pages.lock().unwrap().insert(
+                    base + p,
+                    vec![((seq * 53 + p * 11 + 7) % 251) as u8; layout.page_record_bytes as usize],
+                );
+            }
+            gpu.rows.lock().unwrap().insert(
+                10 + seq,
+                vec![(0x40 + seq) as u8; layout.row_record_bytes as usize],
+            );
+            out_cps.push(checkpoint(
+                &mut ids,
+                &h,
+                pages_n as u64 * PAGE_TOKENS,
+                None,
+                pages(base..base + pages_n as u32),
+                pages_n,
+                StateSlotId(10 + seq),
+            ));
+        }
+
+        assert_eq!(store.store(&out_cps[0]).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store.store(&out_cps[1]).unwrap(), StoreOutcome::Queued);
+        for req in 0..2u32 {
+            let hit = store.lookup(&h_long, 0, u64::MAX).unwrap();
+            let base = 2000 + req * 200;
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: cp_long.key,
+                        pages: pages(base..base + LONG_PAGES as u32),
+                        slot: StateSlotId(20 + req),
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut all = Vec::new();
+        while all.len() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "interleaved compact store/fetch deadlocked: {all:?}"
+            );
+            store.poll(&mut all).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            all.iter()
+                .filter(|e| matches!(e, StoreEvent::Stored { result: Ok(_), .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
+                .count(),
+            2
+        );
+        {
+            let gpu_pages = gpu.pages.lock().unwrap();
+            let gpu_rows = gpu.rows.lock().unwrap();
+            for req in 0..2u32 {
+                let base = 2000 + req * 200;
+                for (idx, expected) in expected_pages.iter().enumerate() {
+                    assert_eq!(&gpu_pages[&(base + idx as u32)], expected);
+                }
+                assert_eq!(&gpu_rows[&(20 + req)], &expected_row);
+            }
+        }
+        assert_eq!(pool.free_slots(), compact);
+
+        store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn compact_single_window_prioritizes_slot_blocked_inbound_over_outbound() {
+        let Some(directory) = test_directory("disk-store", "compact-inbound-priority") else {
+            return;
+        };
+        let geom = vec![crate::testing::geometry(
+            PAGE_TOKENS,
+            &[("k", 4096), ("v", 4096)],
+            8 * 8192,
+        )];
+        let layout = Layout::new(&geom).unwrap();
+        let compact = crate::offload::compact_intake_slots(&layout); // 8 + 16 = 24 slots
+        assert_eq!(compact, 24);
+        let pool = SlabPool::new(layout.page_record_bytes, compact, compact).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let (io_gate, entered, release) = disk::IoGate::new();
+        let mut faults = disk::Faults::default();
+        faults.io_gate = Some(io_gate.clone());
+
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geom.clone(),
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool.clone()),
+                copier,
+                DiskThread::start_with_faults("compact-inbound-priority", faults).unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+
+        // Seed a 16-page record (`needed = 16 + 8 = 24` slots to restore) while releasing the initial gate once.
+        let mut h_seed = PrefixHistory::new(IDENTITY);
+        h_seed
+            .append(&vec![11u32; 16 * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        for p in 0..16u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(p, vec![(p + 1) as u8; layout.page_record_bytes as usize]);
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(1, vec![0x5Au8; layout.row_record_bytes as usize]);
+        let cp_seed = checkpoint(
+            &mut ids,
+            &h_seed,
+            16 * PAGE_TOKENS,
+            None,
+            pages(0..16),
+            16,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&cp_seed).unwrap(), StoreOutcome::Queued);
+        // Wait for the seed write to hit the initial armed gate, then release it.
+        let mut events = Vec::new();
+        while entered.try_recv().is_err() {
+            assert!(Instant::now() < deadline);
+            store.poll(&mut events).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release.send(()).unwrap();
+        assert!(matches!(
+            &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+            [StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        assert_eq!(pool.free_slots(), compact);
+
+        // Arm the disk gate and submit a 32-page outbound store (`W1`: 16-slot window 0 + 24-slot window 1).
+        io_gate.arm();
+        let mut h_out = PrefixHistory::new(IDENTITY);
+        h_out
+            .append(&vec![22u32; 32 * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        for p in 0..32u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(100 + p, vec![0x22u8; layout.page_record_bytes as usize]);
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(2, vec![0x33u8; layout.row_record_bytes as usize]);
+        let cp_out = checkpoint(
+            &mut ids,
+            &h_out,
+            32 * PAGE_TOKENS,
+            None,
+            pages(100..132),
+            32,
+            StateSlotId(2),
+        );
+        assert_eq!(store.store(&cp_out).unwrap(), StoreOutcome::Queued);
+        // Wait for W1's window 0 (16 slots) to be allocated and blocked in disk WritePages at io_gate.
+        while entered.try_recv().is_err() {
+            assert!(Instant::now() < deadline);
+            store.poll(&mut events).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.free_slots(), compact - 16);
+
+        // Submit the 24-slot inbound restore while only 8 slots are free, plus a second 32-page outbound.
+        let hit = store.lookup(&h_seed, 0, u64::MAX).unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_seed.key,
+                    pages: pages(500..516),
+                    slot: StateSlotId(5),
+                },
+            )
+            .unwrap();
+        let mut h_out2 = PrefixHistory::new(IDENTITY);
+        h_out2
+            .append(&vec![44u32; 32 * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        for p in 0..32u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(200 + p, vec![0x44u8; layout.page_record_bytes as usize]);
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(3, vec![0x55u8; layout.row_record_bytes as usize]);
+        let cp_out2 = checkpoint(
+            &mut ids,
+            &h_out2,
+            32 * PAGE_TOKENS,
+            None,
+            pages(200..232),
+            32,
+            StateSlotId(3),
+        );
+        assert_eq!(store.store(&cp_out2).unwrap(), StoreOutcome::Queued);
+
+        // Release the disk gate: once W1's window 0 frees its 16 slots, the blocked inbound
+        // restore must win the 24-slot pool ahead of W1's window 1 and W2's window 0.
+        release.send(()).unwrap();
+        let mut order = Vec::new();
+        while order.len() < 3 {
+            assert!(Instant::now() < deadline, "stalled with {order:?}");
+            store.poll(&mut events).unwrap();
+            for event in events.drain(..) {
+                match event {
+                    StoreEvent::Fetched { result: Ok(_), .. } => order.push("fetched"),
+                    StoreEvent::Stored { result: Ok(_), .. } => order.push("stored"),
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            order[0], "fetched",
+            "slot-blocked inbound restore must complete ahead of competing outbounds: {order:?}"
+        );
+        assert_eq!(pool.free_slots(), compact);
+
+        store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn packed_device_outbound_pumps_while_raw_inbound_is_slot_blocked() {
+        use crate::shared::codec::Plan;
+
+        struct MixedCopier {
+            layout: Layout,
+            raw: SharedCopier,
+            codec: SharedCopier,
+        }
+        impl crate::copier::PageCopier for MixedCopier {
+            fn layout(&self) -> &Layout {
+                &self.layout
+            }
+            fn codec_profile(&self) -> Option<[u8; 32]> {
+                self.codec.lock().unwrap().codec_profile()
+            }
+            fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+                self.codec.lock().unwrap().codec_receive_profiles()
+            }
+            fn submit(&mut self, job: copier::Job) -> crate::Result<()> {
+                if job.codec.is_some() {
+                    self.codec.lock().unwrap().submit(job)
+                } else {
+                    self.raw.lock().unwrap().submit(job)
+                }
+            }
+            fn poll(&mut self, out: &mut Vec<copier::Reply>) {
+                self.raw.lock().unwrap().poll(out);
+                self.codec.lock().unwrap().poll(out);
+            }
+            fn in_flight(&self) -> usize {
+                self.raw.lock().unwrap().in_flight() + self.codec.lock().unwrap().in_flight()
+            }
+            fn close(&mut self) -> crate::Result<()> {
+                let r1 = self.raw.lock().unwrap().close();
+                let r2 = self.codec.lock().unwrap().close();
+                r1.and(r2)
+            }
+        }
+
+        let Some(directory) = test_directory("disk-store", "packed-outbound-unblocked") else {
+            return;
+        };
+        let geom = vec![crate::testing::geometry(
+            PAGE_TOKENS,
+            &[("k", 4096), ("v", 4096)],
+            8 * 8192,
+        )];
+        let layout = Layout::new(&geom).unwrap();
+        let compact = crate::offload::compact_intake_slots(&layout); // 8 + 16 = 24 slots
+        assert_eq!(compact, 24);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+
+        // Seed a raw 16-page `.ckpt` record (`needed = 16 + 8 = 24` slots to restore).
+        let mut h_seed = PrefixHistory::new(IDENTITY);
+        h_seed
+            .append(&vec![11u32; 16 * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        let cp_seed = checkpoint(
+            &mut ids,
+            &h_seed,
+            16 * PAGE_TOKENS,
+            None,
+            pages(0..16),
+            16,
+            StateSlotId(1),
+        );
+        {
+            let pool = SlabPool::new(layout.page_record_bytes, compact, compact).unwrap();
+            let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+            for p in 0..16u32 {
+                gpu.pages
+                    .lock()
+                    .unwrap()
+                    .insert(p, vec![(p + 1) as u8; layout.page_record_bytes as usize]);
+            }
+            gpu.rows
+                .lock()
+                .unwrap()
+                .insert(1, vec![0x5Au8; layout.row_record_bytes as usize]);
+            let guard = crate::testing::directory_lock(&directory).unwrap();
+            let mut seed_store = DiskStore::new(
+                guard,
+                IDENTITY,
+                FINGERPRINT,
+                1 << 30,
+                geom.clone(),
+                Vec::new(),
+                Box::new(Staged::new(
+                    Some(pool),
+                    copier,
+                    DiskThread::start("packed-unblocked-seed").unwrap(),
+                )),
+            )
+            .unwrap();
+            assert_eq!(seed_store.store(&cp_seed).unwrap(), StoreOutcome::Queued);
+            assert!(matches!(
+                &poll_until(&mut seed_store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+                [StoreEvent::Stored { result: Ok(_), .. }]
+            ));
+            seed_store.close().unwrap();
+        }
+
+        // Re-open with packed device outbounds enabled alongside raw `.ckpt` restore support.
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let scanned = record::scan(
+            &guard,
+            &IDENTITY,
+            &FINGERPRINT,
+            PAGE_TOKENS,
+            &record::rank_sizes(&geom),
+        )
+        .unwrap();
+        let pool = SlabPool::new(layout.page_record_bytes, compact, compact).unwrap();
+        let (raw_copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        for p in 100..108u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(p, vec![0x77u8; layout.page_record_bytes as usize]);
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(2, vec![0x88u8; layout.row_record_bytes as usize]);
+        let profile = [0xAA; 32];
+        let codec_copier = crate::testing::CodecCopier::new(
+            layout.clone(),
+            profile,
+            Arc::new(Plan::new(layout.page_record_bytes as usize, &[]).unwrap()),
+            Arc::new(Plan::new(layout.row_record_bytes as usize, &[]).unwrap()),
+            gpu.clone(),
+        )
+        .with_receive(vec![profile])
+        .shared();
+        let mixed: SharedCopier = Arc::new(Mutex::new(MixedCopier {
+            layout: layout.clone(),
+            raw: raw_copier,
+            codec: codec_copier,
+        }));
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geom.clone(),
+            scanned,
+            Box::new(Staged::new(
+                Some(pool.clone()),
+                mixed,
+                DiskThread::start("packed-unblocked-run").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        // Hold 8 slots so the 24-slot raw inbound restore is slot-blocked (`16 < 24`),
+        // driving `allow_raw_alloc = false`.
+        let held = pool.allocate(8).unwrap();
+        assert_eq!(pool.free_slots(), compact - 8);
+        let hit = store.lookup(&h_seed, 0, u64::MAX).unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_seed.key,
+                    pages: pages(500..516),
+                    slot: StateSlotId(5),
+                },
+            )
+            .unwrap();
+
+        // Queue a zero-slot packed device outbound while the raw inbound is slot-blocked.
+        let mut h_packed = PrefixHistory::new(IDENTITY);
+        h_packed
+            .append(&vec![33u32; 8 * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        let cp_packed = checkpoint(
+            &mut ids,
+            &h_packed,
+            8 * PAGE_TOKENS,
+            None,
+            pages(100..108),
+            8,
+            StateSlotId(2),
+        );
+        assert_eq!(store.store(&cp_packed).unwrap(), StoreOutcome::Queued);
+
+        // Packed outbound uses codec capture windows (0 slab slots) and must complete while
+        // the raw inbound remains slot-blocked.
+        let mut events = Vec::new();
+        let mut stored_packed = false;
+        while !stored_packed {
+            assert!(
+                Instant::now() < deadline,
+                "zero-slot packed device outbound stalled behind slot-blocked raw inbound"
+            );
+            store.poll(&mut events).unwrap();
+            for event in events.drain(..) {
+                match event {
+                    StoreEvent::Stored { key, result: Ok(_), .. } if key == cp_packed.key => {
+                        stored_packed = true;
+                    }
+                    other => panic!("unexpected event while raw inbound is slot-blocked: {other:?}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.free_slots(), compact - 8);
+
+        // Release the held slots and verify the raw inbound now finishes cleanly.
+        pool.release(held);
+        let fetched = poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Fetched { .. })
+        });
+        assert!(matches!(
+            &fetched[..],
+            [StoreEvent::Fetched { result: Ok(_), .. }]
+        ));
+        assert_eq!(pool.free_slots(), compact);
+        assert_eq!(
+            gpu.rows.lock().unwrap().get(&5).map(Vec::as_slice),
+            Some(vec![0x5Au8; layout.row_record_bytes as usize].as_slice())
+        );
+
+        store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
     }
 }

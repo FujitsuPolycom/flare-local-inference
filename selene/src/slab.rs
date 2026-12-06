@@ -33,6 +33,10 @@ use super::geometry::{BLOCK_BYTES, Layout, invalid};
 /// Pages per transfer window.
 pub use crate::shared::WINDOW_PAGES;
 
+/// Pages per transfer window in compact single-window disk intake mode on
+/// memory-constrained integrated GPUs.
+pub const COMPACT_WINDOW_PAGES: usize = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Slot(pub u32);
 
@@ -92,9 +96,18 @@ pub struct RankPart {
     /// This rank's part of slot 0; parts advance by the rank's share of a record.
     base: usize,
     part_bytes: usize,
+    /// True when the host mapping was not pinned with `cuMemHostRegister_v2` and
+    /// transfers must use pageable host-device copy entry points.
+    unpinned: bool,
 }
 
 impl RankPart {
+    /// Whether this part addresses unpinned (pageable) host memory rather than
+    /// CUDA-registered or split VMM pinned memory.
+    pub fn is_unpinned(&self) -> bool {
+        self.unpinned
+    }
+
     fn offset(&self, address: usize) -> Option<usize> {
         self.range
             .contains(&address)
@@ -154,6 +167,7 @@ pub(crate) struct Memory {
     page_bytes: usize,
     slot_count: usize,
     registration: Option<Box<dyn Registration>>,
+    unpinned: bool,
     split: Option<Split>,
 }
 
@@ -171,6 +185,7 @@ impl SlabPool {
                 page_bytes: page_bytes as usize,
                 slot_count: count,
                 registration: None,
+                unpinned: false,
                 split: None,
             }),
             slots: Arc::new(Mutex::new(Slots::new(count))),
@@ -232,6 +247,7 @@ impl SlabPool {
                 count: slot_count,
                 base: memory.part_address(rank),
                 part_bytes: page,
+                unpinned: false,
             })
             .collect();
         Ok(Some(Self {
@@ -242,6 +258,7 @@ impl SlabPool {
                 page_bytes: layout.page_record_bytes as usize,
                 slot_count,
                 registration: None,
+                unpinned: false,
                 split: Some(Split {
                     parts,
                     _memory: memory,
@@ -288,15 +305,26 @@ impl SlabPool {
             }
             return Ok(parts);
         }
-        let registration = self
-            .memory
-            .registration
-            .as_ref()
-            .ok_or_else(|| invalid("transfer slots must be registered with CUDA"))?;
-        Ok(self.registered_parts(layout, registration.device_address()))
+        if let Some(registration) = self.memory.registration.as_ref() {
+            return Ok(self.registered_parts(layout, registration.device_address()));
+        }
+        if self.memory.unpinned {
+            return Ok(self.unpinned_parts(layout));
+        }
+        Err(invalid("transfer slots must be registered with CUDA"))
     }
 
     pub fn registered_parts(&self, layout: &Layout, device: u64) -> Vec<RankPart> {
+        self.contiguous_parts(layout, device, false)
+    }
+
+    /// Resolve host addresses for an unpinned contiguous pool whose transfers
+    /// use pageable host-device copy entry points.
+    pub fn unpinned_parts(&self, layout: &Layout) -> Vec<RankPart> {
+        self.contiguous_parts(layout, self.memory.mapping as u64, true)
+    }
+
+    fn contiguous_parts(&self, layout: &Layout, base: u64, unpinned: bool) -> Vec<RankPart> {
         layout
             .ranks
             .iter()
@@ -305,8 +333,9 @@ impl SlabPool {
                 identity: self.memory.mapping,
                 record_bytes: self.page_bytes(),
                 count: self.slot_count(),
-                base: (device + rank.page_offset) as usize,
+                base: (base + rank.page_offset) as usize,
                 part_bytes: self.page_bytes(),
+                unpinned,
             })
             .collect()
     }
@@ -315,7 +344,7 @@ impl SlabPool {
     /// can address it, with `context` made current on the calling thread.
     /// A pool that is already registered is not registered again.
     pub fn register(&mut self, registrar: &dyn HostRegistrar, context: usize) -> Result<()> {
-        if self.registered() {
+        if self.registered() || self.unpinned() {
             return Err(invalid(
                 "slot pool is already registered with the CUDA driver",
             ));
@@ -329,9 +358,54 @@ impl SlabPool {
         Ok(())
     }
 
+    /// Marks the pool as unpinned host memory without calling CUDA host
+    /// registration, preserving integrated-memory pinned headroom for runtime
+    /// buffers when compact disk intake is active on tight unified RAM.
+    pub fn mark_unpinned(&mut self) -> Result<()> {
+        if self.registered() || self.unpinned() {
+            return Err(invalid(
+                "slot pool is already registered with the CUDA driver",
+            ));
+        }
+        let memory = Arc::get_mut(&mut self.memory)
+            .ok_or_else(|| invalid("cannot mark a shared slot pool unpinned"))?;
+        memory.unpinned = true;
+        Ok(())
+    }
+
+    /// Like [`SlabPool::register`], falling back to unpinned host transfers when
+    /// `registrar.try_register` reports that host pinning is unavailable on this
+    /// integrated-memory device. Returns `Ok(true)` if CUDA registration succeeded
+    /// and `Ok(false)` if the pool fell back to unpinned host memory.
+    pub fn try_register(&mut self, registrar: &dyn HostRegistrar, context: usize) -> Result<bool> {
+        if self.registered() || self.unpinned() {
+            return Err(invalid(
+                "slot pool is already registered with the CUDA driver",
+            ));
+        }
+        let memory = Arc::get_mut(&mut self.memory)
+            .ok_or_else(|| invalid("cannot register a shared slot pool"))?;
+        match registrar.try_register(context, memory.mapping, memory.mapping_bytes)? {
+            Some(registration) => {
+                memory.registration = Some(registration);
+                Ok(true)
+            }
+            None => {
+                memory.unpinned = true;
+                Ok(false)
+            }
+        }
+    }
+
     /// Whether the driver can copy the slots: after `register`, and always for a pool split by rank.
     pub fn registered(&self) -> bool {
         self.memory.registration.is_some() || self.memory.split.is_some()
+    }
+
+    /// Whether this pool uses unpinned host transfers, either proactively via
+    /// `mark_unpinned` or after `try_register` fallback.
+    pub fn unpinned(&self) -> bool {
+        self.memory.unpinned
     }
 
     pub fn intake_slots(&self) -> usize {
@@ -460,6 +534,7 @@ pub fn rank_part(
         count,
         base,
         part_bytes,
+        unpinned: false,
         range,
     }
 }
@@ -716,5 +791,85 @@ mod tests {
         }
         assert!(part.page(start + 4096).is_err());
         assert_eq!(part.page(start - 4096).unwrap(), None);
+    }
+
+    #[test]
+    fn unpinned_pool_resolves_host_parts_and_4k_64k_alignment() {
+        struct FallbackRegistrar;
+        impl HostRegistrar for FallbackRegistrar {
+            fn register(
+                &self,
+                _context: usize,
+                _address: usize,
+                _bytes: usize,
+            ) -> Result<Box<dyn Registration>> {
+                Err(invalid("cuMemHostRegister_v2 failed (2, CUDA_ERROR_OUT_OF_MEMORY)"))
+            }
+            fn try_register(
+                &self,
+                _context: usize,
+                _address: usize,
+                _bytes: usize,
+            ) -> Result<Option<Box<dyn Registration>>> {
+                Ok(None)
+            }
+            fn map_split(&self, _requests: &[(usize, i32, usize)]) -> Result<Box<dyn SplitMapping>> {
+                Err(invalid("unsupported"))
+            }
+        }
+
+        // Verify both 4 KiB (x86_64 / SM87 Orin) and 64 KiB (Grace / GB10 aarch64)
+        // page-record granularities align every slot and resolve unpinned parts cleanly.
+        for unit in [4096u64, 65536u64] {
+            let ranks = [
+                geometry(64, &[("kv", unit)], 2 * unit),
+                geometry(64, &[("kv", unit)], 2 * unit),
+            ];
+            let layout = Layout::new(&ranks).unwrap();
+            let mut pool = SlabPool::new(layout.page_record_bytes, 6, 6).unwrap();
+            assert!(!pool.registered());
+            assert!(!pool.unpinned());
+            assert!(pool.device_parts(&layout).is_err());
+
+            assert!(!pool.try_register(&FallbackRegistrar, 0).unwrap());
+            assert!(!pool.registered());
+            assert!(pool.unpinned());
+            assert!(pool.try_register(&FallbackRegistrar, 0).is_err());
+            assert!(pool.register(&FallbackRegistrar, 0).is_err());
+            assert!(pool.mark_unpinned().is_err());
+
+            let mut marked = SlabPool::new(layout.page_record_bytes, 6, 6).unwrap();
+            marked.mark_unpinned().unwrap();
+            assert!(marked.unpinned());
+            assert!(!marked.registered());
+            assert!(marked.mark_unpinned().is_err());
+            assert!(marked.register(&FallbackRegistrar, 0).is_err());
+            assert!(marked.try_register(&FallbackRegistrar, 0).is_err());
+            assert!(marked.device_parts(&layout).unwrap().iter().all(|part| part.is_unpinned()));
+
+            let parts = pool.device_parts(&layout).unwrap();
+            assert_eq!(parts.len(), 2);
+            let slot0 = pool.allocate_page().unwrap();
+            let slot1 = pool.allocate_page().unwrap();
+            let addr = pool.slot_address(slot0);
+            let next_addr = pool.slot_address(slot1);
+            // Mapping base aligns to the host OS page size (`4 KiB` on x86_64/Orin,
+            // `64 KiB` on Grace/GB10) and `BLOCK_BYTES`; slot strides preserve `unit`.
+            assert_eq!(addr % flare_eos::page_size(), 0);
+            assert_eq!(addr % BLOCK_BYTES as usize, 0);
+            assert_eq!((next_addr - addr) % unit as usize, 0);
+            for (rank, part) in parts.iter().enumerate() {
+                assert!(part.is_unpinned());
+                assert_eq!(
+                    part.page(addr).unwrap(),
+                    Some(addr as u64 + layout.ranks[rank].page_offset)
+                );
+                assert_eq!(
+                    part.replicated_page(addr, layout.ranks[rank].page_offset)
+                        .unwrap(),
+                    addr as u64
+                );
+            }
+        }
     }
 }

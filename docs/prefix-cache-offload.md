@@ -193,14 +193,28 @@ page record). Disk intake needs no setting: its slot count is
 except on an integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`), where
 disk intake targets two streaming windows and two continuation rows,
 `2 × (WINDOW_PAGES + row_slots)` (`intake_slots(layout, 1)`).
-The warm checkpoint budget rounds down to whole slots. If host headroom cannot
-hold the full intake, it shrinks toward two complete windows,
+The warm checkpoint budget rounds down to whole slots. On discrete GPUs, if host
+headroom cannot hold the full intake, it shrinks toward two complete windows,
 `2 × (WINDOW_PAGES + row_slots)`, and one warning reports the memory needed for
-full intake; on an integrated-memory host, the target already equals
-that two-window floor, so host headroom neither shrinks it nor emits a warning.
+full intake. On an integrated-memory host, cache planning reserves minimum
+execution rows and KV pages and caps disk intake at one quarter of the remaining
+unified budget: when that budget holds two full windows, intake keeps
+`2 × (WINDOW_PAGES + row_slots)` with no warning; when it cannot, intake switches
+to compact single-window mode (`row_slots + COMPACT_WINDOW_PAGES`, where
+`COMPACT_WINDOW_PAGES = 16`), emits one warning reporting full two-window needs,
+leaves the compact host slab unpinned to preserve integrated pinned-memory
+headroom for runtime startup allocations, and `Staged` chunks raw disk transfers
+into `COMPACT_WINDOW_PAGES`-page windows while prioritizing slot-blocked inbound
+restores ahead of new raw outbound allocations. On full-window integrated-memory
+slabs, if `cuMemHostRegister_v2` returns `CUDA_ERROR_OUT_OF_MEMORY` or
+`CUDA_ERROR_NOT_SUPPORTED`, the pool falls back to unpinned page-aligned host
+memory. Unpinned pools report `unpinned` in the startup summary and route
+transfers through stream-ordered `cuMemcpyHtoDAsync_v2` and
+`cuMemcpyDtoHAsync_v2` synchronized on the rank's blocking event; discrete GPUs
+still fail startup on registration errors.
 Concurrent unique-prefix disk restores and concurrent outbound disk stores on an
 integrated-memory disk-only host share and serialize window allocations through
-those two streaming windows (returning `StoreOutcome::Retry(StoreReason::Queue)`
+the configured intake windows (returning `StoreOutcome::Retry(StoreReason::Queue)`
 only if `RECORDS_IN_FLIGHT` fills, rather than budget retries).
 Prepared image inputs use one eighth of the warm budget, rounded down to 4 KiB,
 in ordinary CPU memory; the rest holds checkpoint slots. Text-only cores use
