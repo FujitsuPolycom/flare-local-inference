@@ -6,7 +6,7 @@
 
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
-use super::{Stats, cache::RowCache};
+use super::{Stats, Storage, cache::RowCache};
 use crate::Result;
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
@@ -1264,9 +1264,281 @@ impl CachedReader {
     }
 }
 
+#[cfg(unix)]
+fn os_page_size() -> Result<usize> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` reads the kernel page size without side effects.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let size = usize::try_from(raw)
+        .ok()
+        .filter(|&n| n >= 4096 && n.is_power_of_two())
+        .ok_or("unsupported host page size for mmap embedding table")?;
+    Ok(size)
+}
+
+/// Read-only file-backed plane mapped with `MAP_PRIVATE` (zero `mlock`, zero bounce buffers).
+/// Clean OS page-cache pages reclaim to 0 B under memory pressure with zero swap writes.
+#[cfg(unix)]
+pub(crate) struct MmapPlane {
+    address: usize,
+    map_len: usize,
+    skip: usize,
+    nbytes: usize,
+    page_size: usize,
+    _file: Arc<File>,
+}
+
+#[cfg(unix)]
+impl MmapPlane {
+    fn open(file: Arc<File>, plane: Plane) -> Result<Self> {
+        if plane.nbytes == 0 || plane.row_bytes == 0 || plane.nbytes % plane.row_bytes != 0 {
+            return Err("invalid mmap embedding plane geometry".into());
+        }
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("stat mmap embedding table: {e}"))?
+            .len();
+        if plane
+            .offset
+            .checked_add(plane.nbytes as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err("mmap embedding plane exceeds backing file length".into());
+        }
+        let page_size = os_page_size()?;
+        let skip = (plane.offset % page_size as u64) as usize;
+        let map_offset = plane.offset - skip as u64;
+        let map_len = skip
+            .checked_add(plane.nbytes)
+            .ok_or("mmap embedding plane exceeds host range")?;
+        let offset = libc::off_t::try_from(map_offset)
+            .map_err(|_| "mmap embedding offset exceeds off_t")?;
+        // SAFETY: `file` stays open for the lifetime of `MmapPlane`; read-only `MAP_PRIVATE`
+        // mapping is validated against `file_len` and unmapped in `Drop` before `_file` drops.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("mmap embedding plane: {error}").into());
+        }
+        // Advisory random-access hint avoids unnecessary readahead; never mlock.
+        unsafe {
+            let _ = libc::madvise(address, map_len, libc::MADV_RANDOM);
+        }
+        Ok(Self {
+            address: address as usize,
+            map_len,
+            skip,
+            nbytes: plane.nbytes,
+            page_size,
+            _file: file,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `skip + nbytes == map_len` is valid for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts((self.address + self.skip) as *const u8, self.nbytes) }
+    }
+
+    fn advise_willneed(&self, row_bytes: usize, ids: &[i64], spans: &mut Vec<(usize, usize)>) {
+        spans.clear();
+        let page_mask = self.page_size - 1;
+        for &id in ids {
+            if id < 0 {
+                continue;
+            }
+            let start = self.skip + id as usize * row_bytes;
+            let end = start + row_bytes;
+            let page_start = start & !page_mask;
+            let page_end = end.checked_add(page_mask).map_or(self.map_len, |v| (v & !page_mask).min(self.map_len));
+            if page_end > page_start {
+                spans.push((page_start, page_end));
+            }
+        }
+        if spans.is_empty() {
+            return;
+        }
+        spans.sort_unstable();
+        let mut cur_start = spans[0].0;
+        let mut cur_end = spans[0].1;
+        for &(next_start, next_end) in &spans[1..] {
+            if next_start <= cur_end {
+                cur_end = cur_end.max(next_end);
+            } else {
+                // SAFETY: `[cur_start, cur_end)` is page-aligned and bounded within `0..self.map_len`.
+                unsafe {
+                    let _ = libc::madvise(
+                        (self.address + cur_start) as *mut libc::c_void,
+                        cur_end - cur_start,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+                cur_start = next_start;
+                cur_end = next_end;
+            }
+        }
+        unsafe {
+            let _ = libc::madvise(
+                (self.address + cur_start) as *mut libc::c_void,
+                cur_end - cur_start,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmapPlane {
+    fn drop(&mut self) {
+        // SAFETY: `self.address` and `self.map_len` came from `mmap` in `MmapPlane::open`.
+        unsafe { libc::munmap(self.address as *mut libc::c_void, self.map_len) };
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct MmapPlane {
+    file: Arc<File>,
+    offset: u64,
+    nbytes: usize,
+}
+
+#[cfg(windows)]
+impl MmapPlane {
+    fn open(file: Arc<File>, plane: Plane) -> Result<Self> {
+        if plane.nbytes == 0 || plane.row_bytes == 0 || plane.nbytes % plane.row_bytes != 0 {
+            return Err("invalid mmap embedding plane geometry".into());
+        }
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("stat mmap embedding table: {e}"))?
+            .len();
+        if plane
+            .offset
+            .checked_add(plane.nbytes as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err("mmap embedding plane exceeds backing file length".into());
+        }
+        Ok(Self {
+            file,
+            offset: plane.offset,
+            nbytes: plane.nbytes,
+        })
+    }
+
+    fn read_row(&self, row_offset: usize, dst: &mut [u8]) -> Result<()> {
+        use std::os::windows::fs::FileExt;
+        if row_offset
+            .checked_add(dst.len())
+            .is_none_or(|end| end > self.nbytes)
+        {
+            return Err("mmap embedding row exceeds plane bounds".into());
+        }
+        let mut done = 0usize;
+        while done < dst.len() {
+            let n = self
+                .file
+                .seek_read(&mut dst[done..], self.offset + (row_offset + done) as u64)
+                .map_err(|e| format!("read mmap embedding row: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF reading mmap embedding row".into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct MmapReader {
+    weights: MmapPlane,
+    scales: Option<MmapPlane>,
+    #[cfg(unix)]
+    willneed_spans: Vec<(usize, usize)>,
+}
+
+impl MmapReader {
+    fn from_files(files: &[Arc<File>], planes: &Planes) -> Result<Self> {
+        let weights = MmapPlane::open(files[planes.weights.file].clone(), planes.weights)?;
+        let scales = planes
+            .scales
+            .map(|plane| MmapPlane::open(files[plane.file].clone(), plane))
+            .transpose()?;
+        Ok(Self {
+            weights,
+            scales,
+            #[cfg(unix)]
+            willneed_spans: Vec::new(),
+        })
+    }
+
+    fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
+        if planes.scales.is_some() != self.scales.is_some() {
+            return Err("Engram scale plane differs from mmap storage".into());
+        }
+        // Shortlist-hit fast path: skip all mmap touches when every row is sentinel -1.
+        let valid_count = ids.iter().filter(|&&id| id >= 0).count();
+        if valid_count == 0 {
+            output.fill(0);
+            return Ok(());
+        }
+        let base = ids.len() * planes.weights.row_bytes;
+        #[cfg(unix)]
+        {
+            if valid_count > 1 {
+                self.weights
+                    .advise_willneed(planes.weights.row_bytes, ids, &mut self.willneed_spans);
+                if let (Some(plane), Some(scales)) = (planes.scales, &self.scales) {
+                    scales.advise_willneed(plane.row_bytes, ids, &mut self.willneed_spans);
+                }
+            }
+            gather_resident_slice(
+                self.weights.bytes(),
+                planes.weights.row_bytes,
+                ids,
+                &mut output[..base],
+            );
+            if let (Some(plane), Some(scales)) = (planes.scales, &self.scales) {
+                gather_resident_slice(scales.bytes(), plane.row_bytes, ids, &mut output[base..]);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let w_bytes = planes.weights.row_bytes;
+            for (row, &id) in ids.iter().enumerate() {
+                let target = &mut output[row * w_bytes..(row + 1) * w_bytes];
+                if id < 0 {
+                    target.fill(0);
+                } else {
+                    self.weights.read_row(id as usize * w_bytes, target)?;
+                }
+            }
+            if let (Some(plane), Some(scales)) = (planes.scales, &self.scales) {
+                let s_bytes = plane.row_bytes;
+                for (row, &id) in ids.iter().enumerate() {
+                    let target = &mut output[base + row * s_bytes..base + (row + 1) * s_bytes];
+                    if id < 0 {
+                        target.fill(0);
+                    } else {
+                        scales.read_row(id as usize * s_bytes, target)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 enum Data {
     Disk(DiskReader),
     Ram(Arc<Resident>, Option<Arc<Resident>>),
+    Mmap(MmapReader),
     Cached(Box<CachedReader>),
 }
 
@@ -1325,7 +1597,7 @@ impl Reader {
         Self::from_files(
             &[Arc::new(open_file(path)?)],
             planes,
-            resident,
+            if resident { Storage::Ram } else { Storage::Disk },
             cache_bytes,
             max_rows,
             stats,
@@ -1336,47 +1608,50 @@ impl Reader {
     pub fn from_files(
         files: &[Arc<File>],
         planes: &Planes,
-        resident: bool,
+        storage: Storage,
         cache_bytes: usize,
         max_rows: usize,
         stats: Arc<Stats>,
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
-        if resident && cache_bytes != 0 {
+        if storage != Storage::Disk && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes.iter().any(|plane| plane.file >= files.len()) {
             return Err("embedding plane references an unknown file".into());
         }
-        let data = if resident {
-            Data::Ram(
+        let data = match storage {
+            Storage::Ram => Data::Ram(
                 Arc::new(Resident::load(&files[planes.weights.file], planes.weights)?),
                 planes
                     .scales
                     .map(|plane| Resident::load(&files[plane.file], plane).map(Arc::new))
                     .transpose()?,
-            )
-        } else {
-            let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
-            if resident_scales {
-                if let Some(scale_plane) = planes.scales {
-                    disk.resident_scales = Some(Resident::load(&files[scale_plane.file], scale_plane)?);
-                    stats.resident_scale_bytes.fetch_add(
-                        scale_plane.resident_bytes()? as u64,
-                        Ordering::Relaxed,
-                    );
+            ),
+            Storage::Mmap => Data::Mmap(MmapReader::from_files(files, planes)?),
+            Storage::Disk => {
+                let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
+                if resident_scales {
+                    if let Some(scale_plane) = planes.scales {
+                        disk.resident_scales =
+                            Some(Resident::load(&files[scale_plane.file], scale_plane)?);
+                        stats.resident_scale_bytes.fetch_add(
+                            scale_plane.resident_bytes()? as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
                 }
-            }
-            if cache_bytes != 0 {
-                Data::Cached(Box::new(CachedReader::new(
-                    disk,
-                    planes,
-                    cache_bytes,
-                    max_rows,
-                )?))
-            } else {
-                Data::Disk(disk)
+                if cache_bytes != 0 {
+                    Data::Cached(Box::new(CachedReader::new(
+                        disk,
+                        planes,
+                        cache_bytes,
+                        max_rows,
+                    )?))
+                } else {
+                    Data::Disk(disk)
+                }
             }
         };
         Ok(Self { data, stats })
@@ -1425,6 +1700,7 @@ impl Reader {
         let result = match &mut self.data {
             Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
             Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
+            Data::Mmap(reader) => reader.gather(planes, ids, output).map(|()| false),
             Data::Ram(weights, scales) => {
                 if planes.scales.is_some() != scales.is_some() {
                     return Err("Engram scale plane differs from resident storage".into());
@@ -1513,7 +1789,7 @@ mod tests {
                 files.push(Arc::new(open_file(&path).unwrap()));
             }
             let stats = Arc::new(Stats::default());
-            let mut reader = Reader::from_files(&files, &planes, false, cache, 8, stats.clone(), 1, true).unwrap();
+            let mut reader = Reader::from_files(&files, &planes, Storage::Disk, cache, 8, stats.clone(), 1, true).unwrap();
             assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), planes.scales.unwrap().resident_bytes().unwrap() as u64);
             OpenOptions::new().write(true).open(root.join("1")).unwrap().set_len(0).unwrap();
             for ids in [vec![0, 4096, -1, 0], vec![4096, 0, -1, 0], vec![17, -1, 19]] {
@@ -1978,9 +2254,9 @@ mod tests {
             .unwrap();
             files.push(Arc::new(open_file(&path).unwrap()));
         }
-        for (resident, cache) in [(false, 0), (false, 65536), (true, 0)] {
+        for (storage, cache) in [(Storage::Disk, 0), (Storage::Disk, 65536), (Storage::Ram, 0), (Storage::Mmap, 0)] {
             let mut reader =
-                Reader::from_files(&files, &planes, resident, cache, 16, Arc::default(), 1, false).unwrap();
+                Reader::from_files(&files, &planes, storage, cache, 16, Arc::default(), 1, false).unwrap();
             for _ in 0..3 {
                 let mut output = vec![0xa5; 4 * 90];
                 reader
@@ -2179,7 +2455,7 @@ mod tests {
             let mut reader = Reader::from_files(
                 &files,
                 &planes,
-                false,
+                Storage::Disk,
                 0,
                 ids.len(),
                 stats.clone(),
@@ -2192,9 +2468,9 @@ mod tests {
             assert_eq!(actual, expected, "worker count {workers} corrupted rows");
             assert!(stats.disk_reads.load(Ordering::Relaxed) > DEPTH as u64);
         }
-        assert!(Reader::from_files(&files, &planes, false, 0, ids.len(), Arc::default(), 3, false).is_err());
+        assert!(Reader::from_files(&files, &planes, Storage::Disk, 0, ids.len(), Arc::default(), 3, false).is_err());
         let mut reader =
-            Reader::from_files(&files, &planes, false, 0, ids.len(), Arc::default(), 4, false)
+            Reader::from_files(&files, &planes, Storage::Disk, 0, ids.len(), Arc::default(), 4, false)
                 .unwrap();
         OpenOptions::new()
             .write(true)
@@ -2470,7 +2746,7 @@ mod tests {
             let mut reader = Reader::from_files(
                 &files,
                 &planes,
-                false,
+                Storage::Disk,
                 0,
                 ids.len(),
                 stats.clone(),
@@ -2564,7 +2840,7 @@ mod tests {
         for resident_scales in [false, true] {
             let stats = Arc::new(Stats::default());
             let mut reader =
-                Reader::from_files(&files, &planes, false, 0, 8, stats.clone(), 2, resident_scales)
+                Reader::from_files(&files, &planes, Storage::Disk, 0, 8, stats.clone(), 2, resident_scales)
                     .unwrap();
             assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), 0);
             let mut actual = vec![0xA5u8; expected.len()];
@@ -2576,7 +2852,7 @@ mod tests {
 
         let stats = Arc::new(Stats::default());
         let mut cached =
-            Reader::from_files(&files, &planes, false, 2 << 20, 8, stats.clone(), 1, false)
+            Reader::from_files(&files, &planes, Storage::Disk, 2 << 20, 8, stats.clone(), 1, false)
                 .unwrap();
         assert_eq!(cached.warm(&planes, &[-1, 7, 31, 999]).unwrap(), 2);
         let mut actual = vec![0xA5u8; expected.len()];
@@ -2590,11 +2866,164 @@ mod tests {
         assert_eq!(stats.misses.load(Ordering::Relaxed), misses_before);
 
         let mut ram =
-            Reader::from_files(&files, &planes, true, 0, 8, Arc::default(), 1, false).unwrap();
+            Reader::from_files(&files, &planes, Storage::Ram, 0, 8, Arc::default(), 1, false).unwrap();
         let mut actual = vec![0xA5u8; expected.len()];
         ram.gather(&planes, &ids, &mut actual).unwrap();
         assert_eq!(actual, expected);
 
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mmap_q4_0_f16_prefill_shortlist_and_unaligned_page_offsets() {
+        // Exercise Q4_0_F16 (width=2304 -> 1152 B qs + 144 B scales = 1296 B/row)
+        // across unaligned offsets spanning 4 KiB and 64 KiB page boundaries.
+        let rows = 2048usize;
+        let w_row = 1152usize;
+        let s_row = 144usize;
+        let w_off = 65_536usize + 137; // unaligned for both 4 KiB and 64 KiB pages
+        let s_off = w_off + rows * w_row + 71;
+        let total = s_off + rows * s_row + 19;
+
+        let mut bytes = vec![0u8; total];
+        for r in 0..rows {
+            let w_base = w_off + r * w_row;
+            for b in 0..w_row {
+                bytes[w_base + b] = ((r.wrapping_mul(31) ^ b.wrapping_mul(17) ^ 0x5A) & 0xff) as u8;
+            }
+            let s_base = s_off + r * s_row;
+            for b in 0..s_row {
+                bytes[s_base + b] = ((r.wrapping_mul(13) + b.wrapping_mul(7) + 3) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-mmap-q40-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let files = [file];
+        let planes = Planes::two(
+            Plane {
+                file: 0,
+                offset: w_off as u64,
+                nbytes: rows * w_row,
+                row_bytes: w_row,
+            },
+            Plane {
+                file: 0,
+                offset: s_off as u64,
+                nbytes: rows * s_row,
+                row_bytes: s_row,
+            },
+        );
+
+        // Cache budget must be rejected with Storage::Mmap.
+        assert!(
+            Reader::from_files(&files, &planes, Storage::Mmap, 4096, 512, Arc::default(), 1, false)
+                .is_err()
+        );
+
+        let stats = Arc::new(Stats::default());
+        let mut reader = Reader::from_files(
+            &files,
+            &planes,
+            Storage::Mmap,
+            0,
+            512,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        // 1. Shortlist hit fast-path (all -1): deterministic exact zeroing.
+        let mut hit_out = vec![0xFFu8; w_row + s_row];
+        assert!(!reader.gather_into_output(&planes, &[-1], &mut hit_out).unwrap());
+        assert!(hit_out.iter().all(|&b| b == 0));
+
+        // 2. Single rare pending token (T = 1) byte-exact parity.
+        let mut one_out = vec![0xA5u8; w_row + s_row];
+        reader.gather(&planes, &[1777], &mut one_out).unwrap();
+        assert_eq!(&one_out[..w_row], &bytes[w_off + 1777 * w_row..w_off + 1778 * w_row]);
+        assert_eq!(&one_out[w_row..], &bytes[s_off + 1777 * s_row..s_off + 1778 * s_row]);
+
+        // 3. T = 512 prefill chunk mixing shortlist hits (-1), duplicates, and rare tokens.
+        let ids: Vec<i64> = (0..512)
+            .map(|t| match t % 10 {
+                0..=7 => -1, // 80% shortlist hits
+                8 => ((t * 37) % rows) as i64,
+                _ => ((t * 193 + 11) % rows) as i64,
+            })
+            .collect();
+        let mut prefill_out = vec![0x5Au8; ids.len() * (w_row + s_row)];
+        reader.gather(&planes, &ids, &mut prefill_out).unwrap();
+        let scale_base = ids.len() * w_row;
+        for (i, &id) in ids.iter().enumerate() {
+            let dst_w = &prefill_out[i * w_row..(i + 1) * w_row];
+            let dst_s = &prefill_out[scale_base + i * s_row..scale_base + (i + 1) * s_row];
+            if id < 0 {
+                assert!(dst_w.iter().all(|&b| b == 0));
+                assert!(dst_s.iter().all(|&b| b == 0));
+            } else {
+                let r = id as usize;
+                assert_eq!(dst_w, &bytes[w_off + r * w_row..w_off + (r + 1) * w_row]);
+                assert_eq!(dst_s, &bytes[s_off + r * s_row..s_off + (r + 1) * s_row]);
+            }
+        }
+
+        // 4. OOB and invalid negative sentinels are rejected.
+        assert!(reader.gather(&planes, &[rows as i64], &mut one_out).is_err());
+        assert!(reader.gather(&planes, &[-2], &mut one_out).is_err());
+
+        // 5. Linux zero-mlock verification: verify the MmapPlane VMA is never locked (`lo`).
+        #[cfg(target_os = "linux")]
+        if let Data::Mmap(mmap_reader) = &reader.data {
+            let target = mmap_reader.weights.address;
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+                let mut matched = false;
+                let mut in_vma = false;
+                for line in smaps.lines() {
+                    if let Some((range, _)) = line.split_once(' ') {
+                        if let Some((start_hex, end_hex)) = range.split_once('-') {
+                            if let (Ok(s), Ok(e)) = (
+                                usize::from_str_radix(start_hex, 16),
+                                usize::from_str_radix(end_hex, 16),
+                            ) {
+                                in_vma = target >= s && target < e;
+                                if in_vma {
+                                    matched = true;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if in_vma && line.starts_with("VmFlags:") {
+                        assert!(
+                            !line.split_whitespace().any(|f| f == "lo"),
+                            "mmap embedding plane must never be mlocked: {line}"
+                        );
+                    }
+                }
+                assert!(matched, "expected to locate mmap embedding VMA in /proc/self/smaps");
+            }
+        }
+
+        // 6. Truncated backing file fails cleanly at open (prevents SIGBUS).
+        drop(reader);
+        drop(files);
+        let trunc_path = std::env::temp_dir().join(format!(
+            "helios-engram-mmap-trunc-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&trunc_path, &bytes[..w_off + 16]).unwrap();
+        let trunc_files = [Arc::new(File::open(&trunc_path).unwrap())];
+        assert!(
+            Reader::from_files(&trunc_files, &planes, Storage::Mmap, 0, 16, Arc::default(), 1, false)
+                .is_err()
+        );
+        drop(trunc_files);
+        std::fs::remove_file(trunc_path).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

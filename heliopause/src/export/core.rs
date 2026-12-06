@@ -4938,6 +4938,8 @@ mod payload_export_tests {
         let fp8_shared_weights = vec![0xaa; 16];
         let fp8_shard0_weights = vec![0xbb; 8];
         let fp8_shard1_weights = vec![0xcc; 8];
+        let q40_shared_weights = vec![0xd1; 64];
+        let q40_shared_scales = vec![0xd2; 8];
         for (name, bytes) in [
             ("shared-w.bin", &shared_weights),
             ("shared-s.bin", &shared_scales),
@@ -4951,6 +4953,8 @@ mod payload_export_tests {
             ("fp8-shared-w.bin", &fp8_shared_weights),
             ("fp8-shard0-w.bin", &fp8_shard0_weights),
             ("fp8-shard1-w.bin", &fp8_shard1_weights),
+            ("q40-shared-w.bin", &q40_shared_weights),
+            ("q40-shared-s.bin", &q40_shared_scales),
         ] {
             fs::write(sources.join(name), bytes).unwrap();
         }
@@ -5119,6 +5123,23 @@ mod payload_export_tests {
                     ],
                     ..Default::default()
                 },
+                wire::EngramTable {
+                    layer: 7,
+                    rows: 2,
+                    embedding_width: 64,
+                    scale_block: 32,
+                    weights: Some(wire::Span { offset: 13096, nbytes: q40_shared_weights.len() as u64, ..Default::default() }),
+                    scales: Some(wire::Span { offset: 13160, nbytes: q40_shared_scales.len() as u64, ..Default::default() }),
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "q40_shared_weights".into(),
+                    scale_buffer: "q40_shared_scales".into(),
+                    hash_buffer: "q40_shared_hashes".into(),
+                    ready_event: "q40_shared_ready".into(),
+                    encoding: wire::engram_table::Encoding::Q40F16 as i32,
+                    request_buffer: "q40_shared_requests".into(),
+                    global_scale: 0.0,
+                    ..Default::default()
+                },
             ],
         });
         for (offset, name, nbytes) in [
@@ -5134,6 +5155,8 @@ mod payload_export_tests {
             (13064, "fp8-shared-w.bin", fp8_shared_weights.len()),
             (13080, "fp8-shard0-w.bin", fp8_shard0_weights.len()),
             (13088, "fp8-shard1-w.bin", fp8_shard1_weights.len()),
+            (13096, "q40-shared-w.bin", q40_shared_weights.len()),
+            (13160, "q40-shared-s.bin", q40_shared_scales.len()),
         ] {
             rank.payload.push(FilePart {
                 offset,
@@ -5158,7 +5181,7 @@ mod payload_export_tests {
             &mut leases,
         )
         .unwrap();
-        assert_eq!(installed.len(), 12);
+        assert_eq!(installed.len(), 14);
         assert_eq!(fs::read_dir(&assembly).unwrap().count(), 0);
         for payload in &installed {
             assert_eq!(payload.source.digest().unwrap(), payload.id);
@@ -5185,7 +5208,7 @@ mod payload_export_tests {
         let deployment = pwire::DeploymentBody::decode(envelope.deployments[0].body.as_slice())
             .unwrap();
         let engram = deployment.engram.unwrap();
-        assert_eq!(engram.tables.len(), 6);
+        assert_eq!(engram.tables.len(), 7);
         let shared = &engram.tables[0];
         assert!(shared.weights.is_some() && shared.scales.is_some());
         assert!(shared.shards.is_empty());
@@ -5216,6 +5239,10 @@ mod payload_export_tests {
         assert_eq!(fp8_part.shards.len(), 2);
         assert!(fp8_part.shards.iter().all(|s| s.scales.is_none()));
         assert_eq!(fp8_part.global_scale, 0.005126953125);
+        let q40_shared = &engram.tables[6];
+        assert!(q40_shared.weights.is_some() && q40_shared.scales.is_some());
+        assert!(q40_shared.shards.is_empty());
+        assert_eq!(q40_shared.encoding, pwire::engram_table::Encoding::Q40F16 as i32);
 
         let read_use = |use_: &pwire::PayloadUse| -> Vec<u8> {
             assert_eq!(use_.role, pwire::PayloadRole::Weights as i32);
@@ -5269,6 +5296,8 @@ mod payload_export_tests {
             read_use(bf16_shared.weights.as_ref().unwrap()),
             bf16_shared_weights
         );
+        assert_eq!(read_use(q40_shared.weights.as_ref().unwrap()), q40_shared_weights);
+        assert_eq!(read_use(q40_shared.scales.as_ref().unwrap()), q40_shared_scales);
         assert_eq!(
             read_use(bf16_part.shards[0].weights.as_ref().unwrap()),
             bf16_shard0_weights

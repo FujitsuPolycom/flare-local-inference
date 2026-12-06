@@ -85,7 +85,24 @@ class PreparedModel(PreparedExecution):
 
         if not hasattr(flare_heliopause, "EmbeddingTables"):
             raise RuntimeError("resident embedding tables require rebuilding the installed Heliopause extension")
-        tables = flare_heliopause.EmbeddingTables(self.embedding_catalog, descriptors=descriptors)
+        catalog = self.embedding_catalog
+        resume_tables = {
+            table_idx
+            for graph in self.server_config.get("model_contract", {}).get("graphs", ())
+            if graph.get("kind") == "resume"
+            for table_idx in graph.get("embedding_tables", ())
+        }
+        if resume_tables and any(
+            "consume_resume" not in table for table in catalog.get("tables", ())
+        ):
+            catalog = {
+                **catalog,
+                "tables": [
+                    table if "consume_resume" in table else {**table, "consume_resume": idx in resume_tables}
+                    for idx, table in enumerate(catalog.get("tables", ()))
+                ],
+            }
+        tables = flare_heliopause.EmbeddingTables(catalog, descriptors=descriptors)
         binding = tables.bind(self.manifest(), self.export_events)
         self.embedding_tables, self._embedding_binding = tables, binding
         return tables

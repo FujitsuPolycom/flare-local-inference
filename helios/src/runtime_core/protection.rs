@@ -562,6 +562,12 @@ impl super::payload::Files for FilesRef {
             FilesRef::Payload(source) => super::payload::Files::direct_file(source, index),
         }
     }
+    fn buffered_file(&self, index: usize) -> Result<Arc<File>> {
+        match self {
+            FilesRef::Legacy(archive) => super::payload::Files::buffered_file(archive, index),
+            FilesRef::Payload(source) => super::payload::Files::buffered_file(source, index),
+        }
+    }
     fn retained_files(&self) -> Result<Vec<Arc<File>>> {
         match self {
             FilesRef::Legacy(archive) => super::payload::Files::retained_files(archive),
@@ -2164,6 +2170,15 @@ impl super::payload::Files for PayloadSource {
             .nth(index)
             .ok_or_else(|| invalid("payload container index out of range"))?
             .direct()
+    }
+    fn buffered_file(&self, index: usize) -> Result<Arc<File>> {
+        Ok(self
+            .files
+            .values()
+            .nth(index)
+            .ok_or_else(|| invalid("payload container index out of range"))?
+            .file
+            .clone())
     }
     fn retained_files(&self) -> Result<Vec<Arc<File>>> {
         #[cfg(windows)]

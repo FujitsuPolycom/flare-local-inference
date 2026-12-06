@@ -130,9 +130,14 @@ def text_inputs(kind):
     return {v["buffer"]: v for v in values}
 
 
-def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, rows=1, embedding_tables=()):
+def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, rows=1, embedding_tables=(),
+                    include_resume=False):
     """Bind semantic uploads to the captured catalog; omitted transfers retain device bytes."""
     result = []
+    embedding_kinds = (
+        "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed",
+        *(("resume",) if include_resume else ()),
+    )
     for name, signature in signatures.items():
         kind = signature.kind
         selected = dict(inputs[kind])
@@ -146,8 +151,7 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
             tuned_bindings=[],
             state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
-            embedding_tables=list(embedding_tables) if kind in (
-                "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
+            embedding_tables=list(embedding_tables) if kind in embedding_kinds else [],
             pending_token=pending if kind not in ("init", "restore", "snapshot", "vision") else None))
     return result
 

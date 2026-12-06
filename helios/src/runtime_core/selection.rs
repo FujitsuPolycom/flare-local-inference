@@ -122,22 +122,31 @@ impl LoadOptions {
             if !matches!(workers, 1 | 2 | 4 | 8) {
                 return Err(invalid("embedding table workers must be 1, 2, 4, or 8"));
             }
-            if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
+            if matches!(
+                self.embedding_table_storage,
+                Some(crate::engram::Storage::Ram | crate::engram::Storage::Mmap)
+            ) {
                 return Err(invalid("embedding table workers require disk storage"));
             }
         }
         if self
             .embedding_table_cache_bytes
             .is_some_and(|bytes| bytes != 0)
-            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+            && matches!(
+                self.embedding_table_storage,
+                Some(crate::engram::Storage::Ram | crate::engram::Storage::Mmap)
+            )
         {
             return Err(invalid("embedding row cache requires disk table storage"));
         }
         if self.embedding_table_resident_scales == Some(true)
-            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+            && matches!(
+                self.embedding_table_storage,
+                Some(crate::engram::Storage::Ram | crate::engram::Storage::Mmap)
+            )
         {
             return Err(invalid(
-                "resident embedding scales require disk table storage; RAM storage already retains all planes",
+                "resident embedding scales require disk table storage",
             ));
         }
         let execution = cores
@@ -1034,15 +1043,38 @@ mod tests {
                 assert_eq!(options.embedding_cache_bytes(true, true), bytes);
             }
         }
-        for bytes in [None, Some(0)] {
-            let options = LoadOptions {
-                embedding_table_storage: Some(Storage::Ram),
-                embedding_table_cache_bytes: bytes,
+        for storage in [Storage::Ram, Storage::Mmap] {
+            for bytes in [None, Some(0)] {
+                let options = LoadOptions {
+                    embedding_table_storage: Some(storage),
+                    embedding_table_cache_bytes: bytes,
+                    ..Default::default()
+                };
+                options.select(&mut [core()], &mut config()).unwrap();
+                assert_eq!(options.embedding_cache_bytes(true, false), 0);
+                assert_eq!(options.embedding_cache_bytes(true, true), 0);
+                assert!(!options.embedding_resident_scales(true, false));
+                assert!(!options.embedding_resident_scales(true, true));
+                assert!(!options.embedding_prefetch(0));
+            }
+            let bad_cache = LoadOptions {
+                embedding_table_storage: Some(storage),
+                embedding_table_cache_bytes: Some(1 << 20),
                 ..Default::default()
             };
-            options.select(&mut [core()], &mut config()).unwrap();
-            assert_eq!(options.embedding_cache_bytes(true, false), 0);
-            assert_eq!(options.embedding_cache_bytes(true, true), 0);
+            assert!(bad_cache.select(&mut [core()], &mut config()).is_err());
+            let bad_workers = LoadOptions {
+                embedding_table_storage: Some(storage),
+                embedding_table_workers: Some(2),
+                ..Default::default()
+            };
+            assert!(bad_workers.select(&mut [core()], &mut config()).is_err());
+            let bad_scales = LoadOptions {
+                embedding_table_storage: Some(storage),
+                embedding_table_resident_scales: Some(true),
+                ..Default::default()
+            };
+            assert!(bad_scales.select(&mut [core()], &mut config()).is_err());
         }
     }
 

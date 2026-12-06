@@ -994,8 +994,12 @@ pub struct ServingOptions {
 
     /// Storage for auxiliary embedding tables (PLE/Engram) [default: disk].
     #[arg(long, value_name = "MODE", help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["disk", "ram"])
-            .map(|value| if value == "disk" { Storage::Disk } else { Storage::Ram }))]
+        value_parser = PossibleValuesParser::new(["disk", "ram", "mmap"])
+            .map(|value| match value.as_str() {
+                "disk" => Storage::Disk,
+                "ram" => Storage::Ram,
+                _ => Storage::Mmap,
+            }))]
     pub embedding_table_storage: Option<Storage>,
 
     /// Per-host RAM budget for disk-backed embedding rows, including index, counters and miss
@@ -1249,10 +1253,10 @@ impl ServingOptions {
         if let Some(storage) = self.embedding_table_storage {
             options.extend([
                 "--embedding-table-storage".into(),
-                if storage == Storage::Disk {
-                    "disk"
-                } else {
-                    "ram"
+                match storage {
+                    Storage::Disk => "disk",
+                    Storage::Ram => "ram",
+                    Storage::Mmap => "mmap",
                 }
                 .into(),
             ]);
@@ -2191,6 +2195,51 @@ mod tests {
             };
             assert_eq!(peer.load_options().embedding_table_cache_bytes, Some(bytes));
         }
+        let mmap = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "mmap",
+        ]);
+        assert_eq!(mmap.load_options().embedding_table_storage, Some(Storage::Mmap));
+        assert_eq!(
+            mmap.rank_options(),
+            ["--embedding-table-storage".to_owned(), "mmap".to_owned()]
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--embedding-table-storage",
+                "invalid",
+            ])
+            .is_err()
+        );
+        let mmap_with_cache = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "mmap",
+            "--embedding-table-cache-size",
+            "1G",
+        ]);
+        assert_eq!(
+            mmap_with_cache.load_options().embedding_table_storage,
+            Some(Storage::Mmap)
+        );
+        assert_eq!(
+            mmap_with_cache.load_options().embedding_table_cache_bytes,
+            Some(1 << 30)
+        );
+        let runtime_with_cache = flare::settings::RuntimeSettings {
+            embedding_table_storage: "mmap".into(),
+            embedding_table_cache_size: "1G".into(),
+            ..Default::default()
+        };
+        assert!(runtime_with_cache.validate().is_err());
     }
 
     #[test]

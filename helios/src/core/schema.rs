@@ -459,7 +459,8 @@ pub fn engram_encoding_has_scales(encoding: i32) -> Result<bool> {
     match wire::engram_table::Encoding::try_from(encoding) {
         Ok(
             wire::engram_table::Encoding::Fp8E4m3E8m0
-            | wire::engram_table::Encoding::Nvfp4E4m3Global,
+            | wire::engram_table::Encoding::Nvfp4E4m3Global
+            | wire::engram_table::Encoding::Q40F16,
         ) => Ok(true),
         Ok(
             wire::engram_table::Encoding::Bf16
@@ -517,6 +518,18 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
             wire::engram_table::Encoding::Fp8E4m3E8m0
             | wire::engram_table::Encoding::Nvfp4E4m3Global => {
                 bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+                None
+            }
+            wire::engram_table::Encoding::Q40F16 => {
+                bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+                if table.embedding_width % 32 != 0
+                    || table.scale_block != 32
+                    || table.global_scale.to_bits() != 0
+                {
+                    return Err(invalid(
+                        "Q4_0_F16 engram table requires block-32 width and zero global scale",
+                    ));
+                }
                 None
             }
             wire::engram_table::Encoding::Bf16 => {
@@ -612,6 +625,21 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
             }
             if let Some(scales) = engram_scales(table.encoding, &table.scales)? {
                 catalog.check_use(scales, &roles)?;
+                if encoding == wire::engram_table::Encoding::Q40F16 {
+                    let expected_w = table
+                        .rows
+                        .checked_mul(u64::from(table.embedding_width / 2))
+                        .ok_or_else(|| invalid("Q4_0_F16 engram plane size overflow"))?;
+                    let expected_s = table
+                        .rows
+                        .checked_mul(u64::from(table.embedding_width / 16))
+                        .ok_or_else(|| invalid("Q4_0_F16 engram scale plane size overflow"))?;
+                    if weights.slice.as_ref().map(|slice| slice.nbytes) != Some(expected_w)
+                        || scales.slice.as_ref().map(|slice| slice.nbytes) != Some(expected_s)
+                    {
+                        return Err(invalid("Q4_0_F16 engram plane size mismatch"));
+                    }
+                }
             }
         } else {
             if table.weights.is_some() || table.scales.is_some() {
@@ -656,6 +684,21 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 }
                 if let Some(scales) = engram_scales(table.encoding, &shard.scales)? {
                     catalog.check_use(scales, &roles)?;
+                    if encoding == wire::engram_table::Encoding::Q40F16 {
+                        let expected_w = shard
+                            .rows
+                            .checked_mul(u64::from(table.embedding_width / 2))
+                            .ok_or_else(|| invalid("Q4_0_F16 engram partition size overflow"))?;
+                        let expected_s = shard
+                            .rows
+                            .checked_mul(u64::from(table.embedding_width / 16))
+                            .ok_or_else(|| invalid("Q4_0_F16 engram scale partition size overflow"))?;
+                        if weights.slice.as_ref().map(|slice| slice.nbytes) != Some(expected_w)
+                            || scales.slice.as_ref().map(|slice| slice.nbytes) != Some(expected_s)
+                        {
+                            return Err(invalid("Q4_0_F16 engram partition size mismatch"));
+                        }
+                    }
                 }
             }
             if end != table.rows {
@@ -2314,6 +2357,67 @@ mod tests {
         let mut bad_shard_bytes = partitioned;
         bad_shard_bytes.tables[0].shards[0].weights = Some(use_(3, u64::from(width)));
         assert_err(&bad_shard_bytes, 2, "partition size mismatch");
+    }
+
+    #[test]
+    fn validates_q4_0_f16_engram_table() {
+        let mut catalog = Catalog::new();
+        let rows = 8u64;
+        let width = 2304u32;
+        let w_bytes = rows * 1152;
+        let s_bytes = rows * 144;
+        catalog.insert(&descriptor(1, w_bytes)).unwrap();
+        catalog.insert(&descriptor(2, s_bytes)).unwrap();
+        let use_ = |id: u8, bytes: u64| wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: vec![id; 32],
+                offset: 0,
+                nbytes: bytes,
+            }),
+            role: wire::PayloadRole::Weights as i32,
+        };
+        let valid = wire::Engram {
+            token_map: vec![],
+            pad_token_id: 0,
+            compressed_vocabulary: rows as u32,
+            tables: vec![wire::EngramTable {
+                layer: 0,
+                rows,
+                embedding_width: width,
+                scale_block: 32,
+                weights: Some(use_(1, w_bytes)),
+                scales: Some(use_(2, s_bytes)),
+                hash: Some(wire::EngramHash {
+                    method: wire::engram_hash::Method::Identity as i32,
+                    ..Default::default()
+                }),
+                weight_buffer: "embed_qs".into(),
+                scale_buffer: "embed_scales".into(),
+                hash_buffer: "embed_ids".into(),
+                request_buffer: "embed_requests".into(),
+                ready_event: "embed_ready".into(),
+                encoding: wire::engram_table::Encoding::Q40F16 as i32,
+                global_scale: 0.0,
+                ..Default::default()
+            }],
+        };
+        assert!(validate_engram(&valid, 1, &catalog).is_ok());
+
+        let mut bad_width = valid.clone();
+        bad_width.tables[0].embedding_width = 2300;
+        assert!(validate_engram(&bad_width, 1, &catalog).is_err());
+
+        let mut bad_block = valid.clone();
+        bad_block.tables[0].scale_block = 16;
+        assert!(validate_engram(&bad_block, 1, &catalog).is_err());
+
+        let mut bad_scale = valid.clone();
+        bad_scale.tables[0].global_scale = 1.0;
+        assert!(validate_engram(&bad_scale, 1, &catalog).is_err());
+
+        let mut bad_size = valid;
+        bad_size.tables[0].scales = Some(use_(2, s_bytes - 144));
+        assert!(validate_engram(&bad_size, 1, &catalog).is_err());
     }
 
     #[test]

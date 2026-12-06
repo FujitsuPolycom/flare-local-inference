@@ -124,6 +124,7 @@ pub(super) fn decode<F: super::payload::Files>(
     cores: &[Core],
     rank: usize,
     world: usize,
+    consume_resume: &[bool],
 ) -> Result<Index> {
     if value.compressed_vocabulary == 0
         || value
@@ -144,7 +145,8 @@ pub(super) fn decode<F: super::payload::Files>(
     let mut buffers = HashSet::new();
     let mut events = HashSet::new();
     let mut tables = Vec::new();
-    for table in value.tables {
+    for (table_idx, table) in value.tables.into_iter().enumerate() {
+        let table_consume_resume = consume_resume.get(table_idx).copied().unwrap_or(false);
         let gpu = !table.request_buffer.is_empty();
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
             .map_err(|_| invalid("unknown n-gram encoding"))?;
@@ -170,6 +172,14 @@ pub(super) fn decode<F: super::payload::Files>(
                     && table.global_scale > 0.0 =>
             {
                 single_plane_geometry(table.embedding_width, 1, "FP8 global")?
+            }
+            wire::engram_table::Encoding::Q40F16
+                if table.embedding_width > 0
+                    && table.embedding_width % 32 == 0
+                    && table.global_scale.to_bits() == 0 =>
+            {
+                let width = table.embedding_width;
+                (width, 32, (width / 2) as usize, Some((width / 16) as usize))
             }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
@@ -292,7 +302,10 @@ pub(super) fn decode<F: super::payload::Files>(
             let tokens = execution
                 .graphs
                 .iter()
-                .filter(|g| GraphKind::try_from(g.kind.as_str()).is_ok_and(crate::engram::consumes))
+                .filter(|g| {
+                    GraphKind::try_from(g.kind.as_str())
+                        .is_ok_and(|kind| crate::engram::consumes_kind(kind, table_consume_resume))
+                })
                 .map(|g| g.packed_tokens())
                 .max()
                 .ok_or_else(|| invalid("Engram catalog lacks consumers"))?;
@@ -405,7 +418,10 @@ pub(super) fn decode<F: super::payload::Files>(
             for graph in execution
                 .graphs
                 .iter()
-                .filter(|g| GraphKind::try_from(g.kind.as_str()).is_ok_and(crate::engram::consumes))
+                .filter(|g| {
+                    GraphKind::try_from(g.kind.as_str())
+                        .is_ok_and(|kind| crate::engram::consumes_kind(kind, table_consume_resume))
+                })
             {
                 let needed_bytes = graph
                     .packed_tokens()
@@ -431,6 +447,7 @@ pub(super) fn decode<F: super::payload::Files>(
             event: table.ready_event,
             request: gpu.then_some(table.request_buffer),
             prefetch: has_prefetch.then_some((table.prefetch_buffer, prefetch_max_rows)),
+            consume_resume: table_consume_resume,
         });
     }
     Ok(Index { tables })
@@ -717,12 +734,12 @@ mod tests {
     fn partitioned_gpu_tables_accept_both_legacy_and_compact_local_head_staging() {
         let archive = StubFiles::new();
         let (legacy_catalog, legacy_core) = decode_fixture(4, 24, true, true);
-        let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 4).unwrap();
+        let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 4, &[]).unwrap();
         assert_eq!(legacy.tables[0].heads, 24);
         let legacy_staging = crate::engram::staging_bytes(&legacy, 16384).unwrap();
 
         let (compact_catalog, compact_core) = decode_fixture(4, 6, true, true);
-        let compact = decode(compact_catalog, &archive, &[compact_core], 0, 4).unwrap();
+        let compact = decode(compact_catalog, &archive, &[compact_core], 0, 4, &[]).unwrap();
         assert_eq!(compact.tables[0].heads, 6);
         let compact_staging = crate::engram::staging_bytes(&compact, 16384).unwrap();
         // 4x fewer staged payload bytes per frame (99.0 MiB -> 24.75 MiB at 16,384 tokens).
@@ -732,16 +749,16 @@ mod tests {
         for bad_heads in [0, 12] {
             let (bad_catalog, bad_core) = decode_fixture(4, bad_heads, true, true);
             assert!(
-                decode(bad_catalog, &archive, &[bad_core], 0, 4).is_err(),
+                decode(bad_catalog, &archive, &[bad_core], 0, 4, &[]).is_err(),
                 "expected rejection for bad_heads={bad_heads}"
             );
         }
 
         // Unpartitioned and host-hashed tables still require all 24 canonical heads.
         let (unpart_catalog, unpart_core) = decode_fixture(4, 6, false, true);
-        assert!(decode(unpart_catalog, &archive, &[unpart_core], 0, 4).is_err());
+        assert!(decode(unpart_catalog, &archive, &[unpart_core], 0, 4, &[]).is_err());
         let (host_catalog, host_core) = decode_fixture(4, 6, false, false);
-        assert!(decode(host_catalog, &archive, &[host_core], 0, 1).is_err());
+        assert!(decode(host_catalog, &archive, &[host_core], 0, 1, &[]).is_err());
     }
 
     #[test]
@@ -777,7 +794,7 @@ mod tests {
         };
         // Fixture has tokens = 128, staged_heads = 6 -> max_staged_rows = 768 -> max len = 770.
         let (ok_cat, ok_core) = make(770);
-        let decoded = decode(ok_cat, &archive, &[ok_core], 0, 4).unwrap();
+        let decoded = decode(ok_cat, &archive, &[ok_core], 0, 4, &[]).unwrap();
         assert_eq!(
             decoded.tables[0].prefetch,
             Some(("engram_1_prefetch".into(), 768))
@@ -788,7 +805,7 @@ mod tests {
         for bad_len in [2, 771] {
             let (bad_cat, bad_core) = make(bad_len);
             assert!(
-                decode(bad_cat, &archive, &[bad_core], 0, 4).is_err(),
+                decode(bad_cat, &archive, &[bad_core], 0, 4, &[]).is_err(),
                 "expected rejection for prefetch_len={bad_len}"
             );
         }
@@ -796,7 +813,7 @@ mod tests {
         // Different prefetch capacities across ranks must reject.
         let (cat_a, core_a) = make(100);
         let (_, core_b) = make(200);
-        assert!(decode(cat_a, &archive, &[core_a, core_b], 0, 4).is_err());
+        assert!(decode(cat_a, &archive, &[core_a, core_b], 0, 4, &[]).is_err());
     }
 
     #[test]
@@ -816,7 +833,7 @@ mod tests {
             mailbox.shape = vec![bad_shape];
             mailbox.nbytes = wrapped_nbytes;
             assert!(
-                decode(catalog, &archive, &[core], 0, 4).is_err(),
+                decode(catalog, &archive, &[core], 0, 4, &[]).is_err(),
                 "overflowing mailbox shape {bad_shape} must be rejected"
             );
         }
@@ -832,7 +849,7 @@ mod tests {
             .find(|b| b.name == "engram_1_requests")
             .unwrap();
         mailbox.reference.as_mut().unwrap().offset = 8;
-        assert!(decode(catalog, &archive, &[core], 0, 4).is_err());
+        assert!(decode(catalog, &archive, &[core], 0, 4, &[]).is_err());
     }
 
     #[test]
@@ -841,7 +858,7 @@ mod tests {
         // Host-hashed catalog containing only scored_prefill must be accepted when bound...
         let (catalog, mut core) = decode_fixture(1, 24, false, false);
         core.execution.as_mut().unwrap().graphs[0].kind = "scored_prefill".into();
-        assert!(decode(catalog, &archive, &[core], 0, 1).is_ok());
+        assert!(decode(catalog, &archive, &[core], 0, 1, &[]).is_ok());
 
         // ...and rejected if the scored_prefill graph lacks its hash input binding.
         let (catalog, mut missing_binding) = decode_fixture(1, 24, false, false);
@@ -849,7 +866,7 @@ mod tests {
         missing_binding.execution.as_mut().unwrap().graphs[0]
             .input_bindings
             .clear();
-        assert!(decode(catalog, &archive, &[missing_binding], 0, 1).is_err());
+        assert!(decode(catalog, &archive, &[missing_binding], 0, 1, &[]).is_err());
 
         // A scored_prefill graph wider than decode must increase the required staging capacity.
         let (gpu_cat, mut gpu_core) = decode_fixture(4, 6, true, true);
@@ -868,7 +885,7 @@ mod tests {
                 ..Default::default()
             });
         // Fixture buffers are sized for 128 tokens, so adding a 256-token scored_prefill must reject.
-        assert!(decode(gpu_cat, &archive, &[gpu_core], 0, 4).is_err());
+        assert!(decode(gpu_cat, &archive, &[gpu_core], 0, 4, &[]).is_err());
     }
 
     #[test]
@@ -1008,7 +1025,7 @@ mod tests {
         };
 
         let (catalog, core) = make();
-        let decoded = decode(catalog.clone(), &archive, &[core], 0, 1).unwrap();
+        let decoded = decode(catalog.clone(), &archive, &[core], 0, 1, &[]).unwrap();
         assert_eq!(decoded.tables.len(), 1);
         assert_eq!(decoded.tables[0].heads, 1);
         assert_eq!(decoded.tables[0].planes.weights.row_bytes, row_bytes as usize);
@@ -1045,7 +1062,7 @@ mod tests {
                 5 => cat.tables[0].global_scale = -0.0,
                 _ => cat.compressed_vocabulary = 32,
             }
-            let err = decode(cat, &archive, &[core], 0, 1).unwrap_err().to_string();
+            let err = decode(cat, &archive, &[core], 0, 1, &[]).unwrap_err().to_string();
             assert!(err.contains(needle), "bad={bad}: expected {needle:?}, got {err:?}");
         }
 
@@ -1079,7 +1096,7 @@ mod tests {
         ];
         assert!(validate_shards(&pcat.tables[0], 2, false).is_ok());
         for rank in 0..2 {
-            let decoded = decode(pcat.clone(), &archive, std::slice::from_ref(&pcore), rank, 2).unwrap();
+            let decoded = decode(pcat.clone(), &archive, std::slice::from_ref(&pcore), rank, 2, &[]).unwrap();
             assert_eq!(decoded.tables[0].partition, Some(rank));
             assert_eq!(decoded.tables[0].planes.weights.nbytes, half_bytes as usize);
             assert!(decoded.tables[0].planes.scales.is_none());
@@ -1096,23 +1113,23 @@ mod tests {
         // Identical shard spans on two ranks must remain distinct delivery groups.
         let mut identical = pcat.clone();
         identical.tables[0].shards[1].weights = identical.tables[0].shards[0].weights.clone();
-        let r0 = decode(identical.clone(), &archive, std::slice::from_ref(&pcore), 0, 2).unwrap();
-        let r1 = decode(identical, &archive, std::slice::from_ref(&pcore), 1, 2).unwrap();
+        let r0 = decode(identical.clone(), &archive, std::slice::from_ref(&pcore), 0, 2, &[]).unwrap();
+        let r1 = decode(identical, &archive, std::slice::from_ref(&pcore), 1, 2, &[]).unwrap();
         assert!(!r0.shares_delivery_with(&r1));
 
         let mut selective = pcat.clone();
         selective.tables[0].shards[1].weights = None;
         assert!(validate_shards(&selective.tables[0], 2, false).is_ok());
-        assert!(decode(selective, &archive, std::slice::from_ref(&pcore), 0, 2).is_ok());
+        assert!(decode(selective, &archive, std::slice::from_ref(&pcore), 0, 2, &[]).is_ok());
 
         let mut shard_scales = pcat.clone();
         shard_scales.tables[0].shards[0].scales = Some(wire::Span { nbytes: 8, ..Default::default() });
         assert!(validate_shards(&shard_scales.tables[0], 2, false).unwrap_err().to_string().contains("cannot carry scales"));
-        assert!(decode(shard_scales, &archive, std::slice::from_ref(&pcore), 0, 2).unwrap_err().to_string().contains("cannot carry scales"));
+        assert!(decode(shard_scales, &archive, std::slice::from_ref(&pcore), 0, 2, &[]).unwrap_err().to_string().contains("cannot carry scales"));
 
         let mut shard_bad_size = pcat;
         shard_bad_size.tables[0].shards[1].weights.as_mut().unwrap().nbytes -= row_bytes;
-        assert!(decode(shard_bad_size, &archive, &[pcore], 1, 2).unwrap_err().to_string().contains("payload geometry mismatch"));
+        assert!(decode(shard_bad_size, &archive, &[pcore], 1, 2, &[]).unwrap_err().to_string().contains("payload geometry mismatch"));
     }
 
     #[test]
@@ -1152,7 +1169,7 @@ mod tests {
 
         for (width, row_bytes, scale_bytes) in [(128u32, 64u64, 8u64), (160, 80, 10)] {
             let (catalog, core) = make(width, row_bytes, scale_bytes);
-            let decoded = decode(catalog, &archive, &[core], 0, 1).unwrap();
+            let decoded = decode(catalog, &archive, &[core], 0, 1, &[]).unwrap();
             assert_eq!(decoded.tables[0].planes.weights.row_bytes, row_bytes as usize);
             assert_eq!(decoded.tables[0].planes.scales.as_ref().unwrap().row_bytes, scale_bytes as usize);
         }
@@ -1160,7 +1177,7 @@ mod tests {
         for bad_width in [0u32, 8, 120] {
             let (catalog, core) = make(bad_width, 64, 8);
             assert!(
-                decode(catalog, &archive, &[core], 0, 1).is_err(),
+                decode(catalog, &archive, &[core], 0, 1, &[]).is_err(),
                 "expected rejection for bad_width={bad_width}"
             );
         }
@@ -1224,21 +1241,287 @@ mod tests {
         };
 
         let (catalog, core) = make(0.125, 128, false);
-        let decoded = decode(catalog, &archive, &[core], 0, 1).unwrap();
+        let decoded = decode(catalog, &archive, &[core], 0, 1, &[]).unwrap();
         assert_eq!(decoded.tables[0].planes.weights.row_bytes, 128);
         assert!(decoded.tables[0].planes.scales.is_none());
 
         let (pcat, pcore) = make(0.125, 128, true);
-        let pdec = decode(pcat, &archive, &[pcore], 1, 2).unwrap();
+        let pdec = decode(pcat, &archive, &[pcore], 1, 2, &[]).unwrap();
         assert_eq!(pdec.tables[0].planes.weights.row_bytes, 128);
         assert!(pdec.tables[0].planes.scales.is_none());
 
         for bad_scale in [0.0f32, -0.5, f32::NAN, f32::INFINITY] {
             let (bad_cat, bad_core) = make(bad_scale, 128, false);
             assert!(
-                decode(bad_cat, &archive, &[bad_core], 0, 1).is_err(),
+                decode(bad_cat, &archive, &[bad_core], 0, 1, &[]).is_err(),
                 "expected rejection for global_scale={bad_scale}"
             );
         }
+    }
+
+    #[test]
+    fn q4_0_f16_identity_tables_decode_and_honor_resume_consumption() {
+        let archive = StubFiles::new();
+        let rows = 1024u64;
+        let width = 2304u32;
+        let row_bytes = 1152u64;
+        let scale_bytes = 144u64;
+        let tokens = 512u64;
+
+        let make = |width: u32, scale_block: u32, global_scale: f32, resume_only: bool| {
+            let catalog = wire::Engram {
+                token_map: vec![],
+                pad_token_id: 0,
+                compressed_vocabulary: rows as u32,
+                tables: vec![wire::EngramTable {
+                    layer: 0,
+                    rows,
+                    embedding_width: width,
+                    scale_block,
+                    weights: Some(wire::Span {
+                        offset: 0,
+                        nbytes: rows * row_bytes,
+                        ..Default::default()
+                    }),
+                    scales: Some(wire::Span {
+                        offset: rows * row_bytes,
+                        nbytes: rows * scale_bytes,
+                        ..Default::default()
+                    }),
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::Identity as i32,
+                        ..Default::default()
+                    }),
+                    weight_buffer: "embed_rare_qs".into(),
+                    scale_buffer: "embed_rare_scales".into(),
+                    hash_buffer: "embed_rare_ids".into(),
+                    request_buffer: "embed_rare_requests".into(),
+                    ready_event: "embed_rare_ready".into(),
+                    encoding: wire::engram_table::Encoding::Q40F16 as i32,
+                    global_scale,
+                    ..Default::default()
+                }],
+            };
+            let core = Core {
+                architecture: [8, 7],
+                allocations: vec![super::super::format::Allocation {
+                    name: "embed_mailbox_host".into(),
+                    nbytes: ((tokens + 1) * 8) as usize,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                }],
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                context: super::super::format::Context {
+                    flags: 0,
+                    cache: 0,
+                    limits: vec![],
+                },
+                events: vec!["embed_rare_ready".into()],
+                resources: std::collections::HashMap::new(),
+                external_extents: vec![],
+                strided_initializers: vec![],
+                execution: Some(wire::Execution {
+                    abi_version: 6,
+                    max_active: 1,
+                    input_frame_bytes: 4096,
+                    buffers: vec![
+                        wire::Buffer {
+                            name: "embed_rare_ids".into(),
+                            dtype: "int64".into(),
+                            shape: vec![tokens, 1],
+                            strides: vec![1, 1],
+                            nbytes: tokens * 8,
+                            reference: None,
+                        },
+                        wire::Buffer {
+                            name: "embed_rare_qs".into(),
+                            dtype: "uint8".into(),
+                            shape: vec![tokens, row_bytes],
+                            strides: vec![row_bytes, 1],
+                            nbytes: tokens * row_bytes,
+                            reference: None,
+                        },
+                        wire::Buffer {
+                            name: "embed_rare_scales".into(),
+                            dtype: "uint8".into(),
+                            shape: vec![tokens, scale_bytes],
+                            strides: vec![scale_bytes, 1],
+                            nbytes: tokens * scale_bytes,
+                            reference: None,
+                        },
+                        wire::Buffer {
+                            name: "embed_rare_requests".into(),
+                            dtype: "int64".into(),
+                            shape: vec![tokens + 1],
+                            strides: vec![1],
+                            nbytes: (tokens + 1) * 8,
+                            reference: Some(wire::Reference {
+                                allocation: "embed_mailbox_host".into(),
+                                offset: 0,
+                            }),
+                        },
+                    ],
+                    graphs: if resume_only {
+                        vec![wire::ExecutionGraph {
+                            name: "resume1".into(),
+                            kind: "resume".into(),
+                            batch_capacity: 1,
+                            token_capacity: 1,
+                            packed_token_capacity: 1,
+                            ..Default::default()
+                        }]
+                    } else {
+                        vec![
+                            wire::ExecutionGraph {
+                                name: "prefill512".into(),
+                                kind: "prefill".into(),
+                                batch_capacity: 1,
+                                token_capacity: tokens,
+                                packed_token_capacity: tokens,
+                                ..Default::default()
+                            },
+                            wire::ExecutionGraph {
+                                name: "resume1".into(),
+                                kind: "resume".into(),
+                                batch_capacity: 1,
+                                token_capacity: 1,
+                                packed_token_capacity: 1,
+                                ..Default::default()
+                            },
+                        ]
+                    },
+                    ..Default::default()
+                }),
+            };
+            (catalog, core)
+        };
+
+        let (catalog, core) = make(width, 32, 0.0, false);
+        let decoded = decode(catalog.clone(), &archive, &[core], 0, 1, &[true]).unwrap();
+        assert!(decoded.tables[0].consume_resume);
+        assert!(decoded.consumes_kind(GraphKind::Resume));
+        assert_eq!(decoded.tables[0].heads, 1);
+        assert_eq!(decoded.tables[0].planes.weights.row_bytes, 1152);
+        assert_eq!(decoded.tables[0].planes.scales.unwrap().row_bytes, 144);
+        // 2 staging frames * (512 * 1296 + 4) = 1,327,112 bytes (~1.27 MiB).
+        assert_eq!(
+            crate::engram::staging_bytes(&decoded, 512).unwrap(),
+            2 * (512 * 1296 + 4)
+        );
+
+        // Resume-only graph catalog is rejected when consume_resume == false (legacy cores),
+        // and accepted when consume_resume == true.
+        let (rcat, rcore) = make(width, 32, 0.0, true);
+        assert!(decode(rcat.clone(), &archive, std::slice::from_ref(&rcore), 0, 1, &[false]).is_err());
+        assert!(decode(rcat, &archive, std::slice::from_ref(&rcore), 0, 1, &[true]).is_ok());
+
+        // Reject non-32-aligned width, wrong scale_block, and non-zero global_scale.
+        for (w, b, s) in [(2300, 32, 0.0), (2304, 16, 0.0), (2304, 32, 1.0), (2304, 32, -0.0)] {
+            let (bad_cat, bad_core) = make(w, b, s, false);
+            assert!(
+                decode(bad_cat, &archive, &[bad_core], 0, 1, &[true]).is_err(),
+                "expected Q4_0_F16 rejection for width={w}, block={b}, scale={s}"
+            );
+        }
+
+        // Two-table core where only Table 0 binds on `Resume` sets `consume_resume = [true, false]`
+        // and rejects a Resume-only catalog where Table 1 has no consuming graph.
+        let make_two_table = |resume_only: bool| {
+            let (mut two_cat, mut two_core) = make(width, 32, 0.0, resume_only);
+            let mut table1 = two_cat.tables[0].clone();
+            table1.layer = 1;
+            table1.weight_buffer = "t1_weights".into();
+            table1.scale_buffer = "t1_scales".into();
+            table1.hash_buffer = "t1_hashes".into();
+            table1.request_buffer = "t1_requests".into();
+            table1.ready_event = "t1_ready".into();
+            two_cat.tables.push(table1);
+            two_core.events.push("t1_ready".into());
+            two_core.allocations.push(super::super::format::Allocation {
+                name: "t1_mailbox_host".into(),
+                nbytes: ((tokens + 1) * 8) as usize,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::MappedHost,
+                sizing: None,
+            });
+            let exec = two_core.execution.as_mut().unwrap();
+            exec.buffers.extend([
+                wire::Buffer {
+                    name: "t1_weights".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![tokens, row_bytes],
+                    strides: vec![row_bytes, 1],
+                    nbytes: tokens * row_bytes,
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "t1_scales".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![tokens, scale_bytes],
+                    strides: vec![scale_bytes, 1],
+                    nbytes: tokens * scale_bytes,
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "t1_hashes".into(),
+                    dtype: "int64".into(),
+                    shape: vec![tokens, 1],
+                    strides: vec![1, 1],
+                    nbytes: tokens * 8,
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "t1_requests".into(),
+                    dtype: "int64".into(),
+                    shape: vec![tokens + 1],
+                    strides: vec![1],
+                    nbytes: (tokens + 1) * 8,
+                    reference: Some(wire::Reference {
+                        allocation: "t1_mailbox_host".into(),
+                        offset: 0,
+                    }),
+                },
+            ]);
+            (two_cat, two_core)
+        };
+        let (two_resume_cat, two_resume_core) = make_two_table(true);
+        assert!(decode(
+            two_resume_cat.clone(),
+            &archive,
+            std::slice::from_ref(&two_resume_core),
+            0,
+            1,
+            &[true, false]
+        )
+        .is_err());
+        assert!(decode(two_resume_cat, &archive, &[two_resume_core], 0, 1, &[true, true]).is_ok());
+
+        let (two_cat, two_core) = make_two_table(false);
+        let partial = decode(two_cat, &archive, &[two_core], 0, 1, &[true, false]).unwrap();
+        let flags: Vec<bool> = partial.tables.iter().map(|t| t.consume_resume).collect();
+        assert_eq!(flags, vec![true, false]);
+        assert!(partial.consumes_kind(GraphKind::Resume));
+        assert!(crate::engram::consumes_kind(
+            GraphKind::Resume,
+            partial.tables[0].consume_resume
+        ));
+        assert!(!crate::engram::consumes_kind(
+            GraphKind::Resume,
+            partial.tables[1].consume_resume
+        ));
     }
 }

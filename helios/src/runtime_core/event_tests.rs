@@ -103,6 +103,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             std::slice::from_ref(&core),
             table_rank,
             world,
+            &[],
         )
         .unwrap();
         let progress = StartupProgress::silent();

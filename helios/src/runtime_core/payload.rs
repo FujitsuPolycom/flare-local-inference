@@ -128,6 +128,10 @@ pub(super) trait Files: Sync {
             .transpose()?
             .ok_or_else(|| invalid("payload container index out of range"))
     }
+    /// Ordinary buffered read-only handle for one container by `source_index` (used by `Storage::Mmap`).
+    fn buffered_file(&self, index: usize) -> crate::Result<std::sync::Arc<std::fs::File>> {
+        self.direct_file(index)
+    }
     fn validate(&self, core: &Core) -> crate::Result<()>;
     /// Streaming plaintext of one resource: decompressed for executables, direct for stored bytes.
     /// Inspection digests through this so a resource is never materialized.

@@ -171,6 +171,7 @@ pub enum Storage {
     #[default]
     Disk,
     Ram,
+    Mmap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +186,8 @@ pub(crate) struct Table {
     pub(crate) event: String,
     pub(crate) request: Option<String>,
     pub(crate) prefetch: Option<(String, usize)>,
+    /// Whether `GraphKind::Resume` consumes this table (declared via `GraphContract.embedding_tables`).
+    pub(crate) consume_resume: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +200,12 @@ impl Index {
     /// planes, bindings, and partition ownership (`Table::partition`).
     pub(crate) fn shares_delivery_with(&self, other: &Self) -> bool {
         self == other
+    }
+
+    pub(crate) fn consumes_kind(&self, kind: GraphKind) -> bool {
+        self.tables
+            .iter()
+            .any(|table| consumes_kind(kind, table.consume_resume))
     }
 }
 
@@ -623,7 +632,7 @@ impl Shared {
         resident_scales: bool,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
-        if storage == Storage::Ram && cache_bytes != 0 {
+        if storage != Storage::Disk && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
         let index = Arc::new(index);
@@ -646,7 +655,7 @@ impl Shared {
                 reader::Reader::from_files(
                     files,
                     &table.planes,
-                    storage == Storage::Ram,
+                    storage,
                     budget,
                     rows,
                     stats.clone(),
@@ -802,9 +811,12 @@ impl Shared {
         states[frame] = state;
         Ok((rows, state.generation))
     }
-    fn finish(&self, rank: usize, sequence: u64) -> Result<()> {
+    fn finish(&self, rank: usize, kind: GraphKind, sequence: u64) -> Result<()> {
         let mut error = None;
-        for layer in &self.layers {
+        for (layer, table) in self.layers.iter().zip(&self.index.tables) {
+            if !consumes_kind(kind, table.consume_resume) {
+                continue;
+            }
             let mut states = layer.state.lock().unwrap();
             let frame = sequence as usize % STAGING_FRAMES;
             states[frame].finish(rank, sequence)?;
@@ -924,13 +936,25 @@ impl Transfers {
         }
         Ok(Self { binding, layers })
     }
-    pub fn validate(&self, sequence: u64, tokens: usize, uploads: &[Upload<'_>]) -> Result<()> {
+    pub fn consumes(&self, kind: GraphKind) -> bool {
+        self.binding.shared.index.consumes_kind(kind)
+    }
+    pub fn validate(
+        &self,
+        kind: GraphKind,
+        sequence: u64,
+        tokens: usize,
+        uploads: &[Upload<'_>],
+    ) -> Result<()> {
         for (i, (transfer, table)) in self
             .layers
             .iter()
             .zip(&self.binding.shared.index.tables)
             .enumerate()
         {
+            if !consumes_kind(kind, table.consume_resume) {
+                continue;
+            }
             let rows = if transfer.request.is_some() {
                 tokens
                     .checked_mul(table.heads)
@@ -954,18 +978,22 @@ impl Transfers {
 
     pub fn enqueue(
         &self,
+        kind: GraphKind,
         sequence: u64,
         tokens: usize,
         uploads: &[Upload<'_>],
         inputs_ready: &Event,
     ) -> Result<()> {
-        self.validate(sequence, tokens, uploads)?;
+        self.validate(kind, sequence, tokens, uploads)?;
         for (i, (transfer, table)) in self
             .layers
             .iter()
             .zip(&self.binding.shared.index.tables)
             .enumerate()
         {
+            if !consumes_kind(kind, table.consume_resume) {
+                continue;
+            }
             let heads = table.heads;
             let requests = if let Some((address, flag)) = transfer.request {
                 Requests::Device {
@@ -1027,8 +1055,8 @@ impl Transfers {
         }
         Ok(())
     }
-    pub fn finish(&self, sequence: u64) -> Result<()> {
-        self.binding.shared.finish(self.binding.rank, sequence)
+    pub fn finish(&self, kind: GraphKind, sequence: u64) -> Result<()> {
+        self.binding.shared.finish(self.binding.rank, kind, sequence)
     }
     pub fn cancel(&self) {
         for layer in &self.binding.shared.layers {
@@ -1045,6 +1073,10 @@ impl Transfers {
 }
 
 pub(crate) fn consumes(kind: GraphKind) -> bool {
+    consumes_kind(kind, false)
+}
+
+pub(crate) fn consumes_kind(kind: GraphKind, consume_resume: bool) -> bool {
     matches!(
         kind,
         GraphKind::Prefill
@@ -1053,7 +1085,7 @@ pub(crate) fn consumes(kind: GraphKind) -> bool {
             | GraphKind::Decode
             | GraphKind::Speculative
             | GraphKind::Mixed
-    )
+    ) || (consume_resume && kind == GraphKind::Resume)
 }
 
 #[cfg(test)]
@@ -1071,10 +1103,47 @@ mod tests {
             heads: 4, weights: "weights".into(), scales: Some("scales".into()),
             hashes: "hashes".into(), event: "ready".into(), request: None,
             prefetch: None,
+            consume_resume: false,
         };
-        let index = Index { tables: vec![table.clone(), table] };
+        let index = Index {
+            tables: vec![table.clone(), table],
+        };
         assert_eq!(staging_bytes(&index, 128).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
         assert!(staging_bytes(&index, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn per_table_consume_resume_filters_tables_independently() {
+        let make = |consume_resume: bool| Table {
+            planes: Planes::single(Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 64 }),
+            partition: None,
+            heads: 1,
+            weights: "weights".into(),
+            scales: None,
+            hashes: "hashes".into(),
+            event: "ready".into(),
+            request: None,
+            prefetch: None,
+            consume_resume,
+        };
+        let mixed = Index {
+            tables: vec![make(true), make(false)],
+        };
+        assert!(mixed.consumes_kind(GraphKind::Resume));
+        assert!(mixed.consumes_kind(GraphKind::Prefill));
+        assert!(!mixed.consumes_kind(GraphKind::Restore));
+        let resume_active: Vec<bool> = mixed
+            .tables
+            .iter()
+            .map(|table| consumes_kind(GraphKind::Resume, table.consume_resume))
+            .collect();
+        assert_eq!(resume_active, vec![true, false]);
+
+        let legacy = Index {
+            tables: vec![make(false), make(false)],
+        };
+        assert!(!legacy.consumes_kind(GraphKind::Resume));
+        assert!(legacy.consumes_kind(GraphKind::Prefill));
     }
 
     #[test]
@@ -1266,7 +1335,7 @@ mod tests {
         let mut reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
             &planes,
-            false,
+            Storage::Disk,
             4096,
             16,
             stats.clone(),
@@ -1277,7 +1346,7 @@ mod tests {
         let mut reference = reader::Reader::from_files(
             std::slice::from_ref(&file),
             &planes,
-            false,
+            Storage::Disk,
             1 << 20,
             16,
             Arc::default(),
@@ -1352,7 +1421,7 @@ mod tests {
         let mut uncached = reader::Reader::from_files(
             std::slice::from_ref(&file),
             &planes,
-            false,
+            Storage::Disk,
             0,
             16,
             Arc::default(),
@@ -1408,7 +1477,7 @@ mod tests {
         let mut reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
             &planes,
-            false,
+            Storage::Disk,
             1 << 20,
             4,
             stats.clone(),
@@ -1512,7 +1581,7 @@ mod tests {
         let mut teardown_reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
             &planes,
-            false,
+            Storage::Disk,
             1 << 20,
             8,
             teardown_stats.clone(),
@@ -1559,7 +1628,7 @@ mod tests {
         let mut worker_reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
             &planes,
-            false,
+            Storage::Disk,
             1 << 20,
             8,
             worker_stats.clone(),

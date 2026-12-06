@@ -60,6 +60,12 @@ fn sources(value: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<TableSource>)> {
                 ));
             }
         };
+        let consume_resume: bool = match table.get_item("consume_resume") {
+            Ok(item) if item.is_none() => false,
+            Ok(item) => item.extract()?,
+            Err(error) if error.is_instance_of::<PyKeyError>(table.py()) => false,
+            Err(error) => return Err(error),
+        };
         tables.push(TableSource {
             weights_plane,
             heads: table.get_item("heads")?.extract()?,
@@ -68,6 +74,7 @@ fn sources(value: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<TableSource>)> {
             hashes: table.get_item("hashes")?.extract()?,
             event: table.get_item("event")?.extract()?,
             request: table.get_item("request")?.extract()?,
+            consume_resume,
         });
     }
     Ok((vocabulary, tables))

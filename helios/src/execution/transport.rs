@@ -967,10 +967,18 @@ impl GraphExecutor {
         if !self.can_submit(grammar || !self.manifest.graphs[graph].kind.pipelines()) {
             return Ok(None);
         }
-        if crate::engram::consumes(self.manifest.graphs[graph].kind) {
-            if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
-                engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
-            }
+        if let Some(engram) = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.engram.as_ref())
+            .filter(|engram| engram.consumes(self.manifest.graphs[graph].kind))
+        {
+            engram.validate(
+                self.manifest.graphs[graph].kind,
+                fence.0,
+                self.manifest.graphs[graph].packed_tokens(),
+                uploads,
+            )?;
         }
         Ok(Some(fence))
     }
@@ -1042,10 +1050,12 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
-        if crate::engram::consumes(graph.kind) {
-            if let Some(engram) = &resources.engram {
-                engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
-            }
+        if let Some(engram) = resources
+            .engram
+            .as_ref()
+            .filter(|engram| engram.consumes(graph.kind))
+        {
+            engram.validate(graph.kind, self.next_sequence, graph.packed_tokens(), uploads)?;
         }
         let fence = Fence(self.next_sequence);
         let queued = resources.frames.iter().any(|frame| frame.pending.is_some());
@@ -1090,10 +1100,18 @@ impl GraphExecutor {
                 unsafe { resources.model.copy_batch(dst, src, sizes) }
             })?;
             resources.model.record(&frame.started)?;
-            if crate::engram::consumes(graph.kind) {
-                if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
-                }
+            if let Some(engram) = resources
+                .engram
+                .as_ref()
+                .filter(|engram| engram.consumes(graph.kind))
+            {
+                engram.enqueue(
+                    graph.kind,
+                    fence.0,
+                    graph.packed_tokens(),
+                    uploads,
+                    &frame.started,
+                )?;
             }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
@@ -1136,7 +1154,13 @@ impl GraphExecutor {
                                               buffer.nbytes / 2)?;
                     }
                 }
-                if crate::engram::consumes(graph.kind) {
+                if resources
+                    .engram
+                    .as_ref()
+                    .map_or(crate::engram::consumes(graph.kind), |engram| {
+                        engram.consumes(graph.kind)
+                    })
+                {
                     if let Some(readback) = &frame.readiness {
                         let buffer = self.manifest.buffer("readiness_timestamps")?;
                         readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
@@ -1193,12 +1217,17 @@ impl GraphExecutor {
             }
         }
         let pending = frame.pending.take().unwrap();
-        if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
-            if let Some(engram) = &resources.engram {
-                if let Err(error) = engram.finish(pending.fence.0) {
-                    self.poison = Some(error.clone());
-                    return Err(error);
-                }
+        if let Some(engram) = resources
+            .engram
+            .as_ref()
+            .filter(|engram| engram.consumes(self.manifest.graphs[pending.graph_index].kind))
+        {
+            if let Err(error) = engram.finish(
+                self.manifest.graphs[pending.graph_index].kind,
+                pending.fence.0,
+            ) {
+                self.poison = Some(error.clone());
+                return Err(error);
             }
         }
         self.completed = pending.fence;
@@ -1261,7 +1290,14 @@ impl GraphExecutor {
             self.last_completion_at = Some(Instant::now());
             *slot = update_duration_estimate(*slot, elapsed_ns);
         }
-        let readiness = if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
+        let readiness = if resources
+            .engram
+            .as_ref()
+            .map_or(
+                crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind),
+                |engram| engram.consumes(self.manifest.graphs[pending.graph_index].kind),
+            )
+        {
             frame.readiness.as_ref().map(|readback| {
                 // SAFETY: The frame's transfer event completed before decoding its retained readback.
                 ReadinessIntervals::decode(unsafe { readback.bytes() })

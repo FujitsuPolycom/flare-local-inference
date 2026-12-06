@@ -1136,6 +1136,15 @@ impl super::payload::Files for Archive {
             .ok_or_else(|| invalid("payload container index out of range"))?
             .direct()
     }
+    fn buffered_file(&self, index: usize) -> Result<Arc<File>> {
+        Ok(self
+            .files
+            .values()
+            .nth(index)
+            .ok_or_else(|| invalid("payload container index out of range"))?
+            .file
+            .clone())
+    }
     fn retained_files(&self) -> Result<Vec<Arc<File>>> {
         self.files
             .values()

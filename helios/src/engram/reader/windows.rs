@@ -256,7 +256,7 @@ mod tests {
                 let mut reader = Reader::from_files(
                     std::slice::from_ref(&file),
                     &planes,
-                    false,
+                    crate::engram::Storage::Disk,
                     0,
                     ids.len(),
                     stats.clone(),
@@ -366,7 +366,7 @@ mod tests {
                 .collect();
             let stats = Arc::new(Stats::default());
             let mut reader =
-                Reader::from_files(&files, &planes, false, 0, ids.len(), stats.clone(), workers, false)
+                Reader::from_files(&files, &planes, crate::engram::Storage::Disk, 0, ids.len(), stats.clone(), workers, false)
                     .unwrap();
             drop(files);
             let check = |reader: &mut Reader, ids: &[i64]| {

@@ -44,6 +44,7 @@ pub struct TableSource {
     pub hashes: String,
     pub event: String,
     pub request: Option<String>,
+    pub consume_resume: bool,
 }
 
 /// Read-only RAM planes. Shared descriptors keep one physical copy across ranks;
@@ -134,6 +135,7 @@ impl PreparedTables {
                 event: source.event.clone(),
                 request: source.request.clone(),
                 prefetch: None,
+                consume_resume: source.consume_resume,
             });
         }
         Ok(Arc::new(Index { tables }))
@@ -243,7 +245,7 @@ impl PreparedTables {
         let tokens = manifest
             .graphs
             .iter()
-            .filter(|graph| super::consumes(graph.kind))
+            .filter(|graph| self.index.consumes_kind(graph.kind))
             .map(|graph| graph.packed_tokens())
             .max()
             .ok_or("embedding catalog lacks consumer graphs")?;
@@ -296,7 +298,7 @@ impl PreparedTables {
             } else if manifest
                 .graphs
                 .iter()
-                .filter(|g| super::consumes(g.kind))
+                .filter(|g| super::consumes_kind(g.kind, table.consume_resume))
                 .any(|graph| {
                     !graph.input_bindings.iter().any(|binding| {
                         binding.buffer_name == table.hashes
@@ -386,6 +388,7 @@ mod tests {
             hashes: "hashes".into(),
             event: "ready".into(),
             request: Some("requests".into()),
+            consume_resume: false,
         }];
         let owner = PreparedTables::load(129280, &sources).unwrap();
         assert_eq!(owner.nbytes(), 8448);
@@ -444,8 +447,11 @@ mod tests {
             hashes: "ple_hashes".into(),
             event: "ple_ready".into(),
             request: Some("ple_requests".into()),
+            consume_resume: true,
         }];
         let owner = PreparedTables::load(16, &sources).unwrap();
+        assert!(owner.index.tables[0].consume_resume);
+        assert!(owner.index.consumes_kind(crate::execution::GraphKind::Resume));
         assert_eq!(owner.descriptors().len(), 1);
         assert_eq!(owner.nbytes(), 16 * row_bytes);
         let peer = PreparedTables::from_shared(16, &sources, &owner.descriptors()).unwrap();

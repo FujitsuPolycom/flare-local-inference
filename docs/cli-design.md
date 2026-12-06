@@ -770,7 +770,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
 | `--mtp-verification-token-budget N` | Select one exact captured packed verification capacity per batch | All captured capacities |
 | `--mtp-max-verification-token-budget N` | Retain all captured packed verification capacities at or below a total-row ceiling | All captured capacities |
-| `--embedding-table-storage disk\|ram` | PLE and Engram table storage; both modes deliver compact GPU rows | `disk` |
+| `--embedding-table-storage disk\|ram\|mmap` | PLE and Engram table storage: `disk` streams via `O_DIRECT` with a host row cache, `ram` retains tables in host memory, and `mmap` uses read-only file-backed `mmap` (buffered `seek_read` on Windows) with zero row cache and zero `mlock` | `disk` |
 | `--embedding-table-cache-size SIZE` | Per-host RAM budget for cached disk-backed PLE/Engram rows, including the index, usage counters and miss workspace; accepts sizes such as `1G` or `2GiB`; `0` disables | `4GiB` on discrete GPUs; `1GiB` on unified-memory GPUs such as DGX Spark |
 | `--embedding-table-resident-scales` / `--no-embedding-table-resident-scales` | Keep original embedding scale bytes in host RAM while weights remain on disk; adds to the row-cache budget | Enabled on discrete GPUs; disabled on unified-memory GPUs |
 | `--no-embedding-table-prefetch` | Disable advisory host row-cache warming from graph-published lookahead mailboxes on disk tables | Enabled for disk tables with a row cache when the core declares `prefetch_buffer` |
@@ -800,14 +800,15 @@ Windows defaults to four workers; other platforms default to one. Explicit worke
 counts override the default. Large gathers use scoped helper threads, whose startup
 cost is included in gather latency. Small gathers stay on the delivery thread.
 Worker phase counters sum overlapping worker intervals and must not be subtracted
-from elapsed gather time. RAM storage rejects this disk-only option.
+from elapsed gather time. RAM and mmap storage reject this disk-only option.
 
 Disk-backed embedding tables default to a 4 GiB host-RAM row cache per host,
 or 1 GiB when any selected GPU shares host memory, as on DGX Spark. Explicit
 cache sizes, including `0` to disable caching, override the hardware default.
-RAM table storage and cores without embedding tables allocate no row cache
-by default. An explicit nonzero cache requires disk storage and an embedding
-table catalog. Each host shares its budget across embedding tables and local
+RAM storage, mmap storage, and cores without embedding tables allocate no row
+cache by default, and mmap storage uses zero `mlock`. An explicit nonzero cache
+requires disk storage and an embedding table catalog. Each host shares its budget
+across embedding tables and local
 tensor-parallel ranks. The loader commits cache memory before
 sizing KV and continuation pools, so the cache uses part of the integrated GPU's
 memory budget. The cache remains fixed in size while serving and warms

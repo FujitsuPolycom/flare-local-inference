@@ -127,12 +127,15 @@ impl RuntimeSettings {
             "" | "auto" => None,
             "disk" => Some(Storage::Disk),
             "ram" => Some(Storage::Ram),
-            _ => return Err("Embedding storage must be auto, disk, or ram".into()),
+            "mmap" => Some(Storage::Mmap),
+            _ => return Err("Embedding storage must be auto, disk, ram, or mmap".into()),
         };
         base.embedding_table_cache_bytes =
             budget(&self.embedding_table_cache_size, "Embedding row cache")?;
-        if base.embedding_table_storage == Some(Storage::Ram)
-            && base.embedding_table_cache_bytes.is_some_and(|n| n != 0)
+        if matches!(
+            base.embedding_table_storage,
+            Some(Storage::Ram | Storage::Mmap)
+        ) && base.embedding_table_cache_bytes.is_some_and(|n| n != 0)
         {
             return Err("Embedding row cache requires disk table storage".into());
         }
@@ -330,12 +333,36 @@ mod tests {
                 ..Default::default()
             },
             RuntimeSettings {
+                embedding_table_storage: "mmap".into(),
+                embedding_table_cache_size: "1G".into(),
+                ..Default::default()
+            },
+            RuntimeSettings {
                 prefix_cache_max_age: "invalid".into(),
                 ..Default::default()
             },
         ] {
             assert!(runtime.validate().is_err());
         }
+        assert!(
+            RuntimeSettings {
+                embedding_table_storage: "mmap".into(),
+                host: "0.0.0.0".into(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert_eq!(
+            RuntimeSettings {
+                embedding_table_storage: "mmap".into(),
+                ..Default::default()
+            }
+            .apply(LoadOptions::default(), "fallback".into())
+            .unwrap()
+            .embedding_table_storage,
+            Some(Storage::Mmap)
+        );
         assert!(
             RuntimeSettings {
                 embedding_table_storage: String::new(),

@@ -525,10 +525,25 @@ impl NativeModel {
         }
         server_config["assets"] = assets.into();
         let active = options.select(&mut cores, &mut server_config)?;
+        let prepared: crate::model::PreparedContract =
+            serde_json::from_value(server_config["model_contract"].clone())
+                .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
         let table_count = descriptor
             .engram
             .as_ref()
             .map_or(0, |catalog| catalog.tables.len());
+        let mut consume_resume_tables = vec![false; table_count];
+        for graph in prepared
+            .graphs
+            .iter()
+            .filter(|graph| graph.kind == crate::model::contract::GraphOperation::Resume)
+        {
+            for &table_idx in &graph.embedding_tables {
+                if let Some(slot) = consume_resume_tables.get_mut(table_idx as usize) {
+                    *slot = true;
+                }
+            }
+        }
         let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
         if let Some(catalog) = descriptor.engram.take() {
             for (local, core) in cores.iter().enumerate() {
@@ -541,6 +556,7 @@ impl NativeModel {
                     std::slice::from_ref(core),
                     rank,
                     world,
+                    &consume_resume_tables,
                 )?;
                 if let Some((_, ranks)) = engram
                     .iter_mut()
@@ -567,10 +583,10 @@ impl NativeModel {
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
         let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
-        let engram_tokens = engram.iter().map(|(_, ranks)| {
+        let engram_tokens = engram.iter().map(|(index, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                    .is_ok_and(crate::engram::consumes))
+                    .is_ok_and(|kind| index.consumes_kind(kind)))
                 .map(|graph| super::protobuf::size(graph.packed_tokens()))
                 .collect::<Result<Vec<_>>>()?.into_iter().max()
                 .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
@@ -578,9 +594,6 @@ impl NativeModel {
         let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
             |total, ((index, _), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens)?)
                 .ok_or_else(|| invalid("embedding staging exceeds the memory budget")))?;
-        let prepared: crate::model::PreparedContract =
-            serde_json::from_value(server_config["model_contract"].clone())
-                .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
         if prepared
             .graphs
             .iter()
@@ -973,7 +986,12 @@ impl NativeModel {
                                 }
                                 std::collections::btree_map::Entry::Vacant(slot) => {
                                     let next = direct_files.len();
-                                    direct_files.push(files.direct_file(plane.file)?);
+                                    let file = if storage == crate::engram::Storage::Mmap {
+                                        files.buffered_file(plane.file)?
+                                    } else {
+                                        files.direct_file(plane.file)?
+                                    };
+                                    direct_files.push(file);
                                     *slot.insert(next)
                                 }
                             };
@@ -1016,6 +1034,7 @@ impl NativeModel {
                     }
                     crate::engram::Storage::Disk => "disk",
                     crate::engram::Storage::Ram => "RAM",
+                    crate::engram::Storage::Mmap => "mmap",
                 };
                 let cache_bytes: u64 = model
                     .engram
