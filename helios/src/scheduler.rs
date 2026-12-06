@@ -1395,6 +1395,13 @@ impl RequestScheduler {
             }
             self.apply_completion(update);
             if evicted.retired.is_empty() {
+                if self.detach_prefix_snapshot_for_pressure(
+                    missing_snapshots > 0,
+                    need_pages > 0 || backing_conflict,
+                )? {
+                    prefix_state = None;
+                    continue;
+                }
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "live request resources are exhausted or awaiting GPU retirement",
@@ -1490,6 +1497,10 @@ impl RequestScheduler {
                 }
                 self.apply_completion(update);
                 if evicted.retired.is_empty() {
+                    if self.detach_prefix_snapshot_for_pressure(false, true)? {
+                        prefix_state = None;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1513,7 +1524,9 @@ impl RequestScheduler {
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
             if held + missing <= self.limits.pages as usize {
-                if self.pending_page_count() < missing {
+                if self.pending_page_count() < missing
+                    && self.pending_page_count_with_fenced_detach() < missing
+                {
                     starved = true;
                 }
             } else if request.pending == 0 {

@@ -819,6 +819,182 @@ impl RequestScheduler {
         report
     }
 
+    /// Detaches one exclusively-pinned, GPU-ready leaf prefix checkpoint whose
+    /// owning request has already completed its initial `Restore`, transferring
+    /// its tail KV pages to the request's private pages while retiring only its
+    /// snapshot behind the checkpoint's ordered GPU fence.
+    ///
+    /// Only invoked after all unpinned cache evictions and ancestor compactions
+    /// have been exhausted, and only selects a candidate that can release a
+    /// needed snapshot slot (`need_slot`) or at least one unblocked aliased KV
+    /// backing page (`need_backing`).
+    pub(super) fn detach_prefix_snapshot_for_pressure(
+        &mut self,
+        need_slot: bool,
+        need_backing: bool,
+    ) -> Result<bool> {
+        let need_backing = need_backing && !self.snapshot_pages.is_empty();
+        if !need_slot && !need_backing {
+            return Ok(false);
+        }
+        let mut candidates: Vec<(RequestHandle, CheckpointId, SnapshotId)> = Vec::new();
+        for slot in &self.slots {
+            let Some(request) = slot.request.as_ref() else {
+                continue;
+            };
+            if matches!(
+                request.phase,
+                RequestPhase::Initialize | RequestPhase::Inbound | RequestPhase::Restore
+            ) || request.epoch == u64::MAX
+            {
+                continue;
+            }
+            let Some(id) = request.prefix else {
+                continue;
+            };
+            let Ok(node) = self.cache.checkpoint(id) else {
+                continue;
+            };
+            if !node.ready()
+                || node.child_count() != 0
+                || node.direct_pin_count() != 1
+                || node.retire_after() > self.completed.max(request.last_use)
+            {
+                continue;
+            }
+            candidates.push((request.handle, id, node.snapshot()));
+        }
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let has_prefix = if need_backing {
+            let retiring: BTreeSet<SnapshotId> =
+                if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    self.cache
+                        .pending_retirement()
+                        .iter()
+                        .map(|retirement| retirement.snapshot)
+                        .chain(self.retired.iter().flat_map(|retirement| {
+                            retirement.snapshots.iter().flatten().copied()
+                        }))
+                        .collect()
+                };
+            let total_owned =
+                (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+            let scratch = self.freeable_prefix_scratch.get_mut();
+            fill_freeable_page_prefix(
+                scratch,
+                &self.snapshot_pages,
+                &self.page_snapshot_refs,
+                total_owned,
+                candidates.len(),
+                candidates.iter().map(|&(_, _, snapshot)| snapshot),
+                retiring.len(),
+                retiring.iter().copied(),
+            )
+        } else {
+            false
+        };
+        let freeable_prefix =
+            has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
+        let can_free_page = |snapshot: SnapshotId| -> bool {
+            self.snapshot_pages
+                .get(snapshot.0 as usize)
+                .is_some_and(|range| {
+                    range.start < range.end
+                        && freeable_prefix.is_none_or(|prefix| {
+                            prefix[range.end as usize] - prefix[range.start as usize] > 0
+                        })
+                })
+        };
+        let selected = candidates
+            .into_iter()
+            .filter(|&(_, _, snapshot)| need_slot || can_free_page(snapshot))
+            .min_by_key(|&(handle, id, snapshot)| {
+                let node = self.cache.checkpoint(id).unwrap();
+                (
+                    need_backing && !can_free_page(snapshot),
+                    self.cache.eviction_key(node),
+                    handle.slot,
+                )
+            });
+        let Some((handle, id, _)) = selected else {
+            return Ok(false);
+        };
+        let parent = self.cache.checkpoint(id)?.parent();
+        let (parent_tokens, parent_snapshot) = match parent {
+            Some(parent_id) => {
+                let parent_node = self.cache.checkpoint(parent_id)?;
+                (
+                    parent_node.prefix().consumed_tokens,
+                    Some(parent_node.snapshot()),
+                )
+            }
+            None => (0, None),
+        };
+        if let Some(parent_id) = parent {
+            self.cache.pin(parent_id)?;
+        }
+        self.cache.unpin(id)?;
+        let (mut pages, retired) = self.cache.detach_leaf(id)?;
+        {
+            let request = self.request_mut(handle)?;
+            let keep_shared = request.shared_pages.len() - pages.len();
+            debug_assert_eq!(&request.shared_pages[keep_shared..], pages.as_slice());
+            request.shared_pages.truncate(keep_shared);
+            pages.append(&mut request.private_pages);
+            request.private_pages = pages;
+            request.prefix = parent;
+            request.prefix_tokens = parent_tokens;
+            request.prefix_snapshot = parent_snapshot;
+        }
+        let mut report = EvictionReport::default();
+        report.snapshots_scheduled = 1;
+        report.retired.push(retired);
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += 1;
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(true)
+    }
+
+    /// Projects free backing after retiring owners and any exclusively-pinned,
+    /// post-`Restore` leaf prefix checkpoint whose detachment is waiting only on
+    /// an in-flight GPU read fence from another request.
+    pub(super) fn pending_page_count_with_fenced_detach(&self) -> usize {
+        if self.snapshot_pages.is_empty() || self.submissions.is_empty() {
+            return self.pending_page_count();
+        }
+        let mut extra = Reclaimable::default();
+        for slot in &self.slots {
+            let Some(request) = slot.request.as_ref() else {
+                continue;
+            };
+            if matches!(
+                request.phase,
+                RequestPhase::Initialize | RequestPhase::Inbound | RequestPhase::Restore
+            ) {
+                continue;
+            }
+            if let Some(id) = request.prefix
+                && let Ok(node) = self.cache.checkpoint(id)
+                && node.ready()
+                && node.child_count() == 0
+                && node.direct_pin_count() == 1
+                && node.retire_after() > self.completed.max(request.last_use)
+            {
+                extra.snapshots.push(node.snapshot());
+            }
+        }
+        if extra.snapshots.is_empty() {
+            return self.pending_page_count();
+        }
+        let (available, _) = self.pending_backing(&extra);
+        available.into_iter().filter(|free| *free).count()
+    }
+
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.insert(id), "snapshot released twice");
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
@@ -2858,5 +3034,744 @@ mod tests {
             assert_eq!(scratch.capacity(), cap_after_first);
         }
         s.free_pages.extend(held);
+    }
+
+    fn step_once(s: &mut RequestScheduler, fence: u64, eos: bool) -> ScheduledStep {
+        let plan = s.plan().unwrap();
+        let step = plan.step.clone();
+        s.commit(&plan, Fence(fence)).unwrap();
+        complete_step(s, &step, fence, eos);
+        step
+    }
+
+    fn complete_step(s: &mut RequestScheduler, step: &ScheduledStep, fence: u64, eos: bool) {
+        let mut records = vec![CompletionRecord::default(); s.limits.request_capacity()];
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let kind = step.lane_kind(row);
+            let Ok(request) = s.request(lane.request) else {
+                continue;
+            };
+            records[lane.request.slot as usize] = if matches!(
+                kind,
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+            ) {
+                CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: fence as i64,
+                    consumed_tokens: request.consumed_tokens as i64,
+                    generated_tokens: request.generated_tokens as i64,
+                    token_id: -1,
+                    status: 1,
+                    ..Default::default()
+                }
+            } else {
+                let emitted = i64::from(!kind.is_prefill());
+                CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: fence as i64,
+                    consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                    generated_tokens: request.generated_tokens as i64 + emitted,
+                    token_id: if emitted > 0 { 100 } else { -1 },
+                    status: if eos && !kind.is_prefill() { 2 } else { 1 },
+                    ..Default::default()
+                }
+            };
+        }
+        s.complete(Fence(fence), &records, Default::default()).unwrap();
+    }
+
+    #[test]
+    fn solo_decoder_reclaims_post_restore_prefix_snapshot_under_pressure_to_reach_full_pool() {
+        use crate::cache::RetentionRole;
+        // 16 KV pages (1024 tokens), 2 snapshots aliasing 4 pages each (25% of pool).
+        // Using 16 pages leaves plenty of headroom below `limits.pages - backing` (12 pages)
+        // to verify the pinned prefix checkpoint stays warm until the pool is actually full.
+        let mut s = super::super::tests::scheduler(1, 16, 2);
+        s.share_snapshot_pages(&[12..16, 8..12]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let prefix_tokens: Vec<u32> = (0..128).collect();
+        let mut h = PrefixHistory::new([9; 32]);
+        h.append(&prefix_tokens, &[]).unwrap();
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+
+        let mut prompt = prefix_tokens;
+        prompt.extend(std::iter::repeat_n(42u32, 12));
+        let handle = s
+            .admit(RequestSpec {
+                prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 1200)
+            })
+            .unwrap();
+        assert_eq!(s.request(handle).unwrap().prefix(), Some(cached));
+        assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Restore);
+
+        // Step through Restore, Prefill, and Resume into Decode.
+        let mut fence = 1u64;
+        while s.request(handle).unwrap().phase != RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        // Record whichever prefix checkpoint the request pins at Decode entry (either the
+        // restored checkpoint or a prompt-anchor child published at prompt end).
+        let decode_prefix = s.request(handle).unwrap().prefix().unwrap();
+        // Below the pool - backing boundary, the pinned prefix checkpoint stays warm.
+        while s.request(handle).unwrap().consumed_tokens < 6 * 64 {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        assert!(
+            s.cache.checkpoint(decode_prefix).is_ok(),
+            "prefix checkpoint must stay warm when free pages have not been exhausted"
+        );
+        assert_eq!(s.request(handle).unwrap().prefix(), Some(decode_prefix));
+        assert!(s.stats().snapshot_backing_pages >= 4);
+
+        // Continue past limits.pages - backing (12 pages) all the way to full limits.pages (16 pages).
+        while s.request(handle).unwrap().phase == RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+            assert!(fence < 2000, "solo decoder stalled");
+            assert!(
+                !s.request(handle).unwrap().preempted(),
+                "solo decoder must not self-preempt when its post-Restore prefix snapshot can be detached"
+            );
+        }
+        let req = s.request(handle).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert!(!req.preempted());
+        assert_eq!(req.prefix(), None);
+        assert_eq!(s.stats().preemptions, 0);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+        assert!(
+            req.consumed_tokens + 2 > 16 * 64 - 64,
+            "solo decoder should reach full 16-page capacity after detaching backing, got {} tokens",
+            req.consumed_tokens
+        );
+        let prefix_pages: Vec<_> = req.pages().take(2).collect();
+        assert_eq!(
+            prefix_pages,
+            vec![PageId(0), PageId(1)],
+            "detaching prefix snapshot must preserve exact ordered KV prefix page IDs"
+        );
+
+        s.finish(handle).unwrap();
+        let stats = s.stats();
+        assert_eq!(
+            stats.free_pages + stats.cached_pages + stats.snapshot_backing_pages,
+            16
+        );
+        assert_eq!(stats.free_pages, 16);
+        assert_eq!(stats.free_snapshots, 2);
+        assert_eq!(s.cache.stats().owned_pages, 0);
+        assert_eq!(s.cache.stats().owned_snapshots, 0);
+    }
+
+    #[test]
+    fn prefix_snapshot_not_released_before_restore_or_in_flight_gpu_fence_completes() {
+        use crate::cache::RetentionRole;
+        // (a) While R1 is in RequestPhase::Restore (before and during in-flight Restore),
+        // pressure from R2 must NOT detach R1's prefix checkpoint.
+        let mut s = super::super::tests::scheduler(2, 10, 2);
+        s.share_snapshot_pages(&[6..10, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        let base: Vec<u32> = (0..64).collect();
+        let mut h = PrefixHistory::new([9; 32]);
+        h.append(&base, &[]).unwrap();
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let mut p1 = base.clone();
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 100)
+            })
+            .unwrap();
+        assert_eq!(s.request(r1).unwrap().phase, RequestPhase::Restore);
+        // R1 holds 1 shared + 2 reserved + 4 backing = 7 pages; 3 free.
+        // R2 needs 5 pages -> cannot succeed unless R1's pre-Restore snapshot were illegally detached.
+        let mut cold = super::super::tests::spec(64 * 4, 1);
+        cold.prompt.fill(77);
+        assert!(s.admit(cold.clone()).is_err());
+        assert!(s.cache.checkpoint(cached).is_ok());
+        assert_eq!(s.stats().snapshot_backing_pages, 4);
+
+        // Submit Restore at Fence(1) without completing it yet: still must NOT detach!
+        let restore_plan = s.plan().unwrap();
+        assert_eq!(restore_plan.kind, GraphKind::Restore);
+        s.commit(&restore_plan, Fence(1)).unwrap();
+        assert!(s.admit(cold.clone()).is_err());
+        assert!(s.cache.checkpoint(cached).is_ok());
+        assert_eq!(s.stats().snapshot_backing_pages, 4);
+
+        // Complete Restore at Fence(1): R1 enters Prefill (post-Restore), so R2 can now reclaim
+        // the 4 backing pages and admit cleanly.
+        complete_step(&mut s, &restore_plan.step, 1, false);
+        assert_eq!(s.request(r1).unwrap().phase, RequestPhase::Prefill);
+        let r2 = s.admit(cold).unwrap();
+        assert!(s.cache.checkpoint(cached).is_err());
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+        assert_eq!(s.request(r1).unwrap().prefix(), None);
+        s.cancel(r2).unwrap();
+        s.cancel(r1).unwrap();
+        assert_eq!(s.free_page_count(), 10);
+        assert_eq!(s.free_snapshot_count(), 2);
+
+        // (b) Peer cancellation fence safety: R1 (post-Restore) and R2 both pin `cached`.
+        // R2 submits Restore at Fence(F2) and cancels while F2 is still in flight (`cached.last_use = F2 > completed`).
+        // Detaching `cached` for R1 MUST wait until F2 completes so F2 never reads freed snapshot/KV pages!
+        let mut s = super::super::tests::scheduler(2, 10, 1);
+        s.share_snapshot_pages(&[6..10]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let mut p1 = base.clone();
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 700)
+            })
+            .unwrap();
+        let mut fence = 1u64;
+        while s.request(r1).unwrap().phase != RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        assert_eq!(s.request(r1).unwrap().prefix(), Some(cached));
+        // Admit R2 on the same cached prefix and submit R2's Restore without completing it.
+        let mut p2 = base;
+        p2.extend(std::iter::repeat_n(22u32, 8));
+        let r2 = s
+            .admit(RequestSpec {
+                prompt: p2,
+                growable_output: true,
+                ..super::super::tests::spec(1, 64)
+            })
+            .unwrap();
+        assert_eq!(s.request(r2).unwrap().prefix(), Some(cached));
+        let r2_restore = s.plan().unwrap();
+        assert_eq!(r2_restore.kind, GraphKind::Restore);
+        let r2_fence = fence;
+        s.commit(&r2_restore, Fence(r2_fence)).unwrap();
+        fence += 1;
+        // Cancel R2 while its Restore at r2_fence is STILL in flight on GPU!
+        // `cached.direct_pins` drops 2 -> 1, while `cached.last_use == r2_fence > completed`.
+        s.cancel(r2).unwrap();
+        assert!(
+            s.ensure_resources(s.free_page_count() + 3, 0).is_err(),
+            "pressure must not detach a prefix checkpoint whose last_use exceeds completed and owner last_use"
+        );
+        assert!(
+            s.cache.checkpoint(cached).is_ok(),
+            "cached prefix with in-flight cancelled peer Restore must not be detached early"
+        );
+        assert_eq!(s.stats().snapshot_backing_pages, 4);
+        assert!(!s.request(r1).unwrap().preempted());
+        // Complete R2's cancelled Restore fence: now `completed >= r2_fence`, so R1 can detach
+        // `cached` when pressure hits and decode all the way to 10 pages without preemption.
+        s.complete(
+            Fence(r2_fence),
+            &vec![CompletionRecord::default(); s.limits.request_capacity()],
+            Default::default(),
+        )
+        .unwrap();
+        while s.request(r1).unwrap().phase == RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+            assert!(fence < 1000);
+            assert!(!s.request(r1).unwrap().preempted());
+        }
+        assert_eq!(s.stats().preemptions, 0);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+        assert!(s.request(r1).unwrap().consumed_tokens + 2 > 10 * 64 - 64);
+        s.finish(r1).unwrap();
+        assert_eq!(s.free_page_count(), 10);
+        assert_eq!(s.free_snapshot_count(), 1);
+
+        // (c) Pipelined decode fence safety: when R1 itself has an in-flight decode step at F
+        // (`cached.last_use == R1.last_use == F > completed`), detaching `cached` must keep
+        // `cached.snapshot` in `cache.pending_retirement()` until Fence(F) completes.
+        let mut s = super::super::tests::scheduler(1, 10, 1);
+        s.share_snapshot_pages(&[6..10]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let mut p1: Vec<u32> = (0..64).collect();
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 700)
+            })
+            .unwrap();
+        let mut fence = 1u64;
+        while s.request(r1).unwrap().phase != RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        assert_eq!(s.request(r1).unwrap().prefix(), Some(cached));
+        // Submit one decode step without completing it so `cached.last_use == r1.last_use == fence > completed`.
+        let decode_plan = s.plan().unwrap();
+        assert_eq!(decode_plan.kind, GraphKind::Decode);
+        let inflight_fence = fence;
+        s.commit(&decode_plan, Fence(inflight_fence)).unwrap();
+        fence += 1;
+        assert!(s.detach_prefix_snapshot_for_pressure(false, true).unwrap());
+        assert_eq!(s.request(r1).unwrap().prefix(), None);
+        assert_eq!(
+            s.cache.pending_retirement().len(),
+            1,
+            "detached snapshot must remain pending retirement while owner decode step is in flight"
+        );
+        assert_eq!(s.cache.pending_retirement()[0].retire_after, Fence(inflight_fence));
+        assert_eq!(
+            s.stats().snapshot_backing_pages,
+            4,
+            "backing pages must stay reserved until the in-flight fence completes"
+        );
+        complete_step(&mut s, &decode_plan.step, inflight_fence, false);
+        assert!(s.cache.pending_retirement().is_empty());
+        assert_eq!(
+            s.stats().snapshot_backing_pages,
+            0,
+            "backing pages must be reclaimed once the in-flight fence completes"
+        );
+        while s.request(r1).unwrap().phase == RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+            assert!(fence < 1000);
+            assert!(!s.request(r1).unwrap().preempted());
+        }
+        assert_eq!(s.stats().preemptions, 0);
+        assert!(s.request(r1).unwrap().consumed_tokens + 2 > 10 * 64 - 64);
+        s.finish(r1).unwrap();
+        assert_eq!(s.free_page_count(), 10);
+        assert_eq!(s.free_snapshot_count(), 1);
+    }
+
+    #[test]
+    fn prefix_snapshot_not_released_while_second_request_export_or_child_pins_it() {
+        use crate::cache::RetentionRole;
+        let base: Vec<u32> = (0..64).collect();
+        let mut h = PrefixHistory::new([9; 32]);
+        h.append(&base, &[]).unwrap();
+
+        // (a) Second active request also pinning `cached` (`direct_pins == 2`).
+        let mut s = super::super::tests::scheduler(2, 10, 2);
+        s.share_snapshot_pages(&[6..10, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let mut p1 = base.clone();
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let mut p2 = base.clone();
+        p2.extend(std::iter::repeat_n(22u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 200)
+            })
+            .unwrap();
+        let r2 = s
+            .admit(RequestSpec {
+                prompt: p2,
+                growable_output: true,
+                ..super::super::tests::spec(1, 200)
+            })
+            .unwrap();
+        let mut fence = 1u64;
+        while s.request(r1).unwrap().phase == RequestPhase::Restore
+            || s.request(r2).unwrap().phase == RequestPhase::Restore
+        {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        assert!(s.ensure_resources(10, 0).is_err());
+        assert!(
+            s.cache.checkpoint(cached).is_ok(),
+            "shared prefix with direct_pins == 2 must not be detached"
+        );
+        s.cancel(r2).unwrap();
+        s.cancel(r1).unwrap();
+
+        // (b) External host-store export pin (`pin_checkpoint`, `direct_pins == 2`).
+        let mut s = super::super::tests::scheduler(2, 10, 2);
+        s.share_snapshot_pages(&[6..10, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let mut p1 = base.clone();
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 200)
+            })
+            .unwrap();
+        step_once(&mut s, 1, false); // Restore completes
+        s.pin_checkpoint(cached).unwrap();
+        assert!(s.ensure_resources(6, 0).is_err());
+        assert!(
+            s.cache.checkpoint(cached).is_ok(),
+            "export-pinned prefix checkpoint must not be detached"
+        );
+        s.unpin_checkpoint(cached).unwrap();
+        s.ensure_resources(6, 0).unwrap();
+        assert!(s.cache.checkpoint(cached).is_err());
+        s.cancel(r1).unwrap();
+        assert_eq!(s.free_page_count(), 10);
+
+        // (c) Unready child checkpoint (`child_count == 1`).
+        let mut s = super::super::tests::scheduler(2, 10, 2);
+        s.share_snapshot_pages(&[6..10, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let mut h2 = h.clone();
+        h2.append(&vec![33u32; 64], &[]).unwrap();
+        let cached = publish_at(
+            &mut s,
+            &h2,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let unready_child = s
+            .cache
+            .publish(
+                &h2,
+                &Publication {
+                    parent: Some(cached),
+                    consumed_tokens: 128,
+                    tail_pages: vec![PageId(1)],
+                    snapshot: StateSnapshot {
+                        id: SnapshotId(1),
+                        consumed_tokens: 128,
+                    },
+                    ready_after: Fence(5),
+                },
+            )
+            .unwrap()
+            .id();
+        let mut p1 = base;
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 200)
+            })
+            .unwrap();
+        step_once(&mut s, 1, false); // Restore completes (completed = 1 < 5)
+        assert!(s.ensure_resources(6, 0).is_err());
+        assert!(
+            s.cache.checkpoint(cached).is_ok(),
+            "prefix checkpoint with an unready child must not be detached"
+        );
+        assert!(s.cache.checkpoint(unready_child).is_ok());
+        // Once Fence(5) makes the child ready, pressure evicts the child and then detaches `cached`.
+        let update = s.cache.advance_completed(Fence(5)).unwrap();
+        s.apply_completion(update);
+        s.completed = Fence(5);
+        s.ensure_resources(6, 0).unwrap();
+        assert!(s.cache.checkpoint(unready_child).is_err());
+        assert!(s.cache.checkpoint(cached).is_err());
+        s.cancel(r1).unwrap();
+        assert_eq!(s.free_page_count(), 10);
+        assert_eq!(s.free_snapshot_count(), 2);
+    }
+
+    #[test]
+    fn detached_prefix_supports_cancel_and_deeper_endpoint_publication() {
+        use crate::cache::RetentionRole;
+        // 12 pages, 2 snapshots aliasing 3 pages each (9..12 and 6..9).
+        // Turn 1 caches C (2 KV pages + 3 backing = 5 pages). Turn 2 decodes until
+        // page pressure detaches C, then triggers EOS and publishes a deeper root checkpoint.
+        let mut s = super::super::tests::scheduler(1, 12, 2);
+        s.share_snapshot_pages(&[9..12, 6..9]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let prefix_tokens: Vec<u32> = (0..128).collect();
+        let mut h = PrefixHistory::new([9; 32]);
+        h.append(&prefix_tokens, &[]).unwrap();
+        let cached = publish_at(
+            &mut s,
+            &h,
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+
+        let mut prompt = prefix_tokens.clone();
+        prompt.extend(std::iter::repeat_n(42u32, 12));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: prompt.clone(),
+                growable_output: true,
+                ..super::super::tests::spec(1, 900)
+            })
+            .unwrap();
+        let mut fence = 1u64;
+        while s.request(r1).unwrap().phase != RequestPhase::Decode {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        // Decode until C detaches (at 8 pages held + 1 wanted = 9 > 12 - 3, or 9 pages held + 1 > 9).
+        while s.request(r1).unwrap().prefix().is_some() {
+            step_once(&mut s, fence, false);
+            fence += 1;
+            assert!(fence < 1000, "prefix never detached under pressure");
+        }
+        assert!(s.cache.checkpoint(cached).is_err());
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+
+        // Trigger EOS right after detachment while returning unused reservation pages
+        // leaves at least 3 free pages for a new endpoint snapshot.
+        step_once(&mut s, fence, true);
+        fence += 1;
+        // If terminal snapshot was allocated, execute Snapshot graph and publish deeper root checkpoint!
+        assert_eq!(
+            s.request(r1).unwrap().phase,
+            RequestPhase::Snapshot,
+            "EOS right after detachment should allocate a terminal snapshot using freed reservation pages"
+        );
+        step_once(&mut s, fence, false);
+        fence += 1;
+        let new_cp = s
+            .finish(r1)
+            .unwrap()
+            .expect("finishing after detachment and Snapshot must publish deeper root checkpoint");
+        let chain = s.cache.page_chain(new_cp).unwrap();
+        assert_eq!(
+            &chain[..2],
+            &[PageId(0), PageId(1)],
+            "deeper endpoint checkpoint must retain original detached prefix KV pages"
+        );
+        assert!(chain.len() >= 6);
+        let stats = s.stats();
+        assert_eq!(
+            stats.free_pages + stats.cached_pages + stats.snapshot_backing_pages,
+            12
+        );
+        // Evict the new checkpoint and confirm zero leak.
+        let report = s.evict(EvictionTarget {
+            pages: 12,
+            snapshots: 2,
+        });
+        assert_eq!(report.retired.len(), 1);
+        let update = s.cache.advance_completed(Fence(fence)).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_page_count(), 12);
+        assert_eq!(s.free_snapshot_count(), 2);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+        assert_eq!(s.cache.stats().owned_pages, 0);
+        assert_eq!(s.cache.stats().owned_snapshots, 0);
+
+        // Cancel immediately after detach also leaks zero pages and zero snapshots.
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let _cached2 = publish_at(
+            &mut s,
+            &h,
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let r2 = s
+            .admit(RequestSpec {
+                prompt,
+                growable_output: true,
+                ..super::super::tests::spec(1, 900)
+            })
+            .unwrap();
+        while s.request(r2).unwrap().prefix().is_some() {
+            step_once(&mut s, fence, false);
+            fence += 1;
+            assert!(fence < 2000);
+        }
+        s.cancel(r2).unwrap();
+        assert_eq!(s.free_page_count(), 12);
+        assert_eq!(s.free_snapshot_count(), 2);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+        assert_eq!(s.cache.stats().owned_pages, 0);
+        assert_eq!(s.cache.stats().owned_snapshots, 0);
+    }
+
+    #[test]
+    fn multi_turn_shared_ancestor_and_overlapping_snapshot_ranges_detach_cleanly() {
+        use crate::cache::RetentionRole;
+        // 16 pages, 2 overlapping snapshots: s0 = 10..14 (4 pages), s1 = 12..16 (4 pages),
+        // union = 10..16 (6 backing pages, overlap on 12..14).
+        let mut s = super::super::tests::scheduler(2, 16, 2);
+        s.share_snapshot_pages(&[10..14, 12..16]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let base_128: Vec<u32> = (0..128).collect();
+        let mut h = PrefixHistory::new([9; 32]);
+        h.append(&base_128, &[]).unwrap();
+        let anc_a = publish_at(
+            &mut s,
+            &h,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let child_b = publish_at(
+            &mut s,
+            &h,
+            Some(anc_a),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        assert_eq!(s.stats().snapshot_backing_pages, 6);
+
+        // R1 restores from child_b (A -> B); R2 restores from anc_a (A).
+        let mut p1 = base_128;
+        p1.extend(std::iter::repeat_n(11u32, 8));
+        let mut p2: Vec<u32> = (0..64).collect();
+        p2.extend(std::iter::repeat_n(22u32, 8));
+        let r1 = s
+            .admit(RequestSpec {
+                prompt: p1,
+                growable_output: true,
+                ..super::super::tests::spec(1, 500)
+            })
+            .unwrap();
+        let r2 = s
+            .admit(RequestSpec {
+                prompt: p2,
+                growable_output: true,
+                ..super::super::tests::spec(1, 500)
+            })
+            .unwrap();
+        let mut fence = 1u64;
+        while s.request(r1).unwrap().phase == RequestPhase::Restore
+            || s.request(r2).unwrap().phase == RequestPhase::Restore
+        {
+            step_once(&mut s, fence, false);
+            fence += 1;
+        }
+        let r1_pages_before: Vec<_> = s.request(r1).unwrap().pages().collect();
+
+        // Trigger pressure: child_b (direct_pins == 1, child_count == 0) detaches from R1,
+        // reparenting R1 to anc_a (direct_pins == 2, child_count == 0) and freeing non-overlapping
+        // pages 14..16 while keeping overlapping pages 12..14 pinned by anc_a's s0.
+        let need = s.free_page_count() + 2;
+        s.ensure_resources(need, 0).unwrap();
+        assert!(s.cache.checkpoint(child_b).is_err());
+        assert!(s.cache.checkpoint(anc_a).is_ok());
+        assert_eq!(s.request(r1).unwrap().prefix(), Some(anc_a));
+        assert_eq!(s.request(r1).unwrap().prefix_snapshot(), Some(SnapshotId(0)));
+        assert_eq!(s.request(r1).unwrap().pages().collect::<Vec<_>>(), r1_pages_before);
+        assert_eq!(s.stats().snapshot_backing_pages, 4);
+        assert_eq!(s.page_snapshot_refs[12], 1);
+        assert_eq!(s.page_snapshot_refs[13], 1);
+        assert_eq!(s.page_snapshot_refs[14], 0);
+        assert_eq!(s.page_snapshot_refs[15], 0);
+
+        // While R2 still pins anc_a (`direct_pins == 2`), anc_a MUST NOT be detached.
+        assert!(s.ensure_resources(s.free_page_count() + 1, 0).is_err());
+        assert!(s.cache.checkpoint(anc_a).is_ok());
+
+        // Cancel R2 (`anc_a.direct_pins` drops 2 -> 1): now pressure detaches anc_a from R1,
+        // freeing the remaining 4 backing pages (10..14)!
+        s.cancel(r2).unwrap();
+        let need = s.free_page_count() + 4;
+        s.ensure_resources(need, 0).unwrap();
+        assert!(s.cache.checkpoint(anc_a).is_err());
+        assert_eq!(s.request(r1).unwrap().prefix(), None);
+        assert_eq!(s.request(r1).unwrap().prefix_snapshot(), None);
+        assert_eq!(s.request(r1).unwrap().pages().collect::<Vec<_>>(), r1_pages_before);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+
+        s.cancel(r1).unwrap();
+        assert_eq!(s.free_page_count(), 16);
+        assert_eq!(s.free_snapshot_count(), 2);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+        assert_eq!(s.cache.stats().owned_pages, 0);
+        assert_eq!(s.cache.stats().owned_snapshots, 0);
     }
 }

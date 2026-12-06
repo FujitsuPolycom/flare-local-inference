@@ -309,6 +309,21 @@ impl Fixture {
                 );
                 self.record_reads(&pages, value);
             }
+            10 => {
+                let id = self.ids[node - 1].unwrap();
+                let expected_pages = self.cache.checkpoint(id).unwrap().tail_pages.clone();
+                self.last_use[node - 1] = self.cache.checkpoint(id).unwrap().last_use.0;
+                let (pages, retired) = self.cache.detach_leaf(id).unwrap();
+                assert_eq!(pages, expected_pages, "detach_leaf returned mismatched tail pages");
+                assert!(retired.pages.is_empty(), "detach_leaf must not retire transferred tail pages");
+                for page in &pages {
+                    assert!(
+                        !self.cache.owned_pages.contains(page),
+                        "detached tail page remained owned by cache"
+                    );
+                }
+                self.retired[node - 1] = Some(retired);
+            }
             _ => unreachable!(),
         }
         action
@@ -434,6 +449,7 @@ impl Fixture {
             .map(|node| (node.id, node.pins, node.child_count))
             .collect();
         assert!(fixture.cache.pin(CheckpointId::new(99)).is_err());
+        assert!(fixture.cache.detach_leaf(CheckpointId::new(99)).is_err());
         assert!(
             fixture
                 .cache
@@ -452,11 +468,17 @@ impl Fixture {
             if let Ok(node) = fixture.cache.checkpoint(id) {
                 let ready = node.ready;
                 let direct = node.direct_pins;
+                let pinned = node.pins != 0;
+                let has_children = node.child_count != 0;
                 if !ready {
                     assert!(fixture.cache.pin(id).is_err());
                     assert!(fixture.cache.mark_used(id, Fence(2)).is_err());
+                    assert!(fixture.cache.detach_leaf(id).is_err());
                 } else {
                     assert!(fixture.cache.cancel_publication(id).is_err());
+                    if pinned || has_children {
+                        assert!(fixture.cache.detach_leaf(id).is_err());
+                    }
                 }
                 if direct == 0 {
                     assert!(fixture.cache.unpin(id).is_err());
@@ -464,6 +486,7 @@ impl Fixture {
             } else {
                 assert!(fixture.cache.unpin(id).is_err());
                 assert!(fixture.cache.cancel_publication(id).is_err());
+                assert!(fixture.cache.detach_leaf(id).is_err());
             }
         }
         let mut invalid = fixture.proposal(1, 0, 0, false);
@@ -566,6 +589,9 @@ impl Fixture {
             if checkpoint.ready {
                 if checkpoint.direct_pins == 0 {
                     actions.push([2, node, 0]);
+                    if checkpoint.pins == 0 && checkpoint.child_count == 0 {
+                        actions.push([10, node, 0]);
+                    }
                 } else {
                     actions.push([3, node, 0]);
                 }

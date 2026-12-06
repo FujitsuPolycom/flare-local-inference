@@ -123,6 +123,12 @@ impl Checkpoint {
     pub fn pin_count(&self) -> u64 {
         self.pins
     }
+    pub(crate) fn direct_pin_count(&self) -> u64 {
+        self.direct_pins
+    }
+    pub(crate) fn retire_after(&self) -> Fence {
+        self.last_use.max(self.ready_after)
+    }
     pub fn child_count(&self) -> usize {
         self.child_count
     }
@@ -640,7 +646,11 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
-    fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
+    fn remove_leaf(
+        &mut self,
+        id: CheckpointId,
+        retain_pages_for_retirement: bool,
+    ) -> (Vec<PageId>, RetiredResources) {
         let page_horizon = self.ready_tail_pages.max(1) as u64;
         let node_horizon = self.ready_checkpoints.max(1) as u64;
         let node = self.nodes.remove(&id).unwrap();
@@ -669,16 +679,41 @@ impl PrefixCheckpointCache {
             };
             self.nodes.get_mut(&parent).unwrap().only_child = only_child;
         }
+        let (transferred, retirement_pages) = if retain_pages_for_retirement {
+            (Vec::new(), node.tail_pages)
+        } else {
+            for page in &node.tail_pages {
+                let removed = self.owned_pages.remove(page);
+                debug_assert!(removed);
+            }
+            (node.tail_pages, Vec::new())
+        };
         let retired = RetiredResources {
             checkpoint: id,
             key: node.prefix,
             heir: None,
-            pages: node.tail_pages,
+            pages: retirement_pages,
             snapshot: node.snapshot,
             retire_after: node.last_use.max(node.ready_after),
         };
         self.retirement.push(retired.clone());
-        retired
+        (transferred, retired)
+    }
+
+    fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
+        self.remove_leaf(id, true).1
+    }
+
+    /// Removes an unpinned, GPU-ready leaf checkpoint from the cache, returning its
+    /// tail pages directly to the caller while retiring only its snapshot behind the
+    /// checkpoint's ordered GPU fence. Callers must keep the returned pages alive
+    /// through `retire_after`.
+    pub(crate) fn detach_leaf(&mut self, id: CheckpointId) -> Result<(Vec<PageId>, RetiredResources)> {
+        let node = self.checkpoint(id)?;
+        if !node.ready || node.pins != 0 || node.child_count != 0 {
+            return Err("only an unpinned, GPU-ready leaf checkpoint can be detached".into());
+        }
+        Ok(self.remove_leaf(id, false))
     }
 
     fn compact_ancestor(&mut self, id: CheckpointId) -> RetiredResources {

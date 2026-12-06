@@ -69,6 +69,11 @@ Retire(before, after, n) ==
 Cancel(before, after, n) ==
     /\ S(before, n) = 1 /\ ~Pinned(before, n) /\ Children(before, n) = {}
     /\ Retire(before, after, n)
+Detach(before, after, n) ==
+    /\ S(before, n) = 2 /\ ~Pinned(before, n) /\ Children(before, n) = {}
+    /\ after = [before EXCEPT !.nodes[n][1] = 3, !.nodes[n][2] = 0,
+                !.nodes[n][4] = 0, !.nodes[n][7] = 0,
+                !.nodes[n][8] = Max(U(before, n), R(before, n))]
 Evict(before, after, n) ==
     /\ S(before, n) = 2
     /\ IF Children(before, n) = {} THEN
@@ -92,7 +97,8 @@ Complete(before, after, fence) ==
 Step(before, after) ==
     (\E n \in Nodes, encoded \in 0..5 : Publish(before, after, n, encoded))
     \/ (\E n \in Nodes : Pin(before, after, n) \/ Unpin(before, after, n)
-                         \/ Cancel(before, after, n) \/ Evict(before, after, n))
+                         \/ Cancel(before, after, n) \/ Evict(before, after, n)
+                         \/ Detach(before, after, n))
     \/ (\E n \in Nodes, fence \in 0..2 : Use(before, after, n, fence)
                                             \/ Duplicate(before, after, n, fence))
     \/ (\E fence \in 0..2 : Complete(before, after, fence))
@@ -150,6 +156,7 @@ AllowedEdge(edge) ==
             [] action[1] = 7 -> Complete(before, after, action[3])
             [] action[1] = 8 -> Duplicate(before, after, action[2], action[3])
             [] action[1] = 9 -> after = before
+            [] action[1] = 10 -> Detach(before, after, action[2])
             [] OTHER -> FALSE
 Spec == Init /\ [][Next]_state
 =============================================================================
