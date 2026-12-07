@@ -685,6 +685,7 @@ struct Ticket {
     waiters: Vec<(RequestHandle, bool)>,
     demand_epoch: u64,
     role: RetentionRole,
+    preserve_boundary: bool,
 }
 
 pub struct RequestScheduler {
@@ -1981,6 +1982,7 @@ impl RequestScheduler {
                         waiters: vec![(handle, fresh_admission)],
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
+                        preserve_boundary: false,
                     },
                 );
                 ticket = Some(InboundTicket {
@@ -2101,9 +2103,13 @@ impl RequestScheduler {
             } else {
                 RetentionRole::Endpoint
             };
+            let preserve_boundary = role == RetentionRole::Anchor
+                && request.preserve_message_anchor
+                && (inbound.consumed_tokens as usize) < request.prompt_tokens;
             let ticket = self.tickets.get_mut(&inbound.key).unwrap();
             ticket.demand_epoch = ticket.demand_epoch.max(demand_epoch);
             ticket.role = ticket.role.max(role);
+            ticket.preserve_boundary |= preserve_boundary;
         }
         self.stats.cache_lookups += u64::from(!spec.prompt_logprobs);
         self.stats.cache_hits += u64::from(hit);
@@ -2166,6 +2172,9 @@ impl RequestScheduler {
                 (id, ready)
             }
         };
+        if ticket.preserve_boundary {
+            self.cache.preserve_boundary(id)?;
+        }
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
         }
@@ -3357,7 +3366,13 @@ impl RequestScheduler {
             ready_after: request.last_use,
         };
         let history = request.history.clone();
+        let preserve_boundary = capture.role == RetentionRole::Anchor
+            && request.preserve_message_anchor
+            && capture.consumed_tokens < request.prompt_tokens as u64;
         let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
+        if preserve_boundary {
+            self.cache.preserve_boundary(result.id())?;
+        }
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());

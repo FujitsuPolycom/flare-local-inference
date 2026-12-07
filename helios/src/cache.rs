@@ -82,6 +82,7 @@ pub struct Checkpoint {
     pins: u64,
     accessed: u64,
     role: RetentionRole,
+    preserve_boundary: bool,
     reused: bool,
     reused_at_evicted_pages: u64,
     reused_at_evicted_nodes: u64,
@@ -131,6 +132,10 @@ impl Checkpoint {
     }
     pub fn is_protected(&self) -> bool {
         self.reused
+    }
+    #[cfg(test)]
+    pub(crate) fn preserves_boundary(&self) -> bool {
+        self.preserve_boundary
     }
 }
 
@@ -424,6 +429,15 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Marks an interior boundary checkpoint (such as a message anchor preceding
+    /// an open reasoning block) so single-child compaction into a descendant is
+    /// not treated as role-preserving cost-zero compaction.
+    pub(crate) fn preserve_boundary(&mut self, id: CheckpointId) -> Result<()> {
+        self.checkpoint(id)?;
+        self.nodes.get_mut(&id).unwrap().preserve_boundary = true;
+        Ok(())
+    }
+
     pub fn publish_with_retention(
         &mut self,
         history: &PrefixHistory,
@@ -544,6 +558,7 @@ impl PrefixCheckpointCache {
             pins: 0,
             accessed: use_epoch,
             role,
+            preserve_boundary: false,
             reused: inherited_reuse,
             reused_at_evicted_pages: self.evicted_pages,
             reused_at_evicted_nodes: self.evicted_checkpoints,
@@ -772,7 +787,8 @@ impl PrefixCheckpointCache {
     }
 
     fn is_role_preserving(&self, node: &Checkpoint) -> bool {
-        node.child_count != 0
+        !node.preserve_boundary
+            && node.child_count != 0
             && (node.role == RetentionRole::Endpoint
                 || node
                     .only_child

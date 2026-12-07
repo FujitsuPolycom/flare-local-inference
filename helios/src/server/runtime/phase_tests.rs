@@ -9700,6 +9700,30 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         advance(&mut worker, kind, seq, emits.then_some(1));
         seq += 1;
     }
+    assert!(
+        !prepared_reasoning.prompt.message_boundaries.is_empty(),
+        "reasoning fixture must emit an interior message boundary before <think>"
+    );
+    let anchor_end = *prepared_reasoning.prompt.message_boundaries.last().unwrap();
+    let mut anchor_hist = crate::cache::PrefixHistory::new(reasoning_fixture.config.identity);
+    anchor_hist
+        .append(&prepared_reasoning.prompt.tokens[..anchor_end], &[])
+        .unwrap();
+    let anchor_key = anchor_hist.key_at(anchor_end as u64).unwrap();
+    let anchor_id = worker
+        .scheduler
+        .cache()
+        .ready_by_prefix(&anchor_key)
+        .expect("reasoning worker run must publish interior boundary anchor");
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(anchor_id)
+            .unwrap()
+            .preserves_boundary(),
+        "prepared OutputStart::Reasoning boundary checkpoint must set preserve_boundary"
+    );
     worker.park(0, &[], 6).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let readmitted = worker.active.iter().flatten().next().unwrap().request;
@@ -9804,63 +9828,75 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     );
     assert!(!prepared_atem_frame.prompt.preserve_message_anchor);
 
-    let mut tml_fixture = Fixture::with_template(
-        b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}",
-        &[
-            "<eos>",
-            "<|message_model|>",
-            "<|message_user|>",
-            "<|message_system|>",
-            "<|message_tool|>",
-            "<|content_text|>",
-            "<|content_thinking|>",
-            "<|content_invoke_tool_json|>",
-            "<|content_invoke_tool_text|>",
-            "<|content_tool_error|>",
-            "<|content_xml|>",
-            "<|content_image|>",
-            "<|end_message|>",
-            "<|content_model_end_sampling|>",
-            "<|begin_of_text|>",
-        ],
-        &[],
-    );
-    tml_fixture.config.contract.frontend.assistant_marker = "<|message_model|>".into();
-    tml_fixture.config.contract.frontend.message_end_markers = vec![
-        "<|end_message|>".into(),
-        "<|content_model_end_sampling|>".into(),
-    ];
-    tml_fixture.config.contract.frontend.tools = Some(ToolParser {
-        kind: ToolParserKind::TmlJson,
-        wrapping_newlines: 0,
-        tag_separator: String::new(),
-        open: String::new(),
-        close: String::new(),
-    });
-    tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
-        kind: ReasoningParserKind::ContentHeaders,
-        open: "<|content_thinking|>".into(),
-        close: "<|end_message|>".into(),
-        wrapping_newlines: 0,
-        terminal_markers: vec![],
-    });
-    let prepared_tml_frame = prepare(
-        &tml_fixture,
-        Protocol::Chat,
-        json!({
-            "model": "qwen-worker-phases",
-            "messages": [{"role": "user", "content": "a"}],
-            "add_generation_prompt": true,
-            "max_tokens": 8
-        }),
-    );
-    assert_eq!(
-        prepared_tml_frame.output.as_ref().unwrap().content.start,
-        OutputStart::RecipientFrame
-    );
-    assert!(!prepared_tml_frame.prompt.preserve_message_anchor);
+    // 4b & 5. TML RecipientFrame and ToolBody prompt prefixes set preserve_message_anchor = false.
+    for (template, expected_start) in [
+        (
+            &b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}"[..],
+            OutputStart::RecipientFrame,
+        ),
+        (
+            &b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}<|message_model|><|content_invoke_tool_json|>"[..],
+            OutputStart::ToolBody,
+        ),
+    ] {
+        let mut tml_fixture = Fixture::with_template(
+            template,
+            &[
+                "<eos>",
+                "<|message_model|>",
+                "<|message_user|>",
+                "<|message_system|>",
+                "<|message_tool|>",
+                "<|content_text|>",
+                "<|content_thinking|>",
+                "<|content_invoke_tool_json|>",
+                "<|content_invoke_tool_text|>",
+                "<|content_tool_error|>",
+                "<|content_xml|>",
+                "<|content_image|>",
+                "<|end_message|>",
+                "<|content_model_end_sampling|>",
+                "<|begin_of_text|>",
+            ],
+            &[],
+        );
+        tml_fixture.config.contract.frontend.assistant_marker = "<|message_model|>".into();
+        tml_fixture.config.contract.frontend.message_end_markers = vec![
+            "<|end_message|>".into(),
+            "<|content_model_end_sampling|>".into(),
+        ];
+        tml_fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ContentHeaders,
+            open: "<|content_thinking|>".into(),
+            close: "<|end_message|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let prepared_tml = prepare(
+            &tml_fixture,
+            Protocol::Chat,
+            json!({
+                "model": "qwen-worker-phases",
+                "messages": [{"role": "user", "content": "a"}],
+                "add_generation_prompt": true,
+                "max_tokens": 8
+            }),
+        );
+        assert_eq!(
+            prepared_tml.output.as_ref().unwrap().content.start,
+            expected_start
+        );
+        assert!(!prepared_tml.prompt.preserve_message_anchor);
+    }
 
-    // 5. Raw completions prompt (no output config) sets preserve_message_anchor = false.
+    // 6. Raw completions prompt (no output config) sets preserve_message_anchor = false.
     let prepared_completions = prepare(
         &reasoning_fixture,
         Protocol::Completions,

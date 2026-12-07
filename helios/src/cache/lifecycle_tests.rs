@@ -77,6 +77,7 @@ impl Fixture {
                                 pins: node.pins,
                                 accessed: node.accessed,
                                 role: node.role,
+                                preserve_boundary: node.preserve_boundary,
                                 reused: node.reused,
                                 reused_at_evicted_pages: node.reused_at_evicted_pages,
                                 reused_at_evicted_nodes: node.reused_at_evicted_nodes,
