@@ -702,6 +702,7 @@ fn serve(
         "{} token vocabulary",
         bootstrap.model.contract.vocabulary
     ));
+    flare_eos::trim_host_heap();
     let phase = progress.phase("Start server", None);
     let context_tokens = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {
@@ -730,6 +731,7 @@ fn serve(
         "http://{} · {context_tokens} tokens/request",
         server.address()
     ));
+    flare_eos::trim_host_heap();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
@@ -794,10 +796,12 @@ fn serve_local(
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
+    flare_eos::trim_host_heap();
     let phase = progress.phase("Start server", None);
     let session = loaded.start().map_err(|failure| failure.message)?;
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
+    flare_eos::trim_host_heap();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);

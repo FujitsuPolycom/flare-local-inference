@@ -62,3 +62,35 @@ pub unsafe fn free_aligned(address: usize, bytes: usize) {
     let layout = std::alloc::Layout::from_size_align(bytes.max(1), 4096).unwrap();
     unsafe { std::alloc::dealloc(address as *mut u8, layout) };
 }
+
+/// Returns free glibc malloc arena pages to the operating system after cold startup allocations.
+///
+/// No-op on non-Linux and non-glibc targets (including Windows, macOS, and musl).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_host_heap() {
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that releases free
+    // arena pages back to the OS without invalidating live allocations.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Returns free glibc malloc arena pages to the operating system after cold startup allocations.
+///
+/// No-op on non-Linux and non-glibc targets (including Windows, macOS, and musl).
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_host_heap() {}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_host_heap;
+
+    #[test]
+    fn trim_host_heap_returns_without_affecting_live_allocations() {
+        let live = vec![0xA5u8; 4096];
+        let scratch = vec![0x5Au8; 1 << 20];
+        drop(scratch);
+        trim_host_heap();
+        assert!(live.iter().all(|&byte| byte == 0xA5));
+    }
+}

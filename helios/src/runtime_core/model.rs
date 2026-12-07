@@ -1038,6 +1038,7 @@ impl NativeModel {
                 });
             }
             Files::release_page_cache(&files);
+            flare_eos::trim_host_heap();
             let planned = model.allocate_caches(
                 &mut cores,
                 progress,
