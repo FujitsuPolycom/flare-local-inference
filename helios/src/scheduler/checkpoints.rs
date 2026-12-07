@@ -701,11 +701,10 @@ impl RequestScheduler {
             );
         }
         let fraction = self.policy.checkpoint_extra_work_fraction;
-        // Under a nonzero fraction, requests whose generation prompt opens a
-        // reasoning block (`preserve_message_anchor`, set when
-        // `output.content.start == OutputStart::Reasoning`) retain `raw_anchor`
-        // without charging its split so stripped reasoning tags do not break
-        // multi-turn reuse.
+        // Under a nonzero fraction, requests whose open assistant suffix opens
+        // or embeds a closed reasoning block (`preserve_message_anchor`) retain
+        // `raw_anchor` without charging its split so stripped reasoning tags do
+        // not break multi-turn reuse.
         // Otherwise an interior message boundary is kept only when its predicted
         // split overhead fits the request's extra-work allowance (reducing to
         // exact zero split cost when `fraction == 0.0`). Unknown prefill costs

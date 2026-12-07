@@ -9423,7 +9423,9 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     let readmitted = worker.active.iter().flatten().next().unwrap().request;
     assert!(worker.scheduler.request(readmitted).unwrap().preserve_message_anchor);
 
-    // 2. OutputStart::Content sets preserve_message_anchor = false (both plain and closed-think templates).
+    // 2. OutputStart::Content preserves the interior anchor only when the open assistant suffix
+    //    embeds a template- or encoder-written reasoning close delimiter (such as enable_thinking=false),
+    //    while plain Content prompts and request-spelled markers stay budgeted (false).
     let content_fixture = Fixture::new();
     let prepared_plain = prepare(
         &content_fixture,
@@ -9449,21 +9451,55 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         wrapping_newlines: 0,
         terminal_markers: vec![],
     });
-    let prepared_content = prepare(
-        &closed_think_fixture,
-        Protocol::Chat,
-        json!({
-            "model": "qwen-worker-phases",
-            "messages": [{"role": "user", "content": "a"}],
-            "add_generation_prompt": true,
-            "max_tokens": 8
-        }),
-    );
+    let closed_think_body = json!({
+        "model": "qwen-worker-phases",
+        "messages": [{"role": "user", "content": "a"}],
+        "add_generation_prompt": true,
+        "max_tokens": 1
+    });
+    let prepared_content = prepare(&closed_think_fixture, Protocol::Chat, closed_think_body.clone());
     assert_eq!(
         prepared_content.output.as_ref().unwrap().content.start,
         OutputStart::Content
     );
-    assert!(!prepared_content.prompt.preserve_message_anchor);
+    assert!(prepared_content.prompt.preserve_message_anchor);
+    let (closed_incoming, _, _, _) =
+        prepared_budget_request(&closed_think_fixture, Protocol::Chat, closed_think_body);
+    assert!(closed_incoming.prompt.preserve_message_anchor);
+    assert!(closed_incoming.spec(false).preserve_message_anchor);
+    assert!(closed_incoming.spec(true).preserve_message_anchor);
+
+    let mut plain_reasoning_fixture = Fixture::with_template(
+        b"{% for m in messages %}{{ m.role }}:{{ m.content }}{% mark %}{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}",
+        &["<eos>", "<think>", "</think>"],
+        &["assistant:"],
+    );
+    plain_reasoning_fixture.config.contract.frontend.assistant_marker = "assistant:".into();
+    plain_reasoning_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let spelled_close = prepare(
+        &plain_reasoning_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "user", "content": "a </think>"},
+                {"role": "assistant", "content": "literal </think> in reply"}
+            ],
+            "continue_final_message": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        spelled_close.output.as_ref().unwrap().content.start,
+        OutputStart::Content
+    );
+    assert!(!spelled_close.prompt.preserve_message_anchor);
 
     // 3. OutputStart::RecipientHeader (normal ATEM chat turn) sets preserve_message_anchor = false.
     let mut atem_fixture = Fixture::with_template(

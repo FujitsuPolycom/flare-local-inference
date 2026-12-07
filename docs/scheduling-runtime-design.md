@@ -682,12 +682,14 @@ frontend under the anchor-budgeting and shared request-local allowance rules in
 [exact endpoint capture](core-design.md#exact-endpoint-capture): zero snapshot
 capacity disables cuts; when `scheduler_checkpoint_extra_work_fraction > 0`
 (defaulting to 0.05), an interior message boundary is retained without charging
-its split if the generation prompt opens a reasoning block
-(`output.content.start == OutputStart::Reasoning`, so stripped reasoning tags
-do not invalidate multi-turn prefix reuse), and otherwise is retained only when
-its predicted prefill split fits that allowance (charging the split while
-leaving the anchor snapshot copy uncharged); earlier messages plus a distinct
-prompt end compete within that same allowance.
+its split if the open assistant suffix opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`) or embeds a template- or
+encoder-written closed reasoning delimiter (so stripped reasoning blocks do not
+invalidate
+multi-turn prefix reuse), and otherwise is retained only when its predicted
+prefill split fits that allowance (charging the split while leaving the anchor
+snapshot copy uncharged); earlier messages plus a distinct prompt end compete
+within that same allowance.
 Prefill predictions use measured costs, including stale
 estimates retained for dispatch ranking. Pricing skips unmeasured capacities
 that consume no additional tokens over a smaller capacity, and unmeasured

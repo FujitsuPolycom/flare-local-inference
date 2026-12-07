@@ -32,7 +32,7 @@ pub use prompt::{
     declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
 };
 #[cfg(feature = "server")]
-pub(crate) use prompt::validate_conditioned_inputs;
+pub(crate) use prompt::{preserves_message_anchor, validate_conditioned_inputs};
 
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),

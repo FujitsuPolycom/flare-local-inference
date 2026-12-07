@@ -222,6 +222,33 @@ pub fn declared_control_tokens(
     Ok(tokens)
 }
 
+fn is_open_assistant(frontend: &Frontend, messages: &[Value], options: &Map<String, Value>) -> bool {
+    let effective = |name: &str| options.get(name).or_else(|| frontend.template_default(name));
+    let continuation = effective("continue_final_message")
+        .is_some_and(|v| v == &Value::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty()));
+    effective("add_generation_prompt") == Some(&Value::Bool(true))
+        || (continuation && messages.last().is_some_and(|m| m["role"] == "assistant"))
+}
+
+// Markers are found in the rendered text, skipping a spelling that request text wrote
+// completely. A marker the template builds from request fields (`'<|im_start|>' + role`)
+// has template-written bytes and stays a marker.
+fn find_last_non_ordinary(rendered: &RenderedPrompt, marker: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    rendered.text[from..]
+        .rmatch_indices(marker)
+        .map(|(at, _)| from + at..from + at + marker.len())
+        .find(|range| !within_ordinary(&rendered.ordinary, range.start, range.end))
+}
+
+fn resumed_after_end_markers(syntax: &super::contract::FrontendContract, rendered: &RenderedPrompt, body_start: usize) -> usize {
+    syntax
+        .message_end_markers
+        .iter()
+        .filter_map(|end| find_last_non_ordinary(rendered, end, body_start).map(|m| m.end))
+        .max()
+        .unwrap_or(body_start)
+}
+
 /// `delimiters` comes from `reasoning_delimiter_tokens` for this frontend and contract.
 pub fn prepare_output(
     config: &ModelConfig,
@@ -233,52 +260,31 @@ pub fn prepare_output(
     delimiters: &[(u32, String)],
 ) -> Result<crate::output::OutputConfig> {
     let syntax = &config.contract.frontend;
-    let effective = |name: &str| {
-        options
-            .get(name)
-            .or_else(|| frontend.template_default(name))
-    };
-    let continuation = effective("continue_final_message")
-        .is_some_and(|v| v == &Value::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty()));
-    let open_assistant = effective("add_generation_prompt") == Some(&Value::Bool(true))
-        || (continuation && messages.last().is_some_and(|m| m["role"] == "assistant"));
-    // Markers are found in the rendered text, skipping a spelling that request text wrote
-    // completely. A marker the template builds from request fields (`'<|im_start|>' + role`)
-    // has template-written bytes and stays a marker.
+    let open_assistant = is_open_assistant(frontend, messages, options);
     let text = rendered.text.as_str();
     let ordinary = rendered.ordinary.as_slice();
-    let find_last = |marker: &str, from: usize| {
-        text[from..]
-            .rmatch_indices(marker)
-            .map(|(at, _)| from + at..from + at + marker.len())
-            .find(|range| !within_ordinary(ordinary, range.start, range.end))
-    };
     let starts = |at: usize, marker: &str| {
         text[at..].starts_with(marker) && !within_ordinary(ordinary, at, at + marker.len())
     };
     let body_start = open_assistant
-        .then(|| find_last(&syntax.assistant_marker, 0))
+        .then(|| find_last_non_ordinary(rendered, &syntax.assistant_marker, 0))
         .flatten()
         .map(|marker| marker.end);
     let prefix = body_start.filter(|&body_start| {
         !syntax
             .message_end_markers
             .iter()
-            .any(|end| find_last(end, body_start).is_some())
+            .any(|end| find_last_non_ordinary(rendered, end, body_start).is_some())
     });
     // A template may resume the assistant turn after an embedded tool response.
     let resumed = body_start.map(|body_start| {
-        syntax
-            .message_end_markers
-            .iter()
-            .filter_map(|end| find_last(end, body_start).map(|marker| marker.end))
-            .max()
-            .unwrap_or(body_start)
+        resumed_after_end_markers(syntax, rendered, body_start)
     });
     let mut reasoning = syntax.reasoning.as_ref().is_some_and(|r| {
         resumed.is_some_and(|from| {
-            find_last(&r.open, from).is_some_and(|open| {
-                find_last(&r.close, from).is_none_or(|close| open.start > close.start)
+            find_last_non_ordinary(rendered, &r.open, from).is_some_and(|open| {
+                find_last_non_ordinary(rendered, &r.close, from)
+                    .is_none_or(|close| open.start > close.start)
             })
         })
     });
@@ -348,7 +354,7 @@ pub fn prepare_output(
         crate::output::tml::prompt_start(&rendered.token_ids, &control_tokens)
     } else if recipient && !open_assistant {
         crate::output::tagged::OutputStart::RecipientFrame
-    } else if recipient && prefix.is_some_and(|from| find_last("<|message|>", from).is_none()) {
+    } else if recipient && prefix.is_some_and(|from| find_last_non_ordinary(rendered, "<|message|>", from).is_none()) {
         crate::output::tagged::OutputStart::RecipientHeader
     } else if recipient && prefix.is_some_and(|from| {
         starts(from, " to=") && ![" to=self<|message|>", " to=user<|message|>", " to=commentary<|message|>"].iter().any(|m| starts(from, m))
@@ -383,6 +389,67 @@ pub fn prepare_output(
             tools,
         },
     })
+}
+
+/// Whether the open assistant suffix after the last complete-message boundary
+/// opens or embeds a template- or encoder-written closed reasoning block that
+/// subsequent turns may strip or rewrite, requiring the scheduler to retain the
+/// interior message anchor when `checkpoint_extra_work_fraction > 0`.
+pub(crate) fn preserves_message_anchor(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &RenderedPrompt,
+    messages: &[Value],
+    options: &Map<String, Value>,
+    output: &crate::output::OutputConfig,
+) -> Result<bool> {
+    if output.content.start == crate::output::tagged::OutputStart::Reasoning {
+        return Ok(true);
+    }
+    let syntax = &config.contract.frontend;
+    let Some(reasoning) = &syntax.reasoning else {
+        return Ok(false);
+    };
+    match reasoning.kind {
+        super::contract::ReasoningParserKind::RecipientHeaders
+        | super::contract::ReasoningParserKind::ContentHeaders => return Ok(false),
+        super::contract::ReasoningParserKind::ThinkTags
+        | super::contract::ReasoningParserKind::XtmlThink
+        | super::contract::ReasoningParserKind::MmThink
+        | super::contract::ReasoningParserKind::ChannelThought => {}
+    }
+    if reasoning.close.is_empty() || !is_open_assistant(frontend, messages, options) {
+        return Ok(false);
+    }
+    if reasoning.kind == super::contract::ReasoningParserKind::XtmlThink {
+        let last_end = |marker: &str, from: usize| -> Result<Option<usize>> {
+            let ids = frontend.encode(marker, false)?;
+            if ids.is_empty() {
+                return Err("XTML markers must encode to nonempty token sequences".into());
+            }
+            Ok(rendered.token_ids[from..]
+                .windows(ids.len())
+                .rposition(|tokens| tokens == ids)
+                .map(|pos| from + pos + ids.len()))
+        };
+        let mut resumed = 0;
+        for end in &syntax.message_end_markers {
+            if let Some(after_end) = last_end(end, 0)? {
+                resumed = resumed.max(after_end);
+            }
+        }
+        return Ok(last_end(&reasoning.close, resumed)?.is_some());
+    }
+    if syntax.assistant_marker.is_empty() {
+        return Ok(false);
+    }
+    let Some(body_start) = find_last_non_ordinary(rendered, &syntax.assistant_marker, 0)
+        .map(|marker| marker.end)
+    else {
+        return Ok(false);
+    };
+    let resumed = resumed_after_end_markers(syntax, rendered, body_start);
+    Ok(find_last_non_ordinary(rendered, &reasoning.close, resumed).is_some())
 }
 
 #[cfg(test)]
@@ -1154,5 +1221,96 @@ mod tests {
             let actual = start(&qwen, text, ranges.clone(), &[user.clone()], options.clone());
             assert_eq!(actual, expected, "{ranges:?}");
         }
+    }
+
+    #[test]
+    fn preserves_message_anchor_matches_open_or_closed_reasoning_in_open_assistant_suffix() {
+        let frontend = image_frontend();
+        let qwen = serde_json::from_str::<crate::model::PreparedContract>(include_str!(
+            "../../tests/support/contracts/qwen38.json"
+        ))
+        .unwrap()
+        .frontend;
+        let glm = serde_json::from_str::<crate::model::PreparedContract>(include_str!(
+            "../../tests/support/contracts/glm53.json"
+        ))
+        .unwrap()
+        .frontend;
+        let check_with = |syntax: &crate::model::contract::FrontendContract,
+                          text: &str,
+                          ordinary: Vec<std::ops::Range<usize>>,
+                          options: Value| {
+            let mut config = super::super::tests::config();
+            config.contract.frontend = syntax.clone();
+            let rendered = RenderedPrompt {
+                message_boundaries: Vec::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary,
+                text: text.into(),
+                token_ids: vec![],
+            };
+            let messages = [
+                json!({"role": "user", "content": "Hi"}),
+                json!({"role": "assistant", "content": "draft"}),
+            ];
+            let opts = options.as_object().unwrap();
+            let output = prepare_output(&config, &frontend, &rendered, &messages, opts, false, &[])
+                .unwrap();
+            preserves_message_anchor(&config, &frontend, &rendered, &messages, opts, &output)
+                .unwrap()
+        };
+        let check = |text: &str, ordinary: Vec<std::ops::Range<usize>>, options: Value| {
+            check_with(&qwen, text, ordinary, options)
+        };
+        let gen_opts = json!({"add_generation_prompt": true});
+        assert!(check("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n", vec![], gen_opts.clone()));
+        assert!(check("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", vec![], gen_opts.clone()));
+        assert!(!check("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", vec![], gen_opts.clone()));
+        // Historical closed assistant turn followed by a user turn without an open assistant marker.
+        assert!(!check(
+            "<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n",
+            vec![],
+            gen_opts.clone(),
+        ));
+        // Resumed assistant suffix after an embedded tool observation marker (`<|observation|>`).
+        assert!(check_with(
+            &glm,
+            "<|user|>Hi<|assistant|><think>plan</think>call<|observation|>result</think>",
+            vec![],
+            gen_opts.clone(),
+        ));
+        assert!(!check_with(
+            &glm,
+            "<|user|>Hi<|assistant|><think>plan</think>call<|observation|>result",
+            vec![],
+            gen_opts.clone(),
+        ));
+        // Header-framed reasoning contracts (`RecipientHeaders`, `ContentHeaders`) close frames
+        // with message terminators rather than generation-prompt reasoning tags.
+        let mut recipient_headers = qwen.clone();
+        recipient_headers.assistant_marker = "<|start|>assistant".into();
+        recipient_headers.message_end_markers = vec!["<|eom|>".into(), "<|eot|>".into()];
+        recipient_headers.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::Atem,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let reasoning = recipient_headers.reasoning.as_mut().unwrap();
+        reasoning.kind = crate::model::contract::ReasoningParserKind::RecipientHeaders;
+        reasoning.open = "<|start|>assistant to=self<|message|>".into();
+        reasoning.close = "<|eom|>".into();
+        assert!(!check_with(
+            &recipient_headers,
+            "<|start|>user<|message|>Hi<|eot|><|start|>assistant",
+            vec![],
+            gen_opts,
+        ));
+        // Request-spelled `</think>` inside a continued assistant message does not preserve the anchor.
+        let cont_text = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nquote </think> here";
+        let at = cont_text.rfind("</think>").unwrap();
+        assert!(!check(cont_text, vec![at..at + "</think>".len()], json!({"continue_final_message": true})));
     }
 }

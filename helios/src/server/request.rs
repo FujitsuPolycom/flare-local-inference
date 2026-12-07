@@ -424,9 +424,17 @@ pub(super) fn prepare_validated_inference(
                 .cloned()
         })
         .flatten();
-    let preserve_message_anchor = output
-        .as_ref()
-        .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let preserve_message_anchor = match &output {
+        Some(output) => crate::model::preserves_message_anchor(
+            config,
+            frontend,
+            &rendered,
+            &normalized,
+            &options,
+            output,
+        )?,
+        None => false,
+    };
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,

@@ -1447,13 +1447,14 @@ The scheduler chooses the last eligible complete-message boundary as the request
 candidate conversation anchor, or the prompt end if no message boundary is
 eligible. When snapshot storage has zero capacity, the scheduler emits no
 checkpoint cuts. When `scheduler_checkpoint_extra_work_fraction > 0` and the
-generation prompt opens a reasoning block
-(`output.content.start == OutputStart::Reasoning`), an interior message
-boundary before the prompt end is retained as the conversation anchor without
-charging its split so stripped reasoning tags do not invalidate multi-turn
-prefix reuse. Otherwise an interior message boundary is retained only when
-splitting prefill there adds predicted prefill work within the request's
-extra-work allowance (`scheduler_checkpoint_extra_work_fraction` times
+open assistant suffix opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`) or embeds a template- or
+encoder-written closed reasoning delimiter, an interior message boundary before
+the prompt end
+is retained as the conversation anchor without charging its split so stripped
+reasoning blocks do not invalidate multi-turn prefix reuse. Otherwise an
+interior message boundary is retained only when splitting prefill there adds
+predicted prefill work within the request's extra-work allowance (`scheduler_checkpoint_extra_work_fraction` times
 estimated uncached prefill work, reducing to exact zero split cost when the
 fraction is zero), with the zero-split prompt end serving as the anchor when it
 does not; when such a budgeted interior anchor is retained, its predicted split
