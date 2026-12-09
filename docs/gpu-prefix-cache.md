@@ -167,10 +167,13 @@ Optional capture cannot displace an equal or higher `RetentionRank`. Optional
 protected victim destruction by marginal token gain beyond the already-resident
 parent (or full consumed length without one): role-preserving single-child
 interior compactions (`child.role >= ancestor.role`, or any `Endpoint` interior
-compaction) and older non-root `Endpoint` leaves cost zero protected budget,
-while evicting higher-role (`Anchor`, `Message`) or root leaves—or compacting a
-higher-role ancestor into a strictly lower-role child—charges the age-discounted
-span `leaf_tokens / (1 + age)`, where `age = rank.use_epoch - victim.accessed`.
+compaction, excluding interior message anchors preserved before an open
+reasoning block) and older non-root `Endpoint` leaves cost zero protected
+budget, while evicting higher-role (`Anchor`, `Message`) or root leaves—or
+compacting a higher-role ancestor into a strictly lower-role child or
+compacting a preserved open-reasoning boundary anchor—charges the
+age-discounted span `leaf_tokens / (1 + age)`, where `age = rank.use_epoch -
+victim.accessed`.
 Early finish and preemption under page pressure use mandatory reclamation, which
 can reclaim any eligible rank and revoke unused anchor guards. Host, disk, and
 remote-store retention maintain independent eviction policies; local copy-out

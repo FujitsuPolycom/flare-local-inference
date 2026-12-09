@@ -1068,6 +1068,7 @@ impl RequestScheduler {
             return Ok(());
         }
         let prompt_tokens = request.prompt_tokens;
+        let preserve_boundary = request.preserve_message_anchor && anchor < prompt_tokens;
         let latch = (self.budget_interior_anchor(request)
             && raw_anchor < prompt_tokens
             && request.prefix_tokens != raw_anchor as u64
@@ -1083,6 +1084,9 @@ impl RequestScheduler {
         if let Some(id) = key.and_then(|key| self.cache.ready_by_prefix(&key)) {
             let promoted = self.cache.checkpoint(id)?.retention_rank().role < RetentionRole::Anchor;
             self.cache.promote(id, RetentionRole::Anchor, epoch)?;
+            if preserve_boundary {
+                self.cache.preserve_boundary(id)?;
+            }
             if promoted {
                 self.reoffer_publication(id);
             }
@@ -5660,5 +5664,477 @@ mod tests {
             "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"
         );
         assert_eq!(scheduler.free_snapshots.len(), free_before);
+    }
+
+    fn anchor_chain_fixture(
+        seed: u32,
+        preserve_root: bool,
+    ) -> (RequestScheduler, CheckpointId, CheckpointId) {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 2);
+        scheduler.enable_evictions();
+        linear_costs(&mut scheduler);
+
+        let root_anchor =
+            publish_test_checkpoint(&mut scheduler, None, seed, 512, RetentionRole::Anchor);
+        if preserve_root {
+            scheduler.cache.preserve_boundary(root_anchor).unwrap();
+        }
+        let child_anchor = publish_test_checkpoint(
+            &mut scheduler,
+            Some(root_anchor),
+            seed,
+            640,
+            RetentionRole::Anchor,
+        );
+        assert_eq!(scheduler.free_snapshot_count(), 0);
+        (scheduler, root_anchor, child_anchor)
+    }
+
+    fn drive_request_to_finish(
+        scheduler: &mut RequestScheduler,
+        handle: RequestHandle,
+        fence: &mut u64,
+    ) -> (Option<CheckpointId>, usize) {
+        let mut snapshot_steps = 0usize;
+        for _ in 0..256 {
+            if scheduler.request(handle).unwrap().phase == RequestPhase::Finishing {
+                break;
+            }
+            let step = scheduler.plan().expect("scheduler must produce a step");
+            snapshot_steps += usize::from(step.kind == GraphKind::Snapshot);
+            let f = Fence(*fence);
+            *fence += 1;
+            scheduler.commit(&step, f).unwrap();
+            complete_test_step(scheduler, &step, f, 0);
+        }
+        assert_eq!(scheduler.request(handle).unwrap().phase, RequestPhase::Finishing);
+        (scheduler.finish(handle).unwrap(), snapshot_steps)
+    }
+
+    #[test]
+    fn open_reasoning_tool_loop_preserves_user_anchor_across_compaction_and_multi_turn_reuse() {
+        let open_think: Vec<u32> = (9000..9016).collect();
+        let key_for = |tokens: &[u32]| {
+            let mut hist = PrefixHistory::new([9; 32]);
+            hist.append(tokens, &[]).unwrap();
+            hist.key_at(tokens.len() as u64).unwrap()
+        };
+        let extend_tool = |sched: &mut RequestScheduler,
+                           prev_term: CheckpointId,
+                           prev_prompt: &[u32],
+                           tool_tokens: usize,
+                           max_new_tokens: u32,
+                           tool_base: u32,
+                           boundaries: &mut Vec<usize>,
+                           preserve: bool,
+                           fence: &mut u64|
+         -> (Vec<u32>, CheckpointId, CheckpointId) {
+            let prev_len = sched.cache.checkpoint(prev_term).unwrap().prefix().consumed_tokens as usize;
+            let mut prompt = prev_prompt.to_vec();
+            prompt.extend(std::iter::repeat_n(42u32, prev_len - prev_prompt.len()));
+            prompt.extend((0..tool_tokens as u32).map(|i| tool_base + i));
+            let anchor_len = prompt.len();
+            prompt.extend_from_slice(&open_think);
+            boundaries.push(anchor_len);
+
+            let mut spec = super::super::tests::spec(prompt.len(), max_new_tokens);
+            spec.prompt = prompt.clone();
+            spec.message_boundaries = boundaries.clone();
+            spec.preserve_message_anchor = preserve;
+            let handle = sched.admit(spec).unwrap();
+            assert_eq!(sched.request(handle).unwrap().admission_reused_tokens, prev_len as u64);
+            let (term, _) = drive_request_to_finish(sched, handle, fence);
+            let term = term.expect("tool step must publish terminal checkpoint");
+            let anchor_id = sched
+                .cache
+                .ready_by_prefix(&key_for(&prompt[..anchor_len]))
+                .expect("tool step must publish tool-loop anchor");
+            (prompt, anchor_id, term)
+        };
+
+        // 1. Real organic `publish_boundary` pressure probe (`snapshots = 3`, zero manual
+        //    `cache.preserve_boundary()`): Turn 1 + Tool 1.1 fills all 3 snapshots
+        //    (`A_1 -> A_1_tool -> prompt_end/term_b1`, 0 free), Tool 1.2 drives prompt-end and
+        //    terminal Endpoint captures under 0 free snapshots, and `<think>`-stripped Turn 2 on
+        //    that same scheduler asserts `admission_reused_tokens == 512` (vs `0` when
+        //    `preserve_message_anchor = false`).
+        for preserve in [false, true] {
+            let mut sched = super::super::tests::scheduler(2, 256, 3);
+            sched.enable_evictions();
+            linear_costs(&mut sched);
+            let mut fence = 1u64;
+            let stripped: Vec<u32> = (1..=512).collect();
+            let mut user_prompt = stripped.clone();
+            user_prompt.extend_from_slice(&open_think);
+            let mut user_spec = super::super::tests::spec(user_prompt.len(), 1);
+            user_spec.prompt = user_prompt.clone();
+            user_spec.message_boundaries = vec![512];
+            user_spec.preserve_message_anchor = preserve;
+            let user_h = sched.admit(user_spec).unwrap();
+            let (term_a, _) = drive_request_to_finish(&mut sched, user_h, &mut fence);
+            let term_a = term_a.expect("turn 1 must publish terminal checkpoint");
+            let user_anchor = sched
+                .cache
+                .ready_by_prefix(&key_for(&stripped))
+                .expect("turn 1 must publish interior pre-<think> anchor");
+            assert_eq!(sched.cache.checkpoint(user_anchor).unwrap().preserves_boundary(), preserve);
+
+            let mut boundaries = vec![512];
+            let (p1, tool1_anchor, term_b1) = extend_tool(
+                &mut sched, term_a, &user_prompt, 256, 1, 20_000, &mut boundaries, preserve, &mut fence,
+            );
+            assert_eq!(sched.free_snapshot_count(), 0);
+            assert_eq!(sched.cache.single_child(user_anchor), Some(tool1_anchor));
+
+            // Follow-up hits term_b1 (32 uncached prompt + 16 decode = 48 < age-discounted anchor
+            // costs) under 0 free snapshots, exercising both prompt-end and terminal Endpoint captures.
+            let term_b1_len = sched.cache.checkpoint(term_b1).unwrap().prefix().consumed_tokens as usize;
+            let mut follow_prompt = p1.clone();
+            follow_prompt.extend(std::iter::repeat_n(42u32, term_b1_len - p1.len()));
+            follow_prompt.extend(22_000..22_032);
+            let mut follow_spec = super::super::tests::spec(follow_prompt.len(), 16);
+            follow_spec.prompt = follow_prompt;
+            follow_spec.message_boundaries = boundaries;
+            follow_spec.preserve_message_anchor = preserve;
+            let skips_before = sched.stats().checkpoint_skip_storage;
+            let follow_h = sched.admit(follow_spec).unwrap();
+            assert_eq!(sched.request(follow_h).unwrap().prefix, Some(term_b1));
+            let (follow_term, follow_snaps) = drive_request_to_finish(&mut sched, follow_h, &mut fence);
+            if preserve {
+                assert_eq!(follow_snaps, 0);
+                assert_eq!(follow_term, Some(term_b1));
+                assert_eq!(sched.stats().checkpoint_skip_storage, skips_before + 1);
+                assert!(sched.cache.checkpoint(user_anchor).is_ok());
+            } else {
+                assert!(follow_snaps >= 1);
+                assert_ne!(follow_term, Some(term_b1));
+                assert!(sched.cache.checkpoint(user_anchor).is_err());
+            }
+
+            // `<think>`-stripped Turn 2 on this exact same scheduler hits A_1 (512) iff preserved.
+            let mut turn2_prompt = stripped;
+            turn2_prompt.extend(30_000..30_256);
+            turn2_prompt.extend_from_slice(&open_think);
+            let mut turn2_spec = super::super::tests::spec(turn2_prompt.len(), 16);
+            turn2_spec.prompt = turn2_prompt;
+            turn2_spec.message_boundaries = vec![768];
+            turn2_spec.preserve_message_anchor = preserve;
+            let turn2_h = sched.admit(turn2_spec).unwrap();
+            assert_eq!(
+                sched.request(turn2_h).unwrap().admission_reused_tokens,
+                if preserve { 512 } else { 0 },
+                "turn 2 reuse after zero-free-snapshot compaction probe (preserve={preserve})"
+            );
+        }
+
+        // 2. Multi-turn Turns 1..=4 reuse across short (< page_tokens=64), medium, and long
+        //    uncached turn deltas on a real open-reasoning scheduler.
+        let mut scheduler = super::super::tests::scheduler(2, 256, 4);
+        scheduler.enable_evictions();
+        linear_costs(&mut scheduler);
+        let mut fence = 1u64;
+        let mut stripped_history: Vec<u32> = (1..=512).collect();
+        let mut prev_anchor_tokens = 0u64;
+        for (idx, delta) in [32usize, 256, 512, 128].into_iter().enumerate() {
+            let turn = (idx + 1) as u32;
+            let user_anchor_len = stripped_history.len();
+            let mut user_prompt = stripped_history.clone();
+            user_prompt.extend_from_slice(&open_think);
+            let mut user_spec = super::super::tests::spec(user_prompt.len(), 16);
+            user_spec.prompt = user_prompt.clone();
+            user_spec.message_boundaries = vec![user_anchor_len];
+            user_spec.preserve_message_anchor = true;
+
+            let user_handle = scheduler.admit(user_spec).unwrap();
+            assert_eq!(
+                scheduler.request(user_handle).unwrap().admission_reused_tokens,
+                prev_anchor_tokens,
+                "turn {turn} must reuse prior turn's pre-<think> user anchor without misses"
+            );
+            let (terminal_a, _) = drive_request_to_finish(&mut scheduler, user_handle, &mut fence);
+            let terminal_a = terminal_a.expect("user turn must publish terminal checkpoint");
+            let user_anchor_id = scheduler
+                .cache
+                .ready_by_prefix(&key_for(&stripped_history))
+                .expect("user turn must publish interior pre-<think> anchor");
+            assert!(scheduler.cache.checkpoint(user_anchor_id).unwrap().preserves_boundary());
+
+            let mut boundaries = vec![user_anchor_len];
+            let (_, tool_anchor_id, terminal_b) = extend_tool(
+                &mut scheduler,
+                terminal_a,
+                &user_prompt,
+                64,
+                24,
+                20_000 + turn * 1000,
+                &mut boundaries,
+                true,
+                &mut fence,
+            );
+            assert_eq!(scheduler.cache.single_child(user_anchor_id), Some(tool_anchor_id));
+            assert!(scheduler.cache.checkpoint(terminal_b).is_ok());
+            assert!(scheduler.cache.checkpoint(user_anchor_id).is_ok());
+
+            prev_anchor_tokens = user_anchor_len as u64;
+            let next_base = 30_000 + turn * 1000;
+            stripped_history.extend((0..delta as u32).map(|i| next_base + i));
+        }
+    }
+    #[test]
+    fn non_reasoning_anchor_chain_still_compacts_at_cost_zero() {
+        let (mut scheduler, root_anchor, child_anchor) = anchor_chain_fixture(101, false);
+        assert!(!scheduler.cache.checkpoint(root_anchor).unwrap().preserves_boundary());
+
+        let mut spec = super::super::tests::spec(640, 64);
+        spec.prompt[..512].fill(101);
+        spec.prompt[512..].fill(102);
+        spec.message_boundaries = vec![512, 640];
+        let handle = scheduler.admit(spec).unwrap();
+        assert_eq!(scheduler.request(handle).unwrap().prefix, Some(child_anchor));
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 640 + 32;
+            req.checkpoints.initial_prefill_ns = Some(500_000);
+        }
+
+        let row = scheduler
+            .allocate_terminal_capture(handle)
+            .unwrap()
+            .expect("normal non-reasoning Anchor -> Anchor must still compact at cost 0");
+        assert_eq!(scheduler.stats().checkpoint_skip_storage, 0);
+        assert!(scheduler.cache.checkpoint(root_anchor).is_err());
+        assert!(scheduler.cache.checkpoint(child_anchor).is_ok());
+        scheduler.release_snapshot(row);
+        scheduler.cancel(handle).unwrap();
+    }
+
+    #[test]
+    fn preserved_boundary_propagates_across_promotion_inbound_restore_and_preemption() {
+        let rank_after = |sched: &RequestScheduler, id: CheckpointId| RetentionRank {
+            use_epoch: sched.cache.checkpoint(id).unwrap().retention_rank().use_epoch + 1,
+            role: RetentionRole::Endpoint,
+            consumed_tokens: 704,
+        };
+        let assert_compaction =
+            |sched: &mut RequestScheduler, parent: CheckpointId, seed: u32, preserved: bool| {
+                let rank = rank_after(sched, parent);
+                let child =
+                    publish_test_checkpoint(sched, Some(parent), seed, 640, RetentionRole::Anchor);
+                sched.cache.pin(child).unwrap();
+                let (budget, expected) = if preserved { (64, None) } else { (0, Some((parent, 0))) };
+                assert_eq!(
+                    sched
+                        .cache
+                        .eviction_candidate_within_budget(Some(rank), true, Some(budget)),
+                    expected
+                );
+                sched.cache.unpin(child).unwrap();
+            };
+        let admit_inbound = |sched: &mut RequestScheduler,
+                             prompt_len: usize,
+                             seed: u32,
+                             tail: u32,
+                             boundaries: Vec<usize>,
+                             preserve: bool|
+         -> (RequestHandle, PrefixKey) {
+            let mut spec = super::super::tests::spec(prompt_len, 16);
+            spec.prompt[..512].fill(seed);
+            spec.prompt[512..].fill(tail);
+            spec.message_boundaries = boundaries;
+            spec.preserve_message_anchor = preserve;
+            let plan = sched.plan_admission(&spec).unwrap();
+            let key = plan.history.key_at(512).unwrap();
+            let admitted = sched
+                .admit_planned(
+                    spec,
+                    plan,
+                    Some(InboundRequest {
+                        key,
+                        consumed_tokens: 512,
+                        pages: 8,
+                    }),
+                )
+                .unwrap();
+            (admitted.handle, key)
+        };
+
+        // 1a & 1b. `plan() -> commit()` promotion of Message (`promoted == true`) and
+        //          already-Anchor (`promoted == false`) checkpoints propagates `preserve_boundary`.
+        for (initial_role, seed) in [(RetentionRole::Message, 77u32), (RetentionRole::Anchor, 79u32)] {
+            let mut sched = super::super::tests::scheduler(2, 128, 6);
+            sched.enable_evictions();
+            linear_costs(&mut sched);
+            let mut fence = 1u64;
+            let existing = publish_test_checkpoint(&mut sched, None, seed, 512, initial_role);
+            assert!(!sched.cache.checkpoint(existing).unwrap().preserves_boundary());
+
+            let mut spec = super::super::tests::spec(528, 8);
+            spec.prompt[..512].fill(seed);
+            spec.prompt[512..].fill(seed + 1);
+            spec.message_boundaries = vec![512];
+            spec.preserve_message_anchor = true;
+            let handle = sched.admit(spec).unwrap();
+            let (term, _) = drive_request_to_finish(&mut sched, handle, &mut fence);
+            if let Some(term) = term {
+                sched.cache.evict_checkpoint(term).unwrap();
+            }
+            let rank = rank_after(&sched, existing);
+            while let Some((ep, 0)) =
+                sched.cache.eviction_candidate_within_budget(Some(rank), true, Some(0))
+            {
+                assert_ne!(ep, existing);
+                sched.cache.evict_checkpoint(ep).unwrap();
+            }
+            assert_eq!(sched.cache.checkpoint(existing).unwrap().retention_rank().role, RetentionRole::Anchor);
+            assert!(sched.cache.checkpoint(existing).unwrap().preserves_boundary());
+            assert_compaction(&mut sched, existing, seed, true);
+        }
+
+        // 2a. Multi-waiter inbound OR-merge (`false | true -> true`) + compaction survival.
+        let mut inb_sched = super::super::tests::scheduler(4, 128, 6);
+        inb_sched.enable_evictions();
+        linear_costs(&mut inb_sched);
+        let (a1, inbound_key) = admit_inbound(&mut inb_sched, 528, 88, 89, vec![512], false);
+        let (a2, _) = admit_inbound(&mut inb_sched, 528, 88, 90, vec![512], true);
+        assert!(inb_sched.finish_inbound(inbound_key, true).unwrap().is_empty());
+        let restored_id = inb_sched.cache.ready_by_prefix(&inbound_key).unwrap();
+        assert!(inb_sched.cache.checkpoint(restored_id).unwrap().preserves_boundary());
+        inb_sched.cancel(a1).unwrap();
+        inb_sched.cancel(a2).unwrap();
+        assert_compaction(&mut inb_sched, restored_id, 88, true);
+
+        // 2b. Multi-waiter non-conflation: Endpoint(preserve=true) + Anchor(preserve=false).
+        let mut nc_sched = super::super::tests::scheduler(4, 128, 6);
+        nc_sched.enable_evictions();
+        linear_costs(&mut nc_sched);
+        let (nc1, nc_key) = admit_inbound(&mut nc_sched, 528, 91, 92, vec![], true);
+        let (nc2, _) = admit_inbound(&mut nc_sched, 528, 91, 93, vec![512], false);
+        assert!(nc_sched.finish_inbound(nc_key, true).unwrap().is_empty());
+        let nc_id = nc_sched.cache.ready_by_prefix(&nc_key).unwrap();
+        assert_eq!(nc_sched.cache.checkpoint(nc_id).unwrap().retention_rank().role, RetentionRole::Anchor);
+        assert!(!nc_sched.cache.checkpoint(nc_id).unwrap().preserves_boundary());
+        nc_sched.cancel(nc1).unwrap();
+        nc_sched.cancel(nc2).unwrap();
+
+        // 2c. `finish_inbound` `PublishResult::Existing` branch marks `preserve_boundary`.
+        let mut ex_sched = super::super::tests::scheduler(2, 128, 6);
+        ex_sched.enable_evictions();
+        linear_costs(&mut ex_sched);
+        let (ex_h, ex_key) = admit_inbound(&mut ex_sched, 528, 94, 95, vec![512], true);
+        let pre_existing = publish_test_checkpoint(&mut ex_sched, None, 94, 512, RetentionRole::Anchor);
+        assert!(!ex_sched.cache.checkpoint(pre_existing).unwrap().preserves_boundary());
+        assert!(ex_sched.finish_inbound(ex_key, true).unwrap().is_empty());
+        assert!(ex_sched.cache.checkpoint(pre_existing).unwrap().preserves_boundary());
+        ex_sched.cancel(ex_h).unwrap();
+        assert_compaction(&mut ex_sched, pre_existing, 94, true);
+
+        // 3. `preempt_newest()` short terminal capture refuses cost-0 compaction while mandatory
+        //    eviction still reclaims `user_anchor` cleanly.
+        let (mut preempt_sched, user_anchor, tool_anchor) = anchor_chain_fixture(55, true);
+        let mut grow_spec = super::super::tests::spec(640, 256);
+        grow_spec.prompt[..512].fill(55);
+        grow_spec.prompt[512..].fill(56);
+        grow_spec.message_boundaries = vec![512, 640];
+        grow_spec.growable_output = true;
+        grow_spec.preserve_message_anchor = true;
+        let h = preempt_sched.admit(grow_spec).unwrap();
+        assert_eq!(preempt_sched.request(h).unwrap().prefix, Some(tool_anchor));
+        {
+            let req = preempt_sched.request_mut(h).unwrap();
+            req.phase = RequestPhase::Decode;
+            req.consumed_tokens = 640 + 32;
+            req.scheduled_consumed = 640 + 32;
+        }
+        preempt_sched.preempt_newest().unwrap();
+        assert_eq!(preempt_sched.stats().preemptions, 1);
+        assert!(preempt_sched.request(h).unwrap().terminal_snapshot.is_none());
+        assert_eq!(preempt_sched.stats().checkpoint_skip_storage, 1);
+        assert!(preempt_sched.cache.checkpoint(user_anchor).is_ok());
+        preempt_sched.cancel(h).unwrap();
+        let report = preempt_sched.evict(EvictionTarget { pages: 0, snapshots: 1 });
+        assert_eq!(report.retired.len(), 1);
+        assert_eq!(report.retired[0].checkpoint, user_anchor);
+        assert_eq!(report.retired[0].heir, Some(tool_anchor));
+
+        // 4a & 4b. Negative guards: prompt-end Anchor (`consumed_tokens == prompt_tokens`) via
+        //          `publish_boundary` (`pre_publish = false`) and `promote_request_anchor`
+        //          (`pre_publish = true`) must keep `!preserves_boundary()` and compact at cost 0.
+        for (seed, pre_publish_msg) in [(96u32, false), (97u32, true)] {
+            let mut sched = super::super::tests::scheduler(2, 128, 6);
+            sched.enable_evictions();
+            linear_costs(&mut sched);
+            let mut fence = 1u64;
+            let pre_id = pre_publish_msg
+                .then(|| publish_test_checkpoint(&mut sched, None, seed, 512, RetentionRole::Message));
+            let mut spec = super::super::tests::spec(512, 8);
+            spec.prompt.fill(seed);
+            spec.message_boundaries = vec![512];
+            spec.preserve_message_anchor = true;
+            let plan = sched.plan_admission(&spec).unwrap();
+            let key = plan.history.key_at(512).unwrap();
+            let h = sched.admit_planned(spec, plan, None).unwrap().handle;
+            let (term, _) = drive_request_to_finish(&mut sched, h, &mut fence);
+            let id = pre_id.unwrap_or_else(|| sched.cache.ready_by_prefix(&key).unwrap());
+            if let Some(term) = term.filter(|&t| t != id) {
+                sched.cache.evict_checkpoint(term).unwrap();
+            }
+            assert_eq!(sched.cache.checkpoint(id).unwrap().retention_rank().role, RetentionRole::Anchor);
+            assert!(!sched.cache.checkpoint(id).unwrap().preserves_boundary());
+            assert_compaction(&mut sched, id, seed, false);
+        }
+
+        // 4c. Negative guard: prompt-end Anchor (`consumed_tokens == prompt_tokens`) via
+        //     `finish_inbound` must keep `!preserves_boundary()` and compact at cost 0.
+        let mut pe_inb_sched = super::super::tests::scheduler(2, 128, 6);
+        pe_inb_sched.enable_evictions();
+        linear_costs(&mut pe_inb_sched);
+        let (pe_inb_h, pe_inb_key) = admit_inbound(&mut pe_inb_sched, 512, 98, 98, vec![512], true);
+        assert!(pe_inb_sched.finish_inbound(pe_inb_key, true).unwrap().is_empty());
+        let pe_inb_id = pe_inb_sched.cache.ready_by_prefix(&pe_inb_key).unwrap();
+        assert_eq!(pe_inb_sched.cache.checkpoint(pe_inb_id).unwrap().retention_rank().role, RetentionRole::Anchor);
+        assert!(!pe_inb_sched.cache.checkpoint(pe_inb_id).unwrap().preserves_boundary());
+        pe_inb_sched.cancel(pe_inb_h).unwrap();
+        assert_compaction(&mut pe_inb_sched, pe_inb_id, 98, false);
+
+        // 4d. Negative guard: earlier interior `RetentionRole::Message` boundary (`256` in
+        //     `message_boundaries = [256, 512]`, `prompt.len() = 528`) via `publish_boundary`
+        //     must keep `!preserves_boundary()` and compact at cost 0 into its child Anchor `512`.
+        let mut msg_sched = super::super::tests::scheduler(2, 128, 6);
+        msg_sched.enable_evictions();
+        linear_costs(&mut msg_sched);
+        let mut msg_fence = 1u64;
+        let mut msg_spec = super::super::tests::spec(528, 8);
+        msg_spec.prompt[..512].fill(99);
+        msg_spec.prompt[512..].fill(100);
+        msg_spec.message_boundaries = vec![256, 512];
+        msg_spec.preserve_message_anchor = true;
+        let msg_plan = msg_sched.plan_admission(&msg_spec).unwrap();
+        let msg_key_256 = msg_plan.history.key_at(256).unwrap();
+        let anc_key_512 = msg_plan.history.key_at(512).unwrap();
+        let msg_h = msg_sched.admit_planned(msg_spec, msg_plan, None).unwrap().handle;
+        let (msg_term, _) = drive_request_to_finish(&mut msg_sched, msg_h, &mut msg_fence);
+        if let Some(term) = msg_term {
+            msg_sched.cache.evict_checkpoint(term).unwrap();
+        }
+        let msg_id_256 = msg_sched.cache.ready_by_prefix(&msg_key_256).unwrap();
+        let anc_id_512 = msg_sched.cache.ready_by_prefix(&anc_key_512).unwrap();
+        assert_eq!(msg_sched.cache.checkpoint(msg_id_256).unwrap().retention_rank().role, RetentionRole::Message);
+        assert!(!msg_sched.cache.checkpoint(msg_id_256).unwrap().preserves_boundary());
+        assert!(msg_sched.cache.checkpoint(anc_id_512).unwrap().preserves_boundary());
+        let msg_rank = rank_after(&msg_sched, msg_id_256);
+        while let Some((ep, 0)) =
+            msg_sched.cache.eviction_candidate_within_budget(Some(msg_rank), true, Some(0))
+        {
+            if ep == msg_id_256 {
+                break;
+            }
+            msg_sched.cache.evict_checkpoint(ep).unwrap();
+        }
+        msg_sched.cache.pin(anc_id_512).unwrap();
+        assert_eq!(
+            msg_sched.cache.eviction_candidate_within_budget(Some(msg_rank), true, Some(0)),
+            Some((msg_id_256, 0))
+        );
+        msg_sched.cache.unpin(anc_id_512).unwrap();
     }
 }

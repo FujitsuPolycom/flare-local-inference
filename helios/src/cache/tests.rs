@@ -1567,6 +1567,169 @@ fn sticky_demotion_does_not_reprotect_after_fresh_publications() {
 }
 
 #[test]
+fn preserved_boundary_anchor_blocks_cost_zero_compaction_while_normal_anchor_compacts() {
+    let rank = RetentionRank {
+        use_epoch: 3,
+        role: RetentionRole::Endpoint,
+        consumed_tokens: 704,
+    };
+
+    let anchor_chain = |seed: u32, preserve: bool| {
+        let mut c = cache();
+        let hist = history(10, seed);
+        let root = c
+            .publish_with_retention(
+                &hist,
+                &proposal(None, 512, &[0, 1, 2, 3, 4, 5, 6, 7], 0, 0),
+                RetentionRole::Anchor,
+                1,
+            )
+            .unwrap()
+            .id();
+        if preserve {
+            c.preserve_boundary(root).unwrap();
+        }
+        let child = c
+            .publish_with_retention(
+                &hist,
+                &proposal(Some(root), 640, &[8, 9], 1, 0),
+                RetentionRole::Anchor,
+                2,
+            )
+            .unwrap()
+            .id();
+        c.pin(child).unwrap();
+        (c, root, child)
+    };
+
+    let page_pressure_pick = |c: &mut PrefixCheckpointCache| {
+        let leaf = c
+            .publish_with_retention(
+                &history(1, 5000),
+                &proposal(None, 64, &[10], 2, 0),
+                RetentionRole::Endpoint,
+                1,
+            )
+            .unwrap()
+            .id();
+        let chosen = c
+            .eviction_candidate_with_priority(None, false, None, |node, role_preserving| {
+                (node.is_protected(), node.retention_rank().use_epoch, !role_preserving)
+            })
+            .unwrap()
+            .0;
+        (leaf, chosen)
+    };
+
+    // Normal non-reasoning Anchor -> Anchor chain still qualifies for cost-0 compaction.
+    let (mut normal, normal_root, _normal_child) = anchor_chain(0, false);
+    assert!(!normal.checkpoint(normal_root).unwrap().preserves_boundary());
+    assert_eq!(
+        normal.eviction_candidate_within_budget(Some(rank), true, Some(64)),
+        Some((normal_root, 0)),
+        "normal non-reasoning Anchor -> Anchor must remain cost-0 role-preserving"
+    );
+
+    // Preserved open-reasoning boundary Anchor -> Anchor must charge age-discounted tokens
+    // instead of cost 0, remain evictable when aged or under mandatory pressure, and stay
+    // probationary under two-tier reuse-protection ordering.
+    let (mut preserved, pres_root, _pres_child) = anchor_chain(100, true);
+    assert!(preserved.checkpoint(pres_root).unwrap().preserves_boundary());
+    assert!(!preserved.checkpoint(pres_root).unwrap().is_protected());
+
+    // At epoch 3 (age = 2), age-discounted cost is 512 / (1 + 2) = 170 > 64 -> refused.
+    assert_eq!(
+        preserved.eviction_candidate_within_budget(Some(rank), true, Some(64)),
+        None,
+        "preserved boundary Anchor -> Anchor must not compact at cost 0 under tight budget"
+    );
+    assert_eq!(
+        preserved.eviction_candidate_within_budget(Some(rank), true, Some(170)),
+        Some((pres_root, 170)),
+        "preserved boundary Anchor must compact once budget covers its age-discounted span"
+    );
+    // Aging to epoch 10 lowers cost to 512 / (1 + 9) = 51 <= 64 -> compacts without leaking.
+    let aged_rank = RetentionRank {
+        use_epoch: 10,
+        ..rank
+    };
+    assert_eq!(
+        preserved.eviction_candidate_within_budget(Some(aged_rank), true, Some(64)),
+        Some((pres_root, 51))
+    );
+    // Mandatory eviction (unbudgeted) still compacts cleanly.
+    assert_eq!(preserved.eviction_candidate(None, false), Some(pres_root));
+
+    // Page-pressure priority must NOT prefer compacting a preserved boundary Anchor ahead of
+    // a same-epoch, same-tier Endpoint leaf, whereas normal non-reasoning Anchor -> Anchor does.
+    let (same_epoch_leaf, chosen_pres) = page_pressure_pick(&mut preserved);
+    assert_eq!(
+        chosen_pres, same_epoch_leaf,
+        "preserved boundary Anchor must not out-prioritize a same-epoch Endpoint leaf for compaction"
+    );
+    let (_normal_leaf, chosen_normal) = page_pressure_pick(&mut normal);
+    assert_eq!(
+        chosen_normal, normal_root,
+        "normal non-reasoning Anchor -> Anchor must still be preferred for compaction within epoch"
+    );
+
+    // Probationary-vs-reused ordering: a reused checkpoint still outranks an un-reused preserved
+    // boundary Anchor under mandatory eviction.
+    let hot = preserved
+        .publish_with_retention(
+            &history(1, 6000),
+            &proposal(None, 64, &[11], 3, 0),
+            RetentionRole::Endpoint,
+            0,
+        )
+        .unwrap()
+        .id();
+    preserved.touch_hit(hot, 0).unwrap();
+    preserved.evict_checkpoint(same_epoch_leaf).unwrap();
+    assert_eq!(
+        preserved.eviction_candidate(None, false),
+        Some(pres_root),
+        "un-reused preserved boundary Anchor must remain probationary behind reused checkpoints"
+    );
+
+    // Dual-turnover demotion: a reused (`touch_hit`) preserved boundary Anchor gains reuse
+    // protection, then permanently demotes once enough pages and checkpoints turn over and
+    // still compacts cleanly once aged.
+    let (mut reused_cache, reused_root, _reused_child) = anchor_chain(200, true);
+    reused_cache.touch_hit(reused_root, 1).unwrap();
+    assert!(reused_cache.checkpoint(reused_root).unwrap().is_protected());
+    assert!(reused_cache.checkpoint(reused_root).unwrap().preserves_boundary());
+    reused_cache.pin(reused_root).unwrap();
+    for step in 0..16u64 {
+        let scan = reused_cache
+            .publish_with_retention(
+                &history(1, 7000 + step as u32),
+                &proposal(None, 64, &[20], 2, 0),
+                RetentionRole::Endpoint,
+                2 + step,
+            )
+            .unwrap()
+            .id();
+        let evicted = reused_cache.evict(EvictionTarget {
+            pages: 1,
+            snapshots: 0,
+        });
+        assert_eq!(evicted.retired[0].checkpoint, scan);
+        reused_cache.advance_completed(Fence(0)).unwrap();
+    }
+    reused_cache.unpin(reused_root).unwrap();
+    assert!(
+        !reused_cache.checkpoint(reused_root).unwrap().is_protected(),
+        "reused preserved boundary Anchor must demote after dual turnover"
+    );
+    assert!(reused_cache.checkpoint(reused_root).unwrap().preserves_boundary());
+    assert_eq!(
+        reused_cache.eviction_candidate_within_budget(Some(aged_rank), true, Some(64)),
+        Some((reused_root, 51)),
+        "demoted preserved boundary Anchor must compact once aged"
+    );
+}
+#[test]
 fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
     let mut cache = cache();
     let stale = cache

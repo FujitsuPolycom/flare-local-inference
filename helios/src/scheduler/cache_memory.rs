@@ -2845,6 +2845,71 @@ mod tests {
     }
 
     #[test]
+    fn page_pressure_protects_preserved_boundary_anchor_ahead_of_same_epoch_endpoint() {
+        use crate::cache::RetentionRole;
+
+        for preserve in [false, true] {
+            let mut s = super::super::tests::scheduler(2, 16, 3);
+            s.share_snapshot_pages(&[8..10, 10..12, 0..0]).unwrap();
+            for snap in 0..3u32 {
+                s.reserve_snapshot_id(SnapshotId(snap));
+                s.free_pages.remove(&PageId(snap));
+            }
+
+            let hist_chain = history_fill(2, 128);
+            let parent_anchor = publish_at(
+                &mut s,
+                &hist_chain,
+                None,
+                64,
+                vec![PageId(0)],
+                SnapshotId(0),
+                RetentionRole::Anchor,
+                2,
+            );
+            if preserve {
+                s.cache.preserve_boundary(parent_anchor).unwrap();
+            }
+            let child_anchor = publish_at(
+                &mut s,
+                &hist_chain,
+                Some(parent_anchor),
+                128,
+                vec![PageId(1)],
+                SnapshotId(2),
+                RetentionRole::Anchor,
+                2,
+            );
+            s.cache.pin(child_anchor).unwrap();
+
+            let hist_leaf = history_fill(3, 64);
+            let same_epoch_leaf = publish_at(
+                &mut s,
+                &hist_leaf,
+                None,
+                64,
+                vec![PageId(2)],
+                SnapshotId(1),
+                RetentionRole::Endpoint,
+                2,
+            );
+
+            let held = std::mem::take(&mut s.free_pages);
+            let report = s.evict_for_pressure(1, 0, true);
+            assert_eq!(report.retired.len(), 1);
+            let expected = if preserve {
+                (same_epoch_leaf, None)
+            } else {
+                (parent_anchor, Some(child_anchor))
+            };
+            assert_eq!((report.retired[0].checkpoint, report.retired[0].heir), expected);
+            assert_eq!(s.cache.checkpoint(parent_anchor).is_ok(), preserve);
+            assert_eq!(s.cache.checkpoint(same_epoch_leaf).is_ok(), !preserve);
+            s.free_pages.extend(held);
+        }
+    }
+
+    #[test]
     fn page_pressure_still_makes_progress_when_only_overlapping_pair_remains() {
         let mut s = super::super::tests::scheduler(2, 16, 2);
         // Both snapshots share exact pages 8..12 so each individually releases 0 backing pages.
