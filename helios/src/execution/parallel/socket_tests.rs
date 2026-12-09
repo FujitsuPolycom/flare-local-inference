@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::execution::{CompletionRecord, GraphKind, TokenVector};
-use crate::offload::{CopyEngineGate, PeerGraphLeases};
+use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedUpload {
@@ -872,7 +872,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
     let offload_entered = Arc::new((Mutex::new(false), Condvar::new()));
     let offload_flag = offload_entered.clone();
     let offload_thread = thread::spawn(move || {
-        let _guard = offload_gate.enter_offload_batch();
+        let _guard = offload_gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
         *offload_flag.0.lock().unwrap() = true;
         offload_flag.1.notify_all();
     });
@@ -954,7 +954,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
     peer_ctrl.wait_submitted(1);
     let og = gate.clone();
     let ot = thread::spawn(move || {
-        let _guard = og.enter_offload_batch();
+        let _guard = og.enter_offload_batch(OffloadPriority::Urgent);
     });
     gate.wait_offload_waiting(1, Duration::from_secs(5));
     for _ in 0..64 {
