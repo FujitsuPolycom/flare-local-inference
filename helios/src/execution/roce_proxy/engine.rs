@@ -76,6 +76,8 @@ struct SharedStatus {
     relay_enabled: AtomicU64,
     hca_writes_completed: [AtomicU64; ROCE_MAX_HCAS],
     hca_bytes_posted: [AtomicU64; ROCE_MAX_HCAS],
+    #[cfg(all(test, target_os = "linux"))]
+    worker_tid: std::sync::atomic::AtomicI32,
 }
 
 impl SharedStatus {
@@ -92,6 +94,8 @@ impl SharedStatus {
             relay_enabled: AtomicU64::new(0),
             hca_writes_completed: std::array::from_fn(|_| AtomicU64::new(0)),
             hca_bytes_posted: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(all(test, target_os = "linux"))]
+            worker_tid: std::sync::atomic::AtomicI32::new(0),
         }
     }
 
@@ -110,6 +114,8 @@ impl SharedStatus {
 }
 
 struct HcaState<B: VerbsBackend> {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    name: String,
     handle: B::HcaHandle,
     mr: B::MrHandle,
     mr_lkey: u32,
@@ -173,6 +179,8 @@ struct ProxyCore<B: VerbsBackend> {
     relay_to: [i8; ROCE_MAX_PEERS],
     hairpin_pacing: bool,
     hairpin_peer: [bool; ROCE_MAX_PEERS],
+    #[cfg(all(test, target_os = "linux"))]
+    sysfs_root: Option<std::path::PathBuf>,
 }
 
 // SAFETY: `ProxyCore` is moved wholesale onto the worker thread when running and moved back on join.
@@ -1673,7 +1681,22 @@ impl<B: VerbsBackend> ProxyCore<B> {
 
     fn run_loop(&mut self) {
         #[cfg(target_os = "linux")]
-        pin_high_capacity_cpus();
+        {
+            let hca_names: Vec<&str> = self.hcas.iter().map(|h| h.name.as_str()).collect();
+            #[cfg(test)]
+            let sysfs = self
+                .sysfs_root
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("/sys"));
+            #[cfg(not(test))]
+            let sysfs = std::path::Path::new("/sys");
+            pin_proxy_cpus_in(sysfs, &hca_names);
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        self.status.worker_tid.store(
+            unsafe { libc::syscall(libc::SYS_gettid) as i32 },
+            Ordering::Release,
+        );
 
         let mut idle = 0u64;
         while self.status.running.load(Ordering::Relaxed) {
@@ -1775,59 +1798,198 @@ impl<B: VerbsBackend> ProxyCore<B> {
 }
 
 #[cfg(target_os = "linux")]
-fn pin_high_capacity_cpus() {
-    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed) }
+pub(super) fn thread_affinity(tid: libc::pid_t) -> Option<Vec<usize>> {
+    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut mask) }
         != 0
     {
-        return;
+        return None;
     }
-    let mut cpus = Vec::new();
-    let mut caps = Vec::new();
-    let mut min_cap = u32::MAX;
-    let mut max_cap = 0u32;
-    for cpu in 0..(libc::CPU_SETSIZE as usize) {
-        if !unsafe { libc::CPU_ISSET(cpu, &allowed) } {
+    Some(
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&c| unsafe { libc::CPU_ISSET(c, &mask) })
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn parse_sysfs_cpu_list(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for token in text.trim().split(',') {
+        let token = token.trim();
+        if token.is_empty() {
             continue;
         }
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(val) = raw.trim().parse::<u32>() else {
-            return;
-        };
-        if val == 0 {
-            return;
-        }
-        min_cap = min_cap.min(val);
-        max_cap = max_cap.max(val);
-        cpus.push(cpu);
-        caps.push(val);
-    }
-    if cpus.len() < 2 || min_cap == max_cap {
-        return;
-    }
-    let mut next: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let mut selected = 0usize;
-    for (&cpu, &cap) in cpus.iter().zip(caps.iter()) {
-        if (cap as u64) * 10 >= (max_cap as u64) * 9 {
-            unsafe { libc::CPU_SET(cpu, &mut next) };
-            selected += 1;
-        }
-    }
-    if selected < 2 {
-        next = unsafe { std::mem::zeroed() };
-        selected = 0;
-        let sum = (min_cap as u64) + (max_cap as u64);
-        for (&cpu, &cap) in cpus.iter().zip(caps.iter()) {
-            if (cap as u64) * 2 > sum {
-                unsafe { libc::CPU_SET(cpu, &mut next) };
-                selected += 1;
+        let (a, b) = token.split_once('-').unwrap_or((token, token));
+        if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+            if start <= end && end < 4096 {
+                out.extend(start..=end);
             }
         }
     }
-    if selected >= 2 && selected < cpus.len() {
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_cpu_list(path: &std::path::Path, filter: &[usize]) -> Option<Vec<usize>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let list = parse_sysfs_cpu_list(&text);
+    let kept: Vec<usize> = filter
+        .iter()
+        .copied()
+        .filter(|c| list.binary_search(c).is_ok())
+        .collect();
+    (!kept.is_empty()).then_some(kept)
+}
+
+#[cfg(target_os = "linux")]
+fn narrow_to_single_l3(
+    sysfs_root: &std::path::Path,
+    anchor_cpu: usize,
+    candidates: &[usize],
+) -> Option<Vec<usize>> {
+    let cache_dir = sysfs_root
+        .join("devices/system/cpu")
+        .join(format!("cpu{anchor_cpu}/cache"));
+    for entry in std::fs::read_dir(&cache_dir).ok()?.flatten() {
+        let dir = entry.path();
+        if std::fs::read_to_string(dir.join("level"))
+            .ok()
+            .is_some_and(|s| s.trim() == "3")
+        {
+            return read_sysfs_cpu_list(&dir.join("shared_cpu_list"), candidates);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_hca_local_cpus(
+    sysfs_root: &std::path::Path,
+    hca_names: &[&str],
+    allowed: &[usize],
+) -> Option<Vec<usize>> {
+    hca_names.iter().find_map(|&name| {
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        let path = sysfs_root
+            .join("class/infiniband")
+            .join(name)
+            .join("device/local_cpulist");
+        read_sysfs_cpu_list(&path, allowed)
+    })
+}
+
+/// Select the HCA-local single-L3 candidate CPU mask for the `SCHED_OTHER` RoCE proxy thread.
+///
+/// Intersects `allowed_cpus` with the first readable HCA's `local_cpulist`. Then:
+/// 1. On asymmetric `cpu_capacity` hosts (such as GB10 big.LITTLE), selects high-capacity cores
+///    (`>= 90%` of `max_cap`, falling back to above-midpoint) and narrows them to the highest-ID
+///    maximum-capacity core's single L3 cluster. When `local_cpulist` is unavailable or disjoint
+///    from `allowed_cpus` (for example in restricted containers), falls back to `allowed_cpus` so
+///    asymmetric big.LITTLE protection still applies.
+/// 2. On symmetric hosts (such as multi-CCD x86_64 or homogeneous Grace), requires a readable
+///    non-empty HCA `local_cpulist` and narrows it to one L3 domain (avoiding blind pinning when
+///    HCA topology is unavailable).
+#[cfg(target_os = "linux")]
+pub(super) fn rank_proxy_cpus(
+    sysfs_root: &std::path::Path,
+    hca_names: &[&str],
+    allowed_cpus: &[usize],
+) -> Vec<usize> {
+    let mut allowed = allowed_cpus.to_vec();
+    allowed.sort_unstable();
+    allowed.dedup();
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let hca_local = read_hca_local_cpus(sysfs_root, hca_names, &allowed);
+    let scope = hca_local.as_deref().unwrap_or(&allowed);
+
+    let caps: Option<Vec<(usize, u32)>> = scope
+        .iter()
+        .map(|&cpu| {
+            let path = sysfs_root
+                .join("devices/system/cpu")
+                .join(format!("cpu{cpu}/cpu_capacity"));
+            let val = std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()?;
+            (val > 0).then_some((cpu, val))
+        })
+        .collect();
+
+    let (anchor, candidates, caps) = match caps.and_then(|v| {
+        let min = v.iter().map(|&(_, c)| c).min()?;
+        let max = v.iter().map(|&(_, c)| c).max()?;
+        (v.len() >= 2 && min < max).then_some((v, min, max))
+    }) {
+        Some((caps, min_cap, max_cap)) => {
+            let mut next: Vec<usize> = caps
+                .iter()
+                .filter_map(|&(cpu, cap)| {
+                    ((cap as u64) * 10 >= (max_cap as u64) * 9).then_some(cpu)
+                })
+                .collect();
+            if next.len() < 2 {
+                let sum = (min_cap as u64) + (max_cap as u64);
+                next = caps
+                    .iter()
+                    .filter_map(|&(cpu, cap)| ((cap as u64) * 2 > sum).then_some(cpu))
+                    .collect();
+            }
+            let anchor = caps
+                .iter()
+                .rev()
+                .find(|&&(_, cap)| cap == max_cap)
+                .unwrap()
+                .0;
+            (anchor, next, Some(caps))
+        }
+        _ => {
+            let Some(local) = hca_local else {
+                return Vec::new();
+            };
+            let anchor = *local.last().unwrap();
+            (anchor, local, None)
+        }
+    };
+
+    let mut narrowed = narrow_to_single_l3(sysfs_root, anchor, &candidates).unwrap_or(candidates);
+    let cap_of = |c: usize| -> u32 {
+        caps.as_ref()
+            .and_then(|v| {
+                v.binary_search_by_key(&c, |&(cpu, _)| cpu)
+                    .ok()
+                    .map(|i| v[i].1)
+            })
+            .unwrap_or(0)
+    };
+    narrowed.sort_unstable_by_key(|&c| {
+        (c == 0, std::cmp::Reverse(cap_of(c)), std::cmp::Reverse(c))
+    });
+    narrowed
+}
+
+#[cfg(target_os = "linux")]
+fn pin_proxy_cpus_in(sysfs_root: &std::path::Path, hca_names: &[&str]) {
+    let Some(allowed) = thread_affinity(0) else {
+        return;
+    };
+    let targets = rank_proxy_cpus(sysfs_root, hca_names, &allowed);
+    if targets.is_empty() || targets.len() >= allowed.len() {
+        return;
+    }
+    let mut next: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let mut count = 0usize;
+    for cpu in targets {
+        if cpu < libc::CPU_SETSIZE as usize {
+            unsafe { libc::CPU_SET(cpu, &mut next) };
+            count += 1;
+        }
+    }
+    if count > 0 {
         unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &next) };
     }
 }
@@ -1975,6 +2137,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
             relay_to: [-1; ROCE_MAX_PEERS],
             hairpin_pacing: false,
             hairpin_peer: [false; ROCE_MAX_PEERS],
+            #[cfg(all(test, target_os = "linux"))]
+            sysfs_root: None,
         });
 
         for h in 0..n_hca {
@@ -1997,6 +2161,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 }
             };
             let mut hca_state = HcaState {
+                name: hca_names[h].to_string(),
                 handle,
                 mr: reg.handle,
                 mr_lkey: reg.lkey,
@@ -2275,6 +2440,19 @@ impl<B: VerbsBackend> RoceProxy<B> {
         })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn set_sysfs_root(&self, root: std::path::PathBuf) -> Result<(), String> {
+        self.with_idle_mut(|c| {
+            c.sysfs_root = Some(root);
+            Ok(())
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn worker_tid(&self) -> i32 {
+        self.status.worker_tid.load(Ordering::Acquire)
+    }
+
     pub fn set_relay(&self, plan: &[i32]) -> Result<(), String> {
         self.with_idle_mut(|c| {
             if c.started || c.n_rail == 0 || c.ring.is_some() || plan.len() != 2 * c.world {
@@ -2357,6 +2535,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
             core.started = true;
         }
         self.status.failed.store(false, Ordering::Release);
+        #[cfg(all(test, target_os = "linux"))]
+        self.status.worker_tid.store(0, Ordering::Release);
         self.status.running.store(true, Ordering::Release);
         // Move `core` through a shared slot so if thread spawn fails we recover it cleanly.
         let slot = Arc::new(Mutex::new(Some(core)));
