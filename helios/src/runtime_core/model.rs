@@ -1248,6 +1248,9 @@ impl NativeModel {
                     .collect::<Result<Vec<_>>>()?,
             };
             model.check_memory_limit(cores, options, &initial, embedding_host_bytes)?;
+            model.parallel(cores, files, |rank, core, path| {
+                rank.preflight_green_partition(path, core, reserve_codec_partition)
+            })?;
             let (
                 mut gpu_bytes,
                 mut host_bytes,

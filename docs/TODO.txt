@@ -293,3 +293,10 @@
     `DEVICE_POOL` physical backing is unmapped and re-created. Close when
     implemented, covered by conformance tests, and qualified on hardware with
     an `Execution.async_transfers` core.
+
+[ ] Qualify cluster placement on a count-split GB10 partition that reports
+    co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
+    occupancy on the compute partition. Load and replay the TP4 core from #807
+    with --lossless-kv-compression gpu. Also qualify structured partition
+    placement on CUDA 13.1 and clustered cooperative replay with an effective
+    preferred cluster dimension (attribute 11).

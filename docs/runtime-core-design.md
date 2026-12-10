@@ -593,21 +593,33 @@ counts unowned virtual slots. Loading separates `Allocate model memory`
 record at a time, drops CUDA graph templates after instantiation/upload, maps
 cubins from file spans, and frees index metadata after startup.
 
-Each graph's declared `min_compute_sms`, `max_cluster_size`, and per-node
-`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bounds are validated against the active
-Green Context partition's SM count when partitioned and against the physical
-device's SM count otherwise (failing before memory allocation if bounds exceed
-physical SMs). Each cooperative kernel node (`CU_LAUNCH_ATTRIBUTE_COOPERATIVE`)
-carries an optional `CooperativeGridPolicy` (`UNSPECIFIED`,
-`CLAMP_LARGEST_AXIS`, or `FIXED`): `FIXED` kernels (such as Inductor
-cooperative reductions via `ignition.runtime_patches.static_triton`, which bake
-`RSPLIT` as a compile-time constant and record occupancy-derived
-`min_compute_sms`) fail loading whenever resident CTA capacity
-(`blocks_per_sm * available_sms`) is smaller than the captured grid or on
-`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`; `CLAMP_LARGEST_AXIS` and
-`UNSPECIFIED` kernels query max active blocks per SM, reduce the single largest
-grid dimension (X, Y, or Z) to fit `blocks_per_sm * available_sms`, and retry
-once (failing load if single-dimension reduction cannot fit).
+Before reserving virtual addresses for a green partition, the loader resolves
+`min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
+with a zero `max_cluster_size` (including legacy cores), it scans recorded
+regular cluster dimensions (attribute 4). SM bounds apply to the compute
+partition, or to the physical device for unpartitioned loads. Structured splits
+must also satisfy the required co-scheduled alignment.
+
+On a count-based compute partition, a regular cluster wider than the reported
+alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)
+and positive active residency (`cuOccupancyMaxActiveClusters`). Cooperative
+clustered nodes require residency for the entire final grid even within the
+alignment. Queries use the loaded function and compute stream; only invalid
+context (201) or invalid handle (400) permits one null-stream retry with the
+compute context still current. Missing or failed required queries reject the
+load. If setting a kernel-node attribute or instantiating a partitioned graph returns
+`CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
+partition geometry. This status does not trigger an occupancy retry.
+
+Cooperative grid capacity in CTAs is `blocks_per_sm * available_sms`. For a
+clustered cooperative node on a count-based compute partition, capacity is the
+lesser of that bound and `active_clusters * regular_cluster_size`. `FIXED`
+preserves the captured grid (for example, a reduction with a compiled-in
+`RSPLIT`) and rejects insufficient capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`.
+`CLAMP_LARGEST_AXIS` and legacy `UNSPECIFIED` reduce only the largest axis. On
+the count-based clustered path, the reduced extent rounds down to a positive
+multiple of the effective preferred cluster dimension on that axis, or the
+regular dimension without a preference. If no such grid fits, loading fails.
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on

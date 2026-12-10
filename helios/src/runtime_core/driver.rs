@@ -116,6 +116,9 @@ pub struct Access {
     pub flags: c_int,
 }
 
+/// `CU_DEV_RESOURCE_TYPE_INVALID`: empty or exhausted device resource returned when a split leaves
+/// no remaining SMs.
+pub const CU_DEV_RESOURCE_TYPE_INVALID: c_int = 0;
 /// `CU_DEV_RESOURCE_TYPE_SM`: streaming-multiprocessor device resource.
 pub const CU_DEV_RESOURCE_TYPE_SM: c_int = 1;
 /// `CU_DEV_SM_RESOURCE_GROUP_BACKFILL`: include remaining SMs beyond co-scheduled multiples
@@ -136,12 +139,44 @@ pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
 /// `CU_MEMHOSTREGISTER_DEVICEMAP`: map registered host memory into the device address space.
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
+/// `CUDA_ERROR_INVALID_VALUE`: one or more parameters or resource split flags were rejected.
+pub const CUDA_ERROR_INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
 pub const CUDA_ERROR_OUT_OF_MEMORY: c_int = 2;
+/// `CUDA_ERROR_INVALID_CONTEXT`: context is invalid or incompatible with the operation.
+pub const CUDA_ERROR_INVALID_CONTEXT: c_int = 201;
+/// `CUDA_ERROR_INVALID_HANDLE`: resource or stream handle is invalid for the operation.
+pub const CUDA_ERROR_INVALID_HANDLE: c_int = 400;
 /// `CUDA_ERROR_NOT_READY`: asynchronous stream or event operation has not completed.
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
 /// `CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE`: primary context flags were already fixed by an active user.
 pub const CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE: c_int = 708;
+/// `CUDA_ERROR_INVALID_CLUSTER_SIZE`: kernel cluster dimensions exceed context or device limits.
+pub const CUDA_ERROR_INVALID_CLUSTER_SIZE: c_int = 912;
+/// `CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION`: SM resource split cannot satisfy cluster/count constraints.
+pub const CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION: c_int = 915;
+
+/// `CUlaunchAttribute`: tagged launch attribute passed inside `CUlaunchConfig::attrs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchAttribute {
+    pub id: c_int,
+    pub pad: [u8; 4],
+    pub value: [u64; 8],
+}
+
+/// `CUlaunchConfig`: launch geometry passed to `cuOccupancyMaxPotentialClusterSize` and
+/// `cuOccupancyMaxActiveClusters`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchConfig {
+    pub grid: [c_uint; 3],
+    pub block: [c_uint; 3],
+    pub shared_mem_bytes: c_uint,
+    pub stream: Handle,
+    pub attrs: *mut LaunchAttribute,
+    pub num_attrs: c_uint,
+}
 
 /// `CUdevSmResource`: output-only SM partition geometry.
 #[repr(C)]
@@ -280,6 +315,10 @@ macro_rules! driver {
             pub green_ctx: Option<GreenCtxDriver>,
             pub stream_write_value64:
                 Option<unsafe extern "C" fn(Handle, u64, u64, c_uint) -> c_int>,
+            pub occupancy_max_potential_cluster_size:
+                Option<unsafe extern "C" fn(*mut c_int, Handle, *const LaunchConfig) -> c_int>,
+            pub occupancy_max_active_clusters:
+                Option<unsafe extern "C" fn(*mut c_int, Handle, *const LaunchConfig) -> c_int>,
             $(pub $field: unsafe extern "C" fn($($arg),*) -> c_int,)*
         }
 
@@ -296,10 +335,20 @@ macro_rules! driver {
                         .get(b"cuStreamWriteValue64_v2\0")
                         .ok()
                         .map(|symbol| *symbol);
+                    let occupancy_max_potential_cluster_size = library
+                        .get(b"cuOccupancyMaxPotentialClusterSize\0")
+                        .ok()
+                        .map(|symbol| *symbol);
+                    let occupancy_max_active_clusters = library
+                        .get(b"cuOccupancyMaxActiveClusters\0")
+                        .ok()
+                        .map(|symbol| *symbol);
                     Ok(Self {
                         _library: library,
                         green_ctx,
                         stream_write_value64,
+                        occupancy_max_potential_cluster_size,
+                        occupancy_max_active_clusters,
                         $($field,)*
                     })
                 }
@@ -489,5 +538,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Copy2D, dst_pitch), 104);
         assert_eq!(std::mem::offset_of!(Copy2D, width_in_bytes), 112);
         assert_eq!(std::mem::offset_of!(Copy2D, height), 120);
+    }
+
+    #[test]
+    fn launch_config_and_attribute_layouts_match_cuda_abi() {
+        assert_eq!(std::mem::size_of::<LaunchAttribute>(), 72);
+        assert_eq!(std::mem::align_of::<LaunchAttribute>(), 8);
+        assert_eq!(std::mem::offset_of!(LaunchAttribute, id), 0);
+        assert_eq!(std::mem::offset_of!(LaunchAttribute, pad), 4);
+        assert_eq!(std::mem::offset_of!(LaunchAttribute, value), 8);
+
+        assert_eq!(std::mem::size_of::<LaunchConfig>(), 56);
+        assert_eq!(std::mem::align_of::<LaunchConfig>(), 8);
+        assert_eq!(std::mem::offset_of!(LaunchConfig, grid), 0);
+        assert_eq!(std::mem::offset_of!(LaunchConfig, block), 12);
+        assert_eq!(std::mem::offset_of!(LaunchConfig, shared_mem_bytes), 24);
+        assert_eq!(std::mem::offset_of!(LaunchConfig, stream), 32);
+        assert_eq!(std::mem::offset_of!(LaunchConfig, attrs), 40);
+        assert_eq!(std::mem::offset_of!(LaunchConfig, num_attrs), 48);
     }
 }

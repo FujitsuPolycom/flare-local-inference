@@ -62,22 +62,34 @@ persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
 non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
 both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
-explicit structured compute group. The compute partition preserves
-driver-reported co-scheduled SM alignment and satisfies the maximum
-`min_compute_sms` and `max_cluster_size` declared across non-worker graphs in
-the rank bundle (`0` denotes unspecified); both bounds and per-node cluster
-dimensions are also enforced against the physical device's SM count when no
-green context partition is active.
+explicit structured compute group. Before reserving virtual addresses for a
+partitioned load, Helios resolves the maximum `min_compute_sms` and
+`max_cluster_size` across non-worker graphs. For each graph with zero
+`max_cluster_size`, it scans recorded regular cluster dimensions (attribute 4).
+Structured partitions must also satisfy the required co-scheduled alignment;
+both bounds and per-node cluster dimensions are also enforced against the
+physical device's SM count when no green context partition is active.
 
 Helios applies recorded CUDA context limits and cache configuration to the
-primary context and every active green context, loads all modules, and
-instantiates and uploads every graph executable under its partition's green
-context and non-blocking stream—clamping cooperative launch grids with
-`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM count,
-rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels exceeding
-resident CTA capacity, and validating kernel cluster dimensions against the
-partition's SM count and co-scheduled alignment—before any persistent worker
-starts. Serving and copy streams open on the compute green context via
+primary context and every active green context. Modules load on the primary
+context; each graph is instantiated and uploaded using its partition's context
+and stream. On a count-based compute partition a regular cluster wider than
+the reported alignment requires sufficient potential width and positive active
+residency. Cooperative clustered kernels require enough active clusters for
+the final grid even within alignment. Required occupancy queries fail closed;
+only invalid context (201) or invalid handle (400) on the compute stream permits
+one null-stream retry in the same context. If setting a kernel-node attribute
+or instantiating a partitioned graph rejects the cluster size (912), the loader
+reports the graph and partition geometry.
+
+Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
+`active_clusters * regular_cluster_size` for clustered cooperative nodes on a
+count-based compute partition. `FIXED` rejects oversized grids rather than
+changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
+largest axis; on the count-based clustered path its reduced extent must fit a
+positive multiple of the preferred (if effective) or regular cluster dimension.
+These checks finish before any persistent worker starts. Serving and copy
+streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
 the worker graph launches once on a dedicated non-blocking stream inside the
 worker green context after startup tuning finishes
