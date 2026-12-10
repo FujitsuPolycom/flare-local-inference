@@ -442,7 +442,7 @@ impl MockCluster {
             .map(|_| vec![0u8; layout.total_bytes as usize].into_boxed_slice())
             .collect();
         let hca_names: Vec<&str> = (0..n_rail)
-            .map(|k| if k == 0 { "mlx5_0" } else { "mlx5_1" })
+            .map(|k| if k == 0 { "mock_0" } else { "mock_1" })
             .collect();
         let gids = vec![3i32; n_rail];
 
@@ -1060,4 +1060,251 @@ fn enable_ring_partial_reg_mr_failure_deregisters_before_free() {
     drop(proxy);
     assert_eq!(fabric.active_mr_count(), 0);
     assert_eq!(fabric.dereg_mr_calls(), 5);
+}
+
+#[cfg(target_os = "linux")]
+fn write_synthetic_sysfs(
+    root: &std::path::Path,
+    cpus: &[(usize, Option<u32>, &str, &str)],
+    hcas: &[(&str, &str)],
+) {
+    let _ = std::fs::remove_dir_all(root);
+    for &(cpu, cap, l3_index, l3_list) in cpus {
+        let dir = root.join(format!("devices/system/cpu/cpu{cpu}"));
+        let cache = dir.join(format!("cache/{l3_index}"));
+        std::fs::create_dir_all(&cache).unwrap();
+        if let Some(c) = cap {
+            std::fs::write(dir.join("cpu_capacity"), format!("{c}\n")).unwrap();
+        }
+        std::fs::write(cache.join("level"), "3\n").unwrap();
+        std::fs::write(cache.join("shared_cpu_list"), format!("{l3_list}\n")).unwrap();
+    }
+    for &(name, cpulist) in hcas {
+        let hca = root.join(format!("class/infiniband/{name}/device"));
+        std::fs::create_dir_all(&hca).unwrap();
+        std::fs::write(hca.join("local_cpulist"), format!("{cpulist}\n")).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rank_proxy_cpus_covers_big_little_fallbacks_l3_discovery_and_symmetric_topologies() {
+    use super::engine::rank_proxy_cpus;
+
+    let base_tmp = std::env::temp_dir().join(format!(
+        "flare-roce-cpu-selector-{}",
+        std::process::id()
+    ));
+
+    // 1. Synthetic GB10 big.LITTLE (CPUs 0..10 cap 512, CPUs 10..20 cap 1024, L3 10-14 / 15-19).
+    let gb10 = base_tmp.join("gb10");
+    let gb10_cpus: Vec<_> = (0..20usize)
+        .map(|c| {
+            let cap = if c < 10 { 512 } else { 1024 };
+            let l3 = if c < 10 {
+                "0-9"
+            } else if c < 15 {
+                "10-14"
+            } else {
+                "15-19"
+            };
+            (c, Some(cap), "index3", l3)
+        })
+        .collect();
+    write_synthetic_sysfs(&gb10, &gb10_cpus, &[("rocep1s0f0", "0-19"), ("roce_disjoint", "20-23")]);
+    let all_20: Vec<usize> = (0..20).collect();
+    assert_eq!(rank_proxy_cpus(&gb10, &["rocep1s0f0"], &all_20), vec![19, 18, 17, 16, 15]);
+    let first_15: Vec<usize> = (0..15).collect();
+    assert_eq!(rank_proxy_cpus(&gb10, &["rocep1s0f0"], &first_15), vec![14, 13, 12, 11, 10]);
+    // Asymmetric container fallback: missing or disjoint HCA local_cpulist still falls back to
+    // allowed -> high-capacity -> single-L3 rather than leaving the proxy on little cores.
+    assert_eq!(rank_proxy_cpus(&gb10, &["mock_0"], &all_20), vec![19, 18, 17, 16, 15]);
+    assert_eq!(rank_proxy_cpus(&gb10, &["roce_disjoint"], &all_20), vec![19, 18, 17, 16, 15]);
+    // Empty allowed slice returns empty.
+    assert!(rank_proxy_cpus(&gb10, &["rocep1s0f0"], &[]).is_empty());
+
+    // 2. Above-midpoint cpu_capacity fallback + non-index3 L3 discovery (cache/index2) across
+    //    distinct L3 domains: cpu1 (cap 700) is in L3 "0-1" while cpu2 (cap 700) and cpu3 (cap
+    //    1000) are in L3 "2-3". If narrow_to_single_l3 returns None, this returns [3, 2, 1] and
+    //    fails.
+    let midpoint = base_tmp.join("midpoint");
+    write_synthetic_sysfs(
+        &midpoint,
+        &[
+            (0, Some(200), "index2", "0-1"),
+            (1, Some(700), "index2", "0-1"),
+            (2, Some(700), "index2", "2-3"),
+            (3, Some(1000), "index2", "2-3"),
+        ],
+        &[("mlx5_0", "0-3")],
+    );
+    // Add lower-level cache entries on anchor cpu3 to verify only level == 3 is matched.
+    let l2_dir = midpoint.join("devices/system/cpu/cpu3/cache/index1");
+    std::fs::create_dir_all(&l2_dir).unwrap();
+    std::fs::write(l2_dir.join("level"), "2\n").unwrap();
+    std::fs::write(l2_dir.join("shared_cpu_list"), "3\n").unwrap();
+    assert_eq!(rank_proxy_cpus(&midpoint, &["mlx5_0"], &[0, 1, 2, 3]), vec![3, 2]);
+
+    // 3. Synthetic multi-CCD x86_64 (no cpu_capacity; NUMA0 0-23, NUMA1 24-47, 8-core CCDs).
+    let ccd = base_tmp.join("x86_ccd");
+    let ccd_l3: Vec<String> = (0..48usize)
+        .map(|c| {
+            let s = (c / 8) * 8;
+            format!("{s}-{}", s + 7)
+        })
+        .collect();
+    let ccd_cpus: Vec<_> = (0..48usize)
+        .map(|c| (c, None, "index3", ccd_l3[c].as_str()))
+        .collect();
+    write_synthetic_sysfs(&ccd, &ccd_cpus, &[("mlx5_0", "0-23"), ("mlx5_1", "24-47")]);
+    let all_48: Vec<usize> = (0..48).collect();
+    assert_eq!(
+        rank_proxy_cpus(&ccd, &["mlx5_0"], &all_48),
+        vec![23, 22, 21, 20, 19, 18, 17, 16]
+    );
+    assert_eq!(
+        rank_proxy_cpus(&ccd, &["mlx5_1"], &all_48),
+        vec![47, 46, 45, 44, 43, 42, 41, 40]
+    );
+    assert_eq!(rank_proxy_cpus(&ccd, &["mlx5_0"], &[0]), vec![0]);
+    // Symmetric host with missing or disjoint HCA sysfs must not blindly pin.
+    assert!(rank_proxy_cpus(&ccd, &["mock_0"], &all_48).is_empty());
+    assert!(rank_proxy_cpus(&ccd, &["mlx5_1"], &[0, 1, 2, 3]).is_empty());
+
+    // 4. Synthetic homogeneous ARM64 Grace (all cpu_capacity=1024, HCA local 0-71, shared L3).
+    let grace = base_tmp.join("grace");
+    let grace_cpus: Vec<_> = (0..72usize)
+        .map(|c| (c, Some(1024), "index3", "0-71"))
+        .collect();
+    write_synthetic_sysfs(&grace, &grace_cpus, &[("mlx5_0", "0-71")]);
+    let all_72: Vec<usize> = (0..72).collect();
+    let mut expected_grace: Vec<usize> = (1..72).rev().collect();
+    expected_grace.push(0);
+    assert_eq!(rank_proxy_cpus(&grace, &["mlx5_0"], &all_72), expected_grace);
+    assert!(rank_proxy_cpus(&grace, &["mock_0"], &all_72).is_empty());
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_worker_pins_to_full_single_l3_mask_and_respects_fallbacks() {
+    use super::engine::thread_affinity;
+
+    let allowed = thread_affinity(0).expect("sched_getaffinity must succeed for calling thread");
+    assert!(!allowed.is_empty());
+
+    let wait_tid = |p: &RoceProxy<MockVerbs>| -> libc::pid_t {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let tid = p.worker_tid();
+            if tid != 0 {
+                return tid as libc::pid_t;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker did not publish tid");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let layout = roce_layout(2, 4096, 4096, 4096).unwrap();
+    let make_proxy = |region: &mut [u8], hca: &str, sysfs: &std::path::Path| {
+        let proxy = unsafe {
+            RoceProxy::create_with_backend(
+                MockVerbs::new(false),
+                2,
+                0,
+                &[hca],
+                &[3],
+                0,
+                4,
+                region.as_mut_ptr(),
+                layout.total_bytes,
+                4096,
+                4096,
+                4096,
+            )
+        }
+        .unwrap();
+        proxy.set_sysfs_root(sysfs.to_path_buf()).unwrap();
+        proxy
+    };
+
+    if allowed.len() < 2 {
+        return;
+    }
+
+    let base_tmp = std::env::temp_dir().join(format!(
+        "flare-roce-live-pin-{}",
+        std::process::id()
+    ));
+    let mid = allowed.len() / 2;
+    let lower = &allowed[..mid];
+    let upper = &allowed[mid..];
+    let fmt_list = |s: &[usize]| -> String {
+        s.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")
+    };
+    let lower_s = fmt_list(lower);
+    let upper_s = fmt_list(upper);
+    let all_s = fmt_list(&allowed);
+
+    // A. Symmetric multi-L3 host: worker with matching HCA pins to the full upper L3 slice,
+    //    while worker with unknown HCA stays on the full allowed mask.
+    let sym_root = base_tmp.join("sym");
+    let sym_cpus: Vec<_> = allowed
+        .iter()
+        .enumerate()
+        .map(|(idx, &c)| (c, None, "index3", if idx < mid { lower_s.as_str() } else { upper_s.as_str() }))
+        .collect();
+    write_synthetic_sysfs(&sym_root, &sym_cpus, &[("mlx5_test", &all_s)]);
+
+    let mut region1 = vec![0u8; layout.total_bytes as usize].into_boxed_slice();
+    let proxy1 = make_proxy(&mut region1, "mlx5_test", &sym_root);
+    proxy1.start().unwrap();
+    let tid1 = wait_tid(&proxy1);
+    assert_eq!(
+        thread_affinity(tid1).unwrap(),
+        upper.to_vec(),
+        "live flare-roce worker must pin to the full HCA-local single-L3 mask"
+    );
+    proxy1.stop();
+
+    let mut region2 = vec![0u8; layout.total_bytes as usize].into_boxed_slice();
+    let proxy2 = make_proxy(&mut region2, "mock_0", &sym_root);
+    proxy2.start().unwrap();
+    let tid2 = wait_tid(&proxy2);
+    assert_eq!(
+        thread_affinity(tid2).unwrap(),
+        allowed,
+        "symmetric host with unknown HCA must leave live worker on full allowed mask"
+    );
+    proxy2.stop();
+
+    // B. Asymmetric big.LITTLE container fallback: missing HCA still pins live worker to the
+    //    high-capacity single-L3 upper slice.
+    let asym_root = base_tmp.join("asym");
+    let asym_cpus: Vec<_> = allowed
+        .iter()
+        .enumerate()
+        .map(|(idx, &c)| {
+            if idx < mid {
+                (c, Some(512), "index3", lower_s.as_str())
+            } else {
+                (c, Some(1024), "index3", upper_s.as_str())
+            }
+        })
+        .collect();
+    write_synthetic_sysfs(&asym_root, &asym_cpus, &[]);
+
+    let mut region3 = vec![0u8; layout.total_bytes as usize].into_boxed_slice();
+    let proxy3 = make_proxy(&mut region3, "mock_0", &asym_root);
+    proxy3.start().unwrap();
+    let tid3 = wait_tid(&proxy3);
+    assert_eq!(
+        thread_affinity(tid3).unwrap(),
+        upper.to_vec(),
+        "asymmetric host with missing HCA sysfs must still pin live worker to high-cap single-L3 mask"
+    );
+    proxy3.stop();
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
 }
