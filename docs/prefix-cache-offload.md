@@ -154,8 +154,12 @@ record):
   cores give all warm bytes to checkpoints), plus a separate bounded CPU input
   serialization window even at warm `0`. Cache sizing reserves **1/512 of host
   memory mapped into each GPU** (for CUDA VMM page tables: a rank's share of a
-  split pool, or the whole registered pool including intake) plus 16 MiB for
-  transfer streams.
+  split pool, or the whole registered pool including intake) plus a per-owner
+  device margin for transfer streams and driver allocations: **6 MiB per owner**
+  for uncompressed (`off`) and CPU-compressed (`cpu`) offload, and **16 MiB per
+  owner** for GPU-compressed (`gpu`) offload—charged once for local tiers and
+  once for a remote pool (**12 MiB** total for `off`/`cpu` or **32 MiB** total
+  for `gpu` when both are enabled).
 
 ## 2. Design
 
@@ -296,8 +300,10 @@ in `CompositeStore`.
 
 `Transfers` (`helios/src/offload/transfer.rs`) runs one thread per rank on a
 lowest-priority stream with a blocking-sync event, expanding page/slot IDs into
-addresses off the worker thread and submitting `cuMemcpyBatchAsync` batches
-capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
+addresses off the worker thread, sorting and coalescing adjacent contiguous
+`(source, destination)` raw-path descriptors up to the active batch byte limit
+(codec jobs bypass descriptor coalescing), and submitting `cuMemcpyBatchAsync`
+batches capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
 per-entry `cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). Failures
 report only after stream synchronization.
 

@@ -291,6 +291,31 @@ fn push_unit(
     }
 }
 
+/// Merge adjacent contiguous copy descriptors (matching both `source + bytes` and
+/// `destination + bytes`, capped at `max_batch_bytes`) to reduce `cuMemcpyBatchAsync_v2`
+/// descriptor counts and CPU driver submission overhead.
+pub(crate) fn coalesce_descriptors(descriptors: &mut Vec<Descriptor>, max_batch_bytes: usize) {
+    if descriptors.len() <= 1 {
+        return;
+    }
+    descriptors.sort_unstable_by_key(|d| (d.source, d.destination));
+    let mut write = 0usize;
+    for read in 1..descriptors.len() {
+        let next = descriptors[read];
+        let prev = &mut descriptors[write];
+        if prev.source.checked_add(prev.bytes as u64) == Some(next.source)
+            && prev.destination.checked_add(prev.bytes as u64) == Some(next.destination)
+            && prev.bytes.saturating_add(next.bytes) <= max_batch_bytes
+        {
+            prev.bytes += next.bytes;
+        } else {
+            write += 1;
+            descriptors[write] = next;
+        }
+    }
+    descriptors.truncate(write + 1);
+}
+
 /// End of the longest run of descriptors from `start` that one batched copy may carry.
 #[cfg(test)]
 pub(crate) fn batch_end(descriptors: &[Descriptor], start: usize) -> usize {
@@ -573,6 +598,7 @@ impl RankWorker {
             batch_limit,
             &mut self.descriptors,
         )?;
+        coalesce_descriptors(&mut self.descriptors, batch_limit);
         let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate, job.direction);
         let mut start = 0;
         let mut bytes = 0u64;
@@ -1875,6 +1901,42 @@ mod tests {
         .unwrap();
         assert_eq!(descs.len(), 1);
         assert_eq!(descs[0].bytes, 10 << 20);
+    }
+
+    #[test]
+    fn coalesce_descriptors_merges_contiguous_runs_within_batch_limit() {
+        let limit = crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES;
+        let mut descs = vec![
+            Descriptor { source: 0x2000, destination: 0x12000, bytes: 0x1000 },
+            Descriptor { source: 0x1000, destination: 0x11000, bytes: 0x1000 },
+            Descriptor { source: 0x3000, destination: 0x20000, bytes: 0x1000 },
+            Descriptor { source: 0x4000, destination: 0x21000, bytes: 0x2000 },
+            Descriptor { source: 0x100_0000, destination: 0x200_0000, bytes: limit - 4096 },
+            Descriptor {
+                source: 0x100_0000 + (limit - 4096) as u64,
+                destination: 0x200_0000 + (limit - 4096) as u64,
+                bytes: 4096,
+            },
+            Descriptor {
+                source: 0x100_0000 + limit as u64,
+                destination: 0x200_0000 + limit as u64,
+                bytes: 4096,
+            },
+        ];
+        coalesce_descriptors(&mut descs, limit);
+        assert_eq!(
+            descs,
+            vec![
+                Descriptor { source: 0x1000, destination: 0x11000, bytes: 0x2000 },
+                Descriptor { source: 0x3000, destination: 0x20000, bytes: 0x3000 },
+                Descriptor { source: 0x100_0000, destination: 0x200_0000, bytes: limit },
+                Descriptor {
+                    source: 0x100_0000 + limit as u64,
+                    destination: 0x200_0000 + limit as u64,
+                    bytes: 4096,
+                },
+            ]
+        );
     }
 
     #[test]

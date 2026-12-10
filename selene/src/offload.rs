@@ -211,17 +211,21 @@ impl PrefixCacheOffload {
         };
         // Pool copy streams and events are fixed headroom. Hello's shared regions or
         // remote data staging are budgeted separately before sizing GPU caches.
+        let margin = self.store_device_margin_bytes();
         let tiers = if capture.is_some() || memory != 0 || disk {
-            mapped.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
+            mapped.div_ceil(512) + margin
         } else {
             0
         };
-        let pool = if self.pool.is_some() {
-            STORE_DEVICE_MARGIN_BYTES
-        } else {
-            0
-        };
+        let pool = if self.pool.is_some() { margin } else { 0 };
         Ok((tiers + pool, host))
+    }
+
+    fn store_device_margin_bytes(&self) -> u64 {
+        match self.compression {
+            KvCompression::Gpu => GPU_CODEC_STORE_DEVICE_MARGIN_BYTES,
+            KvCompression::Off | KvCompression::Cpu => STORE_DEVICE_MARGIN_BYTES,
+        }
     }
 }
 
@@ -260,9 +264,18 @@ fn target_intake_slots(
     }
 }
 
-/// Transfer streams, events, and their driver allocations on each GPU; eight streams
-/// take 4 MiB.
-const STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
+/// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
+/// for uncompressed or CPU-compressed offload (`RankWorker::open` creates one stream and one
+/// event per rank per copier: 1 per GPU for a single local store or pool, 2 per GPU for a local
+/// `CompositeStore`). `headroom_inner()` / `headroom_with_inputs()` charge this margin once for
+/// local tiers and once for the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB`
+/// total per GPU, vs `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
+const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
+
+/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch, streams, and
+/// driver allocations (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local
+/// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
+const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
 /// Parse a byte count with an optional binary K, M, G, or T suffix, with or
 /// without a trailing `B` or `iB`, as the Ignition configuration does.
