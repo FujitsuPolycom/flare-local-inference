@@ -3012,6 +3012,7 @@ struct CompressedRecord {
 
 #[cfg(feature = "codec")]
 struct AsyncCompressor {
+    pool: &'static rayon::ThreadPool,
     encoder: crate::codec_copy::HostEncoder,
     layout: Arc<Layout>,
     slab_bytes: usize,
@@ -3024,9 +3025,17 @@ struct AsyncCompressor {
 
 #[cfg(feature = "codec")]
 impl AsyncCompressor {
-    fn new(encoder: crate::codec_copy::HostEncoder, layout: Arc<Layout>, slab_bytes: usize) -> Self {
+    fn new(
+        encoder: crate::codec_copy::HostEncoder,
+        layout: Arc<Layout>,
+        slab_bytes: usize,
+    ) -> Result<Self> {
+        // Initialize the shared KV-codec pool while the caller still holds the full
+        // process CPU affinity mask, before the model worker narrows to high-capacity cores.
+        let pool = host_compress_pool()?;
         let (tx, rx) = mpsc::channel();
-        Self {
+        Ok(Self {
+            pool,
             encoder,
             layout,
             slab_bytes,
@@ -3035,7 +3044,7 @@ impl AsyncCompressor {
             active: Arc::new((Mutex::new(0), Condvar::new())),
             scratch: Some(CompressScratch::default()),
             queue: VecDeque::new(),
-        }
+        })
     }
 
     fn is_idle(&self) -> bool {
@@ -3051,20 +3060,7 @@ impl AsyncCompressor {
             self.scratch = Some(scratch);
             return;
         };
-        let Ok(pool) = host_compress_pool() else {
-            self.scratch = Some(scratch);
-            let _ = self.tx.send(CompressedRecord {
-                checkpoint: task.checkpoint,
-                key: task.key,
-                refill: task.refill,
-                raw_bytes: task.raw_bytes,
-                first_page: task.first_page,
-                tail_pages: task.tail_pages,
-                scratch: CompressScratch::default(),
-                result: Err("host KV compression pool unavailable".into()),
-            });
-            return;
-        };
+        let pool = self.pool;
         {
             let mut active = self.active.0.lock().unwrap_or_else(PoisonError::into_inner);
             *active += 1;
@@ -3378,11 +3374,13 @@ impl MemoryStore {
         #[cfg(feature = "codec")]
         let compressor = {
             let slab_bytes = core.pool.page_bytes();
-            async_encoder.map(|enc| {
-                core.async_host_codec = true;
-                core.pack_shares = false;
-                AsyncCompressor::new(enc, core.layout.clone(), slab_bytes)
-            })
+            async_encoder
+                .map(|enc| {
+                    core.async_host_codec = true;
+                    core.pack_shares = false;
+                    AsyncCompressor::new(enc, core.layout.clone(), slab_bytes)
+                })
+                .transpose()?
         };
         Ok(Self {
             core,
@@ -7438,6 +7436,32 @@ mod tests {
         store.retired(c1.key, PoolTier::Dram, Retirement::Moved, &retiring);
         store.poll(&mut events).unwrap();
         assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_host_codec_initializes_cpu_pool_during_open() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let geometry = vec![geometry(PT, &[("kv", PAGE)], PAGE)];
+        let layout = Layout::new(&geometry).unwrap();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier =
+            CodecCopier::new(layout.clone(), [9; 32], plan.clone(), plan, GpuMemory::default())
+                .with_async_host_codec(true)
+                .shared();
+        let pool = SlabPool::new(layout.page_record_bytes, 4, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+
+        let compressor = store
+            .compressor
+            .as_ref()
+            .expect("async host codec compressor should be initialized on open");
+        let shared_pool = crate::shared::codec::cpu_pool().unwrap();
+        assert!(std::ptr::eq(compressor.pool, shared_pool));
+        assert!(compressor.pool.current_num_threads() >= 1);
         store.close().unwrap();
     }
 

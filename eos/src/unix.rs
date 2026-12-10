@@ -1220,9 +1220,153 @@ pub fn total_host_memory() -> Option<u64> {
     Some(clamp_cgroup_memory(physical, physical).1)
 }
 
+/// Select the high-capacity CPU subset from `(cpu_id, cpu_capacity)` pairs
+/// when the allowed set spans asymmetric core tiers (such as ARM big.LITTLE).
+///
+/// Returns `None` when the allowed set is homogeneous, contains fewer than two
+/// CPUs, has invalid zero capacities, or would collapse below two CPUs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_high_capacity_cpus(allowed_with_capacity: &[(usize, u32)]) -> Option<Vec<usize>> {
+    if allowed_with_capacity.len() < 2 {
+        return None;
+    }
+    let mut min_cap = u32::MAX;
+    let mut max_cap = 0u32;
+    for &(_, cap) in allowed_with_capacity {
+        if cap == 0 {
+            return None;
+        }
+        min_cap = min_cap.min(cap);
+        max_cap = max_cap.max(cap);
+    }
+    // Performance cores on asymmetric SoCs can differ by a few percent across
+    // clusters (for example, ACPI CPPC capacities 997..1024 vs efficiency 718..731).
+    let mut selected: Vec<usize> = allowed_with_capacity
+        .iter()
+        .filter(|&&(_, cap)| u64::from(cap) * 10 >= u64::from(max_cap) * 9)
+        .map(|&(cpu, _)| cpu)
+        .collect();
+    if selected.len() < 2 {
+        // Avoid collapsing multiple busy threads onto a single prime core on
+        // three-tier topologies: fall back to all cores above the capacity midpoint.
+        let sum = u64::from(min_cap) + u64::from(max_cap);
+        selected = allowed_with_capacity
+            .iter()
+            .filter(|&&(_, cap)| u64::from(cap) * 2 > sum)
+            .map(|&(cpu, _)| cpu)
+            .collect();
+    }
+    if selected.len() >= 2 && selected.len() < allowed_with_capacity.len() {
+        Some(selected)
+    } else {
+        None
+    }
+}
+
+/// Restrict the calling thread to high-capacity CPUs within its current
+/// affinity mask on asymmetric Linux systems. No-op on homogeneous CPUs,
+/// restricted cpusets that already cover one tier, or non-Linux targets.
+pub fn prefer_high_capacity_cpus() {
+    #[cfg(target_os = "linux")]
+    {
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
+        } != 0
+        {
+            return;
+        }
+        let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+        let mut allowed_with_capacity = Vec::new();
+        for cpu in 0..max_cpus {
+            if unsafe { libc::CPU_ISSET(cpu, &allowed) } {
+                let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return;
+                };
+                let Ok(cap) = text.trim().parse::<u32>() else {
+                    return;
+                };
+                allowed_with_capacity.push((cpu, cap));
+            }
+        }
+        let Some(selected) = select_high_capacity_cpus(&allowed_with_capacity) else {
+            return;
+        };
+        let mut next: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for cpu in selected {
+            unsafe { libc::CPU_SET(cpu, &mut next) };
+        }
+        let _ =
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &next) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_high_capacity_cpus_splits_asymmetric_tiers() {
+        let mut gb10 = Vec::new();
+        for cpu in 0..5 {
+            gb10.push((cpu, 718));
+        }
+        for cpu in 5..10 {
+            gb10.push((cpu, 997));
+        }
+        for cpu in 10..15 {
+            gb10.push((cpu, 731));
+        }
+        for cpu in 15..19 {
+            gb10.push((cpu, 1017));
+        }
+        gb10.push((19, 1024));
+        assert_eq!(
+            select_high_capacity_cpus(&gb10),
+            Some(vec![5, 6, 7, 8, 9, 15, 16, 17, 18, 19])
+        );
+    }
+
+    #[test]
+    fn select_high_capacity_cpus_is_noop_on_homogeneous_or_single_tier_cpuset() {
+        let homogeneous: Vec<_> = (0..16).map(|cpu| (cpu, 1024)).collect();
+        assert_eq!(select_high_capacity_cpus(&homogeneous), None);
+
+        let efficiency_only: Vec<_> = (0..5)
+            .map(|cpu| (cpu, 718))
+            .chain((10..15).map(|cpu| (cpu, 731)))
+            .collect();
+        assert_eq!(select_high_capacity_cpus(&efficiency_only), None);
+
+        let performance_only: Vec<_> = (5..10)
+            .map(|cpu| (cpu, 997))
+            .chain((15..19).map(|cpu| (cpu, 1017)))
+            .chain(std::iter::once((19, 1024)))
+            .collect();
+        assert_eq!(select_high_capacity_cpus(&performance_only), None);
+
+        assert_eq!(select_high_capacity_cpus(&[(19, 1024)]), None);
+        assert_eq!(select_high_capacity_cpus(&[(0, 0), (1, 1024)]), None);
+    }
+
+    #[test]
+    fn select_high_capacity_cpus_avoids_single_core_collapse_on_three_tier_soc() {
+        let three_tier = vec![
+            (0, 400),
+            (1, 400),
+            (2, 400),
+            (3, 400),
+            (4, 850),
+            (5, 850),
+            (6, 850),
+            (7, 1024),
+        ];
+        assert_eq!(
+            select_high_capacity_cpus(&three_tier),
+            Some(vec![4, 5, 6, 7])
+        );
+    }
 
     #[test]
     fn raise_open_file_limit_never_lowers_and_respects_hard_limit() {

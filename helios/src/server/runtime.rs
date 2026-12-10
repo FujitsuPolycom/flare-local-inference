@@ -1361,6 +1361,10 @@ impl ModelRuntime {
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
+                // Narrow affinity only after RankExecutor, host offload (including the
+                // shared KV-codec and disk threads), and image preparation have started
+                // so background workers keep the full process cpuset.
+                flare_eos::prefer_high_capacity_cpus();
                 worker_metrics.scheduler(worker.scheduler.stats());
                 worker_health.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));

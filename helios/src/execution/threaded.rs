@@ -1700,6 +1700,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
             };
         }
     };
+    flare_eos::prefer_high_capacity_cpus();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rank_loop(peer_index, &mut executor, commands, &replies, &ring, timeout)
     }))

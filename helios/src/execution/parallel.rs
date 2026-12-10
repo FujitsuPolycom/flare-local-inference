@@ -1663,6 +1663,7 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
                     std::process::abort();
                 },
             )?);
+            flare_eos::prefer_high_capacity_cpus();
             serve_rank_loop(
                 &mut executor,
                 &mut channel,

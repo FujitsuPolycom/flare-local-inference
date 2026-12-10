@@ -135,6 +135,10 @@ impl RankCodec {
             KvCompression::Cpu | KvCompression::Off => None,
         };
 
+        // Initialize the shared CPU KV-codec rayon pool while the opening thread still
+        // holds the full process cpuset, before flare-model narrows to high-capacity CPUs.
+        let _ = cpu_pool().map_err(|e| invalid(e.to_string()))?;
+
         Ok(Self {
             counters,
             write_mode: geometry.placement,
