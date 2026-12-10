@@ -209,6 +209,7 @@ def collect_inventory(prepared, storage, core, *, external=()):
             if live < size:
                 claims.append(Claim(start + live, start + size, "Allocator slack", "inactive blocks / alignment", priority=100))
     dynamic = {region.address: region for region in storage.dynamic_regions}
+    named = tuple(r for r in getattr(storage, "named_device_regions", ()) if not r.closed and r.nbytes)
     persistent = tuple(getattr(storage, "persistent_regions", ()))
     arenas = getattr(storage, "_persistent_arenas", None)
     if arenas:
@@ -224,6 +225,10 @@ def collect_inventory(prepared, storage, core, *, external=()):
         claims.append(Claim(region.address, region.address + region.nbytes,
                             "Preparation cache backing", region.name,
                             "ignition/preparation/core_storage.py:CoreStorage.device_allocate", 110))
+    for region in named:
+        claims.append(Claim(region.address, region.address + region.nbytes,
+                            "Named device storage", region.name,
+                            "ignition/preparation/core_storage.py:CoreStorage.device_fixed_allocate", 110))
     peers = {} if storage.peer_storage is None else storage.peer_storage.owned
     for address, size in peers.items():
         if address not in dynamic:
@@ -240,6 +245,7 @@ def collect_inventory(prepared, storage, core, *, external=()):
         *((address, address + size) for address, size in external),
         *((s["address"], s["address"] + s["total_size"]) for s in segments),
         *cache, *globals,
+        *((region.address, region.address + region.nbytes) for region in named),
         *((region.address, region.address + region.nbytes) for region in persistent if region.nbytes),
     ])
     exported = merge_ranges([*fixed, *globals])

@@ -919,16 +919,26 @@ pub(crate) fn finish_rank(
         if output.index.ranks[0].roce.is_some() {
             return Err(super::invalid("a rank exports at most one RoCE transport"));
         }
-        let transport = serde_json::json!({
-            "proxy_abi":transport["proxy_abi"],"world":transport["world_size"],"rank":transport["rank"],
-            "region_address":transport["region"]["address"],"region_bytes":transport["region"]["nbytes"],
-            "counters_address":transport["counters"]["address"],"counters_bytes":transport["counters"]["nbytes"],
-            "slot_bytes":transport["slot_bytes"],"pipe_bytes":transport["pipe_bytes"],
-            "ctrl_offset":transport["ctrl_offset"],"varlen_bytes":transport.get("varlen_bytes").cloned().unwrap_or(0.into())
-        });
-        output.index.ranks[0].roce = Some(message("RoceTransport", &transport)?);
+        output.index.ranks[0].roce = Some(roce_transport_message(transport)?);
     }
     Ok(())
+}
+
+fn roce_transport_message(transport: &serde_json::Value) -> super::Result<super::wire::RoceTransport> {
+    let mut transport_obj = serde_json::json!({
+        "proxy_abi": transport["proxy_abi"], "world": transport["world_size"], "rank": transport["rank"],
+        "region_address": transport["region"]["address"], "region_bytes": transport["region"]["nbytes"],
+        "counters_address": transport["counters"]["address"], "counters_bytes": transport["counters"]["nbytes"],
+        "slot_bytes": transport["slot_bytes"], "pipe_bytes": transport["pipe_bytes"],
+        "ctrl_offset": transport["ctrl_offset"],
+        "varlen_bytes": transport.get("varlen_bytes").cloned().unwrap_or(0.into()),
+    });
+    for key in ["ctrl_address", "region_memory"] {
+        if let Some(value) = transport.get(key) {
+            transport_obj[key] = value.clone();
+        }
+    }
+    message("RoceTransport", &transport_obj)
 }
 
 fn validate_rebuild_weights(
@@ -3010,4 +3020,41 @@ fn export_reset_peer_storage(
         )));
     }
     result.map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[cfg(test)]
+mod roce_transport_tests {
+    use super::roce_transport_message;
+
+    #[test]
+    fn roce_transport_mapping_forwards_legacy_and_typed_dmabuf_metadata() {
+        let base = serde_json::json!({
+            "proxy_abi": 15,
+            "world_size": 2,
+            "rank": 0,
+            "region": {"address": 0x4000_0000u64, "nbytes": 65536u64},
+            "counters": {"address": 0x5000_0000u64, "nbytes": 4096u64},
+            "slot_bytes": 4096u64,
+            "pipe_bytes": 0u64,
+            "ctrl_offset": 57344u64,
+        });
+        let legacy = roce_transport_message(&base).unwrap();
+        assert_eq!(legacy.world, 2);
+        assert_eq!(legacy.region_address, 0x4000_0000);
+        assert_eq!(legacy.ctrl_address, 0);
+        assert_eq!(
+            legacy.region_memory,
+            super::super::wire::RoceRegionMemory::Unspecified as i32
+        );
+
+        let mut dmabuf_json = base;
+        dmabuf_json["ctrl_address"] = 0x3000_0000u64.into();
+        dmabuf_json["region_memory"] = "ROCE_REGION_MEMORY_DEVICE_DMABUF".into();
+        let dmabuf = roce_transport_message(&dmabuf_json).unwrap();
+        assert_eq!(dmabuf.ctrl_address, 0x3000_0000);
+        assert_eq!(
+            dmabuf.region_memory,
+            super::super::wire::RoceRegionMemory::DeviceDmabuf as i32
+        );
+    }
 }

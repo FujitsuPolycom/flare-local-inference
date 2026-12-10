@@ -22,6 +22,7 @@ pub const IBV_QPS_RTS: u32 = 3;
 
 pub const IBV_ACCESS_LOCAL_WRITE: c_int = 1;
 pub const IBV_ACCESS_REMOTE_WRITE: c_int = 2;
+pub const IBV_ACCESS_REMOTE_READ: c_int = 4;
 
 pub const IBV_WR_RDMA_WRITE: u32 = 0;
 pub const IBV_SEND_SIGNALED: u32 = 2;
@@ -315,6 +316,9 @@ pub struct LibibverbsApi {
     alloc_pd: unsafe extern "C" fn(*mut IbvContext) -> *mut IbvPd,
     dealloc_pd: unsafe extern "C" fn(*mut IbvPd) -> c_int,
     reg_mr: unsafe extern "C" fn(*mut IbvPd, *mut c_void, usize, c_int) -> *mut IbvMr,
+    reg_dmabuf_mr: Option<
+        unsafe extern "C" fn(*mut IbvPd, u64, usize, u64, c_int, c_int) -> *mut IbvMr,
+    >,
     dereg_mr: unsafe extern "C" fn(*mut IbvMr) -> c_int,
     create_cq:
         unsafe extern "C" fn(*mut IbvContext, c_int, *mut c_void, *mut c_void, c_int) -> *mut IbvCq,
@@ -416,6 +420,10 @@ fn load_libibverbs() -> Result<LibibverbsApi, String> {
             "ibv_reg_mr",
             unsafe extern "C" fn(*mut IbvPd, *mut c_void, usize, c_int) -> *mut IbvMr
         ),
+        reg_dmabuf_mr: NonNull::new(unsafe {
+            load_sym(handle, c"ibv_reg_dmabuf_mr", c"IBVERBS_1.12")
+        })
+        .map(|p| unsafe { std::mem::transmute(p.as_ptr()) }),
         dereg_mr: sym!("ibv_dereg_mr", unsafe extern "C" fn(*mut IbvMr) -> c_int),
         create_cq: sym!(
             "ibv_create_cq",
@@ -520,6 +528,23 @@ pub trait VerbsBackend: Send + Sync + 'static {
         addr: *mut u8,
         len: usize,
     ) -> Result<RegisteredMr<Self::MrHandle>, String>;
+
+    /// Register a GPUDirect RDMA dma-buf device memory region (`ibv_reg_dmabuf_mr`).
+    ///
+    /// # Safety
+    /// `fd` must be a valid dma-buf file descriptor covering `[offset, offset + len)` backed by
+    /// GPU VRAM mapped at `iova` that outlives the MR.
+    unsafe fn reg_dmabuf_mr(
+        &self,
+        _hca: Self::HcaHandle,
+        _offset: u64,
+        _len: usize,
+        _iova: u64,
+        _fd: i32,
+    ) -> Result<RegisteredMr<Self::MrHandle>, String> {
+        Err("ibv_reg_dmabuf_mr is not supported by this verbs backend".into())
+    }
+
     fn dereg_mr(&self, hca: Self::HcaHandle, mr: Self::MrHandle);
 
     fn create_cq(&self, hca: Self::HcaHandle, cqe: i32) -> Result<Self::CqHandle, String>;
@@ -589,6 +614,18 @@ unsafe impl Sync for LiveQp {}
 /// Production `VerbsBackend` backed by lazily `dlopen`'d `libibverbs.so.1`.
 #[derive(Clone, Copy, Default)]
 pub struct LiveVerbs;
+
+fn finish_mr(op: &str, mr: *mut IbvMr) -> Result<RegisteredMr<LiveMr>, String> {
+    let Some(mr) = NonNull::new(mr) else {
+        return Err(errno_msg(op, last_errno()));
+    };
+    let (lkey, rkey) = unsafe { ((*mr.as_ptr()).lkey, (*mr.as_ptr()).rkey) };
+    Ok(RegisteredMr {
+        handle: LiveMr(mr),
+        lkey,
+        rkey,
+    })
+}
 
 impl VerbsBackend for LiveVerbs {
     type HcaHandle = LiveHca;
@@ -671,15 +708,27 @@ impl VerbsBackend for LiveVerbs {
         let api = ensure_libibverbs()?;
         let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
         let mr = unsafe { (api.reg_mr)(hca.pd.as_ptr(), addr.cast(), len, access) };
-        let Some(mr) = NonNull::new(mr) else {
-            return Err(errno_msg("ibv_reg_mr", last_errno()));
+        finish_mr("ibv_reg_mr", mr)
+    }
+
+    unsafe fn reg_dmabuf_mr(
+        &self,
+        hca: Self::HcaHandle,
+        offset: u64,
+        len: usize,
+        iova: u64,
+        fd: i32,
+    ) -> Result<RegisteredMr<Self::MrHandle>, String> {
+        let api = ensure_libibverbs()?;
+        let Some(reg_dmabuf) = api.reg_dmabuf_mr else {
+            return Err(
+                "ibv_reg_dmabuf_mr: symbol unavailable in libibverbs.so.1 (requires IBVERBS_1.12+)"
+                    .into(),
+            );
         };
-        let (lkey, rkey) = unsafe { ((*mr.as_ptr()).lkey, (*mr.as_ptr()).rkey) };
-        Ok(RegisteredMr {
-            handle: LiveMr(mr),
-            lkey,
-            rkey,
-        })
+        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        let mr = unsafe { reg_dmabuf(hca.pd.as_ptr(), offset, len, iova, fd as c_int, access) };
+        finish_mr("ibv_reg_dmabuf_mr", mr)
     }
 
     fn dereg_mr(&self, _hca: Self::HcaHandle, mr: Self::MrHandle) {

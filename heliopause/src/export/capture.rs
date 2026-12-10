@@ -239,6 +239,29 @@ fn node_kind(cuda: &Cuda, node: Handle) -> ExportResult<c_int> {
     Ok(kind)
 }
 
+fn transport_root_allocations(
+    transports: &[serde_json::Value],
+    allocations: &[Allocation],
+) -> ExportResult<Vec<String>> {
+    let mut roots = Vec::new();
+    for transport in transports {
+        for part in ["region", "counters"] {
+            let pointer = transport[part]["address"]
+                .as_u64()
+                .ok_or_else(|| invalid("transport storage address is missing"))?;
+            roots.push(reference(allocations, pointer, 1)?.allocation);
+        }
+        if let Some(ctrl_pointer) = transport
+            .get("ctrl_address")
+            .and_then(|value| value.as_u64())
+            .filter(|&pointer| pointer != 0)
+        {
+            roots.push(reference(allocations, ctrl_pointer, 1)?.allocation);
+        }
+    }
+    Ok(roots)
+}
+
 fn reference(
     allocations: &[Allocation],
     address: u64,
@@ -3859,14 +3882,7 @@ pub(crate) fn capture_rank(
             .filter(|a| request.peer_addresses.contains(&a.address))
             .map(|a| a.name.clone()),
     );
-    for transport in &request.transports {
-        for part in ["region", "counters"] {
-            let pointer = transport[part]["address"]
-                .as_u64()
-                .ok_or_else(|| invalid("transport storage address is missing"))?;
-            roots.push(reference(&allocations, pointer, 1)?.allocation);
-        }
-    }
+    roots.extend(transport_root_allocations(&request.transports, &allocations)?);
     let mut reach = Reachability::new(&allocations, &request.numeric, &request.inactive, &roots)?;
     if let Some(execution) = &request.execution {
         let execution = super::binding::execution(execution, &allocations)?;
@@ -6957,6 +6973,56 @@ mod tests {
         for (kernel, function) in kernels.iter().zip(&functions) {
             assert_eq!(kernel.module, function.module);
             assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transport_root_allocations_retains_disjoint_ctrl_address() -> ExportResult<()> {
+        let allocations = vec![
+            allocation("roce_region", 0x4000_0000, 65536),
+            allocation("roce_counters", 0x5000_0000, 4096),
+            Allocation { memory: "mapped_host".into(), ..allocation("roce_ctrl", 0x3000_0000, 8192) },
+            allocation("unreferenced", 0x6000_0000, 4096),
+        ];
+        let transport = |ctrl_address: Option<u64>, region_memory: Option<&str>| {
+            let mut value = serde_json::json!({
+                "region": {"address": 0x4000_0000u64, "nbytes": 65536u64},
+                "counters": {"address": 0x5000_0000u64, "nbytes": 4096u64},
+            });
+            if let Some(addr) = ctrl_address {
+                value["ctrl_address"] = addr.into();
+            }
+            if let Some(mem) = region_memory {
+                value["region_memory"] = mem.into();
+            }
+            value
+        };
+
+        // Split-region DeviceDmabuf transport must root its disjoint MappedHost control allocation
+        // even when no captured graph node directly references `ctrl_address`.
+        let split_roots = transport_root_allocations(
+            &[transport(Some(0x3000_0000), Some("ROCE_REGION_MEMORY_DEVICE_DMABUF"))],
+            &allocations,
+        )?;
+        let split_reach = Reachability::new(&allocations, &[], &[], &split_roots)?;
+        assert!(split_reach.reached.contains("roce_region"));
+        assert!(split_reach.reached.contains("roce_counters"));
+        assert!(split_reach.reached.contains("roce_ctrl"));
+        assert!(!split_reach.reached.contains("unreferenced"));
+
+        // A dangling non-zero ctrl_address outside any recorded allocation must fail closed.
+        assert!(transport_root_allocations(&[transport(Some(0x9000_0000), None)], &allocations).is_err());
+
+        // Legacy MappedHost transports omitting ctrl_address or setting it to 0 only root
+        // region and counters.
+        for legacy in [transport(None, None), transport(Some(0), None)] {
+            let legacy_roots = transport_root_allocations(&[legacy], &allocations)?;
+            let legacy_reach = Reachability::new(&allocations, &[], &[], &legacy_roots)?;
+            assert!(legacy_reach.reached.contains("roce_region"));
+            assert!(legacy_reach.reached.contains("roce_counters"));
+            assert!(!legacy_reach.reached.contains("roce_ctrl"));
+            assert!(!legacy_reach.reached.contains("unreferenced"));
         }
         Ok(())
     }

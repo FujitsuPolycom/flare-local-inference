@@ -112,6 +112,9 @@ DEFAULT_LANES = 4
 # load of host memory, roughly a microsecond): about 20 s.
 DEFAULT_SPIN_LIMIT = 20_000_000
 _SLOT_ALIGNMENT = 4096
+_DMABUF_ALIGNMENT = 65536
+_CTRL_BYTES = 8192
+_CTRL_ALIGNMENT = 8
 _DTYPE_NAMES = {
     torch.float16: "float16",
     torch.bfloat16: "bfloat16",
@@ -508,6 +511,7 @@ class RoceOneshotAllReduce:
         pipe_blocks: int = DEFAULT_PIPE_BLOCKS,
         pipe_chunk_bytes: int = DEFAULT_PIPE_CHUNK_BYTES,
         region_allocator: Optional[Callable[[int], torch.Tensor]] = None,
+        ctrl_allocator: Optional[Callable[[int], torch.Tensor]] = None,
         max_varlen_bytes: int = 0,
         varlen_blocks: int = DEFAULT_VARLEN_BLOCKS,
         varlen_chunk_bytes: int = DEFAULT_VARLEN_CHUNK_BYTES,
@@ -556,11 +560,18 @@ class RoceOneshotAllReduce:
         stream in chunks of at least ``varlen_chunk_bytes`` through a grid of
         ``varlen_blocks``.
 
-        ``region_allocator(nbytes)``, when given, supplies the pinned region: a
-        CPU ``uint8`` tensor of at least ``nbytes`` registered with CUDA at the
-        same device address (for example a runtime package's mapped host
-        storage, which a native runtime restores at that address and drives
-        from ``native_description``).  The runtime zeroes it.
+        ``region_allocator(nbytes)``, when given, is invoked with ``total_bytes``
+        rounded up to 64 KiB even on CPU mapped-host paths and supplies the RoCE
+        payload/flag region: either a 4 KiB-aligned CPU ``uint8`` tensor
+        registered with CUDA at the same device address (mapped host, at least
+        ``total_bytes`` bytes), or a 64 KiB-aligned CUDA ``uint8`` tensor on
+        ``device`` whose backing covers the 64 KiB-rounded size (GPUDirect
+        ``dmabuf``).  When ``region_allocator`` returns a CUDA tensor,
+        ``ctrl_allocator(8192)`` optionally supplies an 8-byte-aligned 8 KiB
+        ABI-15 mapped-host control page (defaulting to a freshly allocated
+        pinned CPU buffer).  CUDA ``dmabuf`` regions support one-shot
+        collectives only (rejecting ``ring``, ``ring_open``, ``pipe_bytes``, and
+        ``max_varlen_bytes``).  The runtime zeroes both buffers.
         """
         if type(ring) is not bool or type(ring_open) is not bool:
             raise TypeError("ring and ring_open must be booleans")
@@ -672,28 +683,81 @@ class RoceOneshotAllReduce:
             ),
         )
 
+        def _validate_region(
+            tensor: torch.Tensor,
+            *,
+            name: str,
+            devices: tuple[str, ...],
+            min_bytes: int,
+            alignment: int,
+        ) -> None:
+            if (
+                tensor.device.type not in devices
+                or tensor.dtype != torch.uint8
+                or tensor.numel() < min_bytes
+                or not tensor.is_contiguous()
+                or tensor.data_ptr() % alignment
+            ):
+                kind = " or ".join(d.upper() for d in devices)
+                raise ValueError(
+                    f"{name} must return a contiguous, {alignment}-byte-aligned {kind} "
+                    f"uint8 tensor of at least {min_bytes} bytes"
+                )
+
+        self._region_is_device = False
+        self._ctrl_region: Optional[torch.Tensor] = None
         with torch.cuda.device(self.device):
-            # Pinned, zero-initialised: flags and the control record start at 0
-            # and the first sequence number is 1.
+            # Pinned host or GPUDirect dmabuf device VRAM, zero-initialised: flags and
+            # the control record start at 0 and the first sequence number is 1.
             if region_allocator is None:
                 self._region = torch.zeros(
                     self._layout.total_bytes, dtype=torch.uint8, pin_memory=True
                 )
             else:
-                region = region_allocator(self._layout.total_bytes)
-                if (
-                    region.device.type != "cpu"
-                    or region.dtype != torch.uint8
-                    or region.numel() < self._layout.total_bytes
-                    or not region.is_contiguous()
-                    or region.data_ptr() % _SLOT_ALIGNMENT
+                dmabuf_bytes = _align_up(self._layout.total_bytes, _DMABUF_ALIGNMENT)
+                region = region_allocator(dmabuf_bytes)
+                is_cuda = region.device.type == "cuda"
+                _validate_region(
+                    region,
+                    name="region_allocator",
+                    devices=("cpu", "cuda"),
+                    min_bytes=dmabuf_bytes if is_cuda else self._layout.total_bytes,
+                    alignment=_DMABUF_ALIGNMENT if is_cuda else _SLOT_ALIGNMENT,
+                )
+                if is_cuda and region.device != self.device:
+                    raise ValueError(
+                        f"CUDA region_allocator tensor is on {region.device}, expected {self.device}"
+                    )
+                if is_cuda and (
+                    self.ring
+                    or self.ring_open
+                    or self._layout.pipe_bytes
+                    or self._layout.varlen_bytes
                 ):
                     raise ValueError(
-                        "region_allocator must return a contiguous, page-aligned CPU "
-                        f"uint8 tensor of at least {self._layout.total_bytes} bytes"
+                        "CUDA GPUDirect dmabuf region_allocator does not support ring, "
+                        "ring_open, pipe_bytes, or max_varlen_bytes"
                     )
                 self._region = region[: self._layout.total_bytes]
                 self._region.zero_()
+                if is_cuda:
+                    self._region_is_device = True
+                    torch.cuda.synchronize(self.device)
+                    if ctrl_allocator is None:
+                        self._ctrl_region = torch.zeros(
+                            _CTRL_BYTES, dtype=torch.uint8, pin_memory=True
+                        )
+                    else:
+                        ctrl = ctrl_allocator(_CTRL_BYTES)
+                        _validate_region(
+                            ctrl,
+                            name="ctrl_allocator",
+                            devices=("cpu",),
+                            min_bytes=_CTRL_BYTES,
+                            alignment=_CTRL_ALIGNMENT,
+                        )
+                        self._ctrl_region = ctrl[:_CTRL_BYTES]
+                        self._ctrl_region.zero_()
             # Four u64 sequence words precede u32 arrival counters. Stage and
             # tail arrivals have one counter per power-of-two launch grid;
             # pipelined and variable-length paths have per-chunk counters.
@@ -712,22 +776,30 @@ class RoceOneshotAllReduce:
             )
             self._counters_u64 = self._counters[:32].view(torch.uint64)
         host_ptr = self._region.data_ptr()
-        if host_ptr % 8 != 0 or self._region.storage_offset() % 8 != 0:
-            raise ValueError("RoCE region must be 8-byte aligned for ABI 15 64-bit control words")
-        device_ptr = self._device_pointer(host_ptr)
-        if device_ptr != host_ptr:
-            raise RuntimeError(
-                "RoCE all-reduce needs host pointers that are directly device "
-                "accessible (integrated GPU with unified addressing)"
-            )
         self._recv_base = host_ptr + self._layout.recv_off
         self._flag_base = host_ptr + self._layout.flag_off
         self._send_base = host_ptr + self._layout.send_off
-        self._ctrl_base = host_ptr + self._layout.ctrl_off
         # ABI 15 stores seq/error as u64 and diagnostics at bytes 0x30..0x3b.
-        ctrl_offset = self._layout.ctrl_off
-        self._ctrl_u64 = self._region[ctrl_offset : ctrl_offset + 16].view(torch.uint64)
-        self._ctrl_u32 = self._region[ctrl_offset : ctrl_offset + 64].view(torch.uint32)
+        if self._region_is_device:
+            assert self._ctrl_region is not None
+            ctrl_tensor, ctrl_offset = self._ctrl_region, 0
+            align_err = "RoCE control page must be 8-byte aligned for ABI 15 64-bit control words"
+            ptr_err = "RoCE split-region dmabuf needs host ctrl pointers that are directly device accessible"
+        else:
+            ctrl_tensor, ctrl_offset = self._region, self._layout.ctrl_off
+            align_err = "RoCE region must be 8-byte aligned for ABI 15 64-bit control words"
+            ptr_err = (
+                "RoCE all-reduce needs host pointers that are directly device "
+                "accessible (integrated GPU with unified addressing)"
+            )
+        ctrl_host_ptr = ctrl_tensor.data_ptr()
+        if ctrl_host_ptr % 8 != 0 or ctrl_tensor.storage_offset() % 8 != 0:
+            raise ValueError(align_err)
+        if self._device_pointer(ctrl_host_ptr) != ctrl_host_ptr:
+            raise RuntimeError(ptr_err)
+        self._ctrl_base = ctrl_host_ptr + ctrl_offset
+        self._ctrl_u64 = ctrl_tensor[ctrl_offset : ctrl_offset + 16].view(torch.uint64)
+        self._ctrl_u32 = ctrl_tensor[ctrl_offset : ctrl_offset + 64].view(torch.uint32)
         self._error_word = self._ctrl_u64[1:2]
         # NumPy views keep per-launch health checks on host memory.
         self._ctrl_u64_np = self._ctrl_u64.numpy()
@@ -754,21 +826,23 @@ class RoceOneshotAllReduce:
                 gid_indices=gid_indices,
             )
             self.gid_index = self.gid_indices[0]
-            self._proxy = Proxy(
-                world_size=self.world_size,
-                rank=self.rank,
-                hca_names=self.hca_names,
-                gid_index=self.gid_indices,
-                region_ptr=host_ptr,
-                region_bytes=self._layout.total_bytes,
-                slot_bytes=slot_bytes,
-                pipe_bytes=self._layout.pipe_bytes,
-                varlen_bytes=self._layout.varlen_bytes,
-                ring=ring,
-                ring_open=self.ring_open,
-                lanes=self.lanes,
-                traffic_class=self.traffic_class,
-            )
+            with torch.cuda.device(self.device):
+                self._proxy = Proxy(
+                    world_size=self.world_size,
+                    rank=self.rank,
+                    hca_names=self.hca_names,
+                    gid_index=self.gid_indices,
+                    region_ptr=host_ptr,
+                    region_bytes=self._layout.total_bytes,
+                    slot_bytes=slot_bytes,
+                    pipe_bytes=self._layout.pipe_bytes,
+                    varlen_bytes=self._layout.varlen_bytes,
+                    ring=ring,
+                    ring_open=self.ring_open,
+                    lanes=self.lanes,
+                    traffic_class=self.traffic_class,
+                    ctrl_ptr=self._ctrl_base if self._region_is_device else 0,
+                )
             blob = self._proxy.local_blob()
             endpoints = local_endpoints(
                 self.hca_names, self.gid_indices, root=_INFINIBAND_ROOT
@@ -838,7 +912,12 @@ class RoceOneshotAllReduce:
                 ring_open=self.ring_open,
             )
             self._proxy.connect([s[1] for s in statuses], self.routes)
-            if self.relay and not (self.ring or self.ring_open):
+            if (
+                self.relay
+                and self.pipe_bytes > 0
+                and not (self.ring or self.ring_open)
+                and not self._region_is_device
+            ):
                 self.relay_plan = relay_plan(all_endpoints, self.rank, self.rail_count)
             if self.relay_plan is not None:
                 self._proxy.set_relay(self.relay_plan)
@@ -1756,7 +1835,10 @@ class RoceOneshotAllReduce:
         (local HCA index, peer HCA index per rail) are the ones this setup
         verified; a restoring host must expose the same devices.  The proxy
         ABI pins the region layout and the doorbell protocol.  The kernel's
-        64-bit error word is ``ctrl_offset + 8`` in the 8192-byte control page.
+        64-bit error word is ``ctrl_offset + 8`` in the 8192-byte control page
+        for mapped-host regions, or ``ctrl_address + 8`` in the separate
+        8192-byte mapped-host control page when
+        ``region_memory == "ROCE_REGION_MEMORY_DEVICE_DMABUF"``.
         Device counters begin with four u64 words (epoch, poison, ring step-1
         ready, ring step-2 ready), followed by u32 arrival counters at byte 32.
 
@@ -1801,6 +1883,14 @@ class RoceOneshotAllReduce:
             "lanes": self.lanes,
             "relay_plan": None if self.relay_plan is None else list(self.relay_plan),
             "routes": [[list(link) for link in links] for links in self.routes],
+            **(
+                {
+                    "ctrl_address": self._ctrl_base,
+                    "region_memory": "ROCE_REGION_MEMORY_DEVICE_DMABUF",
+                }
+                if self._region_is_device
+                else {}
+            ),
         }
 
     @property

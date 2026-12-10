@@ -92,6 +92,12 @@ pub struct RoceSpec {
     /// Per-rank capacity of the variable-length all-gather area (0 without one).
     pub varlen_bytes: u64,
     pub ctrl_offset: u64,
+    /// True when the RoCE payload/flag region resides in `Memory::Device` (GPUDirect dmabuf,
+    /// proxy ABI 15) with a separate 8 KiB `Memory::MappedHost` control allocation at
+    /// `ctrl_address`.
+    pub region_is_device: bool,
+    /// Host- and GPU-accessible virtual address of the RoCE control record.
+    pub ctrl_address: u64,
     /// True when any captured graph in this rank launches a closed-ring 1-hop collective kernel
     /// (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires `Shape::Ring`
     /// (`--roce-ring --roce-proxy`).
@@ -131,7 +137,9 @@ fn roce_spec(
     wire: protobuf::wire::RoceTransport,
     core: &super::format::Core,
 ) -> Result<RoceSpec> {
-    let spec = RoceSpec {
+    let region_memory = protobuf::wire::RoceRegionMemory::try_from(wire.region_memory)
+        .map_err(|_| invalid(format!("unsupported RoCE region memory kind {}", wire.region_memory)))?;
+    let mut spec = RoceSpec {
         proxy_abi: wire.proxy_abi,
         world: wire.world as usize,
         rank: wire.rank as usize,
@@ -143,6 +151,8 @@ fn roce_spec(
         pipe_bytes: wire.pipe_bytes,
         varlen_bytes: wire.varlen_bytes,
         ctrl_offset: wire.ctrl_offset,
+        region_is_device: false,
+        ctrl_address: 0,
         requires_closed_ring_proxy: core_uses_closed_ring_collectives(core),
     };
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
@@ -168,15 +178,6 @@ fn roce_spec(
     };
     let ctrl_bytes = seq_abi.ctrl_bytes();
     if spec.region_bytes == 0
-        || spec
-            .ctrl_offset
-            .checked_add(ctrl_bytes)
-            .is_none_or(|end| end > spec.region_bytes)
-        || !within(
-            spec.region_address,
-            spec.region_bytes,
-            super::format::Memory::MappedHost,
-        )
         || !within(
             spec.counters_address,
             spec.counters_bytes,
@@ -187,7 +188,75 @@ fn roce_spec(
             "RoCE transport memory must lie in the rank's mapped host and device allocations",
         ));
     }
+    match region_memory {
+        protobuf::wire::RoceRegionMemory::Unspecified
+        | protobuf::wire::RoceRegionMemory::MappedHost => {
+            if wire.ctrl_address != 0 {
+                return Err(invalid(
+                    "MappedHost RoCE transport must not set separate ctrl_address",
+                ));
+            }
+            if spec
+                .ctrl_offset
+                .checked_add(ctrl_bytes)
+                .is_none_or(|end| end > spec.region_bytes)
+                || !within(
+                    spec.region_address,
+                    spec.region_bytes,
+                    super::format::Memory::MappedHost,
+                )
+            {
+                return Err(invalid(
+                    "RoCE transport memory must lie in the rank's mapped host and device allocations",
+                ));
+            }
+            spec.ctrl_address = spec.region_address + spec.ctrl_offset;
+        }
+        protobuf::wire::RoceRegionMemory::DeviceDmabuf => {
+            if !matches!(seq_abi, crate::execution::roce_proxy::RoceSeqAbi::V15U64) {
+                return Err(invalid(
+                    "device-resident RoCE dmabuf region requires proxy ABI 15",
+                ));
+            }
+            if spec.pipe_bytes != 0 || spec.varlen_bytes != 0 {
+                return Err(invalid(
+                    "device-resident RoCE dmabuf region does not support pipe_bytes or varlen_bytes",
+                ));
+            }
+            let aligned_bytes = spec
+                .region_bytes
+                .checked_next_multiple_of(65536)
+                .ok_or_else(|| {
+                    invalid("device-resident RoCE dmabuf region size overflows 64 KiB alignment")
+                })?;
+            let seq_align = u64::from(seq_abi.flag_bytes());
+            if wire.ctrl_address == 0
+                || wire.ctrl_address % seq_align != 0
+                || spec.region_address % 65536 != 0
+                || !within(wire.ctrl_address, ctrl_bytes, super::format::Memory::MappedHost)
+                || !within(
+                    spec.region_address,
+                    aligned_bytes,
+                    super::format::Memory::Device,
+                )
+            {
+                return Err(invalid(format!(
+                    "device-resident RoCE transport requires 64 KiB-aligned Memory::Device region covering its 64 KiB-rounded extent and {ctrl_bytes}-byte {seq_align}-byte-aligned Memory::MappedHost ctrl_address"
+                )));
+            }
+            spec.region_is_device = true;
+            spec.ctrl_address = wire.ctrl_address;
+        }
+    }
     Ok(spec)
+}
+
+/// Returns true when a `Memory::Device` allocation must remain physically mapped across CUDA VMM
+/// sleep/wake because live RoCE kernels or RDMA `ibv_reg_dmabuf_mr` MRs reference it.
+fn roce_allocation_requires_vmm_pin(address: u64, nbytes: u64, spec: &RoceSpec) -> bool {
+    super::sleep::range_overlaps(address, nbytes, spec.counters_address, spec.counters_bytes)
+        || (spec.region_is_device
+            && super::sleep::range_overlaps(address, nbytes, spec.region_address, spec.region_bytes))
 }
 
 fn validate_persistent_worker_topology(
@@ -1205,6 +1274,12 @@ impl NativeModel {
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
                 rank.rank = owner;
+                rank.roce_dmabuf_range = model
+                    .roce
+                    .get(owner)
+                    .and_then(Option::as_ref)
+                    .filter(|spec| spec.region_is_device)
+                    .map(|spec| (spec.region_address, spec.region_bytes));
                 for (&address, readers) in &peer_readers[owner] {
                     rank.peer_readers.insert(
                         address,
@@ -2602,11 +2677,7 @@ impl NativeModel {
             .enumerate()
         {
             device_plan.rebind_to_direct()?;
-            let roce_counters = self
-                .roce
-                .get(idx)
-                .and_then(Option::as_ref)
-                .map(|spec| (spec.counters_address, spec.counters_bytes));
+            let roce_spec_opt = self.roce.get(idx).and_then(Option::as_ref);
             let mut pinned = HashSet::new();
             let mut zero_on_level2 = HashSet::new();
             let mut relocations = Vec::new();
@@ -2646,12 +2717,11 @@ impl NativeModel {
                 if storage.nbytes == 0 {
                     continue;
                 }
-                if let Some((c_addr, c_bytes)) = roce_counters
-                    && super::sleep::range_overlaps(
+                if let Some(spec) = roce_spec_opt
+                    && roce_allocation_requires_vmm_pin(
                         storage.address,
                         storage.nbytes as u64,
-                        c_addr,
-                        c_bytes,
+                        spec,
                     )
                 {
                     pinned.insert(allocation.name.clone());
@@ -2716,6 +2786,22 @@ impl NativeModel {
     /// The RoCE transport local rank `rank` launches, if any.
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
+    }
+
+    /// Export a Linux dma-buf FD for local rank `rank`'s device-resident RoCE region, or
+    /// `Ok(None)` when the rank uses legacy `MappedHost` RoCE storage.
+    #[cfg(target_os = "linux")]
+    pub fn export_roce_dmabuf_fd(&self, rank: usize) -> Result<Option<std::os::fd::OwnedFd>> {
+        let Some(spec) = self.roce(rank).filter(|s| s.region_is_device) else {
+            return Ok(None);
+        };
+        let resources = self
+            .ranks
+            .get(rank)
+            .ok_or_else(|| invalid(format!("RoCE local rank {rank} is not loaded")))?;
+        resources
+            .export_dmabuf_fd(spec.region_address, spec.region_bytes)
+            .map(Some)
     }
 }
 
@@ -3778,40 +3864,15 @@ mod identity_tests {
 
     #[test]
     fn roce_spec_detects_closed_ring_collectives_from_captured_graphs_at_same_abi() {
-        use super::super::format::{Allocation, Function, Graph};
+        use super::super::format::{Function, Graph};
 
-        let make_core = |symbols: &[&str], graph_funcs: &[usize]| Core {
-            resources: std::collections::HashMap::new(),
-            events: vec![],
-            architecture: [12, 1],
-            allocations: vec![
-                Allocation {
-                    name: "host-0".into(),
-                    nbytes: 65536,
-                    alignment: 4096,
-                    file: None,
-                    data_spans: vec![],
-                    sources: vec![],
-                    relocations: vec![],
-                    address: Some(0x1000_0000),
-                    memory: Memory::MappedHost,
-                    sizing: None,
-                },
-                Allocation {
-                    name: "device-0".into(),
-                    nbytes: 4096,
-                    alignment: 4096,
-                    file: None,
-                    data_spans: vec![],
-                    sources: vec![],
-                    relocations: vec![],
-                    address: Some(0x2000_0000),
-                    memory: Memory::Device,
-                    sizing: None,
-                },
-            ],
-            modules: vec![],
-            functions: symbols
+        let make_core = |symbols: &[&str], graph_funcs: &[usize]| {
+            let mut core = test_roce_core(vec![
+                test_alloc("host-0", Memory::MappedHost, 0x1000_0000, 65536),
+                test_alloc("device-0", Memory::Device, 0x2000_0000, 4096),
+            ]);
+            core.architecture = [12, 1];
+            core.functions = symbols
                 .iter()
                 .enumerate()
                 .map(|(id, sym)| Function {
@@ -3821,8 +3882,8 @@ mod identity_tests {
                     parameter_sizes: vec![],
                     attributes: vec![],
                 })
-                .collect(),
-            graphs: vec![Graph {
+                .collect();
+            core.graphs = vec![Graph {
                 name: "decode_1".into(),
                 flags: 0,
                 resource: "g0".into(),
@@ -3831,12 +3892,8 @@ mod identity_tests {
                 functions: graph_funcs.to_vec(),
                 min_compute_sms: 0,
                 max_cluster_size: 0,
-            }],
-            reservations: vec![],
-            execution: None,
-            context: super::super::format::Context::default(),
-            strided_initializers: vec![],
-            external_extents: vec![],
+            }];
+            core
         };
         let wire = || protobuf::wire::RoceTransport {
             proxy_abi: 14,
@@ -3850,6 +3907,8 @@ mod identity_tests {
             pipe_bytes: 4096,
             ctrl_offset: 4096,
             varlen_bytes: 4096,
+            ctrl_address: 0,
+            region_memory: protobuf::wire::RoceRegionMemory::Unspecified as i32,
         };
 
         let ring2_core = make_core(
@@ -4637,5 +4696,212 @@ mod identity_tests {
         assert!(resolve_wake_tuning_graphs(&oob, &names, &executables, &allocations).is_empty());
 
         assert!(resolve_wake_tuning_graphs(&exec, &names, &executables[..1], &allocations).is_empty());
+    }
+
+    fn test_alloc(
+        name: &str,
+        memory: Memory,
+        address: u64,
+        nbytes: usize,
+    ) -> super::super::format::Allocation {
+        super::super::format::Allocation {
+            name: name.into(),
+            memory,
+            nbytes,
+            alignment: 4096,
+            address: Some(address),
+            sizing: None,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+        }
+    }
+
+    fn test_roce_core(
+        allocations: Vec<super::super::format::Allocation>,
+    ) -> super::super::format::Core {
+        super::super::format::Core {
+            resources: std::collections::HashMap::new(),
+            architecture: [12, 0],
+            allocations,
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: super::super::format::Context::default(),
+            events: vec![],
+            strided_initializers: vec![],
+            external_extents: vec![],
+        }
+    }
+
+    #[test]
+    fn roce_spec_supports_legacy_mapped_host_and_typed_device_dmabuf() {
+        // Legacy core omits fields 17..18 (ctrl_address=0, region_memory=UNSPECIFIED) -> MappedHost.
+        let legacy_core = test_roce_core(vec![
+            test_alloc("host-0", Memory::MappedHost, 0x1000_0000, 65536),
+            test_alloc("device-0", Memory::Device, 0x2000_0000, 4096),
+        ]);
+        let legacy_wire = protobuf::wire::RoceTransport {
+            proxy_abi: 14,
+            world: 4,
+            rank: 0,
+            region_address: 0x1000_0000,
+            region_bytes: 65536,
+            counters_address: 0x2000_0000,
+            counters_bytes: 4096,
+            slot_bytes: 4096,
+            pipe_bytes: 4096,
+            ctrl_offset: 4096,
+            varlen_bytes: 0,
+            ctrl_address: 0,
+            region_memory: protobuf::wire::RoceRegionMemory::Unspecified as i32,
+        };
+        for kind in [
+            protobuf::wire::RoceRegionMemory::Unspecified,
+            protobuf::wire::RoceRegionMemory::MappedHost,
+        ] {
+            for abi in [14u32, 15u32] {
+                let wire = protobuf::wire::RoceTransport {
+                    proxy_abi: abi,
+                    region_memory: kind as i32,
+                    ..legacy_wire.clone()
+                };
+                let spec = roce_spec(wire.clone(), &legacy_core).unwrap();
+                assert!(!spec.region_is_device);
+                assert_eq!(spec.ctrl_address, 0x1000_0000 + 4096);
+                assert!(
+                    roce_spec(
+                        protobuf::wire::RoceTransport {
+                            ctrl_address: 0x3000_0000,
+                            ..wire
+                        },
+                        &legacy_core,
+                    )
+                    .is_err()
+                );
+            }
+        }
+
+        // Typed DEVICE_DMABUF on ABI 15 requires an 8 KiB host ctrl page with arbitrary allocation names.
+        let core_with = |ctrl_mem, ctrl_len, reg_mem, reg_len| {
+            test_roce_core(vec![
+                test_alloc("custom-host-ctrl", ctrl_mem, 0x3000_0000, ctrl_len),
+                test_alloc("custom-dev-buf", reg_mem, 0x4000_0000, reg_len),
+                test_alloc("custom-counters", Memory::Device, 0x5000_0000, 4096),
+            ])
+        };
+        let dmabuf_core = core_with(Memory::MappedHost, 8192, Memory::Device, 65536);
+        let dmabuf_wire = protobuf::wire::RoceTransport {
+            proxy_abi: 15,
+            world: 2,
+            region_address: 0x4000_0000,
+            counters_address: 0x5000_0000,
+            pipe_bytes: 0,
+            ctrl_offset: 57344,
+            ctrl_address: 0x3000_0000,
+            region_memory: protobuf::wire::RoceRegionMemory::DeviceDmabuf as i32,
+            ..legacy_wire
+        };
+        let dmabuf_spec = roce_spec(dmabuf_wire.clone(), &dmabuf_core).unwrap();
+        assert!(dmabuf_spec.region_is_device);
+        assert_eq!(dmabuf_spec.ctrl_address, 0x3000_0000);
+
+        // Missing ctrl_address, non-8-byte-aligned ctrl_address on ABI 15, non-zero pipe/varlen,
+        // unknown kind, and overflow must fail closed.
+        for bad in [
+            protobuf::wire::RoceTransport { ctrl_address: 0, ..dmabuf_wire.clone() },
+            protobuf::wire::RoceTransport { ctrl_address: 0x3000_0004, ..dmabuf_wire.clone() },
+            protobuf::wire::RoceTransport { pipe_bytes: 4096, ..dmabuf_wire.clone() },
+            protobuf::wire::RoceTransport { varlen_bytes: 4096, ..dmabuf_wire.clone() },
+            protobuf::wire::RoceTransport { region_memory: 99, ..dmabuf_wire.clone() },
+            protobuf::wire::RoceTransport { region_bytes: u64::MAX, ..dmabuf_wire.clone() },
+        ] {
+            assert!(roce_spec(bad, &dmabuf_core).is_err());
+        }
+
+        // Wrong memory placement (MappedHost region or Device ctrl) and short ctrl (<8192 for ABI 15) fail closed.
+        assert!(roce_spec(dmabuf_wire.clone(), &core_with(Memory::MappedHost, 8192, Memory::MappedHost, 65536)).is_err());
+        assert!(roce_spec(dmabuf_wire.clone(), &core_with(Memory::Device, 8192, Memory::Device, 65536)).is_err());
+        let short_ctrl_core = core_with(Memory::MappedHost, 4096, Memory::Device, 65536);
+        assert!(roce_spec(dmabuf_wire.clone(), &short_ctrl_core).is_err());
+        // Legacy 32-bit ABIs (9/10/11/14) are rejected for DeviceDmabuf even with an 8 KiB ctrl page.
+        for legacy_abi in [9, 10, 11, 14] {
+            for core in [&short_ctrl_core, &dmabuf_core] {
+                let err = roce_spec(
+                    protobuf::wire::RoceTransport {
+                        proxy_abi: legacy_abi,
+                        ctrl_offset: 61440,
+                        ..dmabuf_wire.clone()
+                    },
+                    core,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("requires proxy ABI 15"), "ABI {legacy_abi}: {err}");
+            }
+        }
+
+        // Non-64 KiB region_address alignment and uncontained 64 KiB-rounded backing extent fail closed.
+        assert!(
+            roce_spec(
+                protobuf::wire::RoceTransport {
+                    region_address: 0x4000_1000,
+                    ..dmabuf_wire.clone()
+                },
+                &core_with(Memory::MappedHost, 8192, Memory::Device, 131072),
+            )
+            .is_err()
+        );
+        assert!(
+            roce_spec(
+                protobuf::wire::RoceTransport {
+                    region_bytes: 61440,
+                    ..dmabuf_wire
+                },
+                &core_with(Memory::MappedHost, 8192, Memory::Device, 61440),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dmabuf_pinned_during_vmm_sleep() {
+        let dmabuf_spec = RoceSpec {
+            proxy_abi: 15,
+            world: 2,
+            rank: 0,
+            region_address: 0x4000_0000,
+            region_bytes: 65536,
+            counters_address: 0x5000_0000,
+            counters_bytes: 4096,
+            slot_bytes: 4096,
+            pipe_bytes: 0,
+            varlen_bytes: 0,
+            ctrl_offset: 57344,
+            region_is_device: true,
+            ctrl_address: 0x3000_0000,
+            requires_closed_ring_proxy: false,
+        };
+        // Device dmabuf region and counters stay pinned across VMM sleep/wake; unrelated device
+        // allocations and legacy MappedHost region_address ranges stay unpinned.
+        let host_spec = RoceSpec {
+            region_is_device: false,
+            ..dmabuf_spec.clone()
+        };
+        for (spec, address, nbytes, expected) in [
+            (&dmabuf_spec, 0x4000_0000, 65536, true),
+            (&dmabuf_spec, 0x5000_0000, 4096, true),
+            (&dmabuf_spec, 0x6000_0000, 1 << 20, false),
+            (&host_spec, 0x4000_0000, 65536, false),
+            (&host_spec, 0x5000_0000, 4096, true),
+        ] {
+            assert_eq!(
+                roce_allocation_requires_vmm_pin(address, nbytes, spec),
+                expected
+            );
+        }
     }
 }

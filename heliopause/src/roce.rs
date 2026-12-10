@@ -21,7 +21,12 @@ use helios_core::execution::roce_proxy::{
     ROCE_ABI_VERSION, ROCE_BLOB_BYTES, RoceSeqAbi, roce_layout_for_abi,
 };
 #[cfg(target_os = "linux")]
-use helios_core::execution::roce_proxy::RoceProxy;
+use std::os::fd::AsRawFd;
+
+#[cfg(target_os = "linux")]
+use helios_core::execution::roce_proxy::{LiveVerbs, RoceProxy};
+#[cfg(target_os = "linux")]
+use helios_core::runtime_core::driver::Driver;
 
 /// RoCE proxy ABI version bound to `ignition.components.roce`'s CuTe kernels (`15`).
 #[pyfunction]
@@ -79,6 +84,20 @@ impl PyRoceProxy {
 impl PyRoceProxy {
     #[new]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        world,
+        rank,
+        hca_names,
+        gid_indices,
+        traffic_class,
+        n_lane,
+        region_addr,
+        region_bytes,
+        slot_bytes,
+        pipe_bytes,
+        varlen_bytes,
+        ctrl_addr=0,
+    ))]
     fn new(
         world: usize,
         rank: usize,
@@ -91,14 +110,28 @@ impl PyRoceProxy {
         slot_bytes: u64,
         pipe_bytes: u64,
         varlen_bytes: u64,
+        ctrl_addr: u64,
     ) -> PyResult<Self> {
         if region_addr == 0 {
             return Err(PyValueError::new_err("RoCE region address is null"));
         }
         let name_refs: Vec<&str> = hca_names.iter().map(|s| s.as_str()).collect();
-        // SAFETY: Caller (`ignition.components.roce`) keeps the pinned region alive until `close()`.
+        let (_dmabuf_guard, dmabuf) = if ctrl_addr != 0 {
+            let driver = Driver::load().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            // SAFETY: Caller enters `torch.cuda.device(self.device)` and keeps the device region alive.
+            let owned = unsafe { driver.export_dmabuf_fd(region_addr, region_bytes) }
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            let raw = owned.as_raw_fd();
+            (Some(owned), Some((ctrl_addr as *mut u8, raw)))
+        } else {
+            (None, None)
+        };
+        // SAFETY: Caller (`ignition.components.roce`) keeps the pinned/device region and optional
+        // host control page alive until `close()`.
         let proxy = unsafe {
-            RoceProxy::create_with_gids(
+            RoceProxy::create_with_backend_and_dmabuf(
+                LiveVerbs,
+                RoceSeqAbi::V15U64,
                 world,
                 rank,
                 &name_refs,
@@ -107,6 +140,7 @@ impl PyRoceProxy {
                 n_lane,
                 region_addr as *mut u8,
                 region_bytes,
+                dmabuf,
                 slot_bytes,
                 pipe_bytes,
                 varlen_bytes,

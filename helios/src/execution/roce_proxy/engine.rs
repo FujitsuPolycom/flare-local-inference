@@ -144,6 +144,11 @@ struct ProxyCore<B: VerbsBackend> {
     hcas: Vec<HcaState<B>>,
     region: *mut u8,
     region_bytes: usize,
+    /// Host-accessible control page (`region + ctrl_off` for MappedHost, or a separate
+    /// MappedHost buffer of `ctrl_bytes` bytes when `region_is_dmabuf` is true). Host CPU
+    /// never dereferences `region` when `region_is_dmabuf` is true.
+    ctrl: *mut u8,
+    region_is_dmabuf: bool,
     slot_bytes: u64,
     recv_off: u64,
     flag_off: u64,
@@ -213,17 +218,16 @@ impl<B: VerbsBackend> ProxyCore<B> {
     #[inline]
     fn ctrl_u32_at_byte(&self, byte_off: usize) -> &AtomicU32 {
         debug_assert!(byte_off % 4 == 0 && byte_off + 4 <= self.ctrl_bytes as usize);
-        // SAFETY: `ctrl_off..ctrl_off+ctrl_bytes` lies within the validated pinned region,
-        // and `ctrl_off` is a multiple of 512 bytes.
-        unsafe { &*(self.region.add(self.ctrl_off as usize + byte_off) as *const AtomicU32) }
+        // SAFETY: `self.ctrl..self.ctrl+ctrl_bytes` lies in host-mapped memory (never GPU VRAM dmabuf).
+        unsafe { &*(self.ctrl.add(byte_off) as *const AtomicU32) }
     }
 
     #[inline]
     fn ctrl_u64_at_byte(&self, byte_off: usize) -> &AtomicU64 {
         debug_assert!(byte_off % 8 == 0 && byte_off + 8 <= self.ctrl_bytes as usize);
-        // SAFETY: `ctrl_off..ctrl_off+ctrl_bytes` lies within the validated pinned region,
-        // and `ctrl_off` is a multiple of 512 bytes (8-byte aligned).
-        unsafe { &*(self.region.add(self.ctrl_off as usize + byte_off) as *const AtomicU64) }
+        // SAFETY: `self.ctrl..self.ctrl+ctrl_bytes` lies in 8-byte-aligned host-mapped memory
+        // (never GPU VRAM dmabuf).
+        unsafe { &*(self.ctrl.add(byte_off) as *const AtomicU64) }
     }
 
     #[inline]
@@ -314,6 +318,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
 
     #[inline]
     fn load_region_flag(&self, byte_offset: u64) -> u64 {
+        debug_assert!(!self.region_is_dmabuf);
         match self.seq_abi {
             RoceSeqAbi::V14U32 => {
                 debug_assert!(byte_offset % 4 == 0 && (byte_offset as usize) + 4 <= self.region_bytes);
@@ -595,7 +600,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 lkey,
                 remote_addr: mailbox + std::mem::offset_of!(RingMailbox, data) as u64,
                 rkey,
-                inline: nbytes <= max_inline,
+                inline: !self.region_is_dmabuf && nbytes <= max_inline,
                 signaled: false,
             };
             self.backend
@@ -938,7 +943,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 lkey: hca.mr_lkey,
                 remote_addr,
                 rkey,
-                inline: bytes <= hca.max_inline,
+                inline: !self.region_is_dmabuf && bytes <= hca.max_inline,
                 signaled: !with_flag,
             };
             if with_flag {
@@ -2294,6 +2299,82 @@ impl<B: VerbsBackend> RoceProxy<B> {
         pipe_bytes: u64,
         varlen_bytes: u64,
     ) -> Result<Self, String> {
+        unsafe {
+            Self::create_with_backend_and_dmabuf(
+                backend,
+                seq_abi,
+                world,
+                rank,
+                hca_names,
+                gid_indices,
+                traffic_class,
+                n_lane,
+                region,
+                region_bytes,
+                None,
+                slot_bytes,
+                pipe_bytes,
+                varlen_bytes,
+            )
+        }
+    }
+
+    /// Create a RoCE proxy with optional GPUDirect `dmabuf` split region using an explicit
+    /// `VerbsBackend` and shared-memory sequence ABI.
+    ///
+    /// # Safety
+    /// `region..region+region_bytes` must outlive the proxy. When `dmabuf` is
+    /// `Some((ctrl_region, fd))`, `seq_abi` must be [`RoceSeqAbi::V15U64`], `ctrl_region` must
+    /// point to a live host-mapped 8 KiB, 8-byte-aligned control buffer, and `fd` must be a valid
+    /// dma-buf FD covering the 64 KiB-aligned backing of `region`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn create_with_backend_and_dmabuf(
+        backend: B,
+        seq_abi: RoceSeqAbi,
+        world: usize,
+        rank: usize,
+        hca_names: &[&str],
+        gid_indices: &[i32],
+        traffic_class: i32,
+        n_lane: usize,
+        region: *mut u8,
+        region_bytes: u64,
+        dmabuf: Option<(*mut u8, i32)>,
+        slot_bytes: u64,
+        pipe_bytes: u64,
+        varlen_bytes: u64,
+    ) -> Result<Self, String> {
+        let dmabuf_spec = match dmabuf {
+            Some((ctrl_region, fd)) => {
+                if !matches!(seq_abi, RoceSeqAbi::V15U64) {
+                    return Err("dmabuf device region requires ABI 15".into());
+                }
+                if fd < 0 {
+                    return Err("dmabuf file descriptor must be non-negative".into());
+                }
+                if ctrl_region.is_null() {
+                    return Err("dmabuf region requires a separate host ctrl_region".into());
+                }
+                if (ctrl_region as usize) % (seq_abi.flag_bytes() as usize) != 0 {
+                    return Err("dmabuf ctrl_region address is misaligned".into());
+                }
+                if pipe_bytes != 0 || varlen_bytes != 0 {
+                    return Err(
+                        "dmabuf region does not support pipe_bytes or varlen_bytes".into(),
+                    );
+                }
+                if (region as usize) % 65536 != 0 {
+                    return Err("dmabuf region address must be 64 KiB aligned".into());
+                }
+                let len = usize::try_from(region_bytes)
+                    .ok()
+                    .and_then(|n| n.checked_next_multiple_of(65536))
+                    .ok_or_else(|| "dmabuf region size overflows 64 KiB alignment".to_string())?;
+                Some((ctrl_region, fd, len))
+            }
+            None => None,
+        };
+        let region_is_dmabuf = dmabuf_spec.is_some();
         let Some(layout) =
             roce_layout_for_abi(seq_abi, world, slot_bytes, pipe_bytes, varlen_bytes)
         else {
@@ -2317,6 +2398,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
             }
         }
 
+        let ctrl = dmabuf_spec
+            .map(|(ctrl_region, _, _)| ctrl_region)
+            .unwrap_or_else(|| unsafe { region.add(layout.ctrl_off as usize) });
         let n_hca = hca_names.len();
         let status = Arc::new(SharedStatus::new());
         let mut core = Box::new(ProxyCore {
@@ -2333,6 +2417,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
             hcas: Vec::with_capacity(n_hca),
             region,
             region_bytes: region_bytes as usize,
+            ctrl,
+            region_is_dmabuf,
             slot_bytes,
             recv_off: layout.recv_off,
             flag_off: layout.flag_off,
@@ -2377,13 +2463,14 @@ impl<B: VerbsBackend> RoceProxy<B> {
         for h in 0..n_hca {
             let gid_u8 = gid_indices[h] as u8;
             let (handle, port) = core.backend.open_hca(hca_names[h], gid_u8)?;
-            let reg = match unsafe { core.backend.reg_mr(handle, region, region_bytes as usize) } {
-                Ok(reg) => reg,
-                Err(e) => {
-                    core.backend.close_hca(handle);
-                    return Err(format!("ibv_reg_mr(pinned region): {e}"));
-                }
-            };
+            let reg = if let Some((_, fd, len)) = dmabuf_spec {
+                unsafe { core.backend.reg_dmabuf_mr(handle, 0, len, region as u64, fd) }
+                    .map_err(|e| format!("ibv_reg_dmabuf_mr(device region): {e}"))
+            } else {
+                unsafe { core.backend.reg_mr(handle, region, region_bytes as usize) }
+                    .map_err(|e| format!("ibv_reg_mr(pinned region): {e}"))
+            }
+            .inspect_err(|_| core.backend.close_hca(handle))?;
             let cqe = (ROCE_SEND_DEPTH as i32) * (ROCE_MAX_PEERS as i32) * (n_lane as i32);
             let cq = match core.backend.create_cq(handle, cqe) {
                 Ok(cq) => cq,
@@ -2471,6 +2558,11 @@ impl<B: VerbsBackend> RoceProxy<B> {
 
     fn enable_ring_mode(&self, open: bool) -> Result<(), String> {
         self.with_idle_mut(|c| {
+            if c.region_is_dmabuf {
+                return Err(
+                    "experimental ring is not supported with dmabuf device regions".into(),
+                );
+            }
             if !(2..=ROCE_MAX_PEERS).contains(&c.world)
                 || c.started
                 || c.ring.is_some()
@@ -2689,6 +2781,11 @@ impl<B: VerbsBackend> RoceProxy<B> {
 
     pub fn set_relay(&self, plan: &[i32]) -> Result<(), String> {
         self.with_idle_mut(|c| {
+            if c.region_is_dmabuf {
+                return Err(
+                    "all-gather relay is not supported with dmabuf device regions".into(),
+                );
+            }
             if c.started || c.n_rail == 0 || c.ring.is_some() || plan.len() != 2 * c.world {
                 return Err(format!(
                     "all-gather relay needs a connected mesh transport that has not started and a plan of {} entries, got {}",
@@ -2898,12 +2995,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 break;
             }
             if Instant::now() >= deadline {
-                let msg = format!(
+                return self.fail_status(format!(
                     "RoCE proxy pause_and_drain timed out (outstanding={any_outstanding}, ring_pending={any_ring_pending})"
-                );
-                self.status.set_error(msg.clone());
-                self.status.failed.store(true, Ordering::Release);
-                return Err(msg);
+                ));
             }
             std::thread::yield_now();
         }
@@ -2912,23 +3006,26 @@ impl<B: VerbsBackend> RoceProxy<B> {
         }
         let err_seq = core.load_ctrl_error();
         if err_seq != 0 {
-            let msg = format!("RoCE collective error latched at seq {err_seq} during pause");
-            self.status.set_error(msg.clone());
-            self.status.failed.store(true, Ordering::Release);
-            return Err(msg);
+            return self.fail_status(format!(
+                "RoCE collective error latched at seq {err_seq} during pause"
+            ));
         }
         let observed_seq = core.load_ctrl_seq();
         if observed_seq != core.last_seq {
-            let msg = format!(
+            return self.fail_status(format!(
                 "RoCE proxy pause observed unprocessed doorbell seq {observed_seq} (last_seq {})",
                 core.last_seq
-            );
-            self.status.set_error(msg.clone());
-            self.status.failed.store(true, Ordering::Release);
-            return Err(msg);
+            ));
         }
         core.paused_for_reset = true;
         Ok(())
+    }
+
+    fn fail_status(&self, msg: impl Into<String>) -> Result<(), String> {
+        let msg = msg.into();
+        self.status.set_error(msg.clone());
+        self.status.failed.store(true, Ordering::Release);
+        Err(msg)
     }
 
     /// Zero host control and flag slices, reset sequence tracking to zero while preserving
@@ -2949,17 +3046,19 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 return Err("RoCE proxy has not started".into());
             }
             if !core.paused_for_reset {
-                let msg =
-                    "RoCE proxy must complete pause_and_drain before reset_and_resume".to_string();
-                self.status.set_error(msg.clone());
-                self.status.failed.store(true, Ordering::Release);
-                return Err(msg);
+                return self.fail_status(
+                    "RoCE proxy must complete pause_and_drain before reset_and_resume",
+                );
+            }
+            if core.region_is_dmabuf {
+                return self.fail_status(
+                    "RoCE proxy reset_and_resume is not supported with dmabuf device regions",
+                );
             }
             if core.any_outstanding() || core.any_ring_pending() {
-                let msg = "RoCE proxy reset_and_resume called with undrained RDMA work".to_string();
-                self.status.set_error(msg.clone());
-                self.status.failed.store(true, Ordering::Release);
-                return Err(msg);
+                return self.fail_status(
+                    "RoCE proxy reset_and_resume called with undrained RDMA work",
+                );
             }
             // SAFETY: Every slice lies within the validated live pinned region, the worker
             // thread is stopped, and every rank is globally quiesced before reset.
