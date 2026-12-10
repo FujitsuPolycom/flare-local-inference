@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::roce_fabric::{Shape, Topology};
 use super::roce_proxy::{
-    LiveVerbs, ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy,
-    ensure_libibverbs, roce_layout,
+    CTRL_ERROR_KIND_PROXY, CTRL_ERROR_NO_HCA, CTRL_ERROR_PROXY_BIT, LiveVerbs, ROCE_ABI_VERSION,
+    ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy, ensure_libibverbs, roce_layout,
 };
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
@@ -27,6 +27,12 @@ pub const PROXY_ABI: u32 = ROCE_ABI_VERSION;
 const PROXY_LANES: usize = ROCE_DEFAULT_LANES;
 /// Control word 7 after a variable-length all-gather met a byte count it cannot send.
 const INVALID_VARLEN_COUNT: u32 = 1;
+/// Control word 7 after the host proxy thread recorded a fatal transport error.
+const PROXY_FAULT_KIND: u32 = CTRL_ERROR_KIND_PROXY;
+/// High bit of control word 2 (`CTRL_ERROR`) reserved for host-proxy fatal poison.
+const PROXY_FAULT_BIT: u32 = CTRL_ERROR_PROXY_BIT;
+/// Control word 6 sentinel when a proxy fault is not tied to a single HCA.
+const PROXY_NO_HCA: u32 = CTRL_ERROR_NO_HCA;
 
 fn failure(message: impl Into<String>) -> crate::Error {
     ExecutionError::Poisoned(Failure::new(message.into())).into()
@@ -252,10 +258,13 @@ impl RoceTransport {
     /// either carries no trustworthy collective result.
     pub fn health(&self) -> Result<()> {
         if self.proxy.failed() {
-            return Err(failure(format!(
-                "RoCE proxy failed: {}",
-                self.proxy.error()
-            )));
+            let detail = self.proxy.error();
+            let message = if detail.is_empty() {
+                format!("RoCE proxy failed on rank {}", self.spec.rank)
+            } else {
+                format!("RoCE proxy failed on rank {}: {detail}", self.spec.rank)
+            };
+            return Err(failure(message));
         }
         // SAFETY: The control record lies inside the region the transport was opened over.
         let words = unsafe { std::slice::from_raw_parts(self.control, 8) };
@@ -263,26 +272,98 @@ impl RoceTransport {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlFault {
+    Proxy {
+        sequence: u32,
+        peer: u32,
+        hca: Option<u32>,
+    },
+    InvalidVarlen {
+        sequence: u32,
+        peer: u32,
+    },
+    Timeout {
+        sequence: u32,
+        peer: u32,
+        hca: u32,
+    },
+}
+
+fn decode_control_words(words: [u32; 8]) -> Option<ControlFault> {
+    let raw = words[2];
+    if raw == 0 {
+        return None;
+    }
+    let kind = words[7];
+    let sequence = raw & !PROXY_FAULT_BIT;
+    if (raw & PROXY_FAULT_BIT) != 0 || kind == PROXY_FAULT_KIND {
+        let hca = (words[6] != PROXY_NO_HCA).then_some(words[6]);
+        return Some(ControlFault::Proxy {
+            sequence,
+            peer: words[3],
+            hca,
+        });
+    }
+    if kind == INVALID_VARLEN_COUNT {
+        return Some(ControlFault::InvalidVarlen {
+            sequence,
+            peer: words[3],
+        });
+    }
+    Some(ControlFault::Timeout {
+        sequence,
+        peer: words[3],
+        hca: words[6],
+    })
+}
+
 fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
-    let sequence = words[2].load(Ordering::Acquire);
-    if sequence != 0 && words[7].load(Ordering::Relaxed) == INVALID_VARLEN_COUNT {
-        return Err(failure(format!(
+    if words.len() < 8 {
+        return Err(failure(
+            "RoCE control record truncated; the transport is poisoned",
+        ));
+    }
+    let raw = words[2].load(Ordering::Acquire);
+    let snapshot = [
+        0,
+        0,
+        raw,
+        words[3].load(Ordering::Relaxed),
+        0,
+        0,
+        words[6].load(Ordering::Relaxed),
+        words[7].load(Ordering::Relaxed),
+    ];
+    match decode_control_words(snapshot) {
+        None => Ok(()),
+        Some(ControlFault::Proxy {
+            sequence,
+            peer,
+            hca,
+        }) => {
+            let location = match hca {
+                Some(hca) => format!("peer {peer}, HCA {hca}"),
+                None => format!("peer {peer}"),
+            };
+            Err(failure(format!(
+                "RoCE proxy failed on rank {rank} at sequence {sequence} ({location}); the transport is poisoned"
+            )))
+        }
+        Some(ControlFault::InvalidVarlen { sequence, peer }) => Err(failure(format!(
             "RoCE variable-length all-gather at sequence {sequence} received an unusable \
-             byte count for rank {}; every rank stopped before sending, and the transport \
-             is poisoned",
-            words[3].load(Ordering::Relaxed),
-        )));
+             byte count for rank {peer}; every rank stopped before sending, and the transport \
+             is poisoned"
+        ))),
+        Some(ControlFault::Timeout {
+            sequence,
+            peer,
+            hca,
+        }) => Err(failure(format!(
+            "RoCE collective on rank {rank} timed out waiting for rank {peer}, HCA {hca}, at sequence \
+             {sequence}; the transport is poisoned"
+        ))),
     }
-    if sequence != 0 {
-        return Err(failure(format!(
-            "RoCE collective on rank {} timed out waiting for rank {}, HCA {}, at sequence \
-             {sequence}; the transport is poisoned",
-            rank,
-            words[3].load(Ordering::Relaxed),
-            words[6].load(Ordering::Relaxed),
-        )));
-    }
-    Ok(())
 }
 
 fn hairpin_transit_mask(topology: &Topology, rank: usize) -> Vec<u8> {
@@ -750,6 +831,57 @@ mod tests {
                     vec![0, 0, 0, 0],
                     "{shape:?} {links:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn control_fault_decoder_reports_proxy_faults_and_truncated_records() {
+        let short: [AtomicU32; 4] = std::array::from_fn(|_| AtomicU32::new(0));
+        let err = check_control(0, &short).unwrap_err().to_string();
+        assert!(err.contains("control record truncated"), "{err}");
+
+        let words: [AtomicU32; 8] = std::array::from_fn(|_| AtomicU32::new(0));
+        words[3].store(3, Ordering::Relaxed);
+        words[6].store(1, Ordering::Relaxed);
+        words[7].store(PROXY_FAULT_KIND, Ordering::Relaxed);
+        words[2].store(PROXY_FAULT_BIT | 19, Ordering::Release);
+        let err = check_control(2, &words).unwrap_err().to_string();
+        assert!(
+            err.contains("RoCE proxy failed on rank 2 at sequence 19 (peer 3, HCA 1)"),
+            "{err}"
+        );
+
+        // Proxy poison at seq == 0 with no specific HCA still decodes unambiguously.
+        words[6].store(PROXY_NO_HCA, Ordering::Relaxed);
+        words[2].store(PROXY_FAULT_BIT, Ordering::Release);
+        let err = check_control(1, &words).unwrap_err().to_string();
+        assert!(
+            err.contains("RoCE proxy failed on rank 1 at sequence 0 (peer 3)"),
+            "{err}"
+        );
+        assert!(!err.contains("HCA"), "{err}");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn decode_control_words_is_total_and_unambiguous() {
+        let words: [u32; 8] = kani::any();
+        let decoded = decode_control_words(words);
+        if words[2] == 0 {
+            assert!(decoded.is_none());
+        } else {
+            let fault = decoded.expect("non-zero CTRL_ERROR must decode to a fault");
+            if (words[2] & PROXY_FAULT_BIT) != 0 || words[7] == PROXY_FAULT_KIND {
+                assert!(matches!(fault, ControlFault::Proxy { .. }));
+            } else if words[7] == INVALID_VARLEN_COUNT {
+                assert!(matches!(fault, ControlFault::InvalidVarlen { .. }));
+            } else {
+                assert!(matches!(fault, ControlFault::Timeout { .. }));
             }
         }
     }

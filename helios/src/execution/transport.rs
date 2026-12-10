@@ -1520,7 +1520,15 @@ impl GraphExecutor {
             return Ok(None);
         };
         match frame.transferred.completed() {
-            Ok(false) => return Ok(None),
+            Ok(false) => {
+                if let Some(health) = &self.manifest.collectives {
+                    if let Err(error) = (health.0)() {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                }
+                return Ok(None);
+            }
             Err(error) => {
                 self.poison = Some(error.clone());
                 return Err(error);
