@@ -232,7 +232,7 @@ def test_flat_pool_skips_conflict_graph_on_small_and_dense_pools(monkeypatch):
     _assert_zero_aliasing(asgn, tot)
 
 
-def test_flat_allocate_groups_packs_combined_pool_unconditionally(monkeypatch):
+def test_flat_allocate_groups_packs_combined_pool_unconditionally():
     from torch._inductor import config
 
     blocks = [
@@ -266,8 +266,10 @@ def test_flat_allocate_groups_packs_combined_pool_unconditionally(monkeypatch):
         pools=_Pools(),
     )
     fallback_calls = []
-    monkeypatch.setattr(config, "memory_pool", "combined")
-    memory_planning._flat_allocate_groups(planner, lambda p: fallback_calls.append(p))
+    # Use ConfigModule.patch instead of monkeypatch.setattr; monkeypatch calls
+    # delattr on teardown, which sets ConfigModule._config["memory_pool"].hide = True.
+    with config.patch(memory_pool="combined"):
+        memory_planning._flat_allocate_groups(planner, lambda p: fallback_calls.append(p))
     assert not fallback_calls
     assert planner.pools.finalized
     assert all(blk.allocated for blk in blocks)
@@ -275,8 +277,8 @@ def test_flat_allocate_groups_packs_combined_pool_unconditionally(monkeypatch):
     assert int(pool.root.get_symbolic_size()) == 6144
 
     # Non-combined pool config delegates to Inductor's original allocator.
-    monkeypatch.setattr(config, "memory_pool", "intermediates")
-    memory_planning._flat_allocate_groups(planner, lambda p: fallback_calls.append(p))
+    with config.patch(memory_pool="intermediates"):
+        memory_planning._flat_allocate_groups(planner, lambda p: fallback_calls.append(p))
     assert fallback_calls == [planner]
 
 
