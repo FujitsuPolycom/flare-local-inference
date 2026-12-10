@@ -83,9 +83,11 @@ CPU and GPU.
 
 A CUPTI subscriber tracks driver allocations and clears records on context
 destruction. Persistent external device allocations outside the arena are
-grouped into complete VMM pages in granularity-aligned reservations, checked
-for serving-context ownership, and stored only across live byte spans (page
-gaps are zero). On Linux integrated GPUs, preparation reserves the low address
+grouped into complete VMM pages in granularity-aligned reservations (keeping
+external spans wholly inside `request.inactive`, such as primed library scratch
+pools, isolated across adjacent granule boundaries from neighbouring spans),
+checked for serving-context ownership, and stored only across live byte spans
+(page gaps are zero). On Linux integrated GPUs, preparation reserves the low address
 window up to `CoreStorage.EXTERNAL_FLOOR` (256 GiB default; 36 GiB on
 integrated GA10B / SM 8.7 with a 48 GiB device base and 48 GiB reservation,
 leaving `[36 GiB, 40 GiB)` for external allocations and `[40 GiB, 48 GiB)` for

@@ -178,6 +178,11 @@ impl Reachability {
         Ok(false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pointer(&mut self, value: u64) -> ExportResult<()> {
+        self.candidate(value).map(|_| ())
+    }
+
     fn record_unresolved(
         unresolved: &mut HashMap<u64, UnresolvedEntry>,
         misses: &[(usize, u64)],

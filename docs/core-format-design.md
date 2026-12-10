@@ -257,8 +257,11 @@ Identity promotion via `ignition sign` is a signing operation, not container
 conversion.
 
 Export preserves referenced kernel and surviving global symbols in cubins,
-strips debug sections and assertion paths, and prunes unreferenced kernel
-sections and companion metadata from standard ELF64 cubins. Every executable
+strips debug sections and assertion paths, prunes unreferenced kernel
+sections and companion metadata from standard ELF64 cubins, and deduplicates
+stateless discovered modules (no module-level state sections or global/constant
+object symbols, matching parameter sizes and sticky function attributes) both
+before and after stripping/pruning. Every executable
 resource (cubin or graph) is one zstd level-3 frame addressed by
 `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
 to 4 MiB, and `chunk_sha256` covering each compressed chunk
