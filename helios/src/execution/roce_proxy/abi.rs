@@ -33,6 +33,12 @@ pub const ROCE_CTRL_BYTES: u64 = 4096;
 // Control page u32 word offsets.
 pub const CTRL_SEQ: usize = 0;
 pub const CTRL_ERROR: usize = 2;
+pub const CTRL_ERROR_PEER: usize = 3;
+pub const CTRL_ERROR_HCA: usize = 6;
+pub const CTRL_ERROR_KIND: usize = 7;
+pub const CTRL_ERROR_KIND_PROXY: u32 = 2;
+pub const CTRL_ERROR_PROXY_BIT: u32 = 0x8000_0000;
+pub const CTRL_ERROR_NO_HCA: u32 = u32::MAX;
 pub const CTRL_SLOT_NBYTES: usize = 4;
 pub const CTRL_SLOT_KIND: usize = 8;
 pub const CTRL_SLOT_CHUNK_PACKS: usize = 10;

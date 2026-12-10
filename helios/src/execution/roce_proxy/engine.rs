@@ -19,7 +19,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::abi::{
-    CREDIT_AG, CREDIT_RS, CTRL_CREDIT, CTRL_ERROR, CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS,
+    CREDIT_AG, CREDIT_RS, CTRL_CREDIT, CTRL_ERROR, CTRL_ERROR_HCA, CTRL_ERROR_KIND,
+    CTRL_ERROR_KIND_PROXY, CTRL_ERROR_NO_HCA, CTRL_ERROR_PEER, CTRL_ERROR_PROXY_BIT,
+    CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS,
     CTRL_READY_VL, CTRL_SEQ, CTRL_SLOT_CHUNK_PACKS, CTRL_SLOT_CHUNKS, CTRL_SLOT_KIND,
     CTRL_SLOT_NBYTES, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_ONESHOT, KIND_RING2_STEP1,
     KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS, RING_CHUNK_BYTES, RING_COMPLETION,
@@ -34,7 +36,7 @@ use super::verbs::{
     IBV_WC_SUCCESS, LiveVerbs, QpConnectParams, RdmaWriteOp, VerbsBackend, WorkCompletion,
 };
 
-struct AlignedBuffer {
+pub(super) struct AlignedBuffer {
     ptr: *mut u8,
     layout: Layout,
 }
@@ -43,8 +45,19 @@ struct AlignedBuffer {
 unsafe impl Send for AlignedBuffer {}
 
 impl AlignedBuffer {
-    fn alloc_zeroed_page_aligned(size: usize) -> Result<Self, String> {
-        let layout = Layout::from_size_align(size.max(4096), 4096)
+    pub(super) fn alloc_zeroed_page_aligned(size: usize) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let page = {
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz >= 4096 && (sz as usize).is_power_of_two() {
+                sz as usize
+            } else {
+                4096
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let page = 4096usize;
+        let layout = Layout::from_size_align(size.max(page), page)
             .map_err(|e| format!("ring mailbox layout: {e}"))?;
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
@@ -53,8 +66,18 @@ impl AlignedBuffer {
         Ok(Self { ptr, layout })
     }
 
-    fn as_ptr(&self) -> *mut u8 {
+    pub(super) fn as_ptr(&self) -> *mut u8 {
         self.ptr
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.layout.size()
+    }
+
+    #[cfg(test)]
+    pub(super) fn align(&self) -> usize {
+        self.layout.align()
     }
 }
 
@@ -173,6 +196,8 @@ struct ProxyCore<B: VerbsBackend> {
     relay_to: [i8; ROCE_MAX_PEERS],
     hairpin_pacing: bool,
     hairpin_peer: [bool; ROCE_MAX_PEERS],
+    err_peer: i32,
+    err_hca: i32,
 }
 
 // SAFETY: `ProxyCore` is moved wholesale onto the worker thread when running and moved back on join.
@@ -290,41 +315,49 @@ impl<B: VerbsBackend> ProxyCore<B> {
 
     fn drain_cq(&mut self, h: usize) -> Result<(), ()> {
         let mut wc = [WorkCompletion::default(); 32];
-        let n = match self.backend.poll_cq(self.hcas[h].cq, &mut wc) {
-            Ok(n) => n,
-            Err(code) => {
-                self.set_errno_err("ibv_poll_cq", code);
-                return Err(());
-            }
-        };
-        for item in &wc[..n] {
-            let relayed = (item.wr_id & RING_COMPLETION) != 0;
-            let src = ((item.wr_id >> 16) & 255) as usize;
-            let slot = ((item.wr_id >> 8) & 255) as usize;
-            let rail = (item.wr_id & 255) as usize;
-            let peer = if relayed {
-                self.ring_target[src][rail][slot] as usize
-            } else {
-                (item.wr_id & 255) as usize
+        for _batch in 0..256 {
+            let n = match self.backend.poll_cq(self.hcas[h].cq, &mut wc) {
+                Ok(n) => n,
+                Err(code) => {
+                    self.err_hca = h as i32;
+                    self.set_errno_err("ibv_poll_cq", code);
+                    return Err(());
+                }
             };
-            let lane = if relayed {
-                0
-            } else {
-                ((item.wr_id >> 8) & 255) as usize
-            };
-            if item.status != IBV_WC_SUCCESS {
-                let status_str = self.backend.wc_status_str(item.status);
-                self.status.set_error(format!(
-                    "RDMA write to rank {} failed: {} (vendor_err 0x{:x}, seq {})",
-                    peer, status_str, item.vendor_err, self.last_seq
-                ));
-                return Err(());
+            for item in &wc[..n] {
+                let relayed = (item.wr_id & RING_COMPLETION) != 0;
+                let src = ((item.wr_id >> 16) & 255) as usize;
+                let slot = ((item.wr_id >> 8) & 255) as usize;
+                let rail = (item.wr_id & 255) as usize;
+                let peer = if relayed {
+                    self.ring_target[src][rail][slot] as usize
+                } else {
+                    (item.wr_id & 255) as usize
+                };
+                let lane = if relayed {
+                    0
+                } else {
+                    ((item.wr_id >> 8) & 255) as usize
+                };
+                if item.status != IBV_WC_SUCCESS {
+                    self.err_peer = peer as i32;
+                    self.err_hca = h as i32;
+                    let status_str = self.backend.wc_status_str(item.status);
+                    self.status.set_error(format!(
+                        "RDMA write to rank {} failed: {} (vendor_err 0x{:x}, seq {})",
+                        peer, status_str, item.vendor_err, self.last_seq
+                    ));
+                    return Err(());
+                }
+                self.hcas[h].outstanding[peer][lane] -= 1;
+                self.status.hca_writes_completed[h].fetch_add(1, Ordering::Relaxed);
+                self.status.writes_completed.fetch_add(1, Ordering::Relaxed);
+                if relayed {
+                    self.ring_complete(src, rail, slot)?;
+                }
             }
-            self.hcas[h].outstanding[peer][lane] -= 1;
-            self.status.hca_writes_completed[h].fetch_add(1, Ordering::Relaxed);
-            self.status.writes_completed.fetch_add(1, Ordering::Relaxed);
-            if relayed {
-                self.ring_complete(src, rail, slot)?;
+            if n < wc.len() {
+                break;
             }
         }
         Ok(())
@@ -379,6 +412,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
         };
         let qp = self.hcas[h].qp[previous][0].expect("connected neighbor QP").0;
         if let Err(rc) = self.backend.post_rdma_write_chain(qp, &[op]) {
+            self.err_peer = previous as i32;
+            self.err_hca = h as i32;
             self.set_errno_err("ring ack", rc);
             return Err(());
         }
@@ -453,6 +488,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 .post_rdma_write_chain(qp, &[header_op, bell_op])
         };
         if let Err(rc) = res {
+            self.err_peer = next as i32;
+            self.err_hca = h as i32;
             self.set_errno_err("ring submit", rc);
             return Err(());
         }
@@ -570,6 +607,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return Err(());
         };
         if let Err(rc) = res {
+            self.err_peer = target as i32;
+            self.err_hca = h as i32;
             self.set_errno_err("ring forward", rc);
             return Err(());
         }
@@ -759,6 +798,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             self.backend.post_rdma_write_chain(qp, &[flag_op])
         };
         if let Err(rc) = res {
+            self.err_peer = p as i32;
+            self.err_hca = h as i32;
             self.set_errno_err(op_name, rc);
             return Err(());
         }
@@ -836,6 +877,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
         for p in 0..self.world {
             if !self.hairpin_peer[p] {
                 continue;
+            }
+            if per_rail_bytes > HAIRPIN_SEG_BYTES as u64 {
+                return true;
             }
             for k in 0..self.n_rail {
                 let h = self.rail_hca[p][k];
@@ -1178,6 +1222,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             };
             let qp = self.hcas[h].qp[p][0].expect("connected peer QP").0;
             if let Err(rc) = self.backend.post_rdma_write_chain(qp, &[op]) {
+                self.err_peer = p as i32;
+                self.err_hca = h as i32;
                 self.set_errno_err("ibv_post_send(credit)", rc);
                 return Err(());
             }
@@ -1671,6 +1717,51 @@ impl<B: VerbsBackend> ProxyCore<B> {
         self.drain_all()
     }
 
+    /// Record a fatal proxy error into the host control page using an atomic CAS so any
+    /// prior GPU-kernel fault word is preserved, then publish `status.failed` with release
+    /// semantics so `RoceTransport::health` fails immediately.
+    fn proxy_fail(&mut self, seq: u32, kind: u32) {
+        let mut detail = self.status.error_string();
+        if detail.is_empty() {
+            detail = format!("RoCE proxy fatal error at seq {seq}");
+            self.status.set_error(detail.clone());
+        }
+        let err_peer = if self.err_peer >= 0 {
+            self.err_peer
+        } else {
+            self.rank as i32
+        };
+        let err_hca = self.err_hca;
+        let ops = self.status.ops_posted.load(Ordering::Relaxed);
+        let completed = self.status.writes_completed.load(Ordering::Relaxed);
+        eprintln!(
+            "[roce_proxy rank={}] FATAL (last_seq={} seq={} kind={} peer={} hca={} ops={} completed={}): {}",
+            self.rank, self.last_seq, seq, kind, err_peer, err_hca, ops, completed, detail
+        );
+        if !self.region.is_null() && self.ctrl_word(CTRL_ERROR).load(Ordering::Acquire) == 0 {
+            let fault_word = (seq & 0x7FFF_FFFF) | CTRL_ERROR_PROXY_BIT;
+            self.ctrl_word(CTRL_ERROR_PEER)
+                .store(err_peer as u32, Ordering::Relaxed);
+            self.ctrl_word(CTRL_ERROR_HCA).store(
+                if err_hca >= 0 {
+                    err_hca as u32
+                } else {
+                    CTRL_ERROR_NO_HCA
+                },
+                Ordering::Relaxed,
+            );
+            self.ctrl_word(CTRL_ERROR_KIND)
+                .store(CTRL_ERROR_KIND_PROXY, Ordering::Relaxed);
+            let _ = self.ctrl_word(CTRL_ERROR).compare_exchange(
+                0,
+                fault_word,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        self.status.failed.store(true, Ordering::Release);
+    }
+
     fn run_loop(&mut self) {
         #[cfg(target_os = "linux")]
         pin_high_capacity_cpus();
@@ -1682,7 +1773,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 self.status.set_error(format!(
                     "RoCE sequence space exhausted at {seq}; recreate the transport"
                 ));
-                self.status.failed.store(true, Ordering::Release);
+                self.proxy_fail(seq, self.last_kind);
                 return;
             }
             if seq == self.last_seq {
@@ -1692,16 +1783,16 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         self.last_kind == KIND_RING2_STEP1 || self.last_kind == KIND_RING2_STEP2;
                     if !ring2_active || (idle & 15) == 0 {
                         if self.ring_service().is_err() {
-                            self.status.failed.store(true, Ordering::Release);
+                            self.proxy_fail(seq, self.last_kind);
                             return;
                         }
                     }
                     if (idle & 15) == 0 && self.drain_cqs().is_err() {
-                        self.status.failed.store(true, Ordering::Release);
+                        self.proxy_fail(seq, self.last_kind);
                         return;
                     }
                 } else if (idle & 63) == 0 && self.drain_all().is_err() {
-                    self.status.failed.store(true, Ordering::Release);
+                    self.proxy_fail(seq, self.last_kind);
                     return;
                 }
                 if idle >= ROCE_IDLE_SPINS {
@@ -1713,13 +1804,13 @@ impl<B: VerbsBackend> ProxyCore<B> {
             let mut pending = seq.wrapping_sub(self.last_seq);
             if pending > ROCE_SLOTS as u32 {
                 self.status.set_error(format!(
-                    "doorbell skipped {pending} ops (last {}, now {seq})",
-                    self.last_seq
+                    "doorbell skipped {pending} ops (last {}, now {seq}, last_kind {})",
+                    self.last_seq, self.last_kind
                 ));
-                self.status.failed.store(true, Ordering::Release);
+                self.proxy_fail(seq, self.last_kind);
                 return;
             }
-            let mut s = self.last_seq + 1;
+            let mut s = self.last_seq.wrapping_add(1);
             while pending > 0 {
                 let slot = (s & 1) as usize;
                 let nbytes = self.ctrl_word(CTRL_SLOT_NBYTES + slot).load(Ordering::Relaxed);
@@ -1761,13 +1852,13 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     Err(())
                 };
                 if res.is_err() {
-                    self.status.failed.store(true, Ordering::Release);
+                    self.proxy_fail(s, kind);
                     return;
                 }
                 self.last_seq = s;
                 self.last_kind = kind;
                 self.status.last_seq.store(s as u64, Ordering::Relaxed);
-                s += 1;
+                s = s.wrapping_add(1);
                 pending -= 1;
             }
         }
@@ -1975,6 +2066,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
             relay_to: [-1; ROCE_MAX_PEERS],
             hairpin_pacing: false,
             hairpin_peer: [false; ROCE_MAX_PEERS],
+            err_peer: -1,
+            err_hca: -1,
         });
 
         for h in 0..n_hca {
@@ -2356,6 +2449,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 .store(core.last_seq as u64, Ordering::Relaxed);
             core.started = true;
         }
+        core.err_peer = -1;
+        core.err_hca = -1;
+        core.status.set_error(String::new());
         self.status.failed.store(false, Ordering::Release);
         self.status.running.store(true, Ordering::Release);
         // Move `core` through a shared slot so if thread spawn fails we recover it cleanly.

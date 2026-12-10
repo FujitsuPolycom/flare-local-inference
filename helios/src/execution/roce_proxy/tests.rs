@@ -12,14 +12,16 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use super::abi::{
-    CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS, CTRL_READY_VL, CTRL_SEQ, CTRL_SLOT_CHUNK_PACKS,
+    CTRL_ERROR, CTRL_ERROR_HCA, CTRL_ERROR_KIND, CTRL_ERROR_KIND_PROXY, CTRL_ERROR_PEER,
+    CTRL_ERROR_PROXY_BIT, CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS, CTRL_READY_VL, CTRL_SEQ,
+    CTRL_SLOT_CHUNK_PACKS,
     CTRL_SLOT_CHUNKS, CTRL_SLOT_KIND, CTRL_SLOT_NBYTES, HAIRPIN_MAX_INFLIGHT_SEGS,
     HAIRPIN_SEG_BYTES, KIND_GATHER_SHARDS, KIND_ONESHOT, KIND_REDUCE_SCATTER, KIND_RING_AG,
     KIND_RING_RS, KIND_RING_RSAG, KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN,
     ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS,
     ROCE_VARLEN_MAX_CHUNKS, RoceBlob, RoceLayout, credit_phases, roce_layout,
 };
-use super::engine::RoceProxy;
+use super::engine::{AlignedBuffer, RoceProxy};
 use super::verbs::{
     CreatedQp, HcaPortInfo, IBV_WC_SUCCESS, QpConnectParams, RdmaWriteOp, RegisteredMr,
     VerbsBackend, WorkCompletion,
@@ -66,6 +68,9 @@ struct MockFabricInner {
     peak_hairpin_inflight_bytes: HashMap<usize, usize>,
     max_hairpin_seg_bytes: usize,
     total_posted_ops: usize,
+    fail_post_errno: Option<i32>,
+    fail_next_cqe: Option<(u32, u32)>,
+    pause_completions: bool,
 }
 
 #[derive(Clone)]
@@ -97,6 +102,9 @@ impl MockVerbs {
                 peak_hairpin_inflight_bytes: HashMap::new(),
                 max_hairpin_seg_bytes: 0,
                 total_posted_ops: 0,
+                fail_post_errno: None,
+                fail_next_cqe: None,
+                pause_completions: false,
             })),
         }
     }
@@ -168,6 +176,22 @@ impl MockVerbs {
 
     fn total_posted_ops(&self) -> usize {
         self.inner.lock().unwrap().total_posted_ops
+    }
+
+    fn set_fail_post_errno(&self, errno: Option<i32>) {
+        self.inner.lock().unwrap().fail_post_errno = errno;
+    }
+
+    fn set_fail_next_cqe(&self, status_vendor: Option<(u32, u32)>) {
+        self.inner.lock().unwrap().fail_next_cqe = status_vendor;
+    }
+
+    fn set_pause_completions(&self, pause: bool) {
+        self.inner.lock().unwrap().pause_completions = pause;
+    }
+
+    fn pending_cqe_count(&self) -> usize {
+        self.inner.lock().unwrap().cqs.values().map(|q| q.len()).sum()
     }
 }
 
@@ -286,6 +310,9 @@ impl VerbsBackend for MockVerbs {
 
     fn post_rdma_write_chain(&self, qp: Self::QpHandle, ops: &[RdmaWriteOp]) -> Result<(), i32> {
         let mut g = self.inner.lock().unwrap();
+        if let Some(err) = g.fail_post_errno {
+            return Err(err);
+        }
         let cq_id = g.qps.get(&qp).ok_or(libc::EINVAL)?.cq_id;
         let hca_id = *g.qp_hca.get(&qp).ok_or(libc::EINVAL)?;
         let src_rank = g.hca_rank.get(&hca_id).copied().unwrap_or(0);
@@ -355,11 +382,12 @@ impl VerbsBackend for MockVerbs {
                         g.max_hairpin_seg_bytes = chain_payload_bytes;
                     }
                 }
+                let (wc_status, wc_vendor) = g.fail_next_cqe.take().unwrap_or((IBV_WC_SUCCESS, 0));
                 g.cqs.get_mut(&cq_id).unwrap().push_back(MockCompletion {
                     wc: WorkCompletion {
                         wr_id: op.wr_id,
-                        status: IBV_WC_SUCCESS,
-                        vendor_err: 0,
+                        status: wc_status,
+                        vendor_err: wc_vendor,
                     },
                     hca_id,
                     is_hairpin,
@@ -372,6 +400,9 @@ impl VerbsBackend for MockVerbs {
 
     fn poll_cq(&self, cq: Self::CqHandle, out: &mut [WorkCompletion]) -> Result<usize, i32> {
         let mut g = self.inner.lock().unwrap();
+        if g.pause_completions {
+            return Ok(0);
+        }
         let max_release = if g.hold_completions {
             1.min(out.len())
         } else {
@@ -1060,4 +1091,207 @@ fn enable_ring_partial_reg_mr_failure_deregisters_before_free() {
     drop(proxy);
     assert_eq!(fabric.active_mr_count(), 0);
     assert_eq!(fabric.dereg_mr_calls(), 5);
+}
+
+#[test]
+fn proxy_fail_poisons_ctrl_bit31_on_post_error_and_preserves_first_gpu_fault() {
+    let cluster = MockCluster::new(2, 1, 4096, 4096, 4096, None, None, None, false);
+    cluster.fabric.set_fail_post_errno(Some(libc::EIO));
+
+    let slot = 1usize;
+    cluster
+        .ctrl_word(0, CTRL_SLOT_NBYTES + slot)
+        .store(64, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_KIND + slot)
+        .store(KIND_ONESHOT, Ordering::Relaxed);
+    cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cluster.proxies[0].failed() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(cluster.proxies[0].failed());
+    assert_eq!(
+        cluster.ctrl_word(0, CTRL_ERROR).load(Ordering::Acquire),
+        CTRL_ERROR_PROXY_BIT | 1
+    );
+    assert_eq!(cluster.ctrl_word(0, CTRL_ERROR_PEER).load(Ordering::Relaxed), 1);
+    assert_eq!(cluster.ctrl_word(0, CTRL_ERROR_HCA).load(Ordering::Relaxed), 0);
+    assert_eq!(
+        cluster.ctrl_word(0, CTRL_ERROR_KIND).load(Ordering::Relaxed),
+        CTRL_ERROR_KIND_PROXY
+    );
+
+    // First-fault-wins: a pre-existing GPU fault in CTRL_ERROR must not be overwritten.
+    let cluster2 = MockCluster::new(2, 1, 4096, 4096, 4096, None, None, None, false);
+    cluster2.ctrl_word(0, CTRL_ERROR_PEER).store(1, Ordering::Relaxed);
+    cluster2.ctrl_word(0, CTRL_ERROR_HCA).store(0, Ordering::Relaxed);
+    cluster2.ctrl_word(0, CTRL_ERROR_KIND).store(0, Ordering::Relaxed);
+    cluster2.ctrl_word(0, CTRL_ERROR).store(5, Ordering::Release);
+    cluster2.fabric.set_fail_post_errno(Some(libc::EIO));
+
+    cluster2
+        .ctrl_word(0, CTRL_SLOT_NBYTES + slot)
+        .store(64, Ordering::Relaxed);
+    cluster2
+        .ctrl_word(0, CTRL_SLOT_KIND + slot)
+        .store(KIND_ONESHOT, Ordering::Relaxed);
+    cluster2.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cluster2.proxies[0].failed() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(cluster2.proxies[0].failed());
+    assert_eq!(cluster2.ctrl_word(0, CTRL_ERROR).load(Ordering::Acquire), 5);
+    assert_eq!(cluster2.ctrl_word(0, CTRL_ERROR_KIND).load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn proxy_fail_poisons_ctrl_bit31_on_cqe_error_with_peer_and_hca() {
+    let cluster = MockCluster::new(2, 1, 4096, 4096, 4096, None, None, None, false);
+    cluster.fabric.set_fail_next_cqe(Some((12, 0x81)));
+
+    let slot = 1usize;
+    cluster
+        .ctrl_word(0, CTRL_SLOT_NBYTES + slot)
+        .store(64, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_KIND + slot)
+        .store(KIND_ONESHOT, Ordering::Relaxed);
+    cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cluster.proxies[0].failed() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(cluster.proxies[0].failed());
+    assert!(
+        cluster.proxies[0].error().contains("err(12)"),
+        "unexpected error: {}",
+        cluster.proxies[0].error()
+    );
+    assert_eq!(
+        cluster.ctrl_word(0, CTRL_ERROR).load(Ordering::Acquire),
+        CTRL_ERROR_PROXY_BIT | 1
+    );
+    assert_eq!(cluster.ctrl_word(0, CTRL_ERROR_PEER).load(Ordering::Relaxed), 1);
+    assert_eq!(cluster.ctrl_word(0, CTRL_ERROR_HCA).load(Ordering::Relaxed), 0);
+    assert_eq!(
+        cluster.ctrl_word(0, CTRL_ERROR_KIND).load(Ordering::Relaxed),
+        CTRL_ERROR_KIND_PROXY
+    );
+}
+
+#[test]
+fn drain_cq_drains_64_queued_completions_in_single_pass() {
+    // Pause CQ release across 16 ops to 4 peers (64 completions > wc[32] batch size),
+    // staying below ROCE_RESERVE_OPS (48) per peer QP, then release and post op 17 so
+    // a single drain_cq pass must drain all 68 completions across multiple 32-CQE batches.
+    let cluster = MockCluster::new(5, 1, 4096, 4096, 4096, None, None, None, false);
+    cluster.fabric.set_pause_completions(true);
+    for seq in 1u32..=16 {
+        let slot = (seq as usize) & 1;
+        cluster
+            .ctrl_word(0, CTRL_SLOT_NBYTES + slot)
+            .store(64, Ordering::Relaxed);
+        cluster
+            .ctrl_word(0, CTRL_SLOT_KIND + slot)
+            .store(KIND_ONESHOT, Ordering::Relaxed);
+        cluster.ctrl_word(0, CTRL_SEQ).store(seq, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cluster.proxies[0].stat(2) < seq as u64 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(cluster.proxies[0].stat(2), seq as u64);
+    }
+    assert_eq!(cluster.fabric.pending_cqe_count(), 64);
+
+    cluster.fabric.set_pause_completions(false);
+    let slot = 1usize;
+    cluster
+        .ctrl_word(0, CTRL_SLOT_NBYTES + slot)
+        .store(64, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_KIND + slot)
+        .store(KIND_ONESHOT, Ordering::Relaxed);
+    cluster.ctrl_word(0, CTRL_SEQ).store(17, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while cluster.proxies[0].stat(2) < 17 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(!cluster.proxies[0].failed());
+    assert_eq!(cluster.proxies[0].stat(1), 68);
+    assert_eq!(cluster.fabric.pending_cqe_count(), 0);
+}
+
+#[test]
+fn hairpin_oneshot_over_64kib_single_peer_uses_paced_segments() {
+    // Single multi-hop hairpin peer with 96 KiB per rail (> HAIRPIN_SEG_BYTES=64 KiB,
+    // <= hca_budget=128 KiB). Without the per-rail >64 KiB check, this would post an
+    // unpaced 96 KiB WR exceeding HAIRPIN_SEG_BYTES.
+    let masks = vec![vec![0, 1], vec![1, 0]];
+    let slot_bytes = 256 * 1024u64;
+    let cluster = MockCluster::new(2, 1, slot_bytes, 4096, 4096, None, Some(&masks), None, true);
+    let payload = 96 * 1024u32;
+    let slot = 1usize;
+    cluster
+        .ctrl_word(0, CTRL_SLOT_NBYTES + slot)
+        .store(payload, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_KIND + slot)
+        .store(KIND_ONESHOT, Ordering::Relaxed);
+    cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+
+    let flag_off = cluster.layout.flag_off + ((0 * ROCE_SLOTS + slot) as u64) * ROCE_FLAG_STRIDE;
+    cluster.wait_u32(
+        cluster.flag_word(1, flag_off),
+        1,
+        "hairpin >64 KiB paced oneshot",
+    );
+    assert!(
+        cluster.fabric.max_hairpin_seg_bytes() <= HAIRPIN_SEG_BYTES as usize,
+        "hairpin segment {} exceeded HAIRPIN_SEG_BYTES {}",
+        cluster.fabric.max_hairpin_seg_bytes(),
+        HAIRPIN_SEG_BYTES
+    );
+    assert!(
+        cluster.fabric.peak_hairpin_inflight_segs() <= HAIRPIN_MAX_INFLIGHT_SEGS as usize,
+        "hairpin inflight segs {} exceeded {}",
+        cluster.fabric.peak_hairpin_inflight_segs(),
+        HAIRPIN_MAX_INFLIGHT_SEGS
+    );
+}
+
+#[test]
+fn aligned_buffer_alloc_zeroed_page_aligned_is_zeroed_and_page_aligned() {
+    #[cfg(target_os = "linux")]
+    let expected_page = {
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz >= 4096 && (sz as usize).is_power_of_two() {
+            sz as usize
+        } else {
+            4096
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let expected_page = 4096usize;
+
+    let small = AlignedBuffer::alloc_zeroed_page_aligned(128).expect("alloc small aligned buffer");
+    assert_eq!(small.align(), expected_page);
+    assert_eq!((small.as_ptr() as usize) % expected_page, 0);
+    assert_eq!(small.len(), expected_page);
+    let small_bytes = unsafe { std::slice::from_raw_parts(small.as_ptr(), small.len()) };
+    assert!(small_bytes.iter().all(|&b| b == 0));
+    drop(small);
+
+    let big_req = expected_page * 2 + 64;
+    let big = AlignedBuffer::alloc_zeroed_page_aligned(big_req).expect("alloc multi-page buffer");
+    assert_eq!(big.align(), expected_page);
+    assert_eq!((big.as_ptr() as usize) % expected_page, 0);
+    assert_eq!(big.len(), big_req);
+    let big_bytes = unsafe { std::slice::from_raw_parts(big.as_ptr(), big.len()) };
+    assert!(big_bytes.iter().all(|&b| b == 0));
+    drop(big);
 }
