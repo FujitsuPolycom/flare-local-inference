@@ -226,7 +226,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 9);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 10);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -349,6 +349,7 @@ fn completed(status: i64) -> FrameCompletion {
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(),
         fence: Fence(3),
         graph_index: 2,
         timing: Default::default(),
@@ -707,6 +708,40 @@ fn socket_parallel_execution_rejects_persistent_workers() {
 }
 
 #[test]
+fn socket_parallel_execution_rejects_peer_output_readbacks() {
+    let mut manifest = crate::execution::tests::manifest();
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "rgb_out".into(),
+        address: 0x10_0000,
+        nbytes: 64 * 64 * 3,
+        dtype: crate::execution::Dtype::Uint8,
+        shape: vec![1, 64, 64, 3],
+        strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+    });
+    manifest.graphs[0].output_bindings.push(crate::execution::OutputReadback {
+        buffer_name: "rgb_out".into(),
+        rank_zero_only: false,
+    });
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let root_err = unsafe { TensorParallelExecutor::new(manifest.clone(), vec![root_stream]) }
+        .err()
+        .expect("TensorParallelExecutor::new must reject peer output readbacks");
+    assert!(
+        root_err.to_string().contains("rank_zero_only"),
+        "unexpected error: {root_err}"
+    );
+    let shutdown = unsafe { serve_rank(manifest, peer_stream, 1, 2) };
+    assert!(shutdown.drained);
+    let peer_err = shutdown
+        .error
+        .expect("serve_rank must reject peer output readbacks");
+    assert!(
+        peer_err.to_string().contains("rank_zero_only"),
+        "unexpected error: {peer_err}"
+    );
+}
+
+#[test]
 fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
     let mut manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let large_len = (64 << 20) + 4096;
@@ -940,6 +975,7 @@ mod coordinator_tests {
             prompt_logprobs: None,
             proposal_confidence: None,
             speculative_survival: None,
+            outputs: Vec::new(),
             timing: Default::default(),
         }
     }

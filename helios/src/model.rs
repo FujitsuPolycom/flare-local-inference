@@ -7,6 +7,7 @@
 //! Shared execution of prepared storage and graph-input contracts.
 
 pub mod admission;
+pub mod capabilities;
 pub mod catalog;
 pub mod contract;
 pub(crate) mod inputs;
@@ -22,6 +23,7 @@ use crate::{
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
 pub use admission::{Admission, AdmissionGrammar};
+pub use capabilities::{CoreCapabilities, ImageOutputVariant, Modality};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
@@ -264,6 +266,10 @@ impl SamplingParameters {
 impl ModelConfig {
     pub fn fit_context(&mut self) {
         let capabilities = scheduler_capabilities(self);
+        if capabilities.page_tokens == 0 {
+            self.limits.max_sequence_tokens = self.prepared_sequence_tokens;
+            return;
+        }
         let draft_pages = if self.has_learned_drafts() {
             capabilities.draft_pages_per_request
         } else {
@@ -446,7 +452,8 @@ pub fn validate_continuation_prompt_data(
         || data.spans.iter().any(|s| {
             s.start >= s.end
                 || s.end > initial_prompt_tokens
-                || s.len() > config.limits.prefill_chunk_size
+                || (config.limits.prefill_chunk_size > 0
+                    && s.len() > config.limits.prefill_chunk_size)
         })
         || tokens[initial_prompt_tokens..]
             .iter()

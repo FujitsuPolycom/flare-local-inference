@@ -37,7 +37,7 @@ struct BoundGraph {
 }
 
 pub struct BoundContract {
-    graphs: Vec<BoundGraph>,
+    graphs: Vec<Option<BoundGraph>>,
 }
 
 pub struct Inputs {
@@ -58,6 +58,9 @@ impl Inputs {
             .graphs
             .iter()
             .map(|graph| {
+                if graph.kind.is_diffusion() {
+                    return Ok(None);
+                }
                 let semantics = config.contract.graph(&graph.name)?;
                 if semantics
                     .draft_cursor
@@ -266,7 +269,7 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Ok(BoundGraph {
+                Ok(Some(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
                     kind: graph.kind,
@@ -275,19 +278,24 @@ impl Inputs {
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
                     prefill: graph.prefill_capacity,
-                })
+                }))
             })
             .collect::<Result<Vec<_>>>()?;
-        let core_parameter_capacity = if graphs.iter().flat_map(|graph| &graph.inputs).any(|input| {
-            input.binding.source == ValueSource::CoreParameter
-                && input.binding.indexing == InputIndexing::SubmissionRow
-        }) {
+        let core_parameter_capacity = if graphs
+            .iter()
+            .flatten()
+            .flat_map(|graph| &graph.inputs)
+            .any(|input| {
+                input.binding.source == ValueSource::CoreParameter
+                    && input.binding.indexing == InputIndexing::SubmissionRow
+            }) {
             config.limits.request_capacity()
         } else {
             0
         };
         let maximum = graphs
             .iter()
+            .flatten()
             .flat_map(|g| &g.inputs)
             .filter(|b| b.binding.source != ValueSource::ImageTensor)
             .map(|b| b.elements)
@@ -315,6 +323,7 @@ impl Inputs {
         self.contract
             .graphs
             .iter()
+            .flatten()
             .find(|g| {
                 g.kind == step.kind
                     && g.drafts == step.draft_tokens
@@ -338,11 +347,35 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
+        self.pack_vision_step(
+            step.token_capacity,
+            config,
+            handle,
+            image_slot,
+            images,
+            image,
+            destination_feature_offset,
+        )
+    }
+
+    #[cfg(feature = "images")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_vision_step(
+        &mut self,
+        token_capacity: usize,
+        config: &ModelConfig,
+        handle: crate::scheduler::RequestHandle,
+        image_slot: usize,
+        images: &crate::frontend::images::ProcessedImages,
+        image: usize,
+        destination_feature_offset: usize,
+    ) -> Result<()> {
         let graph = self
             .contract
             .graphs
             .iter()
-            .find(|g| g.kind == GraphKind::Vision && g.tokens == step.token_capacity)
+            .flatten()
+            .find(|g| g.kind == GraphKind::Vision && g.tokens == token_capacity)
             .ok_or("vision submission lacks a prepared packing plan")?;
         let tensors = crate::frontend::images::packing::prepare(
             config,
@@ -406,10 +439,14 @@ impl Inputs {
     }
 
     fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+        if frame.step.kind.is_diffusion() {
+            return Err("text input packer cannot pack a diffusion graph".into());
+        }
         let graph = self
             .contract
             .graphs
             .iter()
+            .flatten()
             .find(|g| {
                 g.kind == frame.step.kind
                     && g.drafts == frame.step.draft_tokens

@@ -84,7 +84,7 @@ impl Fixture {
                         && g.token_capacity == cap
                         && g.packed_token_capacity == 0
                 }) {
-                    graphs.push(GraphDescriptor {
+                    graphs.push(GraphDescriptor { output_bindings: vec![],
                         name: format!("{kind:?}-1-{cap}"),
                         kind,
                         sampling_mode: SamplingMode::General,
@@ -101,7 +101,7 @@ impl Fixture {
                     });
                 }
             }
-            graphs.push(GraphDescriptor {
+            graphs.push(GraphDescriptor { output_bindings: vec![],
                 name: format!("{kind:?}-2-256-512"),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -1119,7 +1119,7 @@ fn prefill_tail_chaining_requires_prefill_predecessor() {
     scheduler.terminal_prefill_graphs(&[64, 512]).unwrap();
     let mut graphs = tests::duration_graphs(2);
     for cap in [64usize, 512] {
-        graphs.push(GraphDescriptor {
+        graphs.push(GraphDescriptor { output_bindings: vec![],
             name: format!("terminal-prefill-1-{cap}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,

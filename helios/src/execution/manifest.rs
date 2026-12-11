@@ -79,6 +79,9 @@ pub enum GraphKind {
     Mixed,
     Resume,
     Vision,
+    DiffusionEncode,
+    DiffusionDenoise,
+    DiffusionDecode,
 }
 
 impl GraphKind {
@@ -86,8 +89,18 @@ impl GraphKind {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
     }
 
+    pub fn is_diffusion(self) -> bool {
+        matches!(
+            self,
+            Self::DiffusionEncode | Self::DiffusionDenoise | Self::DiffusionDecode
+        )
+    }
+
     pub fn pipelines(self) -> bool {
-        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+        matches!(
+            self,
+            Self::Decode | Self::Speculative | Self::Prefill | Self::DiffusionDenoise
+        )
     }
 
     pub fn samples(self) -> bool {
@@ -142,6 +155,9 @@ impl TryFrom<&str> for GraphKind {
             "mixed" => Ok(Self::Mixed),
             "resume" => Ok(Self::Resume),
             "vision" => Ok(Self::Vision),
+            "diffusion_encode" => Ok(Self::DiffusionEncode),
+            "diffusion_denoise" => Ok(Self::DiffusionDenoise),
+            "diffusion_decode" => Ok(Self::DiffusionDecode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -171,6 +187,23 @@ pub struct InputBinding {
     pub buffer_name: String,
     pub host_offset: usize,
     pub nbytes: usize,
+}
+
+/// Device-to-host readback binding for one registered output buffer on a graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputReadback {
+    pub buffer_name: String,
+    pub rank_zero_only: bool,
+}
+
+/// Compute checked byte extent for an output buffer covering `batch_capacity` items.
+pub(crate) fn checked_output_readback_bytes(
+    per_item_bytes: usize,
+    batch_capacity: usize,
+) -> Option<usize> {
+    per_item_bytes
+        .checked_mul(batch_capacity)
+        .filter(|&bytes| bytes > 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,9 +242,18 @@ pub struct GraphDescriptor {
     pub estimated_duration_ns: u64,
     pub input_bindings: Vec<InputBinding>,
     pub tuned_bindings: Vec<TunedBinding>,
+    /// Registered device buffers read back to the host after this graph completes.
+    pub output_bindings: Vec<OutputReadback>,
 }
 
 impl GraphDescriptor {
+    /// Whether this graph may overlap with adjacent frames in the two-slot transport queue.
+    /// Any graph declaring `output_bindings` drains before and after execution so
+    /// single-buffered device output storage cannot be overwritten before readback completes.
+    pub fn can_pipeline(&self) -> bool {
+        self.kind.pipelines() && self.output_bindings.is_empty()
+    }
+
     pub fn packed_tokens(&self) -> usize {
         if self.packed_token_capacity != 0 {
             return self.packed_token_capacity;
@@ -648,6 +690,16 @@ impl ExecutionManifest {
     fn validate_tuning(&self) -> Result<()> {
         let host_inputs: HashSet<_> = self.graphs.iter().flat_map(|graph|
             graph.input_bindings.iter().map(|binding| binding.buffer_name.as_str())).collect();
+        let graph_outputs: HashSet<_> = self
+            .graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| binding.buffer_name.as_str())
+            })
+            .collect();
         let mut names: HashSet<&str> = self.graphs.iter().map(|graph| graph.name.as_str()).collect();
         let mut producers = HashMap::new();
         let mut statuses = HashSet::new();
@@ -668,7 +720,10 @@ impl ExecutionManifest {
             }
         }
         for name in producers.keys().chain(statuses.iter()) {
-            if host_inputs.contains(name) || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps") {
+            if host_inputs.contains(name)
+                || graph_outputs.contains(name)
+                || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps")
+            {
                 return Err("tuning storage cannot overlap request transport storage".into());
             }
         }
@@ -821,6 +876,50 @@ impl ExecutionManifest {
             })
     }
 
+    /// Whether any graph declares a bulk output readback with `rank_zero_only == false`.
+    pub(crate) fn has_peer_output_readbacks(&self) -> bool {
+        self.graphs.iter().any(|graph| {
+            graph
+                .output_bindings
+                .iter()
+                .any(|binding| !binding.rank_zero_only)
+        })
+    }
+
+    /// Maximum total readback bytes across any graph for outputs this rank participates in.
+    pub fn max_output_readback_bytes(&self, rank_zero: bool) -> Result<usize> {
+        let mut max_bytes = 0usize;
+        for graph in &self.graphs {
+            let mut graph_bytes = 0usize;
+            for binding in &graph.output_bindings {
+                if !rank_zero && binding.rank_zero_only {
+                    continue;
+                }
+                let buffer = self.buffer(&binding.buffer_name)?;
+                if graph.batch_capacity == 0
+                    || buffer.nbytes == 0
+                    || !buffer.nbytes.is_multiple_of(graph.batch_capacity)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding {:?} in {} requires positive byte extent divisible by batch_capacity",
+                            binding.buffer_name, graph.name
+                        ),
+                    ));
+                }
+                graph_bytes = graph_bytes.checked_add(buffer.nbytes).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!("output readback byte size overflow in {}", graph.name),
+                    )
+                })?;
+            }
+            max_bytes = max_bytes.max(graph_bytes);
+        }
+        Ok(max_bytes)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -965,7 +1064,70 @@ impl ExecutionManifest {
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
+        let all_outputs: HashSet<&str> = self
+            .graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| binding.buffer_name.as_str())
+            })
+            .collect();
         for graph in &self.graphs {
+            if graph.kind == GraphKind::DiffusionDecode && graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "diffusion decode graph {} requires at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+            let mut graph_outputs = HashSet::new();
+            for binding in &graph.output_bindings {
+                if binding.buffer_name.is_empty()
+                    || !graph_outputs.insert(binding.buffer_name.as_str())
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("empty or duplicate output binding in {}", graph.name),
+                    ));
+                }
+                if matches!(
+                    binding.buffer_name.as_str(),
+                    "frame_index"
+                        | "submission_sequence"
+                        | "completion_records"
+                        | "completion_logprobs"
+                        | "prompt_logprobs"
+                        | "proposal_confidence"
+                        | "completion_speculative_survival"
+                        | "readiness_timestamps"
+                ) {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding cannot alias reserved buffer {:?}",
+                            binding.buffer_name
+                        ),
+                    ));
+                }
+                let out_buf = self.buffer(&binding.buffer_name)?;
+                if graph.batch_capacity == 0
+                    || out_buf.nbytes == 0
+                    || out_buf.shape.first() != Some(&graph.batch_capacity)
+                    || !out_buf.nbytes.is_multiple_of(graph.batch_capacity)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding {:?} in {} must match leading batch_capacity {} with positive evenly divisible byte extent",
+                            binding.buffer_name, graph.name, graph.batch_capacity
+                        ),
+                    ));
+                }
+            }
             if graph.kind == GraphKind::Speculative {
                 if graph.packed_token_capacity < graph.batch_capacity
                     || graph.packed_token_capacity
@@ -1047,6 +1209,13 @@ impl ExecutionManifest {
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::DiffusionEncode
+                | GraphKind::DiffusionDenoise
+                | GraphKind::DiffusionDecode => {
+                    (1..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && graph.token_capacity > 0
+                        && graph.batch_capacity.checked_mul(graph.token_capacity).is_some()
+                }
                 _ => {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && graph.token_capacity == 1
@@ -1061,6 +1230,7 @@ impl ExecutionManifest {
             let mut bound = HashSet::new();
             for binding in &graph.input_bindings {
                 if !bound.insert(binding.buffer_name.as_str())
+                    || all_outputs.contains(binding.buffer_name.as_str())
                     || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
                         "completion_speculative_survival"].contains(&binding.buffer_name.as_str())
                 {
@@ -1137,6 +1307,12 @@ impl ExecutionManifest {
             return Err(Error::execution(
                 ExecutionError::Manifest,
                 "different input buffers overlap in host frame",
+            ));
+        }
+        if self.max_output_readback_bytes(true)? > isize::MAX as usize {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "output readback extent exceeds addressable memory",
             ));
         }
         Ok(())

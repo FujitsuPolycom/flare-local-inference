@@ -154,6 +154,26 @@ impl LoadOptions {
             .first()
             .and_then(|p| p.execution.as_ref())
             .ok_or_else(|| invalid("model core has no serving contract"))?;
+        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
+        let has_text = execution.graphs.iter().any(|g| {
+            crate::execution::GraphKind::try_from(g.kind.as_str())
+                .is_ok_and(crate::execution::GraphKind::is_text_forward)
+        });
+        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
+        let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
+        if zero_kv
+            && (self.prefix_cache.enabled()
+                || self.prefix_cache.compression != crate::offload::KvCompression::Off)
+        {
+            return Err(invalid(
+                "prefix cache offload is not supported for models without a KV cache",
+            ));
+        }
+        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Memory {
+            return Err(invalid(
+                "KV cache limits are not supported for models without a KV cache",
+            ));
+        }
         let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
         let prepared = usize::try_from(execution.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
@@ -262,7 +282,7 @@ impl LoadOptions {
         }
         let selected_token_capacity = verification_token_limit.map_or(token_capacity, |budget| token_capacity.min(budget as u64));
         let widths: Vec<_> = widths.into_iter().filter(|_| enabled).collect();
-        let multi_rank = cores.len() > 1;
+        let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
         for (rank, core) in cores.iter_mut().enumerate() {
@@ -276,9 +296,22 @@ impl LoadOptions {
             let all_serving_names: HashSet<_> = execution.graphs.iter().map(|graph| graph.name.clone()).collect();
             let mut names = HashSet::new();
             let mut variants = HashSet::new();
+            let mut saw_diffusion = false;
+            let mut saw_text = false;
+            let mut saw_vision = false;
+            let mut saw_text_lifecycle = false;
             for graph in &execution.graphs {
                 use crate::execution::GraphKind;
                 let kind = GraphKind::try_from(graph.kind.as_str())?;
+                if kind.is_diffusion() {
+                    saw_diffusion = true;
+                } else if kind == GraphKind::Vision {
+                    saw_vision = true;
+                } else if kind.is_text_forward() {
+                    saw_text = true;
+                } else {
+                    saw_text_lifecycle = true;
+                }
                 crate::execution::SamplingMode::try_from(graph.sampling_mode.as_str())?;
                 let speculative = kind == GraphKind::Speculative || (kind == GraphKind::Mixed && graph.speculation_enabled == Some(true));
                 let valid = match kind {
@@ -312,9 +345,38 @@ impl LoadOptions {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
                     }
                     GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
+                    GraphKind::DiffusionEncode
+                    | GraphKind::DiffusionDenoise
+                    | GraphKind::DiffusionDecode => {
+                        (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
+                            && graph.token_capacity > 0
+                            && graph.speculation_enabled != Some(true)
+                    }
                     _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
-                if !valid || graph.batch_capacity > prepared.next_power_of_two() as u64
+                let mut output_names = HashSet::new();
+                let valid_outputs = graph.output_bindings.iter().all(|binding| {
+                    !binding.buffer_name.is_empty()
+                        && output_names.insert(binding.buffer_name.as_str())
+                }) && (kind != GraphKind::DiffusionDecode || !graph.output_bindings.is_empty());
+                if multi_rank
+                    && graph
+                        .output_bindings
+                        .iter()
+                        .any(|binding| !binding.rank_zero_only)
+                {
+                    return Err(invalid(
+                        "multi-rank output_bindings require rank_zero_only = true",
+                    ));
+                }
+                let output_key: Vec<(String, bool)> = graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| (binding.buffer_name.clone(), binding.rank_zero_only))
+                    .collect();
+                if !valid
+                    || !valid_outputs
+                    || graph.batch_capacity > prepared.next_power_of_two() as u64
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
                     || (kind == GraphKind::Speculative && (graph.packed_token_capacity < graph.batch_capacity
                         || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)))
@@ -335,9 +397,18 @@ impl LoadOptions {
                     || (kind == GraphKind::Speculative && graph.token_capacity > 1 && graph.packed_token_capacity > token_capacity)
                     || !names.insert(graph.name.clone())
                     || !variants.insert((graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
-                        graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled)) {
+                        graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled,
+                        output_key)) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
+            }
+            if saw_diffusion != has_diffusion || saw_text != has_text || saw_vision != has_vision {
+                return Err(invalid("selected graph families differ between ranks"));
+            }
+            if !saw_text && saw_text_lifecycle {
+                return Err(invalid(
+                    "text lifecycle graphs require text serving graphs",
+                ));
             }
             for graph in &execution.tuning_graphs {
                 if graph.name.is_empty() || !names.insert(graph.name.clone()) {
@@ -361,10 +432,11 @@ impl LoadOptions {
             if names != resources || resources.len() != core.graphs.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
-            let max_batch = generation_batch(&execution.graphs, enabled, active);
+            let limits = batch_limits(&execution.graphs, enabled, active);
             execution.graphs.retain(|graph| {
-                within_batch_limit(graph, active, max_batch)
-                    && graph.speculation_enabled.is_none_or(|value| value == enabled)
+                within_batch_limit(graph, active, limits)
+                    && (is_diffusion_kind(&graph.kind)
+                        || graph.speculation_enabled.is_none_or(|value| value == enabled))
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
                         || enabled && graph.draft_source == 1
@@ -388,42 +460,63 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
-            for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
-                if !execution.graphs.iter().any(|g| g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
-                    return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
-                }
+            if !saw_diffusion && !saw_text {
+                return Err(invalid(format!(
+                    "rank {rank} lacks serving graphs within selected geometry"
+                )));
             }
-            let lifecycle_batches: BTreeSet<u64> = execution
-                .graphs
-                .iter()
-                .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
-                .map(|g| g.batch_capacity)
-                .collect();
-            for batch in &lifecycle_batches {
-                for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
-                    if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
-                        && (kind != "speculative" || g.token_capacity == 1)) {
-                        return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
+            if saw_diffusion {
+                for kind in ["diffusion_encode", "diffusion_denoise", "diffusion_decode"] {
+                    if !execution.graphs.iter().any(|g| g.kind == kind) {
+                        return Err(invalid(format!(
+                            "rank {rank} lacks {kind} graph within selected diffusion geometry"
+                        )));
                     }
                 }
             }
-            if enabled {
-                let speculative_batches: BTreeSet<u64> = lifecycle_batches
+            if saw_vision && !execution.graphs.iter().any(|g| g.kind == "vision") {
+                return Err(invalid(format!(
+                    "rank {rank} lacks vision graph within selected geometry"
+                )));
+            }
+            if saw_text {
+                for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                    if !execution.graphs.iter().any(|g| g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
+                        return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
+                    }
+                }
+                let lifecycle_batches: BTreeSet<u64> = execution
+                    .graphs
                     .iter()
-                    .copied()
-                    .chain(
-                        execution
-                            .graphs
-                            .iter()
-                            .filter(|g| g.kind == "speculative" && g.token_capacity == 1)
-                            .map(|g| g.batch_capacity),
-                    )
+                    .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
+                    .map(|g| g.batch_capacity)
                     .collect();
-                for batch in speculative_batches {
-                    if batch * 2 <= selected_token_capacity
-                        && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1)
-                    {
-                        return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+                for batch in &lifecycle_batches {
+                    for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                        if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
+                            && (kind != "speculative" || g.token_capacity == 1)) {
+                            return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
+                        }
+                    }
+                }
+                if enabled {
+                    let speculative_batches: BTreeSet<u64> = lifecycle_batches
+                        .iter()
+                        .copied()
+                        .chain(
+                            execution
+                                .graphs
+                                .iter()
+                                .filter(|g| g.kind == "speculative" && g.token_capacity == 1)
+                                .map(|g| g.batch_capacity),
+                        )
+                        .collect();
+                    for batch in speculative_batches {
+                        if batch * 2 <= selected_token_capacity
+                            && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1)
+                        {
+                            return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+                        }
                     }
                 }
             }
@@ -467,10 +560,21 @@ impl LoadOptions {
             }
             rank_tuning_catalog = Some(tuning_catalog);
             let catalog: BTreeSet<_> = execution.graphs.iter().map(|g|
-                (g.name.clone(), g.kind.clone(), g.sampling_mode.clone(), g.batch_capacity,
-                    g.token_capacity, g.prefill_capacity, g.packed_token_capacity, g.draft_tokens,
-                    g.verify_tokens, g.draft_source, g.confidence_width,
-                    g.tuned_bindings.iter().map(|binding| (binding.buffer.clone(), binding.tuning_graph.clone())).collect::<Vec<_>>())).collect();
+                (
+                    g.name.clone(),
+                    g.kind.clone(),
+                    g.sampling_mode.clone(),
+                    (g.batch_capacity, g.token_capacity, g.prefill_capacity, g.packed_token_capacity),
+                    (g.draft_tokens, g.verify_tokens, g.draft_source, g.confidence_width),
+                    g.output_bindings
+                        .iter()
+                        .map(|binding| (binding.buffer_name.clone(), binding.rank_zero_only))
+                        .collect::<Vec<_>>(),
+                    g.tuned_bindings
+                        .iter()
+                        .map(|binding| (binding.buffer.clone(), binding.tuning_graph.clone()))
+                        .collect::<Vec<_>>(),
+                )).collect();
             if rank_catalog.as_ref().is_some_and(|expected| *expected != catalog) {
                 return Err(invalid("selected graph catalogs differ between ranks"));
             }
@@ -510,33 +614,60 @@ pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
-fn generation_batch(
+fn is_diffusion_kind(kind: &str) -> bool {
+    crate::execution::GraphKind::try_from(kind)
+        .is_ok_and(crate::execution::GraphKind::is_diffusion)
+}
+
+#[derive(Clone, Copy)]
+struct BatchLimits {
+    text_max_batch: u64,
+    diffusion_max_batch: u64,
+}
+
+fn batch_limits(
     graphs: &[super::protobuf::wire::ExecutionGraph],
     speculative: bool,
     active: usize,
-) -> u64 {
-    let kind = if speculative { "speculative" } else { "decode" };
-    graphs
+) -> BatchLimits {
+    let text_kind = if speculative { "speculative" } else { "decode" };
+    let text_max_batch = graphs
         .iter()
         .filter(|g| {
-            g.kind == kind
+            g.kind == text_kind
                 && (!speculative || g.draft_source == 1)
                 && g.batch_capacity >= active as u64
         })
         .map(|g| g.batch_capacity)
         .min()
-        .unwrap_or(active as u64)
+        .unwrap_or(active as u64);
+    let diffusion_max_batch = graphs
+        .iter()
+        .filter(|g| g.kind == "diffusion_denoise" && g.batch_capacity >= active as u64)
+        .map(|g| g.batch_capacity)
+        .min()
+        .unwrap_or(active as u64);
+    BatchLimits {
+        text_max_batch,
+        diffusion_max_batch,
+    }
 }
 
 fn within_batch_limit(
     graph: &super::protobuf::wire::ExecutionGraph,
     active: usize,
-    max_batch: u64,
+    limits: BatchLimits,
 ) -> bool {
+    if is_diffusion_kind(&graph.kind) {
+        return graph.batch_capacity <= limits.diffusion_max_batch;
+    }
+    if graph.kind == "vision" {
+        return graph.batch_capacity == 1;
+    }
     let needs_multiple = graph.kind == "mixed"
         || graph.batch_capacity >= 2
             && matches!(graph.kind.as_str(), "prefill" | "terminal_prefill");
-    graph.batch_capacity <= max_batch && (active >= 2 || !needs_multiple)
+    graph.batch_capacity <= limits.text_max_batch && (active >= 2 || !needs_multiple)
 }
 
 /// Keep the authenticated graph metadata while selecting a batch. Fixed allocations,
@@ -599,8 +730,8 @@ pub(super) fn fixed_batch_staging(
     }
     let graphs = &execution.graphs;
     let speculative = graphs.iter().any(|g| g.kind == "speculative");
-    let batch = generation_batch(graphs, speculative, 1);
-    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, batch);
+    let limits = batch_limits(graphs, speculative, 1);
+    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, limits);
     let same_embedding = embedding_tokens.is_none_or(|tokens| {
         graphs
             .iter()
@@ -631,10 +762,10 @@ pub(super) fn batch_catalog_ranges(core: &Core, maximum: usize) -> Vec<(usize, u
     let mut ranges = Vec::new();
     let mut previous_count = 0;
     for slots in 1..=maximum {
-        let batch = generation_batch(graphs, speculative, slots);
+        let limits = batch_limits(graphs, speculative, slots);
         let count = graphs
             .iter()
-            .filter(|g| within_batch_limit(g, slots, batch))
+            .filter(|g| within_batch_limit(g, slots, limits))
             .count();
         if count != previous_count || slots == 1 {
             ranges.push((slots, slots));
@@ -658,11 +789,11 @@ pub(super) fn reduce_batch_catalog(
         .as_mut()
         .ok_or_else(|| invalid("rank lacks serving contract"))?;
     let speculative = execution.graphs.iter().any(|g| g.kind == "speculative");
-    let max_batch = generation_batch(&execution.graphs, speculative, active);
+    let limits = batch_limits(&execution.graphs, speculative, active);
     let before = execution.graphs.len();
     execution
         .graphs
-        .retain(|g| within_batch_limit(g, active, max_batch));
+        .retain(|g| within_batch_limit(g, active, limits));
     if execution.graphs.len() == before {
         return Ok(false);
     }
@@ -2535,6 +2666,715 @@ mod tests {
                 .select(&mut [bad_core], &mut bad_cfg)
                 .is_err(),
                 "expected malformed packed prefill {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn diffusion_selection_validates_aspect_ratios_exclusivity_offload_and_batch_reduction() {
+        let make_diffusion_core = || {
+            let mut execution = wire::Execution {
+                abi_version: crate::execution::ABI_VERSION,
+                max_active: 4,
+                input_frame_bytes: 8192,
+                ..Default::default()
+            };
+            for batch in [1u64, 2, 4] {
+                execution.graphs.push(wire::ExecutionGraph {
+                    name: format!("encode_b{batch}"),
+                    kind: "diffusion_encode".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: batch,
+                    token_capacity: 512,
+                    ..Default::default()
+                });
+                execution.graphs.push(wire::ExecutionGraph {
+                    name: format!("denoise_b{batch}_t2048"),
+                    kind: "diffusion_denoise".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: batch,
+                    token_capacity: 2048,
+                    ..Default::default()
+                });
+                // Two aspect ratios sharing batch_capacity and token_capacity=2048.
+                execution.graphs.push(wire::ExecutionGraph {
+                    name: format!("decode_b{batch}_1024x512"),
+                    kind: "diffusion_decode".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: batch,
+                    token_capacity: 2048,
+                    output_bindings: vec![wire::OutputReadback {
+                        buffer_name: "rgb_landscape".into(),
+                        rank_zero_only: true,
+                    }],
+                    ..Default::default()
+                });
+                execution.graphs.push(wire::ExecutionGraph {
+                    name: format!("decode_b{batch}_512x1024"),
+                    kind: "diffusion_decode".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: batch,
+                    token_capacity: 2048,
+                    output_bindings: vec![wire::OutputReadback {
+                        buffer_name: "rgb_portrait".into(),
+                        rank_zero_only: true,
+                    }],
+                    ..Default::default()
+                });
+            }
+            let graphs = execution
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(function, g)| Graph {
+                    name: g.name.clone(),
+                    flags: 0,
+                    resource: g.name.clone(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![function],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                })
+                .collect();
+            let functions = execution
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(id, g)| Function {
+                    id,
+                    module: g.name.clone(),
+                    symbol: "kernel".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect();
+            let modules = execution
+                .graphs
+                .iter()
+                .map(|g| Module {
+                    name: g.name.clone(),
+                    file: format!("{}.cubin", g.name),
+                    globals: vec![],
+                })
+                .collect();
+            Core {
+                resources: std::collections::HashMap::new(),
+                events: vec![],
+                architecture: [12, 0],
+                graphs,
+                functions,
+                modules,
+                execution: Some(execution),
+                context: Context::default(),
+                strided_initializers: vec![],
+                external_extents: vec![],
+                reservations: vec![],
+                allocations: vec![],
+            }
+        };
+
+        // Select max_concurrency=2 across 2 ranks: retains batches 1 and 2, drops batch 4.
+        let mut ranks = [make_diffusion_core(), make_diffusion_core()];
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        let active = LoadOptions {
+            max_concurrency: Some(2),
+            ..Default::default()
+        }
+        .select(&mut ranks, &mut cfg)
+        .unwrap();
+        assert_eq!(active, 2);
+        assert_eq!(ranks[0].execution.as_ref().unwrap().graphs.len(), 8);
+        assert!(ranks[0].execution.as_ref().unwrap().graphs.iter().all(|g| g.batch_capacity <= 2));
+
+        // Further batch reduction to 1 retains only batch 1 graphs (4 graphs).
+        assert!(reduce_batch_catalog(&mut ranks[0], 1, None).unwrap());
+        assert_eq!(ranks[0].execution.as_ref().unwrap().graphs.len(), 4);
+
+        // Rank catalog rejects differing output_bindings across ranks.
+        let mut mismatched = [make_diffusion_core(), make_diffusion_core()];
+        mismatched[1].execution.as_mut().unwrap().graphs[2].output_bindings[0].buffer_name =
+            "rgb_other".into();
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(LoadOptions::default().select(&mut mismatched, &mut cfg).is_err());
+
+        let mut mismatched_rank_zero = [make_diffusion_core(), make_diffusion_core()];
+        mismatched_rank_zero[1].execution.as_mut().unwrap().graphs[2].output_bindings[0]
+            .rank_zero_only = false;
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(LoadOptions::default().select(&mut mismatched_rank_zero, &mut cfg).is_err());
+
+        // Multi-rank selection rejects rank_zero_only = false output bindings even when ranks agree,
+        // while single-rank selection accepts both rank_zero_only values.
+        let mut peer_readback = [make_diffusion_core(), make_diffusion_core()];
+        for rank in &mut peer_readback {
+            rank.execution.as_mut().unwrap().graphs[2].output_bindings[0].rank_zero_only = false;
+        }
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        let err = LoadOptions::default()
+            .select(&mut peer_readback, &mut cfg)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("rank_zero_only"),
+            "unexpected error: {err}"
+        );
+        // Multi-host single-core selection with explicit cluster_rank also rejects rank_zero_only = false.
+        let mut cluster_peer_readback = make_diffusion_core();
+        cluster_peer_readback.execution.as_mut().unwrap().graphs[2].output_bindings[0]
+            .rank_zero_only = false;
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        let cluster_err = LoadOptions {
+            cluster_rank: Some(0),
+            ..Default::default()
+        }
+        .select(&mut [cluster_peer_readback], &mut cfg)
+        .unwrap_err();
+        assert!(
+            cluster_err.to_string().contains("rank_zero_only"),
+            "unexpected error: {cluster_err}"
+        );
+
+        let mut single_rank_peer_flag = make_diffusion_core();
+        single_rank_peer_flag.execution.as_mut().unwrap().graphs[2].output_bindings[0]
+            .rank_zero_only = false;
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert_eq!(
+            LoadOptions::default()
+                .select(&mut [single_rank_peer_flag], &mut cfg)
+                .unwrap(),
+            4
+        );
+
+        // Diffusion graphs accept speculation_enabled = Some(false) and reject Some(true).
+        let mut explicit_false = make_diffusion_core();
+        explicit_false.execution.as_mut().unwrap().graphs[0].speculation_enabled = Some(false);
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert_eq!(
+            LoadOptions::default()
+                .select(&mut [explicit_false], &mut cfg)
+                .unwrap(),
+            4
+        );
+        let mut explicit_true = make_diffusion_core();
+        explicit_true.execution.as_mut().unwrap().graphs[0].speculation_enabled = Some(true);
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(LoadOptions::default().select(&mut [explicit_true], &mut cfg).is_err());
+
+        // Reject mixing diffusion graphs with an incomplete text graph set (missing init/restore/snapshot/prefill).
+        let mut mixed = make_diffusion_core();
+        mixed.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+            name: "decode1".into(),
+            kind: "decode".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 1,
+            ..Default::default()
+        });
+        mixed.graphs.push(Graph {
+            name: "decode1".into(),
+            flags: 0,
+            resource: "decode1".into(),
+            node_count: 1,
+            edge_count: 0,
+            functions: vec![],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+        });
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(LoadOptions::default().select(&mut [mixed], &mut cfg).is_err());
+
+        // Reject mixing diffusion graphs with stray text lifecycle graphs (no text forward graphs).
+        let mut stray_init = make_diffusion_core();
+        stray_init.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+            name: "init1".into(),
+            kind: "init".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 1,
+            ..Default::default()
+        });
+        stray_init.graphs.push(Graph {
+            name: "init1".into(),
+            flags: 0,
+            resource: "init1".into(),
+            node_count: 1,
+            edge_count: 0,
+            functions: vec![],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+        });
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        let err = LoadOptions::default()
+            .select(&mut [stray_init], &mut cfg)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("text lifecycle graphs"),
+            "unexpected error: {err}"
+        );
+
+        // Reject --prefix-cache host/disk offload flags on diffusion / zero-KV cores.
+        let mut offload = LoadOptions::default();
+        offload.prefix_cache.memory_bytes = Some(1 << 30);
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(offload.select(&mut [make_diffusion_core()], &mut cfg).is_err());
+
+        // Reject --kv-cache-limit on diffusion / zero-KV cores.
+        let kv_limited = LoadOptions {
+            kv_cache_limit: crate::runtime_core::KvCacheLimit::Context,
+            ..Default::default()
+        };
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(kv_limited.select(&mut [make_diffusion_core()], &mut cfg).is_err());
+    }
+
+    #[test]
+    fn omni_core_selection_retains_both_text_and_diffusion_graphs_and_kv_limits() {
+        let make_omni_core = || {
+            let mut execution = wire::Execution {
+                max_active: 4,
+                ..Default::default()
+            };
+            // Complete text graph set up to batch 4.
+            for batch in [1u64, 2, 4] {
+                for kind in ["init", "restore", "snapshot", "resume", "decode"] {
+                    execution.graphs.push(wire::ExecutionGraph {
+                        name: format!("{kind}_b{batch}"),
+                        kind: kind.into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: batch,
+                        token_capacity: 1,
+                        ..Default::default()
+                    });
+                }
+            }
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "prefill_64".into(),
+                kind: "prefill".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 1,
+                token_capacity: 64,
+                ..Default::default()
+            });
+            // Complete diffusion graph set up to batch 2 (plus batch 4 denoise).
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "diffusion_encode_64".into(),
+                kind: "diffusion_encode".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 1,
+                token_capacity: 64,
+                ..Default::default()
+            });
+            for batch in [1u64, 2, 4] {
+                execution.graphs.push(wire::ExecutionGraph {
+                    name: format!("diffusion_denoise_b{batch}_t256"),
+                    kind: "diffusion_denoise".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: batch,
+                    token_capacity: 256,
+                    ..Default::default()
+                });
+            }
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "diffusion_decode_64x64".into(),
+                kind: "diffusion_decode".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 1,
+                token_capacity: 256,
+                output_bindings: vec![wire::OutputReadback {
+                    buffer_name: "rgb_out".into(),
+                    rank_zero_only: true,
+                }],
+                ..Default::default()
+            });
+            let graphs = execution
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(function, g)| Graph {
+                    name: g.name.clone(),
+                    flags: 0,
+                    resource: g.name.clone(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![function],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                })
+                .collect();
+            let functions = execution
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(id, g)| Function {
+                    id,
+                    module: g.name.clone(),
+                    symbol: "kernel".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect();
+            let modules = execution
+                .graphs
+                .iter()
+                .map(|g| Module {
+                    name: g.name.clone(),
+                    file: format!("{}.cubin", g.name),
+                    globals: vec![],
+                })
+                .collect();
+            Core {
+                resources: std::collections::HashMap::new(),
+                events: vec![],
+                architecture: [12, 0],
+                graphs,
+                functions,
+                modules,
+                execution: Some(execution),
+                context: Context::default(),
+                strided_initializers: vec![],
+                external_extents: vec![],
+                reservations: vec![],
+                allocations: vec![],
+            }
+        };
+
+        let mut ranks = [make_omni_core(), make_omni_core()];
+        let mut cfg = serde_json::json!({
+            "page_tokens": 16,
+            "pages": 32,
+            "snapshots": 4,
+            "max_sequence_tokens": 128,
+        });
+        let active = LoadOptions {
+            max_concurrency: Some(2),
+            kv_cache_limit: crate::runtime_core::KvCacheLimit::Context,
+            ..Default::default()
+        }
+        .select(&mut ranks, &mut cfg)
+        .unwrap();
+        assert_eq!(active, 2);
+
+        let selected = &ranks[0].execution.as_ref().unwrap().graphs;
+        assert!(selected.iter().all(|g| g.batch_capacity <= 2));
+        for required_kind in [
+            "init",
+            "restore",
+            "snapshot",
+            "resume",
+            "prefill",
+            "decode",
+            "diffusion_encode",
+            "diffusion_denoise",
+            "diffusion_decode",
+        ] {
+            assert!(
+                selected.iter().any(|g| g.kind == required_kind),
+                "omni selection dropped required graph kind {required_kind}"
+            );
+        }
+
+        // Batch reduction to 1 preserves both text and diffusion batch-1 graphs.
+        assert!(reduce_batch_catalog(&mut ranks[0], 1, None).unwrap());
+        let reduced = &ranks[0].execution.as_ref().unwrap().graphs;
+        assert!(reduced.iter().all(|g| g.batch_capacity <= 1));
+        assert!(reduced.iter().any(|g| g.kind == "decode"));
+        assert!(reduced.iter().any(|g| g.kind == "diffusion_denoise"));
+        assert!(reduced.iter().any(|g| g.kind == "diffusion_decode"));
+    }
+
+    #[test]
+    fn diffusion_only_with_vision_selection_retains_vision_without_text_graphs() {
+        use super::super::format::{Context, Function, Graph, Module};
+        use super::super::protobuf::wire;
+
+        let make_core = || {
+            let execution = wire::Execution {
+                abi_version: crate::execution::ABI_VERSION,
+                max_active: 2,
+                input_frame_bytes: 1024,
+                completion_token_capacity: 1,
+                graphs: vec![
+                    wire::ExecutionGraph {
+                        name: "vision_64".into(),
+                        kind: "vision".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 64,
+                        ..Default::default()
+                    },
+                    wire::ExecutionGraph {
+                        name: "encode_b1".into(),
+                        kind: "diffusion_encode".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 512,
+                        ..Default::default()
+                    },
+                    wire::ExecutionGraph {
+                        name: "denoise_b1".into(),
+                        kind: "diffusion_denoise".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 256,
+                        ..Default::default()
+                    },
+                    wire::ExecutionGraph {
+                        name: "denoise_b2".into(),
+                        kind: "diffusion_denoise".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 2,
+                        token_capacity: 256,
+                        ..Default::default()
+                    },
+                    wire::ExecutionGraph {
+                        name: "decode_b1".into(),
+                        kind: "diffusion_decode".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 256,
+                        output_bindings: vec![wire::OutputReadback {
+                            buffer_name: "rgb_out".into(),
+                            rank_zero_only: true,
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let graphs = execution
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(function, g)| Graph {
+                    name: g.name.clone(),
+                    flags: 0,
+                    resource: format!("{}.graph", g.name),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![function],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                })
+                .collect();
+            let functions = execution
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(id, g)| Function {
+                    id,
+                    module: g.name.clone(),
+                    symbol: "kernel".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect();
+            let modules = execution
+                .graphs
+                .iter()
+                .map(|g| Module {
+                    name: g.name.clone(),
+                    file: format!("{}.cubin", g.name),
+                    globals: vec![],
+                })
+                .collect();
+            Core {
+                resources: std::collections::HashMap::new(),
+                events: vec![],
+                architecture: [12, 0],
+                graphs,
+                functions,
+                modules,
+                execution: Some(execution),
+                context: Context::default(),
+                strided_initializers: vec![],
+                external_extents: vec![],
+                reservations: vec![],
+                allocations: vec![],
+            }
+        };
+
+        let mut ranks = [make_core()];
+        let mut cfg = serde_json::json!({
+            "page_tokens": 0,
+            "max_sequence_tokens": 512,
+        });
+        let active = LoadOptions::default().select(&mut ranks, &mut cfg).unwrap();
+        assert_eq!(active, 2);
+        let selected = &ranks[0].execution.as_ref().unwrap().graphs;
+        assert_eq!(selected.len(), 5);
+        assert!(selected.iter().any(|g| g.kind == "vision"));
+        assert!(selected.iter().any(|g| g.kind == "diffusion_encode"));
+        assert!(selected.iter().any(|g| g.kind == "diffusion_denoise"));
+        assert!(selected.iter().any(|g| g.kind == "diffusion_decode"));
+
+        // Reducing concurrency to 1 keeps the batch-1 vision graph alongside diffusion graphs.
+        assert!(reduce_batch_catalog(&mut ranks[0], 1, None).unwrap());
+        let reduced = &ranks[0].execution.as_ref().unwrap().graphs;
+        assert!(reduced.iter().any(|g| g.kind == "vision"));
+        assert!(reduced.iter().all(|g| g.batch_capacity == 1));
+    }
+
+    #[test]
+    fn speculative_omni_selection_retains_diffusion_graphs_with_explicit_false_speculation() {
+        use super::super::format::{Context, Function, Graph, Module};
+        use super::super::protobuf::wire;
+
+        let mut execution = wire::Execution {
+            abi_version: crate::execution::ABI_VERSION,
+            max_active: 2,
+            input_frame_bytes: 1024,
+            completion_token_capacity: 4,
+            ..Default::default()
+        };
+        for batch in [1u64, 2] {
+            for kind in ["init", "restore", "snapshot", "resume"] {
+                execution.graphs.push(wire::ExecutionGraph {
+                    name: format!("{kind}_b{batch}"),
+                    kind: kind.into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: batch,
+                    token_capacity: 1,
+                    ..Default::default()
+                });
+            }
+            execution.graphs.push(wire::ExecutionGraph {
+                name: format!("spec_b{batch}_w1"),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: batch,
+                token_capacity: 1,
+                packed_token_capacity: batch,
+                draft_tokens: Some(0),
+                verify_tokens: Some(1),
+                draft_source: 1,
+                speculation_enabled: Some(true),
+                ..Default::default()
+            });
+            execution.graphs.push(wire::ExecutionGraph {
+                name: format!("spec_b{batch}_w4"),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: batch,
+                token_capacity: 4,
+                packed_token_capacity: batch * 4,
+                draft_tokens: Some(3),
+                verify_tokens: Some(4),
+                draft_source: 1,
+                speculation_enabled: Some(true),
+                ..Default::default()
+            });
+        }
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "prefill_64".into(),
+            kind: "prefill".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 64,
+            ..Default::default()
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "diffusion_encode_64".into(),
+            kind: "diffusion_encode".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 64,
+            speculation_enabled: Some(false),
+            ..Default::default()
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "diffusion_denoise_b1".into(),
+            kind: "diffusion_denoise".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 256,
+            speculation_enabled: Some(false),
+            ..Default::default()
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "diffusion_decode_b1".into(),
+            kind: "diffusion_decode".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 256,
+            speculation_enabled: Some(false),
+            output_bindings: vec![wire::OutputReadback {
+                buffer_name: "rgb_out".into(),
+                rank_zero_only: true,
+            }],
+            ..Default::default()
+        });
+
+        let graphs = execution
+            .graphs
+            .iter()
+            .enumerate()
+            .map(|(function, g)| Graph {
+                name: g.name.clone(),
+                flags: 0,
+                resource: format!("{}.graph", g.name),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![function],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            })
+            .collect();
+        let functions = execution
+            .graphs
+            .iter()
+            .enumerate()
+            .map(|(id, g)| Function {
+                id,
+                module: g.name.clone(),
+                symbol: "kernel".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            })
+            .collect();
+        let modules = execution
+            .graphs
+            .iter()
+            .map(|g| Module {
+                name: g.name.clone(),
+                file: format!("{}.cubin", g.name),
+                globals: vec![],
+            })
+            .collect();
+        let mut ranks = [Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            graphs,
+            functions,
+            modules,
+            execution: Some(execution),
+            context: Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+            reservations: vec![],
+            allocations: vec![],
+        }];
+        let mut cfg = serde_json::json!({
+            "page_tokens": 16,
+            "pages": 32,
+            "snapshots": 4,
+            "max_sequence_tokens": 128,
+            "speculative_widths": [1, 4],
+            "speculative_token_capacity": 8,
+        });
+        let active = LoadOptions::default().select(&mut ranks, &mut cfg).unwrap();
+        assert_eq!(active, 2);
+        assert_eq!(cfg["speculative_widths"], serde_json::json!([1, 4]));
+        let selected = &ranks[0].execution.as_ref().unwrap().graphs;
+        for required_kind in [
+            "speculative",
+            "diffusion_encode",
+            "diffusion_denoise",
+            "diffusion_decode",
+        ] {
+            assert!(
+                selected.iter().any(|g| g.kind == required_kind),
+                "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
     }

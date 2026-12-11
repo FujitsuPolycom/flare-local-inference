@@ -783,7 +783,7 @@ fn publish_inner(
         }
         data_phase.finish(data_result(payload_bytes, reused_bytes));
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
-        schema::validate_deployment(&body, &mut catalog)?;
+        schema::validate_deployment(&core, &body, &mut catalog)?;
         core.deployments.push(wire::DeploymentCommitment {
             deployment_id: body.deployment_id.clone(),
             body_digest: crate::core::protection::sha256(&encoded).to_vec(),

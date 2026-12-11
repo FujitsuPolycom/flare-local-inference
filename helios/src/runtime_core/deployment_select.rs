@@ -177,7 +177,15 @@ impl DeploymentCapabilities {
         }
         let architecture = [deployment.architecture[0], deployment.architecture[1]];
         let contract = deployment.contract.as_ref();
-        let page_tokens = contract.map_or(0, |c| c.page_tokens).max(1);
+        let model_contract = contract.and_then(|c| c.model_contract.as_ref());
+        let diffusion_only =
+            model_contract.is_some_and(crate::core::schema::is_diffusion_only_contract);
+        let raw_page_tokens = contract.map_or(0, |c| c.page_tokens);
+        let page_tokens = if diffusion_only && raw_page_tokens == 0 {
+            0
+        } else {
+            raw_page_tokens.max(1)
+        };
         let max_sequence_tokens = contract.map_or(0, |c| c.max_sequence_tokens);
         let reserve_bytes = contract.and_then(|c| c.reserve_bytes).unwrap_or(0);
         let speculative_widths = contract
@@ -205,12 +213,17 @@ impl DeploymentCapabilities {
                 .max()
                 .unwrap_or(0) as u64
         };
-        let model_contract = contract.and_then(|c| c.model_contract.as_ref());
-        let logical_page_tokens = model_contract
-            .and_then(|model| model.cache.as_ref())
-            .map(|cache| cache.page_tokens)
-            .filter(|&tokens| tokens != 0)
-            .unwrap_or(page_tokens);
+        let logical_page_tokens = if diffusion_only && raw_page_tokens == 0 {
+            model_contract
+                .and_then(|model| model.cache.as_ref())
+                .map_or(0, |cache| cache.page_tokens)
+        } else {
+            model_contract
+                .and_then(|model| model.cache.as_ref())
+                .map(|cache| cache.page_tokens)
+                .filter(|&tokens| tokens != 0)
+                .unwrap_or(page_tokens)
+        };
         let model_graphs = model_contract
             .map(|m| m.graphs.as_slice())
             .unwrap_or(&[]);
@@ -227,8 +240,10 @@ impl DeploymentCapabilities {
         let is_spec_graph = |graph: &rwire::GraphContract, exec: Option<&rwire::ExecutionGraph>| {
             match exec {
                 Some(eg) => {
+                    let is_diffusion = crate::execution::GraphKind::try_from(eg.kind.as_str())
+                        .is_ok_and(crate::execution::GraphKind::is_diffusion);
                     eg.kind != "decode"
-                        && eg.speculation_enabled != Some(false)
+                        && (is_diffusion || eg.speculation_enabled != Some(false))
                         && eg.draft_source != 2
                 }
                 None => graph.kind != rwire::GraphOperation::Decode as i32,
@@ -664,6 +679,22 @@ impl DeploymentCapabilities {
                 ));
             }
         }
+        if self.page_tokens == 0 {
+            if options.prefix_cache.enabled()
+                || options.prefix_cache.compression != crate::offload::KvCompression::Off
+            {
+                return Err(format!(
+                    "{}: does not support prefix-cache offload without a KV cache",
+                    self.deployment_id
+                ));
+            }
+            if options.kv_cache_limit != super::KvCacheLimit::Memory {
+                return Err(format!(
+                    "{}: does not support --kv-cache-limit without a KV cache",
+                    self.deployment_id
+                ));
+            }
+        }
         if options.prefix_cache.compression != crate::offload::KvCompression::Off {
             options
                 .prefix_cache
@@ -806,9 +837,13 @@ impl DeploymentCapabilities {
         let shard = self
             .cluster_world
             .map(|world| (selected_ranks[0].rank as usize, world as usize));
-        let max_seq_pages = NonZeroU64::new(self.max_sequence_tokens)
-            .map(|context| max_sequence_pages(context, self.logical_page_tokens as usize))
-            .transpose()?;
+        let max_seq_pages = if self.logical_page_tokens == 0 {
+            None
+        } else {
+            NonZeroU64::new(self.max_sequence_tokens)
+                .map(|context| max_sequence_pages(context, self.logical_page_tokens as usize))
+                .transpose()?
+        };
         if !cfg.enabled() {
             return plan_prefix_cache_overhead(
                 cfg,
@@ -3456,6 +3491,7 @@ mod tests {
             version: 1,
             vocabulary: 32_000,
             input_vocabulary: 32_000,
+            iteration_bounds: None,
             vision: crate::model::VisionCapabilities::disabled(),
             cache: CacheContract {
                 page_tokens: PAGE_TOKENS as usize,
@@ -3495,6 +3531,7 @@ mod tests {
                     embedding_tables: vec![],
                     pending_token: None,
                     tuned_bindings: vec![],
+                    outputs: vec![],
                 }
             } else {
                 GraphContract {
@@ -3515,6 +3552,7 @@ mod tests {
                     embedding_tables: vec![],
                     pending_token: None,
                     tuned_bindings: vec![],
+                    outputs: vec![],
                 }
             }],
             frontend: FrontendContract {
@@ -4485,5 +4523,70 @@ mod tests {
                 .unwrap(),
             Feasibility::Feasible
         );
+    }
+
+    #[test]
+    fn from_bodies_counts_diffusion_state_rows_under_speculation_when_speculation_disabled() {
+        let dep = pwire::DeploymentBody {
+            deployment_id: "sm120-spec-omni".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(rwire::ServingContract {
+                max_active: Some(2),
+                speculative_widths: vec![1, 4],
+                speculative_token_capacity: 8,
+                model_contract: Some(rwire::ModelContract {
+                    graphs: vec![
+                        rwire::GraphContract {
+                            graph: "spec_b1_w4".into(),
+                            kind: rwire::GraphOperation::Speculative as i32,
+                            state_rows_per_request: 2,
+                            ..Default::default()
+                        },
+                        rwire::GraphContract {
+                            graph: "diffusion_denoise_b1".into(),
+                            kind: rwire::GraphOperation::DiffusionDenoise as i32,
+                            state_rows_per_request: 4,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = pwire::RankBody {
+            rank: 0,
+            execution: Some(rwire::Execution {
+                max_active: 2,
+                graphs: vec![
+                    rwire::ExecutionGraph {
+                        name: "spec_b1_w4".into(),
+                        kind: "speculative".into(),
+                        batch_capacity: 1,
+                        token_capacity: 4,
+                        draft_tokens: Some(3),
+                        verify_tokens: Some(4),
+                        draft_source: 1,
+                        speculation_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "diffusion_denoise_b1".into(),
+                        kind: "diffusion_denoise".into(),
+                        batch_capacity: 1,
+                        token_capacity: 256,
+                        speculation_enabled: Some(false),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cap = DeploymentCapabilities::from_bodies(0, "gb202", &dep, &[rank]).unwrap();
+        assert_eq!(cap.spec_state_rows_per_request, 4);
+        assert_eq!(cap.plain_state_rows_per_request, 4);
     }
 }

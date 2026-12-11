@@ -207,6 +207,28 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+fn validate_output_readback_topology(
+    cores: &[Core],
+    cluster: Option<&ClusterRank>,
+) -> Result<()> {
+    let has_peer_readback = cores.iter().any(|core| {
+        core.execution.as_ref().is_some_and(|execution| {
+            execution.graphs.iter().any(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .any(|binding| !binding.rank_zero_only)
+            })
+        })
+    });
+    if has_peer_readback && (cores.len() > 1 || cluster.is_some()) {
+        return Err(invalid(
+            "multi-rank output_bindings require rank_zero_only = true",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns true only when every distinct pair of local GPUs has pairwise NVLink P2P access.
 /// Falls back to `false` (treat as PCIe) when fewer than two ranks are local or NVML cannot
 /// confirm NVLink connectivity.
@@ -578,6 +600,7 @@ impl NativeModel {
             Files::validate(&files, core)?;
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
+        validate_output_readback_topology(&cores, cluster.as_ref())?;
         let roce = transports
             .into_iter()
             .zip(&cores)
@@ -592,28 +615,33 @@ impl NativeModel {
                 "a RoCE transport requires its rank's cluster identity",
             ));
         }
+        let serving = descriptor
+            .contract
+            .take()
+            .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
+        let diffusion_only = serving
+            .model_contract
+            .as_ref()
+            .is_some_and(crate::core::schema::is_diffusion_only_contract);
         let mut server_config = protobuf::serving_contract(
-            descriptor
-                .contract
-                .take()
-                .ok_or_else(|| invalid("model core lacks a typed serving contract"))?,
+            serving,
             cores
                 .first()
                 .and_then(|core| core.execution.as_ref())
                 .ok_or_else(|| invalid("model core has no serving contract"))?
                 .max_active,
         )?;
-        server_config["sampling_defaults"] = protobuf::sampling_defaults(
-            descriptor
-                .sampling_defaults
-                .take()
-                .ok_or_else(|| invalid("model core lacks sampling defaults"))?,
-        )?;
-        server_config["frontend"] = protobuf::frontend_settings(
+        if let Some(defaults) = descriptor.sampling_defaults.take() {
+            server_config["sampling_defaults"] = protobuf::sampling_defaults(defaults)?;
+        } else if !diffusion_only {
+            return Err(invalid("model core lacks sampling defaults"));
+        }
+        server_config["frontend"] = protobuf::frontend_settings_for(
             descriptor
                 .frontend
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
+            diffusion_only,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
@@ -2217,11 +2245,13 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
-        max_sequence_pages: NonZeroU64,
+        max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
         }
+        let max_sequence_pages = max_sequence_pages
+            .ok_or_else(|| invalid("prefix cache offload requires a KV cache"))?;
         let phase = progress.phase("Prepare host prefix cache", None);
         let identity = offload_identity(&self.server_config)?;
         let geometry = self
@@ -2960,7 +2990,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN).unwrap();
+                model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -2972,7 +3002,7 @@ mod tests {
             ..Default::default()
         };
         let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN) }.unwrap_err();
+            unsafe { model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
@@ -3530,6 +3560,58 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("single-rank"), "{cluster_err}");
+    }
+
+    #[test]
+    fn output_readback_topology_rejects_multi_rank_and_cluster_peer_readbacks() {
+        let make_core = |rank_zero_only: bool| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: Some(protobuf::wire::Execution {
+                graphs: vec![protobuf::wire::ExecutionGraph {
+                    name: "diffusion_decode".into(),
+                    kind: "diffusion_decode".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: 1,
+                    token_capacity: 256,
+                    output_bindings: vec![protobuf::wire::OutputReadback {
+                        buffer_name: "rgb_out".into(),
+                        rank_zero_only,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let cluster = ClusterRank {
+            world: 2,
+            rank: 0,
+            export_id: "cluster-export".into(),
+        };
+
+        validate_output_readback_topology(&[make_core(false)], None).unwrap();
+        validate_output_readback_topology(&[make_core(true), make_core(true)], None).unwrap();
+        validate_output_readback_topology(&[make_core(true)], Some(&cluster)).unwrap();
+
+        let multi_err =
+            validate_output_readback_topology(&[make_core(false), make_core(false)], None)
+                .unwrap_err()
+                .to_string();
+        assert!(multi_err.contains("rank_zero_only"), "{multi_err}");
+
+        let cluster_err = validate_output_readback_topology(&[make_core(false)], Some(&cluster))
+            .unwrap_err()
+            .to_string();
+        assert!(cluster_err.contains("rank_zero_only"), "{cluster_err}");
     }
 
     #[test]

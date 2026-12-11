@@ -211,6 +211,7 @@ pub fn metadata() -> PreparedContract {
                     embedding_tables: vec![],
                     pending_token: matches!(kind, GraphKind::Decode | GraphKind::Speculative)
                         .then(|| pending.clone()),
+                    outputs: vec![],
                 });
             }
         }
@@ -219,6 +220,7 @@ pub fn metadata() -> PreparedContract {
         version: 3,
         vocabulary: 248320,
         input_vocabulary: 248320,
+        iteration_bounds: None,
         vision: VisionCapabilities::disabled(),
         cache: CacheContract {
             codec_layout: None,
@@ -312,6 +314,17 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         ("state_pool".into(), (Dtype::Uint8, vec![1024, 32])),
         ("pending".into(), (Dtype::Int64, vec![slots])),
     ]);
+    if config.max_top_logprobs > 0 {
+        let logprob_fields = 2 * (1 + config.max_top_logprobs.min(crate::execution::MAX_TOP_LOGPROBS));
+        specs.insert(
+            "completion_logprobs".into(),
+            (
+                Dtype::Int32,
+                vec![2, slots, config.completion_token_capacity, logprob_fields],
+            ),
+        );
+        specs.insert("logprob_requested".into(), (Dtype::Int32, vec![slots]));
+    }
     let (mut address, mut host) = (0x10000, 0);
     let mut offsets = std::collections::BTreeMap::new();
     let buffers = specs
@@ -373,6 +386,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 0
             };
             GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { width - 1 } else { 0 }, packed_token_capacity,
+                output_bindings: vec![],
                 name: g.graph.clone(),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -385,15 +399,26 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 },
                 prefill_capacity: 0,
                 estimated_duration_ns: 1000,
-                input_bindings: ["frame_index", "submission_sequence"]
-                    .into_iter()
-                    .chain(g.inputs.iter().map(|b| b.buffer.as_str()))
-                    .map(|name| InputBinding {
-                        buffer_name: name.into(),
-                        host_offset: offsets[name].0,
-                        nbytes: offsets[name].1,
-                    })
-                    .collect(),
+                input_bindings: {
+                    let mut names: Vec<&str> = ["frame_index", "submission_sequence"]
+                        .into_iter()
+                        .chain(g.inputs.iter().map(|b| b.buffer.as_str()))
+                        .collect();
+                    if config.max_top_logprobs > 0
+                        && kind.samples()
+                        && !names.contains(&"logprob_requested")
+                    {
+                        names.push("logprob_requested");
+                    }
+                    names
+                        .into_iter()
+                        .map(|name| InputBinding {
+                            buffer_name: name.into(),
+                            host_offset: offsets[name].0,
+                            nbytes: offsets[name].1,
+                        })
+                        .collect()
+                },
             }
         })
         .collect();

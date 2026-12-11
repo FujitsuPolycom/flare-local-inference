@@ -435,6 +435,9 @@ impl Metrics {
             GraphKind::Snapshot => 6,
             GraphKind::Speculative => 7,
             GraphKind::Mixed => 8,
+            GraphKind::DiffusionEncode
+            | GraphKind::DiffusionDenoise
+            | GraphKind::DiffusionDecode => return,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {

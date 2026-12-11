@@ -115,6 +115,7 @@ fn make_completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(),
     }
 }
 
@@ -205,7 +206,7 @@ impl FakeRankEngine {
         if self
             .in_flight
             .iter()
-            .any(|&(_, graph, g)| g || !self.manifest.graphs[graph].kind.pipelines())
+            .any(|&(_, graph, g)| g || !self.manifest.graphs[graph].can_pipeline())
         {
             return false;
         }
@@ -248,7 +249,7 @@ impl ThreadedRankEngine for FakeRankEngine {
         if let Some(hook) = self.on_validate.as_mut() {
             return hook(call_index, graph, fence, grammar);
         }
-        let barrier = grammar || !self.manifest.graphs[graph].kind.pipelines();
+        let barrier = grammar || !self.manifest.graphs[graph].can_pipeline();
         if !self.default_can_submit(barrier) {
             return Ok(None);
         }
@@ -268,16 +269,20 @@ impl ThreadedRankEngine for FakeRankEngine {
         if let Some(hook) = self.on_validate.as_mut() {
             return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
         }
-        let kind = self.manifest.graphs[graph].kind;
-        let blocks_following = blocks_following || !kind.pipelines();
-        let pending_all_non_feedback_prefill = self.in_flight.iter().all(|&(_, g, is_barrier)| {
-            !is_barrier && self.manifest.graphs[g].kind == GraphKind::Prefill
-        });
+        let descriptor = &self.manifest.graphs[graph];
+        let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
+        let blocks_following = blocks_following || !descriptor.can_pipeline();
+        let pending_matches_predecessor =
+            super::protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
+                self.in_flight
+                    .iter()
+                    .all(|&(_, g, is_barrier)| !is_barrier && self.manifest.graphs[g].kind == pred)
+            });
         let must_be_empty = super::protocol::step_requires_empty_queue(
-            kind,
+            descriptor.kind,
             requires_empty_queue,
             blocks_following,
-            pending_all_non_feedback_prefill,
+            pending_matches_predecessor,
         );
         if !self.default_can_submit(must_be_empty) {
             return Ok(None);
@@ -302,7 +307,7 @@ impl ThreadedRankEngine for FakeRankEngine {
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
-        let blocks_following = blocks_following || !self.manifest.graphs[graph].kind.pipelines();
+        let blocks_following = blocks_following || !self.manifest.graphs[graph].can_pipeline();
         if let Some(hook) = self.on_submit.as_mut() {
             let outcome = hook(graph, fence, self.in_flight.len(), blocks_following)?;
             let Some(submitted) = outcome else {

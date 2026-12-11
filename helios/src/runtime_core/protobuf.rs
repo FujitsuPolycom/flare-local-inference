@@ -83,6 +83,25 @@ pub(super) fn serving_contract(
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
     validate_core_parameter_declarations(contract)?;
+    if let Some(bounds) = contract.iteration_bounds.as_ref() {
+        let parsed = crate::model::contract::IterationBounds {
+            default_steps: bounds.default_steps,
+            min_steps: bounds.min_steps,
+            max_steps: bounds.max_steps,
+        };
+        parsed
+            .validate()
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    for graph in &contract.graphs {
+        for output in &graph.outputs {
+            if output.buffer.is_empty() {
+                return Err(invalid("graph output binding requires a nonempty buffer name"));
+            }
+            crate::model::contract::OutputKind::try_from(output.kind)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+    }
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -148,11 +167,24 @@ fn sampling_ranges(value: wire::SamplingRanges) -> Result<crate::model::Sampling
     })
 }
 
+#[cfg(test)]
 pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_json::Value> {
-    wire::PromptEncoder::try_from(value.prompt_encoder)
+    frontend_settings_for(value, false)
+}
+
+pub(super) fn frontend_settings_for(
+    value: wire::FrontendSettings,
+    diffusion: bool,
+) -> Result<serde_json::Value> {
+    let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
+    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+        return Err(invalid(
+            "raw text prompt encoding is only supported for diffusion models",
+        ));
+    }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
-    if value.eos_token_ids.is_empty()
+    if (!diffusion && value.eos_token_ids.is_empty())
         || value.eos_token_ids.len() > 8
         || value
             .eos_token_ids
@@ -161,9 +193,11 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
             .len()
             != value.eos_token_ids.len()
     {
-        return Err(invalid(
-            "EOS token IDs must be one through eight distinct values",
-        ));
+        return Err(invalid(if diffusion {
+            "EOS token IDs must be at most eight distinct values"
+        } else {
+            "EOS token IDs must be one through eight distinct values"
+        }));
     }
     let tokenizer = serde_json::json!({
         "bos_token": tokens.bos_token, "eos_token": tokens.eos_token, "unk_token": tokens.unk_token,
@@ -2320,5 +2354,182 @@ mod payload_tests {
         ))
         .unwrap();
         assert!(core.validate_node(&invalid_clamp).is_err());
+    }
+
+    #[test]
+    fn diffusion_frontend_and_optional_sampling_preserve_text_core_strictness() {
+        let raw_frontend = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            eos_token_ids: vec![],
+            prompt_encoder: wire::PromptEncoder::PromptRawText as i32,
+            ..Default::default()
+        };
+        // Text cores still reject PromptRawText and empty eos_token_ids.
+        assert!(frontend_settings(raw_frontend.clone()).is_err());
+        assert!(frontend_settings_for(
+            wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                eos_token_ids: vec![],
+                prompt_encoder: wire::PromptEncoder::PromptJinja as i32,
+                ..Default::default()
+            },
+            false,
+        ).is_err());
+        // Diffusion cores accept PromptRawText and empty eos_token_ids.
+        let decoded = frontend_settings_for(raw_frontend, true).unwrap();
+        assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+        assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
+
+        // Schema deployment validation allows absent sampling_defaults only for diffusion-only deployments.
+        let core_body = payload::CoreBody {
+            sampling_defaults: None,
+            ..Default::default()
+        };
+        let rank_commitment = payload::RankCommitment {
+            rank: 0,
+            body_digest: vec![0x11; 32],
+        };
+        let text_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120".into(),
+            architecture: vec![12, 0],
+            ranks: vec![rank_commitment],
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &text_dep, &mut catalog).is_err());
+
+        // Stray iteration_bounds without diffusion graphs still classifies as Text and requires sampling_defaults.
+        let mut stray_bounds_dep = text_dep.clone();
+        stray_bounds_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .iteration_bounds = Some(wire::IterationBounds {
+            default_steps: 20,
+            min_steps: 4,
+            max_steps: 50,
+        });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&stray_bounds_dep),
+            crate::core::schema::ContractMode::Text
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(
+            crate::core::schema::validate_deployment(&core_body, &stray_bounds_dep, &mut catalog)
+                .is_err()
+        );
+
+        let mut diffusion_dep = stray_bounds_dep.clone();
+        diffusion_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            ..Default::default()
+        }];
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&diffusion_dep),
+            crate::core::schema::ContractMode::DiffusionOnly
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &diffusion_dep, &mut catalog).unwrap();
+
+        // Omni deployments (both diffusion and text graphs) still require sampling_defaults.
+        let mut omni_dep = diffusion_dep;
+        omni_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::GraphContract {
+                graph: "decode_b1".into(),
+                kind: wire::GraphOperation::Decode as i32,
+                ..Default::default()
+            });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&omni_dep),
+            crate::core::schema::ContractMode::Omni
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &omni_dep, &mut catalog).is_err());
+    }
+
+    #[test]
+    fn diffusion_vision_value_sources_round_trip_through_protobuf() {
+        use prost::Message as _;
+
+        let graph = wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            inputs: vec![
+                wire::ValueBinding {
+                    buffer: "prefill_positions".into(),
+                    source: wire::ValueSource::PromptPosition as i32,
+                    indexing: wire::InputIndexing::PackedToken as i32,
+                    ..Default::default()
+                },
+                wire::ValueBinding {
+                    buffer: "vision_token_indices".into(),
+                    source: wire::ValueSource::ImageFeatureIndex as i32,
+                    indexing: wire::InputIndexing::PackedToken as i32,
+                    padding: -1,
+                    ..Default::default()
+                },
+                wire::ValueBinding {
+                    buffer: "vision_feature_slot".into(),
+                    source: wire::ValueSource::ImageFeatureSlot as i32,
+                    indexing: wire::InputIndexing::Scalar as i32,
+                    padding: -1,
+                    ..Default::default()
+                },
+            ],
+            state_rows_per_request: 1,
+            ..Default::default()
+        };
+        let restored = wire::GraphContract::decode(graph.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, graph);
+        assert_eq!(restored.inputs[0].source, 10);
+        assert_eq!(restored.inputs[1].source, 11);
+        assert_eq!(restored.inputs[2].source, 38);
+        assert_eq!(wire::ValueSource::DiffusionStepIndex as i32, 44);
+        assert_eq!(wire::ValueSource::DiffusionStepCount as i32, 45);
+        assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
+        assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
+        assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
+        assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
+        assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
+        assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
+        let contract: crate::model::contract::GraphContract =
+            serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
+        assert_eq!(
+            contract.inputs[0].source,
+            crate::model::contract::ValueSource::PromptPosition
+        );
+        assert_eq!(
+            contract.inputs[1].source,
+            crate::model::contract::ValueSource::ImageFeatureIndex
+        );
+        assert_eq!(
+            contract.inputs[2].source,
+            crate::model::contract::ValueSource::ImageFeatureSlot
+        );
     }
 }

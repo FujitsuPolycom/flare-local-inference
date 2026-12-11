@@ -236,6 +236,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
             prefill_capacity: field!(graph, "prefill_capacity", usize),
             estimated_duration_ns: field!(graph, "estimated_duration_ns", u64),
             input_bindings,
+            output_bindings: Vec::new(),
             tuned_bindings,
         });
     }

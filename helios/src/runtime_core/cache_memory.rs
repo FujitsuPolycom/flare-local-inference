@@ -2759,6 +2759,220 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn state_rows_only_plan_preserves_sentinel_aliasing_and_physical_bytes() {
+        let align = 2u64 << 20;
+        let row_bytes = 4u64 << 20;
+        let rows = 5u64;
+        let base = 0x1_0000_0000u64;
+        let plan = state_rows_only_plan("state_rows", base, align, row_bytes, rows);
+        assert_eq!(plan.allocation_names, vec!["state_rows".to_string()]);
+        assert_eq!(plan.host_location, None);
+        assert_eq!(plan.chunks.len(), 2);
+        // Row 0 (4 MiB) aliases 2 x 2 MiB VA ranges onto one 2 MiB physical chunk.
+        assert_eq!(plan.chunks[0].bytes, align);
+        assert_eq!(plan.chunks[0].tier, ChunkTier::Device);
+        assert_eq!(
+            plan.chunks[0].mappings,
+            vec![
+                ("state_rows".into(), base, align),
+                ("state_rows".into(), base + align, align),
+            ]
+        );
+        // Live rows 1..5 occupy 16 MiB contiguous tail (total physical = 18 MiB vs 20 MiB virtual).
+        assert_eq!(plan.chunks[1].bytes, 16u64 << 20);
+        assert_eq!(
+            plan.chunks[1].mappings,
+            vec![("state_rows".into(), base + 2 * align, 16u64 << 20)]
+        );
+        assert_eq!(
+            plan.zero_ranges,
+            vec![(base, align as usize), (base + 2 * align, (16u64 << 20) as usize)]
+        );
+
+        // When row_bytes <= alignment, no sentinel aliasing occurs (single contiguous chunk).
+        let unaliased = state_rows_only_plan("state_rows", base, align, align / 2, 5);
+        assert_eq!(unaliased.chunks.len(), 1);
+        assert_eq!(unaliased.chunks[0].bytes, 3 * align);
+        assert_eq!(
+            unaliased.chunks[0].mappings,
+            vec![("state_rows".into(), base, 3 * align)]
+        );
+        assert_eq!(unaliased.zero_ranges, vec![(base, (3 * align) as usize)]);
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU"]
+    fn cuda_state_rows_only_preserves_sentinel_aliasing_across_sleep_and_wake() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+        use super::super::{
+            driver::Driver,
+            format::{Allocation, Context},
+            protobuf::wire::Sizing,
+            sleep::{ModelSleepController, RankVmmState},
+        };
+        use crate::execution::{SleepController as _, SleepLevel};
+
+        let driver = Driver::load().unwrap();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let mut architecture = [0; 2];
+            for (value, attribute) in architecture.iter_mut().zip([75, 76]) {
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(value, attribute, device),
+                    )
+                    .unwrap();
+            }
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location { kind: 1, device },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            let mut device_granularity = 0;
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut device_granularity, &properties, 0),
+                )
+                .unwrap();
+            let align = device_granularity as u64;
+            let row_bytes = 2 * align;
+            let rows = 5u64;
+            let virtual_bytes = rows * row_bytes;
+            let expected_physical_bytes = virtual_bytes - align;
+
+            let mut core = Core {
+                resources: Default::default(),
+                events: vec![],
+                architecture,
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                execution: None,
+                context: Context::default(),
+                allocations: vec![],
+                strided_initializers: vec![],
+                external_extents: vec![],
+            };
+            let mut owner = NativeResources::initialize(&core, 0).unwrap();
+            let mut va = 0u64;
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut va, virtual_bytes as usize, align as usize, 0, 0),
+                )
+                .unwrap();
+            owner.reservations.push((va, virtual_bytes as usize));
+            core.allocations.push(Allocation {
+                name: "state_rows".into(),
+                nbytes: virtual_bytes as usize,
+                alignment: align as usize,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(va),
+                memory: Memory::Device,
+                sizing: Some(Sizing {
+                    capacity: 0,
+                    unit_bytes: row_bytes,
+                    ..Default::default()
+                }),
+            });
+            owner.allocate_state_rows_only(&core, rows).unwrap();
+            assert!(owner.shared_cache_plan.is_some());
+
+            let empty = HashSet::new();
+            let vmm = Arc::new(Mutex::new(RankVmmState::from_rank(
+                &owner,
+                false,
+                &empty,
+                &empty,
+                &empty,
+                Vec::new(),
+                None,
+            )));
+            let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+
+            // Verify sentinel aliasing (row 0 granules share one physical granule) and distinct live rows.
+            let check_aliasing = |pattern_sentinel: u8, pattern_live: u8| {
+                let s_src = vec![pattern_sentinel; 4096];
+                let l_src = vec![pattern_live; 4096];
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(va, s_src.as_ptr().cast(), s_src.len()),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(va + row_bytes, l_src.as_ptr().cast(), l_src.len()),
+                    )
+                    .unwrap();
+                let mut alias_read = vec![0u8; 4096];
+                let mut live_read = vec![0u8; 4096];
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (driver.download)(alias_read.as_mut_ptr().cast(), va + align, alias_read.len()),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (driver.download)(
+                            live_read.as_mut_ptr().cast(),
+                            va + row_bytes,
+                            live_read.len(),
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(alias_read, s_src, "sentinel row granules must remain aliased");
+                assert_eq!(live_read, l_src, "live row 1 must not alias sentinel row 0");
+            };
+            check_aliasing(0x5a, 0xa5);
+
+            // Sleep must reclaim the exact physical bytes (excluding saved sentinel alias bytes).
+            let slept = controller.sleep(SleepLevel::Level1).unwrap();
+            assert_eq!(slept.reclaimed_bytes, expected_physical_bytes);
+            // Wake must restore the exact physical bytes (preserving sentinel aliasing) and zero rows.
+            let woke = controller.wake().unwrap();
+            assert_eq!(woke.restored_bytes, expected_physical_bytes);
+
+            let mut after_wake = vec![0xffu8; 4096];
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(
+                        after_wake.as_mut_ptr().cast(),
+                        va + row_bytes,
+                        after_wake.len(),
+                    ),
+                )
+                .unwrap();
+            assert!(
+                after_wake.iter().all(|&b| b == 0),
+                "woken STATE_ROWS allocation must be zeroed"
+            );
+            check_aliasing(0x3c, 0xc3);
+
+            drop(controller);
+            drop(vmm);
+            drop(owner);
+        }
+    }
 }
 
 /// One physical VMM allocation and every virtual address alias that maps it.
@@ -2862,7 +3076,125 @@ impl Layout {
     }
 }
 
+/// Build the VMM physical chunk, sentinel-alias, and zeroing plan for a zero-KV
+/// `Capacity::STATE_ROWS` allocation.
+pub(super) fn state_rows_only_plan(
+    allocation_name: &str,
+    row_address: u64,
+    row_alignment: u64,
+    row_bytes: u64,
+    rows: u64,
+) -> SharedCachePlan {
+    let fixed_bytes = (rows * row_bytes).div_ceil(row_alignment) * row_alignment;
+    let sentinel_granules = if rows > 0 && row_bytes / row_alignment > 1 {
+        row_bytes / row_alignment
+    } else {
+        0
+    };
+    let count = sentinel_granules.max(1);
+    let granule = if count > 1 {
+        row_alignment
+    } else {
+        fixed_bytes
+    };
+    let tail = fixed_bytes - granule * count;
+    let mut chunks = Vec::new();
+    let mut zero_ranges = Vec::new();
+    if granule > 0 {
+        let mappings = (0..count)
+            .map(|i| (allocation_name.to_owned(), row_address + i * granule, granule))
+            .collect();
+        chunks.push(PhysicalChunkPlan {
+            bytes: granule,
+            tier: ChunkTier::Device,
+            mappings,
+        });
+        zero_ranges.push((row_address, granule as usize));
+    }
+    if tail > 0 {
+        let tail_offset = count * granule;
+        chunks.push(PhysicalChunkPlan {
+            bytes: tail,
+            tier: ChunkTier::Device,
+            mappings: vec![(allocation_name.to_owned(), row_address + tail_offset, tail)],
+        });
+        zero_ranges.push((row_address + tail_offset, tail as usize));
+    }
+    SharedCachePlan {
+        chunks,
+        allocation_names: vec![allocation_name.to_owned()],
+        zero_ranges,
+        host_location: None,
+    }
+}
+
 impl NativeResources {
+    /// Allocate and zero only the `Capacity::STATE_ROWS` allocation for zero-KV models.
+    pub(super) unsafe fn allocate_state_rows_only(
+        &mut self,
+        core: &Core,
+        rows: u64,
+    ) -> Result<()> {
+        let allocation = core
+            .allocations
+            .iter()
+            .find(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0))
+            .ok_or_else(|| invalid("rank lacks a continuation-row allocation"))?;
+        let sizing = allocation.sizing.as_ref().unwrap();
+        let row_address = allocation
+            .address
+            .ok_or_else(|| invalid("continuation-row allocation lacks an address"))?;
+        let plan = state_rows_only_plan(
+            &allocation.name,
+            row_address,
+            allocation.alignment as u64,
+            sizing.unit_bytes,
+            rows,
+        );
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.allocations.insert(
+                allocation.name.clone(),
+                Storage {
+                    base: 0,
+                    address: row_address,
+                    nbytes: allocation.nbytes,
+                    memory: Memory::Device,
+                    fixed: true,
+                    mappings: Vec::new(),
+                },
+            );
+            let device_properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: self.device,
+                },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            for chunk in &plan.chunks {
+                let borrowed: Vec<(&str, u64, u64)> = chunk
+                    .mappings
+                    .iter()
+                    .map(|(name, address, length)| (name.as_str(), *address, *length))
+                    .collect();
+                self.map_cache_chunk(chunk.bytes, &device_properties, &borrowed)?;
+            }
+            self.grant_storage_access(&allocation.name)?;
+            for &(address, bytes) in &plan.zero_ranges {
+                self.driver
+                    .check("cuMemsetD8_v2", (self.driver.zero)(address, 0, bytes))?;
+            }
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.shared_cache_plan = Some(plan);
+        }
+        Ok(())
+    }
+
     pub(super) unsafe fn allocate_shared_cache(
         &mut self,
         core: &Core,

@@ -952,6 +952,13 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
+        if manifest.has_peer_output_readbacks()
+            || ranks.iter().any(ExecutionManifest::has_peer_output_readbacks)
+        {
+            return Err(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
+            ));
+        }
         for rank in &ranks {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
@@ -992,8 +999,7 @@ impl ThreadedExecutor {
                     run_peer_thread(
                         index,
                         || {
-                            let mut executor = unsafe { GraphExecutor::new_unstarted(manifest)? };
-                            executor.copy_logprobs = false;
+                            let executor = unsafe { GraphExecutor::new_unstarted_peer(manifest)? };
                             Ok(executor)
                         },
                         commands,
@@ -1124,7 +1130,7 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
         self.0.can_submit(grammar)
@@ -1208,6 +1214,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     fn outstanding(&self) -> usize {
         self.pending.len()
     }
+    #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
@@ -1324,7 +1331,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 .manifest()
                 .graphs
                 .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_some_and(super::GraphDescriptor::can_pipeline);
         self.submit_step(graph, uploads, requires_empty_queue, grammar)
     }
     fn submit_step(
@@ -1341,10 +1348,11 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let Some(kind) = self.local.manifest().graphs.get(graph).map(|g| g.kind) else {
+        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
             return Ok(None);
         };
-        let blocks_following = blocks_following || !kind.pipelines();
+        let (requires_empty_queue, blocks_following) =
+            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
         if self.poison.is_some()
             || self.shutdown.is_some()
             || !protocol::can_submit_pending_step(
@@ -2018,6 +2026,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
                 && a.confidence_width == b.confidence_width
                 && a.packed_token_capacity == b.packed_token_capacity
                 && a.prefill_capacity == b.prefill_capacity
+                && a.output_bindings == b.output_bindings
                 && a.tuned_bindings == b.tuned_bindings
                 && a.input_bindings.len() == b.input_bindings.len()
                 && a.input_bindings

@@ -10,7 +10,7 @@
 mod socket_tests;
 #[cfg(test)]
 mod tests;
-mod wire;
+pub(super) mod wire;
 
 use std::{
     collections::VecDeque,
@@ -300,6 +300,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if !manifest.persistent_workers.is_empty() {
             return Err(invalid(
                 "persistent workers are only supported on single-rank cores",
+            ));
+        }
+        if manifest.has_peer_output_readbacks() {
+            return Err(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
             ));
         }
         manifest.validate()?;
@@ -592,7 +597,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .manifest()
                 .graphs
                 .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_some_and(super::GraphDescriptor::can_pipeline);
         if !self.can_submit(barrier) { return Ok(None); }
         if self.pending.is_empty()
             && (self.reset_pending || self.local.needs_collective_rollover())
@@ -752,6 +757,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         }
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                            outputs: Vec::new(),
                             fence, graph_index: graph, timing,
                             records: super::transport::decode_records(reader.0, fence,
                                 self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
@@ -1576,6 +1582,14 @@ pub unsafe fn serve_rank_with_sleep(
             )),
         };
     }
+    if manifest.has_peer_output_readbacks() {
+        return Shutdown {
+            drained: true,
+            error: Some(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
+            )),
+        };
+    }
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
@@ -1583,7 +1597,7 @@ pub unsafe fn serve_rank_with_sleep(
         manifest.offload.as_ref().and_then(|b| b.copy_gate()),
         manifest.peer_copy_graphs.clone(),
     );
-    let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
+    let executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
             return Shutdown {
@@ -1592,7 +1606,6 @@ pub unsafe fn serve_rank_with_sleep(
             };
         }
     };
-    executor.copy_logprobs = false;
     serve_rank_with_controller(socket, rank, world, leases, executor, sleep_controller)
 }
 

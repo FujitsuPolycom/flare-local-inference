@@ -25,9 +25,13 @@ The native catalog covers solo and optional packed multi-request `PREFILL` and
 `TERMINAL_PREFILL` ([packed-prefill-design.md](packed-prefill-design.md)),
 `SCORED_PREFILL`, `DECODE`, complete `SPECULATIVE` (proposals, optional GPU
 confidence/prefix allocation, verification, and commit as one quantum),
-`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`. Ignition
-captures mixed graphs only with `--mixed-prefill` for recipes declaring mixed
-capture.
+`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`. The execution
+manifest and contract schema also define `DIFFUSION_ENCODE`,
+`DIFFUSION_DENOISE`, and `DIFFUSION_DECODE`; unified diffusion scheduling and
+cost modeling in `RequestScheduler` are designed, not implemented
+([helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
+mixed capture.
 
 ## Speculative graph coverage
 
@@ -414,9 +418,15 @@ already-armed checkpoint capture, completion input, probe, or stale cost barrier
 is active. Armed checkpoint captures record their arming fence so completing an
 earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, state ops, unknown/stale costs,
-grammar, copy-only proposals, host-fed pending tokens/committed cursors,
-history inputs, and phase transitions drain the window before replay. Note that
+`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
+ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending
+tokens/committed cursors, history inputs, and phase transitions drain the
+window before replay (and graphs declaring `output_bindings` also set a
+trailing barrier so single-buffered readback storage cannot be overwritten
+before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
+pipelines and may chain a trailing barrier behind non-barrier
+`DIFFUSION_DENOISE` in the transport layer). Note that
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
 conservatively collapses both flags to an empty-queue drain; tail chaining
 applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget

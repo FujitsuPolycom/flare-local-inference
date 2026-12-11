@@ -397,6 +397,7 @@ fn completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(),
         fence: Fence(sequence),
         graph_index: 0,
         timing: Default::default(),
@@ -1828,6 +1829,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
                     prompt_logprobs: None,
                     proposal_confidence: None,
                     speculative_survival: None,
+                    outputs: Vec::new(),
                     records: invalid,
                     ..frame
                 }
@@ -6861,6 +6863,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
         inputs: semantic,
+        outputs: vec![],
         state: vec![],
         state_rows_per_request: 1,
         draft_cursor: None,
@@ -6868,6 +6871,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         pending_token: None,
     });
     manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![],
+        output_bindings: vec![],
         confidence_width: 0,
         draft_tokens: 0,
         name: "Vision-1-256".into(),
@@ -12108,6 +12112,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
                 prompt_logprobs: None,
                 proposal_confidence: None,
                 speculative_survival: None,
+                outputs: Vec::new(),
                 fence: Fence(seq),
                 graph_index: 0,
                 timing: Default::default(),

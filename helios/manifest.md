@@ -219,7 +219,8 @@ overlap. Captured weights and scratch need not appear in this I/O manifest but
 must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
-`scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, and `vision`:
+`scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, `vision`,
+`diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
@@ -244,6 +245,27 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
+- `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
+  `batch_capacity` in `1..=request_slots` (at most 64), `speculation_enabled`
+  disabled or absent, and positive `token_capacity` (prompt token capacity for
+  `diffusion_encode`; latent `patch_tokens` for `diffusion_denoise` and
+  `diffusion_decode`).
+
+Any `ExecutionGraph` may declare bulk host readbacks in
+`ExecutionGraph.output_bindings` (`repeated OutputReadback`, field 16:
+`buffer_name`, `rank_zero_only`). Each named buffer must be a registered
+contiguous device buffer distinct from reserved transport buffers and graph
+inputs, with `shape[0] == batch_capacity` and `nbytes` divisible by
+`batch_capacity`. Participating ranks copy the buffer to a preallocated pinned
+host staging buffer after `frame.produced` and return each copy in
+`FrameCompletion.outputs` (`Vec<BufferReadback>`); non-zero ranks skip copies
+marked `rank_zero_only = true`. Multi-rank deployments (`world_size > 1`)
+currently require `rank_zero_only = true` on every `OutputReadback` and reject
+`rank_zero_only = false` at load and executor startup; cross-rank output
+gathering and agreement for `rank_zero_only = false` is designed, not
+implemented. Because bulk readback buffers are single-buffered on device, any
+graph with non-empty `output_bindings` drains in-flight frames before launch
+and blocks subsequent frames until its transfer completes.
 
 `request_slots` equals `max_active.next_power_of_two()`; runtime admission may
 use a smaller `SchedulerLimits.max_active` while transport buffers retain their
@@ -337,7 +359,8 @@ vision require an active completion for every submitted live lane.
 The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
-consumed. `decode`, complete `speculative`, and non-terminal `prefill` (when no
+consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
+declares no `output_bindings`), and non-terminal `prefill` (when no
 active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
 or prompt/prefill-limit boundary exists) can occupy both frames.
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
@@ -346,8 +369,9 @@ non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process
 `ThreadedExecutor` when no age-priced stream, grammar, prompt-logprobs,
 already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
 is active (multi-process `TensorParallelExecutor` conservatively drains the
-window before replay). `scored_prefill`, `mixed`, `resume`, `vision`, and state
-operations drain the window before replay. Among stop constraints, only device
+window before replay). `scored_prefill`, `mixed`, `resume`, `vision`,
+`diffusion_encode`, `diffusion_decode`, any graph with non-empty
+`output_bindings`, and state operations drain the window before replay. Among stop constraints, only device
 grammar enforcement requires an empty window; host string and token-sequence
 stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
 pending tokens, committed cursors, history inputs, unknown or stale costs,

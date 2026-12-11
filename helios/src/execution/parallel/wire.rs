@@ -239,10 +239,10 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 }
 
 /// Logical I/O schema only; CUDA addresses and handles never cross processes.
-pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
+pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        9,
+        10,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -278,6 +278,11 @@ pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         }
         if graph.kind == super::super::GraphKind::Speculative {
             number(&mut bytes, graph.draft_tokens);
+        }
+        number(&mut bytes, graph.output_bindings.len());
+        for binding in &graph.output_bindings {
+            string(&mut bytes, &binding.buffer_name);
+            number(&mut bytes, usize::from(binding.rank_zero_only));
         }
         number(&mut bytes, graph.tuned_bindings.len());
         for binding in &graph.tuned_bindings {

@@ -63,7 +63,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
     for graph in &mut graphs {
         graph.estimated_duration_ns = 1_000_000;
     }
-    graphs.push(GraphDescriptor {
+    graphs.push(GraphDescriptor { output_bindings: vec![],
         name: "bounded-speculative-accounting".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,

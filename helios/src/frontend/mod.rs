@@ -148,6 +148,8 @@ pub enum PromptEncoder {
     DeepseekV41 = 2,
     /// TMLv0 message frames: role and content-kind control tokens around ordinary text.
     TmlV0 = 3,
+    /// Raw tokenizer encoding with add_special_tokens=false and no chat template asset.
+    RawText = 4,
 }
 
 impl PromptEncoder {
@@ -177,6 +179,7 @@ impl TryFrom<i32> for PromptEncoder {
             1 => Ok(Self::DeepseekV4),
             2 => Ok(Self::DeepseekV41),
             3 => Ok(Self::TmlV0),
+            4 => Ok(Self::RawText),
             _ => Err("unsupported prompt encoder"),
         }
     }
@@ -1174,13 +1177,32 @@ impl Frontend {
     }
 
     pub fn load(assets: FrontendAssets, template_defaults: Map<String, Json>) -> Result<Self> {
-        Self::load_encoder(assets, template_defaults, PromptEncoder::Jinja, None)
+        Self::load_encoder(assets, template_defaults, PromptEncoder::Jinja, None, true)
     }
 
     pub fn load_with_settings(
         assets: FrontendAssets,
         template_defaults: Map<String, Json>,
         settings: &FrontendSettings,
+    ) -> Result<Self> {
+        Self::load_with_settings_and_marks(assets, template_defaults, settings, true)
+    }
+
+    /// Loads a frontend whose Jinja template does not require `{%- mark -%}` message boundaries
+    /// (used for encode-only diffusion models with no prefix-cache checkpoint boundaries).
+    pub fn load_with_settings_unmarked(
+        assets: FrontendAssets,
+        template_defaults: Map<String, Json>,
+        settings: &FrontendSettings,
+    ) -> Result<Self> {
+        Self::load_with_settings_and_marks(assets, template_defaults, settings, false)
+    }
+
+    fn load_with_settings_and_marks(
+        assets: FrontendAssets,
+        template_defaults: Map<String, Json>,
+        settings: &FrontendSettings,
+        require_boundary_marks: bool,
     ) -> Result<Self> {
         if settings.prompt_encoder != PromptEncoder::Jinja && assets.chat_template.is_some() {
             return Err(deepseek::invalid(
@@ -1199,6 +1221,7 @@ impl Frontend {
             template_defaults,
             settings.prompt_encoder,
             settings.image_placeholder_token_id,
+            require_boundary_marks,
         )
         .map(|frontend| {
             frontend
@@ -1243,6 +1266,7 @@ impl Frontend {
         template_defaults: Map<String, Json>,
         prompt_encoder: PromptEncoder,
         image_placeholder_token_id: Option<u32>,
+        require_boundary_marks: bool,
     ) -> Result<Self> {
         let mut tokenizer = Tokenizer::from_bytes(assets.tokenizer.read()?).map_err(|error| {
             Error::frontend(FrontendError::Tokenizer(Failure::boxed(
@@ -1281,7 +1305,12 @@ impl Frontend {
             )))
         })?;
         let template = if prompt_encoder == PromptEncoder::Jinja {
-            Some(templates::compile(&template_source).map_err(|error| {
+            let compiled = if require_boundary_marks {
+                templates::compile(&template_source)
+            } else {
+                templates::compile_unmarked(&template_source)
+            };
+            Some(compiled.map_err(|error| {
                 Error::frontend(FrontendError::Template(Failure::caused_by(error.to_string(), error)))
             })?)
         } else { None };
@@ -1353,7 +1382,7 @@ impl Frontend {
             encode_threads: EncodeThreadBudget::new(default_parallel_encode_threads()),
         };
         match prompt_encoder {
-            PromptEncoder::Jinja => {}
+            PromptEncoder::Jinja | PromptEncoder::RawText => {}
             PromptEncoder::TmlV0 => tml::validate_defaults(&frontend)?,
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => deepseek::validate_defaults(&frontend)?,
         }
@@ -1367,6 +1396,26 @@ impl Frontend {
     /// Encodes `text` without the added vocabulary, so a spelled control stays ordinary text.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
         Ok(encode_with_budget(&self.ordinary_tokenizer, text, false, &self.encode_threads)?.0)
+    }
+
+    /// Encodes raw prompt text with `add_special_tokens = false` and no chat template rendering.
+    pub fn encode_raw(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode(text, false)
+    }
+
+    /// Encodes a single text prompt for diffusion conditioning.
+    ///
+    /// Uses raw tokenization (`add_special_tokens = false`) when configured with
+    /// [`PromptEncoder::RawText`], and renders a single user message through the configured
+    /// prompt template otherwise.
+    pub fn render_prompt(&self, prompt: &str) -> Result<Vec<u32>> {
+        if self.prompt_encoder == PromptEncoder::RawText {
+            return self.encode_raw(prompt);
+        }
+        let messages = [serde_json::json!({ "role": "user", "content": prompt })];
+        let mut options = Map::new();
+        options.insert("add_generation_prompt".into(), Json::Bool(true));
+        Ok(self.render_chat(&messages, &options)?.token_ids)
     }
 
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -1390,6 +1439,11 @@ impl Frontend {
             PromptEncoder::TmlV0 => return tml::render(self, messages, options),
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
                 return deepseek::render(self, messages, options);
+            }
+            PromptEncoder::RawText => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "raw text prompt encoder does not support chat templates",
+                ))));
             }
         }
         if messages.is_empty() {
@@ -1415,6 +1469,11 @@ impl Frontend {
             }
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
                 return deepseek::render_with_prefix(self, messages, options, previous, true);
+            }
+            PromptEncoder::RawText => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "raw text prompt encoder does not support chat templates",
+                ))));
             }
         }
         if messages.is_empty() {
@@ -3605,5 +3664,46 @@ mod tests {
         assert_eq!(inc_tml2.token_ids, cold_tml2.token_ids);
         assert_eq!(inc_tml2.text, cold_tml2.text);
         assert_eq!(inc_tml2.message_boundaries, cold_tml2.message_boundaries);
+    }
+
+    #[test]
+    fn raw_text_encoder_and_render_prompt_support_diffusion_frontends() {
+        assert_eq!(PromptEncoder::try_from(4).unwrap(), PromptEncoder::RawText);
+        assert_eq!(i32::from(PromptEncoder::RawText), 4);
+
+        let raw = build_prefix_test_frontend(
+            PromptEncoder::RawText,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        assert_eq!(raw.prompt_encoder(), PromptEncoder::RawText);
+        let tokens = raw.encode_raw("hello world").unwrap();
+        assert_eq!(tokens, raw.encode("hello world", false).unwrap());
+        assert_eq!(raw.render_prompt("hello world").unwrap(), tokens);
+        assert!(raw.render_prompt("").unwrap().is_empty());
+        assert!(
+            raw.render_chat(
+                &[serde_json::json!({"role": "user", "content": "hello"})],
+                &serde_json::Map::new(),
+            )
+            .is_err()
+        );
+
+        // Jinja diffusion frontend renders a single user message through its chat template.
+        let jinja = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some("{% mark %}PROMPT:{{ messages[0].content }}|END"),
+            TemplateEncoding::Text,
+            &[],
+        );
+        assert_eq!(
+            jinja.render_prompt("a red fox").unwrap(),
+            jinja.encode("PROMPT:a red fox|END", false).unwrap()
+        );
+        assert_eq!(
+            jinja.render_prompt("").unwrap(),
+            jinja.encode("PROMPT:|END", false).unwrap()
+        );
     }
 }

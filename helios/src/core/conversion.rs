@@ -563,7 +563,7 @@ impl Verified {
             if protection::sha256(&raw).as_slice() != commitment.body_digest {
                 return Err(invalid("deployment body differs from its commitment"));
             }
-            schema::validate_deployment(&body, &mut catalog)?;
+            schema::validate_deployment(&core, &body, &mut catalog)?;
             if wanted(signed.index as usize) {
                 scope.insert_all(&body.payloads)?;
             }
@@ -2283,7 +2283,7 @@ fn inject_dependency_descriptors_with_limit(
                 }
             }
         }
-        schema::validate_deployment(&body, &mut catalog)?;
+        schema::validate_deployment(&core, &body, &mut catalog)?;
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
         bodies.push((position, encoded));
     }
@@ -4519,7 +4519,7 @@ pub fn assemble_deployments(
             record_companion(source_index, id, None, &deployment_id, None, false)?;
         }
 
-        schema::validate_deployment(&dep_body, &mut dep_catalog)?;
+        schema::validate_deployment(&canonical_source.core, &dep_body, &mut dep_catalog)?;
         let encoded_dep = wire::DeploymentBody::encode_to_vec(&dep_body);
         core_deployment_commitments.push(wire::DeploymentCommitment {
             deployment_id: deployment_id.clone(),

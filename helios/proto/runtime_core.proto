@@ -273,6 +273,13 @@ message ModelContract {
   FrontendContract frontend = 7;
   // Generic per-request FP32 values consumed by CORE_PARAMETER graph bindings.
   repeated CoreParameter core_parameters = 8;
+  // Step bounds for iterative graph families such as diffusion; absent otherwise.
+  IterationBounds iteration_bounds = 9;
+}
+message IterationBounds {
+  uint32 default_steps = 1;
+  uint32 min_steps = 2;
+  uint32 max_steps = 3;
 }
 message CoreParameter {
   string name = 1;
@@ -383,6 +390,14 @@ enum ValueSource {
   PROMPT_LOOKAHEAD_LENGTH = 42;
   // Named FP32 parameter declared by ModelContract.core_parameters.
   CORE_PARAMETER = 43;
+  // Zero-based denoising step index.
+  DIFFUSION_STEP_INDEX = 44;
+  // Total denoising step count for the request.
+  DIFFUSION_STEP_COUNT = 45;
+  // Target output image width in pixels.
+  IMAGE_WIDTH = 46;
+  // Target output image height in pixels.
+  IMAGE_HEIGHT = 47;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -437,6 +452,26 @@ enum GraphOperation {
   reserved "PROPOSAL", "VERIFICATION", "PACKED_SPECULATIVE";
   SCORED_PREFILL = 12;
   TERMINAL_PREFILL = 14;
+  DIFFUSION_ENCODE = 15;
+  DIFFUSION_DENOISE = 16;
+  DIFFUSION_DECODE = 17;
+}
+enum OutputKind {
+  OUTPUT_KIND_UNSPECIFIED = 0;
+  IMAGE_RGB_U8 = 1;          // canonical Buffer.shape: [B, H, W, 3], dtype uint8
+  IMAGE_RGBA_U8 = 2;         // canonical Buffer.shape: [B, H, W, 4], dtype uint8
+  IMAGE_PREVIEW_RGB_U8 = 3;  // canonical Buffer.shape: [B, Hp, Wp, 3], dtype uint8
+  VIDEO_RGB_U8 = 4;          // canonical Buffer.shape: [B, T, H, W, 3], dtype uint8
+  AUDIO_PCM_F32 = 5;         // canonical Buffer.shape: [B, C, S], dtype float32
+  TEXT_TOKENS = 6;           // canonical Buffer.shape: [2, slots, 16 + T], dtype int64 (completion_records)
+  LOGPROBS = 7;              // canonical Buffer.shape: [2, slots, T, fields], dtype int32 (completion_logprobs)
+  PROMPT_LOGPROBS = 8;       // canonical Buffer.shape: [2, capacity, 43], dtype int32 (prompt_logprobs)
+}
+message OutputBinding {
+  string buffer = 1;
+  OutputKind kind = 2;
+  uint32 rate_hz = 3;
+  bool default_variant = 4;
 }
 message TunedBinding { string buffer = 1; string tuning_graph = 2; }
 message GraphContract {
@@ -451,6 +486,7 @@ message GraphContract {
   StateView pending_token = 7;
   GraphOperation kind = 8;
   repeated TunedBinding tuned_bindings = 9;
+  repeated OutputBinding outputs = 10;
 }
 enum ToolParserKind {
   TOOL_PARSER_UNSPECIFIED = 0;
@@ -594,6 +630,8 @@ enum PromptEncoder {
   DEEPSEEK_V41 = 2;
   // TMLv0 message frames: role and content-kind control tokens around ordinary text.
   TML_V0 = 3;
+  // Raw tokenizer encoding with add_special_tokens=false and no chat template asset.
+  PROMPT_RAW_TEXT = 4;
 }
 enum TemplateEncoding {
   TEMPLATE_TEXT = 0;
@@ -929,6 +967,12 @@ message ExecutionGraph {
   // Number of confidence prefixes produced per request in the selected completion frame.
   uint32 confidence_width = 14;
   repeated TunedBinding tuned_bindings = 15;
+  // Registered device buffers copied back to the host after this graph completes.
+  repeated OutputReadback output_bindings = 16;
+}
+message OutputReadback {
+  string buffer_name = 1;
+  bool rank_zero_only = 2;
 }
 // COPY_DRAFT (2) is retained to decode legacy cores; serving ignores COPY_DRAFT graphs.
 enum DraftSource { NO_DRAFT = 0; MTP = 1; COPY_DRAFT = 2; }

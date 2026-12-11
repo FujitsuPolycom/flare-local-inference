@@ -8,7 +8,7 @@ use super::{NativeResources, format::invalid, protobuf::size};
 use crate::{
     Result,
     execution::{
-        BufferDescriptor, ExecutionManifest, GraphDescriptor, InputBinding,
+        BufferDescriptor, ExecutionManifest, GraphDescriptor, InputBinding, OutputReadback,
         PersistentWorkerDescriptor, TunedBinding, TuningGraphDescriptor,
     },
 };
@@ -78,6 +78,14 @@ impl NativeResources {
                     token_capacity: size(g.token_capacity)?,
                     prefill_capacity: size(g.prefill_capacity)?,
                     estimated_duration_ns: g.estimated_duration_ns,
+                    output_bindings: g
+                        .output_bindings
+                        .iter()
+                        .map(|binding| OutputReadback {
+                            buffer_name: binding.buffer_name.clone(),
+                            rank_zero_only: binding.rank_zero_only,
+                        })
+                        .collect(),
                     input_bindings: g
                         .input_bindings
                         .iter()

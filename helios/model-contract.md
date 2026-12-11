@@ -51,10 +51,12 @@ or using unfamiliar versions.
 
 `ModelContract` (`proto/runtime_core.proto`) carries semantic version 1, 2, or 3
 (exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, `cache`,
-`graphs`, `frontend`, and optional `core_parameters`. Enum zero is unspecified,
-unknown identifiers/versions/semantic JSON fields are rejected, enum numbers are
-stable, and removed wire fields or values must be reserved. Two fields require
-strict structural validation:
+`graphs`, `frontend`, optional `core_parameters`, and optional
+`iteration_bounds` (`default_steps`, `min_steps`, `max_steps` satisfying
+`1 <= min_steps <= default_steps <= max_steps` for iterative graph families such
+as diffusion). Enum zero is unspecified, unknown identifiers/versions/semantic
+JSON fields are rejected, enum numbers are stable, and removed wire fields or
+values must be reserved. Two fields require strict structural validation:
 
 - `vision` (`VisionCapacity` / `VisionCapabilities`) must decode non-null:
   text-only cores encode explicit zeros (`feature_slots`, `features_per_request`,
@@ -82,11 +84,14 @@ matching a unique `ModelContract.core_parameters` entry (nonempty name, finite
 FP32 default, optional inclusive range); other sources leave `parameter` empty.
 Destinations must be contiguous width-one FP32 buffers covering request capacity
 with `SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW` indexing, zero offset and
-padding, and empty `tensor`. Only text forward graphs (`PREFILL`,
-`TERMINAL_PREFILL`, `SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`,
-`MIXED`) may bind it (never `VISION`, `INIT`, `RESTORE`, `SNAPSHOT`), every
-selected text forward graph must bind every declared parameter, and declarations
-require at least one such graph. Inactive `SUBMISSION_ROW` lanes get `0.0`.
+padding, and empty `tensor`. Text forward graphs (`PREFILL`, `TERMINAL_PREFILL`,
+`SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`, `MIXED`) and diffusion
+graphs (`DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, `DIFFUSION_DECODE`) may bind
+it (never `VISION`, `INIT`, `RESTORE`, `SNAPSHOT`). Every selected text forward
+graph binds every declared parameter on text cores, while diffusion cores bind
+each declared parameter on the diffusion graph stages that consume it;
+declarations require at least one participating graph. Inactive `SUBMISSION_ROW`
+lanes get `0.0`.
 Admission applies defaults, clamps finite FP32 values to inclusive ranges
 (accepting any finite FP32 when `range` is omitted), canonicalizes `-0.0` to
 `+0.0`, and rejects unknown names or out-of-range numbers (non-finite, above
@@ -138,6 +143,87 @@ Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
 `QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
 completing lane), packs active tokens contiguously within `P`, and rejects
 image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+
+### Typed output bindings and capability derivation
+
+Each `GraphContract` may declare typed output ports in `GraphContract.outputs`
+(`OutputBinding`: `buffer`, `kind: OutputKind`, `rate_hz`, `default_variant`).
+`OutputKind` separates double-buffered per-frame telemetry outputs from
+single-buffered bulk readback outputs:
+
+- **Frame-telemetry outputs** (`TEXT_TOKENS = 6` on `completion_records`,
+  `LOGPROBS = 7` on `completion_logprobs`, `PROMPT_LOGPROBS = 8` on
+  `prompt_logprobs`) ride the executor's two-frame completion telemetry channel,
+  never appear in `ExecutionGraph.output_bindings`, and require `rate_hz == 0`
+  and `default_variant == false`.
+- **Bulk readback outputs** (`IMAGE_RGB_U8 = 1` with `uint8 [B, H, W, 3]`,
+  `IMAGE_RGBA_U8 = 2` with `uint8 [B, H, W, 4]`, `IMAGE_PREVIEW_RGB_U8 = 3`
+  with `uint8 [B, Hp, Wp, 3]`, `VIDEO_RGB_U8 = 4` with `uint8 [B, T, H, W, 3]`
+  and positive `rate_hz`, and `AUDIO_PCM_F32 = 5` with `float32 [B, C, S]` and
+  positive `rate_hz`)
+  require a 1:1 match with `ExecutionGraph.output_bindings` on the same graph,
+  match their registered `Execution.buffers` geometry (`shape[0] ==
+  batch_capacity`, contiguous `nbytes`), and allow at most one
+  `default_variant = true` entry per `OutputKind`.
+
+`CoreCapabilities::from_contract` (`helios/src/model/capabilities.rs`) derives
+input modalities (`text` from `PROMPT_TOKEN` / `PROMPT_AND_PENDING_TOKEN`,
+`image` from `vision` capacity or `IMAGE_TENSOR`), output modalities (`text`,
+`image`, `video`, `audio`), image-editing support (`vision.enabled()` paired
+with a `DIFFUSION_ENCODE` graph binding `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`),
+logprob support, image output variants (reading `(width, height)` from each
+output buffer's `[B, H, W, C]` shape and latent `patch_tokens` from the graph's
+`token_capacity`), and `iteration_bounds` from the validated contract and
+manifest. Cores whose graphs all omit `GraphContract.outputs` retain backward
+compatibility by deriving `text` from `vocabulary > 0` with text-forward graphs
+and logprob support from registered `completion_logprobs` / `prompt_logprobs`
+buffers; cores that declare any `GraphContract.outputs` entry derive every
+output capability solely from those bindings. Wiring discovery endpoints
+(`/v1/models`, `/api/show`) and HTTP route admission to consume
+`CoreCapabilities` directly, as well as serving routes for
+`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and `AUDIO_PCM_F32`, are designed, not
+implemented.
+
+### Iterative diffusion and omni graphs
+
+Iterative diffusion cores declare three graph operations—`DIFFUSION_ENCODE`
+(`15`), `DIFFUSION_DENOISE` (`16`), and `DIFFUSION_DECODE` (`17`)—with
+`IterationBounds` on `ModelContract`. Diffusion-only cores use zero paged KV
+storage (`page_tokens == 0`, `pages == 0`, `snapshots == 0`, continuation state
+stored exclusively in `STATE_ROWS` starting at 1-based live row `1`; row `0`
+remains the immutable null sentinel). Omni cores declare both autoregressive
+text-forward graphs (with positive `vocabulary`, paged KV storage,
+`sampling_defaults`, and `TEXT_TOKENS` output bindings) and the three diffusion
+graph operations in one `PreparedContract` and `ExecutionManifest`. Diffusion
+graphs may bind `DIFFUSION_STEP_INDEX` (`44`), `DIFFUSION_STEP_COUNT` (`45`),
+`IMAGE_WIDTH` (`46`), and `IMAGE_HEIGHT` (`47`), plus named FP32
+`CORE_PARAMETER` inputs (such as guidance scale). `DIFFUSION_ENCODE` binds one
+conditioning sequence (`PROMPT_TOKEN`, `QUERY_LENGTH`, and optional
+`PROMPT_POSITION` (`10`), `IMAGE_FEATURE_INDEX` (`11`), and `IMAGE_FEATURE_SLOT`
+(`38`) to read encoded image features produced by `GraphOperation::VISION`
+graphs into the shared vision feature arena; the scheduler releases each
+request's vision arena slot immediately when `DIFFUSION_ENCODE` completes).
+The runtime contract intentionally defines no separate negative-prompt or
+negative-image `ValueSource` bindings: guidance-distilled diffusion models
+require a single conditioning pass, and undistilled classifier-free guidance
+(CFG) cores synthesize their unconditional baseline (`""` or `[image, ""]`)
+inside the prepared `DIFFUSION_ENCODE` graph rather than extending the runtime
+ABI with CFG-only negative inputs. Each `DIFFUSION_DECODE` graph sets
+`token_capacity` to its latent `patch_tokens` matching the corresponding
+`DIFFUSION_DENOISE` graph and declares an `IMAGE_RGB_U8` or `IMAGE_RGBA_U8`
+`OutputBinding` paired with an `OutputReadback` on `ExecutionGraph.output_bindings`. All stochastic
+noise generation, schedule arithmetic, classifier-free guidance, sampler
+updates, and RGB uint8 conversion execute inside captured CUDA graphs. In the
+execution transport, `DIFFUSION_DECODE` (and any other graph declaring
+`ExecutionGraph.output_bindings`) drains the shared submission queue before
+launching and blocks follow-on frames until its readback fence completes, while
+`DIFFUSION_DENOISE` graphs without `output_bindings` pipeline and may chain a
+trailing barrier behind a non-barrier `DIFFUSION_DENOISE` frame. Unified omni
+scheduling in `RequestScheduler`—sharing one physical slot pool
+(`0..max_active`), one monotonic `Fence` timeline, one GPU-time
+`ServiceAccounting` currency, and one `ValueRate`-arbitrated selection pass
+(`plan_unified`) across autoregressive text and iterative diffusion requests—is
+designed, not implemented.
 
 ### Complete speculative generation
 
@@ -270,9 +356,13 @@ constraining user answers and allowing registered tool recipients.
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination
-semantics. Only `tokenizer.json` and the chat template are frontend payload
-assets (EOS/template tokens, image settings, and sampling defaults are typed
-Protobuf metadata; explicit request values win). Per
+semantics. `PromptEncoder::PROMPT_RAW_TEXT` (`4`) encodes raw prompt strings
+with `add_special_tokens = false` and no chat-template asset; encode-only
+diffusion cores using `PROMPT_JINJA` may compile chat templates without
+assistant boundary markers. Only `tokenizer.json` and the chat template (when
+required by the prompt encoder) are frontend payload assets (EOS/template
+tokens, image settings, and sampling defaults are typed Protobuf metadata;
+explicit request values win). Per
 [the core principles](../docs/core-principles.md), frontend identifiers never
 select scheduling, cache, text-graph packing, or completion policy. For HTTP
 validation, stops, observation, admission, status codes, and `/metrics`, see

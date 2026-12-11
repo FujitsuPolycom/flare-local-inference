@@ -146,16 +146,22 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
+`RankProtocol.tla` checks two submissions, five graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`, and
+`4 = DiffusionDenoise` declaring `output_bindings`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
 Preparing frames occupy execution-window slots. A second reservation requires
 the preceding frame to be committed and non-blocking (`barrier = 0`).
-Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
-frames) either occupy the window exclusively or chain in queue slot 2 behind a
-committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
-trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
-every rank's completion for the oldest frame.
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill` and
+`output_bindings` frames) occupy the window exclusively unless they chain in
+queue slot 2 behind a matching committed non-blocking predecessor: `Prefill` or
+`TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`), or
+`DiffusionDenoise` without `output_bindings` (`graph = 3`) behind
+`DiffusionDenoise` (`graph = 3, barrier = 0`). Graphs with `output_bindings`
+(`graph = 4`) always drain the queue before launch (`Len(queue) = 0`) and set
+`barrier = 1` so single-buffered readback storage cannot be overwritten while a
+copy is in flight. Queue removal requires every rank's completion for the oldest
+frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by

@@ -411,7 +411,7 @@ fn official(
             }
             encoder.render_conversation(conversation)
         }
-        PromptEncoder::Jinja | PromptEncoder::TmlV0 => unreachable!(),
+        PromptEncoder::Jinja | PromptEncoder::TmlV0 | PromptEncoder::RawText => unreachable!(),
     })
 }
 

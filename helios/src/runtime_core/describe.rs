@@ -73,7 +73,7 @@ impl super::protection::LegacyVerified {
 struct DescribeSections<'a> {
     contract: &'a wire::ServingContract,
     frontend: &'a wire::FrontendSettings,
-    sampling: &'a wire::DefaultSamplingParameters,
+    sampling: Option<&'a wire::DefaultSamplingParameters>,
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
     first_rank_max_active: Option<u64>,
@@ -134,7 +134,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "fixed_width": contract.speculative_fixed_width,
             "token_capacity": contract.speculative_token_capacity,
         },
-        "sampling_defaults": {
+        "sampling_defaults": sampling.map(|sampling| json!({
             "seed": sampling.seed,
             "temperature": sampling.temperature,
             "top_k": sampling.top_k,
@@ -144,7 +144,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "presence_penalty": sampling.presence_penalty,
             "frequency_penalty": sampling.frequency_penalty,
             "ranges": sampling.ranges,
-        },
+        })),
         "frontend": frontend_json(frontend, model.frontend.as_ref()),
         "vision": vision_json(
             model.vision.as_ref(), frontend,
@@ -366,10 +366,15 @@ pub(super) fn describe_index(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = index
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match index.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -457,10 +462,15 @@ pub(super) fn describe_payload(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = core
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match core.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -1376,6 +1386,7 @@ mod tests {
                     estimated_duration_ns: 0,
                     prefill_capacity: 0,
                     packed_token_capacity: 0,
+                    output_bindings: vec![],
                 }],
             }),
             context: None,

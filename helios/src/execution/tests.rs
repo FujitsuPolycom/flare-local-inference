@@ -165,6 +165,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         },
     ];
     let graph = GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+        output_bindings: vec![],
         name: "decode4".into(),
         kind: GraphKind::Decode,
         sampling_mode: SamplingMode::General,
@@ -1027,7 +1028,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1049,7 +1050,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1063,7 +1064,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;
@@ -1509,4 +1510,189 @@ fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_pref
             "expected invalid packed prefill ({kind:?}, B={batch}, W={width}, P={packed}, D={drafts}) to fail"
         );
     }
+}
+
+#[test]
+fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlaps() {
+    assert_eq!(GraphKind::try_from("diffusion_encode").unwrap(), GraphKind::DiffusionEncode);
+    assert_eq!(GraphKind::try_from("diffusion_denoise").unwrap(), GraphKind::DiffusionDenoise);
+    assert_eq!(GraphKind::try_from("diffusion_decode").unwrap(), GraphKind::DiffusionDecode);
+    assert!(GraphKind::DiffusionEncode.is_diffusion());
+    assert!(GraphKind::DiffusionDenoise.is_diffusion());
+    assert!(GraphKind::DiffusionDecode.is_diffusion());
+    assert!(!GraphKind::Decode.is_diffusion());
+    assert!(!GraphKind::DiffusionEncode.pipelines());
+    assert!(GraphKind::DiffusionDenoise.pipelines());
+    assert!(!GraphKind::DiffusionDecode.pipelines());
+    assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionEncode).is_ok());
+    assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionDenoise).is_ok());
+    assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionDecode).is_ok());
+    assert_eq!(checked_output_readback_bytes(1024, 2), Some(2048));
+    assert_eq!(checked_output_readback_bytes(0, 2), None);
+    assert_eq!(checked_output_readback_bytes(1024, 0), None);
+    assert_eq!(checked_output_readback_bytes(usize::MAX, 2), None);
+
+    let mut base = manifest();
+    let payload_bytes = 2 * 64 * 64 * 3;
+    let sidecar_bytes = 2 * 32 * 4;
+    base.buffers.push(BufferDescriptor {
+        name: "out_primary".into(),
+        address: 0x10_0000,
+        nbytes: payload_bytes,
+        dtype: Dtype::Uint8,
+        shape: vec![2, 64, 64, 3],
+        strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+    });
+    base.buffers.push(BufferDescriptor {
+        name: "out_sidecar".into(),
+        address: 0x20_0000,
+        nbytes: sidecar_bytes,
+        dtype: Dtype::Float32,
+        shape: vec![2, 32],
+        strides: vec![32, 1],
+    });
+    let reserved = base.graphs[0].input_bindings[..2].to_vec();
+    base.graphs = vec![
+        GraphDescriptor {
+            name: "encode_b2".into(),
+            kind: GraphKind::DiffusionEncode,
+            handle: 1,
+            batch_capacity: 2,
+            token_capacity: 128,
+            output_bindings: vec![],
+            input_bindings: reserved.clone(),
+            ..base.graphs[0].clone()
+        },
+        GraphDescriptor {
+            name: "denoise_b2_t1024".into(),
+            kind: GraphKind::DiffusionDenoise,
+            handle: 2,
+            batch_capacity: 2,
+            token_capacity: 1024,
+            output_bindings: vec![],
+            input_bindings: reserved.clone(),
+            ..base.graphs[0].clone()
+        },
+        GraphDescriptor {
+            name: "decode_b2_t1024".into(),
+            kind: GraphKind::DiffusionDecode,
+            handle: 3,
+            batch_capacity: 2,
+            token_capacity: 1024,
+            output_bindings: vec![
+                OutputReadback {
+                    buffer_name: "out_primary".into(),
+                    rank_zero_only: true,
+                },
+                OutputReadback {
+                    buffer_name: "out_sidecar".into(),
+                    rank_zero_only: false,
+                },
+            ],
+            input_bindings: reserved.clone(),
+            ..base.graphs[0].clone()
+        },
+    ];
+    base.validate().unwrap();
+    assert!(base.graphs[1].can_pipeline());
+    assert!(!base.graphs[2].can_pipeline());
+    assert_eq!(base.max_output_readback_bytes(true).unwrap(), payload_bytes + sidecar_bytes);
+    assert_eq!(base.max_output_readback_bytes(false).unwrap(), sidecar_bytes);
+
+    // Non-decode graphs (including DiffusionDenoise) may declare output_bindings and lose pipelining structurally.
+    let mut preview = base.clone();
+    preview.graphs[1].output_bindings.push(OutputReadback {
+        buffer_name: "out_sidecar".into(),
+        rank_zero_only: true,
+    });
+    preview.validate().unwrap();
+    assert!(!preview.graphs[1].can_pipeline());
+
+    // DiffusionDecode requires at least one output binding.
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings.clear();
+    assert!(bad.validate().is_err());
+
+    // Duplicate or empty output bindings are rejected.
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings.push(OutputReadback {
+        buffer_name: "out_primary".into(),
+        rank_zero_only: true,
+    });
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings[0].buffer_name.clear();
+    assert!(bad.validate().is_err());
+
+    // Leading dimension of any output binding must equal graph.batch_capacity.
+    let mut bad = base.clone();
+    bad.buffers.push(BufferDescriptor {
+        name: "out_wrong_batch".into(),
+        address: 0x30_0000,
+        nbytes: 64 * 64 * 3,
+        dtype: Dtype::Uint8,
+        shape: vec![1, 64, 64, 3],
+        strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+    });
+    bad.graphs[2].output_bindings = vec![OutputReadback {
+        buffer_name: "out_wrong_batch".into(),
+        rank_zero_only: true,
+    }];
+    assert!(bad.validate().is_err());
+
+    // Reserved transport buffers cannot be bound as output readbacks.
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings = vec![OutputReadback {
+        buffer_name: "completion_records".into(),
+        rank_zero_only: true,
+    }];
+    assert!(bad.validate().is_err());
+
+    // Host input bindings cannot reference an output readback buffer.
+    let mut bad = base.clone();
+    bad.input_frame_bytes = 64 + payload_bytes;
+    bad.graphs[0].input_bindings.push(InputBinding {
+        buffer_name: "out_primary".into(),
+        host_offset: 64,
+        nbytes: payload_bytes,
+    });
+    assert!(bad.validate().is_err());
+
+    // Tuning outputs cannot overlap an output readback buffer.
+    let mut bad = base.clone();
+    bad.buffers.push(BufferDescriptor {
+        name: "tune_status".into(),
+        address: 0x40_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    bad.tuning_graphs.push(TuningGraphDescriptor {
+        name: "tuner".into(),
+        handle: 0x50_0000,
+        outputs: vec!["out_primary".into()],
+        status_buffer: "tune_status".into(),
+    });
+    assert!(bad.validate().is_err());
+
+    // Parallel wire layout distinguishes output_bindings names and rank_zero_only flags.
+    let layout_base = parallel::wire::layout(&base);
+    let mut changed_flag = base.clone();
+    changed_flag.graphs[2].output_bindings[0].rank_zero_only = false;
+    assert_ne!(layout_base, parallel::wire::layout(&changed_flag));
+    let mut changed_buf = base.clone();
+    changed_buf.graphs[2].output_bindings[0].buffer_name = "out_other".into();
+    assert_ne!(layout_base, parallel::wire::layout(&changed_buf));
+
+    // ThreadedExecutor rejects peer output readbacks (`rank_zero_only: false`) on multi-rank cores.
+    assert!(base.has_peer_output_readbacks());
+    let threaded_err = unsafe { threaded::ThreadedExecutor::new(base.clone(), vec![base.clone()]) }
+        .err()
+        .expect("ThreadedExecutor::new must reject rank_zero_only = false output bindings");
+    assert!(
+        threaded_err.to_string().contains("rank_zero_only"),
+        "unexpected error: {threaded_err}"
+    );
 }

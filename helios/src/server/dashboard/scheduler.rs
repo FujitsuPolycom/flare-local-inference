@@ -468,6 +468,9 @@ fn shape(graph: &GraphLabel) -> String {
         GraphKind::Resume => "resume",
         GraphKind::Snapshot => "snapshot",
         GraphKind::Vision => "vision",
+        GraphKind::DiffusionEncode => "diffusion encode",
+        GraphKind::DiffusionDenoise => "diffusion denoise",
+        GraphKind::DiffusionDecode => "diffusion decode",
     };
     if graph.kind == GraphKind::Mixed {
         format!(
@@ -498,6 +501,9 @@ fn kind_style(kind: GraphKind) -> (&'static str, Color) {
         GraphKind::Resume => ("U", GOLD),
         GraphKind::Snapshot => ("C", MUTED),
         GraphKind::Vision => ("V", GOLD),
+        GraphKind::DiffusionEncode => ("E", CYAN),
+        GraphKind::DiffusionDenoise => ("N", GREEN),
+        GraphKind::DiffusionDecode => ("K", PURPLE),
     }
 }
 

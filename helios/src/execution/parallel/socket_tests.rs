@@ -240,6 +240,7 @@ fn default_completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(),
         fence,
         graph_index: graph,
         timing,
