@@ -172,7 +172,7 @@ pub const BATCH_BYTES: usize = 16 << 20;
 pub const BATCH_ENTRIES: usize = 4096;
 
 struct Driver {
-    _library: Library,
+    _library: &'static Library,
     get_context: GetContext,
     set_context: SetContext,
     get_device: GetDevice,
@@ -227,6 +227,8 @@ struct Driver {
     copy_async: CopyAsync,
 }
 
+static CUDA_DRIVER: crate::os::RetryableOnce<Arc<Driver>> = crate::os::RetryableOnce::new();
+
 impl Driver {
     fn module_function(&self, module: Handle, name: &CStr) -> Result<usize> {
         let mut func: Handle = std::ptr::null_mut();
@@ -237,9 +239,12 @@ impl Driver {
     }
 
     fn load() -> Result<Arc<Self>> {
-        // SAFETY: The CUDA driver exports these ABI signatures. The retained
-        // Library keeps every resolved function pointer valid for this Driver.
-        unsafe {
+        CUDA_DRIVER
+            .get_or_try_init(|| {
+                // SAFETY: The CUDA driver exports these ABI signatures. The process-pinned
+                // `'static Library` keeps every resolved function pointer valid for process
+                // lifetime.
+                unsafe {
             let library = crate::os::cuda_library().map_err(|e| {
                 ExecutionError::State(Failure::caused_by(
                     format!("cannot load NVIDIA CUDA driver: {e}"),
@@ -256,7 +261,7 @@ impl Driver {
                     })?
                 };
             }
-            Ok(Arc::new(Self {
+            Ok::<Arc<Self>, Error>(Arc::new(Self {
                 get_context: symbol!("cuCtxGetCurrent"),
                 set_context: symbol!("cuCtxSetCurrent"),
                 get_device: symbol!("cuCtxGetDevice"),
@@ -317,7 +322,9 @@ impl Driver {
                 copy_async: symbol!("cuMemcpyAsync"),
                 _library: library,
             }))
-        }
+                }
+            })
+            .map(Arc::clone)
     }
 
     fn check(&self, operation: &str, status: c_int) -> Result<()> {

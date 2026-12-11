@@ -14,6 +14,10 @@
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
     uncompiled graphs; preserve the successful request drain and GPU release.
+    (`helios::os::cuda_library()` now caches and pins `libcuda.so.1` via
+    `OnceLock` + `RTLD_NODELETE` so production `helios` paths never call
+    `dlclose("libcuda.so.1")`; live 4-GPU Inkling 2 TP4 drain verification
+    is still required.)
 
 [ ] Qualify `strict: true` function tools on a TMLv0 core (ToolParserKind::TmlJson,
     e.g. Inkling 2) served by `flare run`. Check Chat Completions and Responses,

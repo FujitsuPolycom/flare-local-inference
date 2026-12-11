@@ -237,6 +237,7 @@ impl DevResource {
 }
 
 /// Optional CUDA driver Green Context entrypoints; `None` on drivers that do not export them.
+#[derive(Clone, Copy)]
 pub struct GreenCtxDriver {
     pub device_get_dev_resource:
         unsafe extern "C" fn(c_int, *mut DevResource, c_int) -> c_int,
@@ -308,10 +309,13 @@ impl GreenCtxDriver {
     }
 }
 
+static RUNTIME_CORE_DRIVER: crate::os::RetryableOnce<Driver> = crate::os::RetryableOnce::new();
+
 macro_rules! driver {
     ($($field:ident: $symbol:literal($($arg:ty),*) );* $(;)?) => {
+        #[derive(Clone, Copy)]
         pub struct Driver {
-            _library: Library,
+            _library: &'static Library,
             pub green_ctx: Option<GreenCtxDriver>,
             pub stream_write_value64:
                 Option<unsafe extern "C" fn(Handle, u64, u64, c_uint) -> c_int>,
@@ -324,13 +328,16 @@ macro_rules! driver {
 
         impl Driver {
             pub fn load() -> Result<Self> {
-                // SAFETY: These signatures match the CUDA driver ABI; the library
-                // remains loaded for the lifetime of all resolved entrypoints.
-                unsafe {
+                RUNTIME_CORE_DRIVER
+                    .get_or_try_init(|| {
+                        // SAFETY: These signatures match the CUDA driver ABI; the process-pinned
+                        // `'static Library` keeps every resolved entrypoint valid until process
+                        // exit.
+                        unsafe {
                     let library = crate::os::cuda_library().map_err(|e| e.to_string())?;
                     $(let $field = *library.get(concat!($symbol, "\0").as_bytes())
                         .map_err(|e| e.to_string())?;)*
-                    let green_ctx = GreenCtxDriver::try_load(&library);
+                    let green_ctx = GreenCtxDriver::try_load(library);
                     let stream_write_value64 = library
                         .get(b"cuStreamWriteValue64_v2\0")
                         .ok()
@@ -343,7 +350,7 @@ macro_rules! driver {
                         .get(b"cuOccupancyMaxActiveClusters\0")
                         .ok()
                         .map(|symbol| *symbol);
-                    Ok(Self {
+                    Ok::<Self, crate::Error>(Self {
                         _library: library,
                         green_ctx,
                         stream_write_value64,
@@ -351,7 +358,9 @@ macro_rules! driver {
                         occupancy_max_active_clusters,
                         $($field,)*
                     })
-                }
+                        }
+                    })
+                    .copied()
             }
         }
     };
@@ -523,6 +532,41 @@ mod tests {
             },
         };
         assert_eq!(resource.sm().unwrap().sm_count, 144);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an NVIDIA GPU; verifies repeated Driver::load + context create/destroy cycles keep libcuda.so.1 mapped"]
+    fn cuda_repeated_driver_load_and_context_teardown_keeps_libcuda_pinned() {
+        use std::ffi::CString;
+        let first_lib = crate::os::cuda_library().expect("load CUDA library");
+        for _ in 0..4 {
+            let driver = Driver::load().expect("load runtime-core Driver");
+            assert!(std::ptr::eq(driver._library, first_lib));
+            unsafe {
+                driver.check("cuInit", (driver.init)(0)).unwrap();
+                let mut device = 0;
+                driver
+                    .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                    .unwrap();
+                let mut ctx = std::ptr::null_mut();
+                driver
+                    .check("cuCtxCreate_v2", (driver.context_create)(&mut ctx, 0, device))
+                    .unwrap();
+                driver.check("cuCtxSynchronize", (driver.context_sync)()).unwrap();
+                driver
+                    .check("cuCtxDestroy_v2", (driver.context_destroy)(ctx))
+                    .unwrap();
+            }
+            let c_name = CString::new("libcuda.so.1").unwrap();
+            let resident =
+                unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
+            assert!(
+                !resident.is_null(),
+                "libcuda.so.1 must remain mapped across repeated Driver::load and cuCtxDestroy_v2 cycles"
+            );
+            unsafe { libc::dlclose(resident) };
+        }
     }
 
     #[test]
