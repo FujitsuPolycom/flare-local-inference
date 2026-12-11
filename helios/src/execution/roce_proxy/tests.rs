@@ -7,7 +7,7 @@
 //! Deterministic CPU unit tests for `roce_proxy` over an in-process `MockVerbs` RDMA fabric.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use super::abi::{
     RingDescriptor, RingMailbox, RoceBlob, RoceLayout, RoceSeqAbi, credit_phases,
     ring_inbox_offset, ring_slot, roce_layout_for_abi,
 };
-use super::engine::RoceProxy;
+use super::engine::{IdleProbe, RoceProxy, park_slice_for};
 use super::verbs::{
     CreatedQp, HcaPortInfo, IBV_WC_SUCCESS, QpConnectParams, RdmaWriteOp, RegisteredMr,
     VerbsBackend, WorkCompletion,
@@ -553,6 +553,63 @@ impl MockCluster {
         hold_completions: bool,
         initial_seq: u64,
     ) -> Self {
+        Self::build(
+            seq_abi,
+            world,
+            n_rail,
+            slot_bytes,
+            pipe_bytes,
+            varlen_bytes,
+            ring_mode,
+            hairpin_masks,
+            relay_plans,
+            hold_completions,
+            initial_seq,
+            None,
+        )
+    }
+
+    /// A two-rail mesh, ring or chain cluster with 4096-byte slots at `seq_abi`, with `probe`
+    /// attached to rank 0 before start; the probe holds rank 0's proxy thread on its chosen idle
+    /// iteration.
+    fn new_with_probe(
+        seq_abi: RoceSeqAbi,
+        world: usize,
+        ring_mode: Option<bool>,
+        hairpin_masks: Option<&[Vec<u8>]>,
+        probe: Arc<IdleProbe>,
+    ) -> Self {
+        Self::build(
+            seq_abi,
+            world,
+            2,
+            4096,
+            0,
+            0,
+            ring_mode,
+            hairpin_masks,
+            None,
+            false,
+            0,
+            Some(probe),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        seq_abi: RoceSeqAbi,
+        world: usize,
+        n_rail: usize,
+        slot_bytes: u64,
+        pipe_bytes: u64,
+        varlen_bytes: u64,
+        ring_mode: Option<bool>, // None=mesh, Some(false)=closed ring, Some(true)=open chain
+        hairpin_masks: Option<&[Vec<u8>]>,
+        relay_plans: Option<&[Vec<i32>]>,
+        hold_completions: bool,
+        initial_seq: u64,
+        probe: Option<Arc<IdleProbe>>,
+    ) -> Self {
         let layout =
             roce_layout_for_abi(seq_abi, world, slot_bytes, pipe_bytes, varlen_bytes).unwrap();
         let fabric = MockVerbs::new(hold_completions);
@@ -596,6 +653,9 @@ impl MockCluster {
             }
             if let Some(masks) = hairpin_masks {
                 proxy.set_hairpin_peers(&masks[r]).unwrap();
+            }
+            if let (0, Some(probe)) = (r, &probe) {
+                proxy.set_idle_probe(Arc::clone(probe)).unwrap();
             }
             proxies.push(proxy);
         }
@@ -2335,5 +2395,518 @@ fn abi15_ring_service_slot_enforces_8byte_flag_offset_and_i64_max_value() {
         assert!(!cluster.proxies[1].failed());
         assert_eq!(cluster.fabric.region_inline_4b_writes(), 0);
         assert_eq!(cluster.fabric.region_inline_8b_writes(), 1);
+    }
+}
+
+#[test]
+fn idle_park_gating_parks_only_mesh_transports_on_wfxt_cores() {
+    // (mesh, hairpin_pacing, FEAT_WFxT, counter Hz) -> ticks per 1 ms park, 0 = poll.
+    assert_eq!(park_slice_for(true, false, true, 1_000_000_000), 1_000_000);
+    assert_eq!(park_slice_for(true, false, true, 1000), 1);
+    assert_eq!(park_slice_for(true, false, true, 999), 0);
+    assert_eq!(park_slice_for(true, false, false, 1_000_000_000), 0);
+    assert_eq!(park_slice_for(false, false, true, 1_000_000_000), 0);
+    assert_eq!(park_slice_for(true, true, true, 1_000_000_000), 0);
+}
+
+/// What this host's proxy does early in an idle stretch: park on FEAT_WFxT Linux aarch64 cores
+/// with a counter of at least 1 kHz, otherwise poll. Derived from the Linux arm64 ABI directly.
+fn host_parks() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        let wfxt = unsafe { libc::getauxval(libc::AT_HWCAP2) } & (1 << 31) != 0;
+        wfxt && crate::execution::host_wait::frequency() >= 1000
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Idle parks before the nap in the idle-loop tests: short enough that, even if every park ran to
+/// its 1 ms deadline, the transition comes within about 64 ms.
+const TEST_PARK_LIMIT: u64 = 64;
+
+/// A two-rank cluster at `seq_abi` whose rank-0 proxy holds on idle iteration `hold_at`.
+fn held_cluster(
+    seq_abi: RoceSeqAbi,
+    hold_at: u64,
+    ring_mode: Option<bool>,
+    hairpin: bool,
+) -> (MockCluster, Arc<IdleProbe>) {
+    let probe = Arc::new(IdleProbe::new(TEST_PARK_LIMIT, hold_at));
+    let masks = [vec![0u8, 1], vec![1u8, 0]];
+    let cluster = MockCluster::new_with_probe(
+        seq_abi,
+        2,
+        ring_mode,
+        if hairpin { Some(&masks[..]) } else { None },
+        Arc::clone(&probe),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !probe.held.load(Ordering::Acquire) {
+        assert!(
+            !cluster.proxies[0].failed(),
+            "{}",
+            cluster.proxies[0].error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "proxy never reached idle iteration {hold_at}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (cluster, probe)
+}
+
+/// Ring rank 0's doorbell for sequence 1 with an op kind (10) the proxy rejects, at the cluster's
+/// ABI, so dispatch shows as a failure naming that kind.
+fn ring_rejected_doorbell(cluster: &MockCluster) {
+    match cluster.seq_abi {
+        RoceSeqAbi::V14U32 => {
+            cluster
+                .ctrl_word(0, CTRL_SLOT_NBYTES + 1)
+                .store(64, Ordering::Relaxed);
+            cluster
+                .ctrl_word(0, CTRL_SLOT_KIND + 1)
+                .store(10, Ordering::Relaxed);
+            cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+        }
+        RoceSeqAbi::V15U64 => {
+            cluster
+                .ctrl15_u32(0, CTRL15_SLOT_NBYTES + 4)
+                .store(64, Ordering::Relaxed);
+            cluster
+                .ctrl15_u32(0, CTRL15_SLOT_KIND + 4)
+                .store(10, Ordering::Relaxed);
+            cluster
+                .ctrl15_u64(0, CTRL15_SEQ)
+                .store(1, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn idle_proxy_parks_then_naps_and_dispatches_and_stops_in_each_wait() {
+    let parks = host_parks();
+    // (hold at, ring mode, hairpin pacing) -> expected (parking, napping) on that iteration.
+    let cases: [(u64, Option<bool>, bool, (bool, bool)); 5] = [
+        (16, None, false, (parks, false)),
+        (TEST_PARK_LIMIT, None, false, (parks, false)),
+        (TEST_PARK_LIMIT + 1, None, false, (false, parks)),
+        (16, None, true, (false, false)),
+        (16, Some(false), false, (false, false)),
+    ];
+    for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+        for (hold_at, ring_mode, hairpin, expected) in cases {
+            for dispatch in [true, false] {
+                let label =
+                    format!("{seq_abi:?} hold_at={hold_at} ring={ring_mode:?} hairpin={hairpin}");
+                let (cluster, probe) = held_cluster(seq_abi, hold_at, ring_mode, hairpin);
+                let held = (
+                    probe.held_parking.load(Ordering::Relaxed),
+                    probe.held_napping.load(Ordering::Relaxed),
+                );
+                assert_eq!(held, expected, "{label}");
+                if dispatch {
+                    // The doorbell rings while rank 0 is held, then it resumes into the selected
+                    // wait.
+                    ring_rejected_doorbell(&cluster);
+                    probe.release.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !cluster.proxies[0].failed() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "{label}: doorbell not dispatched"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(
+                        cluster.proxies[0]
+                            .error()
+                            .contains("unknown op kind 10 at seq 1"),
+                        "{label}: {}",
+                        cluster.proxies[0].error()
+                    );
+                } else {
+                    // Stop while held: the proxy enters the selected wait once more and must end. A
+                    // watchdog aborts the test process if `stop` (which joins the thread) hangs.
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let watchdog = {
+                        let (stopped, label) = (Arc::clone(&stopped), label.clone());
+                        std::thread::spawn(move || {
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            while !stopped.load(Ordering::Acquire) {
+                                if Instant::now() > deadline {
+                                    eprintln!(
+                                        "{label}: RoceProxy::stop did not return within 10 s"
+                                    );
+                                    std::process::abort();
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        })
+                    };
+                    cluster.proxies[0].stop();
+                    stopped.store(true, Ordering::Release);
+                    watchdog.join().unwrap();
+                    assert!(
+                        !cluster.proxies[0].failed(),
+                        "{label}: {}",
+                        cluster.proxies[0].error()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Smoke test: a doorbell rung shortly after the proxy resumes its idle loop is dispatched. On
+/// cores with FEAT_WFxT the proxy is usually parked by then (the GPU-store wake itself is checked
+/// in `host_wait`), but the test only asserts eventual dispatch.
+#[test]
+fn doorbell_rung_after_the_idle_loop_resumes_is_dispatched() {
+    for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+        let (cluster, probe) = held_cluster(seq_abi, 16, None, false);
+        assert_eq!(probe.held_parking.load(Ordering::Relaxed), host_parks());
+        probe.release.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(1));
+        ring_rejected_doorbell(&cluster);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cluster.proxies[0].failed() {
+            assert!(
+                Instant::now() < deadline,
+                "{seq_abi:?}: doorbell was not dispatched"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            cluster.proxies[0]
+                .error()
+                .contains("unknown op kind 10 at seq 1"),
+            "{seq_abi:?}: {}",
+            cluster.proxies[0].error()
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod wfet_wait {
+    //! `host_wait::wait_change_wfet` on cores with FEAT_WFxT, against a bare `WFET` reference that
+    //! no store can wake. Linux's event stream ends parks too; every bound scales with the measured
+    //! background wake interval and is skipped, with a message, when that interval is too short to
+    //! tell the behaviours apart. Bounds are on medians so that a few descheduled samples cannot
+    //! fail them.
+    use crate::execution::host_wait::{
+        frequency, ticks, wait_change_wfet, wait_change_wfet_u64, wfxt_available,
+    };
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    #[repr(C, align(4096))]
+    struct Page<T>(T);
+
+    // Each word on its own page, so on its own exclusive reservation granule.
+    static PARK_WORD: Page<AtomicU32> = Page(AtomicU32::new(5));
+    static TRIAL_WORD: Page<AtomicU32> = Page(AtomicU32::new(u32::MAX));
+    static CONTROL_WORD: Page<AtomicU32> = Page(AtomicU32::new(u32::MAX));
+    static STORED_AT: Page<AtomicU64> = Page(AtomicU64::new(0));
+    static PARK_WORD_64: Page<AtomicU64> = Page(AtomicU64::new(5 << 32 | 5));
+
+    /// Bare WFET with no monitor armed: only events and the deadline end it.
+    fn reference_wait(deadline: u64) {
+        unsafe {
+            std::arch::asm!(
+                "clrex",
+                "sevl",
+                "wfe",
+                ".inst 0xd5031009", // wfet x9
+                in("x9") deadline,
+                options(nostack),
+            );
+        }
+    }
+
+    fn median(mut v: Vec<u64>) -> u64 {
+        v.sort_unstable();
+        v[(v.len() - 1) / 2]
+    }
+
+    /// Median length in counter ticks of `n` parks with a deadline `slice` ticks away.
+    fn median_park(reference: bool, slice: u64, n: usize) -> u64 {
+        median(
+            (0..n)
+                .map(|_| {
+                    let start = ticks();
+                    if reference {
+                        reference_wait(start + slice);
+                    } else {
+                        unsafe { wait_change_wfet(PARK_WORD.0.as_ptr(), 5, start + slice) };
+                    }
+                    ticks() - start
+                })
+                .collect(),
+        )
+    }
+
+    /// Restrict the calling thread to `cpus`; false if the kernel refuses.
+    fn pin_to(cpus: &[usize]) -> bool {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            for &c in cpus {
+                libc::CPU_SET(c, &mut set);
+            }
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+        }
+    }
+
+    /// Restores the test thread's CPU affinity when dropped, including on a panic.
+    struct AffinityGuard(Vec<usize>);
+
+    impl Drop for AffinityGuard {
+        fn drop(&mut self) {
+            pin_to(&self.0);
+        }
+    }
+
+    /// Spin until `word` holds `want` or `deadline` passes; false on timeout.
+    fn await_value(word: &AtomicU32, want: u32, deadline: std::time::Instant) -> bool {
+        while word.load(Ordering::Acquire) != want {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        true
+    }
+
+    fn allowed_cpus() -> Vec<usize> {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set),
+                0
+            );
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&c| libc::CPU_ISSET(c, &set))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn wait_change_wfet_returns_parks_honours_deadline_and_wakes_on_store() {
+        if !wfxt_available() || frequency() < 1_000_000 {
+            eprintln!("skipped: needs FEAT_WFxT and a counter of at least 1 MHz");
+            return;
+        }
+        let f = frequency();
+        let us = |t: u64| t as f64 * 1e6 / f as f64;
+        let cpus = allowed_cpus();
+        let _restore = AffinityGuard(cpus.clone());
+        assert!(pin_to(&cpus[..1]), "could not pin the test thread");
+
+        // A value that already differs returns at once: the best of three batches of 5000 calls
+        // takes far less than 50 ms; parking on each call would take at least about 0.3 s.
+        let best = (0..3)
+            .map(|_| {
+                let start = ticks();
+                for _ in 0..5000 {
+                    unsafe { wait_change_wfet(PARK_WORD.0.as_ptr(), 4, start + f) };
+                }
+                ticks() - start
+            })
+            .min()
+            .unwrap();
+        assert!(
+            best < f / 20,
+            "changed value parked: {:.0} us for 5000 calls",
+            us(best)
+        );
+
+        let wake = median_park(true, f / 1000, 100);
+        let park = median_park(false, f / 1000, 100);
+        let short = wake / 8;
+        let short_park = median_park(false, short, 400);
+        eprintln!(
+            "park, 1 ms deadline: median {:.1} us, reference {:.1} us; {:.1} us deadline: {:.1} us",
+            us(park),
+            us(wake),
+            us(short),
+            us(short_park)
+        );
+        let conclusive = wake >= f / 50_000; // background wakes at least 20 us apart
+        if conclusive {
+            // An unchanged value parks as long as the reference; a deadline at an eighth of the
+            // wake interval ends most parks (ignored deadline: about eight deadlines).
+            assert!(
+                2 * park >= wake,
+                "did not park: {:.1} us vs {:.1} us",
+                us(park),
+                us(wake)
+            );
+            assert!(
+                short_park >= short / 4 && short_park <= 2 * short,
+                "deadline not honoured"
+            );
+        } else {
+            eprintln!(
+                "park timing checks inconclusive: background wakes every {:.1} us",
+                us(wake)
+            );
+        }
+
+        // A store from another CPU ends a park through the exclusive monitor, far sooner than
+        // the matched control parked in `reference_wait`. Reader and writer on two distinct CPUs.
+        if cpus.len() < 2 {
+            eprintln!("store trials skipped: fewer than two CPUs");
+        } else {
+            // Both sides of the handshake have deadlines, so neither thread can wait forever: the
+            // writer gives up when a trial does not start, and the reader stops when the writer
+            // reports a failed setup or a store does not arrive.
+            const TRIALS: u32 = 50;
+            let writer_cpu = cpus[1];
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let pinned = pin_to(&[writer_cpu]);
+                ready_tx.send(pinned).unwrap();
+                if !pinned {
+                    return;
+                }
+                for i in 0..2 * TRIALS {
+                    let word = if i % 2 == 1 {
+                        &CONTROL_WORD.0
+                    } else {
+                        &TRIAL_WORD.0
+                    };
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    if !await_value(word, 2 * i, deadline) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(
+                        200 + (i as u64 * 97) % 500,
+                    ));
+                    STORED_AT.0.store(ticks(), Ordering::Relaxed);
+                    word.store(2 * i + 1, Ordering::Release);
+                }
+            });
+            assert!(ready_rx.recv().unwrap(), "could not pin the writer thread");
+            let (mut woken, mut control) = (Vec::new(), Vec::new());
+            for i in 0..2 * TRIALS {
+                let word = if i % 2 == 1 {
+                    &CONTROL_WORD.0
+                } else {
+                    &TRIAL_WORD.0
+                };
+                word.store(2 * i, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while word.load(Ordering::Acquire) == 2 * i {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "store trial {i} timed out"
+                    );
+                    if i % 2 == 1 {
+                        reference_wait(ticks() + f / 1000);
+                    } else {
+                        unsafe { wait_change_wfet(word.as_ptr(), 2 * i, ticks() + f / 1000) };
+                    }
+                }
+                let (now, at) = (ticks(), STORED_AT.0.load(Ordering::Acquire));
+                if now >= at {
+                    if i % 2 == 1 {
+                        control.push(now - at)
+                    } else {
+                        woken.push(now - at)
+                    }
+                }
+            }
+            writer.join().unwrap();
+            assert!(woken.len() >= 45 && control.len() >= 45);
+            let (w, c) = (median(woken), median(control));
+            eprintln!(
+                "store seen after: median {:.1} us; control {:.1} us",
+                us(w),
+                us(c)
+            );
+            if conclusive && c >= f / 50_000 {
+                assert!(
+                    4 * w <= c,
+                    "store did not wake the park: {:.1} vs {:.1} us",
+                    us(w),
+                    us(c)
+                );
+            } else {
+                eprintln!(
+                    "store-wake check inconclusive: background wakes alone take {:.1} us",
+                    us(c)
+                );
+            }
+        }
+    }
+
+    /// The 64-bit wait compares the whole word: a value differing in either half returns at once,
+    /// and an unchanged one parks as long as the bare `WFET` reference.
+    #[test]
+    fn wait_change_wfet_u64_compares_the_whole_word_and_parks_on_an_unchanged_one() {
+        if !wfxt_available() || frequency() < 1_000_000 {
+            eprintln!("skipped: needs FEAT_WFxT and a counter of at least 1 MHz");
+            return;
+        }
+        let f = frequency();
+        let us = |t: u64| t as f64 * 1e6 / f as f64;
+        let cpus = allowed_cpus();
+        let _restore = AffinityGuard(cpus.clone());
+        assert!(pin_to(&cpus[..1]), "could not pin the test thread");
+        let word = PARK_WORD_64.0.as_ptr();
+        let held = PARK_WORD_64.0.load(Ordering::Relaxed);
+        // Values differing only in the high half, only in the low half, or in both return at
+        // once: 5000 calls each take far less than 50 ms; parking would take at least 0.3 s.
+        for old in [held ^ (1 << 40), held ^ 1, !held] {
+            let best = (0..3)
+                .map(|_| {
+                    let start = ticks();
+                    for _ in 0..5000 {
+                        unsafe { wait_change_wfet_u64(word, old, start + f) };
+                    }
+                    ticks() - start
+                })
+                .min()
+                .unwrap();
+            assert!(
+                best < f / 20,
+                "{old:#x} parked: {:.0} us for 5000 calls",
+                us(best)
+            );
+        }
+        // An unchanged word parks: interleaved with the reference, so that both see the same
+        // background wakes, the median of 200 parks with a 1 ms deadline is as long.
+        let (mut wide, mut reference) = (Vec::new(), Vec::new());
+        for i in 0..400 {
+            let start = ticks();
+            if i % 2 == 0 {
+                unsafe { wait_change_wfet_u64(word, held, start + f / 1000) };
+                wide.push(ticks() - start);
+            } else {
+                reference_wait(start + f / 1000);
+                reference.push(ticks() - start);
+            }
+        }
+        let (wide, reference) = (median(wide), median(reference));
+        eprintln!(
+            "unchanged u64 word, 1 ms deadline: median {:.1} us, reference {:.1} us",
+            us(wide),
+            us(reference)
+        );
+        if reference >= f / 50_000 {
+            assert!(
+                2 * wide >= reference,
+                "u64 wait did not park: {:.1} us vs {:.1} us",
+                us(wide),
+                us(reference)
+            );
+        } else {
+            eprintln!(
+                "park timing check inconclusive: background wakes every {:.1} us",
+                us(reference)
+            );
+        }
     }
 }

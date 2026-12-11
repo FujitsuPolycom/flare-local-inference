@@ -25,10 +25,10 @@ use super::abi::{
     RING_CHUNK_BYTES, RING_COMPLETION, RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE,
     ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS,
     ROCE_MAX_LANES, ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS,
-    ROCE_SEND_DEPTH, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS, RingDescriptor, RingMailbox, RoceBlob,
-    RoceSeqAbi, credit_phases, kind_1hop, kind_phases, rail_stripe_packs, ring_ack_offset,
-    ring_bytes, ring_dir_shard_bounds, ring_inbox_offset, ring_outgoing_offset, ring_slot,
-    roce_layout_for_abi, shard_start,
+    ROCE_SEND_DEPTH, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS, ROCE_WFE_IDLE_PARKS, RingDescriptor,
+    RingMailbox, RoceBlob, RoceSeqAbi, credit_phases, kind_1hop, kind_phases, rail_stripe_packs,
+    ring_ack_offset, ring_bytes, ring_dir_shard_bounds, ring_inbox_offset, ring_outgoing_offset,
+    ring_slot, roce_layout_for_abi, shard_start,
 };
 use super::verbs::{
     IBV_WC_SUCCESS, LiveVerbs, QpConnectParams, RdmaWriteOp, VerbsBackend, WorkCompletion,
@@ -181,6 +181,8 @@ struct ProxyCore<B: VerbsBackend> {
     relay_to: [i8; ROCE_MAX_PEERS],
     hairpin_pacing: bool,
     hairpin_peer: [bool; ROCE_MAX_PEERS],
+    #[cfg(test)]
+    idle_probe: Option<Arc<IdleProbe>>,
 }
 
 // SAFETY: `ProxyCore` is moved wholesale onto the worker thread when running and moved back on join.
@@ -1859,6 +1861,23 @@ impl<B: VerbsBackend> ProxyCore<B> {
         pin_high_capacity_cpus();
 
         let max_seq = self.seq_abi.max_seq();
+        // Idle doorbell wait. A mesh transport (no CPU ring relay, no hardware-hairpin pacing) on a
+        // Linux aarch64 core with FEAT_WFxT parks in WFET with the exclusive monitor armed on the
+        // doorbell word, at the doorbell's width, instead of polling it: the GPU's store of the
+        // next sequence to the coherent pinned region clears the monitor and wakes the core (the
+        // `host_wait` GPU test checks this on GB10 with 4-byte stream writes into 4- and 8-byte
+        // watched words), and a 1 ms absolute deadline bounds each park, including the one in
+        // progress when `stop` clears `running`. With Linux's event stream enabled, parks also end
+        // at its period.
+        // Ring transports keep polling because their idle loop forwards neighbors' mailbox
+        // traffic, which never touches the doorbell; hairpin-paced transports keep polling because
+        // their pacing has not been measured with parking. `ring` and `hairpin_pacing` are fixed
+        // before `start`: `enable_ring_mode` and `set_hairpin_peers` reject a started proxy.
+        let wfe_slice = idle_park_slice(self.ring.is_none(), self.hairpin_pacing);
+        #[cfg(not(test))]
+        let park_limit = ROCE_WFE_IDLE_PARKS;
+        #[cfg(test)]
+        let park_limit = self.idle_probe.as_ref().map_or(ROCE_WFE_IDLE_PARKS, |p| p.park_limit);
         let mut idle = 0u64;
         while self.status.running.load(Ordering::Relaxed) {
             let seq = self.load_ctrl_seq();
@@ -1871,6 +1890,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
             if seq == self.last_seq {
                 idle += 1;
+                // Park until the long-idle nap; from then on poll and drain like the polling loop.
+                let parking = wfe_slice != 0 && idle <= park_limit;
                 if self.ring.is_some() {
                     let ring2_active =
                         self.last_kind == KIND_RING2_STEP1 || self.last_kind == KIND_RING2_STEP2;
@@ -1884,11 +1905,54 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         self.status.failed.store(true, Ordering::Release);
                         return;
                     }
-                } else if (idle & 63) == 0 && self.drain_all().is_err() {
-                    self.status.failed.store(true, Ordering::Release);
-                    return;
+                } else {
+                    // A park lasts until a store to the doorbell, another wake event, or the 1 ms
+                    // deadline, far longer than a poll: drain every 8 parks instead of every 64
+                    // polls (CQ bound: the assertion next to ROCE_WFE_IDLE_PARKS).
+                    let drain_mask = if parking { 7 } else { 63 };
+                    if (idle & drain_mask) == 0 && self.drain_all().is_err() {
+                        self.status.failed.store(true, Ordering::Release);
+                        return;
+                    }
                 }
-                if idle >= ROCE_IDLE_SPINS {
+                // A long idle stretch naps: after the parks, or after ROCE_IDLE_SPINS polls.
+                let napping = if wfe_slice != 0 {
+                    idle > park_limit
+                } else {
+                    idle >= ROCE_IDLE_SPINS
+                };
+                #[cfg(test)]
+                if let Some(probe) = &self.idle_probe {
+                    probe.observe(parking, napping, idle, &self.status.running);
+                }
+                if parking {
+                    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                    {
+                        use crate::execution::host_wait;
+                        let offset = self.seq_abi.ctrl_offsets().seq;
+                        let deadline = host_wait::ticks() + wfe_slice;
+                        // SAFETY: the doorbell word lies in the core's mapped, locked collective
+                        // region (ordinary cacheable host memory, which supports exclusive loads),
+                        // whose owner outlives the transport and joins this thread in `stop`
+                        // before releasing it; the pointer is used only for this call.
+                        // `wfe_slice != 0` only with FEAT_WFxT. The wait carries no ordering: the
+                        // next iteration reloads the doorbell with Acquire before dispatch.
+                        unsafe {
+                            match self.seq_abi {
+                                RoceSeqAbi::V14U32 => host_wait::wait_change_wfet(
+                                    self.ctrl_u32_at_byte(offset).as_ptr(),
+                                    seq as u32,
+                                    deadline,
+                                ),
+                                RoceSeqAbi::V15U64 => host_wait::wait_change_wfet_u64(
+                                    self.ctrl_u64_at_byte(offset).as_ptr(),
+                                    seq,
+                                    deadline,
+                                ),
+                            }
+                        };
+                    }
+                } else if napping {
                     std::thread::sleep(Duration::from_micros(20));
                 }
                 continue;
@@ -1950,6 +2014,67 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 s += 1;
                 pending -= 1;
             }
+        }
+    }
+}
+
+/// Counter ticks per idle doorbell park, or 0 when the proxy polls instead: parking needs a mesh
+/// transport without hairpin pacing, Linux on aarch64, FEAT_WFxT, and a generic timer of at least
+/// 1 kHz (a 1 ms deadline of zero ticks would end every park at once).
+fn idle_park_slice(mesh: bool, hairpin_pacing: bool) -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    let (wfxt, frequency) = (
+        crate::execution::host_wait::wfxt_available(),
+        crate::execution::host_wait::frequency(),
+    );
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    let (wfxt, frequency) = (false, 0);
+    park_slice_for(mesh, hairpin_pacing, wfxt, frequency)
+}
+
+/// The gating of [`idle_park_slice`] for a given CPU and timer frequency in Hz.
+pub(super) fn park_slice_for(mesh: bool, hairpin_pacing: bool, wfxt: bool, frequency: u64) -> u64 {
+    if !mesh || hairpin_pacing || !wfxt {
+        return 0;
+    }
+    frequency / 1000
+}
+
+/// Test-only view of one proxy's idle loop (see `tests.rs`): records what the proxy thread does next
+/// on a chosen idle iteration and holds it there until the test releases it or stops the proxy.
+#[cfg(test)]
+pub(super) struct IdleProbe {
+    /// Idle parks before the nap; tests set a small value so the transition is reached quickly.
+    pub park_limit: u64,
+    pub hold_at: AtomicU64,
+    pub held: AtomicBool,
+    pub release: AtomicBool,
+    pub held_parking: AtomicBool,
+    pub held_napping: AtomicBool,
+}
+
+#[cfg(test)]
+impl IdleProbe {
+    pub fn new(park_limit: u64, hold_at: u64) -> Self {
+        Self {
+            park_limit,
+            hold_at: AtomicU64::new(hold_at),
+            held: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            held_parking: AtomicBool::new(false),
+            held_napping: AtomicBool::new(false),
+        }
+    }
+
+    fn observe(&self, parking: bool, napping: bool, idle: u64, running: &AtomicBool) {
+        if idle != self.hold_at.load(Ordering::Relaxed) {
+            return;
+        }
+        self.held_parking.store(parking, Ordering::Relaxed);
+        self.held_napping.store(napping, Ordering::Relaxed);
+        self.held.store(true, Ordering::Release);
+        while !self.release.load(Ordering::Acquire) && running.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_micros(200));
         }
     }
 }
@@ -2033,7 +2158,7 @@ impl RoceProxy<LiveVerbs> {
     /// using the default ABI (`RoceSeqAbi::V15U64`).
     ///
     /// # Safety
-    /// `region..region+region_bytes` must point to live, pinned host memory that outlives the proxy.
+    /// Same as `create_with_gids_and_abi`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_with_gids(
         world: usize,
@@ -2071,6 +2196,9 @@ impl RoceProxy<LiveVerbs> {
     ///
     /// # Safety
     /// `region..region+region_bytes` must point to live, pinned host memory that outlives the proxy.
+    /// Where the idle wait parks (Linux aarch64 with FEAT_WFxT, mesh transports), it must also be
+    /// Normal cacheable, shareable memory coherent with the GPU that rings the doorbell, because
+    /// the wait arms an exclusive monitor on the doorbell word with `LDXR`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_with_gids_and_abi(
         seq_abi: RoceSeqAbi,
@@ -2110,7 +2238,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
     /// Create a RoCE proxy using an explicit `VerbsBackend` at the default ABI (`RoceSeqAbi::V15U64`).
     ///
     /// # Safety
-    /// `region..region+region_bytes` must point to live host memory that outlives the proxy.
+    /// Same as `create_with_backend_and_abi`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_with_backend(
         backend: B,
@@ -2148,7 +2276,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
     /// Create a RoCE proxy using an explicit `VerbsBackend` and shared-memory sequence ABI.
     ///
     /// # Safety
-    /// `region..region+region_bytes` must point to live host memory that outlives the proxy.
+    /// `region..region+region_bytes` must point to live host memory that outlives the proxy, with
+    /// the same memory-type requirement as `create_with_gids_and_abi` where the idle wait parks.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_with_backend_and_abi(
         backend: B,
@@ -2241,6 +2370,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
             relay_to: [-1; ROCE_MAX_PEERS],
             hairpin_pacing: false,
             hairpin_peer: [false; ROCE_MAX_PEERS],
+            #[cfg(test)]
+            idle_probe: None,
         });
 
         for h in 0..n_hca {
@@ -2592,6 +2723,15 @@ impl<B: VerbsBackend> RoceProxy<B> {
             }
             c.relay = true;
             self.status.relay_enabled.store(1, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    /// Attach a test probe to the idle loop; the proxy must be stopped.
+    #[cfg(test)]
+    pub(super) fn set_idle_probe(&self, probe: Arc<IdleProbe>) -> Result<(), String> {
+        self.with_idle_mut(|c| {
+            c.idle_probe = Some(probe);
             Ok(())
         })
     }

@@ -216,6 +216,18 @@ pub const PIPE_PHASE_AG: u32 = 2;
 
 // Idle spin iterations before sleeping 20 us between doorbell polls.
 pub const ROCE_IDLE_SPINS: u64 = 20_000_000;
+// Idle doorbell parks in WFET (FEAT_WFxT cores, mesh transports) before the proxy naps like the
+// polling loop does after ROCE_IDLE_SPINS: at most this many 1 ms park budgets.
+pub const ROCE_WFE_IDLE_PARKS: u64 = 8192;
+
+// While parking, the proxy drains completions every 8 parks instead of every 64 polls. Every post
+// on a parking (non-ring) transport waits in reserve(), so each (HCA, peer, lane) queue pair owes
+// at most ROCE_RESERVE_OPS signaled ops of at most two work requests each; an error flushes each of
+// them with its own completion. Each HCA's CQ holds ROCE_SEND_DEPTH * ROCE_MAX_PEERS completions
+// per lane, so it cannot overrun between drains.
+const _: () = assert!(
+    2 * ROCE_RESERVE_OPS * (ROCE_MAX_PEERS as u32 - 1) <= ROCE_SEND_DEPTH * ROCE_MAX_PEERS as u32
+);
 
 // Experimental CPU ring relay mailbox geometry.
 pub const RING_CHUNK_BYTES: usize = 65_536;

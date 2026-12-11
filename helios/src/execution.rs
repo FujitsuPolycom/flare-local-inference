@@ -6,6 +6,8 @@
 
 //! Fixed-capacity graph execution over two pinned transport frames.
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub(crate) mod host_wait;
 mod manifest;
 pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
 mod parallel;
