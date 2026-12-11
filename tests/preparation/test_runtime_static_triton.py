@@ -359,3 +359,43 @@ def test_cooperative_run_fails_closed_on_occupancy_query_failure_during_capture(
                 static_triton.record_cooperative_grid_policy(666, 'fixed')
                 static_triton.record_cooperative_grid_policy(555, 'clamp_largest_axis')
         assert outer == {555: 'fixed'}
+
+
+def test_raw_cubin_reloads_use_atomic_writes_instead_of_in_place_open(patched, tmp_path, monkeypatch):
+    import builtins
+
+    target = tmp_path / "hash-key" / "kernel.cubin"
+    direct_writes = []
+    atomic_calls = []
+    original_open = builtins.open
+    original_write_atomic = static_triton.write_cubin_atomic
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, Path)) and Path(file) == target and any(ch in mode for ch in "wax+"):
+            direct_writes.append((str(file), mode))
+        return original_open(file, mode, *args, **kwargs)
+
+    def tracked_write_atomic(path, data):
+        atomic_calls.append((str(path), data))
+        return original_write_atomic(path, data)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(static_triton, "write_cubin_atomic", tracked_write_atomic)
+
+    kernel = launcher.StaticallyLaunchedCudaKernel(_kernel())
+    kernel.cubin_path = None
+    reloaded = kernel.reload_cubin_from_raw(str(target))
+    assert reloaded == str(target)
+    assert kernel.cubin_path == str(target)
+    assert target.read_bytes() == b"cubin"
+    assert direct_writes == []
+    assert atomic_calls == [(str(target), b"cubin")]
+    assert list(target.parent.glob("*.tmp")) == []
+
+    target.unlink()
+    agnostic = kernel._agnostic_cubin_path()
+    assert agnostic == str(target)
+    assert target.read_bytes() == b"cubin"
+    assert direct_writes == []
+    assert atomic_calls == [(str(target), b"cubin"), (str(target), b"cubin")]
+    assert list(target.parent.glob("*.tmp")) == []

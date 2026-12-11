@@ -115,6 +115,42 @@ def _save_compiled_function(artifact, path):
         temporary.unlink(missing_ok=True)
 
 
+def _materialize_frozen_bundle(bundle, materialize_cubin):
+    """Atomically recover missing bundled companion files and publish selected cubins."""
+    from torch._inductor.triton_bundler import TritonBundler, TritonKernelArtifacts
+
+    real_artifacts = [
+        artifact for artifact in bundle.kernel_artifacts
+        if isinstance(artifact, TritonKernelArtifacts)
+    ]
+    if real_artifacts:
+        from torch._inductor.runtime.triton_heuristics import triton_cache_dir
+
+        from ignition.runtime_patches.static_triton import write_cubin_atomic
+        from .inductor_tuning import _cubin_location
+
+        selected_paths = {
+            Path(_cubin_location(result))
+            for tuner in bundle.static_autotuners
+            for result in tuner.kernel.compile_results
+        }
+        for artifacts in real_artifacts:
+            directory = Path(triton_cache_dir(artifacts.device)) / artifacts.kernel_hash
+            for artifact in artifacts.artifacts:
+                target = directory / artifact.filename
+                if target in selected_paths:
+                    continue
+                payload = artifact.payload
+                if artifact.filename.endswith(".json"):
+                    payload = payload.replace(
+                        TritonBundler._REPLACE_BYTES, str(directory).encode()
+                    )
+                write_cubin_atomic(target, payload)
+    for tuner in bundle.static_autotuners:
+        for result in tuner.kernel.compile_results:
+            materialize_cubin(result)
+
+
 def _load_inductor(data, original, *, frozen=False):
     runtime_patches.apply()
     from torch._functorch._aot_autograd.aot_autograd_result import deserialize_bundled_cache_entry
@@ -143,9 +179,7 @@ def _load_inductor(data, original, *, frozen=False):
 
         _sanitize_static_bundle(bundle, frozen=frozen)
         if frozen:
-            for tuner in bundle.static_autotuners:
-                for result in tuner.kernel.compile_results:
-                    _materialize_selected_cubin(result)
+            _materialize_frozen_bundle(bundle, _materialize_selected_cubin)
     serialized = (
         zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
         if _RETAIN_SERIALIZED.get()
