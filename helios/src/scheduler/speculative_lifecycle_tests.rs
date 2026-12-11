@@ -212,11 +212,11 @@ fn assert_accounting(scheduler: &RequestScheduler, handles: &[RequestHandle]) {
             .submissions
             .values()
             .map(|submission| {
-                submission
-                    .lanes
+                let step = submission.text_step();
+                step.lanes
                     .iter()
                     .filter(|lane| lane.request == *handle)
-                    .map(|lane| lane.tokens.min(submission.packed_token_capacity) as u64)
+                    .map(|lane| lane.tokens.min(step.packed_token_capacity) as u64)
                     .sum::<u64>()
             })
             .sum();
@@ -230,11 +230,22 @@ fn assert_accounting(scheduler: &RequestScheduler, handles: &[RequestHandle]) {
             scheduler
                 .submissions
                 .values()
-                .filter(|submission| submission.lanes.iter().any(|lane| lane.request == *handle))
+                .filter(|submission| {
+                    submission
+                        .text_step()
+                        .lanes
+                        .iter()
+                        .any(|lane| lane.request == *handle)
+                })
                 .count()
         );
         for submission in scheduler.submissions.values() {
-            if let Some(lane) = submission.lanes.iter().find(|lane| lane.request == *handle) {
+            if let Some(lane) = submission
+                .text_step()
+                .lanes
+                .iter()
+                .find(|lane| lane.request == *handle)
+            {
                 let touched = lane.start_position as usize + lane.tokens;
                 let pages =
                     touched.div_ceil(scheduler.capabilities.page_tokens) + scheduler.draft_pages();
@@ -287,6 +298,7 @@ fn projection(
                     (0..2)
                         .map(|slot| {
                             submission
+                                .text_step()
                                 .lanes
                                 .iter()
                                 .find(|lane| lane.request.slot as usize == slot)

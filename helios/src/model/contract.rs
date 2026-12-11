@@ -2601,6 +2601,7 @@ mod tests {
                 SamplingMode,
             },
             model::{CoreCapabilities, Inputs, Modality, VisionCapabilities},
+            scheduler::DiffusionCatalog,
         };
 
         let mut config = crate::model::tests::config();
@@ -2935,6 +2936,26 @@ mod tests {
             (caps.image_outputs[0].width, caps.image_outputs[0].height),
             (32, 32)
         );
+
+        let diff_catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        assert_eq!(
+            (diff_catalog.default_steps, diff_catalog.min_steps, diff_catalog.max_steps),
+            (35, 1, 50)
+        );
+        assert_eq!(diff_catalog.state_rows_per_request, 1);
+
+        // When text graphs require multiple state rows per request, DiffusionCatalog aligns its stride.
+        let mut wide_contract = config.contract.clone();
+        wide_contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::Decode)
+            .unwrap()
+            .state_rows_per_request = 4;
+        let wide_catalog = DiffusionCatalog::from_contract(&manifest, &wide_contract).unwrap();
+        assert_eq!(wide_catalog.state_rows_per_request, 4);
+        assert_eq!(wide_catalog.state_row_for_slot(0), 1);
+        assert_eq!(wide_catalog.state_row_for_slot(1), 5);
 
         // Binding a diffusion core parameter on Vision must be rejected.
         let mut on_vision = config.contract.clone();

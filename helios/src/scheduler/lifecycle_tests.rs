@@ -26,7 +26,7 @@ fn request_spec(slot: usize, generation: u64) -> RequestSpec {
 }
 
 fn completion_records(scheduler: &RequestScheduler, fence: Fence) -> Vec<CompletionRecord> {
-    let submission = &scheduler.submissions[&fence];
+    let submission = scheduler.submissions[&fence].text_step();
     let mut records = vec![CompletionRecord::default(); 2];
     for (row, lane) in submission.lanes.iter().enumerate() {
         let Ok(request) = scheduler.request(lane.request) else {
@@ -262,15 +262,16 @@ impl Fixture {
             );
         }
         for (index, (fence, submission)) in s.submissions.iter().enumerate() {
+            let step = submission.text_step();
             assert!(index < 2);
             result[8 + index] = self.logical_fence(*fence);
-            result[10 + index] = submission
+            result[10 + index] = step
                 .lanes
                 .iter()
                 .fold(0, |mask, lane| mask | (1 << lane.request.slot));
-            result[12 + index] = u64::from(submission.requires_feedback);
+            result[12 + index] = u64::from(submission.blocks_following);
             result[16 + index] = u64::from(matches!(
-                submission.step.kind,
+                step.kind,
                 GraphKind::Prefill | GraphKind::TerminalPrefill
             ));
         }
@@ -313,7 +314,7 @@ impl Fixture {
         let submitted = s
             .submissions
             .iter()
-            .map(|(fence, submission)| (*fence, &submission.step))
+            .map(|(fence, submission)| (*fence, submission.text_step()))
             .collect::<Vec<_>>();
         let retired = s
             .retired
@@ -342,7 +343,7 @@ impl Fixture {
     fn assert_ownership(&self) {
         let s = &self.scheduler;
         for (fence, submission) in &s.submissions {
-            for lane in &submission.lanes {
+            for lane in &submission.text_step().lanes {
                 let slot = &s.slots[lane.request.slot as usize];
                 assert_eq!(
                     slot.generation, lane.request.generation,
@@ -374,6 +375,7 @@ impl Fixture {
                     s.submissions
                         .values()
                         .filter(|submission| submission
+                            .text_step()
                             .lanes
                             .iter()
                             .any(|lane| lane.request == request.handle))
@@ -734,7 +736,7 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
         let feedback = s
             .submissions
             .values()
-            .any(|submission| submission.requires_feedback);
+            .any(|submission| submission.blocks_following);
         if full || feedback {
             let error = s
                 .commit(plan, Fence(s.submitted.0 + 1))
@@ -1052,9 +1054,10 @@ fn packed_prefill_scheduler_matches_lifecycle_model() {
             }
             if action[0] == 4
                 && candidate.scheduler.submissions.values().any(|sub| {
-                    sub.step.kind.is_prefill()
-                        && sub.step.batch_capacity >= 2
-                        && sub
+                    let step = sub.text_step();
+                    step.kind.is_prefill()
+                        && step.batch_capacity >= 2
+                        && step
                             .lanes
                             .iter()
                             .any(|lane| u64::from(lane.request.slot) == action[1])

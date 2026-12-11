@@ -3304,7 +3304,7 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
                         if !first_output.iter().all(|v| *v)
                             && !draining
                             && !s.submissions.is_empty()
-                            && !s.submissions.values().any(|v| v.requires_feedback)
+                            && !s.submissions.values().any(|v| v.blocks_following)
                         {
                             drains += 1;
                             draining = true;
@@ -3729,7 +3729,7 @@ fn projected_speculative_service_does_not_commit_output_or_publication() {
     assert!(projected.tokens.unwrap().log_price(1.0) < unserved.log_price(1.0));
     assert_eq!(request.accounting.committed_output_tokens, before.committed_output_tokens);
     assert_eq!(request.accounting.published_deliveries, before.published_deliveries);
-    assert!(scheduler.submissions[&fence].expected_tokens[handle.slot as usize] > 1.0);
+    assert!(scheduler.submissions[&fence].as_text().unwrap().expected_tokens[handle.slot as usize] > 1.0);
 }
 
 #[test]

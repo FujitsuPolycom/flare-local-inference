@@ -91,6 +91,15 @@ pub(super) struct LaneValue {
 }
 
 impl LaneValue {
+    pub fn rescale(&mut self, factor: f64) {
+        self.prefill_token *= factor;
+        self.output_token *= factor;
+        self.delivery *= factor;
+        self.terminal *= factor;
+        self.age_price *= factor;
+        self.first_output_value *= factor;
+    }
+
     pub fn prefill_within(&self, consumed: usize, initial_prefill: usize, first_output: bool) -> f64 {
         let mut value =
             self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output);
@@ -146,7 +155,7 @@ impl LaneValue {
 /// Expected net value per time, up to terms common to every candidate.
 /// Zero duration marks an optimistic exploration candidate, not a divisor.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ValueRate {
+pub struct ValueRate {
     pub duration_ns: u64,
     pub score: f64,
 }

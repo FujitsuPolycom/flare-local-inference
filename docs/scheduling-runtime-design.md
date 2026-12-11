@@ -547,6 +547,24 @@ Coefficients express throughput/cadence preferences, not latency guarantees
 terminal terms. `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
 and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
 
+`DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
+`DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the
+analogous diffusion scheduling parameters:
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `job_value` | 1,000 | Completion value per image request |
+| `fairness` | 15.2 | Work-rate log-utility coefficient |
+| `delivery_fairness` | 3.8 | Denoise-step delivery-share log-utility coefficient (`0` in throughput preset) |
+| `step_age_price` | 0.08 | Linear step-age cost coefficient (`0` in throughput preset) |
+| `terminal_value` | 1,500 | Terminal decode completion value |
+| `terminal_age_price` | 0.8 | Linear terminal-wait cost coefficient |
+| `adaptation_ms` | 40,000 | Diffusion service-price adaptation time (used on diffusion-only cores and omni cores without active text requests; active text on omni cores uses `PolicyConfig::adaptation_ms`) |
+| `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
+| `terminal_decode_priority` | `true` | Prioritize ready `DiffusionDecode` completions over further denoise/encode work |
+| `two_stage_lookahead` | `true` | Score encode candidates with lookahead over their immediate denoise step |
+| `coalescing_bonus` | `true` | Add batch-coalescing bonus to queued encode candidates sharing a resolution |
+
 ## Mixed execution contract
 
 Mixed graphs declare `batch_capacity` in `2..=request_slots` (`<= 64`,

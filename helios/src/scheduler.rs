@@ -9,16 +9,23 @@
 mod cost;
 mod checkpoints;
 pub use checkpoints::CheckpointAccounting;
+pub mod diffusion;
+pub use diffusion::{
+    DiffusionCatalog, DiffusionCompletionEvent, DiffusionCostKey, DiffusionGraphEntry,
+    DiffusionLane, DiffusionPhase, DiffusionPlan, DiffusionPolicyConfig, DiffusionRequestSpec,
+    DiffusionResolution, DiffusionScheduler, DiffusionStep,
+};
 mod learning;
 mod policy;
 mod refresh;
 mod service;
 mod sharing;
 mod utility;
+pub use utility::ValueRate;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
 pub use policy::{PolicyConfig, RequestAccounting};
-use refresh::PlanOrigin;
+type PlanOrigin = refresh::PlanOrigin<cost::Key>;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
 mod rounds;
@@ -612,6 +619,7 @@ pub struct ScheduledPlan {
     step: ScheduledStep,
     epochs: Vec<u64>,
     estimated_duration_ns: u64,
+    pub rate: ValueRate,
     selection_value_rate: f64,
     selection_log_scale: f64,
     origin: PlanOrigin,
@@ -624,6 +632,9 @@ impl ScheduledPlan {
     pub fn estimated_duration_ns(&self) -> u64 {
         self.estimated_duration_ns
     }
+    pub fn value_rate(&self) -> ValueRate {
+        self.rate
+    }
     pub fn selection_value_rate(&self) -> f64 {
         self.selection_value_rate
     }
@@ -632,17 +643,60 @@ impl ScheduledPlan {
     }
 }
 
-struct Submission {
+/// Selected execution step from either modality on a unified scheduler.
+#[derive(Clone, Debug)]
+pub enum UnifiedPlan {
+    Text(ScheduledPlan),
+    Diffusion(DiffusionPlan),
+}
+
+struct TextSubmission {
     step: ScheduledStep,
-    expected_finish_ns: u64,
-    estimated_duration_ns: u64,
-    participants: [Option<service::ServiceParticipant>; REQUEST_LANES],
     expected_tokens: [f64; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
 }
-impl std::ops::Deref for Submission {
+
+enum SubmissionPayload {
+    Text(TextSubmission),
+    Diffusion(diffusion::DiffusionSubmission),
+}
+
+struct Submission {
+    payload: SubmissionPayload,
+    expected_finish_ns: u64,
+    estimated_duration_ns: u64,
+    blocks_following: bool,
+    participants: [Option<service::ServiceParticipant>; REQUEST_LANES],
+}
+
+impl Submission {
+    fn as_text(&self) -> Option<&TextSubmission> {
+        match &self.payload {
+            SubmissionPayload::Text(sub) => Some(sub),
+            SubmissionPayload::Diffusion(_) => None,
+        }
+    }
+
+    fn as_diffusion(&self) -> Option<&diffusion::DiffusionSubmission> {
+        match &self.payload {
+            SubmissionPayload::Text(_) => None,
+            SubmissionPayload::Diffusion(sub) => Some(sub),
+        }
+    }
+
+    fn is_diffusion(&self) -> bool {
+        matches!(self.payload, SubmissionPayload::Diffusion(_))
+    }
+
+    #[cfg(test)]
+    fn text_step(&self) -> &ScheduledStep {
+        &self.as_text().expect("expected text submission").step
+    }
+}
+
+impl std::ops::Deref for TextSubmission {
     type Target = ScheduledStep;
     fn deref(&self) -> &Self::Target {
         &self.step
@@ -674,7 +728,33 @@ struct RetiredRequest {
 struct Slot {
     generation: u64,
     request: Option<LiveRequest>,
+    diffusion: Option<diffusion::LiveDiffusionRequest>,
     retiring: bool,
+    retiring_diffusion: Option<diffusion::RetiringDiffusionSlot>,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            request: None,
+            diffusion: None,
+            retiring: false,
+            retiring_diffusion: None,
+        }
+    }
+
+    fn has_live_request(&self) -> bool {
+        self.request.is_some() || self.diffusion.is_some()
+    }
+
+    fn has_retiring(&self) -> bool {
+        self.retiring || self.retiring_diffusion.is_some()
+    }
+
+    fn is_occupied(&self) -> bool {
+        self.has_live_request() || self.has_retiring()
+    }
 }
 
 /// A validated request with its prefix history and GPU cache lookup, before any
@@ -734,6 +814,8 @@ pub struct RequestScheduler {
     identity: [u8; 32],
     cache: PrefixCheckpointCache,
     slots: Vec<Slot>,
+    text_enabled: bool,
+    diffusion: Option<diffusion::DiffusionState>,
     free_pages: BTreeSet<PageId>,
     /// Physical page boundary separating device VRAM pages (`0..device_pages`) from
     /// host VMM pages (`device_pages..limits.pages`).
@@ -842,13 +924,9 @@ impl RequestScheduler {
             capabilities,
             identity,
             cache,
-            slots: (0..limits.max_active)
-                .map(|_| Slot {
-                    generation: 0,
-                    request: None,
-                    retiring: false,
-                })
-                .collect(),
+            slots: (0..limits.max_active).map(|_| Slot::new()).collect(),
+            text_enabled: true,
+            diffusion: None,
             free_pages: (0..limits.pages).map(PageId).collect(),
             device_pages: limits.pages,
             free_device_pages: limits.pages as usize,
@@ -914,7 +992,7 @@ impl RequestScheduler {
     }
 
     pub fn prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("prefill graphs must be selected before admission".into());
         }
         let mut catalog = capacities.to_vec();
@@ -933,7 +1011,7 @@ impl RequestScheduler {
     }
 
     pub fn scored_prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("scored prefill graphs must be selected before admission".into());
         }
         let mut catalog = capacities.to_vec();
@@ -948,7 +1026,7 @@ impl RequestScheduler {
     }
 
     pub fn terminal_prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("terminal prefill graphs must be selected before admission".into());
         }
         let mut catalog = capacities.to_vec();
@@ -971,7 +1049,7 @@ impl RequestScheduler {
         &mut self,
         shapes: &[(GraphKind, usize, usize, usize)],
     ) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("packed prefill graphs must be selected before admission".into());
         }
         let mut catalog = shapes.to_vec();
@@ -1202,7 +1280,7 @@ impl RequestScheduler {
 
     /// Each shape supplies (physical rows, decode width, prompt capacity).
     pub fn mixed_graphs(&mut self, shapes: &[(usize, usize, usize)]) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("mixed graphs must be selected before admission".into());
         }
         let mut catalog = shapes.to_vec();
@@ -1238,7 +1316,7 @@ impl RequestScheduler {
         if widths.iter().any(|&width| width > self.capabilities.completion_token_capacity) {
             return Err("speculative widths exceed completion capacity".into());
         }
-        if self.slots.iter().any(|s| s.request.is_some())
+        if self.slots.iter().any(Slot::has_live_request)
             || self.submitted != Fence(0)
             || !self.mixed_catalog.is_empty()
         {
@@ -1253,7 +1331,7 @@ impl RequestScheduler {
     pub fn fixed_speculative_width(&mut self, width: Option<usize>) -> Result<()> {
         if self.submitted != Fence(0)
             || !self.mixed_catalog.is_empty()
-            || self.slots.iter().any(|s| s.request.is_some())
+            || self.slots.iter().any(Slot::has_live_request)
             || width.is_some_and(|w| !self.speculative_widths.contains(&w))
         {
             return Err(
@@ -1279,7 +1357,7 @@ impl RequestScheduler {
     }
     /// Restricts scheduling to graph shapes present in the loaded execution manifest.
     pub fn speculative_graphs(&mut self, shapes: &[(usize, usize)]) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("speculative graphs must be selected before admission".into());
         }
         let mut catalog: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
@@ -1312,7 +1390,7 @@ impl RequestScheduler {
     }
 
     pub fn graph_durations(&mut self, graphs: &[crate::execution::GraphDescriptor]) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("graph durations must be configured before admission".into());
         }
         self.costs = cost::ActionCosts::prepared(graphs, self.capabilities.completion_token_capacity)?;
@@ -1339,7 +1417,10 @@ impl RequestScheduler {
     }
 
     pub fn submitted_timing(&self, fence: Fence) -> Result<SubmittedTiming> {
-        self.submissions.get(&fence).map(|submission| submission.timing)
+        self.submissions
+            .get(&fence)
+            .and_then(|submission| submission.as_text())
+            .map(|submission| submission.timing)
             .ok_or_else(|| "unknown scheduled submission".into())
     }
 
@@ -1437,10 +1518,10 @@ impl RequestScheduler {
         );
         match plan.kind {
             GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
-                !self
-                    .submissions
-                    .values()
-                    .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
+                !self.submissions.values().all(|sub| {
+                    sub.as_text()
+                        .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
+                })
                     || self.has_active_age_priced_stream()
                     || self
                         .capabilities
@@ -1475,6 +1556,7 @@ impl RequestScheduler {
     pub fn submitted_step(&self, fence: Fence) -> Result<&ScheduledStep> {
         self.submissions
             .get(&fence)
+            .and_then(|submission| submission.as_text())
             .map(|submission| &submission.step)
             .ok_or_else(|| "unknown scheduled submission".into())
     }
@@ -1489,10 +1571,10 @@ impl RequestScheduler {
             active_requests: self
                 .slots
                 .iter()
-                .filter(|slot| slot.request.is_some())
+                .filter(|slot| slot.has_live_request())
                 .count(),
             free_slots: self.free_slot_count(),
-            retiring_slots: self.slots.iter().filter(|slot| slot.retiring).count(),
+            retiring_slots: self.slots.iter().filter(|slot| slot.has_retiring()).count(),
             free_pages: self.free_pages.len(),
             free_device_pages,
             free_host_pages: self.free_pages.len().saturating_sub(free_device_pages),
@@ -1519,6 +1601,9 @@ impl RequestScheduler {
     pub fn completed(&self) -> Fence {
         self.completed
     }
+    pub fn submitted(&self) -> Fence {
+        self.submitted
+    }
     pub fn free_page_count(&self) -> usize {
         self.free_pages.len()
     }
@@ -1526,7 +1611,7 @@ impl RequestScheduler {
     pub fn active_request_count(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| slot.request.is_some())
+            .filter(|slot| slot.has_live_request())
             .count()
     }
     /// Sets the device VRAM page boundary (`0..device_pages` in device VRAM;
@@ -1972,18 +2057,47 @@ impl RequestScheduler {
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()
     }
-    /// Slots a new request can take: empty, not retiring, with a generation left.
+
+    /// Number of submitted frames awaiting completion across all modalities.
+    pub fn outstanding_frames(&self) -> usize {
+        self.submissions.len()
+    }
+
+    /// Whether `plan` performs terminal retirement (`Snapshot` for a finishing request).
+    pub fn is_terminal_snapshot(&self, plan: &ScheduledPlan) -> bool {
+        plan.kind == GraphKind::Snapshot
+            && plan
+                .lanes
+                .iter()
+                .any(|lane| self.request(lane.request).is_ok_and(policy::terminal_cleanup))
+    }
+
+    fn slot_available(&self, idx: usize, slot: &Slot) -> bool {
+        idx < self.limits.max_active
+            && !slot.is_occupied()
+            && slot.generation < i64::MAX as u64
+            && self
+                .diffusion
+                .as_ref()
+                .is_none_or(|diff| diff.rgb_buf_owner.is_none_or(|owner| owner.slot != idx))
+    }
+
+    /// Slots a new request can take: empty, not retiring, not holding the RGB readback buffer, with a generation left.
     pub fn free_slot_count(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| {
-                slot.request.is_none() && !slot.retiring && slot.generation < i64::MAX as u64
-            })
+            .enumerate()
+            .filter(|&(idx, slot)| self.slot_available(idx, slot))
             .count()
     }
     /// Whether requests, transfers, or retirement fences may release admission resources.
     pub(crate) fn resources_in_flight(&self) -> bool {
-        self.slots.iter().any(|slot| slot.request.is_some() || slot.retiring)
+        self.slots.iter().any(Slot::is_occupied)
+            || !self.submissions.is_empty()
+            || self
+                .diffusion
+                .as_ref()
+                .is_some_and(|diff| diff.rgb_buf_owner.is_some())
             || !self.cache.pending_retirement().is_empty()
             || !self.retired.is_empty()
             || !self.tickets.is_empty()
@@ -1994,9 +2108,12 @@ impl RequestScheduler {
         self.tickets.contains_key(key)
     }
     pub fn has_available_slot(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.request.is_none() && !slot.retiring && slot.generation < i64::MAX as u64
-        })
+        self.active_request_count() < self.limits.max_active
+            && self
+                .slots
+                .iter()
+                .enumerate()
+                .any(|(idx, slot)| self.slot_available(idx, slot))
     }
     pub fn has_available_image_slot(&self) -> bool {
         !self.free_image_slots.is_empty()
@@ -2303,6 +2420,12 @@ impl RequestScheduler {
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        if !self.text_enabled {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "text generation is not enabled on this scheduler",
+            ));
+        }
         let parameters = &self.capabilities.core_parameters;
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
@@ -2358,9 +2481,9 @@ impl RequestScheduler {
     fn free_slot(&self) -> Result<usize> {
         self.slots
             .iter()
-            .position(|slot| {
-                slot.request.is_none() && !slot.retiring && slot.generation < i64::MAX as u64
-            })
+            .enumerate()
+            .find(|&(idx, slot)| self.slot_available(idx, slot))
+            .map(|(idx, _)| idx)
             .ok_or_else(|| {
                 crate::Error::admission(
                     crate::AdmissionError::Capacity,
@@ -2395,6 +2518,12 @@ impl RequestScheduler {
         inbound: Option<InboundRequest>,
         accounting: Option<CheckpointAccounting>,
     ) -> Result<Admitted> {
+        if !self.text_enabled {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "text generation is not enabled on this scheduler",
+            ));
+        }
         let AdmissionPlan {
             history,
             lookup,
@@ -3184,9 +3313,215 @@ impl RequestScheduler {
         Ok(())
     }
 
-    /// Plans one operation without submitting GPU work or reserving new pages.
+    /// Plans one autoregressive text operation without submitting GPU work or reserving new pages.
     pub fn plan(&self) -> Option<ScheduledPlan> {
+        if !self.text_enabled || self.submissions.values().any(Submission::is_diffusion) {
+            return None;
+        }
         self.select_plan()
+    }
+
+    /// Plans the highest-value-rate next operation across all enabled modalities
+    /// (autoregressive text and iterative diffusion) on the shared slot pool,
+    /// submission window, and GPU-time service currency.
+    pub fn plan_unified(&self) -> Option<UnifiedPlan> {
+        if self.submissions.len() >= 2
+            || self.submissions.values().any(|sub| sub.blocks_following)
+        {
+            return None;
+        }
+        let has_text_active = self.text_enabled
+            && self.slots.iter().any(|slot| {
+                slot.request
+                    .as_ref()
+                    .is_some_and(|req| self.request_kind(req).is_some())
+            });
+        let live_diff_slots = if self.diffusion.is_some() {
+            self.live_diffusion_slots()
+        } else {
+            Vec::new()
+        };
+        let has_diff_active = !live_diff_slots.is_empty();
+
+        match (has_text_active, has_diff_active) {
+            (false, false) => None,
+            (true, false) => self.plan().map(UnifiedPlan::Text),
+            (false, true) => {
+                if self.submissions.values().any(|sub| !sub.is_diffusion()) {
+                    return None;
+                }
+                self.plan_diffusion_at(self.now_ns)
+                    .map(UnifiedPlan::Diffusion)
+            }
+            (true, true) => self.plan_omni(&live_diff_slots),
+        }
+    }
+
+    fn plan_omni(&self, live_diff_slots: &[usize]) -> Option<UnifiedPlan> {
+        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let queue_empty = self.submissions.is_empty();
+        let text_in_flight = self.submissions.values().any(|sub| sub.as_text().is_some());
+        let diff_in_flight = self.submissions.values().any(Submission::is_diffusion);
+        if text_in_flight && self.window_remaining().is_none() {
+            return None;
+        }
+        let window_ns = self
+            .submissions
+            .values()
+            .map(|sub| sub.expected_finish_ns)
+            .max()
+            .unwrap_or(self.now_ns)
+            .saturating_sub(self.now_ns);
+
+        let (mut text_values, mut text_age, text_scale) = self.lane_values(window_ns);
+        let (mut diff_values, mut diff_age, diff_scale, diff_bonuses) =
+            self.compute_diffusion_lane_values(live_diff_slots, self.now_ns, window_ns);
+
+        let common_scale = text_scale.max(diff_scale);
+        let text_rescale = (text_scale - common_scale).exp();
+        let diff_rescale = (diff_scale - common_scale).exp();
+        if text_rescale != 1.0 {
+            for value in &mut text_values {
+                value.rescale(text_rescale);
+            }
+            text_age *= text_rescale;
+        }
+        if diff_rescale != 1.0 {
+            for value in &mut diff_values {
+                value.rescale(diff_rescale);
+            }
+            diff_age *= diff_rescale;
+        }
+        let combined_age = text_age + diff_age;
+
+        let text_plan = self.select_plan_with_values(&text_values, combined_age, common_scale, true);
+        let allow_empty_queue_diff = queue_empty || text_in_flight;
+        let diff_plan = self.select_diffusion_plan_with_values(
+            live_diff_slots,
+            &diff_values,
+            combined_age,
+            common_scale,
+            &diff_bonuses,
+            self.now_ns,
+            allow_empty_queue_diff,
+            true,
+        );
+
+        let winner = match (text_plan, diff_plan) {
+            (None, None) => return None,
+            (Some(text), None) => UnifiedPlan::Text(text),
+            (None, Some(diff)) => UnifiedPlan::Diffusion(diff),
+            (Some(text), Some(diff)) => self.arbitrate_unified(text, diff),
+        };
+
+        if queue_empty {
+            return Some(winner);
+        }
+
+        // One non-barrier frame is in flight. Pipeline only when the winning
+        // candidate belongs to the same in-flight modality and does not require
+        // an empty queue; otherwise return None so the in-flight frame drains
+        // and the winning modality launches on the next poll.
+        match &winner {
+            UnifiedPlan::Text(plan) => {
+                if !text_in_flight
+                    || self.plan_requires_empty_queue(plan)
+                    || !self.submission_window_available(plan.estimated_duration_ns)
+                {
+                    return None;
+                }
+            }
+            UnifiedPlan::Diffusion(plan) => {
+                let next_fence = self.submitted.0.checked_add(1)?;
+                let parity_busy = self
+                    .diffusion
+                    .as_ref()
+                    .is_some_and(|d| d.frame_owner[(next_fence as usize) % 2].is_some());
+                if !diff_in_flight
+                    || plan.step.requires_empty_queue
+                    || plan.is_probe()
+                    || parity_busy
+                {
+                    return None;
+                }
+            }
+        }
+        Some(winner)
+    }
+
+    fn arbitrate_unified(&self, text: ScheduledPlan, diffusion: DiffusionPlan) -> UnifiedPlan {
+        let text_disc = text.rate.duration_ns == 0;
+        let diff_disc = diffusion.rate.duration_ns == 0;
+        if text_disc != diff_disc {
+            return if text_disc {
+                UnifiedPlan::Text(text)
+            } else {
+                UnifiedPlan::Diffusion(diffusion)
+            };
+        }
+        if text_disc && diff_disc {
+            return if text.rate.compare(diffusion.rate).is_ge() {
+                UnifiedPlan::Text(text)
+            } else {
+                UnifiedPlan::Diffusion(diffusion)
+            };
+        }
+
+        let text_probe = text.origin.is_probe();
+        let diff_probe = diffusion.is_probe();
+        if text_probe != diff_probe {
+            return if text_probe {
+                UnifiedPlan::Text(text)
+            } else {
+                UnifiedPlan::Diffusion(diffusion)
+            };
+        }
+
+        let diff_terminal = diffusion.step.kind == GraphKind::DiffusionDecode
+            && self
+                .diffusion
+                .as_ref()
+                .is_some_and(|d| d.policy.terminal_decode_priority);
+        let text_terminal = self.is_terminal_snapshot(&text);
+        if diff_terminal && !text_terminal {
+            return UnifiedPlan::Diffusion(diffusion);
+        }
+
+        let diff_score = diffusion.rate.score;
+        let text_score = text.rate.score;
+        let delta = text_score - diff_score;
+        let tol = 1e-12 * text_score.abs().max(diff_score.abs()).max(1.0);
+        if delta.abs() > tol {
+            return if text_score > diff_score {
+                UnifiedPlan::Text(text)
+            } else {
+                UnifiedPlan::Diffusion(diffusion)
+            };
+        }
+
+        let text_min_order = text
+            .lanes
+            .iter()
+            .filter_map(|lane| self.request(lane.request).ok().map(|r| r.admission_order))
+            .min()
+            .unwrap_or(u64::MAX);
+        let diff_min_order = diffusion
+            .step
+            .lanes
+            .iter()
+            .filter_map(|lane| {
+                self.slots
+                    .get(lane.slot)
+                    .and_then(|slot| slot.diffusion.as_ref())
+                    .map(|req| req.admission_order)
+            })
+            .min()
+            .unwrap_or(u64::MAX);
+        if text_min_order <= diff_min_order {
+            UnifiedPlan::Text(text)
+        } else {
+            UnifiedPlan::Diffusion(diffusion)
+        }
     }
 
     fn speculative_tokens(&self, request: &LiveRequest, width: usize) -> usize {
@@ -3232,7 +3567,10 @@ impl RequestScheduler {
         let empty_queue = self.plan_requires_empty_queue(plan);
         if self.submissions.len() >= 2
             || (empty_queue && !self.submissions.is_empty())
-            || self.submissions.values().any(|step| step.requires_feedback)
+            || self
+                .submissions
+                .values()
+                .any(|sub| sub.blocks_following || sub.is_diffusion())
         {
             return Err("submission window or feedback barrier is full".into());
         }
@@ -3335,14 +3673,17 @@ impl RequestScheduler {
         self.submissions.insert(
             fence,
             Submission {
-                step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
+                payload: SubmissionPayload::Text(TextSubmission {
+                    step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
+                    expected_tokens,
+                    origin,
+                    timing: submitted_timing,
+                    cold_seed_prefill,
+                }),
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
+                blocks_following: feedback,
                 participants,
-                expected_tokens,
-                origin,
-                timing: submitted_timing,
-                cold_seed_prefill,
             },
         );
         Ok(())
@@ -3364,8 +3705,21 @@ impl RequestScheduler {
         timing: crate::execution::ExecutionTiming,
         survival: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GeneratedToken>> {
-        if self.submissions.get(&fence).is_some_and(|s| s.kind == GraphKind::Speculative && s.draft_tokens > 0
-            && self.gpu_prefix_allocation(s.batch_capacity, s.draft_tokens, s.token_capacity, s.packed_token_capacity)) {
+        if self
+            .submissions
+            .get(&fence)
+            .and_then(Submission::as_text)
+            .is_some_and(|s| {
+                s.kind == GraphKind::Speculative
+                    && s.draft_tokens > 0
+                    && self.gpu_prefix_allocation(
+                        s.batch_capacity,
+                        s.draft_tokens,
+                        s.token_capacity,
+                        s.packed_token_capacity,
+                    )
+            })
+        {
             return Err("speculative round completion requires its terminal confidence sidecar".into());
         }
         self.complete_inner(fence, records, timing, survival, None)
@@ -3389,8 +3743,13 @@ impl RequestScheduler {
         confidence: &[Vec<f32>],
         survival: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GeneratedToken>> {
-        let step = self.submissions.get(&fence)
-            .ok_or("speculative round completion has no submission")?.step.clone();
+        let step = self
+            .submissions
+            .get(&fence)
+            .and_then(Submission::as_text)
+            .ok_or("speculative round completion has no submission")?
+            .step
+            .clone();
         if step.kind != GraphKind::Speculative || step.packed_token_capacity == 0 || confidence.len() < step.batch_capacity
             || confidence.iter().any(|row| row.len() != self.capabilities.completion_token_capacity - 1)
             || step.lanes.iter().enumerate().any(|(row, _)| confidence[row][..step.draft_tokens]
@@ -3417,7 +3776,11 @@ impl RequestScheduler {
         if self.submissions.first_key_value().map(|(next, _)| *next) != Some(fence) {
             return Err("completion fence must match the oldest submitted step".into());
         }
-        let step = self.submissions.get(&fence).unwrap();
+        let step = self
+            .submissions
+            .get(&fence)
+            .and_then(Submission::as_text)
+            .ok_or("completion fence belongs to a diffusion submission")?;
         if records.iter().enumerate().any(|(slot, record)| {
             record.status != 0
                 && !step
@@ -3552,7 +3915,11 @@ impl RequestScheduler {
             }
         }
         self.refresh.validate_completion(step.origin, timing)?;
-        let submission = self.submissions.remove(&fence).unwrap();
+        let removed = self.submissions.remove(&fence).unwrap();
+        let participants = removed.participants;
+        let SubmissionPayload::Text(submission) = removed.payload else {
+            unreachable!("validated text submission");
+        };
         self.refresh.complete(submission.origin, timing);
         self.observe_execution(&submission.step, timing);
         if submission.cold_seed_prefill
@@ -3849,7 +4216,7 @@ impl RequestScheduler {
             });
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
-        self.observe_service(fence, &submission.participants, &useful_tokens, timing);
+        self.observe_service(fence, &participants, &useful_tokens, timing);
         self.refill_reservations()?;
         Ok(generated)
     }
@@ -3939,7 +4306,7 @@ impl RequestScheduler {
         Ok(())
     }
 
-    fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
+    pub(super) fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
         let update = self.cache.advance_completed(fence)?;
         self.apply_completion(update);
         self.completed = fence;
@@ -3959,7 +4326,29 @@ impl RequestScheduler {
             }
         }
         self.retired = waiting;
+        self.reclaim_retired_diffusion_slots(fence);
         Ok(())
+    }
+
+    fn reclaim_retired_diffusion_slots(&mut self, fence: Fence) {
+        let rgb_owner_slot = self
+            .diffusion
+            .as_ref()
+            .and_then(|diff| diff.rgb_buf_owner.map(|owner| owner.slot));
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(ret) = &slot.retiring_diffusion
+                && ret.through <= fence
+                && rgb_owner_slot != Some(index)
+            {
+                if let Some(image_slot) = slot
+                    .retiring_diffusion
+                    .take()
+                    .and_then(|retired| retired.image_slot)
+                {
+                    self.free_image_slots.insert(image_slot);
+                }
+            }
+        }
     }
 
     /// Toggles device-side grammar enforcement for an active request with no pending GPU work.
@@ -4058,6 +4447,22 @@ impl RequestScheduler {
             .collect();
         for handle in handles {
             self.cancel(handle)?;
+        }
+        if let Some(diff) = &mut self.diffusion {
+            diff.frame_owner = [None; 2];
+            diff.rgb_buf_owner = None;
+        }
+        for slot in &mut self.slots {
+            if let Some(image_slot) = slot.diffusion.take().and_then(|req| req.image_slot) {
+                self.free_image_slots.insert(image_slot);
+            }
+            if let Some(image_slot) = slot
+                .retiring_diffusion
+                .take()
+                .and_then(|ret| ret.image_slot)
+            {
+                self.free_image_slots.insert(image_slot);
+            }
         }
         self.submissions.clear();
         self.refresh.abort();

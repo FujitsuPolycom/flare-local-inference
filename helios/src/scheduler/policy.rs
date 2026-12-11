@@ -68,6 +68,38 @@ impl PolicyConfig {
     pub fn throughput() -> Self {
         Self { delivery_fairness: 0.0, decode_age_price: 0.0, ..Self::default() }
     }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.checkpoint_extra_work_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.checkpoint_extra_work_fraction)
+        {
+            return Err("checkpoint extra work fraction must be finite and within 0..=1".into());
+        }
+        if !self.adaptive_verification_alpha.is_finite()
+            || self.adaptive_verification_alpha <= 0.0
+        {
+            return Err("adaptive verification alpha must be finite and greater than zero".into());
+        }
+        if !self.output_token_value.is_finite()
+            || self.output_token_value <= 0.0
+            || !self.adaptation_ms.is_finite()
+            || self.adaptation_ms <= 0.0
+            || self.estimate_ttl_ns == 0
+            || [
+                self.token_fairness,
+                self.delivery_fairness,
+                self.decode_age_price,
+                self.terminal_value,
+                self.terminal_age_price,
+                self.coalescing_horizon_tokens,
+            ]
+            .into_iter()
+            .any(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err("invalid scheduler utility coefficients or estimation intervals".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -281,34 +313,10 @@ impl RequestScheduler {
     }
 
     pub fn configure_policy(&mut self, policy: PolicyConfig) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("scheduling policy must be configured before admission".into());
         }
-        if !policy.checkpoint_extra_work_fraction.is_finite()
-            || !(0.0..=1.0).contains(&policy.checkpoint_extra_work_fraction) {
-            return Err("checkpoint extra work fraction must be finite and within 0..=1".into());
-        }
-        if !policy.adaptive_verification_alpha.is_finite() || policy.adaptive_verification_alpha <= 0.0 {
-            return Err("adaptive verification alpha must be finite and greater than zero".into());
-        }
-        if !policy.output_token_value.is_finite()
-            || policy.output_token_value <= 0.0
-            || !policy.adaptation_ms.is_finite()
-            || policy.adaptation_ms <= 0.0
-            || policy.estimate_ttl_ns == 0
-            || [
-                policy.token_fairness,
-                policy.delivery_fairness,
-                policy.decode_age_price,
-                policy.terminal_value,
-                policy.terminal_age_price,
-                policy.coalescing_horizon_tokens,
-            ]
-            .into_iter()
-            .any(|v| !v.is_finite() || v < 0.0)
-        {
-            return Err("invalid scheduler utility coefficients or estimation intervals".into());
-        }
+        policy.validate()?;
         self.policy = policy;
         self.costs.advance_to(self.now_ns, policy.estimate_ttl_ns);
         Ok(())
@@ -320,6 +328,9 @@ impl RequestScheduler {
         }
         self.now_ns = now_ns;
         self.costs.advance_to(now_ns, self.policy.estimate_ttl_ns);
+        if let Some(diff) = &mut self.diffusion {
+            diff.costs.advance_to(now_ns, diff.policy.estimate_ttl_ns);
+        }
         Ok(())
     }
 
@@ -629,7 +640,7 @@ impl RequestScheduler {
 
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
         self.submissions.len() < 2
-            && !self.submissions.values().any(|s| s.requires_feedback)
+            && !self.submissions.values().any(|s| s.blocks_following)
             && (self.submissions.is_empty() || duration_ns > 0)
             && self.window_remaining().is_some()
     }
@@ -818,8 +829,12 @@ impl RequestScheduler {
         let count = self
             .slots
             .iter()
-            .filter_map(|s| s.request.as_ref())
-            .filter(|r| self.request_kind(r).is_some())
+            .filter(|s| {
+                s.request
+                    .as_ref()
+                    .is_some_and(|r| self.request_kind(r).is_some())
+                    || s.diffusion.is_some()
+            })
             .count()
             .max(1);
         let mut token_log = [f64::NEG_INFINITY; REQUEST_LANES];
@@ -881,11 +896,22 @@ impl RequestScheduler {
                     .log_price(self.policy.delivery_fairness);
                 values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                 values[slot].age_price = self.policy.decode_age_price;
-                let last_delivery = self.submissions.values().filter(|submission|
-                    matches!(submission.kind, GraphKind::Decode | GraphKind::Speculative)
-                    && submission.lanes.iter().any(|lane| lane.request == r.handle))
-                    .map(|submission| submission.expected_finish_ns).max()
-                    .unwrap_or_else(|| r.accounting.last_output_ns.unwrap_or(r.accounting.last_progress_ns));
+                let last_delivery = self
+                    .submissions
+                    .values()
+                    .filter(|submission| {
+                        submission.as_text().is_some_and(|sub| {
+                            matches!(sub.kind, GraphKind::Decode | GraphKind::Speculative)
+                                && sub.lanes.iter().any(|lane| lane.request == r.handle)
+                        })
+                    })
+                    .map(|submission| submission.expected_finish_ns)
+                    .max()
+                    .unwrap_or_else(|| {
+                        r.accounting
+                            .last_output_ns
+                            .unwrap_or(r.accounting.last_progress_ns)
+                    });
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns)
                     .saturating_sub(last_delivery) as f64 / 1e6;
             } else if r.consumed_tokens < r.prompt_tokens as u64
@@ -897,8 +923,10 @@ impl RequestScheduler {
                     .submissions
                     .values()
                     .filter(|submission| {
-                        submission.lanes.iter().enumerate().any(|(row, lane)| {
-                            lane.request == r.handle && submission.lane_kind(row).is_prefill()
+                        submission.as_text().is_some_and(|sub| {
+                            sub.lanes.iter().enumerate().any(|(row, lane)| {
+                                lane.request == r.handle && sub.lane_kind(row).is_prefill()
+                            })
                         })
                     })
                     .map(|submission| submission.expected_finish_ns)
@@ -2706,18 +2734,37 @@ impl RequestScheduler {
 
     pub(super) fn select_plan(&self) -> Option<ScheduledPlan> {
         let _checkpoint_selections = self.checkpoint_planning_scope();
-        if self.submissions.len() >= 2 || self.submissions.values().any(|s| s.requires_feedback) {
+        if self.submissions.len() >= 2
+            || self.submissions.values().any(|s| s.blocks_following)
+        {
             return None;
         }
         let window = self.window_remaining()?;
         let (values, age_price, log_scale) = self.lane_values(window);
+        self.select_plan_with_values(&values, age_price, log_scale, false)
+    }
+
+    pub(super) fn select_plan_with_values(
+        &self,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        log_scale: f64,
+        defer_empty_queue_check: bool,
+    ) -> Option<ScheduledPlan> {
         let mut candidates = self.candidates.borrow_mut();
-        self.candidates(&mut candidates, &values, age_price);
+        self.candidates(&mut candidates, values, age_price);
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
         if self.is_unmeasured_candidate(ordinary) {
-            return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
+            return self.available_plan_inner(
+                ordinary,
+                values,
+                age_price,
+                log_scale,
+                PlanOrigin::Discovery,
+                defer_empty_queue_check,
+            );
         }
         if self.refresh_ready() {
             let mut targets: Vec<_> = self.costs.stale_keys().filter(|key| *key != ordinary.cost_key())
@@ -2788,15 +2835,36 @@ impl RequestScheduler {
                 }
             }
             if let Some((_, target, candidate)) = best {
-                return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::RefreshStart(target));
+                return self.available_plan_inner(
+                    candidate,
+                    values,
+                    age_price,
+                    log_scale,
+                    PlanOrigin::RefreshStart(target),
+                    defer_empty_queue_check,
+                );
             }
         }
         if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
-            if let Some(candidate) = self.acceptance_probe(ordinary, &values, age_price) {
-                return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::AcceptanceStart(ordinary.duration_ns));
+            if let Some(candidate) = self.acceptance_probe(ordinary, values, age_price) {
+                return self.available_plan_inner(
+                    candidate,
+                    values,
+                    age_price,
+                    log_scale,
+                    PlanOrigin::AcceptanceStart(ordinary.duration_ns),
+                    defer_empty_queue_check,
+                );
             }
         }
-        self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Ordinary)
+        self.available_plan_inner(
+            ordinary,
+            values,
+            age_price,
+            log_scale,
+            PlanOrigin::Ordinary,
+            defer_empty_queue_check,
+        )
     }
 
     fn compare_candidates(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
@@ -2823,13 +2891,26 @@ impl RequestScheduler {
             .then(b.mask.cmp(&a.mask))
     }
 
+    #[cfg(test)]
     pub(super) fn available_plan(
+        &self,
+        candidate: Candidate,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        log_scale: f64,
+        origin: PlanOrigin,
+    ) -> Option<ScheduledPlan> {
+        self.available_plan_inner(candidate, values, age_price, log_scale, origin, false)
+    }
+
+    fn available_plan_inner(
         &self,
         mut candidate: Candidate,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
         log_scale: f64,
         mut origin: PlanOrigin,
+        defer_empty_queue_check: bool,
     ) -> Option<ScheduledPlan> {
         if ((candidate.kind.is_prefill() && candidate.batch == 1)
             || candidate.prefill_slot.is_some())
@@ -2929,7 +3010,10 @@ impl RequestScheduler {
         // A winning operation that requires an empty queue drains the queue instead
         // of yielding to lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
-            || (self.plan_requires_empty_queue(&plan) && !self.submissions.is_empty()) {
+            || (!defer_empty_queue_check
+                && self.plan_requires_empty_queue(&plan)
+                && !self.submissions.is_empty())
+        {
             return None;
         }
         Some(plan)
@@ -3134,6 +3218,7 @@ impl RequestScheduler {
             owner: self.plan_owner.clone(),
             epochs,
             estimated_duration_ns: candidate.duration_ns,
+            rate: candidate.rate,
             selection_value_rate: candidate.rate.score,
             selection_log_scale: log_scale,
             step: ScheduledStep { draft_tokens: candidate.draft_tokens, packed_token_capacity: candidate.packed_token_capacity,

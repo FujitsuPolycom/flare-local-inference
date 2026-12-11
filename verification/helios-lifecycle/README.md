@@ -435,6 +435,10 @@ submission, CUDA Copy Engine ordering, `cuStreamWriteValue64` completion
 signaling, and pinned host memory registration require their separate CUDA
 integration tests.
 
+### DiffusionLifecycle
+
+`DiffusionLifecycle.tla` / `DiffusionLifecycle.cfg` models bounded iterative diffusion scheduling across two request slots (`Slots = {0, 1}`), a two-frame execution queue (`MaxSubmissions = 6`, `MaxGeneration = 2`, `MaxSteps = 2`), frame-parity ownership (`frameOwner`), and exclusive rank-0 RGB output-buffer ownership (`rgbBufOwner`, `rgbBufFence`, `rgbBufGen`). `CommitEncode` and `CommitDecode` require an empty queue and set `barrier = 1`; `CommitDenoise` sets `barrier = 1` on the final denoise step (`scheduledSteps + 1 = totalSteps`) and may chain a trailing barrier in queue slot 2 only behind a non-barrier `CommitDenoise`. Output-binding D2H readback completes synchronously inside `GraphExecutor::poll()` before `Complete` runs, so `rgbBufOwner` is reserved on `CommitDecode` and released on `Complete`. `scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model` checks bounded BFS conformance over a 37-integer projection covering submission/completion fences, slot phases, generations, `last_use` fences, stages, step counters, frame-parity owners, RGB buffer ownership, and both queued frames, plus rejection checks for out-of-order completions, stale generations, duplicate completions, and full-window/barrier commits.
+
 ## Assumptions and limits
 
 - Scheduler methods are serialized by one worker; the executor must supply ordered aggregate completion fences and truthful drain confirmation. These checks verify how host bookkeeping consumes those signals, not CUDA stream/kernel ordering, inactive-row GPU writes, physical memory aliasing, or live multi-GPU collectives.

@@ -486,9 +486,18 @@ impl RequestScheduler {
     }
 
     pub(super) fn pending_token_ceiling(&self, handle: RequestHandle) -> usize {
-        self.submissions.values().map(|submission| submission.lanes.iter()
-            .filter(|lane| lane.request == handle)
-            .map(|lane| submission.lane_advance_ceiling(lane)).sum::<usize>()).sum()
+        self.submissions
+            .values()
+            .filter_map(|submission| submission.as_text())
+            .map(|submission| {
+                submission
+                    .lanes
+                    .iter()
+                    .filter(|lane| lane.request == handle)
+                    .map(|lane| submission.lane_advance_ceiling(lane))
+                    .sum::<usize>()
+            })
+            .sum()
     }
 
     pub(super) fn speculative_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
