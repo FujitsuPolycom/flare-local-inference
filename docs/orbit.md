@@ -210,11 +210,17 @@ Receiving cores never evicts published entries under `models/`; unleased abandon
 unpinned files in `~/.cache/flare/bin/`. Flat rank directories directly under `<core-cache>/`
 are not auto-migrated.
 
-`flare orbit push CORE --to NODE,... [--roce-ring | --roce-chain]` stages cores without
-launching ranks or sending executables: with exact rank count `N` for an `N`-rank multi-host
-core, node 0 gets the complete core and peers get rank slices in listed order; any other node
-count (and any single-host core) stages the complete core on every node, skipping nodes that
-already hold the source outside cache.
+`flare orbit push CORE --to NODE,... [--rank RANK | --roce-ring | --roce-chain]` stages
+cores without launching ranks or sending executables: without `--rank`, exact rank count `N`
+for an `N`-rank multi-host core stages the complete core on node 0 and peer rank slices in
+listed order, while any other node count (and any single-host core) stages the complete core
+on every node. Passing `--rank RANK` overrides the target-count rule for any target list
+(`--rank 0` stages the complete core; `--rank R` with `R > 0` stages only rank `R`'s payload
+slice; `--rank` cannot be combined with `--roce-ring` or `--roce-chain`). Nodes already
+holding the source outside cache are skipped. Before publication, Orbit and peer rank staging
+deduplicate verified companion payloads into `blobs/`. `HAVE`'s optional `envelope_digest`,
+`tensor_parallel`, and `deployment_id` fields enable canonical reuse within protocol 7 while
+remaining backward-compatible with older agents.
 
 ## Transport, grants, and security
 
@@ -226,7 +232,10 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, and `roce_hairpin` flags within version 7. `roce_hairpin`
+`executable`, `download_progress`, `roce_hairpin`, and `sparse_transfer` flags within version 7.
+`sparse_transfer` advertises support for sparse byte ranges on digest-named primaries and shared
+companions (older protocol-7 agents omitting it fall back to whole-file transfer during multi-host
+staging and return an upgrade error on explicit `--rank` pushes that require sparse digest files). `roce_hairpin`
 advertises that an agent reads `Grant.roce_hairpin`, passing `--roce-hairpin` for
 hardware-hairpin ring/chain grants (so pre-hairpin `--executable` binaries fail fast rather
 than silently running CPU relay) and `--roce-proxy` when `roce_hairpin == false`; both

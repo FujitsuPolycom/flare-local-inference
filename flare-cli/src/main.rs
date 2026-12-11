@@ -613,6 +613,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Push(push) => controller.push(
             &push.core,
             &push.to,
+            push.rank,
             &mut push.run_args(),
             push.transfer_streams,
         ),

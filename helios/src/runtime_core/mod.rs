@@ -70,9 +70,9 @@ pub fn embedded_publishers() -> Result<Vec<Publisher>> {
 #[cfg(any(test, feature = "test-tools"))]
 pub mod test_support;
 pub use protection::{
-    AuthorizedCore, CoreClaim, CoreLicense, PayloadAuthorizedCore, PayloadSource,
-    PayloadVerifiedCore, Publisher, VerifiedCore, VerifiedLegacyMetadata, verify_core_metadata,
-    verify_legacy_metadata,
+    AuthorizedCore, CoreClaim, CoreLicense, LegacyEnvelopeAuthError, PayloadAuthorizedCore,
+    PayloadSource, PayloadVerifiedCore, Publisher, VerifiedCore, VerifiedLegacyMetadata,
+    authenticate_legacy_envelope, verify_core_metadata, verify_legacy_metadata,
 };
 use std::path::Path;
 mod selection;

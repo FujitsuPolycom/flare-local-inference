@@ -638,6 +638,10 @@ pub struct OrbitPush {
     )]
     pub to: Vec<String>,
 
+    /// Stage only this rank's payload slice on each target node (rank 0 stages the complete core).
+    #[arg(long, value_name = "RANK", conflicts_with_all = ["roce_ring", "roce_chain"])]
+    pub rank: Option<usize>,
+
     /// Stream core data through fabric interfaces in the target nodes' ring order.
     #[arg(long, group = "roce_topology")]
     pub roce_ring: bool,
@@ -2082,6 +2086,53 @@ mod tests {
         assert!(
             Cli::try_parse_from([&arguments[..], &["--roce-chain", "--roce-ring"]].concat())
                 .is_err()
+        );
+        let parsed_rank = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "push",
+            "model.safetensors",
+            "--to",
+            "one",
+            "--rank",
+            "1",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Push(push),
+            ..
+        }) = parsed_rank.command
+        else {
+            panic!("expected prestaging command");
+        };
+        assert_eq!(push.rank, Some(1));
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "push",
+                "model.safetensors",
+                "--to",
+                "one",
+                "--rank",
+                "1",
+                "--roce-ring",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "push",
+                "model.safetensors",
+                "--to",
+                "one",
+                "--rank",
+                "1",
+                "--roce-chain",
+            ])
+            .is_err()
         );
     }
 

@@ -283,6 +283,25 @@ pub fn have(cache: &Path, kind: &str, name: &str, size: u64) -> Result<Option<Pa
         .then_some(path))
 }
 
+/// True when `name` is a content-addressed (digest-named) core payload whose partial transfers
+/// require a protocol-7 agent advertising `Hello.sparse_transfer`.
+pub(crate) fn is_content_addressed_name(name: &str) -> bool {
+    blob_name(name).is_some()
+}
+
+/// True when the ranges cover every byte in `0..size`, including adjacent full-coverage ranges.
+pub(crate) fn is_whole_file(size: u64, ranges: &[(u64, u64)]) -> bool {
+    let mut end = 0;
+    for &(offset, count) in ranges {
+        if offset != end {
+            return false;
+        }
+        let Some(next) = offset.checked_add(count) else { return false };
+        end = next;
+    }
+    end == size
+}
+
 fn blob_name(name: &str) -> Option<&str> {
     let file = name.rsplit('/').next()?;
     let hash = file.strip_suffix(".safetensors")?;
@@ -338,8 +357,25 @@ pub fn store(
     ranges: &[(u64, u64)],
     source: &mut dyn Read,
 ) -> Result<PathBuf, Failure> {
-    store_entry(cache, kind, name, size, ranges, |partial| {
-        store_partial(partial, kind, name, size, ranges, source)
+    store_entry(cache, kind, name, size, ranges, false, |partial| {
+        store_partial(partial, kind, name, size, ranges, false, source)
+    })
+}
+
+/// Store `ranges` of a core file. When `allow_sparse` is `true` (packed primary or sliced
+/// multi-tensor external container) and `ranges` is partial, skip whole-file content-blob digest
+/// enforcement and do not link the sparse file into `blobs/`; whole transfers and non-sparse
+/// companion blobs still enforce whole-transfer and SHA-256 digest validation.
+pub fn store_core(
+    cache: &Path,
+    name: &str,
+    size: u64,
+    ranges: &[(u64, u64)],
+    allow_sparse: bool,
+    source: &mut dyn Read,
+) -> Result<PathBuf, Failure> {
+    store_entry(cache, "core", name, size, ranges, allow_sparse, |partial| {
+        store_partial(partial, "core", name, size, ranges, allow_sparse, source)
     })
 }
 
@@ -369,13 +405,16 @@ fn split_ranges(ranges: &[(u64, u64)], streams: usize) -> Vec<Vec<(u64, u64)>> {
     parts
 }
 
-/// Fetch disjoint ranges on independent connections, then publish the complete cache entry.
+/// Fetch disjoint ranges on independent connections, then publish the cache entry.
 /// Each worker holds at most 1 MiB of file data; all workers drain before cleanup or publication.
-pub fn store_parallel<R: Read>(
+/// Parallel variant of [`store_core`] that distinguishes sparse containers (`allow_sparse = true`)
+/// from whole content-addressed companion blobs.
+pub fn store_core_parallel<R: Read>(
     cache: &Path,
     name: &str,
     size: u64,
     ranges: &[(u64, u64)],
+    allow_sparse: bool,
     streams: usize,
     source: impl Fn(usize, &[(u64, u64)]) -> Result<R, Failure> + Sync,
 ) -> Result<PathBuf, Failure> {
@@ -385,7 +424,10 @@ pub fn store_parallel<R: Read>(
     if !(1..=64).contains(&streams) {
         return Err("transfer streams must be in 1..=64".into());
     }
-    store_entry(cache, "core", name, size, ranges, |partial| {
+    let content_blob = (!allow_sparse || is_whole_file(size, ranges))
+        .then(|| blob_name(name))
+        .flatten();
+    store_entry(cache, "core", name, size, ranges, allow_sparse, |partial| {
         let output = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -441,7 +483,7 @@ pub fn store_parallel<R: Read>(
             result
         })?;
         output.sync_all()?;
-        if let Some(blob) = blob_name(name) {
+        if let Some(blob) = content_blob {
             // Parallel writes cannot update one ordered digest. Hash the assembled file before
             // it can enter the shared immutable blob store, including on a cache collision.
             let mut digest = Sha256::new();
@@ -463,13 +505,18 @@ fn store_entry(
     name: &str,
     size: u64,
     ranges: &[(u64, u64)],
+    allow_sparse: bool,
     write: impl FnOnce(&Path) -> Result<(), Failure>,
 ) -> Result<PathBuf, Failure> {
     let kind = if kind == "package" { "core" } else { kind };
     let path = entry(cache, kind_directory(kind)?, name)?;
     validate_ranges(size, ranges)?;
-    if kind == "core" && blob_name(name).is_some() && ranges != [(0, size)] {
-        return Err("content-addressed payloads must be transferred whole".into());
+    let mut content_blob = (kind == "core").then(|| blob_name(name)).flatten();
+    if content_blob.is_some() && !is_whole_file(size, ranges) {
+        if !allow_sparse {
+            return Err("content-addressed payloads must be transferred whole".into());
+        }
+        content_blob = None;
     }
     if kind == "binary" && ranges != [(0, size)] {
         return Err("only cores arrive as byte ranges".into());
@@ -484,7 +531,7 @@ fn store_entry(
         let _ = fs::remove_file(&partial);
         return result.map(|_| path);
     }
-    if let Some(blob) = (kind == "core").then(|| blob_name(name)).flatten() {
+    if let Some(blob) = content_blob {
         let directory = cache.join("blobs");
         fs::create_dir_all(&directory)?;
         let stored = directory.join(blob);
@@ -523,8 +570,13 @@ fn store_partial(
     name: &str,
     size: u64,
     ranges: &[(u64, u64)],
+    allow_sparse: bool,
     source: &mut dyn Read,
 ) -> Result<(), Failure> {
+    let content_blob = (matches!(kind, "core" | "package")
+        && (!allow_sparse || is_whole_file(size, ranges)))
+    .then(|| blob_name(name))
+    .flatten();
     let mut output = File::create(partial)?;
     output.set_len(size)?;
     let mut digest = Sha256::new();
@@ -538,7 +590,7 @@ fn store_partial(
             if count == 0 {
                 return Err(format!("{name}: transfer ended {remaining} bytes early").into());
             }
-            if kind == "binary" || blob_name(name).is_some() {
+            if kind == "binary" || content_blob.is_some() {
                 digest.update(&block[..count]);
             }
             output.write_all(&block[..count])?;
@@ -552,7 +604,7 @@ fn store_partial(
             return Err(format!("{name}: received bytes hash to {found}").into());
         }
         fs::set_permissions(partial, fs::Permissions::from_mode(0o700))?;
-    } else if let Some(blob) = blob_name(name) {
+    } else if let Some(blob) = content_blob {
         let found = format!("{}.safetensors", hex(&digest.finalize()));
         if found != blob {
             return Err(format!("{name}: payload digest mismatch").into());
@@ -744,11 +796,12 @@ mod tests {
         let ranges = [(7, 101), (3_000_000, 5_999_999)];
         for streams in [1, 4, 8, 16, 32, 64] {
             let ready = Barrier::new(streams);
-            let path = store_parallel(
+            let path = store_core_parallel(
                 temp.path(),
                 &format!("rank{streams}/m.safetensors"),
                 bytes.len() as u64,
                 &ranges,
+                false,
                 streams,
                 |_, part| {
                     ready.wait(); // Every requested stream must be live concurrently.
@@ -777,11 +830,12 @@ mod tests {
         // at huge-page granularity, making that path an invalid st_blocks probe.
         let sparse_size = 1u64 << 30;
         let sparse_ranges = [(0u64, 4096u64), (sparse_size - 4096, 4096)];
-        let sparse_path = store_parallel(
+        let sparse_path = store_core_parallel(
             temp.path(),
             "sparse/m.safetensors",
             sparse_size,
             &sparse_ranges,
+            false,
             1,
             |_, part| {
                 Ok(std::io::Cursor::new(vec![
@@ -815,11 +869,12 @@ mod tests {
         assert!(split_ranges(&[], 8).is_empty());
         for streams in [0, 65] {
             assert!(
-                store_parallel(
+                store_core_parallel(
                     temp.path(),
                     "bad/m.safetensors",
                     1,
                     &[(0, 1)],
+                    false,
                     streams,
                     |_, _| Ok(std::io::empty())
                 )
@@ -855,11 +910,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let active = AtomicUsize::new(0);
         let ready = Barrier::new(8);
-        let error = store_parallel(
+        let error = store_core_parallel(
             temp.path(),
             "rank/m.safetensors",
             8 << 20,
             &[(0, 8 << 20)],
+            false,
             8,
             |index, _| {
                 active.fetch_add(1, Ordering::SeqCst);
@@ -890,8 +946,14 @@ mod tests {
         let name = format!("rank/{blob}");
         let size = bytes.len() as u64;
         for corrupt in [true, false] {
-            let result =
-                store_parallel(temp.path(), &name, size, &[(0, size)], 8, |index, part| {
+            let result = store_core_parallel(
+                temp.path(),
+                &name,
+                size,
+                &[(0, size)],
+                false,
+                8,
+                |index, part| {
                     let mut data = part
                         .iter()
                         .flat_map(|&(offset, count)| {
@@ -904,7 +966,8 @@ mod tests {
                         data[0] ^= 1;
                     }
                     Ok(std::io::Cursor::new(data))
-                });
+                },
+            );
             if corrupt {
                 assert!(
                     result
@@ -921,11 +984,114 @@ mod tests {
             }
         }
         assert!(
-            store_parallel(temp.path(), &name, size, &[(0, 2)], 8, |_, _| Ok(
+            store_core_parallel(temp.path(), &name, size, &[(0, 2)], false, 8, |_, _| Ok(
                 std::io::empty()
             ))
             .is_err()
         );
+        // Legacy "package" alias through `store()` must also enforce blob digest validation.
+        let pkg_temp = tempfile::tempdir().unwrap();
+        let mut corrupt = bytes.to_vec();
+        corrupt[0] ^= 1;
+        let pkg_err = store(
+            pkg_temp.path(),
+            "package",
+            &name,
+            size,
+            &[(0, size)],
+            &mut std::io::Cursor::new(corrupt),
+        )
+        .unwrap_err();
+        assert!(
+            pkg_err.to_string().contains("payload digest mismatch"),
+            "expected digest mismatch for corrupt package blob, got: {pkg_err}"
+        );
+        assert!(!pkg_temp.path().join("blobs").join(&blob).exists());
+    }
+
+    #[test]
+    fn digest_named_ranges_distinguish_full_coverage_from_sparse_transfer() {
+        use std::os::unix::fs::MetadataExt;
+
+        let bytes = b"0123456789abcdef";
+        let size = bytes.len() as u64;
+        let blob = format!("{}.safetensors", super::hex(&Sha256::digest(bytes)));
+        let name = format!("rank/{blob}");
+        let full = [(0, size / 2), (size / 2, size - size / 2)];
+
+        // Adjacent ranges covering 0..size are whole transfers on both storage paths, even when
+        // the caller also permits sparse containers.
+        for parallel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = if parallel {
+                store_core_parallel(temp.path(), &name, size, &full, true, 2, |_, part| {
+                    let data = part
+                        .iter()
+                        .flat_map(|&(offset, count)| {
+                            bytes[offset as usize..(offset + count) as usize]
+                                .iter()
+                                .copied()
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(std::io::Cursor::new(data))
+                })
+                .unwrap()
+            } else {
+                store_core(temp.path(), &name, size, &full, true, &mut &bytes[..]).unwrap()
+            };
+            let stored_blob = temp.path().join("blobs").join(&blob);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(stored_blob.is_file());
+            assert_eq!(
+                fs::metadata(&path).unwrap().ino(),
+                fs::metadata(stored_blob).unwrap().ino()
+            );
+        }
+
+        // Full coverage still authenticates the assembled bytes rather than bypassing the digest.
+        let corrupt_temp = tempfile::tempdir().unwrap();
+        let mut corrupt = bytes.to_vec();
+        corrupt[0] ^= 1;
+        let err = store_core(
+            corrupt_temp.path(),
+            &name,
+            size,
+            &full,
+            true,
+            &mut &corrupt[..],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("payload digest mismatch"));
+        assert!(!corrupt_temp.path().join("blobs").join(&blob).exists());
+
+        // A genuine hole remains sparse only when explicitly supported; otherwise it is rejected
+        // before a content-addressed partial file can be published.
+        let sparse_temp = tempfile::tempdir().unwrap();
+        let sparse_path = store_core(
+            sparse_temp.path(),
+            &name,
+            size,
+            &[(0, 4)],
+            true,
+            &mut &bytes[..4],
+        )
+        .unwrap();
+        assert_eq!(&fs::read(&sparse_path).unwrap()[..4], &bytes[..4]);
+        assert!(fs::read(&sparse_path).unwrap()[4..].iter().all(|&b| b == 0));
+        assert!(!sparse_temp.path().join("blobs").join(&blob).exists());
+
+        let unsupported_temp = tempfile::tempdir().unwrap();
+        let err = store_core(
+            unsupported_temp.path(),
+            &name,
+            size,
+            &[(0, 4)],
+            false,
+            &mut &bytes[..4],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be transferred whole"));
+        assert!(!unsupported_temp.path().join("cores").join(&name).exists());
     }
 
     #[test]
