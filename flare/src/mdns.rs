@@ -6,7 +6,10 @@
 //! record follows the DNS-SD profile of the Internet-Draft `draft-su-ai-gateway-discovery-00`;
 //! `docs/api.md` specifies it.
 
-use flare_helios::server::Server;
+use flare_helios::{
+    model::{CoreCapabilities, Modality},
+    server::Server,
+};
 use mdns_sd::{
     DaemonStatus, IfKind, IfPredicate, Membership, RunningState, ServiceDaemon, ServiceInfo,
     UnregisterStatus,
@@ -20,9 +23,16 @@ use std::{
 pub const SERVICE_TYPE: &str = "_ai-gateway._tcp.local.";
 /// Value of the TXT key `txtvers`, which versions the TXT key set.
 const TXT_VERSION: &str = "1";
-/// The profile's tokens for the routes every Flare server registers under `/v1`: chat
-/// completions, Responses over HTTP, Messages, text completions, and Messages token counting.
-const PROTOCOLS: &str = "chat-completions,responses,messages,completions,count-tokens";
+/// The profile's tokens for text-generation routes under `/v1`.
+const TEXT_PROTOCOLS: [&str; 5] = [
+    "chat-completions",
+    "responses",
+    "messages",
+    "completions",
+    "count-tokens",
+];
+/// The profile's token for the image-generation route under `/v1`.
+const IMAGE_PROTOCOL: &str = "images-generations";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -42,6 +52,21 @@ pub struct Endpoint {
     pub run: u64,
     /// Whether the authenticated routes require the serving key.
     pub authenticated: bool,
+    /// Comma-separated protocol tokens derived from the loaded core's output modalities.
+    pub protocols: String,
+}
+
+/// Derives the comma-separated mDNS `protocols` value from the core's structural capabilities,
+/// returning `None` if no supported HTTP serving modality is advertised.
+pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<String> {
+    let mut tokens = Vec::new();
+    if capabilities.produces(Modality::Text) {
+        tokens.extend(TEXT_PROTOCOLS);
+    }
+    if capabilities.produces(Modality::Image) {
+        tokens.push(IMAGE_PROTOCOL);
+    }
+    (!tokens.is_empty()).then(|| tokens.join(","))
 }
 
 /// The addresses an advertisement publishes for a listener's bind address.
@@ -99,7 +124,7 @@ pub fn txt(endpoint: &Endpoint) -> [(&'static str, String); 7] {
             "auth",
             if endpoint.authenticated { "1" } else { "0" }.into(),
         ),
-        ("protocols", PROTOCOLS.into()),
+        ("protocols", endpoint.protocols.clone()),
         ("product", "flare".into()),
         ("id", format!("{:016x}", endpoint.run)),
     ]
@@ -115,10 +140,14 @@ impl Advertisement {
     /// Advertises the endpoint `server` serves. Returns `None` when its listener is bound to a
     /// loopback address. An error leaves no mDNS thread behind and does not affect `server`.
     pub fn start(server: &Server) -> Result<Option<Self>, String> {
+        let Some(protocols) = protocols_for_capabilities(server.capabilities()) else {
+            return Ok(None);
+        };
         Self::register(&Endpoint {
             address: server.address(),
             run: server.snapshot().session_id,
             authenticated: server.requires_api_key(),
+            protocols,
         })
     }
 
@@ -301,6 +330,7 @@ mod tests {
             address,
             run: 0x00ab_cdef_0123_4567,
             authenticated: true,
+            protocols: TEXT_PROTOCOLS.join(","),
         }
     }
 
@@ -409,6 +439,30 @@ mod tests {
             .map(|(key, value)| 1 + key.len() + 1 + value.len())
             .sum();
         assert!(payload <= 400, "{payload}");
+
+        let caps = |outputs: Vec<Modality>| CoreCapabilities {
+            input_modalities: vec![Modality::Text],
+            output_modalities: outputs,
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: vec![],
+            iteration_bounds: None,
+        };
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Text])).as_deref(),
+            Some("chat-completions,responses,messages,completions,count-tokens")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Image])).as_deref(),
+            Some("images-generations")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])).as_deref(),
+            Some("chat-completions,responses,messages,completions,count-tokens,images-generations")
+        );
+        assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Video])), None);
     }
 
     #[test]

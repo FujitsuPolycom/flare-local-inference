@@ -154,11 +154,11 @@ impl Fixture {
         }
     }
 
-    fn worker(&self, receiver: mpsc::Receiver<Vec<Incoming>>) -> Worker<'_> {
+    fn worker(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         self.worker_for(receiver)
     }
 
-    fn worker_for(&self, receiver: mpsc::Receiver<Vec<Incoming>>) -> Worker<'_> {
+    fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         let manifest = crate::model::testing::manifest(&self.config);
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
@@ -332,7 +332,7 @@ fn image_admission_queues_excess_images_and_admits_text() {
     let (first, first_generation) = image();
     let (waiting, waiting_generation) = image();
     let (text, text_generation) = fixture.incoming(vec![2, 3], 1);
-    sender.send(vec![first, waiting, text]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, waiting, text])).unwrap();
     assert!(matches!(
         worker.admit().unwrap(),
         ControlFlow::Continue(true)
@@ -538,7 +538,7 @@ fn reasoning_budget_cuts_or_plainly_continues_with_exact_history_and_usage() {
             let (sender, receiver) = mpsc::channel();
             let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
             incoming.prompt.reasoning_cut = Some(budget_cut(4, after));
-            sender.send(vec![incoming]).unwrap();
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
             let mut worker = fixture.worker(receiver);
             let _ = worker.admit().unwrap();
             let mut first = [1; 3];
@@ -598,7 +598,7 @@ fn reasoning_budget_cuts_when_ignored_eos_is_the_last_pass_token() {
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
     incoming.prompt.ignore_eos = true;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let mut sequence = 0;
@@ -624,7 +624,7 @@ fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0; 13], 4);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 2));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.scheduler.enable_speculation(&[1, 4]).unwrap();
     worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
@@ -742,7 +742,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         let cut = make_cut(5);
         let output_cfg = cut.output.clone();
         incoming.prompt.reasoning_cut = Some(cut);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -790,7 +790,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         let (sender, receiver) = mpsc::channel();
         let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
         incoming.prompt.reasoning_cut = Some(make_cut(5));
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -840,7 +840,7 @@ fn reasoning_budget_park_trims_incomplete_utf8_tail_without_affecting_plain_cont
         let budget = first_pass.len() as u32;
         let (mut incoming, mut generation) = fixture.incoming(vec![0], budget);
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -861,7 +861,7 @@ fn reasoning_budget_park_trims_incomplete_utf8_tail_without_affecting_plain_cont
         let (sender, receiver) = mpsc::channel();
         let (mut incoming, _generation) = fixture.incoming(vec![0], 3);
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -943,7 +943,7 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
         let (incoming, mut generation, mut decoder, prompt_tokens) =
             prepared_budget_request(&fixture, Protocol::Chat, body);
         let (sender, receiver) = mpsc::channel();
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1028,7 +1028,7 @@ fn reasoning_budget_streams_reasoning_then_content_on_chat_and_messages() {
         );
         let mut frames = encoder.start();
         let (sender, receiver) = mpsc::channel();
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1110,7 +1110,7 @@ fn reasoning_budget_does_not_readmit_eos_or_user_stops() {
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 4));
         incoming.prompt.stop_strings = strings;
         incoming.prompt.stop_sequences = sequences;
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         budget_pass(&mut worker, &mut 0, &samples);
@@ -1131,7 +1131,7 @@ fn forced_reasoning_close_obeys_text_stops_and_park_cancellation() {
         let (mut incoming, mut generation) = fixture.incoming(vec![0], 2);
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 4));
         incoming.prompt.stop_strings = vec![if mode == 0 { "bx" } else { "xc" }.into()];
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1191,7 +1191,7 @@ fn reasoning_budget_only_injects_a_close_allowed_by_the_grammar() {
                 })
                 .unwrap(),
         );
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1241,7 +1241,7 @@ fn reasoning_budget_omits_only_the_forced_tokens_logprob() {
         if text_stops {
             incoming.prompt.stop_strings = vec!["dx".into()];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1261,8 +1261,8 @@ fn all_lanes_validate_before_scheduler_or_observation_mutation() {
     let (sender, receiver) = mpsc::channel();
     let (first, mut first_generation) = fixture.incoming(vec![0], 8);
     let (second, mut second_generation) = fixture.incoming(vec![1], 8);
-    sender.send(vec![first]).unwrap();
-    sender.send(vec![second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
+    sender.send(WorkerMessage::Text(vec![second])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let step = planned(&mut worker, GraphKind::Init, 1);
@@ -1296,7 +1296,7 @@ fn worker_observes_prefill_decode_and_prerequisite_timings() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     for (kind, fence, token) in [
@@ -1349,7 +1349,7 @@ fn worker_discovers_indeterminate_costs_and_records_actual_progress() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker
         .scheduler
@@ -1400,7 +1400,7 @@ fn output_clock_advances_only_after_stop_buffering_releases_tokens() {
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 8);
     let arrival = incoming.arrival_ns;
     incoming.prompt.stop_sequences = vec![vec![1, 2]];
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let h = worker.active[0].as_ref().unwrap().request;
@@ -1507,7 +1507,7 @@ fn packing_sees_reserved_pages_and_pack_failure_retains_submission_until_drain()
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 65], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Init, 1, None);
@@ -1563,7 +1563,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0; prompt_len], 2);
     incoming.prompt.message_boundaries = vec![boundary];
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
@@ -1638,7 +1638,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     }
     assert_eq!(finished, 1);
     let (repeat, _generation) = fixture.incoming(vec![0; prompt_len], 2);
-    sender.send(vec![repeat]).unwrap();
+    sender.send(WorkerMessage::Text(vec![repeat])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let live = worker
         .scheduler
@@ -1660,7 +1660,7 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 2);
     incoming.prompt.ignore_eos = true;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Init, 1, None);
@@ -1691,7 +1691,7 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, mut generation) = fixture.incoming(vec![0; 13], 1);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert!(worker.store.is_none());
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -1724,7 +1724,7 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     }
     assert!(finished);
     let (incoming, mut generation) = fixture.incoming(vec![0; 13], 2);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     let request = worker.scheduler.request(handle).unwrap();
@@ -1791,7 +1791,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     fixture.config.speculative_fixed_width = Some(4);
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.scheduler.enable_speculation(&[1, 4]).unwrap();
     worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
@@ -1913,7 +1913,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     let mut generations = Vec::new();
     for token in 0..3 {
         let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         generations.push(generation);
     }
     let (_admin_tx, admin_rx) = mpsc::channel();
@@ -2003,7 +2003,7 @@ fn observations_precede_grammar_failures_and_token_stop_completion() {
         } else {
             incoming.prompt.stop_sequences = vec![vec![0]];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         advance(&mut worker, GraphKind::Init, 1, None);
@@ -2045,13 +2045,13 @@ fn fatal_broadcast_preserves_first_failure_and_reaches_pending_and_ingress() {
         ExecutionError::Completion,
         "first completion failure",
     ));
-    sender.send(vec![first]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let (pending, pending_generation) = fixture.incoming(vec![1], 8);
     worker.pending.push_back(pending);
     let (queued, queued_generation) = fixture.incoming(vec![2], 8);
-    sender.send(vec![queued]).unwrap();
+    sender.send(WorkerMessage::Text(vec![queued])).unwrap();
     worker.fail_all(&Error::execution(ExecutionError::Worker, "worker failed"));
     assert_eq!(
         first_generation.failure().to_string(),
@@ -2655,7 +2655,7 @@ fn a_gpu_hit_refreshes_the_host_record_at_admission() {
     let key = worker.scheduler.publication(checkpoint).unwrap().key;
     worker.attach_store(Some(Box::new(FakeStore::new(None))));
     let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     assert!(worker.active[0].is_some());
     assert_eq!(fake_store(&mut worker).reused, [key]);
@@ -2674,7 +2674,7 @@ fn two_prompt_store(identity: [u8; 32]) -> flare_selene::memory::MemoryStore {
     MemoryStore::new(identity, pool, copier).unwrap()
 }
 
-fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<Vec<Incoming>>) -> Worker<'a> {
+fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'a> {
     let mut worker = fixture.worker(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
@@ -2684,9 +2684,9 @@ fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<Vec<
     worker
 }
 
-fn capture_store_prompt(fixture: &Fixture, worker: &mut Worker<'_>, sender: &mpsc::Sender<Vec<Incoming>>, token: u32, limit: u32, fence: u64) -> Generation {
+fn capture_store_prompt(fixture: &Fixture, worker: &mut Worker<'_>, sender: &mpsc::Sender<WorkerMessage>, token: u32, limit: u32, fence: u64) -> Generation {
     let (incoming, generation) = fixture.incoming(vec![token; 64], limit);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(worker, GraphKind::Init, fence, None);
     advance(worker, GraphKind::Prefill, fence + 1, Some(1));
@@ -2785,7 +2785,7 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     let expected_key = hit.key;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -2853,7 +2853,7 @@ fn host_hit_recomputes_when_snapshot_backing_would_prevent_admission() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker
         .scheduler
@@ -2884,14 +2884,14 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
             .share_snapshot_pages(&vec![0..2; 16])
             .unwrap();
         let (running, running_generation) = fixture.incoming(vec![7; 70], 4);
-        sender.send(vec![running]).unwrap();
+        sender.send(WorkerMessage::Text(vec![running])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let (req0, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
         let (req1, _g1) = fixture.incoming(vec![0; 70], 4);
         let mut store = FakeStore::new(Some(hit));
         store.pooled = pooled;
         worker.attach_store(Some(Box::new(store)));
-        sender.send(vec![req0, req1]).unwrap();
+        sender.send(WorkerMessage::Text(vec![req0, req1])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.pending.len(), 2);
         assert_eq!(worker.scheduler.stats().host_lookups, 0);
@@ -2939,11 +2939,11 @@ fn host_restore_wait_expires_without_a_resource_change() {
         .share_snapshot_pages(&vec![0..2; 16])
         .unwrap();
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     let _ = worker.admit().unwrap();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
@@ -2977,7 +2977,7 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
     worker.attach_store(Some(Box::new(store)));
 
     // First request fills the single inbound restore slot.
-    sender.send(vec![first]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     fake_store(&mut worker).inbound_in_flight = 1;
@@ -2985,7 +2985,7 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
 
     // Second request sees the busy store, defers without blocking unrelated work,
     // and does not consume a lookup count or scheduler slot while waiting.
-    sender.send(vec![second, unrelated]).unwrap();
+    sender.send(WorkerMessage::Text(vec![second, unrelated])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert!(worker.pending[0].restore_wait.started.is_some());
@@ -3038,7 +3038,7 @@ fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
     store.max_inbound = Some(1);
     store.inbound_in_flight = 1;
     worker.attach_store(Some(Box::new(store)));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert_eq!(worker.scheduler.stats().host_lookups, 0);
@@ -3072,7 +3072,7 @@ fn host_restore_does_not_wait_when_store_is_busy_with_zero_in_flight() {
     store.max_inbound = Some(0);
     store.inbound_in_flight = 0;
     worker.attach_store(Some(Box::new(store)));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(worker.pending.is_empty());
     let active = worker.active[0].as_ref().unwrap();
@@ -3097,14 +3097,14 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
     let mut store = FakeStore::new(Some(hit));
     store.max_inbound = Some(1);
     worker.attach_store(Some(Box::new(store)));
-    sender.send(vec![first]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     fake_store(&mut worker).inbound_in_flight = 1;
 
     // A second request for the same in-flight prefix attaches to the existing ticket
     // without needing another inbound fetch slot.
-    sender.send(vec![second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![second])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(worker.pending.is_empty());
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
@@ -3132,12 +3132,12 @@ fn host_restore_store_inbound_waiter_stays_blocked_across_gpu_steps_and_stores()
     store.max_inbound = Some(1);
     worker.attach_store(Some(Box::new(store)));
 
-    sender.send(vec![first]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     fake_store(&mut worker).inbound_in_flight = 1;
     fake_store(&mut worker).hit = Some(hit1.clone());
 
-    sender.send(vec![waiter, runner]).unwrap();
+    sender.send(WorkerMessage::Text(vec![waiter, runner])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert!(matches!(
@@ -3238,7 +3238,7 @@ fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
         .share_snapshot_pages(&vec![0..2; 16])
         .unwrap();
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     let _ = worker.admit().unwrap();
     let (waiting, waiting_generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     let (unrelated, _unrelated_generation) = fixture.incoming(vec![1; 70], 4);
@@ -3246,7 +3246,7 @@ fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
     store.pooled = true;
     let withdrawn = store.withdrawn.clone();
     worker.attach_store(Some(Box::new(store)));
-    sender.send(vec![waiting, unrelated]).unwrap();
+    sender.send(WorkerMessage::Text(vec![waiting, unrelated])).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
     assert_eq!(worker.scheduler.stats().active_requests, 2);
@@ -3267,11 +3267,11 @@ fn host_restore_wait_expires_once_when_recomputation_also_needs_capacity() {
     let mut worker = fixture.worker(receiver);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     let _ = worker.admit().unwrap();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
     worker.pending[0].restore_wait.started = Some(expired);
@@ -3295,7 +3295,7 @@ fn host_restore_waits_for_a_transfer_after_its_last_waiter_is_cancelled() {
         let (first, first_generation, first_hit) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
         worker.attach_store(Some(Box::new(FakeStore::new(Some(first_hit)))));
         set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-        sender.send(vec![first]).unwrap();
+        sender.send(WorkerMessage::Text(vec![first])).unwrap();
         let _ = worker.admit().unwrap();
         let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
         first_generation.cancelled.store(true, Ordering::Release);
@@ -3305,7 +3305,7 @@ fn host_restore_waits_for_a_transfer_after_its_last_waiter_is_cancelled() {
 
         let (incoming, _generation, second_hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
         fake_store(&mut worker).hit = Some(second_hit);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let _ = worker.admit().unwrap();
         assert_eq!(worker.pending.len(), 1);
         assert_eq!(worker.scheduler.stats().active_requests, 0);
@@ -3345,7 +3345,7 @@ fn host_restore_waits_for_a_copyout_pin_without_live_requests() {
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     fake_store(&mut worker).hit = Some(hit);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
     assert!(fake_store(&mut worker).fetched.is_empty());
@@ -3363,7 +3363,7 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
         let fixture = Fixture::new();
         let (sender, receiver) = mpsc::channel();
         let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let mut store = FakeStore::new(Some(hit));
         store.reject_fetch = reject_at_fetch;
@@ -3430,7 +3430,7 @@ fn worker_with_checkpoint(
     pooled: bool,
 ) -> (
     Worker<'_>,
-    mpsc::Sender<Vec<Incoming>>,
+    mpsc::Sender<WorkerMessage>,
     RequestHandle,
     crate::cache::CheckpointId,
     crate::cache::PrefixKey,
@@ -3440,7 +3440,7 @@ fn worker_with_checkpoint(
     std::mem::forget(generation);
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&incoming.prompt.tokens, &[]).unwrap();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut store = FakeStore::new(Some(host_hit(&history, 70)));
     store.pooled = pooled;
@@ -3653,7 +3653,7 @@ fn a_pooled_lookup_starts_at_arrival_and_ends_at_admission() {
         generations.push(generation);
         group.push(incoming);
     }
-    sender.send(group).unwrap();
+    sender.send(WorkerMessage::Text(group)).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(fake_store(&mut worker).begun, [70; 5]);
     // Admission consulted the ticket and then released it.
@@ -4047,7 +4047,7 @@ fn a_local_store_builds_no_lookup_and_a_failed_restore_starts_none() {
     let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&incoming.prompt.tokens, &[]).unwrap();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut store = FakeStore::new(Some(host_hit(&history, 70)));
     store.pooled = true;
@@ -4330,7 +4330,7 @@ fn idle_wait_uses_short_interval_during_active_inbound_restore() {
 fn group_runtime(
     fixture: &Fixture,
     capacity: usize,
-) -> (ModelRuntime, mpsc::Receiver<Vec<Incoming>>) {
+) -> (ModelRuntime, mpsc::Receiver<WorkerMessage>) {
     let (sender, receiver) = mpsc::sync_channel(2);
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     (
@@ -4343,6 +4343,7 @@ fn group_runtime(
             sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config.clone()),
+            diffusion_catalog: None,
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
             thread: Mutex::new(None),
@@ -4464,7 +4465,7 @@ fn grouped_submission_validates_all_children_before_enqueue_and_releases_capacit
     assert_eq!(runtime.capacity.available_permits(), 4);
     let prompts = (0..3).map(|_| prompt()).collect();
     let generations = runtime.generate_many(prompts).unwrap();
-    let group = receiver.try_recv().unwrap();
+    let group = receiver.try_recv().unwrap().into_text();
     assert_eq!(group.len(), 3);
     assert_eq!(runtime.capacity.available_permits(), 1);
     let prompts = (0..2).map(|_| prompt()).collect();
@@ -4500,7 +4501,7 @@ fn exercise_text_preemption(
     second.prompt.message_boundaries = vec![32];
     first.prompt.reasoning_cut = reasoning_cut.clone();
     second.prompt.reasoning_cut = reasoning_cut.clone();
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker_for(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
@@ -4744,7 +4745,7 @@ fn text_and_conditioned_admission_reserve_prompt_and_initial_output_pages() {
     let (first, _first_generation) = fixture.incoming(vec![0; 60], 1024);
     let (second, _second_generation) = fixture.incoming(vec![1; 60], 1024);
     let (third, mut third_generation) = fixture.incoming(vec![2; 60], 1024);
-    sender.send(vec![first, second, third]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second, third])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.active.iter().flatten().count(), 2);
@@ -4762,7 +4763,7 @@ fn text_and_conditioned_admission_reserve_prompt_and_initial_output_pages() {
         position: 0,
         identity: [3; 32],
     });
-    sender.send(vec![conditioned]).unwrap();
+    sender.send(WorkerMessage::Text(vec![conditioned])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.active.iter().flatten().count(), 1);
@@ -4788,7 +4789,7 @@ fn prompt_reservations_wait_for_capacity_without_blocking_smaller_requests() {
             identity: [3; 32],
         });
         let (small, mut small_generation) = fixture.incoming(vec![2], 1);
-        sender.send(vec![first, waiting, small]).unwrap();
+        sender.send(WorkerMessage::Text(vec![first, waiting, small])).unwrap();
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.active.iter().flatten().count(), 2);
@@ -4819,7 +4820,7 @@ fn cancelling_a_capacity_waiter_releases_it_without_admission() {
     let (sender, receiver) = mpsc::channel();
     let (first, _first_generation) = fixture.incoming(vec![0; 60], 60);
     let (waiting, waiting_generation) = fixture.incoming(vec![1], 1);
-    sender.send(vec![first, waiting]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, waiting])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
@@ -4833,7 +4834,7 @@ fn cancelling_a_capacity_waiter_releases_it_without_admission() {
 
 /// HTTP state over an idle model runtime whose requests arrive on `sender`.
 fn http_state(
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
 ) -> Arc<super::super::HttpState> {
     http_state_for(Fixture::new(), sender, api_key, &[])
@@ -4841,7 +4842,7 @@ fn http_state(
 
 fn http_state_for(
     mut fixture: Fixture,
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
     served_names: &[String],
 ) -> Arc<super::super::HttpState> {
@@ -4868,6 +4869,7 @@ fn http_state_for(
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
+        diffusion_catalog: None,
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
         thread: Mutex::new(None),
@@ -4881,13 +4883,23 @@ fn http_state_for(
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &model.config().contract,
+            &crate::model::testing::manifest(model.config()),
+        )
+        .unwrap(),
+    );
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        model,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
+        capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -4916,7 +4928,7 @@ fn server_snapshot_and_request_drain_preserve_pause_resume_state() {
     let state = http_state(sender, None);
     let server = Server {
         address: "127.0.0.1:0".parse().unwrap(),
-        model: state.model.clone(),
+        runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl { stop: None, thread: None }),
         shutdown: Mutex::new(None),
         dashboard: Mutex::new(None),
@@ -4940,6 +4952,39 @@ fn server_snapshot_and_request_drain_preserve_pause_resume_state() {
     assert_eq!(after.ingress_active, 0);
     assert_eq!(after.session_id, before.session_id);
     assert!(after.sampled_at_ns >= before.sampled_at_ns);
+}
+
+#[tokio::test]
+async fn images_generations_on_text_core_returns_unsupported_feature() {
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let ingress = Arc::new(
+        state
+            .ingress_slots
+            .clone()
+            .try_acquire_owned()
+            .unwrap(),
+    );
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({"prompt": "a cat"}).to_string(),
+        ))
+        .unwrap();
+    let response = super::super::images::generate(
+        axum::extract::State(state),
+        axum::Extension(ingress),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "unsupported_feature");
 }
 
 async fn http_generation(
@@ -4979,7 +5024,7 @@ fn http_worker_exit_or_panic_invalidates_readiness_while_model_stays_healthy() {
             Ok(())
         });
         let server = Server {
-            address: "127.0.0.1:0".parse().unwrap(), model: state.model.clone(),
+            address: "127.0.0.1:0".parse().unwrap(), runtime: state.runtime.clone(),
             control: Mutex::new(HttpControl { stop: None, thread: Some(worker) }),
             shutdown: Mutex::new(None), dashboard: Mutex::new(None), state: state.clone(), http_alive: alive.clone(),
         };
@@ -4991,7 +5036,7 @@ fn http_worker_exit_or_panic_invalidates_readiness_while_model_stays_healthy() {
             thread::sleep(Duration::from_millis(1));
         }
         let after = server.snapshot();
-        let model_healthy = state.model.healthy();
+        let model_healthy = state.runtime.healthy();
         let wait_healthy = server.wait(Duration::ZERO);
         let shutdown = server.close();
         assert!(before.ready);
@@ -5023,7 +5068,7 @@ fn server_snapshot_does_not_wait_for_http_shutdown_join() {
         Ok(())
     });
     let server = Arc::new(Server {
-        address: "127.0.0.1:0".parse().unwrap(), model: state.model.clone(),
+        address: "127.0.0.1:0".parse().unwrap(), runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl { stop: Some(stop), thread: Some(worker) }),
         shutdown: Mutex::new(None), dashboard: Mutex::new(None), state, http_alive: alive,
     });
@@ -5097,6 +5142,7 @@ async fn http_generation_request_observed(
         receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap()
+            .into_text()
     })
     .await
     .unwrap();
@@ -5248,14 +5294,19 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 .body(axum::body::Body::from(body.to_string())).unwrap();
             let response = tokio::spawn(super::super::http::generate(State(state.clone()), Extension(ingress), request));
             let mut incoming = tokio::task::spawn_blocking(move || {
-                receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
-            }).await.unwrap();
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
             let cancellation = incoming[0].cancelled.clone();
             let fixture = Fixture::reasoning();
             // The worker consumes the prepared HTTP prompt through the ordinary scheduler.
             let (worker_tx, worker_rx) = mpsc::channel();
             incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
-            worker_tx.send(incoming).unwrap();
+            worker_tx.send(WorkerMessage::Text(incoming)).unwrap();
             let mut worker = fixture.worker(worker_rx);
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
             let reader = tokio::spawn(async move {
@@ -5488,7 +5539,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             .await
             .unwrap()
             {
-                Ok(incoming) => incoming,
+                Ok(incoming) => incoming.into_text(),
                 Err(err) => {
                     let response = handle.await.unwrap();
                     let status = response.status();
@@ -5627,7 +5678,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         let response =
             super::super::http::generate(State(state.clone()), Extension(ingress), request).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
-        let incoming = receiver.try_recv().unwrap().remove(0);
+        let incoming = receiver.try_recv().unwrap().into_text().remove(0);
         incoming.notify_admission(Ok(()));
         incoming.observe_token(1, 0);
         incoming.emit_token(1);
@@ -5652,7 +5703,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 0);
         drop(incoming);
         // The unread response body still holds its native admission permit.
-        assert_eq!(state.model.capacity.available_permits(), 3);
+        assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 3);
         let mut bytes = first.to_vec();
         while let Some(chunk) = reader.next().await {
             bytes.extend_from_slice(&chunk.unwrap());
@@ -5679,7 +5730,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
             }
         }
         assert_eq!(content, "b".repeat(3000), "{path}");
-        assert_eq!(state.model.capacity.available_permits(), 4);
+        assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 4);
     }
 }
 
@@ -5726,6 +5777,7 @@ async fn http_operator_thinking_budget_defaults_and_request_overrides() {
                 receiver
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap()
+                    .into_text()
             })
             .await
             .unwrap();
@@ -5919,7 +5971,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
     let response = response.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["model"].as_str(), Some(state.model.config().model_id.as_str()));
+    assert_eq!(value["model"].as_str(), Some(state.runtime.config().model_id.as_str()));
 }
 
 #[tokio::test]
@@ -5965,7 +6017,7 @@ async fn chat_stream_role_waits_for_final_prefill_even_when_stop_matching_hides_
         // The fixture's graph bindings include an image-index view for text rows.
         incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
         let (sender, receiver) = mpsc::channel();
-        sender.send(incoming).unwrap();
+        sender.send(WorkerMessage::Text(incoming)).unwrap();
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert!(futures_util::poll!(body.next()).is_pending());
@@ -6120,6 +6172,7 @@ async fn chat_stream_flushes_headers_over_tcp_before_admission_or_tokens() {
         receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap()
+            .into_text()
     })
     .await
     .unwrap();
@@ -6237,7 +6290,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     use std::io::{Read, Write};
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, Some("serving-key".into()));
-    state.model.metrics().progress(10, 3, 0, 0, 0, 0);
+    state.runtime.metrics().progress(10, 3, 0, 0, 0, 0);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = super::super::router(state.clone(), &[], 65536);
@@ -6376,7 +6429,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
         let canonical = incoming.prompt.data.vision_token_indices.clone();
         let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
         history.append(&incoming.prompt.tokens, &[]).unwrap();
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         // Observe a fill-proportional prefill slope so partial-chunk prefix hits save positive work.
         for (work, ns) in [(16, 500_000), (64, 2_000_000), (64, 2_000_000)] {
@@ -6445,7 +6498,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
     ];
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&incoming.prompt.tokens, &[]).unwrap();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(
         &history, 100,
@@ -6509,7 +6562,7 @@ fn image_materialization_failure_retires_only_its_request() {
     let (mut image, mut image_generation) = fixture.incoming(vec![0; 30], 4);
     image.prompt.conditioned_inputs = vec![described_image(10..26, 0..16)];
     let (text, _text_generation) = fixture.incoming(vec![1; 30], 4);
-    sender.send(vec![image, text]).unwrap();
+    sender.send(WorkerMessage::Text(vec![image, text])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6568,7 +6621,7 @@ fn prepared_image_window_stays_global_until_pack_or_cancellation() {
     first.prompt.conditioned_inputs = vec![descriptor.clone()];
     let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
     second.prompt.conditioned_inputs = vec![descriptor];
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6641,7 +6694,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     first.prompt.conditioned_inputs = vec![descriptor.clone()];
     let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
     second.prompt.conditioned_inputs = vec![descriptor.clone()];
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6702,7 +6755,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     first.prompt.conditioned_inputs = vec![descriptor.clone()];
     let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
     second.prompt.conditioned_inputs = vec![descriptor];
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6762,7 +6815,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -6863,15 +6916,14 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
         inputs: semantic,
-        outputs: vec![],
         state: vec![],
         state_rows_per_request: 1,
         draft_cursor: None,
         embedding_tables: vec![],
         pending_token: None,
+        outputs: vec![],
     });
     manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![],
-        output_bindings: vec![],
         confidence_width: 0,
         draft_tokens: 0,
         name: "Vision-1-256".into(),
@@ -6883,6 +6935,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         estimated_duration_ns: 1000,
         input_bindings: bindings,
         packed_token_capacity: 0,
+        output_bindings: vec![],
         sampling_mode: SamplingMode::General,
     });
     let processor = Arc::new(
@@ -6926,7 +6979,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
     let (mut incoming, mut generation) = fixture.incoming_for(tokens, 1, data);
     incoming.prompt.conditioned_inputs = images;
     incoming.prompt.sampling.seed = 1234567;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
         fixture.config.limits,
@@ -7056,7 +7109,7 @@ fn completed_copyout_retries_capacity_waiters_without_a_new_model_fence() {
     history.append(&incoming.prompt.tokens, &[]).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 64))))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     fake_store(&mut worker)
@@ -7075,7 +7128,7 @@ fn completed_copyout_retries_capacity_waiters_without_a_new_model_fence() {
     worker.service_store().unwrap();
     assert_eq!(fake_store(&mut worker).stored.len(), 1);
     let (incoming, _other_generation) = fixture.incoming(vec![1; 64], 1);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert!(worker.pending[0].blocked.is_some());
@@ -7681,7 +7734,7 @@ fn core_parameter_pool_lookup_retry_preserves_declared_history_and_value() {
     store.refused_lookups = 1;
     worker.attach_store(Some(Box::new(store)));
 
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     let live = worker.scheduler.request(handle).unwrap();
@@ -7718,7 +7771,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     let parameters = std::collections::BTreeMap::from([("gain".into(), 0.75)]);
     first.prompt.core_parameters = parameters.clone();
     second.prompt.core_parameters = parameters.clone();
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker_for(receiver);
     let manifest = crate::model::testing::manifest(&fixture.config);
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -7935,7 +7988,7 @@ fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
         } else {
             incoming.prompt.stop_sequences = vec![vec![1]];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         worker.scheduler.enable_speculation(&[1, 8]).unwrap();
         worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
@@ -8037,7 +8090,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
         } else {
             incoming.prompt.stop_sequences = vec![vec![1]];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
         for graph in &mut graphs {
@@ -8239,7 +8292,7 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
     let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -8397,7 +8450,7 @@ fn speculative_grammar_reasoning_rolls_back_forbidden_token_including_premature_
         let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 10);
         incoming.prompt.grammar = Some(grammar);
         incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         enable_speculative_worker(&mut worker, &fixture.config);
@@ -8545,7 +8598,7 @@ fn speculative_grammar_reasoning_integrates_with_thinking_budget_and_logprobs() 
             after: 6,
             output: Some(output_cfg),
         });
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         enable_speculative_worker(&mut worker, &fixture.config);
@@ -8675,7 +8728,7 @@ fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrai
     let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 8);
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = None;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -8701,7 +8754,7 @@ fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrai
     let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 12);
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -8828,7 +8881,7 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     let (mut incoming, mut generation) = fixture.incoming(vec![0, model], 16);
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -8960,7 +9013,7 @@ fn non_speculative_grammar_reasoning_toggles_in_place_without_cancel_or_reprefil
     let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -9080,7 +9133,7 @@ fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place()
     let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -9171,7 +9224,7 @@ fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_f
         let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
         incoming.prompt.grammar = Some(grammar);
         incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         enable_speculative_worker(&mut worker, &fixture.config);
@@ -9267,7 +9320,7 @@ fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_f
         let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
         incoming.prompt.grammar = Some(grammar);
         incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         enable_speculative_worker(&mut worker, &fixture.config);
@@ -9378,7 +9431,7 @@ fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_f
         let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 16);
         incoming.prompt.grammar = Some(grammar);
         incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         enable_speculative_worker(&mut worker, &fixture.config);
@@ -9459,7 +9512,7 @@ fn preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reas
         close: vec![think_end],
         output: Some(output_cfg),
     });
-    sender.send(vec![older, newer]).unwrap();
+    sender.send(WorkerMessage::Text(vec![older, newer])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -9709,7 +9762,7 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     assert!(incoming.prompt.preserve_message_anchor);
     assert!(incoming.spec(false).preserve_message_anchor);
     let (sender, receiver) = mpsc::channel();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = reasoning_fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -9911,7 +9964,7 @@ fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, _generation) = fixture.incoming(vec![0], 2);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -9963,7 +10016,7 @@ fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without
     let (mut incoming, _generation) = fixture.incoming(vec![0], 1);
     incoming.prompt.stop_sequences = vec![vec![1, 9]];
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -10342,7 +10395,7 @@ fn host_restore_pricing_uses_scheduler_prefill_delta_instead_of_noisy_ema() {
         incoming_with_hit(&fixture, vec![1; 70], 4, 70);
     expensive_hit.estimated_seconds = 0.015; // 15 ms >= 10 ms threshold
     worker.attach_store(Some(Box::new(FakeStore::new(Some(expensive_hit)))));
-    sender.send(vec![rejected_incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![rejected_incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(
         fake_store(&mut worker).fetched.is_empty(),
@@ -10362,7 +10415,7 @@ fn host_restore_pricing_uses_scheduler_prefill_delta_instead_of_noisy_ema() {
     let (admitted_incoming, _g2, mut cheap_hit) = incoming_with_hit(&fixture, vec![2; 70], 4, 70);
     cheap_hit.estimated_seconds = 0.005;
     fake_store(&mut worker).hit = Some(cheap_hit);
-    sender.send(vec![admitted_incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![admitted_incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     let active1 = worker.active[1].as_ref().unwrap();
@@ -10384,7 +10437,7 @@ fn host_restore_same_chunk_zero_delta_is_rejected_without_ema_fallback() {
     let (incoming, _gen, mut zero_savings_hit) = incoming_with_hit(&fixture, vec![3; 100], 4, 18);
     zero_savings_hit.estimated_seconds = 0.0;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(zero_savings_hit)))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10431,14 +10484,14 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
     let (incoming1, _g1, mut slow_hit) = incoming_with_hit(&fixture, vec![4; 70], 4, 70);
     slow_hit.estimated_seconds = 0.010;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(slow_hit)))));
-    sender.send(vec![incoming1]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming1])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
 
     let (incoming2, _g2, mut fast_hit) = incoming_with_hit(&fixture, vec![5; 70], 4, 70);
     fast_hit.estimated_seconds = 0.002;
     fake_store(&mut worker).hit = Some(fast_hit);
-    sender.send(vec![incoming2]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming2])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
 }
@@ -10458,13 +10511,13 @@ fn host_restore_bounded_wait_uses_same_scheduler_prefill_delta_as_fetch_gating()
     worker.prefill_rate = 0.001;
 
     let (running, _running_gen) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
 
     let (waiting, _waiting_gen, mut hit) = incoming_with_hit(&fixture, vec![8; 70], 4, 70);
     hit.estimated_seconds = 0.050; // 50 ms transfer => remaining wait budget = 50 ms
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
-    sender.send(vec![waiting]).unwrap();
+    sender.send(WorkerMessage::Text(vec![waiting])).unwrap();
     let before = std::time::Instant::now();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
@@ -10538,7 +10591,7 @@ fn row_only_restore_latency_is_measured_separately_from_bulk_page_transfers() {
     assert_eq!(row_hit.pages, 0);
     row_hit.estimated_seconds = 0.001;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(row_hit)))));
-    sender.send(vec![row_only_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![row_only_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10556,7 +10609,7 @@ fn row_only_restore_latency_is_measured_separately_from_bulk_page_transfers() {
     assert_eq!(bulk_hit.pages, 1);
     bulk_hit.estimated_seconds = 0.002;
     fake_store(&mut worker).hit = Some(bulk_hit);
-    sender.send(vec![bulk_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![bulk_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
 }
@@ -10592,7 +10645,7 @@ fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
     nvme_hit.tier = flare_selene::Tier::Nvme;
     nvme_hit.estimated_seconds = 0.001;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(nvme_hit)))));
-    sender.send(vec![nvme_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![nvme_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10614,7 +10667,7 @@ fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
     store.pooled = true;
     store.pool_candidates = vec![pool_dram_candidate(pool_key)];
     store.hit = Some(pool_hit);
-    sender.send(vec![pool_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![pool_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10633,7 +10686,7 @@ fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
     let store = fake_store(&mut worker);
     store.pool_candidates.clear();
     store.hit = Some(dram_hit);
-    sender.send(vec![dram_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![dram_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     let active2 = worker.active[2].as_ref().unwrap();
@@ -10678,7 +10731,7 @@ fn local_dram_hit_with_same_key_in_pool_ticket_charges_local_dram_row_latency() 
     fake.pool_candidates = vec![pool_dram_candidate(key)];
     worker.attach_store(Some(Box::new(fake)));
 
-    sender.send(vec![req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(
         fake_store(&mut worker).fetched.len(),
@@ -10774,7 +10827,7 @@ fn rejected_slow_pooled_row_hit_falls_back_to_affordable_local_dram_at_same_endp
     fake.pool_hit = Some(pooled_hit);
     worker.attach_store(Some(Box::new(fake)));
 
-    sender.send(vec![req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let fetched = &fake_store(&mut worker).fetched;
     assert_eq!(
@@ -10830,7 +10883,7 @@ fn rejected_slow_pooled_row_hit_falls_back_to_affordable_local_dram_at_same_endp
     store.pool_hit = Some(pooled_hit2);
     store.hit = Some(local_hit2);
 
-    sender.send(vec![req2]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req2])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     assert_eq!(
@@ -11065,7 +11118,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         let (first, mut first_generation) = fixture.incoming_for(vec![0; 60], budget, prompt_data(60));
         let (second, mut second_generation) =
             fixture.incoming_for(vec![2; 60], budget, prompt_data(60));
-        sender.send(vec![first, second]).unwrap();
+        sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
         let mut worker = fixture.worker_for(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let mut sequence = 0;
@@ -11204,7 +11257,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming_for(vec![0; 4], 2, prompt_data(4));
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker_for(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let mut sequence = 0;
@@ -11257,7 +11310,7 @@ fn vlm_feature_and_span_tokens_survive_grammar_transition_readmission() {
     );
     incoming.prompt.grammar = Some(grammar);
     incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker_for(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -11368,7 +11421,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             }
         }
         let (healthy, mut healthy_generation) = fixture.incoming_for(vec![1, 2], 4, good_data);
-        sender.send(vec![bad, healthy]).unwrap();
+        sender.send(WorkerMessage::Text(vec![bad, healthy])).unwrap();
 
         let mut worker = fixture.worker_for(receiver);
         let initial_pages = worker.scheduler.free_page_count();
@@ -11423,9 +11476,9 @@ fn chatml_tool_fixture() -> Fixture {
 fn worker_for_http_state<'a>(
     state: &'a super::super::HttpState,
     stop: &'a AtomicBool,
-    receiver: mpsc::Receiver<Vec<Incoming>>,
+    receiver: mpsc::Receiver<WorkerMessage>,
 ) -> Worker<'a> {
-    let config = state.model.config();
+    let config = state.runtime.config();
     let manifest = crate::model::testing::manifest(config);
     let mut scheduler = RequestScheduler::new(
         config.identity,
@@ -11443,7 +11496,7 @@ fn worker_for_http_state<'a>(
         config,
         &state.frontend,
         stop,
-        state.model.metrics(),
+        state.runtime.metrics(),
         scheduler,
         receiver,
         admin_rx,
@@ -11657,9 +11710,9 @@ async fn output_stream_tool_call_parse_failure_counts_as_failed_not_cancelled() 
         let _ = worker.admit().unwrap();
         assert!(worker.active.iter().all(Option::is_none), "{path}");
         assert_eq!(worker.scheduler.stats().active_requests, 0, "{path}");
-        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1, "{path}");
-        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
-        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
     }
 }
 
@@ -11725,9 +11778,9 @@ async fn output_failure_after_worker_completion_counts_as_failed_without_double_
         } else {
             assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         }
-        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
-        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
-        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0);
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -11758,9 +11811,9 @@ async fn http_client_disconnect_without_output_error_still_counts_as_cancelled()
         emit_worker_tokens(&mut worker, &mut seq, &[tok("b")]);
         let _ = worker.admit().unwrap();
         assert!(worker.active.iter().all(Option::is_none), "{path}");
-        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
-        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
-        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
     }
 }
 
@@ -11799,17 +11852,17 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
                 assert!(chunk.is_ok(), "{path} stream={stream_mode}");
             }
             assert_eq!(
-                state.model.metrics().completed.load(Ordering::Relaxed),
+                state.runtime.metrics().completed.load(Ordering::Relaxed),
                 1,
                 "{path} stream={stream_mode}"
             );
             assert_eq!(
-                state.model.metrics().cancelled.load(Ordering::Relaxed),
+                state.runtime.metrics().cancelled.load(Ordering::Relaxed),
                 0,
                 "{path} stream={stream_mode}"
             );
             assert_eq!(
-                state.model.metrics().failed.load(Ordering::Relaxed),
+                state.runtime.metrics().failed.load(Ordering::Relaxed),
                 0,
                 "{path} stream={stream_mode}"
             );
@@ -11853,9 +11906,9 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     );
     let _ = worker.admit().unwrap();
     assert!(worker.active.iter().all(Option::is_none));
-    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
 
     // Multi-choice (n = 2): sibling choice 1 already finished generating in the
     // worker (`GENERATED`) before choice 0 fails in output decoding on its first
@@ -11909,9 +11962,9 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     );
     let _ = worker.admit().unwrap();
     assert!(worker.active.iter().all(Option::is_none));
-    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
 
     // Deferred client disconnect after the worker already finished generating
     // (`GENERATED`) and retired the active slot, before the HTTP stream reads
@@ -11942,9 +11995,9 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     // Drop the unread SSE stream without consuming or validating `Finished`.
     drop(response);
-    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
-    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -12001,7 +12054,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
 
     // Warm the prefix cache with a 13-token prompt of token 0 ("a").
     let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
-    worker_tx.send(vec![warm_incoming]).unwrap();
+    worker_tx.send(WorkerMessage::Text(vec![warm_incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     for (kind, token) in [
         (GraphKind::Init, None),
@@ -12016,8 +12069,8 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
 
     async fn run_http_with_worker(
         state: &Arc<super::super::HttpState>,
-        http_rx: &mpsc::Receiver<Vec<Incoming>>,
-        worker_tx: &mpsc::Sender<Vec<Incoming>>,
+        http_rx: &mpsc::Receiver<WorkerMessage>,
+        worker_tx: &mpsc::Sender<WorkerMessage>,
         worker: &mut Worker<'_>,
         fence: &mut u64,
         path: &str,
@@ -12040,7 +12093,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
         let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match http_rx.try_recv() {
-                    Ok(incoming) => return incoming,
+                    Ok(incoming) => return incoming.into_text(),
                     Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
                     Err(error) => panic!("{error}"),
                 }
@@ -12051,7 +12104,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
         for item in &mut incoming {
             item.prompt.data.vision_token_indices = vec![-1; item.prompt.tokens.len()];
         }
-        worker_tx.send(incoming).unwrap();
+        worker_tx.send(WorkerMessage::Text(incoming)).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let reused_per_slot: Vec<u64> = worker
             .active
@@ -12406,7 +12459,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         // Warm prefix cache with 13 tokens of "a" so "aaaaaaaaaaaaa" hits (13)
         // while "bbbbbbbbbbbbb" misses (0).
         let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
-        worker_tx.send(vec![warm_incoming]).unwrap();
+        worker_tx.send(WorkerMessage::Text(vec![warm_incoming])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         for (kind, token) in [
             (GraphKind::Init, None),
@@ -12441,7 +12494,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match http_rx.try_recv() {
-                    Ok(incoming) => return incoming,
+                    Ok(incoming) => return incoming.into_text(),
                     Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
                     Err(error) => panic!("{error}"),
                 }
@@ -12450,7 +12503,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         .await
         .unwrap();
         incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
-        worker_tx.send(incoming).unwrap();
+        worker_tx.send(WorkerMessage::Text(incoming)).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let handle = worker.active[0].as_ref().unwrap().request;
         assert_eq!(
@@ -12499,7 +12552,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         if expected_cached == 0 {
             let (warm_cont, _warm_cont_gen) = worker_fixture.incoming(vec![1; 13], 1);
             let saved_parked = worker.parked.pop_front().unwrap();
-            worker_tx.send(vec![warm_cont]).unwrap();
+            worker_tx.send(WorkerMessage::Text(vec![warm_cont])).unwrap();
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
             for (kind, token) in [
                 (GraphKind::Init, None),
@@ -12806,7 +12859,7 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 8);
     incoming.prompt.grammar = Some(compiler.compile_lark("start: \"abcd\"").unwrap());
     incoming.prompt.stop_strings = vec!["bc".to_owned()];
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     drive(&mut worker, &[0, 1, 2]);
@@ -12853,7 +12906,7 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
     let (mut incoming2, mut generation2) = fixture.incoming(vec![0], 8);
     incoming2.prompt.grammar = Some(compiler.compile_lark("start: \"ab\"").unwrap());
     incoming2.prompt.stop_strings = vec!["bc".to_owned()];
-    sender2.send(vec![incoming2]).unwrap();
+    sender2.send(WorkerMessage::Text(vec![incoming2])).unwrap();
     let mut worker2 = fixture.worker(receiver2);
     assert_eq!(worker2.admit().unwrap(), ControlFlow::Continue(true));
     drive(&mut worker2, &[0, 1, 5]);
@@ -12999,7 +13052,7 @@ fn tml_frame_guard_injects_text_and_recovers_from_bash_invoke_burst() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 24);
     incoming.prompt.tml_guard = Some(guard);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -13141,7 +13194,7 @@ fn tml_frame_guard_one_shot_mask_clears_in_place_on_non_speculative_and_bound_sp
         let (sender, receiver) = mpsc::channel();
         let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
         incoming.prompt.tml_guard = Some(guard);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         assert!(worker.can_toggle_grammar_in_place);
@@ -13206,7 +13259,7 @@ fn tml_frame_guard_one_shot_mask_clears_in_place_on_non_speculative_and_bound_sp
         let (sender, receiver) = mpsc::channel();
         let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
         incoming.prompt.tml_guard = Some(guard);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         enable_speculative_worker(&mut worker, &fixture.config);
@@ -13308,7 +13361,7 @@ fn tml_frame_guard_one_shot_mask_checkpoint_parks_when_in_place_toggle_unavailab
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
     incoming.prompt.tml_guard = Some(guard);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -13423,7 +13476,7 @@ fn tml_frame_guard_preemption_coincident_with_one_shot_mask_does_not_crash_worke
     let (older, _older_gen) = fixture.incoming(vec![0; page_tokens], (page_tokens * 2) as u32);
     let (mut newer, mut newer_gen) = fixture.incoming(vec![1; page_tokens], (page_tokens * 2) as u32);
     newer.prompt.tml_guard = Some(guard);
-    sender.send(vec![older, newer]).unwrap();
+    sender.send(WorkerMessage::Text(vec![older, newer])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     assert!(worker.can_toggle_grammar_in_place);
@@ -13569,7 +13622,7 @@ fn tml_frame_guard_allow_tools_recovers_repeated_json_call_in_place() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
     incoming.prompt.tml_guard = Some(guard);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -13636,7 +13689,7 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
         let (mut incoming, mut generation) = fixture.incoming(vec![0], 4);
         incoming.prompt.stop_strings = vec!["bc".to_owned()];
         incoming.prompt.tml_guard = Some(guard);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -13682,7 +13735,7 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
         let (mut incoming, mut generation) = fixture.incoming(vec![0], 32);
         incoming.prompt.stop_strings = vec!["bc".to_owned()];
         incoming.prompt.tml_guard = Some(guard);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -13737,7 +13790,7 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
             after: 6,
             output: None,
         });
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -13835,7 +13888,7 @@ fn tml_frame_guard_multi_slot_concurrent_transitions_and_validate_prompt_rejecti
     let (mut req1, mut gen1) = fixture.incoming(vec![1, ids.end], 16);
     req0.prompt.tml_guard = Some(guard0);
     req1.prompt.tml_guard = Some(guard1);
-    sender.send(vec![req0, req1]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req0, req1])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
@@ -14113,6 +14166,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         sleep_state: sleep_state.clone(),
         sleep_transitioning: sleep_transitioning.clone(),
         config: Arc::new(fixture.config.clone()),
+        diffusion_catalog: None,
         event_capacity: 16,
         capacity: Arc::new(tokio::sync::Semaphore::new(4)),
         thread: Mutex::new(None),
@@ -14316,6 +14370,10 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         &[],
     )
     .unwrap();
+    let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
+        &fixture.config.contract,
+        &crate::model::testing::manifest(&fixture.config),
+    ).unwrap());
     let model = Arc::new(ModelRuntime {
         sender,
         admin_tx,
@@ -14325,6 +14383,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
+        diffusion_catalog: None,
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
         thread: Mutex::new(None),
@@ -14337,10 +14396,13 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        model,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
+        capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -14444,7 +14506,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         *state.accepting.lock().unwrap(),
         "admission must resume after timeout rollback"
     );
-    assert!(!state.model.sleep_status().is_sleeping);
+    assert!(!state.runtime.sleep_status().is_sleeping);
     drop(held_permit);
 
     // 4. POST /v1/sleep (level 1) succeeds, pauses admission, updates /health, and blocks completions with 503.
@@ -14644,6 +14706,10 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         &[],
     )
     .unwrap();
+    let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
+        &fixture.config.contract,
+        &crate::model::testing::manifest(&fixture.config),
+    ).unwrap());
     let model = Arc::new(ModelRuntime {
         sender,
         admin_tx,
@@ -14653,6 +14719,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
+        diffusion_catalog: None,
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
         thread: Mutex::new(None),
@@ -14665,10 +14732,13 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        model,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
+        capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -14726,7 +14796,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
     assert_eq!(code, 409, "{body}");
     assert!(*state.accepting.lock().unwrap());
-    assert!(!state.model.sleep_status().is_sleeping);
+    assert!(!state.runtime.sleep_status().is_sleeping);
 
     // 2. Worker-side AdmissionError::Capacity (host OOM) maps to HTTP 503 and leaves server healthy and awake.
     *faulty.next_sleep_error.lock().unwrap() =
@@ -14734,24 +14804,24 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
     assert_eq!(code, 503, "{body}");
     assert!(*state.accepting.lock().unwrap());
-    assert!(!state.model.sleep_status().is_sleeping);
+    assert!(!state.runtime.sleep_status().is_sleeping);
 
     // 3. Subsequent sleep succeeds.
     let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
     assert_eq!(code, 200, "{body}");
-    assert!(state.model.sleep_status().is_sleeping);
+    assert!(state.runtime.sleep_status().is_sleeping);
     assert!(!*state.accepting.lock().unwrap());
 
     // 4. Worker-side wake OOM (AdmissionError::Capacity) returns HTTP 503 while preserving sleeping state for retry.
     let (code, body) = send("POST", "/v1/wake_up", "").await;
     assert_eq!(code, 503, "{body}");
-    assert!(state.model.sleep_status().is_sleeping);
+    assert!(state.runtime.sleep_status().is_sleeping);
     assert!(!*state.accepting.lock().unwrap());
 
     // 5. Retry wake succeeds and resumes admission.
     let (code, body) = send("POST", "/v1/wake_up", "").await;
     assert_eq!(code, 200, "{body}");
-    assert!(!state.model.sleep_status().is_sleeping);
+    assert!(!state.runtime.sleep_status().is_sleeping);
     assert!(*state.accepting.lock().unwrap());
 
     serving.abort();
@@ -14764,7 +14834,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
 fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
     let fixture = Fixture::new();
     let manifest = crate::model::testing::manifest(&fixture.config);
-    let make_worker = |receiver: mpsc::Receiver<Vec<Incoming>>,
+    let make_worker = |receiver: mpsc::Receiver<WorkerMessage>,
                        admin_rx: mpsc::Receiver<AdminCommand>| {
         let mut scheduler = RequestScheduler::new(
             fixture.config.identity,
@@ -14802,7 +14872,7 @@ fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
     let (sender, receiver) = mpsc::channel();
     let (admin_tx, admin_rx) = mpsc::channel();
     let (incoming, mut generation) = fixture.incoming(vec![1, 2], 4);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     drop(sender);
     let mut worker = make_worker(receiver, admin_rx);
     let flow = worker
@@ -14857,7 +14927,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     let state = http_state(sender, None);
     let server = Server {
         address: "127.0.0.1:0".parse().unwrap(),
-        model: state.model.clone(),
+        runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl {
             stop: None,
             thread: None,
@@ -14871,7 +14941,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     // Enter sleeping state with sleep-owned admission pause.
     *state.accepting.lock().unwrap() = false;
     state.sleep_paused_admission.store(true, Ordering::Release);
-    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
         is_sleeping: true,
         level: Some(1),
         reclaimed_bytes: 4 << 30,
@@ -14896,7 +14966,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     );
 
     // Completing wake restores admission because resume_admission requested it.
-    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
     super::super::restore_sleep_paused_admission(&state);
     let awake_snap = server.snapshot();
     assert!(awake_snap.healthy);
@@ -14906,7 +14976,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
     *state.accepting.lock().unwrap() = false;
     state.sleep_paused_admission.store(true, Ordering::Release);
-    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
         is_sleeping: true,
         level: Some(1),
         reclaimed_bytes: 4 << 30,
@@ -14914,7 +14984,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
         host_backup_bytes: 2 << 30,
     };
     server.pause_admission();
-    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
     super::super::restore_sleep_paused_admission(&state);
     let paused_snap = server.snapshot();
     assert!(paused_snap.healthy);

@@ -25,11 +25,11 @@ The native catalog covers solo and optional packed multi-request `PREFILL` and
 `TERMINAL_PREFILL` ([packed-prefill-design.md](packed-prefill-design.md)),
 `SCORED_PREFILL`, `DECODE`, complete `SPECULATIVE` (proposals, optional GPU
 confidence/prefix allocation, verification, and commit as one quantum),
-`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`. The execution
-manifest and contract schema also define `DIFFUSION_ENCODE`,
-`DIFFUSION_DENOISE`, and `DIFFUSION_DECODE`; unified diffusion scheduling and
-cost modeling in `RequestScheduler` are designed, not implemented
-([helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`, plus
+`DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
+alongside autoregressive steps via `RequestScheduler::plan_unified`,
+`DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
+[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 
@@ -542,9 +542,11 @@ concurrent decoders or mutate VRAM for rejected requests:
 
 Coefficients express throughput/cadence preferences, not latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;
-`--scheduler-policy throughput` zeroes `delivery_fairness` and
-`decode_age_price` while keeping token fairness, output-token value, and
-terminal terms. `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
+`--scheduler-policy throughput` selects both `PolicyConfig::throughput()`
+(zeroing `delivery_fairness` and `decode_age_price` while keeping token
+fairness, output-token value, and terminal terms) and
+`DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
+`step_age_price`). `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
 and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by

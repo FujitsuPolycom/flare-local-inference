@@ -8,7 +8,9 @@
 
 mod config;
 mod dashboard;
+mod diffusion_runtime;
 mod http;
+mod images;
 mod inference;
 mod listener;
 mod latency;
@@ -33,6 +35,9 @@ pub use config::Bootstrap;
 #[cfg(feature = "runtime-core")]
 pub(crate) use config::{PreloadedFrontend, preload_frontend};
 pub use dashboard::view;
+pub use diffusion_runtime::{
+    DecodedImage, DiffusionEvent, DiffusionGeneration, DiffusionRequest, DiffusionRuntime,
+};
 pub use metrics::Snapshot;
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
@@ -136,6 +141,7 @@ pub struct ServerConfig {
     /// Setting that raises request or page capacity, appended to capacity rejections.
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
+    pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -152,18 +158,179 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
         }
     }
 }
+#[derive(Clone)]
+pub(crate) enum ServingRuntime {
+    Text {
+        model: Arc<ModelRuntime>,
+        grammar: Arc<crate::grammar::GrammarCompiler>,
+    },
+    Diffusion(Arc<DiffusionRuntime>),
+}
+
+impl ServingRuntime {
+    #[cfg(test)]
+    pub(crate) fn as_text(&self) -> Option<&Arc<ModelRuntime>> {
+        match self {
+            Self::Text { model, .. } => Some(model),
+            Self::Diffusion(_) => None,
+        }
+    }
+
+    fn config(&self) -> &ModelConfig {
+        match self {
+            Self::Text { model, .. } => model.config(),
+            Self::Diffusion(diffusion) => diffusion.config(),
+        }
+    }
+
+    fn healthy(&self) -> bool {
+        match self {
+            Self::Text { model, .. } => model.healthy(),
+            Self::Diffusion(diffusion) => diffusion.healthy(),
+        }
+    }
+
+    fn metrics(&self) -> &metrics::Metrics {
+        match self {
+            Self::Text { model, .. } => model.metrics(),
+            Self::Diffusion(diffusion) => diffusion.metrics(),
+        }
+    }
+
+    fn metrics_handle(&self) -> Arc<metrics::Metrics> {
+        match self {
+            Self::Text { model, .. } => model.metrics_handle(),
+            Self::Diffusion(diffusion) => diffusion.metrics_handle(),
+        }
+    }
+
+    fn persistent_worker_snapshot(&self) -> Option<PersistentWorkerSnapshot> {
+        match self {
+            Self::Text { model, .. } => model.persistent_worker_snapshot(),
+            Self::Diffusion(diffusion) => diffusion.persistent_worker_snapshot(),
+        }
+    }
+
+    #[cfg(feature = "runtime-core")]
+    fn attach_async_transfers(
+        &self,
+        channels: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
+    ) {
+        match self {
+            Self::Text { model, .. } => model.attach_async_transfers(channels),
+            Self::Diffusion(diffusion) => diffusion.attach_async_transfers(channels),
+        }
+    }
+
+    fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
+        match self {
+            Self::Text { model, .. } => model.input_store(),
+            Self::Diffusion(_) => None,
+        }
+    }
+
+    fn diffusion_catalog(&self) -> Option<&crate::scheduler::DiffusionCatalog> {
+        match self {
+            Self::Text { model, .. } => model.diffusion_catalog(),
+            Self::Diffusion(diffusion) => Some(diffusion.catalog()),
+        }
+    }
+
+    fn request_stop(&self) {
+        match self {
+            Self::Text { model, .. } => model.request_stop(),
+            Self::Diffusion(diffusion) => diffusion.request_stop(),
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        match self {
+            Self::Text { model, .. } => model.wait(timeout),
+            Self::Diffusion(diffusion) => diffusion.wait(timeout),
+        }
+    }
+
+    fn close(&self) -> Shutdown {
+        match self {
+            Self::Text { model, .. } => model.close(),
+            Self::Diffusion(diffusion) => diffusion.close(),
+        }
+    }
+
+    fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
+        if let Self::Text { model, .. } = self {
+            model.attach_sleep_controller(controller);
+        }
+    }
+
+    fn sleep_status(&self) -> SleepStatus {
+        match self {
+            Self::Text { model, .. } => model.sleep_status(),
+            Self::Diffusion(_) => SleepStatus::default(),
+        }
+    }
+
+    fn sleep_or_transitioning(&self) -> bool {
+        match self {
+            Self::Text { model, .. } => model.sleep_or_transitioning(),
+            Self::Diffusion(_) => false,
+        }
+    }
+
+    fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
+        match self {
+            Self::Text { model, .. } => model.validate_sleep(level),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep is not configured for this runtime",
+            )),
+        }
+    }
+
+    fn sleep(&self, level: SleepLevel, timeout: Duration) -> Result<SleepReport> {
+        match self {
+            Self::Text { model, .. } => model.sleep(level, timeout),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep is not configured for this runtime",
+            )),
+        }
+    }
+
+    fn wake_up(&self) -> Result<WakeReport> {
+        match self {
+            Self::Text { model, .. } => model.wake_up(),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep is not configured for this runtime",
+            )),
+        }
+    }
+
+    fn reset_cache(&self) -> Result<CacheResetReport> {
+        match self {
+            Self::Text { model, .. } => model.reset_cache(),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "prefix cache reset is not supported for diffusion-only runtimes",
+            )),
+        }
+    }
+}
+
 const GENERATED_WINDOW: Duration = Duration::from_secs(60);
 const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 struct HttpState {
     first_response: Arc<latency::FirstResponseSamples>,
     log_to_stderr: bool,
-    model: Arc<ModelRuntime>,
+    runtime: ServingRuntime,
+    capabilities: Arc<crate::model::CoreCapabilities>,
     frontend: Arc<Frontend>,
     images: Option<Arc<ImageProcessor>>,
-    grammar: Arc<crate::grammar::GrammarCompiler>,
     frontend_slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
     max_body_bytes: usize,
@@ -193,10 +360,72 @@ fn run_id() -> u64 {
 }
 
 impl HttpState {
+    fn text_runtime(
+        &self,
+    ) -> std::result::Result<(&Arc<ModelRuntime>, &Arc<crate::grammar::GrammarCompiler>), Error> {
+        if !self.capabilities.produces(crate::model::Modality::Text) {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "text generation is not supported by this model core",
+            ));
+        }
+        match &self.runtime {
+            ServingRuntime::Text { model, grammar } => Ok((model, grammar)),
+            ServingRuntime::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "text generation is not supported by this model core",
+            )),
+        }
+    }
+
+    fn supports_diffusion(&self) -> std::result::Result<(), Error> {
+        if !self.capabilities.produces(crate::model::Modality::Image) {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "image generation is not supported by this model core",
+            ));
+        }
+        match &self.runtime {
+            ServingRuntime::Diffusion(_) => Ok(()),
+            ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
+            ServingRuntime::Text { .. } => Err(Error::admission(
+                AdmissionError::Feature,
+                "image generation is not supported by this model core",
+            )),
+        }
+    }
+
+    fn supports_image_editing(&self) -> std::result::Result<&Arc<ImageProcessor>, Error> {
+        if !self.capabilities.image_editing {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "image editing is not supported by this model core",
+            ));
+        }
+        self.supports_diffusion()?;
+        self.images.as_ref().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "image editing is not supported by this model core",
+            )
+        })
+    }
+
+    fn generate_diffusion(
+        &self,
+        requests: Vec<DiffusionRequest>,
+    ) -> std::result::Result<Vec<DiffusionGeneration>, Error> {
+        self.supports_diffusion()?;
+        match &self.runtime {
+            ServingRuntime::Diffusion(diffusion) => diffusion.generate(requests),
+            ServingRuntime::Text { model, .. } => model.generate_diffusion(requests),
+        }
+    }
+
     /// Records the generated-token counter, retaining one sample at or before the window start.
     fn sample_generated(&self) {
         let now = Instant::now();
-        let tokens = self.model.metrics().snapshot(false).generated_tokens;
+        let tokens = self.runtime.metrics().snapshot(false).generated_tokens;
         let mut samples = self.generated.lock().unwrap_or_else(|e| e.into_inner());
         samples.push_back((now, tokens));
         while samples.len() > 2 && now.duration_since(samples[1].0) >= GENERATED_WINDOW {
@@ -215,7 +444,7 @@ impl HttpState {
 
 pub struct Server {
     address: SocketAddr,
-    model: Arc<ModelRuntime>,
+    runtime: ServingRuntime,
     control: Mutex<HttpControl>,
     shutdown: Mutex<Option<Shutdown>>,
     dashboard: Mutex<Option<dashboard::Dashboard>>,
@@ -289,15 +518,21 @@ impl Server {
         {
             return Err("invalid HTTP admission limits".into());
         }
-        let delimiters =
-            crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-        config.validate_thinking_budget(&frontend, &model)?;
-        let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
-            frontend.tokenizer(),
-            model.contract.vocabulary,
-            &model.eos_token_ids,
-            &delimiters,
+        let manifest_has_diffusion = manifest.graphs.iter().any(|g| g.kind.is_diffusion());
+        let manifest_has_text = manifest.graphs.iter().any(|g| g.kind.is_text_forward());
+        let has_diffusion = model.contract.has_diffusion();
+        let has_text = model.contract.has_text();
+        if manifest_has_diffusion != has_diffusion || manifest_has_text != has_text {
+            return Err(
+                "execution manifest graph families must match prepared contract modalities".into(),
+            );
+        }
+        let diffusion_only = has_diffusion && !has_text;
+        let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
+            &model.contract,
+            &manifest,
         )?);
+        config.validate_thinking_budget(&frontend, &model)?;
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -308,27 +543,53 @@ impl Server {
         let frontend = Arc::new(frontend.with_max_encode_threads(max_encode_threads));
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
-        // model worker and reports uncertain drain through StartFailure or close.
-        let model = Arc::new(unsafe {
-            ModelRuntime::start_retaining_drain(
-                manifest,
-                model,
-                config.queue_capacity,
-                config.event_capacity,
-                frontend.clone(),
-                peers,
-                config.scheduling_policy,
-                config.log_to_stderr,
-            )?
-        });
+        // native worker and reports uncertain drain through StartFailure or close.
+        let runtime = if diffusion_only {
+            ServingRuntime::Diffusion(Arc::new(unsafe {
+                DiffusionRuntime::start_retaining_drain(
+                    manifest,
+                    model,
+                    config.queue_capacity,
+                    config.event_capacity,
+                    peers,
+                    config.diffusion_scheduling_policy,
+                )?
+            }))
+        } else {
+            let delimiters =
+                crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
+            let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
+                frontend.tokenizer(),
+                model.contract.vocabulary,
+                &model.eos_token_ids,
+                &delimiters,
+            )?);
+            let runtime = Arc::new(unsafe {
+                ModelRuntime::start_retaining_drain(
+                    manifest,
+                    model,
+                    config.queue_capacity,
+                    config.event_capacity,
+                    frontend.clone(),
+                    peers,
+                    config.scheduling_policy,
+                    config.diffusion_scheduling_policy,
+                    config.log_to_stderr,
+                )?
+            });
+            ServingRuntime::Text {
+                model: runtime,
+                grammar,
+            }
+        };
         let (shutdown_watch_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
-            model: model.clone(),
+            runtime: runtime.clone(),
+            capabilities,
             frontend,
             images: images.map(Arc::new),
-            grammar,
             frontend_slots: Arc::new(Semaphore::new(config.frontend_workers)),
             ingress_slots: Arc::new(Semaphore::new(ingress_capacity)),
             max_body_bytes: config.max_body_bytes,
@@ -340,7 +601,7 @@ impl Server {
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
-            response_model: models::response_name(model.config(), &config.served_names).to_owned(),
+            response_model: models::response_name(runtime.config(), &config.served_names).to_owned(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -351,7 +612,7 @@ impl Server {
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let runtime_model = model.clone();
+        let runtime_model = runtime.clone();
         let http_alive = Arc::new(AtomicBool::new(false));
         let worker_alive = http_alive.clone();
         let thread = match thread::Builder::new()
@@ -424,7 +685,7 @@ impl Server {
             }) {
             Ok(thread) => thread,
             Err(error) => {
-                let shutdown = model.close();
+                let shutdown = runtime.close();
                 return Err(StartFailure {
                     message: Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot start HTTP thread: {error}"), error))),
                     drained: shutdown.drained,
@@ -434,7 +695,7 @@ impl Server {
         match ready_rx.recv() {
             Ok(Ok(address)) => Ok(Self {
                 address,
-                model,
+                runtime,
                 control: Mutex::new(HttpControl {
                     stop: Some(shutdown_tx),
                     thread: Some(thread),
@@ -446,7 +707,7 @@ impl Server {
             }),
             result => {
                 let returned = thread.join().ok().and_then(Result::err);
-                let shutdown = model.close();
+                let shutdown = runtime.close();
                 Err(StartFailure {
                     message: match result {
                         Ok(Err(error)) => error,
@@ -469,13 +730,17 @@ impl Server {
     pub fn requires_api_key(&self) -> bool {
         self.state.api_key.is_some()
     }
+    /// Structural input/output capabilities derived from the loaded model core.
+    pub fn capabilities(&self) -> &crate::model::CoreCapabilities {
+        &self.state.capabilities
+    }
     /// Both the HTTP serving loop and the native model worker remain live.
     pub fn healthy(&self) -> bool {
-        self.http_alive.load(Ordering::Acquire) && self.model.healthy()
+        self.http_alive.load(Ordering::Acquire) && self.runtime.healthy()
     }
     /// Lock-free telemetry snapshot from the core's persistent worker, when present.
     pub fn persistent_worker_snapshot(&self) -> Option<PersistentWorkerSnapshot> {
-        self.model.persistent_worker_snapshot()
+        self.runtime.persistent_worker_snapshot()
     }
     /// Attach lock-free `AsyncTransfer` channel handles for Prometheus telemetry reporting.
     #[cfg(feature = "runtime-core")]
@@ -483,19 +748,19 @@ impl Server {
         &self,
         channels: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
     ) {
-        self.model.attach_async_transfers(channels);
+        self.runtime.attach_async_transfers(channels);
     }
     /// Attach a VMM sleep/wake controller owned by the loaded model.
     pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
-        self.model.attach_sleep_controller(controller);
+        self.runtime.attach_sleep_controller(controller);
     }
     /// Current VMM sleep state.
     pub fn sleep_status(&self) -> SleepStatus {
-        self.model.sleep_status()
+        self.runtime.sleep_status()
     }
     /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
     pub fn reset_cache(&self) -> Result<CacheResetReport> {
-        self.model.reset_cache()
+        self.runtime.reset_cache()
     }
     pub fn snapshot(&self) -> ServerSnapshot {
         let accepting = *self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,7 +777,7 @@ impl Server {
             ingress_capacity: self.state.ingress_capacity,
             frontend_active: self.state.frontend_capacity.saturating_sub(self.state.frontend_slots.available_permits()),
             frontend_capacity: self.state.frontend_capacity,
-            model: self.model.metrics().snapshot(self.model.config().has_learned_drafts()),
+            model: self.runtime.metrics().snapshot(self.runtime.config().has_learned_drafts()),
         }
     }
     /// Rejects subsequent HTTP generation requests while admitted responses finish.
@@ -531,7 +796,7 @@ impl Server {
                 .store(false, Ordering::Release);
             return;
         }
-        if self.model.sleep_or_transitioning() {
+        if self.runtime.sleep_or_transitioning() {
             // Defer reopening HTTP admission until the sleep lifecycle returns to awake.
             self.state
                 .sleep_paused_admission
@@ -560,16 +825,16 @@ impl Server {
         }
     }
     pub fn wait(&self, timeout: Duration) -> bool {
-        self.model.wait(timeout) && self.healthy()
+        self.runtime.wait(timeout) && self.healthy()
     }
     pub fn start_dashboard(&self) -> std::io::Result<bool> {
         let _control = self.control.lock().unwrap_or_else(|e| e.into_inner());
         let mut dashboard = self.dashboard.lock().unwrap_or_else(|e| e.into_inner());
         if dashboard.is_none() && self.healthy() {
             *dashboard = dashboard::Dashboard::start(
-                self.model.metrics_handle(),
-                format!("{} · {}", self.model.config().model_id, self.address),
-                self.model.config().has_learned_drafts(),
+                self.runtime.metrics_handle(),
+                format!("{} · {}", self.runtime.config().model_id, self.address),
+                self.runtime.config().has_learned_drafts(),
             )?;
         }
         Ok(dashboard.is_some())
@@ -617,7 +882,7 @@ impl Server {
                 }
             }
         }
-        let mut shutdown = self.model.close();
+        let mut shutdown = self.runtime.close();
         if shutdown.error.is_none() { shutdown.error = http_error; }
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown.clone());
         shutdown
@@ -634,10 +899,13 @@ impl Drop for Server {
 fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     Router::new()
         .merge(models::router(
-            state.model.config(),
+            state.runtime.config(),
+            &state.capabilities,
             served_names,
             state.thinking_token_budget,
         ))
+        .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -662,13 +930,13 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
-    if !state.model.healthy() {
+    if !state.runtime.healthy() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable",
         );
     }
-    let sleep = state.model.sleep_status();
+    let sleep = state.runtime.sleep_status();
     if sleep.is_sleeping {
         Json(json!({"status": "sleeping", "level": sleep.level})).into_response()
     } else {
@@ -766,7 +1034,7 @@ async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
             None => return false,
             Some(false) => {}
         }
-        if !state.model.healthy() || started.elapsed() >= timeout {
+        if !state.runtime.healthy() || started.elapsed() >= timeout {
             return false;
         }
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -779,22 +1047,22 @@ fn restore_sleep_paused_admission(state: &HttpState) {
     if state
         .sleep_paused_admission
         .swap(false, Ordering::AcqRel)
-        && state.model.healthy()
+        && state.runtime.healthy()
         && !state.ingress_slots.is_closed()
-        && !state.model.sleep_or_transitioning()
+        && !state.runtime.sleep_or_transitioning()
     {
         *accepting = true;
     }
 }
 
 async fn sleep_status_handler(State(state): State<Arc<HttpState>>) -> Response {
-    if !state.model.healthy() {
+    if !state.runtime.healthy() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable",
         );
     }
-    Json(state.model.sleep_status()).into_response()
+    Json(state.runtime.sleep_status()).into_response()
 }
 
 async fn sleep_handler(
@@ -807,11 +1075,11 @@ async fn sleep_handler(
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     let _admin = state.admin_lock.lock().await;
-    if let Err(err) = state.model.validate_sleep(level) {
+    if let Err(err) = state.runtime.validate_sleep(level) {
         return error(status(&err), err);
     }
     let started = Instant::now();
-    let already_sleeping = state.model.sleep_status().is_sleeping;
+    let already_sleeping = state.runtime.sleep_status().is_sleeping;
     if !already_sleeping {
         let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
         if *accepting {
@@ -827,8 +1095,8 @@ async fn sleep_handler(
         );
     }
     let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
-    let model = state.model.clone();
-    let result = tokio::task::spawn_blocking(move || model.sleep(level, remaining)).await;
+    let runtime = state.runtime.clone();
+    let result = tokio::task::spawn_blocking(move || runtime.sleep(level, remaining)).await;
     match result {
         Ok(Ok(report)) => Json(json!({
             "is_sleeping": true,
@@ -842,7 +1110,7 @@ async fn sleep_handler(
         }))
         .into_response(),
         Ok(Err(err)) => {
-            if !state.model.sleep_status().is_sleeping {
+            if !state.runtime.sleep_status().is_sleeping {
                 restore_sleep_paused_admission(&state);
             }
             error(status(&err), err)
@@ -866,15 +1134,15 @@ async fn wake_up_handler(
         }
     }
     let _admin = state.admin_lock.lock().await;
-    if !state.model.healthy() {
+    if !state.runtime.healthy() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable",
         );
     }
     let started = Instant::now();
-    let model = state.model.clone();
-    let result = tokio::task::spawn_blocking(move || model.wake_up()).await;
+    let runtime = state.runtime.clone();
+    let result = tokio::task::spawn_blocking(move || runtime.wake_up()).await;
     match result {
         Ok(Ok(report)) => {
             restore_sleep_paused_admission(&state);
@@ -906,14 +1174,14 @@ async fn cache_reset_handler(
         }
     }
     let _admin = state.admin_lock.lock().await;
-    if !state.model.healthy() {
+    if !state.runtime.healthy() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable",
         );
     }
-    let model = state.model.clone();
-    match tokio::task::spawn_blocking(move || model.reset_cache()).await {
+    let runtime = state.runtime.clone();
+    match tokio::task::spawn_blocking(move || runtime.reset_cache()).await {
         Ok(Ok(report)) => Json(json!({
             "reset": true,
             "evicted_checkpoints": report.evicted_checkpoints,
@@ -931,7 +1199,7 @@ async fn cache_reset_handler(
 }
 async fn worker_telemetry(State(state): State<Arc<HttpState>>) -> Response {
     worker_telemetry_response(
-        state.model.persistent_worker_snapshot(),
+        state.runtime.persistent_worker_snapshot(),
         state.started.elapsed(),
         SystemTime::now(),
     )
@@ -965,25 +1233,25 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     let input_metrics = metrics::input_metrics(
-        state.model.input_store().map(|store| store.stats()).unwrap_or_default(),
+        state.runtime.input_store().map(|store| store.stats()).unwrap_or_default(),
         state.images.as_ref().map(|processor| processor.preparation_counts()).unwrap_or_default(),
     );
     if format == metrics::Format::Json {
-        let learned_drafter = state.model.config().has_learned_drafts();
-        let snapshot = state.model.metrics().snapshot(learned_drafter);
+        let learned_drafter = state.runtime.config().has_learned_drafts();
+        let snapshot = state.runtime.metrics().snapshot(learned_drafter);
         let mut value = snapshot.json(learned_drafter);
         if let Some(object) = value.as_object_mut() {
             object.insert("first_response".into(), serde_json::to_value(first_response).unwrap());
             for (name, _, _, count) in input_metrics {
                 object.insert(name.into(), count.into());
             }
-            if let Some(worker) = state.model.persistent_worker_snapshot() {
+            if let Some(worker) = state.runtime.persistent_worker_snapshot() {
                 object.insert("persistent_worker".into(), serde_json::to_value(worker).unwrap());
             }
         }
         return ([(header::VARY, "accept")], Json(value)).into_response();
     }
-    let mut text = state.model.metrics().render();
+    let mut text = state.runtime.metrics().render();
     for (name, help, value) in [
         ("first_response_samples", "Retained eligible server-side first-response samples in the rolling window.", first_response.samples),
         ("first_response_window_seconds", "Retention window for first-response observations.", first_response.window_seconds),
@@ -1126,7 +1394,7 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
 fn admit_generation(
     state: &HttpState,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
-    if !state.model.healthy() {
+    if !state.runtime.healthy() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable".into(),
@@ -1135,7 +1403,7 @@ fn admit_generation(
     match acquire_ingress(&state.accepting, &state.ingress_slots) {
         Ok(permit) => Ok(Arc::new(permit)),
         Err(IngressRejection::Paused) => {
-            let message = if state.model.sleep_status().is_sleeping {
+            let message = if state.runtime.sleep_status().is_sleeping {
                 "server is sleeping"
             } else {
                 "HTTP admission is paused"

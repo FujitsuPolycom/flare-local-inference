@@ -229,7 +229,7 @@ pub(super) struct Metrics {
     verification_drafts: AtomicU64,
     verification_rounds: AtomicU64,
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 5],
+    pub http_requests: [AtomicU64; 7],
     pub completed: AtomicU64,
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
@@ -237,7 +237,7 @@ pub(super) struct Metrics {
     replay_gpu_ns: AtomicU64,
     replay_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
-    launches: [AtomicU64; 9],
+    launches: [AtomicU64; 12],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -424,6 +424,9 @@ impl Metrics {
         }
     }
 
+    pub const HTTP_REQUEST_IMAGES_GENERATIONS: usize = 5;
+    pub const HTTP_REQUEST_IMAGES_EDITS: usize = 6;
+
     pub fn launched(&self, kind: GraphKind) {
         let index = match kind {
             GraphKind::Init => 0,
@@ -435,9 +438,9 @@ impl Metrics {
             GraphKind::Snapshot => 6,
             GraphKind::Speculative => 7,
             GraphKind::Mixed => 8,
-            GraphKind::DiffusionEncode
-            | GraphKind::DiffusionDenoise
-            | GraphKind::DiffusionDecode => return,
+            GraphKind::DiffusionEncode => 9,
+            GraphKind::DiffusionDenoise => 10,
+            GraphKind::DiffusionDecode => 11,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
@@ -492,6 +495,12 @@ impl Metrics {
             self.mixed_grammar_decode_steps
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn diffusion_scheduler(&self, active: usize, free: usize, retiring: usize) {
+        self.active_requests.store(active as u64, Ordering::Relaxed);
+        self.free_slots.store(free as u64, Ordering::Relaxed);
+        self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
     }
 
     pub fn scheduler(&self, stats: SchedulerStats) {
@@ -1024,6 +1033,8 @@ impl Metrics {
             "messages",
             "responses",
             "count_tokens",
+            "images_generations",
+            "images_edits",
         ]
         .into_iter()
         .zip(&self.http_requests)
@@ -1321,6 +1332,9 @@ impl Metrics {
             "snapshot",
             "speculative",
             "mixed",
+            "diffusion_encode",
+            "diffusion_denoise",
+            "diffusion_decode",
         ]
         .into_iter()
         .zip(&self.launches)
@@ -2141,8 +2155,13 @@ mod tests {
             text.lines()
                 .filter(|line| line.starts_with("flare_graph_launches_total{"))
                 .count(),
-            9
+            12
         );
+        assert!(text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_encode\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_denoise\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_decode\"} 0\n"));
     }
     #[test]
     fn persistent_worker_prometheus_metrics_render_only_when_present() {

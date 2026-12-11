@@ -131,7 +131,7 @@ fn responses_tool_fixture() -> Fixture {
 }
 
 fn ws_test_state(
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
 ) -> Arc<crate::server::HttpState> {
     http_state_for(responses_tool_fixture(), sender, api_key, &[])
@@ -246,7 +246,7 @@ async fn read_ws_json(
 
 #[tokio::test]
 async fn http_responses_remains_stateless_and_rejects_plain_get() {
-    let (sender, _receiver) = mpsc::sync_channel::<Vec<Incoming>>(4);
+    let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(4);
     let state = ws_test_state(sender, None);
     let app = router(state.clone(), &[], state.max_body_bytes);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -273,7 +273,7 @@ async fn http_responses_remains_stateless_and_rejects_plain_get() {
 
 #[tokio::test]
 async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_auth() {
-    let (sender, receiver) = mpsc::sync_channel::<Vec<Incoming>>(8);
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
     let state = ws_test_state(sender, Some("secret-key".into()));
     let frontend = state.frontend.clone();
     let app = router(state.clone(), &[], state.max_body_bytes);
@@ -378,7 +378,8 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
             "Stateless baseline.",
         ];
         for reply in replies {
-            let Ok(mut batch) = receiver.recv() else { break };
+            let Ok(message) = receiver.recv() else { break };
+            let mut batch = message.into_text();
             let incoming = batch.remove(0);
             worker_prompts
                 .lock()
@@ -542,7 +543,7 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
 
 #[tokio::test]
 async fn websocket_disconnect_and_cancel_abort_generation_and_release_permits() {
-    let (sender, receiver) = mpsc::sync_channel::<Vec<Incoming>>(8);
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
     let state = ws_test_state(sender, None);
     let frontend = state.frontend.clone();
     let app = router(state.clone(), &[], state.max_body_bytes);
@@ -568,7 +569,8 @@ async fn websocket_disconnect_and_cancel_abort_generation_and_release_permits() 
     ))
     .await
     .unwrap();
-    let incoming1 = tokio::task::spawn_blocking(move || receiver.recv().unwrap().remove(0))
+    let incoming1 =
+        tokio::task::spawn_blocking(move || receiver.recv().unwrap().into_text().remove(0))
         .await
         .unwrap();
     let cancel1 = incoming1.cancelled.clone();
@@ -593,7 +595,7 @@ async fn websocket_disconnect_and_cancel_abort_generation_and_release_permits() 
     }
 
     // Case 2: Explicit `response.cancel` cancels the active turn, does not cache it, and keeps the socket usable.
-    let (sender2, receiver2) = mpsc::sync_channel::<Vec<Incoming>>(8);
+    let (sender2, receiver2) = mpsc::sync_channel::<WorkerMessage>(8);
     let state2 = ws_test_state(sender2, None);
     let frontend2 = state2.frontend.clone();
     let app2 = router(state2.clone(), &[], state2.max_body_bytes);
@@ -619,9 +621,9 @@ async fn websocket_disconnect_and_cancel_abort_generation_and_release_permits() 
     .unwrap();
     let (tx_rec, rx_rec) = tokio::sync::oneshot::channel();
     let worker2 = thread::spawn(move || {
-        let first = receiver2.recv().unwrap().remove(0);
+        let first = receiver2.recv().unwrap().into_text().remove(0);
         let _ = tx_rec.send(first);
-        let second = receiver2.recv().unwrap().remove(0);
+        let second = receiver2.recv().unwrap().into_text().remove(0);
         feed_reply(second, &frontend2, "after cancel");
     });
     let incoming2 = rx_rec.await.unwrap();
@@ -694,7 +696,7 @@ async fn websocket_disconnect_and_cancel_abort_generation_and_release_permits() 
 #[tokio::test]
 async fn websocket_rapid_sequential_pipelining_never_rejects_next_turn() {
     let turns = 25usize;
-    let (sender, receiver) = mpsc::sync_channel::<Vec<Incoming>>(16);
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(16);
     let state = ws_test_state(sender, None);
     let frontend = state.frontend.clone();
     let app = router(state.clone(), &[], state.max_body_bytes);
@@ -707,7 +709,7 @@ async fn websocket_rapid_sequential_pipelining_never_rejects_next_turn() {
 
     let worker = thread::spawn(move || {
         for turn in 0..turns {
-            let incoming = receiver.recv().unwrap().remove(0);
+            let incoming = receiver.recv().unwrap().into_text().remove(0);
             feed_reply(incoming, &frontend, &format!("reply-{turn}"));
         }
     });
@@ -753,7 +755,7 @@ async fn websocket_rapid_sequential_pipelining_never_rejects_next_turn() {
 
 #[tokio::test]
 async fn websocket_control_errors_and_cancel_preserve_prior_cache_and_sequence() {
-    let (sender, receiver) = mpsc::sync_channel::<Vec<Incoming>>(8);
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
     let state = ws_test_state(sender, None);
     let frontend = state.frontend.clone();
     let app = router(state.clone(), &[], state.max_body_bytes);
@@ -767,13 +769,13 @@ async fn websocket_control_errors_and_cancel_preserve_prior_cache_and_sequence()
     let (tx_turn2, rx_turn2) = tokio::sync::oneshot::channel();
     let worker = thread::spawn(move || {
         // Turn 1 completes normally.
-        let t1 = receiver.recv().unwrap().remove(0);
+        let t1 = receiver.recv().unwrap().into_text().remove(0);
         feed_reply(t1, &frontend, "first answer");
         // Turn 2 is handed to the test so it stays active until cancelled.
-        let t2 = receiver.recv().unwrap().remove(0);
+        let t2 = receiver.recv().unwrap().into_text().remove(0);
         let _ = tx_turn2.send(t2);
         // Turn 3 chains from Turn 1 after Turn 2 is cancelled.
-        let t3 = receiver.recv().unwrap().remove(0);
+        let t3 = receiver.recv().unwrap().into_text().remove(0);
         feed_reply(t3, &frontend, "third answer");
     });
 
@@ -940,7 +942,7 @@ async fn websocket_control_errors_and_cancel_preserve_prior_cache_and_sequence()
 
 #[tokio::test]
 async fn websocket_oversized_entry_clears_connection_local_cache() {
-    let (sender, _receiver) = mpsc::sync_channel::<Vec<Incoming>>(4);
+    let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(4);
     let state = ws_test_state(sender, None);
     let app = axum::Router::new()
         .route(

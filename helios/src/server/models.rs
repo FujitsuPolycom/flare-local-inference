@@ -6,7 +6,7 @@
 
 //! Model discovery uses the same effective configuration as request admission.
 
-use crate::model::ModelConfig;
+use crate::model::{CoreCapabilities, Modality, ModelConfig};
 use axum::{
     Json, Router,
     extract::{Path, State, rejection::JsonRejection},
@@ -25,6 +25,7 @@ use std::{
 
 struct ModelCatalog {
     card: Value,
+    model_info: Value,
     names: HashSet<String>,
     ollama_model: Value,
     ollama_info: Value,
@@ -41,6 +42,7 @@ pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [Strin
 impl ModelCatalog {
     fn new(
         model: &ModelConfig,
+        capabilities: &CoreCapabilities,
         served_names: &[String],
         thinking_token_budget: Option<u32>,
     ) -> Self {
@@ -87,6 +89,100 @@ impl ModelCatalog {
                 })
             })
             .collect();
+        let produces_text = capabilities.produces(Modality::Text);
+        let produces_image = capabilities.produces(Modality::Image);
+        let accepts_image = capabilities.accepts(Modality::Image);
+        let vocab_size = if produces_text {
+            model.contract.vocabulary
+        } else {
+            model.contract.input_vocabulary
+        };
+        let mut flare = serde_json::Map::new();
+        flare.insert("vocab_size".into(), json!(vocab_size));
+        flare.insert("max_concurrency".into(), json!(model.limits.max_active));
+        flare.insert("core_parameters".into(), json!(core_parameters));
+        if produces_text {
+            flare.insert("max_top_logprobs".into(), json!(model.max_top_logprobs));
+            flare.insert(
+                "prefill_chunk_size".into(),
+                json!(model.limits.prefill_chunk_size),
+            );
+            flare.insert("default_max_tokens".into(), json!(model.max_new_tokens));
+            flare.insert("sampling_defaults".into(), json!(model.sampling_defaults));
+            flare.insert(
+                "thinking_token_budget".into(),
+                json!(thinking_token_budget),
+            );
+            flare.insert("sampling_ranges".into(), json!(model.sampling_ranges));
+        }
+        if accepts_image || produces_text {
+            flare.insert(
+                "max_images_per_prompt".into(),
+                json!(limits.map_or(0, |l| l.max_images)),
+            );
+            flare.insert(
+                "max_image_tokens_per_prompt".into(),
+                json!(limits.map_or(0, |l| l.max_image_tokens_per_prompt())),
+            );
+            flare.insert(
+                "image_feature_window_tokens".into(),
+                json!(model.contract.vision.features_per_request),
+            );
+            flare.insert(
+                "max_image_tokens_per_image".into(),
+                json!(limits.map_or(0, |l| l.max_image_tokens_per_image())),
+            );
+            flare.insert(
+                "max_image_pixels".into(),
+                json!(limits.map_or(0, |l| l.max_input_pixels)),
+            );
+            flare.insert(
+                "max_image_bytes".into(),
+                json!(limits.map_or(0, |l| l.max_encoded_bytes)),
+            );
+        }
+        if produces_image {
+            let resolutions: Vec<String> = capabilities
+                .image_outputs
+                .iter()
+                .map(|variant| format!("{}x{}", variant.width, variant.height))
+                .collect();
+            let default_resolution = capabilities
+                .default_image_output()
+                .map(|variant| format!("{}x{}", variant.width, variant.height))
+                .unwrap_or_default();
+            flare.insert("resolutions".into(), json!(resolutions));
+            flare.insert("default_resolution".into(), json!(default_resolution));
+            flare.insert("image_editing".into(), json!(capabilities.image_editing));
+        }
+        if let Some(bounds) = capabilities.iteration_bounds {
+            flare.insert(
+                "steps".into(),
+                json!({
+                    "default": bounds.default_steps,
+                    "min": bounds.min_steps,
+                    "max": bounds.max_steps,
+                }),
+            );
+        }
+        let input_modalities: Vec<&str> = capabilities
+            .input_modalities
+            .iter()
+            .map(|modality| modality.as_str())
+            .collect();
+        let output_modalities: Vec<&str> = capabilities
+            .output_modalities
+            .iter()
+            .map(|modality| modality.as_str())
+            .collect();
+        let architecture = json!({
+            "modality": format!("{}->{}", input_modalities.join("+"), output_modalities.join("+")),
+            "input_modalities": &input_modalities,
+            "output_modalities": &output_modalities,
+        });
+        flare.insert("input_modalities".into(), json!(&input_modalities));
+        flare.insert("output_modalities".into(), json!(&output_modalities));
+        let flare_metadata = Value::Object(flare);
         // Match vLLM's ModelCard / ModelPermission wire fields while
         // advertising only features supported by this server.
         let card = json!({
@@ -97,13 +193,14 @@ impl ModelCatalog {
             "root": model.model_id,
             "parent": null,
             "max_model_len": model.limits.max_sequence_tokens,
+            "architecture": architecture,
             "permission": [{
                 "id": format!("modelperm-{created}-0"),
                 "object": "model_permission",
                 "created": created,
                 "allow_create_engine": false,
-                "allow_sampling": true,
-                "allow_logprobs": model.max_top_logprobs != 0,
+                "allow_sampling": produces_text,
+                "allow_logprobs": capabilities.logprobs && model.max_top_logprobs != 0,
                 "allow_search_indices": false,
                 "allow_view": true,
                 "allow_fine_tuning": false,
@@ -111,39 +208,72 @@ impl ModelCatalog {
                 "group": null,
                 "is_blocking": false,
             }],
-            "flare": {
-                "vocab_size": model.contract.vocabulary,
-                "max_top_logprobs": model.max_top_logprobs,
-                "max_concurrency": model.limits.max_active,
-                "prefill_chunk_size": model.limits.prefill_chunk_size,
-                "default_max_tokens": model.max_new_tokens,
-                "sampling_defaults": model.sampling_defaults,
-                "thinking_token_budget": thinking_token_budget,
-                "sampling_ranges": model.sampling_ranges,
-                "core_parameters": core_parameters,
-                "max_images_per_prompt": limits.map_or(0, |l| l.max_images),
-                "max_image_tokens_per_prompt": limits.map_or(0, |l| l.max_image_tokens_per_prompt()),
-                "image_feature_window_tokens": model.contract.vision.features_per_request,
-                "max_image_tokens_per_image": limits.map_or(0, |l| l.max_image_tokens_per_image()),
-                "max_image_pixels": limits.map_or(0, |l| l.max_input_pixels),
-                "max_image_bytes": limits.map_or(0, |l| l.max_encoded_bytes),
-                "input_modalities": if model.contract.vision.enabled() {
-                    vec!["text", "image"]
-                } else {
-                    vec!["text"]
-                },
-                "output_modalities": ["text"],
-            },
+            "flare": flare_metadata,
         });
-        let mut capabilities = vec!["completion"];
-        if model.contract.vision.enabled() {
-            capabilities.push("vision");
+        let mode = if produces_text {
+            "chat"
+        } else if produces_image {
+            "image_generation"
+        } else if capabilities.produces(Modality::Video) {
+            "video_generation"
+        } else {
+            "chat"
+        };
+        let mut supported_endpoints = Vec::new();
+        if produces_text {
+            supported_endpoints.extend([
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/v1/messages",
+                "/v1/completions",
+            ]);
+        }
+        if produces_image {
+            supported_endpoints.push("/v1/images/generations");
+            if capabilities.image_editing {
+                supported_endpoints.push("/v1/images/edits");
+            }
+        }
+        let mut info_fields = serde_json::Map::new();
+        info_fields.insert("mode".into(), json!(mode));
+        info_fields.insert("supported_endpoints".into(), json!(supported_endpoints));
+        info_fields.insert("supports_vision".into(), json!(accepts_image));
+        info_fields.insert(
+            "max_input_tokens".into(),
+            json!(model.limits.max_sequence_tokens),
+        );
+        if produces_image {
+            let resolutions: Vec<String> = capabilities
+                .image_outputs
+                .iter()
+                .map(|variant| format!("{}x{}", variant.width, variant.height))
+                .collect();
+            let default_resolution = capabilities
+                .default_image_output()
+                .map(|variant| format!("{}x{}", variant.width, variant.height))
+                .unwrap_or_default();
+            info_fields.insert("supported_sizes".into(), json!(resolutions));
+            info_fields.insert("default_size".into(), json!(default_resolution));
+        }
+        let model_info = json!({
+            "model_name": id,
+            "model_info": Value::Object(info_fields),
+        });
+        let mut ollama_capabilities = Vec::new();
+        if produces_text {
+            ollama_capabilities.push("completion");
+        }
+        if accepts_image {
+            ollama_capabilities.push("vision");
         }
         if model.contract.frontend.tools.is_some() {
-            capabilities.push("tools");
+            ollama_capabilities.push("tools");
         }
         if model.contract.frontend.reasoning.is_some() {
-            capabilities.push("thinking");
+            ollama_capabilities.push("thinking");
+        }
+        if produces_image {
+            ollama_capabilities.push("image_generation");
         }
         let details = json!({
             "parent_model": "",
@@ -155,11 +285,11 @@ impl ModelCatalog {
         });
         let ollama_info = json!({
             "details": details,
-            "capabilities": capabilities,
+            "capabilities": ollama_capabilities,
             "model_info": {
                 "general.name": id,
                 "flare.context_length": model.limits.max_sequence_tokens,
-                "flare.vocab_size": model.contract.vocabulary,
+                "flare.vocab_size": vocab_size,
             },
         });
         // Discovery clients cache /api/show by digest, including across server restarts.
@@ -176,6 +306,7 @@ impl ModelCatalog {
         });
         Self {
             card,
+            model_info,
             names,
             ollama_model,
             ollama_info,
@@ -185,6 +316,7 @@ impl ModelCatalog {
 
 pub(super) fn router<S>(
     model: &ModelConfig,
+    capabilities: &CoreCapabilities,
     served_names: &[String],
     thinking_token_budget: Option<u32>,
 ) -> Router<S>
@@ -195,10 +327,13 @@ where
         .route("/v1/models", get(list))
         // A wildcard also accepts repository IDs such as organization/model.
         .route("/v1/models/{*model}", get(retrieve))
+        .route("/v1/model/info", get(model_info))
+        .route("/model/info", get(model_info))
         .route("/api/tags", get(ollama_list))
         .route("/api/show", post(ollama_show))
         .with_state(Arc::new(ModelCatalog::new(
             model,
+            capabilities,
             served_names,
             thinking_token_budget,
         )))
@@ -252,6 +387,10 @@ async fn ollama_show(
 
 async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [&catalog.card]}))
+}
+
+async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+    Json(json!({"data": [&catalog.model_info]}))
 }
 
 async fn retrieve(State(catalog): State<Arc<ModelCatalog>>, Path(model): Path<String>) -> Response {
@@ -322,10 +461,15 @@ mod tests {
         }
     }
 
+    fn capabilities_for(model: &ModelConfig) -> CoreCapabilities {
+        let manifest = crate::model::testing::manifest(model);
+        CoreCapabilities::from_contract(&model.contract, &manifest).unwrap()
+    }
+
     #[test]
     fn metadata_reports_effective_limits_and_prepared_modalities() {
         let mut model = config();
-        let text = ModelCatalog::new(&model, &[], None).card;
+        let text = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
         assert_eq!(text["max_model_len"], 8192);
         assert_eq!(text["flare"]["max_concurrency"], 3);
         assert_eq!(text["flare"]["prefill_chunk_size"], 512);
@@ -356,7 +500,8 @@ mod tests {
                 range: None,
             },
         ];
-        let parameter_card = ModelCatalog::new(&model, &[], None).card;
+        let parameter_card =
+            ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
         assert_eq!(
             parameter_card["flare"]["core_parameters"],
             json!([
@@ -373,6 +518,14 @@ mod tests {
         );
         assert_eq!(text["flare"]["input_modalities"], json!(["text"]));
         assert_eq!(text["flare"]["output_modalities"], json!(["text"]));
+        assert_eq!(
+            text["architecture"],
+            json!({
+                "modality": "text->text",
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+            })
+        );
         assert_eq!(text["flare"]["max_images_per_prompt"], 0);
         assert_eq!(text["flare"]["max_image_tokens_per_image"], 0);
         assert_eq!(text["flare"]["max_image_pixels"], 0);
@@ -385,7 +538,7 @@ mod tests {
 
         assert_eq!(text["flare"]["max_top_logprobs"], 0);
         model.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
-        let logprobs = ModelCatalog::new(&model, &[], None).card;
+        let logprobs = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
         assert_eq!(logprobs["permission"][0]["allow_logprobs"], true);
         assert_eq!(
             logprobs["flare"]["max_top_logprobs"],
@@ -399,11 +552,19 @@ mod tests {
             patches_per_feature: 4,
             patch_capacities: vec![1024],
         };
-        let vision = ModelCatalog::new(&model, &[], None).card;
+        let vision = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
         assert_eq!(vision["max_model_len"], 4096);
         assert_eq!(
             vision["flare"]["input_modalities"],
             json!(["text", "image"])
+        );
+        assert_eq!(
+            vision["architecture"],
+            json!({
+                "modality": "text+image->text",
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+            })
         );
         assert_eq!(
             vision["flare"]["max_images_per_prompt"],
@@ -429,7 +590,8 @@ mod tests {
             (vec!["organization/model", "alias"], "organization/model"),
         ] {
             let aliases = aliases.into_iter().map(String::from).collect::<Vec<_>>();
-            let catalog = ModelCatalog::new(&config(), &aliases, None);
+            let model = config();
+            let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &aliases, None);
             assert_eq!(catalog.card["id"], expected);
             assert_eq!(catalog.card["root"], "organization/model");
             assert!(catalog.names.contains("organization/model"));
@@ -498,7 +660,7 @@ mod tests {
                         wrapping_newlines: 0,
                         terminal_markers: vec![],
                     });
-                    let catalog = ModelCatalog::new(&model, &[], None);
+                    let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &[], None);
                     let capabilities = catalog.ollama_info["capabilities"].as_array().unwrap();
                     assert!(capabilities.contains(&json!("completion")));
                     assert_eq!(capabilities.contains(&json!("vision")), vision);
@@ -516,22 +678,25 @@ mod tests {
     #[test]
     fn ollama_digest_invalidates_cached_metadata() {
         let mut model = config();
-        let original = ModelCatalog::new(&model, &[], None).ollama_model["digest"].clone();
+        let caps = capabilities_for(&model);
+        let original = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
         assert_eq!(
             original,
-            ModelCatalog::new(&model, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
         );
         model.limits.max_sequence_tokens /= 2;
-        let reduced = ModelCatalog::new(&model, &[], None).ollama_model["digest"].clone();
+        let reduced = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
         assert_ne!(original, reduced);
         model.identity[0] = 1;
         assert_ne!(
             reduced,
-            ModelCatalog::new(&model, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
         );
+        let fresh = config();
         assert_ne!(
             original,
-            ModelCatalog::new(&config(), &["alias".into()], None).ollama_model["digest"]
+            ModelCatalog::new(&fresh, &capabilities_for(&fresh), &["alias".into()], None)
+                .ollama_model["digest"]
         );
     }
 
@@ -545,7 +710,8 @@ mod tests {
             "alias with space",
         ]
         .map(String::from);
-        let router = router::<()>(&config(), &aliases, None)
+        let model = config();
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None)
             .layer(axum::extract::DefaultBodyLimit::max(1024));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -613,7 +779,8 @@ mod tests {
             "alias with space",
         ]
         .map(String::from);
-        let router = router::<()>(&config(), &aliases, Some(1536));
+        let model = config();
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, Some(1536));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -643,6 +810,22 @@ mod tests {
                 assert_eq!(&retrieved, card);
             }
             assert_eq!(get(address, "/v1/models").1, list);
+            let (status, info) = get(address, "/v1/model/info");
+            assert_eq!(status, 200);
+            assert_eq!(info["data"][0]["model_name"], "alias");
+            assert_eq!(info["data"][0]["model_info"]["mode"], "chat");
+            assert_eq!(
+                info["data"][0]["model_info"]["supported_endpoints"],
+                json!([
+                    "/v1/chat/completions",
+                    "/v1/responses",
+                    "/v1/messages",
+                    "/v1/completions"
+                ])
+            );
+            assert_eq!(info["data"][0]["model_info"]["supports_vision"], false);
+            assert_eq!(info["data"][0]["model_info"]["max_input_tokens"], 8192);
+            assert_eq!(get(address, "/model/info"), (200, info));
             for path in ["/v1/models/unknown", "/v1/models/organization/model/extra"] {
                 let (status, error) = get(address, path);
                 assert_eq!(status, 404);

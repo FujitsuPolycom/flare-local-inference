@@ -309,14 +309,16 @@
     `helios/src/server/runtime.rs`. Close when verified end-to-end on a
     multi-host RoCE cluster.
 
-[ ] Implement unified iterative diffusion and omni scheduling (`plan_unified`
-    and diffusion cost modeling in `RequestScheduler`), wire `CoreCapabilities`
-    into `/v1/models`, `/api/show`, and HTTP route admission, and implement
-    serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
-    `AUDIO_PCM_F32`. Close each item when implemented, covered by scheduler/API
-    and lifecycle tests, and the corresponding `designed, not implemented`
-    markers in helios/model-contract.md and docs/scheduling-runtime-design.md
-    are removed.
+[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
+    `AUDIO_PCM_F32`. Close each modality when implemented, covered by
+    scheduler/API and lifecycle tests, and the corresponding `designed, not
+    implemented` marker in helios/model-contract.md is removed.
+
+[ ] Support zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
+    for pure-diffusion runtimes (`ServingRuntime::Diffusion`, currently
+    returning HTTP 400). Close when `DiffusionRuntime` drains in-flight steps
+    and coordinates `SleepController`, covered by CPU and Blackwell GPU
+    sleep/wake tests, and the limitation in docs/api.md is removed.
 
 [ ] Support cross-rank bulk output gathering and agreement for `OutputReadback`
     bindings with `rank_zero_only = false` on multi-rank deployments

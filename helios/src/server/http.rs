@@ -353,15 +353,15 @@ pub(super) async fn start_generation(
                     .thinking_token_budget
                     .map(|tokens| super::inference::ThinkingBudget::Required(u64::from(tokens))));
         }
+        let (model, grammar) = prepare_state.text_runtime().map_err(PreparationError::Failure)?;
         let tool_grammars = decoded
             .request
             .tools
             .iter()
             .filter_map(|tool| {
-                tool.grammar.as_ref().map(|grammar| {
-                    prepare_state
-                        .grammar
-                        .compile_text(&grammar.syntax, &grammar.source)
+                tool.grammar.as_ref().map(|tool_grammar| {
+                    grammar
+                        .compile_text(&tool_grammar.syntax, &tool_grammar.source)
                         .map(|compiled| (tool.native_name(), compiled))
                         .map_err(preparation_error)
                 })
@@ -397,7 +397,7 @@ pub(super) async fn start_generation(
             None
         };
         let strict_validators = request::compile_strict_validators_requiring_raw(
-            &prepare_state.grammar,
+            grammar,
             &decoded.request,
         )
         .map_err(preparation_error)?;
@@ -409,12 +409,12 @@ pub(super) async fn start_generation(
                 request::prepare_validated_inference_with_prefix(
                     &prepare_state.frontend,
                     prepare_state.images.as_deref(),
-                    &prepare_state.grammar,
-                    prepare_state.model.config(),
+                    grammar,
+                    model.config(),
                     &decoded.request,
                     index,
                     count || warmup_only,
-                    prepare_state.model.input_store(),
+                    model.input_store(),
                     if index == 0 {
                         previous_prefix.as_deref()
                     } else {
@@ -524,12 +524,26 @@ pub(super) async fn start_generation(
         state.run,
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
+    let (model, _) = match state.text_runtime() {
+        Ok(pair) => pair,
+        Err(e) => {
+            if state.log_to_stderr {
+                log_failure(&id, "admission", &e);
+            }
+            let (status, body) = failure_body(&state, protocol, e);
+            return StartGenerationResult::Error {
+                status,
+                body,
+                request_id: Some(id),
+            };
+        }
+    };
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
         let observation = (continuous_usage || (observation.token_ids && size == 1))
             .then_some(observation.timestamps);
-        state.model.generate_for_output(prompts, observation)
+        model.generate_for_output(prompts, observation)
     };
     let mut generation = match submitted {
         Ok(g) => g,
@@ -611,7 +625,7 @@ pub(super) async fn start_generation(
             .into_iter()
             .map(|config| {
                 let mut decoder = output::Decoder::<crate::output::OutputPipeline>::new(
-                    &state.frontend, &state.model.config().eos_token_ids, config);
+                    &state.frontend, &state.runtime.config().eos_token_ids, config);
                 if decoded.request.options.logprobs.is_some() { decoder.track_logprobs(&state.frontend, protocol == Protocol::Responses); }
                 decoder
             })
@@ -908,8 +922,16 @@ pub(super) async fn generate(
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";
-    state.model.metrics().http_requests[protocol.request_metric(count)]
+    state.runtime.metrics().http_requests[protocol.request_metric(count)]
         .fetch_add(1, Ordering::Relaxed);
+    if let Err(failure) = state.text_runtime() {
+        let id = format!(
+            "err-{:016x}-{}",
+            state.run,
+            state.ids.fetch_add(1, Ordering::Relaxed)
+        );
+        return rejection(&state, protocol, &id, "admission", failure);
+    }
 
     if protocol == Protocol::Messages
         && request

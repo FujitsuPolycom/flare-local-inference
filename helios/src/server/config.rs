@@ -46,6 +46,7 @@ fn load_frontend_inner(
     object: &serde_json::Map<String, Value>,
     frontend_settings: &FrontendSettings,
     contract_frontend: &crate::model::contract::FrontendContract,
+    require_boundary_marks: bool,
 ) -> Result<Frontend> {
     let assets = object
         .get("assets")
@@ -99,15 +100,16 @@ fn load_frontend_inner(
     defaults
         .entry("add_generation_prompt")
         .or_insert(Value::Bool(true));
-    let frontend = Frontend::load_with_settings(
-        FrontendAssets {
-            tokenizer: asset("tokenizer")?,
-            tokens: frontend_settings.tokenizer.clone(),
-            chat_template: jinja.then(|| asset("chat_template")).transpose()?,
-        },
-        defaults,
-        frontend_settings,
-    )?;
+    let assets = FrontendAssets {
+        tokenizer: asset("tokenizer")?,
+        tokens: frontend_settings.tokenizer.clone(),
+        chat_template: jinja.then(|| asset("chat_template")).transpose()?,
+    };
+    let frontend = if require_boundary_marks {
+        Frontend::load_with_settings(assets, defaults, frontend_settings)?
+    } else {
+        Frontend::load_with_settings_unmarked(assets, defaults, frontend_settings)?
+    };
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
     let frontend = frontend.with_controls(declared);
     frontend.prepare_token_bytes()?;
@@ -143,7 +145,12 @@ pub(crate) fn preload_frontend(server_config: &Value) -> Result<PreloadedFronten
             error,
         ))
     })?;
-    let frontend = load_frontend_inner(object, &frontend_settings, &contract.frontend)?;
+    let frontend = load_frontend_inner(
+        object,
+        &frontend_settings,
+        &contract.frontend,
+        !contract.is_diffusion_only(),
+    )?;
     Ok(PreloadedFrontend {
         key: frontend_cache_key(object),
         frontend,
@@ -223,30 +230,52 @@ impl Bootstrap {
                 error,
             ))
         })?;
-        let mut sampling = object
-            .get("sampling_defaults")
-            .and_then(Value::as_object)
-            .ok_or("prepared sampling defaults are required")?
-            .clone();
-        let sampling_ranges: crate::model::SamplingRanges = serde_json::from_value(
-            sampling
-                .remove("ranges")
-                .unwrap_or_else(|| serde_json::json!({})),
+        let contract: crate::model::PreparedContract = serde_json::from_value(
+            object
+                .get("model_contract")
+                .ok_or("model_contract metadata is required")?
+                .clone(),
         )
         .map_err(|error| {
             crate::ExecutionError::Manifest(crate::Failure::caused_by(
-                "invalid prepared sampling ranges",
+                format!("invalid model_contract metadata: {error}"),
                 error,
             ))
         })?;
-        let sampling_defaults: crate::model::SamplingParameters =
-            serde_json::from_value(Value::Object(sampling)).map_err(|error| {
-                crate::ExecutionError::Manifest(crate::Failure::caused_by(
-                    "invalid prepared sampling defaults",
-                    error,
-                ))
-            })?;
-        sampling_ranges.validate(&sampling_defaults)?;
+        let (sampling_defaults, sampling_ranges) =
+            if contract.is_diffusion_only() && object.get("sampling_defaults").is_none_or(Value::is_null)
+            {
+                (
+                    crate::model::SamplingParameters::default(),
+                    crate::model::SamplingRanges::default(),
+                )
+            } else {
+                let mut sampling = object
+                    .get("sampling_defaults")
+                    .and_then(Value::as_object)
+                    .ok_or("prepared sampling defaults are required")?
+                    .clone();
+                let sampling_ranges: crate::model::SamplingRanges = serde_json::from_value(
+                    sampling
+                        .remove("ranges")
+                        .unwrap_or_else(|| serde_json::json!({})),
+                )
+                .map_err(|error| {
+                    crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                        "invalid prepared sampling ranges",
+                        error,
+                    ))
+                })?;
+                let sampling_defaults: crate::model::SamplingParameters =
+                    serde_json::from_value(Value::Object(sampling)).map_err(|error| {
+                        crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                            "invalid prepared sampling defaults",
+                            error,
+                        ))
+                    })?;
+                sampling_ranges.validate(&sampling_defaults)?;
+                (sampling_defaults, sampling_ranges)
+            };
 
         if identity.len() != 64 || !identity.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("model identity must be 64 hexadecimal characters".into());
@@ -261,18 +290,7 @@ impl Bootstrap {
                     ))
                 })?;
         }
-        let contract = serde_json::from_value(
-            object
-                .get("model_contract")
-                .ok_or("model_contract metadata is required")?
-                .clone(),
-        )
-        .map_err(|error| {
-            crate::ExecutionError::Manifest(crate::Failure::caused_by(
-                format!("invalid model_contract metadata: {error}"),
-                error,
-            ))
-        })?;
+        let diffusion_only = contract.is_diffusion_only();
         let prepared_sequence_tokens = usize::try_from(integer("max_sequence_tokens", None)?)
             .map_err(|_| "prepared context extent overflow")?;
         let mut model = ModelConfig {
@@ -291,20 +309,23 @@ impl Bootstrap {
                 )?)
                 .map_err(|_| "runtime concurrency exceeds usize")?,
                 max_sequence_tokens: prepared_sequence_tokens,
-                prefill_chunk_size: usize::try_from(integer("prefill_chunk_size", Some(4096))?)
+                prefill_chunk_size: usize::try_from(integer(
+                    "prefill_chunk_size",
+                    Some(if diffusion_only { 0 } else { 4096 }),
+                )?)
                     .map_err(|error| {
                         crate::ExecutionError::Manifest(crate::Failure::caused_by(
                             "prefill chunk extent overflow",
                             error,
                         ))
                     })?,
-                pages: u32::try_from(integer("pages", None)?).map_err(|error| {
+                pages: u32::try_from(integer("pages", diffusion_only.then_some(0))?).map_err(|error| {
                     crate::ExecutionError::Manifest(crate::Failure::caused_by(
                         "page capacity overflow",
                         error,
                     ))
                 })?,
-                snapshots: u32::try_from(integer("snapshots", None)?).map_err(|error| {
+                snapshots: u32::try_from(integer("snapshots", diffusion_only.then_some(0))?).map_err(|error| {
                     crate::ExecutionError::Manifest(crate::Failure::caused_by(
                         "state row capacity overflow",
                         error,
@@ -342,7 +363,11 @@ impl Bootstrap {
                 .unwrap_or_default(),
             max_new_tokens: u32::try_from(integer(
                 "max_new_tokens",
-                Some(integer("max_sequence_tokens", None)?),
+                Some(if diffusion_only {
+                    0
+                } else {
+                    integer("max_sequence_tokens", None)?
+                }),
             )?)
             .map_err(|error| {
                 crate::ExecutionError::Manifest(crate::Failure::caused_by(
@@ -368,7 +393,12 @@ impl Bootstrap {
         crate::model::catalog::validate(&model, manifest)?;
         let frontend = match preloaded {
             Some(preloaded) if preloaded.key == frontend_cache_key(object) => preloaded.frontend,
-            _ => load_frontend_inner(object, &frontend_settings, &model.contract.frontend)?,
+            _ => load_frontend_inner(
+                object,
+                &frontend_settings,
+                &model.contract.frontend,
+                !model.contract.is_diffusion_only(),
+            )?,
         };
         if frontend_settings
             .image
@@ -405,10 +435,19 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
-        let mut scheduling_policy = match object.get("scheduler_policy") {
-            None => crate::scheduler::PolicyConfig::default(),
-            Some(Value::String(value)) if value == "balanced" => crate::scheduler::PolicyConfig::default(),
-            Some(Value::String(value)) if value == "throughput" => crate::scheduler::PolicyConfig::throughput(),
+        let (mut scheduling_policy, diffusion_scheduling_policy) = match object.get("scheduler_policy") {
+            None => (
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+            ),
+            Some(Value::String(value)) if value == "balanced" => (
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+            ),
+            Some(Value::String(value)) if value == "throughput" => (
+                crate::scheduler::PolicyConfig::throughput(),
+                crate::scheduler::DiffusionPolicyConfig::throughput(),
+            ),
             Some(_) => return Err("scheduler_policy must be balanced or throughput".into()),
         };
         for (name, coefficient) in [
@@ -416,17 +455,26 @@ impl Bootstrap {
             ("scheduler_terminal_age_price", &mut scheduling_policy.terminal_age_price),
         ] {
             if let Some(value) = object.get(name) {
+                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
                 *coefficient = value.as_f64()
                     .filter(|value| value.is_finite() && *value >= 0.0)
                     .ok_or_else(|| format!("{name} must be finite and nonnegative"))?;
             }
         }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "scheduler_checkpoint_extra_work_fraction",
+            )?;
             scheduling_policy.checkpoint_extra_work_fraction = value.as_f64()
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "mtp_adaptive_verification_alpha",
+            )?;
             scheduling_policy.adaptive_verification_alpha = value.as_f64()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
@@ -434,6 +482,7 @@ impl Bootstrap {
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
+            diffusion_scheduling_policy,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -498,6 +547,15 @@ impl Bootstrap {
     }
 }
 
+fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
+    if is_diffusion_only {
+        return Err(
+            format!("server configuration {name} is not supported for diffusion models").into(),
+        );
+    }
+    Ok(())
+}
+
 impl ServerConfig {
     pub(super) fn validate_thinking_budget(
         &self,
@@ -505,6 +563,7 @@ impl ServerConfig {
         model: &ModelConfig,
     ) -> Result<()> {
         if self.thinking_token_budget.is_some() {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "thinking_token_budget")?;
             let unsupported = "server configuration thinking_token_budget is not supported by this model's reasoning format";
             let messages = [serde_json::json!({"role":"user", "content":""})];
             let options = serde_json::Map::new();
@@ -837,6 +896,22 @@ mod tests {
             assert_eq!(defaults.server.scheduling_policy.terminal_value, 256.0);
             assert_eq!(defaults.server.scheduling_policy.terminal_age_price, 1.0);
             assert_eq!(defaults.server.scheduling_policy.checkpoint_extra_work_fraction, 0.05);
+            if preference == "balanced" {
+                assert_eq!(
+                    defaults.server.diffusion_scheduling_policy,
+                    crate::scheduler::DiffusionPolicyConfig::default()
+                );
+                assert!(defaults.server.diffusion_scheduling_policy.delivery_fairness > 0.0);
+                assert!(defaults.server.diffusion_scheduling_policy.step_age_price > 0.0);
+            } else {
+                assert_eq!(
+                    defaults.server.diffusion_scheduling_policy,
+                    crate::scheduler::DiffusionPolicyConfig::throughput()
+                );
+                assert_eq!(defaults.server.diffusion_scheduling_policy.delivery_fairness, 0.0);
+                assert_eq!(defaults.server.diffusion_scheduling_policy.step_age_price, 0.0);
+                assert!(defaults.server.diffusion_scheduling_policy.fairness > 0.0);
+            }
             for fraction in [0.0, 0.05, 1.0] {
                 let mut overrides = configured.clone();
                 overrides["scheduler_checkpoint_extra_work_fraction"] = fraction.into();

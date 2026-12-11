@@ -219,6 +219,21 @@ impl RgbImage {
     }
 }
 
+/// Resizes an RGB8 image with antialiased bicubic filtering.
+#[cfg(feature = "server")]
+pub(crate) fn resize_bicubic(input: &RgbImage, width: usize, height: usize) -> Result<RgbImage> {
+    if width == 0 || height == 0 {
+        return Err(Error::frontend(FrontendError::Input(Failure::new(
+            "resized image dimensions must be positive",
+        ))));
+    }
+    if input.width == width && input.height == height {
+        return Ok(input.clone());
+    }
+    let pixels = resize::resize(input, width, height);
+    RgbImage::new(width, height, pixels)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ImageGeometry {
     pub height: usize,

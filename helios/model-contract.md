@@ -178,11 +178,11 @@ manifest. Cores whose graphs all omit `GraphContract.outputs` retain backward
 compatibility by deriving `text` from `vocabulary > 0` with text-forward graphs
 and logprob support from registered `completion_logprobs` / `prompt_logprobs`
 buffers; cores that declare any `GraphContract.outputs` entry derive every
-output capability solely from those bindings. Wiring discovery endpoints
-(`/v1/models`, `/api/show`) and HTTP route admission to consume
-`CoreCapabilities` directly, as well as serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and `AUDIO_PCM_F32`, are designed, not
-implemented.
+output capability solely from those bindings. Discovery endpoints
+(`/v1/models`, `/v1/model/info`, `/api/show`), mDNS `protocols`
+advertisement, and HTTP route admission consume `CoreCapabilities` directly.
+Serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
+`AUDIO_PCM_F32` are designed, not implemented.
 
 ### Iterative diffusion and omni graphs
 
@@ -218,12 +218,11 @@ execution transport, `DIFFUSION_DECODE` (and any other graph declaring
 `ExecutionGraph.output_bindings`) drains the shared submission queue before
 launching and blocks follow-on frames until its readback fence completes, while
 `DIFFUSION_DENOISE` graphs without `output_bindings` pipeline and may chain a
-trailing barrier behind a non-barrier `DIFFUSION_DENOISE` frame. Unified omni
-scheduling in `RequestScheduler`—sharing one physical slot pool
-(`0..max_active`), one monotonic `Fence` timeline, one GPU-time
-`ServiceAccounting` currency, and one `ValueRate`-arbitrated selection pass
-(`plan_unified`) across autoregressive text and iterative diffusion requests—is
-designed, not implemented.
+trailing barrier behind a non-barrier `DIFFUSION_DENOISE` frame. On omni
+cores, `RequestScheduler` schedules both autoregressive text and iterative
+diffusion requests in one unified pass (`plan_unified`), sharing one physical
+slot pool (`0..max_active`), one monotonic `Fence` timeline, one GPU-time
+`ServiceAccounting` currency, and `ValueRate` arbitration across modalities.
 
 ### Complete speculative generation
 

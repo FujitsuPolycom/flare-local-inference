@@ -959,7 +959,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             format!("widths {}", list(&speculation["widths"]))
         },
     );
-    sampling(&mut canvas, &value["sampling_defaults"]);
+    if value["sampling_defaults"].is_object() {
+        sampling(&mut canvas, &value["sampling_defaults"]);
+    }
     if let Some(command) = reproduction_command(&value["preparation"])
         .or_else(|| reproduction_command(&value["rebuild"]))
     {

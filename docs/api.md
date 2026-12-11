@@ -15,28 +15,35 @@ in subsequent turns.
 | `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
+| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 
 ## Model discovery
 
-- **OpenAI (`GET /v1/models`, `GET /v1/models/{model}`).** Authenticated when a
-  serving key is configured. Returns one vLLM-compatible card (`id` is first
-  nonempty alias or checkpoint ID, `root` is loaded model ID, `parent: null`,
-  `owned_by: "local"`, `max_model_len` is effective prompt+output limit,
-  `allow_logprobs` reflects prepared logprob outputs; slashes supported on
-  `{model}`; unknown names return HTTP 404 `model_not_found`). The `flare`
-  sub-object exposes `vocab_size`, `max_top_logprobs`, `max_concurrency`,
-  `prefill_chunk_size`, `default_max_tokens`, `sampling_defaults`,
-  `sampling_ranges`, `thinking_token_budget`, `core_parameters`, image budgets,
-  and modalities (`helios/src/server/models.rs`). Generation requests always
-  run on the loaded model and echo its advertised `id`.
+- **OpenAI (`GET /v1/models`, `GET /v1/models/{model}`, `GET /v1/model/info`).**
+  Authenticated when a serving key is configured. Returns one vLLM-compatible
+  card (`id` is first nonempty alias or checkpoint ID, `root` is loaded model
+  ID, `parent: null`, `owned_by: "local"`, `max_model_len` is effective
+  prompt+output limit, `architecture` declares `modality`, `input_modalities`,
+  and `output_modalities`, `allow_logprobs` reflects prepared logprob outputs;
+  slashes supported on `{model}`; unknown names return HTTP 404
+  `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
+  LiteLLM-compatible `mode` (`chat`, `image_generation`, or `video_generation`),
+  `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
+  image size metadata derived from `CoreCapabilities`. The `flare` sub-object
+  exposes `vocab_size`, `max_concurrency`, `core_parameters`,
+  `input_modalities`, `output_modalities`, plus text-model limits/sampling
+  fields or image `resolutions`, `default_resolution`, `image_editing`, and
+  `steps` (`helios/src/server/models.rs`). Generation requests always run on the
+  loaded model and echo its advertised `id`.
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with bearer key
   (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
   `/api/show` accepts uncompressed JSON `{"model": "NAME", "verbose": bool?}`
-  (400 malformed, 404 unknown), reporting `completion` plus contract-declared
-  `vision`/`tools`/`thinking`, `model_info` (`general.name`,
-  `flare.context_length`, `flare.vocab_size`), `details.format: "flare"`, and a
-  SHA-256 discovery cache key as `digest`. `/api/chat` and `/api/generate` are
-  unsupported.
+  (400 malformed, 404 unknown), reporting contract-derived capabilities
+  (`completion`, `vision`, `tools`, `thinking`, `image_generation`),
+  `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
+  `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
+  `/api/chat` and `/api/generate` are unsupported.
 
 ## Generation log probabilities
 
@@ -268,7 +275,7 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | --- | --- |
 | `txtvers` / `path` / `tls` | `1` / `/` / `0` (plain HTTP) |
 | `auth` | `1` when API key is configured, else `0` |
-| `protocols` | `chat-completions,responses,messages,completions,count-tokens` |
+| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens` for text-output cores, `images-generations` for image-output cores, or both for multimodal output cores |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
 Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
@@ -544,6 +551,54 @@ templates or parsers. `n` generates choices indexed `prompt_index * n +
 choice_index` with advancing seed (`best_of == n`; rejects `suffix`, `tools`,
 `tool_choice`, `thinking_token_budget`). `max_tokens: 0` tokenizes/echoes
 without GPU submission unless prompt scoring is requested.
+
+## Image generation and editing
+
+- **`POST /v1/images/generations`.** Enabled on cores whose `CoreCapabilities`
+  declare `image` output (`IMAGE_RGB_U8` or `IMAGE_RGBA_U8`). Accepts JSON
+  requests with a nonempty `prompt`, optional `size` (`WxH` snapped to the
+  nearest prepared resolution, or `"auto"` for the core default), `n`,
+  `response_format` (`"b64_json"`; `"url"` returns HTTP 400
+  `unsupported_feature`), `output_format` (`png`, `jpeg`, `webp`; PNG and WebP
+  preserve RGBA alpha when the core emits `IMAGE_RGBA_U8`, while JPEG drops
+  alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
+  `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
+  top-level numeric aliases for any declared parameter name, such as
+  `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
+  (`quality`, `style`, `background`, `moderation`, `partial_images`,
+  `input_fidelity`) return HTTP 400 `unsupported_feature`.
+- **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
+  (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
+  `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
+  `IMAGE_TENSOR` on `DIFFUSION_ENCODE` are rejected at runtime startup;
+  otherwise returns HTTP 400 `unsupported_feature`). Accepts
+  `multipart/form-data` (`image` / `image[]` parts plus form fields) or
+  `application/json` (`image` or `images` as base64 / data URIs, or
+  `{"image_url": "..."}` objects) with PNG, JPEG, static WebP, or non-animated
+  GIF inputs. When `size` is omitted or `"auto"`, output dimensions snap to the
+  prepared resolution nearest the first input image's dimensions. Input images
+  exceeding prepared vision patch capacity or the remaining diffusion prompt
+  token budget are bicubically downscaled while preserving aspect ratio.
+  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
+  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
+  return HTTP 400 `unsupported_feature`.
+- **Negative prompts.** User-supplied `negative_prompt` is intentionally
+  unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
+  `null`, or empty-string (`""`) `negative_prompt` values are accepted; a
+  nonempty `negative_prompt` returns HTTP 400 `unsupported_feature`.
+  Guidance-distilled models run a single conditioning pass, and undistilled
+  classifier-free guidance (CFG) cores synthesize their unconditional baseline
+  internally inside `DIFFUSION_ENCODE` while exposing guidance strength through
+  declared `core_parameters` such as `guidance_scale`.
+- **Sleep and cache reset.** Multimodal omni cores (`ServingRuntime::Text`)
+  support `POST /v1/sleep`, `POST /v1/wake_up`, and `POST /v1/cache/reset`,
+  draining both active text and active diffusion requests before sleeping.
+  Pure-diffusion cores (`ServingRuntime::Diffusion`) do not currently implement
+  VMM GPU sleep or prefix-cache reset and return HTTP 400 on `/v1/sleep`,
+  `/v1/wake_up`, and `/v1/cache/reset`.
+- **Scheduler policy.** Configuring `--scheduler-policy throughput` selects
+  both `PolicyConfig::throughput()` for autoregressive text and
+  `DiffusionPolicyConfig::throughput()` for iterative diffusion.
 
 ## Clients and tests
 

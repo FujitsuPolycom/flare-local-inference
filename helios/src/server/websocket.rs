@@ -15,7 +15,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -143,7 +143,11 @@ pub(super) async fn responses_websocket_with_cache_limit(
     let Ok(ws) = upgrade else {
         return non_websocket_error();
     };
-    if !state.model.healthy() {
+    if let Err(failure) = state.text_runtime() {
+        let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
+        return (status, axum::Json(body)).into_response();
+    }
+    if !state.runtime.healthy() {
         return http::error(
             Protocol::Responses,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -306,7 +310,7 @@ async fn handle_text_frame(
             return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
         }
     };
-    state.model.metrics().http_requests[Protocol::Responses.request_metric(false)]
+    state.runtime.metrics().http_requests[Protocol::Responses.request_metric(false)]
         .fetch_add(1, Ordering::Relaxed);
     let mut first_response = state.first_response.observe(Instant::now());
     let ingress_ns = super::observation::monotonic_ns();
