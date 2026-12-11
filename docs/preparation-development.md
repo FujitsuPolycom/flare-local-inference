@@ -235,8 +235,10 @@ Retire loading, conversion, tuning, and warmup pools once their owners drop
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
 candidates under one shared rank scratch limit. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
-`retain_transient_backing()` raise `RuntimeError` if any allocation stays
-pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
+`retain_transient_backing()` run garbage collection and, when only ephemeral
+cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
+retention with no live captured workspaces, clear them before raising
+`RuntimeError` if any allocation stays pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
 (for retired-pool fixtures in `RecordedPreparationSession.benchmark_resource`);
 retire the pool before releasing native physical-retention references.
 Mutable allocations that must outlive an enclosing `CoreStorage.transient()`

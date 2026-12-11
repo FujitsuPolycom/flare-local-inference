@@ -483,3 +483,102 @@ def test_isolated_capture_stream_preserves_sibling_workspace_across_reset():
     finally:
         torch.backends.cuda.preferred_blas_library(previous_blas)
         torch.cuda.set_device(previous_device)
+
+
+def test_core_storage_transient_clears_cublas_pre_capture_and_preserves_captured_replay():
+    """Verify real GPU cuBLAS transient exit before capture and replay safety after capture."""
+    import subprocess
+    import sys
+
+    script = """
+from contextlib import nullcontext
+from types import SimpleNamespace
+import torch
+from ignition.preparation.capture import capture_forwards
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.execution import GraphSignature
+
+torch.cuda.set_device(0)
+previous_blas = torch.backends.cuda.preferred_blas_library()
+torch.backends.cuda.preferred_blas_library("cublaslt")
+storage = CoreStorage(device=0)
+try:
+    a = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+    expected = torch.mm(a, b)
+    torch.cuda.synchronize(0)
+
+    # 1) Pre-capture: cuBLAS matmul on a fresh stream inside CoreStorage.transient()
+    # lazily caches a 32 MiB cuBLASLt workspace in the transient pool; exit clears it cleanly.
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
+    pre_stream = torch.cuda.Stream(device=0)
+    with storage.transient(), torch.cuda.stream(pre_stream):
+        out = torch.mm(a, b)
+        pre_stream.synchronize()
+        torch.testing.assert_close(out, expected)
+        del out
+    del pre_stream
+
+    # 2) Pre-capture retain_transient_backing() teardown also clears ephemeral cuBLAS workspaces.
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
+    retain_stream = torch.cuda.Stream(device=0)
+    with storage.retain_transient_backing():
+        with storage.transient(), torch.cuda.stream(retain_stream):
+            out = torch.mm(a, b)
+            retain_stream.synchronize()
+            torch.testing.assert_close(out, expected)
+            del out
+    del retain_stream
+
+    # 3) Post-capture replay safety: capture a cuBLAS graph with warmup_storage=None into a
+    # separate graph pool (leaving storage._cublas_workspace_pool is None). A later transient()
+    # exit with a pinned cuBLAS workspace on another stream must NOT call global clear and must
+    # preserve the captured graph's replay accuracy even under subsequent allocation pressure.
+    cap_out = torch.empty_like(expected)
+    cap_pool = torch.cuda.graph_pool_handle()
+    cap_stream = torch.cuda.Stream(device=0)
+    session = SimpleNamespace(capture=nullcontext)
+    graphs, _ = capture_forwards(
+        {"decode": lambda: torch.mm(a, b, out=cap_out)},
+        {"decode": GraphSignature("decode", 1, 1)},
+        session=session,
+        device=0,
+        stream=cap_stream,
+        pool=cap_pool,
+        warmup_storage=None,
+        compile_decoder=False,
+    )
+    assert storage._cublas_workspace_pool is None
+    cap_out.zero_()
+    graphs["decode"].replay()
+    torch.cuda.synchronize(0)
+    torch.testing.assert_close(cap_out, expected)
+
+    post_stream = torch.cuda.Stream(device=0)
+    err = None
+    try:
+        with storage.transient(), torch.cuda.stream(post_stream):
+            tmp = torch.mm(a, b)
+            post_stream.synchronize()
+            del tmp
+    except RuntimeError as exc:
+        err = str(exc)
+    assert err is not None and "live captured workspaces" in err, err
+    del post_stream
+
+    # Apply allocation pressure and verify captured graph replay remains exact.
+    pressure = torch.full((8 * 1024 * 1024,), 0x5A, dtype=torch.int32, device="cuda")
+    torch.cuda.synchronize(0)
+    del pressure
+    cap_out.zero_()
+    graphs["decode"].replay()
+    torch.cuda.synchronize(0)
+    torch.testing.assert_close(cap_out, expected)
+    del graphs
+finally:
+    storage.close()
+    torch.backends.cuda.preferred_blas_library(previous_blas)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import torch
@@ -299,9 +300,15 @@ def plan(
         )
 
     def materialize(selection, device):
+        from ignition.preparation.persistent import active_core_storage
+
         programs = compile_roce(payload, device.ordinal)
         gather = programs["gather"]
-        runtime._prepare_resources(_dtypes(query), padded_gather=True)
+        storage = active_core_storage()
+        # _prepare_resources allocates persistent RoCE alignment and padded-gather
+        # scratch; keep those mutable buffers out of any active transient pool.
+        with nullcontext() if storage is None else storage.retained_storage():
+            runtime._prepare_resources(_dtypes(query), padded_gather=True)
         return _PreparedRoce(
             runtime,
             {

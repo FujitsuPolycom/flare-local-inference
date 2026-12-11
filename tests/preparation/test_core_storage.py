@@ -322,3 +322,275 @@ def test_scratch_pool_release_backing_snapshots_without_mempool_id_and_filters_p
     assert calls == [((), {"include_traces": False})]
     assert unmapped == [(0x300000, 0x200000)]
     assert scratch.unbacked == [(0x300000, 0x200000)]
+
+
+def test_transient_exit_gc_collects_before_clearing_cublas(monkeypatch):
+    import gc
+    from types import SimpleNamespace
+    import ignition.preparation.capture as capture
+    from ignition.preparation.core_storage import CoreStorage
+
+    events = []
+    gc_ran = False
+
+    def fake_gc_collect():
+        nonlocal gc_ran
+        gc_ran = True
+        events.append("gc")
+        return 0
+
+    def fake_snapshot(*args, **kwargs):
+        state = "inactive" if gc_ran else "active_allocated"
+        size = 0 if gc_ran else (32 << 20)
+        return [
+            {
+                "device": 0,
+                "segment_pool_id": (0, 711),
+                "blocks": [{"address": 0x8033c000000, "requested_size": size, "state": state}],
+            }
+        ]
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage.graph_pool = SimpleNamespace(id=(0, 700))
+    storage._cublas_workspace_pool = None
+    storage._warmup_pool = None
+    storage._retention_scope = False
+    monkeypatch.setattr(gc, "collect", fake_gc_collect)
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: events.append("clear"))
+
+    storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 711)))
+    assert events == ["gc"]
+
+
+def test_transient_exit_clears_ephemeral_cublas_workspace_before_capture(monkeypatch):
+    from types import SimpleNamespace
+    import ignition.preparation.capture as capture
+    from ignition.preparation.core_storage import CoreStorage
+
+    cleared = []
+    guard_calls = []
+
+    def clear_cublas():
+        cleared.append(True)
+
+    def snapshot(*args, **kwargs):
+        assert args == () and kwargs == {"include_traces": False}
+        state = "inactive" if cleared else "active_allocated"
+        size = 0 if cleared else (32 << 20)
+        return [
+            {
+                "device": 0,
+                "segment_pool_id": (0, 712),
+                "blocks": [{"address": 0x8033c000000, "requested_size": size, "state": state}],
+            }
+        ]
+
+    def fake_guard(device, pool, warmup_storage, *, snapshot=None):
+        guard_calls.append((device, pool, warmup_storage, snapshot is not None))
+        return False
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage.graph_pool = SimpleNamespace(id=(0, 700))
+    storage._cublas_workspace_pool = None
+    storage._warmup_pool = None
+    storage._retention_scope = False
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", fake_guard)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", clear_cublas)
+
+    storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 712)))
+    assert cleared == [True]
+    assert guard_calls == [(torch.device("cuda", 0), storage.graph_pool, storage, True)]
+
+
+def test_transient_exit_skips_cublas_clear_for_non_workspace_and_live_captures(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import ignition.preparation.capture as capture
+    from ignition.preparation.core_storage import CoreStorage
+
+    cleared = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: cleared.append(True))
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage.graph_pool = SimpleNamespace(id=(0, 700))
+    storage._cublas_workspace_pool = None
+    storage._warmup_pool = None
+    storage._retention_scope = False
+
+    # Non-workspace size must not clear cuBLAS workspaces.
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_snapshot",
+        lambda **kw: [
+            {
+                "device": 0,
+                "segment_pool_id": (0, 713),
+                "blocks": [{"address": 0x8033c000000, "requested_size": 776, "state": "active_allocated"}],
+            }
+        ],
+    )
+    with pytest.raises(RuntimeError, match="retained_storage"):
+        storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 713)))
+    assert cleared == []
+
+    # Live captured workspaces (even with _cublas_workspace_pool=None, e.g., non-graph_pool capture)
+    # must prevent clearing and note why clearing was skipped.
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_snapshot",
+        lambda **kw: [
+            {
+                "device": 0,
+                "segment_pool_id": (0, 714),
+                "blocks": [{"address": 0x8033c000000, "requested_size": 32 << 20, "state": "active_allocated"}],
+            }
+        ],
+    )
+    with pytest.raises(RuntimeError, match="live captured workspaces"):
+        storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 714)))
+    assert cleared == []
+
+    # Inside capture_forwards warmup retention (_retention_scope=True and _warmup_pool set),
+    # workspace clearing is deferred to capture_forwards so side-stream scanning stays intact.
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    storage._retention_scope = True
+    storage._warmup_pool = SimpleNamespace(id=(0, 701))
+    with pytest.raises(RuntimeError, match="exited with 1 pinned allocation"):
+        storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 714)))
+    assert cleared == []
+
+
+def test_retain_transient_backing_teardown_clears_pre_capture_cublas_workspace(monkeypatch):
+    from types import SimpleNamespace
+    import ignition.preparation.capture as capture
+    from ignition.preparation.core_storage import CoreStorage
+
+    cleared = []
+    sealed = []
+    retention_pool = SimpleNamespace(id=(0, 715))
+
+    class FakeLibrary:
+        def flare_core_retention_begin(self):
+            return 0
+
+        def flare_core_retention_finish(self):
+            return 0
+
+        def flare_core_retention_abort(self):
+            raise AssertionError("should not abort")
+
+        def flare_core_error(self):
+            return None
+
+    def fake_snapshot(*args, **kwargs):
+        state = "inactive" if cleared else "active_allocated"
+        size = 0 if cleared else (32 << 20)
+        return [
+            {
+                "device": 0,
+                "segment_pool_id": retention_pool.id,
+                "blocks": [{"address": 0x8033c000000, "requested_size": size, "state": state}],
+            }
+        ]
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage.graph_pool = SimpleNamespace(id=(0, 700))
+    storage.library = FakeLibrary()
+    storage._retention_scope = False
+    storage._retention_pool = None
+    storage._cublas_workspace_pool = None
+    storage._warmup_pool = None
+    storage.seal_low_window = lambda: sealed.append(True)
+
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: cleared.append(True))
+
+    with storage.retain_transient_backing():
+        storage._retention_pool = retention_pool
+
+    assert cleared == [True]
+    assert sealed == [True]
+    assert storage._retention_pool is None
+
+
+def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import ignition.components.roce._preparation as roce_prep
+    import ignition.components.roce.roce_oneshot as roce_oneshot
+    import ignition.preparation.persistent as persistent_mod
+    from b12x.preparation import FrozenMapping
+
+    events = []
+
+    class FakeRoceRuntime:
+        world_size = 2
+        rank = 0
+        hca_names = ("roceP2p1s0f0",)
+        device = torch.device("cpu")
+
+        def _prepare_resources(self, dtypes, *, padded_gather=False):
+            events.append(("prepare_resources", tuple(dtypes), padded_gather))
+
+    class FakeStorage:
+        @contextmanager
+        def retained_storage(self):
+            events.append(("enter_retained",))
+            try:
+                yield
+            finally:
+                events.append(("exit_retained",))
+
+    monkeypatch.setattr(roce_oneshot, "RoceOneshotAllReduce", FakeRoceRuntime)
+    monkeypatch.setattr(
+        roce_prep,
+        "compile_roce",
+        lambda payload, ordinal: {torch.bfloat16: object(), "gather": object()},
+    )
+    query = roce_prep.RoceQuery(
+        surface="AllReduce.all_reduce",
+        world_size=2,
+        rank=0,
+        hca_names=("roceP2p1s0f0",),
+        peer_hosts=("host0", "host1"),
+        topology="roce_rdma",
+        setup=FrozenMapping({"threads": 512, "slots": 2, "flag_stride": 128, "hca_count": 1}),
+        call=FrozenMapping({"dtypes": ("bfloat16",)}),
+    )
+
+    # With active CoreStorage: _prepare_resources runs inside retained_storage().
+    monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: FakeStorage())
+    runtime = FakeRoceRuntime()
+    plan = roce_prep.plan(query, runtime=runtime)
+    prepared = plan._materialize(None, SimpleNamespace(ordinal=0))
+    assert prepared.runtime is runtime
+    assert events == [
+        ("enter_retained",),
+        ("prepare_resources", (torch.bfloat16,), True),
+        ("exit_retained",),
+    ]
+
+    # Without active CoreStorage: nullcontext() fallback calls _prepare_resources directly.
+    events.clear()
+    monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: None)
+    prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
+    assert prepared_no_storage.runtime is runtime
+    assert events == [("prepare_resources", (torch.bfloat16,), True)]
