@@ -617,6 +617,14 @@ NUL || repo_folder)`; `<key>` losslessly encodes ETags without `.` (`_` ->
 collisions with `.part`, `.lock`, `.corrupt-*`, and `.adopt-*`. Successful
 installs reclaim consumed snapshots/blobs under exclusive `acquisition.lock`
 (deferring via `repos/<scope>/<folder>/installed/<commit>` when busy).
+On Linux and Windows, the installed cache can hardlink a completed transport
+file that exactly matches a canonical single-payload companion and verifies
+against the signed payload digest. The transport and installed paths share
+storage. Cross-filesystem installs and other container layouts stream payloads
+into the installed cache. The transport keeps incomplete files for resume.
+Cleanup removes consumed transport links and preserves files referenced by
+another transport snapshot. A failed scan leaves the installed commit's
+snapshot available for a later cleanup attempt.
 `gc --downloads` skips the shared root if `acquisition.lock` is held; otherwise
 it keeps root/`version`/`acquisition.lock`/scopes/`*.lock`/unknown/foreign
 entries, locking each `<key>.lock` exclusively before removing complete,

@@ -685,12 +685,24 @@ fn download_for_model_at(
                         check_cancel(Some(&report.progress))?;
 
                         report.progress.set_phase(AcquisitionPhase::Installing);
+                        let scope = transport.scope(&pinned.folder_name());
+                        let scopes: BTreeSet<_> = std::iter::once(scope.as_str())
+                            .chain(external_commits.iter().map(|(scope, _, _)| scope.as_str()))
+                            .collect();
+                        let mut owned = Vec::new();
+                        for scope in scopes {
+                            owned.extend(crate::download_cache::complete_blobs(
+                                transport.root(),
+                                scope,
+                            )?);
+                        }
                         match finish_payload_acquisition(
                             &primary,
                             &names,
                             plan,
                             staging,
                             &model_root,
+                            owned,
                         ) {
                             Ok(entry) => entry,
                             Err(error) => {
@@ -3263,10 +3275,14 @@ fn finish_payload_acquisition(
     mut plan: flare_helios::core::cache::AcquisitionPlan<'_>,
     staging: flare_helios::core::cache::Staging,
     model_root: &Path,
+    owned: Vec<PathBuf>,
 ) -> Result<flare_helios::core::cache::Entry> {
     use flare_helios::core::cache;
     let (resolved, cleanup) = resolve_transport(primary, names, model_root)?;
     let result = (|| {
+        if cleanup.is_none() {
+            plan = plan.adopt_companions_from(owned);
+        }
         plan.relocate_source(&resolved)?;
         cache::Root::open(model_root)?.install_planned_named(plan, staging)
     })();
@@ -3426,7 +3442,7 @@ fn install_ready(
             PayloadAcquisition::Ready(entry) => Ok(entry),
             PayloadAcquisition::Planned { plan, staging } => {
                 let names = plan.remote_files();
-                finish_payload_acquisition(path, &names, plan, staging, model_root)
+                finish_payload_acquisition(path, &names, plan, staging, model_root, Vec::new())
             }
         };
     }
@@ -3801,6 +3817,7 @@ fn remove_staged_external_links(
     primary: &Path,
     specs: &[flare_helios::core::cache::RemoteFile],
 ) {
+    use flare_helios::core::cache::remove_file;
     let core_snapshot_dir = transport.snapshot_dir(&pinned.folder_name(), pinned.revision());
     for spec in specs {
         let Ok(item) = resolve_remote_spec(transport, pinned, primary, spec) else {
@@ -3809,10 +3826,10 @@ fn remove_staged_external_links(
         if !item.is_external {
             continue;
         }
-        let _ = std::fs::remove_file(core_snapshot_dir.join(&item.local_relative));
+        let _ = remove_file(&core_snapshot_dir.join(&item.local_relative));
         let ext_snapshot_dir =
             transport.snapshot_dir(&item.source_repo.folder_name(), item.source_repo.revision());
-        let _ = std::fs::remove_file(ext_snapshot_dir.join(&item.remote_relative));
+        let _ = remove_file(&ext_snapshot_dir.join(&item.remote_relative));
     }
 }
 
@@ -3831,6 +3848,7 @@ fn fetch_dependencies_specs_parallel(
     token: Option<&str>,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<()> {
+    use flare_helios::core::cache::remove_file;
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -3947,7 +3965,7 @@ fn fetch_dependencies_specs_parallel(
                         !blob_matches(&ext_snap_path, id.size(), digest, progress).unwrap_or(false)
                     });
                 if stale {
-                    let _ = std::fs::remove_file(&ext_snap_path);
+                    let _ = remove_file(&ext_snap_path);
                 }
             }
             for local_rel in &item.local_relatives {
@@ -3955,7 +3973,7 @@ fn fetch_dependencies_specs_parallel(
                 if std::fs::symlink_metadata(&local_path).is_ok()
                     && !same_regular_file(&local_path, &expected_blob)
                 {
-                    let _ = std::fs::remove_file(&local_path);
+                    let _ = remove_file(&local_path);
                 }
             }
         }
@@ -3976,7 +3994,7 @@ fn fetch_dependencies_specs_parallel(
                 if std::fs::symlink_metadata(&local_path).is_ok()
                     && !same_regular_file(&local_path, &path)
                 {
-                    let _ = std::fs::remove_file(&local_path);
+                    let _ = remove_file(&local_path);
                 }
             }
             if !same_repo || local_rel != &item.remote_relative {
@@ -3993,11 +4011,11 @@ fn fetch_dependencies_specs_parallel(
                 continue;
             }
             for local_rel in &item.local_relatives {
-                let _ = std::fs::remove_file(core_snapshot_dir.join(local_rel));
+                let _ = remove_file(&core_snapshot_dir.join(local_rel));
             }
-            let ext_snap_dir =
-                transport.snapshot_dir(&item.source_repo.folder_name(), item.source_repo.revision());
-            let _ = std::fs::remove_file(ext_snap_dir.join(&item.remote_relative));
+            let ext_snap_dir = transport
+                .snapshot_dir(&item.source_repo.folder_name(), item.source_repo.revision());
+            let _ = remove_file(&ext_snap_dir.join(&item.remote_relative));
         }
     };
     if worker_count == 1 {
@@ -6063,6 +6081,7 @@ fn transfer_blob_with_streams(
                 }
             }
             resume.sync()?;
+            drop(resume);
             publish_blob(part, blob, size)?;
             return Ok(());
         }
@@ -13075,6 +13094,12 @@ pub(crate) mod tests {
         );
         child.kill();
         assert_eq!(std::fs::read(&part).unwrap().len() as u64, half);
+        #[cfg(any(target_os = "linux", windows))]
+        let transfer_inode = {
+            let path = temp.path().join("resumed-transfer");
+            std::fs::hard_link(&part, &path).unwrap();
+            path
+        };
 
         let options = HubOptions {
             revision: Some("gb10".into()),
@@ -13145,6 +13170,23 @@ pub(crate) mod tests {
             "every content byte is transferred exactly once"
         );
         drop(log);
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            use flare_helios::core::container::{COMPANION_TENSOR, Container};
+            let id = Container::open(&core.join(&interrupted))
+                .unwrap()
+                .tensor(COMPANION_TENSOR)
+                .unwrap()
+                .digest()
+                .unwrap();
+            let installed = model_root.join("blobs").join(id.file_name());
+            assert!(same_regular_file(&transfer_inode, &installed));
+            assert!(installed.metadata().unwrap().permissions().readonly());
+            flare_helios::core::cache::remove_file(&transfer_inode).unwrap();
+            assert!(installed.metadata().unwrap().permissions().readonly());
+            assert!(retained_transport_files(&root, &scope).is_empty());
+        }
 
         let primary = entry_primary(&entry).unwrap();
         let verified = flare_helios::runtime_core::VerifiedCore::open(
