@@ -62,8 +62,8 @@ are not part of the native executable's dependency graph.
 
 ## Preparation and build dependencies
 
-`pyproject.toml` and `uv.lock` (alongside `local-inference-lab/hyperflare-recipes`
-for official recipe exports) describe the separately installed preparation and
+`pyproject.toml` (alongside `local-inference-lab/hyperflare-recipes`
+for official recipe exports) describes the separately installed preparation and
 test environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
 bindings, and NVIDIA CUDA wheels. Heliopause is a native extension used by that
 Python preparation environment, not a shipped runtime library. These packages

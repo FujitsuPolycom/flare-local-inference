@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Synchronize, inspect, link sibling checkouts, or upgrade the Flare preparation `.venv`."""
+"""Synchronize, inspect, link sibling checkouts, or refresh the Flare preparation `.venv`."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ENV = {"BUILD_NVEP": "0", "FLASHINFER_BUILD_NO_PIP": "1"}
@@ -30,8 +29,8 @@ def _venv_python() -> Path:
     return ROOT / ".venv" / "bin" / "python"
 
 
-def _cmd_sync(*, qualification: bool = False) -> None:
-    _run(["uv", "sync", "--locked", "--extra", "prepare", "--extra", "test"])
+def _sync(*, extra_args: tuple[str, ...] = (), qualification: bool = False) -> None:
+    _run(["uv", "sync", "--extra", "prepare", "--extra", "test", *extra_args])
     if qualification:
         _run(
             [
@@ -47,6 +46,10 @@ def _cmd_sync(*, qualification: bool = False) -> None:
                 "./heliopause",
             ]
         )
+
+
+def _cmd_sync(*, qualification: bool = False) -> None:
+    _sync(qualification=qualification)
 
 
 def _cmd_link(*, flashinfer: Path | None, qualification: bool, skip_sync: bool) -> None:
@@ -70,25 +73,11 @@ def _cmd_link(*, flashinfer: Path | None, qualification: bool, skip_sync: bool) 
         )
 
 
-def _cmd_upgrade(*, sync_after: bool) -> None:
-    _run(["uv", "lock", "--upgrade-package", "flashinfer-python"])
-    _run([sys.executable, str(ROOT / "scripts" / "check_lockfile.py")])
-    if sync_after:
-        _run(
-            [
-                "uv",
-                "sync",
-                "--locked",
-                "--extra",
-                "prepare",
-                "--extra",
-                "test",
-                "--reinstall-package",
-                "flashinfer-python",
-                "--reinstall-package",
-                "flare-heliopause",
-            ]
-        )
+def _cmd_upgrade(*, qualification: bool = False) -> None:
+    extra_args = ["--upgrade-package", "flashinfer-python"]
+    if not qualification:
+        extra_args.extend(["--reinstall-package", "flare-heliopause"])
+    _sync(extra_args=tuple(extra_args), qualification=qualification)
 
 
 def _cmd_status() -> None:
@@ -96,11 +85,6 @@ def _cmd_status() -> None:
     if not py.is_file():
         print("No .venv found; run `python3 scripts/setup_preparation.py sync`.")
         return
-    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
-    locked = {}
-    for pkg in lock.get("package", []):
-        if pkg.get("name") in ("flashinfer-python", "flare-heliopause"):
-            locked[pkg["name"]] = pkg.get("source", {})
     probe = (
         "import importlib.metadata as m, json\n"
         "for name in ('ignition', 'flare-heliopause', 'flashinfer-python'):\n"
@@ -122,10 +106,7 @@ def _cmd_status() -> None:
         url = du.get("url", "")
         if "vcs_info" in du:
             commit = du["vcs_info"].get("commit_id", "")[:12]
-            lock_git = locked.get(name, {}).get("git", "")
-            lock_sha = lock_git.rsplit("#", 1)[1][:12] if "#" in lock_git else ""
-            match = "matches uv.lock" if lock_sha and commit == lock_sha else f"lock={lock_sha}"
-            print(f"{name:20s} git   {commit} ({match}) {url}")
+            print(f"{name:20s} git   {commit} {url}")
         elif "dir_info" in du:
             editable = "editable" if du["dir_info"].get("editable") else "local"
             print(f"{name:20s} {editable:8s} {url}")
@@ -137,18 +118,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command")
 
-    p_sync = sub.add_parser("sync", help="Sync locked prepare+test environment from uv.lock")
+    p_sync = sub.add_parser("sync", help="Sync prepare+test environment from pyproject.toml")
     p_sync.add_argument("--qualification", action="store_true")
 
-    p_link = sub.add_parser("link", help="Overlay editable sibling FlashInfer checkout on locked .venv")
+    p_link = sub.add_parser("link", help="Overlay editable sibling FlashInfer checkout on .venv")
     p_link.add_argument("--flashinfer", type=Path, default=None)
     p_link.add_argument("--qualification", action="store_true")
     p_link.add_argument("--no-sync", action="store_true")
 
-    p_up = sub.add_parser("upgrade", help="Advance flashinfer-python in uv.lock and validate")
-    p_up.add_argument("--no-sync", action="store_true")
+    p_up = sub.add_parser(
+        "upgrade",
+        help="Upgrade flashinfer-python to upstream main head and rebuild heliopause",
+    )
+    p_up.add_argument("--qualification", action="store_true")
 
-    sub.add_parser("status", help="Show installed package origins vs uv.lock")
+    sub.add_parser("status", help="Show installed package origins")
 
     args = parser.parse_args(argv)
     try:
@@ -162,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_sync=args.no_sync,
             )
         elif cmd == "upgrade":
-            _cmd_upgrade(sync_after=not args.no_sync)
+            _cmd_upgrade(qualification=args.qualification)
         elif cmd == "status":
             _cmd_status()
     except (OSError, subprocess.CalledProcessError) as exc:

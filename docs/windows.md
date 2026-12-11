@@ -200,8 +200,8 @@ archives.
 Single-GPU `qwen3.8-27b` preparation on Windows is qualified with x64 CPython
 3.12, PyTorch `2.13.0+cu130`, CuTe DSL `4.8.0`, `triton-windows`
 `3.7.1.post27`, and the x64 CUDA `13.4.1` toolkit. Repository `pyproject.toml`
-pins `torch==2.14.1+cu132` (with `triton==3.8.0`) for Linux preparation, and
-the Linux lock does not provision Windows.
+pins `torch==2.14.1+cu132` (with `triton==3.8.0`) for Linux preparation and
+does not provision Windows.
 
 On ARM64 Windows, Python preparation runs under x64 emulation while serving
 runs native ARM64: build Heliopause for `x86_64-pc-windows-msvc` from an MSVC

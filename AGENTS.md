@@ -2,7 +2,7 @@
 
 Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named Hyperflare in `README.md`; Flare in code, CLI, and docs). Repository layout:
 
-- `ignition/`: recipe-free Python preparation library and CLI (`ignition-core` / `ignition.cli.main`) using PyTorch, Transformers, and FlashInfer/b12x, with its preparation/test environment locked in `uv.lock`. Official model recipes, reusable b12x model components, tuning fixtures, numerical references, and qualification drivers live in [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
+- `ignition/`: recipe-free Python preparation library and CLI (`ignition-core` / `ignition.cli.main`) using PyTorch, Transformers, and FlashInfer/b12x. Official model recipes, reusable b12x model components, tuning fixtures, numerical references, and qualification drivers live in [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 - `heliopause/`: Rust PyO3 extension (`flare_heliopause`) built for Ignition; depends on `helios/`.
 - `helios/`: native Rust serving runtime replaying prepared CUDA graphs with no Python or preparation dependency.
 - `flare/` & `flare-cli/`: application library and `flare` CLI (including Orbit controller/agent in `flare-cli/src/orbit/`).

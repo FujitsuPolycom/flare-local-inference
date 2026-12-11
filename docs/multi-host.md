@@ -199,7 +199,8 @@ Multi-host preparation runs directly on each host via `ignition export` and `ign
 point (`pyproject.toml`); official model recipes, supported rank counts, and the
 recipe-bundled `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
-Every host must run matching Flare, Ignition, and FlashInfer sources (pinned in
+Every host must run matching Flare, Ignition, and FlashInfer sources
+(`flashinfer-python` tracks `local-inference-lab/flashinfer` `main` in
 `pyproject.toml` `[tool.uv.sources]`); source-identity mismatches fail admission.
 
 `HostRendezvous` ([`ignition/preparation/host_ranks.py`](../ignition/preparation/host_ranks.py))
@@ -339,7 +340,7 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
 FlashInfer retains the historical formal RoCEnante protocol models under
 `tests/experimental/b12x/comm/formal` in
 [`local-inference-lab/flashinfer`](https://github.com/local-inference-lab/flashinfer)
-(at the revision locked in `uv.lock`). They check GPU staging, proxy
+(`main`). They check GPU staging, proxy
 posting, NIC reads, completions, and relay acknowledgments under finite configurations and
 explicit progress assumptions; they do not establish CPU/GPU/NIC coherence, unbounded
 sequences, fault recovery, or full-model serving correctness.
