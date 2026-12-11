@@ -513,6 +513,68 @@ impl RequestScheduler {
         Some(from_resident.saturating_sub(from_candidate))
     }
 
+    fn span_prefill_ns_from_catalog(
+        catalog: &[PrefillCatalogCost],
+        terminal_window: usize,
+        start: u64,
+        end: u64,
+    ) -> u64 {
+        let span = end.saturating_sub(start) as usize;
+        if span == 0 {
+            return 0;
+        }
+        let measured = Self::interval_prefill_ns_for(
+            &[],
+            &[],
+            catalog,
+            terminal_window,
+            start as usize,
+            end as usize,
+        )
+        .unwrap_or(0);
+        if measured > 0 {
+            let min_cap = catalog.first().map_or(0, |entry| entry.capacity);
+            if min_cap > 0 && span < min_cap {
+                ((u128::from(measured).saturating_mul(span as u128)) / min_cap as u128).max(1)
+                    as u64
+            } else {
+                measured
+            }
+        } else {
+            end.saturating_sub(start)
+                .saturating_mul(crate::cache::FALLBACK_NS_PER_TOKEN)
+        }
+    }
+
+    /// Estimated prefill cost (ns) for the token span `[start, end)`, falling back
+    /// to 8,000 tokens/s (125,000 ns/token) before prefill graphs are measured.
+    pub(crate) fn checkpoint_span_prefill_ns(&self, start: u64, end: u64) -> u64 {
+        if end <= start {
+            return 0;
+        }
+        let catalog = self.prefill_catalog_costs_for(false);
+        let terminal_window = self.terminal_prefill_window();
+        Self::span_prefill_ns_from_catalog(&catalog, terminal_window, start, end)
+    }
+
+    pub(crate) fn checkpoint_cost(
+        &self,
+        snapshot: SnapshotId,
+        start: u64,
+        end: u64,
+        host_restore_ns: Option<u64>,
+    ) -> crate::cache::CheckpointCost {
+        let snapshot_backing_pages = self
+            .snapshot_pages
+            .get(snapshot.0 as usize)
+            .map_or(0, |range| range.len());
+        crate::cache::CheckpointCost {
+            prefill_ns: self.checkpoint_span_prefill_ns(start, end),
+            snapshot_backing_pages,
+            host_restore_ns,
+        }
+    }
+
     fn checkpoint_selection(&self, request: &LiveRequest) -> (CheckpointAccounting, bool, bool) {
         self.checkpoint_selection_cached(request, true)
     }
@@ -872,8 +934,14 @@ impl RequestScheduler {
                 .filter(|cut| cut.endpoint > start)
                 .count()
                 - usize::from(request.anchor_guard.is_some() && start < anchor);
-            let protected_budget = (role == RetentionRole::Endpoint)
-                .then_some(endpoint.saturating_sub(left) as u64);
+            let protected_budget = (role == RetentionRole::Endpoint).then(|| {
+                Self::span_prefill_ns_from_catalog(
+                    &catalog,
+                    terminal_window,
+                    left as u64,
+                    endpoint as u64,
+                )
+            });
             if quote_storage
                 && self
                     .quote_snapshots_preserving_with_budget(
@@ -971,7 +1039,7 @@ impl RequestScheduler {
                 .max(rows);
             let protected_budget = cut
                 .filter(|cut| cut.role == RetentionRole::Endpoint)
-                .map(|cut| (cut.endpoint as u64).saturating_sub(request.prefix_tokens));
+                .map(|cut| self.checkpoint_span_prefill_ns(request.prefix_tokens, cut.endpoint as u64));
             let wait_snapshots = pool.as_ref().map_or(1, |pool| {
                 self.free_snapshots
                     .len()
@@ -1278,8 +1346,8 @@ impl RequestScheduler {
             role: RetentionRole::Endpoint,
             consumed_tokens: request.consumed_tokens,
         };
-        let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
-        let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_tokens));
+        let gain_ns = self.checkpoint_span_prefill_ns(request.prefix_tokens, request.consumed_tokens);
+        let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_ns));
         let rows = match quote {
             Some(quote) => self.apply_snapshot_quote(&quote)?,
             None => None,
@@ -2401,9 +2469,18 @@ mod tests {
             .collect();
         let snapshot = scheduler.reserve_snapshot(0).unwrap();
         let epoch = scheduler.cache.new_use_epoch().unwrap();
+        let parent_tokens = parent.map_or(0, |id| {
+            scheduler
+                .cache
+                .checkpoint(id)
+                .unwrap()
+                .prefix()
+                .consumed_tokens
+        });
+        let cost = scheduler.checkpoint_cost(snapshot, parent_tokens, consumed_tokens, None);
         scheduler
             .cache
-            .publish_with_retention(
+            .publish_with_retention_and_cost(
                 &history,
                 &Publication {
                     parent,
@@ -2417,6 +2494,8 @@ mod tests {
                 },
                 role,
                 epoch,
+                true,
+                cost,
             )
             .unwrap()
             .id()
@@ -2701,8 +2780,9 @@ mod tests {
         assert!(scheduler.cache.checkpoint(anchor_0).is_ok());
         assert!(scheduler.cache.checkpoint(anchor_1).is_ok());
 
-        // Gain = 86 tokens: covers the exact cumulative age-discounted cost (38 + 48) and frees 6 >= 5 pages.
-        scheduler.request_mut(handle).unwrap().consumed_tokens = 128 + 86;
+        // Gain = 87 tokens: covers the cumulative age-discounted cost (192/5 + 192/4 = 86.4
+        // tokens in prefill nanoseconds) and frees 6 >= 5 pages.
+        scheduler.request_mut(handle).unwrap().consumed_tokens = 128 + 87;
         let row = scheduler
             .allocate_terminal_capture(handle)
             .unwrap()

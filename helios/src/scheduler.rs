@@ -2351,15 +2351,17 @@ impl RequestScheduler {
         {
             return Ok(());
         }
+        let prefix_tokens = request.prefix_tokens;
+        let consumed_tokens = request.consumed_tokens;
         let rank = RetentionRank {
             use_epoch: request.checkpoints.demand_epoch,
             role: RetentionRole::Endpoint,
-            consumed_tokens: request.consumed_tokens,
+            consumed_tokens,
         };
-        let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
         self.extend_free_pages(unused);
-        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
+        let gain_ns = self.checkpoint_span_prefill_ns(prefix_tokens, consumed_tokens);
+        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_ns))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
             request.phase = RequestPhase::Snapshot;
@@ -2793,13 +2795,19 @@ impl RequestScheduler {
             },
             ready_after: self.completed,
         };
+        let parent_tokens = ticket
+            .parent
+            .and_then(|parent| self.cache.checkpoint(parent).ok())
+            .map_or(0, |parent| parent.prefix().consumed_tokens);
+        let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
-        let result = match self.cache.publish_with_retention_with_hit(
+        let result = match self.cache.publish_with_retention_and_cost(
             &ticket.history,
             &proposal,
             ticket.role,
             ticket.demand_epoch,
             has_fresh_waiter,
+            cost,
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -2986,6 +2994,17 @@ impl RequestScheduler {
         self.cache.unpin(id)?;
         self.pinned_eviction_pressure = false;
         Ok(())
+    }
+
+    /// Record or clear the host-store restore latency for a resident GPU checkpoint
+    /// so VRAM eviction prices already-offloaded checkpoints by restore cost.
+    pub fn mark_checkpoint_host_resident(&mut self, id: CheckpointId, restore_ns: Option<u64>) {
+        self.cache.set_host_restore_ns(id, restore_ns);
+    }
+
+    /// Clear all host-resident restore latency hints after host-store eviction or expiry.
+    pub fn clear_host_restore_hints(&mut self) {
+        self.cache.clear_host_restore_hints();
     }
 
     pub(crate) fn has_pinned_checkpoints(&self) -> bool {
@@ -4244,7 +4263,20 @@ impl RequestScheduler {
             ready_after: request.last_use,
         };
         let history = request.history.clone();
-        let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
+        let cost = self.checkpoint_cost(
+            capture.snapshot,
+            request.prefix_tokens,
+            capture.consumed_tokens,
+            None,
+        );
+        let result = self.cache.publish_with_retention_and_cost(
+            &history,
+            &proposal,
+            capture.role,
+            request.checkpoints.demand_epoch,
+            true,
+            cost,
+        )?;
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
@@ -4499,10 +4531,25 @@ impl RequestScheduler {
             && (publish || request.consumed_tokens > request.admission_reused_tokens
                 || request.generated_tokens > 0);
         let prefix = request.prefix;
+        let prefix_tokens = request.prefix_tokens;
+        let consumed_tokens = request.consumed_tokens;
         let result = match &publication {
             Some(proposal) => {
                 let history = request.history.clone();
-                Some(self.cache.publish_with_retention(&history, proposal, RetentionRole::Endpoint, request.checkpoints.demand_epoch)?)
+                let cost = self.checkpoint_cost(
+                    proposal.snapshot.id,
+                    prefix_tokens,
+                    consumed_tokens,
+                    None,
+                );
+                Some(self.cache.publish_with_retention_and_cost(
+                    &history,
+                    proposal,
+                    RetentionRole::Endpoint,
+                    request.checkpoints.demand_epoch,
+                    true,
+                    cost,
+                )?)
             }
             None => None,
         };

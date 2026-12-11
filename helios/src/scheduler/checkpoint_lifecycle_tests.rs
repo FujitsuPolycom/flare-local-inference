@@ -782,9 +782,13 @@ fn terminal_reservations_match_lifecycle_model() {
                 .collect();
             let snapshot = s.reserve_snapshot(0).unwrap();
             let epoch = s.cache.new_use_epoch().unwrap();
+            let parent_tokens = parent.map_or(0, |id| {
+                s.cache.checkpoint(id).unwrap().prefix().consumed_tokens
+            });
+            let cost = s.checkpoint_cost(snapshot, parent_tokens, tokens, None);
             let id = s
                 .cache
-                .publish_with_retention(
+                .publish_with_retention_and_cost(
                     &history,
                     &Publication {
                         parent,
@@ -798,6 +802,8 @@ fn terminal_reservations_match_lifecycle_model() {
                     },
                     role,
                     epoch,
+                    true,
+                    cost,
                 )
                 .unwrap()
                 .id();

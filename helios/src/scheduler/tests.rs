@@ -1945,10 +1945,12 @@ fn completion_refreshes_terminal_and_prompt_recency_after_other_requests_finish(
             .use_epoch,
         completed_epoch
     );
-    // Both useful endpoints outlive a conversation that completed while this request ran.
+    // `long_checkpoint` is a 1-token terminal delta beyond `prompt` (0 tail pages), so
+    // GDSF evicts the 1-token delta before destroying `short_checkpoint` (64 tokens),
+    // while `prompt` (refreshed at completion) outlives `short_checkpoint`.
     assert_eq!(
         scheduler.cache().eviction_candidate(None, false),
-        Some(short_checkpoint)
+        Some(long_checkpoint)
     );
     assert!(
         scheduler
@@ -1966,13 +1968,18 @@ fn completion_refreshes_terminal_and_prompt_recency_after_other_requests_finish(
         pages: 0,
         snapshots: 1,
     });
-    assert_eq!(evicted.retired[0].checkpoint, short_checkpoint);
+    assert_eq!(evicted.retired[0].checkpoint, long_checkpoint);
+    let evicted_next = scheduler.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(evicted_next.retired[0].checkpoint, short_checkpoint);
     assert_eq!(
         scheduler.cache().lookup(&history(64)).unwrap().checkpoint,
         Some(prompt)
     );
     assert_eq!(
-        scheduler.cache().page_chain(long_checkpoint).unwrap(),
+        scheduler.cache().page_chain(prompt).unwrap(),
         pages
     );
 }

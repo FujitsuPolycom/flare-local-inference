@@ -127,66 +127,90 @@ admission reuse counts remain fixed as the request publishes additional shared
 ancestors. Logical references and outstanding GPU use are tracked separately; a
 page or snapshot slot becomes reusable only after both end.
 
-GPU retention partitions eligible checkpoints into two tiers—probationary
-(un-reused) before reuse-protected—ordered within each tier by `RetentionRank`
-and checkpoint ID. `RetentionRank` orders by logical-request demand epoch, then
-role (`Endpoint` < `Message` < `Anchor`), then consumed-token count, so demand
-recency precedes role within a tier. Each admitted logical request receives a
-demand epoch inherited by its captures. Fresh cross-request admission hits,
-duplicate capture publications, and host-store restores with a live
-fresh-admission waiter promote the selected checkpoint into the reuse-protected
-tier. A published child inherits reuse protection only when its parent is
-protected and covers at least one-third of the combined prefix
-(`parent_len * 2 >= tail_tokens`), preserving linear multi-turn continuations
-while keeping low-reuse scans behind a short boilerplate prefix probationary.
+GPU retention orders eligible checkpoints with an offload-aware
+Greedy-Dual-Size-Frequency (GDSF) priority key backed by a monotonic global
+inflation clock `inflation_l` (in nanoseconds per freed VRAM page), tie-broken
+by `RetentionRank` and checkpoint ID. `RetentionRank` orders by logical-request
+demand epoch, then role (`Endpoint` < `Message` < `Anchor`), then
+consumed-token count. Each admitted logical request receives a demand epoch
+inherited by its captures. Fresh cross-request admission hits, duplicate
+capture publications, and host-store restores with a live fresh-admission
+waiter set the checkpoint's reuse flag (`reused`), granting a `4x` priority
+multiplier over un-reused entries (`1x`) to resist one-shot scans. A published
+child inherits `reused` only when its parent is reused and covers at least
+one-third of the combined prefix (`parent_len * 2 >= tail_tokens`), preserving
+linear multi-turn continuations while keeping low-reuse scans behind a short
+boilerplate prefix at `1x`.
 
-Retiring a ready leaf or compacted ready ancestor advances cumulative retired
-ready pages and ready checkpoints. A protected checkpoint permanently demotes to
-probationary (until a subsequent reuse hit) once elapsed retirements since its
-last reuse hit reach full dual turnover—both `ready_tail_pages.max(1)` pages and
-`ready_checkpoints.max(1)` checkpoints—or `2 * ready_checkpoints.max(1)`
-checkpoints under snapshot-bound pressure. Reuse and promotion touch only the
-selected checkpoint. Successful completion refreshes at most two checkpoints
-(the published terminal and its direct parent from the cache record, local or
-host-restored) with one completion-time epoch without promoting probationary
-entries; grandparents retain their epochs. Without a terminal capture,
-completion refreshes only the retained prefix. Cancellation after completed
-inference (including client stops) refreshes only the retained prefix;
-cancellation before inference and execution failure refresh nothing. Preemption
-carries the admission epoch into readmission unchanged; duplicate publication
-retains maximum role and epoch before retirement refresh.
+Each checkpoint records the estimated prefill duration (`prefill_ns`) for its
+span beyond its parent (using `RequestScheduler::checkpoint_span_prefill_ns` /
+`span_prefill_ns_from_catalog` over `interval_prefill_ns_for` with sub-chunk
+linear proration and an 8,000 tokens/s cold fallback before prefill graphs are
+measured) and any aliased snapshot-backing page count
+(`snapshot_backing_pages`). Once host offload confirms a checkpoint is stored
+(`StoreEvent::Stored`), fetched (`StoreEvent::Fetched`), or already present
+(`StoreOutcome::Present`), its miss cost drops to `min(prefill_ns,
+host_restore_ns)` without advancing its recency clock, so already-offloaded
+idle sessions yield VRAM ahead of un-offloaded work; host eviction or expiry
+clears cached restore hints so VRAM eviction never relies on stale host
+residency. For a candidate checkpoint, freed VRAM size is `tail_pages +
+freeable_snapshot_pages` for a leaf and `freeable_snapshot_pages` for a
+single-child ancestor compaction (clamped to at least 1, using exact unblocked
+backing counts under snapshot-alias pressure and configured
+`snapshot_backing_pages` otherwise). Role-preserving single-child interior
+compactions (`child.role >= ancestor.role`, or any `Endpoint` interior
+compaction) have priority `0`; all other candidates have priority
+`clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
+reuse hits, and completion refreshes latch `clock_base_l` to `inflation_l`.
+Retiring a ready leaf or a non-zero-cost (role-destroying) ancestor compaction
+advances `inflation_l` to at least the retired candidate's priority so abandoned
+entries age out smoothly under cache pressure without a sticky demotion cliff;
+cost-zero role-preserving interior compactions do not advance `inflation_l`.
+Successful completion refreshes at most two checkpoints (the published terminal
+and its direct parent from the cache record, local or host-restored) with one
+completion-time epoch without setting `reused`; grandparents retain their
+epochs. Without a terminal capture, completion refreshes only the retained
+prefix. Cancellation after completed inference (including client stops)
+refreshes only the retained prefix; cancellation before inference and execution
+failure refresh nothing. Preemption carries the admission epoch into
+readmission unchanged; duplicate publication retains maximum role,
+`prefill_ns`, and epoch before retirement refresh.
 
 Removable victims are unpinned leaves and single-child ancestors with no direct
-request pin. Under page pressure (`need_pages > 0`), the allocator prefers
-checkpoints releasing usable KV pages (leaf tail pages or snapshot-backing pages
-unblocked by non-evictable owners) over blocked rows; ties preserve protection
-tier, demand recency, and within the same tier and epoch prefer role-preserving
-single-child compactions. When free KV pages suffice and only a non-conflicting
-snapshot row is needed, normal tier and recency eviction runs so a snapshot row
-reclaims without displacing hotter leaf pages.
+request pin. Under page pressure (`need_pages > 0`, for both non-aliased and
+snapshot-aliased caches), the allocator prefers checkpoints releasing usable KV
+pages (leaf tail pages or unblocked snapshot-backing pages) over zero-page
+compactions or blocked rows, ordering within each group by optional-capture
+protected-budget preference (`spends_protected_budget`) and GDSF priority using
+exact freeable snapshot-page counts. When free KV pages suffice and only a
+non-conflicting snapshot row is needed, GDSF priority runs directly so
+cost-zero interior compactions and lowest-density victims reclaim without
+displacing hotter high-cost prefixes. Two-tier online VMM device-to-host
+demotion (`demotion_key`) intentionally keeps binary subtree reuse-protection
+and demand-recency ordering independently of VRAM eviction.
 
 Optional capture cannot displace an equal or higher `RetentionRank`. Optional
-`Anchor` and `Message` captures reclaim lower-rank victims in
-`(is_protected, RetentionRank, id)` order. Optional `Endpoint` captures
-(prompt-end and ordinary terminal) use the same order while bounding cumulative
-protected victim destruction by marginal token gain beyond the already-resident
-parent (or full consumed length without one): role-preserving single-child
-interior compactions (`child.role >= ancestor.role`, or any `Endpoint` interior
-compaction) and older non-root `Endpoint` leaves cost zero protected budget,
-while evicting higher-role (`Anchor`, `Message`) or root leaves—or compacting a
-higher-role ancestor into a strictly lower-role child—charges the age-discounted
-span `leaf_tokens / (1 + age)`, where `age = rank.use_epoch - victim.accessed`.
+`Anchor` and `Message` captures reclaim lower-rank victims in GDSF priority
+order. Optional `Endpoint` captures (prompt-end and ordinary terminal) use the
+same order while bounding cumulative protected victim destruction by marginal
+prefill cost beyond the already-resident parent (or full consumed length
+without one): role-preserving single-child interior compactions and older
+non-root `Endpoint` leaves cost zero protected budget, while evicting
+higher-role (`Anchor`, `Message`) or root leaves—or compacting a higher-role
+ancestor into a strictly lower-role child—charges the age-discounted miss cost
+`miss_cost_ns / (1 + age)`, where `age = rank.use_epoch - victim.accessed`.
 Early finish and preemption under page pressure use mandatory reclamation, which
 can reclaim any eligible rank and revoke unused anchor guards. Host, disk, and
 remote-store retention maintain independent eviction policies; local copy-out
 checks GPU headroom before pinning a chain.
 
-Compacting a single-child ancestor transfers its ordered page segment and
-last-use fence to its sole child, bypasses it in the parent chain, and retires
-only its snapshot. Descendant IDs, snapshots, and complete page chains remain
-valid while the removed prefix stops matching lookups; branching ancestors and
-directly pinned checkpoints keep their snapshots. Contract padding sentinels
-must never address another request's writable state.
+Compacting a single-child ancestor transfers its ordered page segment,
+accumulated `prefill_ns`, and last-use fence to its sole child, bypasses it in
+the parent chain, and retires only its snapshot. Descendant IDs, snapshots, and
+complete page chains remain valid while the removed prefix stops matching
+lookups; branching ancestors and directly pinned checkpoints keep their
+snapshots. Contract padding sentinels must never address another request's
+writable state.
 
 ## Multimodal identity
 

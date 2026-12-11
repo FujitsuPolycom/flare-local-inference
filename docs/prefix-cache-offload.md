@@ -222,13 +222,16 @@ complete page chain, tail count, bucket digest, and row slot.
   Identical repeated `Retry` outcomes and `ENOSPC` write failures do not mark
   worker progress so the worker parks instead of spinning; `CompositeStore`
   marks progress once when the 50 ms backoff expires.
-- GPU eviction picks probationary (un-reused) checkpoints before reuse-protected
-  checkpoints (see [GPU prefix cache](gpu-prefix-cache.md)); host restores
-  promote a GPU checkpoint into the reuse-protected tier only when a live
-  fresh-admission waiter is attached (normal child inheritance from an already
-  reuse-protected GPU parent still applies on creation; preempted readmissions
-  and waiterless restores refresh demand recency only). Local stores implement
-  `reused` to refresh recency on GPU reuse or completion.
+- GPU eviction orders victims by offload-aware GDSF priority with a `4x`
+  reuse multiplier for reused checkpoints (see
+  [GPU prefix cache](gpu-prefix-cache.md)); host restores mark a GPU checkpoint
+  as reused only when a live fresh-admission waiter is attached (normal child
+  inheritance from an already-reused GPU parent still applies on creation;
+  preempted readmissions and waiterless restores refresh demand recency only).
+  Completed stores, fetches, and `Present` confirmations attach host-restore
+  cost hints so already-offloaded idle checkpoints yield VRAM before
+  un-offloaded prefixes, and host eviction or expiry clears those hints. Local
+  stores implement `reused` to refresh recency on GPU reuse or completion.
 
 ### 2.3 Index and lookup
 

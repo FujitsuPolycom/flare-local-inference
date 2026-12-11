@@ -236,11 +236,12 @@ resources; unready fences reserve resources without serving lookups until
 `advance_completed`) or `Existing` (leaving unused proposal resources with the
 caller through their fence). Pinning increments the checkpoint and all
 ancestors with direct-pin accounting, and `mark_used` records GPU fences
-independently of logical pins. Two-tier eviction (probationary before
-reuse-protected, ordered by demand recency and role via leaf removal or
-single-child ancestor compaction) accepts separate page and snapshot targets
-and yields `RetiredResources` carrying final-use fences; storage becomes
-reusable only via `advance_completed(...).reusable`. Checkpoint IDs are
+independently of logical pins. Offload-aware GDSF eviction (cost-zero
+role-preserving compactions when only snapshots are needed, page-releasing
+victims first under page pressure, and monotonic inflation-clock priority over
+`miss_cost_ns / freed_pages` with a `4x` reuse multiplier) accepts separate
+page and snapshot targets and yields `RetiredResources` carrying final-use
+fences; storage becomes reusable only via `advance_completed(...).reusable`. Checkpoint IDs are
 monotonic and never reused; logical ordinals map through the model contract.
 
 ## Native image preparation

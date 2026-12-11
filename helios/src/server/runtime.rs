@@ -2257,6 +2257,7 @@ struct Worker<'a> {
     next_queue_retry_seq: u64,
     store_progress: u64,
     yield_capture_priority: bool,
+    host_eviction_epoch: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
@@ -2333,6 +2334,7 @@ impl<'a> Worker<'a> {
             next_queue_retry_seq: 0,
             store_progress: 0,
             yield_capture_priority: false,
+            host_eviction_epoch: 0,
             deferred_copyouts: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
@@ -5177,6 +5179,28 @@ impl<'a> Worker<'a> {
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
         store.poll(&mut events)?;
+        let poll_stats = store.stats();
+        let host_evictions = poll_stats
+            .dropped
+            .iter()
+            .copied()
+            .sum::<u64>()
+            .saturating_add(poll_stats.expired.iter().copied().sum::<u64>());
+        if host_evictions != self.host_eviction_epoch {
+            self.host_eviction_epoch = host_evictions;
+            self.scheduler.clear_host_restore_hints();
+        }
+        let estimate_restore_ns = |bytes: u64| -> u64 {
+            let rate_bps = if poll_stats.inbound_rate.is_finite() && poll_stats.inbound_rate > 0.0 {
+                poll_stats.inbound_rate
+            } else if poll_stats.slots_total > poll_stats.intake_slots {
+                flare_selene::INITIAL_MEMORY_RATE
+            } else {
+                flare_selene::INITIAL_STAGED_DISK_RATE
+            };
+            let transfer_ns = ((bytes as f64 / rate_bps) * 1e9).round() as u64;
+            2_000_000u64.saturating_add(transfer_ns)
+        };
         let mut progress = !events.is_empty();
         let mut requeued = Vec::new();
         let mut released = false;
@@ -5186,11 +5210,19 @@ impl<'a> Worker<'a> {
                 StoreEvent::Stored {
                     checkpoint, result, ..
                 } => {
-                    if let Err(error) = &result {
-                        eprintln!(
-                            "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
-                            checkpoint.value()
-                        );
+                    match &result {
+                        Ok(bytes) => {
+                            self.scheduler.mark_checkpoint_host_resident(
+                                checkpoint,
+                                Some(estimate_restore_ns(*bytes)),
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                checkpoint.value()
+                            );
+                        }
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
@@ -5207,6 +5239,12 @@ impl<'a> Worker<'a> {
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+                    if let Ok(bytes) = result
+                        && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+                    {
+                        self.scheduler
+                            .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                    }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
                     released = true;
@@ -5592,9 +5630,30 @@ impl<'a> Worker<'a> {
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
-                    StoreOutcome::Present
-                    | StoreOutcome::Oversize
-                    | StoreOutcome::Unprofitable => {
+                    StoreOutcome::Present => {
+                        if self
+                            .scheduler
+                            .cache()
+                            .checkpoint(publication.id)
+                            .ok()
+                            .and_then(|cp| cp.host_restore_ns())
+                            .is_none()
+                        {
+                            let est_bytes = if poll_stats.memory_records > 0 {
+                                poll_stats.memory_bytes / poll_stats.memory_records as u64
+                            } else if poll_stats.disk_records > 0 {
+                                poll_stats.disk_bytes / poll_stats.disk_records as u64
+                            } else {
+                                0
+                            };
+                            self.scheduler.mark_checkpoint_host_resident(
+                                publication.id,
+                                Some(estimate_restore_ns(est_bytes)),
+                            );
+                        }
+                        progress = true;
+                    }
+                    StoreOutcome::Oversize | StoreOutcome::Unprofitable => {
                         progress = true;
                     }
                     StoreOutcome::Retry(reason) => {

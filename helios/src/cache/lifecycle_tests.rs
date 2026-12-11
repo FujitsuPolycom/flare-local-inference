@@ -78,8 +78,10 @@ impl Fixture {
                                 accessed: node.accessed,
                                 role: node.role,
                                 reused: node.reused,
-                                reused_at_evicted_pages: node.reused_at_evicted_pages,
-                                reused_at_evicted_nodes: node.reused_at_evicted_nodes,
+                                prefill_ns: node.prefill_ns,
+                                snapshot_backing_pages: node.snapshot_backing_pages,
+                                host_restore_ns: node.host_restore_ns,
+                                clock_base_l: node.clock_base_l,
                             },
                         )
                     })
@@ -96,8 +98,7 @@ impl Fixture {
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
-                evicted_pages: cache.evicted_pages,
-                evicted_checkpoints: cache.evicted_checkpoints,
+                inflation_l: cache.inflation_l,
             },
             ids: self.ids,
             histories: self.histories.clone(),
@@ -511,23 +512,7 @@ impl Fixture {
         ordered.sort_by_key(|node| self.cache.eviction_key(node));
         for node in ordered {
             key.push(self.semantic(node.id) as u64);
-            if node.reused {
-                key.push(1);
-                key.push(
-                    self.cache
-                        .evicted_pages
-                        .saturating_sub(node.reused_at_evicted_pages),
-                );
-                key.push(
-                    self.cache
-                        .evicted_checkpoints
-                        .saturating_sub(node.reused_at_evicted_nodes),
-                );
-            } else {
-                key.push(0);
-                key.push(0);
-                key.push(0);
-            }
+            key.push(u64::from(node.reused));
         }
         key
     }
