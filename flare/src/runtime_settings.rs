@@ -193,6 +193,7 @@ pub(crate) struct RuntimeIdentity {
     embedding_table_storage: Option<Storage>,
     embedding_table_cache_bytes: Option<u64>,
     prefix_cache: flare_helios::offload::PrefixCacheOffload,
+    prefix_cache_background_batch_bytes: usize,
 }
 impl RuntimeIdentity {
     pub(crate) fn new(runtime: &RuntimeSettings, options: &LoadOptions) -> Result<Self, String> {
@@ -211,6 +212,9 @@ impl RuntimeIdentity {
             embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
             prefix_cache: options.prefix_cache.clone(),
+            prefix_cache_background_batch_bytes: options
+                .prefix_cache_background_batch_bytes
+                .unwrap_or(flare_helios::offload::GATED_BACKGROUND_BATCH_BYTES),
         })
     }
 }

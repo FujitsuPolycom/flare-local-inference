@@ -16,6 +16,10 @@ use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(target_os = "linux")]
+#[path = "capture_pressure_tests.rs"]
+mod capture_pressure_tests;
+
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
@@ -7539,6 +7543,256 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             1
         );
     }
+}
+
+#[test]
+fn queue_retry_promotion_preserves_ancestor_order_and_reoffers() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    // Defer a shared-prefix parent (64t) and child (256t) on Queue.
+    // Because `parent` returns Retry(Queue), `child` is transitively deferred in
+    // the same pass without calling `store.store(&child)` ahead of its parent.
+    store.store_outcomes.push_back(Retry(StoreReason::Queue));
+    worker.attach_store(Some(Box::new(store)));
+    let parent = unpinned_checkpoint(&mut worker, 7, 64);
+    let child = unpinned_checkpoint(&mut worker, 7, 256);
+    let child_pub = worker.scheduler.publication(child).unwrap();
+    let parent_key = worker.scheduler.cache().checkpoint(parent).unwrap().prefix();
+    assert!(child_pub.ancestors.contains(&parent_key));
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [parent]
+    );
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Queue), (child, StoreReason::Queue)]
+    );
+
+    // Next progress tick: an unrelated fresh arrival joins the queue.
+    // Promotion targets the 256t chain but resolves to its rootmost pending
+    // ancestor (`parent`) so `parent` runs first, strictly before `child`.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh1 = unpinned_checkpoint(&mut worker, 2, 128);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted, [parent, fresh1, child]);
+    assert_eq!(pins(&worker, parent), 1);
+    assert_eq!(pins(&worker, child), 0);
+
+    // Alternation fairness: after promoting `parent`, the next slot goes to an
+    // ordinary publication (`fresh2`), which re-arms promotion.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh2 = unpinned_checkpoint(&mut worker, 3, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted[0], fresh2);
+
+    // Re-armed promotion now picks `child` (256t, no pending ancestor left)
+    // ahead of `fresh3` and `fresh1` (128t).
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh3 = unpinned_checkpoint(&mut worker, 4, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted[0], child);
+    assert_eq!(pins(&worker, child), 1);
+    let _ = fresh3;
+}
+
+#[test]
+fn reoffered_queue_retry_keeps_ancestor_order_and_beats_shallower_retry() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .extend([Retry(StoreReason::Queue), Retry(StoreReason::Queue)]);
+    worker.attach_store(Some(Box::new(store)));
+    let deep = unpinned_checkpoint(&mut worker, 11, 256);
+    let shallow = unpinned_checkpoint(&mut worker, 12, 64);
+    worker.service_store().unwrap();
+    assert_eq!(
+        worker.deferred_stores,
+        [(deep, StoreReason::Queue), (shallow, StoreReason::Queue)]
+    );
+
+    // Re-offering `deep` sets `fresh = true` while preserving `prior_retry = Some(Queue)`.
+    // Promotion must not exclude `deep` or let `shallow` preempt it.
+    worker.scheduler.reoffer_publication(deep);
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh_other = unpinned_checkpoint(&mut worker, 13, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted[0], deep);
+    let _ = fresh_other;
+
+    // Now simulate a fresh parent (like a compaction heir) published in the same
+    // tick ahead of a re-offered child that already has `prior_retry = Some(Queue)`:
+    // the parent must still be submitted before its child.
+    let mut worker2 = fixture.worker(mpsc::channel().1);
+    let mut store2 = FakeStore::new(None);
+    store2.store_outcomes.push_back(Retry(StoreReason::Queue));
+    worker2.attach_store(Some(Box::new(store2)));
+    let heir = unpinned_checkpoint(&mut worker2, 15, 64);
+    let heir_child = unpinned_checkpoint(&mut worker2, 15, 256);
+    worker2.service_store().unwrap();
+    // Keep only `heir_child` in deferred_stores and publish `fresh_unrelated` + re-offer
+    // `heir` (fresh, no prior_retry) before `heir_child` (fresh + prior_retry=Queue).
+    worker2.deferred_stores = vec![(heir_child, StoreReason::Queue)];
+    let fresh_unrelated = unpinned_checkpoint(&mut worker2, 16, 64);
+    worker2.scheduler.reoffer_publication(heir);
+    worker2.scheduler.reoffer_publication(heir_child);
+    fake_store(&mut worker2).stored.clear();
+    fake_store(&mut worker2).progress += 1;
+    fake_store(&mut worker2).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    worker2.service_store().unwrap();
+    let submitted2: Vec<_> = fake_store(&mut worker2).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted2, [heir, fresh_unrelated, heir_child]);
+}
+
+#[test]
+fn three_level_chain_child_only_reoffer_preserves_full_ancestor_order() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    for yield_latch in [false, true] {
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store.store_outcomes.push_back(Retry(StoreReason::Queue));
+        worker.attach_store(Some(Box::new(store)));
+        let a = unpinned_checkpoint(&mut worker, 21, 64);
+        let b = unpinned_checkpoint(&mut worker, 21, 128);
+        let c = unpinned_checkpoint(&mut worker, 21, 256);
+        worker.service_store().unwrap();
+        assert_eq!(
+            worker.deferred_stores,
+            [
+                (a, StoreReason::Queue),
+                (b, StoreReason::Queue),
+                (c, StoreReason::Queue),
+            ]
+        );
+
+        // First, re-offer ONLY `c` WITHOUT advancing store progress (`retry == false`):
+        // its deferred parents `a` and `b` stay carried over in `waiting`, so `c` must
+        // NOT reach `store.store` and must remain unpinned.
+        worker.yield_capture_priority = yield_latch;
+        worker.scheduler.reoffer_publication(c);
+        fake_store(&mut worker).stored.clear();
+        worker.service_store().unwrap();
+        assert!(
+            fake_store(&mut worker).stored.is_empty(),
+            "child-only reoffer without store progress must not submit ahead of deferred ancestors (yield_latch={yield_latch})"
+        );
+        assert_eq!(pins(&worker, c), 0);
+        assert_eq!(
+            worker.deferred_stores,
+            [
+                (a, StoreReason::Queue),
+                (b, StoreReason::Queue),
+                (c, StoreReason::Queue),
+            ]
+        );
+
+        // Next, re-offer ONLY `c` WITH store progress (`retry == true`) so
+        // `take_publications()` produces `[c]` before `deferred_stores` adds `[a, b]`.
+        // Regardless of whether the fairness latch is armed, the store must receive
+        // `[a, b, c]` in strict topological order.
+        worker.yield_capture_priority = yield_latch;
+        worker.scheduler.reoffer_publication(c);
+        fake_store(&mut worker).stored.clear();
+        fake_store(&mut worker).progress += 1;
+        fake_store(&mut worker)
+            .store_outcomes
+            .extend([Queued, Queued, Queued]);
+        worker.service_store().unwrap();
+        let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+        assert_eq!(submitted, [a, b, c], "yield_latch={yield_latch}");
+    }
+}
+
+#[test]
+fn slabs_blocked_parent_defers_descendant_in_same_pass() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Retry(StoreReason::Slabs));
+    worker.attach_store(Some(Box::new(store)));
+    let parent = unpinned_checkpoint(&mut worker, 25, 64);
+    let child = unpinned_checkpoint(&mut worker, 25, 256);
+    worker.service_store().unwrap();
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Slabs), (child, StoreReason::Slabs)]
+    );
+
+    // Block `parent` at `can_retry_slabs` and give `child` a Queue retry reason
+    // alongside an unrelated fresh arrival. `parent` and `child` must stay
+    // deferred while only `unrelated` reaches `store.store`.
+    worker.deferred_stores = vec![(parent, StoreReason::Slabs), (child, StoreReason::Queue)];
+    fake_store(&mut worker).retry_slabs_ready = Some(HashSet::new());
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.push_back(Queued);
+    let unrelated = unpinned_checkpoint(&mut worker, 26, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted, [unrelated]);
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Slabs), (child, StoreReason::Queue)]
+    );
 }
 
 #[test]

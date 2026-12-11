@@ -31,6 +31,7 @@
 //! offload Copy Engine batches while peer-copy CUDA graphs may remain live on GPU.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,9 +59,41 @@ pub const MAX_PEER_STREAK_BACKGROUND: usize = 64;
 /// and background waves alternate strictly.
 pub const MAX_URGENT_WAVES_BEFORE_BACKGROUND: usize = 2;
 
-/// Maximum bytes transferred per gated background D2H Copy Engine batch quantum
+/// Default bytes transferred per gated background D2H Copy Engine batch quantum
 /// when [`CopyEngineGate`] is active, bounding per-wave PCIe drain stalls.
 pub const GATED_BACKGROUND_BATCH_BYTES: usize = 4 << 20;
+
+/// Minimum configurable gated background D2H Copy Engine batch quantum (1 MiB).
+pub const GATED_BACKGROUND_BATCH_MIN_BYTES: usize = 1 << 20;
+
+/// Maximum configurable gated background D2H Copy Engine batch quantum, aligned
+/// with inbound `BATCH_BYTES` (16 MiB).
+pub const GATED_BACKGROUND_BATCH_MAX_BYTES: usize = crate::cuda::BATCH_BYTES;
+
+/// Validate an explicit gated background D2H batch quantum in bytes (`1M..=16M`).
+pub fn validate_background_batch_bytes(bytes: u64) -> Result<usize> {
+    let min = GATED_BACKGROUND_BATCH_MIN_BYTES as u64;
+    let max = GATED_BACKGROUND_BATCH_MAX_BYTES as u64;
+    if bytes < min || bytes > max {
+        return Err(format!(
+            "background batch bytes must be between {min} and {max} bytes (1M..=16M), got {bytes}"
+        )
+        .into());
+    }
+    Ok(bytes as usize)
+}
+
+/// Lock-free snapshot of background D2H gating counters and configured quantum size.
+///
+/// `background_wait_ns` accumulates condvar wait time for contended background D2H
+/// lease acquisitions (excluding uncontended mutex lock time and still-blocked waits).
+/// `background_quanta` counts acquired gated background D2H batch leases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyGateStats {
+    pub background_wait_ns: u64,
+    pub background_quanta: u64,
+    pub background_batch_bytes: u64,
+}
 
 /// Scheduling priority of an offload Copy Engine batch at [`CopyEngineGate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -401,6 +434,9 @@ pub struct CopyEngineGate {
     urgent_streak_limit: usize,
     background_streak_limit: usize,
     max_bg_deferrals: usize,
+    background_batch_bytes: usize,
+    background_wait_ns: AtomicU64,
+    background_quanta: AtomicU64,
 }
 
 impl Default for CopyEngineGate {
@@ -411,27 +447,79 @@ impl Default for CopyEngineGate {
 
 impl CopyEngineGate {
     pub fn new() -> Self {
-        Self::with_limits(
+        Self::with_limits_and_batch(
             MAX_PEER_STREAK_URGENT,
             MAX_PEER_STREAK_BACKGROUND,
             MAX_URGENT_WAVES_BEFORE_BACKGROUND,
+            GATED_BACKGROUND_BATCH_BYTES,
         )
     }
 
+    /// Construct a gate with an optional validated background D2H batch quantum (`1M..=16M`).
+    /// When `None`, defaults to [`GATED_BACKGROUND_BATCH_BYTES`] (4 MiB).
+    pub fn with_background_batch_bytes(background_batch_bytes: Option<usize>) -> Result<Self> {
+        let batch_bytes = match background_batch_bytes {
+            Some(bytes) => validate_background_batch_bytes(bytes as u64)?,
+            None => GATED_BACKGROUND_BATCH_BYTES,
+        };
+        Ok(Self::with_limits_and_batch(
+            MAX_PEER_STREAK_URGENT,
+            MAX_PEER_STREAK_BACKGROUND,
+            MAX_URGENT_WAVES_BEFORE_BACKGROUND,
+            batch_bytes,
+        ))
+    }
+
+    #[cfg(test)]
     fn with_limits(
         urgent_streak_limit: usize,
         background_streak_limit: usize,
         max_bg_deferrals: usize,
     ) -> Self {
+        Self::with_limits_and_batch(
+            urgent_streak_limit,
+            background_streak_limit,
+            max_bg_deferrals,
+            GATED_BACKGROUND_BATCH_BYTES,
+        )
+    }
+
+    fn with_limits_and_batch(
+        urgent_streak_limit: usize,
+        background_streak_limit: usize,
+        max_bg_deferrals: usize,
+        background_batch_bytes: usize,
+    ) -> Self {
         debug_assert!(urgent_streak_limit > 0);
         debug_assert!(background_streak_limit >= urgent_streak_limit);
         debug_assert!(max_bg_deferrals > 0);
+        debug_assert!(
+            (GATED_BACKGROUND_BATCH_MIN_BYTES..=GATED_BACKGROUND_BATCH_MAX_BYTES)
+                .contains(&background_batch_bytes)
+        );
         Self {
             inner: Mutex::new(GateInner::default()),
             changed: Condvar::new(),
             urgent_streak_limit,
             background_streak_limit,
             max_bg_deferrals,
+            background_batch_bytes,
+            background_wait_ns: AtomicU64::new(0),
+            background_quanta: AtomicU64::new(0),
+        }
+    }
+
+    /// Configured gated background D2H batch quantum in bytes.
+    pub fn background_batch_bytes(&self) -> usize {
+        self.background_batch_bytes
+    }
+
+    /// Lock-free snapshot of background gate condvar wait time, acquired quanta, and batch limit.
+    pub fn stats(&self) -> CopyGateStats {
+        CopyGateStats {
+            background_wait_ns: self.background_wait_ns.load(Ordering::Relaxed),
+            background_quanta: self.background_quanta.load(Ordering::Relaxed),
+            background_batch_bytes: self.background_batch_bytes as u64,
         }
     }
 
@@ -567,6 +655,9 @@ impl CopyEngineGate {
 
     fn take_offload_lease(&self, state: &mut State, priority: OffloadPriority) -> OffloadBatchGuard<'_> {
         state.take_offload_lease(priority, self.max_bg_deferrals);
+        if priority == OffloadPriority::Background {
+            self.background_quanta.fetch_add(1, Ordering::Relaxed);
+        }
         OffloadBatchGuard {
             gate: self,
             priority,
@@ -581,6 +672,7 @@ impl CopyEngineGate {
             return Err(Self::poisoned_error(&inner));
         }
         if inner.state.offload_must_wait(priority) {
+            let wait_started = (priority == OffloadPriority::Background).then(Instant::now);
             inner.state.inc_waiting(priority);
             #[cfg(test)]
             self.changed.notify_all();
@@ -588,6 +680,10 @@ impl CopyEngineGate {
                 inner = self.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
             inner.state.dec_waiting(priority);
+            if let Some(started) = wait_started {
+                let waited = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                self.background_wait_ns.fetch_add(waited, Ordering::Relaxed);
+            }
             if inner.state.poisoned {
                 return Err(Self::poisoned_error(&inner));
             }
@@ -1581,6 +1677,77 @@ mod tests {
             Turn::BackgroundOffload,
             "peer-free urgent storm must yield to waiting background after max_bg_deferrals"
         );
+    }
+
+    #[test]
+    fn background_batch_bytes_validates_and_defaults_to_4_mib() {
+        let default_gate = CopyEngineGate::new();
+        assert_eq!(default_gate.background_batch_bytes(), GATED_BACKGROUND_BATCH_BYTES);
+        assert_eq!(
+            CopyEngineGate::with_background_batch_bytes(None)
+                .unwrap()
+                .background_batch_bytes(),
+            GATED_BACKGROUND_BATCH_BYTES
+        );
+        assert_eq!(
+            CopyEngineGate::with_background_batch_bytes(Some(1 << 20))
+                .unwrap()
+                .background_batch_bytes(),
+            1 << 20
+        );
+        assert_eq!(
+            CopyEngineGate::with_background_batch_bytes(Some(12 << 20))
+                .unwrap()
+                .background_batch_bytes(),
+            12 << 20
+        );
+        assert_eq!(
+            CopyEngineGate::with_background_batch_bytes(Some(16 << 20))
+                .unwrap()
+                .background_batch_bytes(),
+            16 << 20
+        );
+        assert!(CopyEngineGate::with_background_batch_bytes(Some(0)).is_err());
+        assert!(CopyEngineGate::with_background_batch_bytes(Some((1 << 20) - 1)).is_err());
+        assert!(CopyEngineGate::with_background_batch_bytes(Some((16 << 20) + 1)).is_err());
+        assert!(validate_background_batch_bytes((1 << 20) - 1).is_err());
+        assert!(validate_background_batch_bytes(1 << 20).is_ok());
+        assert!(validate_background_batch_bytes(16 << 20).is_ok());
+        assert!(validate_background_batch_bytes((16 << 20) + 1).is_err());
+    }
+
+    #[test]
+    fn copy_gate_stats_track_background_wait_and_quanta() {
+        let gate = Arc::new(CopyEngineGate::with_background_batch_bytes(Some(8 << 20)).unwrap());
+        assert_eq!(
+            gate.stats(),
+            CopyGateStats {
+                background_wait_ns: 0,
+                background_quanta: 0,
+                background_batch_bytes: 8 << 20,
+            }
+        );
+
+        let peer = gate.enter_peer_graph().unwrap();
+        let bg_gate = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            let _lease = bg_gate
+                .enter_offload_batch(OffloadPriority::Background)
+                .unwrap();
+        });
+        gate.wait_offload_waiting(1, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(2));
+        drop(peer);
+        worker.join().unwrap();
+
+        // Urgent leases must not increment background quanta.
+        let _urgent = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        drop(_urgent);
+
+        let stats = gate.stats();
+        assert_eq!(stats.background_quanta, 1);
+        assert!(stats.background_wait_ns > 0);
+        assert_eq!(stats.background_batch_bytes, 8 << 20);
     }
 
     #[test]

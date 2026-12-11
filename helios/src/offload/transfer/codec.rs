@@ -260,12 +260,13 @@ impl RankCodec {
                 };
                 if batch_cap > 1 && job.pages.len() > 1 {
                     let mut page_offset = 0usize;
-                    if copy_gate.is_some() {
+                    if let Some(gate) = copy_gate {
                         // With CopyEngineGate attached, pace background D2H captures in
-                        // bounded 4 MiB quanta and drop the gate lease immediately after
-                        // D2H sync before CPU slab emission and literal hashing.
-                        let gated_batch_cap = batch_cap
-                            .min((copy_batch_limit(Direction::Out, true) / page_bytes.max(1)).max(1));
+                        // configured quanta (default 4 MiB, or one whole page when a single
+                        // page exceeds the configured quantum) and drop the gate lease
+                        // immediately after D2H sync before CPU slab emission and literal hashing.
+                        let gated_batch_cap =
+                            gated_gpu_page_batch_cap(batch_cap, page_bytes, Some(gate.gate()));
                         for chunk in job.pages.chunks(gated_batch_cap) {
                             let mut units = Vec::with_capacity(chunk.len());
                             let mut spans_per_page = Vec::with_capacity(chunk.len());
@@ -1199,6 +1200,15 @@ fn zero_span_gaps(buf: &mut [u8], spans: &[DeviceSpan]) {
     buf.fill(0);
 }
 
+fn gated_gpu_page_batch_cap(
+    batch_cap: usize,
+    page_bytes: usize,
+    copy_gate: Option<&super::super::CopyEngineGate>,
+) -> usize {
+    let limit = copy_batch_limit_for_gate(Direction::Out, copy_gate);
+    batch_cap.min((limit / page_bytes.max(1)).max(1))
+}
+
 fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
@@ -1207,7 +1217,7 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     batch: &[(usize, S)],
     host: u64,
 ) -> Result<()> {
-    let max_batch = copy_batch_limit(direction, copy_gate.is_some());
+    let max_batch = copy_batch_limit_for_gate(direction, copy_gate.map(TimedGate::gate));
     let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
@@ -1726,6 +1736,26 @@ mod tests {
 
         cpu_xfer.close().unwrap();
         gpu_xfer.close().unwrap();
+    }
+
+    #[test]
+    fn gated_gpu_page_batch_cap_scales_with_quantum_and_keeps_whole_page_granularity() {
+        let default_gate = crate::offload::CopyEngineGate::new();
+        let wide_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(16 << 20)).unwrap();
+        let small_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(1 << 20)).unwrap();
+
+        // 1 MiB pages under default 4 MiB vs 16 MiB override respect batch_cap ceiling.
+        assert_eq!(gated_gpu_page_batch_cap(32, 1 << 20, Some(&default_gate)), 4);
+        assert_eq!(gated_gpu_page_batch_cap(32, 1 << 20, Some(&wide_gate)), 16);
+        assert_eq!(gated_gpu_page_batch_cap(8, 1 << 20, Some(&wide_gate)), 8);
+
+        // Whole-page granularity: when a single GPU-codec page exceeds the configured
+        // byte quantum (e.g., 6 MiB page > 4 MiB default, or 2 MiB page > 1 MiB override),
+        // the wave copies one whole page rather than splitting below page granularity.
+        assert_eq!(gated_gpu_page_batch_cap(32, 6 << 20, Some(&default_gate)), 1);
+        assert_eq!(gated_gpu_page_batch_cap(32, 2 << 20, Some(&small_gate)), 1);
     }
 
     #[test]

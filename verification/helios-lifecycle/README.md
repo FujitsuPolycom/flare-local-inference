@@ -347,8 +347,9 @@ and scheduler cancellation require their separate contracts and execution tests.
 with `MaxPeers = 2`, `MaxOffload = 2`, `MaxUrgentStreak = 2`,
 `MaxBackgroundStreak = 4`, and `MaxBgDeferrals = 2`. The shipped
 `MAX_PEER_STREAK_BACKGROUND = 64` cadence (`MAX_PEER_STREAK_URGENT = 4`,
-`MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and `4 MiB` gated background batch
-quantum are not model-checked; streak bounds are kept at `2` and `4` to keep
+`MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and gated background batch quantum
+(`4 MiB` default, configurable `1M..=16M`) are outside the TLC state projection
+and not model-checked; streak bounds are kept at `2` and `4` to keep
 exhaustive TLC checking tractable across the 2-frame pipelining window. Actions
 model immediate peer-copy entry, peer waiting, peer wakeup, peer wait timeout,
 peer exit (including independent urgent and background peer streaks with bounded

@@ -62,6 +62,7 @@ pub struct PrefixCache {
     pub drain_on_shutdown: Option<String>,
     pub max_age: Option<String>,
     pub compression: Option<String>,
+    pub background_batch_bytes: Option<String>,
 }
 
 /// `[roce]`: which of this host's RDMA devices multi-host serving, core distribution, agent
@@ -123,6 +124,13 @@ impl Configuration {
             nonempty(configuration.prefix_cache.memory.as_deref()),
             "prefix_cache.memory",
         )?;
+        if let Some(bytes) = size(
+            nonempty(configuration.prefix_cache.background_batch_bytes.as_deref()),
+            "prefix_cache.background_batch_bytes",
+        )? {
+            flare_helios::offload::validate_background_batch_bytes(bytes)
+                .map_err(|error| format!("prefix_cache.background_batch_bytes: {error}"))?;
+        }
         size(
             nonempty(configuration.prefix_cache.disk_limit.as_deref()),
             "prefix_cache.disk_limit",

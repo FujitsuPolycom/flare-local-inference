@@ -1754,8 +1754,18 @@ impl NativeModel {
                         rank.set_gate_peer_access(true);
                     }
                 }
-                model.copy_gate = enable_copy_gate
-                    .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
+                model.copy_gate = if enable_copy_gate {
+                    Some(std::sync::Arc::new(
+                        crate::offload::CopyEngineGate::with_background_batch_bytes(
+                            options.prefix_cache_background_batch_bytes,
+                        )?,
+                    ))
+                } else {
+                    if let Some(bytes) = options.prefix_cache_background_batch_bytes {
+                        crate::offload::validate_background_batch_bytes(bytes as u64)?;
+                    }
+                    None
+                };
                 Ok(())
             };
             let mut prepare_caches = |model: &mut Self,

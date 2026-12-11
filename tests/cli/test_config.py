@@ -113,6 +113,18 @@ def test_prefix_cache_settings_validate(tmp_path):
         with pytest.raises(UsageError, match="max_age"):
             load(tmp_path, f'[prefix_cache]\nmax_age="{value}"\n')
 
+    assert configuration.get("prefix_cache.background_batch_bytes") == Setting("", "default")
+    for value in ("", "1M", "4M", "12MiB", "16M"):
+        assert (
+            load(tmp_path, f'[prefix_cache]\nbackground_batch_bytes="{value}"\n')
+            .get("prefix_cache.background_batch_bytes")
+            .value
+            == value
+        )
+    for value in ("lots", "0", "512K", "32M", "16.5M"):
+        with pytest.raises(UsageError, match="background_batch_bytes"):
+            load(tmp_path, f'[prefix_cache]\nbackground_batch_bytes="{value}"\n')
+
 
 def test_recipe_supplies_concurrency_when_the_file_is_silent(tmp_path):
     configuration = load(tmp_path, "[server]\nport = 8001\n")
@@ -347,6 +359,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("memory", "pool_ram"): '"-16G"',
         ("memory", "kv_cache_extend"): '"auto"',
         ("prefix_cache", "memory"): '"2G"',
+        ("prefix_cache", "background_batch_bytes"): '"8M"',
         ("prefix_cache", "disk_limit"): '"10G"',
         ("prefix_cache", "drain_on_shutdown"): '"30s"',
         ("prefix_cache", "max_age"): '"2h"',

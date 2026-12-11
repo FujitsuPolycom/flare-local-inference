@@ -1503,6 +1503,7 @@ impl ModelRuntime {
         metrics.engram = engram;
         metrics.async_transfer_health = async_transfer_health;
         metrics.persistent_worker = persistent_worker;
+        metrics.copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
         let metrics = Arc::new(metrics);
         metrics.scheduler_trace.configure(&manifest.graphs);
         let worker_metrics = metrics.clone();
@@ -2252,7 +2253,10 @@ struct Worker<'a> {
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
+    queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
+    next_queue_retry_seq: u64,
     store_progress: u64,
+    yield_capture_priority: bool,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
@@ -2325,7 +2329,10 @@ impl<'a> Worker<'a> {
             queue_capacity,
             store: None,
             deferred_stores: Vec::new(),
+            queue_retry_seq: HashMap::new(),
+            next_queue_retry_seq: 0,
             store_progress: 0,
+            yield_capture_priority: false,
             deferred_copyouts: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
@@ -2770,7 +2777,9 @@ impl<'a> Worker<'a> {
                 thread::sleep(std::time::Duration::from_millis(1));
             }
             self.deferred_stores.clear();
+            self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
+            self.yield_capture_priority = false;
         }
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
@@ -5318,6 +5327,12 @@ impl<'a> Worker<'a> {
         for publication in self.scheduler.take_publications() {
             pending.claim(publication, None, true);
         }
+        // Track ancestors that remain deferred without reconsideration in this pass
+        // (when `retry == false` or `retry_copyouts == false`), plus ancestors deferred
+        // during the submission loop below, so a reoffered child never submits ahead
+        // of its deferred parent.
+        let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, Option<StoreReason>> =
+            HashMap::new();
         let mut waiting = Vec::new();
         let mut seen_waiting = HashSet::new();
         for (id, reason) in self.deferred_stores.drain(..) {
@@ -5328,8 +5343,11 @@ impl<'a> Worker<'a> {
             if let Some(publication) = self.scheduler.publication(id) {
                 if retry {
                     pending.claim(publication, Some(reason), false);
-                } else if seen_waiting.insert(id) {
-                    waiting.push((id, reason));
+                } else {
+                    blocked_ancestors.insert(publication.key, Some(reason));
+                    if seen_waiting.insert(id) {
+                        waiting.push((id, reason));
+                    }
                 }
             } else {
                 self.metrics
@@ -5357,21 +5375,154 @@ impl<'a> Worker<'a> {
             {
                 if retry_copyouts {
                     pending.claim(publication, None, false);
-                } else if seen_copyouts.insert(id) {
-                    self.deferred_copyouts.push(id);
+                } else {
+                    blocked_ancestors.insert(publication.key, None);
+                    if seen_copyouts.insert(id) {
+                        self.deferred_copyouts.push(id);
+                    }
                 }
             }
         }
+        // Enforce parent-before-child topological order across the entire pass
+        // regardless of promotion state (for example, if a deferred child was
+        // reoffered in `take_publications()` ahead of its deferred ancestors),
+        // preserving arrival order among unrelated entries.
+        let mut key_to_idx: HashMap<flare_selene::PrefixKey, usize> =
+            HashMap::with_capacity(pending.list.len());
+        if pending.list.len() > 1 {
+            for (i, p) in pending.list.iter().enumerate() {
+                key_to_idx.entry(p.publication.key).or_insert(i);
+            }
+            fn visit_ancestors(
+                idx: usize,
+                list: &[PendingStore],
+                key_to_idx: &HashMap<flare_selene::PrefixKey, usize>,
+                visited: &mut [bool],
+                order: &mut Vec<usize>,
+            ) {
+                if visited[idx] {
+                    return;
+                }
+                visited[idx] = true;
+                // `ancestors` is nearest-first (strictly decreasing consumed_tokens);
+                // reverse order visits rootmost pending ancestors first.
+                for anc_key in list[idx].publication.ancestors.iter().rev() {
+                    if let Some(&anc_idx) = key_to_idx.get(anc_key) {
+                        if anc_idx != idx {
+                            visit_ancestors(anc_idx, list, key_to_idx, visited, order);
+                        }
+                    }
+                }
+                order.push(idx);
+            }
+            let mut visited = vec![false; pending.list.len()];
+            let mut order = Vec::with_capacity(pending.list.len());
+            for i in 0..pending.list.len() {
+                visit_ancestors(i, &pending.list, &key_to_idx, &mut visited, &mut order);
+            }
+            if order.iter().enumerate().any(|(pos, &idx)| pos != idx) {
+                let mut slots: Vec<Option<PendingStore>> =
+                    pending.list.into_iter().map(Some).collect();
+                pending.list = order
+                    .into_iter()
+                    .map(|idx| slots[idx].take().unwrap())
+                    .collect();
+                key_to_idx.clear();
+                for (i, p) in pending.list.iter().enumerate() {
+                    key_to_idx.entry(p.publication.key).or_insert(i);
+                }
+            }
+        }
+
+        // Give one scarce record slot to the deepest resident Queue retry, resolving
+        // to its rootmost pending ancestor (O(ancestors) via `key_to_idx`) so moving
+        // that rootmost node to index 0 preserves the full topological order of the
+        // pass. Break equal-depth ties by first Queue-deferral sequence number (true
+        // FIFO across passes and reoffers). After a promoted copy queues, at least
+        // one unpromoted copy must queue before another retry can jump the line.
+        // Reordering takes no checkpoint pin.
+        let mut promoted = None;
+        if retry && !self.yield_capture_priority && pending.list.len() > 1 {
+            let resolve_root_ancestor = |mut idx: usize| {
+                loop {
+                    let current = &pending.list[idx].publication;
+                    let parent = current
+                        .ancestors
+                        .iter()
+                        .rev()
+                        .find_map(|k| key_to_idx.get(k).copied().filter(|&j| j != idx));
+                    match parent {
+                        Some(p) => idx = p,
+                        None => return idx,
+                    }
+                }
+            };
+            let best = pending
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.prior_retry == Some(StoreReason::Queue))
+                .filter_map(|(i, p)| {
+                    let target = resolve_root_ancestor(i);
+                    let candidate = &pending.list[target];
+                    let slabs_blocked = !candidate.fresh
+                        && candidate.prior_retry == Some(StoreReason::Slabs)
+                        && !store.can_retry_slabs(&candidate.publication);
+                    if slabs_blocked {
+                        return None;
+                    }
+                    let seq = self
+                        .queue_retry_seq
+                        .get(&p.publication.id)
+                        .copied()
+                        .unwrap_or(u64::MAX);
+                    Some((
+                        target,
+                        p.publication.key.consumed_tokens,
+                        std::cmp::Reverse(seq),
+                        std::cmp::Reverse(i),
+                    ))
+                })
+                .max_by_key(|&(_, tokens, rev_seq, rev_i)| (tokens, rev_seq, rev_i))
+                .map(|(target, _, _, _)| target);
+            if let Some(i) = best.filter(|&i| i != 0) {
+                pending.list[..=i].rotate_right(1);
+                promoted = Some(pending.list[0].publication.id);
+            }
+        }
+
         for PendingStore {
             mut publication,
             prior_retry,
             fresh,
         } in pending.list
         {
+            if let Some(anc_block) = publication
+                .ancestors
+                .iter()
+                .find_map(|k| blocked_ancestors.get(k).copied())
+            {
+                blocked_ancestors.insert(publication.key, anc_block);
+                match anc_block {
+                    Some(anc_reason) => {
+                        let reason = prior_retry.unwrap_or(anc_reason);
+                        if seen_waiting.insert(publication.id) {
+                            waiting.push((publication.id, reason));
+                        }
+                    }
+                    None => {
+                        if seen_copyouts.insert(publication.id) {
+                            self.deferred_copyouts.push(publication.id);
+                        }
+                    }
+                }
+                continue;
+            }
             if !fresh
                 && prior_retry == Some(StoreReason::Slabs)
                 && !store.can_retry_slabs(&publication)
             {
+                blocked_ancestors.insert(publication.key, Some(StoreReason::Slabs));
                 if seen_waiting.insert(publication.id) {
                     waiting.push((publication.id, StoreReason::Slabs));
                 }
@@ -5379,6 +5530,7 @@ impl<'a> Worker<'a> {
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
+                blocked_ancestors.insert(publication.key, None);
                 if !prev_deferred_copyouts.contains(&publication.id) {
                     self.metrics
                         .copyout_headroom_deferrals
@@ -5432,6 +5584,11 @@ impl<'a> Worker<'a> {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
                     StoreOutcome::Queued => {
+                        // Arm the yield latch when the promoted line-jumper queues;
+                        // any subsequent unpromoted queue clears it (including an
+                        // ordinary publication previously bumped into deferred_stores)
+                        // so the latch can never stick true.
+                        self.yield_capture_priority = promoted == Some(publication.id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
@@ -5441,6 +5598,7 @@ impl<'a> Worker<'a> {
                         progress = true;
                     }
                     StoreOutcome::Retry(reason) => {
+                        blocked_ancestors.insert(publication.key, Some(reason));
                         if prior_retry != Some(reason) {
                             progress = true;
                         }
@@ -5462,6 +5620,18 @@ impl<'a> Worker<'a> {
                 self.metrics.host_retry_abandoned[5].fetch_add(1, Ordering::Relaxed);
             }
         }
+        let mut active_queue_retries = HashSet::new();
+        for &(id, reason) in &waiting {
+            if reason == StoreReason::Queue {
+                active_queue_retries.insert(id);
+                self.queue_retry_seq.entry(id).or_insert_with(|| {
+                    self.next_queue_retry_seq = self.next_queue_retry_seq.wrapping_add(1);
+                    self.next_queue_retry_seq
+                });
+            }
+        }
+        self.queue_retry_seq
+            .retain(|id, _| active_queue_retries.contains(id) || seen_copyouts.contains(id));
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
         self.metrics.store(store.stats());

@@ -111,6 +111,16 @@ impl Configuration {
                         "prefix_cache.memory",
                     )?;
                 }
+                if serving.prefix_cache_background_batch_bytes.is_none() {
+                    serving.prefix_cache_background_batch_bytes = nonempty(
+                        self.prefix_cache.background_batch_bytes.as_deref(),
+                    )
+                    .map(|value| {
+                        cli::parse_background_batch_bytes(value)
+                            .map_err(|error| format!("prefix_cache.background_batch_bytes: {error}"))
+                    })
+                    .transpose()?;
+                }
                 if serving.prefix_cache_disk_limit.is_none() {
                     serving.prefix_cache_disk_limit = size(
                         nonempty(self.prefix_cache.disk_limit.as_deref()),
@@ -1153,5 +1163,28 @@ namespace = "publisher"
             .err()
             .expect("invalid memory.reserve should fail");
         assert!(err.to_string().contains("memory.reserve"), "{err}");
+    }
+
+    #[test]
+    fn prefix_cache_background_batch_bytes_loads_from_config_and_cli_overrides() {
+        let (_, run) = configured(
+            "[prefix_cache]\nbackground_batch_bytes = \"16M\"\n",
+            &["flare", "run", "model"],
+            &["recipe"],
+        );
+        assert_eq!(run.prefix_cache_background_batch_bytes, Some(16 << 20));
+
+        let (_, run_cli) = configured(
+            "[prefix_cache]\nbackground_batch_bytes = \"16M\"\n",
+            &[
+                "flare",
+                "run",
+                "model",
+                "--prefix-cache-background-batch-bytes",
+                "8M",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
     }
 }

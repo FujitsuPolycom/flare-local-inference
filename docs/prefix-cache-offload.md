@@ -206,7 +206,16 @@ complete page chain, tail count, bucket digest, and row slot.
   terminal skip for a disk-only store; `Oversize` covers records (with required
   ancestors) that cannot fit the disk limit.
 - `Retry` takes no copy; `Deferred` releases the pin and schedules retry after
-  store progress. Before re-submitting a deferred `StoreReason::Slabs`
+  store progress. On store progress, one resident `StoreReason::Queue` retry
+  (across `DiskStore`, `CompositeStore`, and `PooledStore`) may precede ordinary
+  publications: the worker prefers the deepest consumed prefix (FIFO on ties)
+  and resolves to its rootmost pending ancestor in the pass so a child never
+  precedes an unsubmitted parent or compaction heir. After a promoted copy
+  queues, at least one ordinary copy must queue before another promotion (reset
+  on sleep drain). Waiting holds no GPU pin and does not reserve capacity
+  against restores or admission; an evicted candidate is still abandoned. Prefix
+  depth is a scheduling heuristic, not a measured prefill-time estimate. Before
+  re-submitting a deferred `StoreReason::Slabs`
   publication, the worker checks `can_retry_slabs` (`CompositeStore` returns
   `false` while disk spills sit at `MAX_SPILLS`, already cover the shortfall, or
   wait on the 50 ms `ENOSPC` backoff; fresh publications bypass the gate).
@@ -511,9 +520,11 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
   peer-copy admissions blocking new background D2H admissions while urgent
   batches are active or waiting) from opportunistic outbound D2H checkpoint
-  captures (`OffloadPriority::Background`, 4 MiB gated quanta across raw
-  transfers, CPU-codec staging, and GPU-codec page batches—or one unit for
-  GPU-codec pages or rows exceeding 4 MiB—running immediately during idle gaps
+  captures (`OffloadPriority::Background`, 4 MiB default gated quanta,
+  configurable via `--prefix-cache-background-batch-bytes` /
+  `[prefix_cache] background_batch_bytes` across `1M..=16M` for raw transfers,
+  CPU-codec staging, and GPU-codec page batches, or one unit for GPU-codec pages
+  or rows exceeding the configured quantum, running immediately during idle gaps
   and tracking an independent 64-admission peer streak so urgent restores never
   reset a waiting background countdown). Once a waiting background capture
   reaches its streak budget (or in a peer-free gap), at most 2 urgent waves or
@@ -550,7 +561,9 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
 - **Strict `[prefix_cache]` schema:** unknown keys in `[prefix_cache]`,
   including `disk_transport`, are rejected at startup.
   `LoadOptions::prefix_cache` (`PrefixCacheOffload`) carries memory, disk
-  directory/limit, compression, shutdown drain, max age, and pool options.
+  directory/limit, compression, shutdown drain, max age, and pool options;
+  `LoadOptions::prefix_cache_background_batch_bytes` carries the optional
+  `1M..=16M` gated background D2H batch quantum (default 4 MiB).
 - **Startup and metric nuances:** `Prepare host prefix cache` reports slab
   size/slots, separate `allocate` or `populate`/`register` times, CPU input
   limits, directory, disk limit, scanned records, `staged` transport, and `scan`
@@ -565,6 +578,13 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   gauges separate ready records (`disk_records`/`disk_bytes`) from uncommitted
   reservations (`disk_reserved_*`). Terminal `CopyEngineGate::poison` surfaces
   as `ExecutionError::Poisoned` on failing offload or peer-copy operations.
+  Background copy-gate visibility is exposed via
+  `flare_host_cache_background_gate_wait_nanoseconds_total` (contended condvar
+  wait time), `flare_host_cache_background_gate_quanta_total` (acquired
+  background leases), and `flare_host_cache_background_batch_bytes` (configured
+  quantum in bytes; `0` when ungated). Outbound queue retry promotion is
+  covered by the Linux-only `capture_pressure_tests` real-`DiskStore` suite and
+  `phase_tests` ancestor-ordering regressions.
 
 ### 2.12 Invariants
 
@@ -587,9 +607,10 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   in-flight writes) and memory evicts only durable records.
 - Slab allocation never blocks; unsatisfiable allocations fail their job.
 - The model stream never waits on offload; the worker waits only for a bounded
-  in-flight offload batch (at most 16 MiB for inbound H2D restores or 4 MiB for
-  gated outbound D2H captures, or one unit for GPU-codec pages or rows exceeding
-  4 MiB) to drain before launching a gated peer-access graph. If a gated
+  in-flight offload batch (at most 16 MiB for inbound H2D restores or the
+  configured 1M..=16M quantum, default 4 MiB, for gated outbound D2H captures,
+  or one unit for GPU-codec pages or rows exceeding that quantum) to drain
+  before launching a gated peer-access graph. If a gated
   submission fails post-commit or executor teardown does not confirm GPU drain, `CopyEngineGate` is
   terminally poisoned so dropping Rust leases cannot admit new Copy Engine
   batches while peer-copy graphs remain live. Stalled peer sockets fail their

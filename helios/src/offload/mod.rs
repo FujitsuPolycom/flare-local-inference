@@ -25,7 +25,11 @@ pub mod transfer;
 #[cfg(test)]
 pub(crate) use transfer::GpuRankCodec;
 
-pub use copy_gate::{CopyEngineGate, OffloadPriority, PeerGraphGuard, PeerGraphLeases};
+pub use copy_gate::{
+    CopyEngineGate, CopyGateStats, GATED_BACKGROUND_BATCH_BYTES, GATED_BACKGROUND_BATCH_MAX_BYTES,
+    GATED_BACKGROUND_BATCH_MIN_BYTES, OffloadPriority, PeerGraphGuard, PeerGraphLeases,
+    validate_background_batch_bytes,
+};
 
 pub use flare_selene::pool::{PoolOptions, parse_pool_address};
 use flare_selene::{CacheGeometry, HostStore};

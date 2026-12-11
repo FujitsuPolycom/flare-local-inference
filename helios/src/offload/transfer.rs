@@ -346,12 +346,16 @@ pub(super) fn offload_priority(direction: Direction) -> super::OffloadPriority {
     }
 }
 
-pub(super) fn copy_batch_limit(direction: Direction, gated: bool) -> usize {
-    if gated && direction == Direction::Out {
-        super::copy_gate::GATED_BACKGROUND_BATCH_BYTES.min(BATCH_BYTES)
-    } else {
-        BATCH_BYTES
+pub(super) fn copy_batch_limit_for_gate(
+    direction: Direction,
+    copy_gate: Option<&super::CopyEngineGate>,
+) -> usize {
+    if direction == Direction::Out {
+        if let Some(gate) = copy_gate {
+            return gate.background_batch_bytes().min(BATCH_BYTES);
+        }
     }
+    BATCH_BYTES
 }
 
 /// Lower scheduling priority where the host permits it.
@@ -410,6 +414,10 @@ impl<'a> TimedGate<'a> {
         self.gate
             .would_wait_offload(priority)
             .map_err(|e| invalid(e.to_string()))
+    }
+
+    pub(super) fn gate(&self) -> &super::CopyEngineGate {
+        self.gate
     }
 
     pub(super) fn wait(&self) -> Duration {
@@ -546,7 +554,7 @@ impl RankWorker {
                 )
             })
             .transpose()?;
-        let min_batch_limit = copy_batch_limit(Direction::Out, copy_gate.is_some()) as u64;
+        let min_batch_limit = copy_batch_limit_for_gate(Direction::Out, copy_gate.as_deref()) as u64;
         let chunks = |bytes: u64| bytes.div_ceil(min_batch_limit) as usize;
         let window = geometry
             .planes
@@ -589,7 +597,7 @@ impl RankWorker {
                     window,
                 );
         }
-        let batch_limit = copy_batch_limit(job.direction, copy_gate.is_some());
+        let batch_limit = copy_batch_limit_for_gate(job.direction, copy_gate.map(TimedGate::gate));
         expand_with_limit(
             &self.geometry,
             &self.layout,
@@ -1864,13 +1872,17 @@ mod tests {
         out_job.pages = vec![(PageId(0), 0x1000)];
         out_job.row = None;
 
-        let limit_out_gated = copy_batch_limit(Direction::Out, true);
+        let default_gate = crate::offload::CopyEngineGate::new();
+        let limit_out_gated = copy_batch_limit_for_gate(Direction::Out, Some(&default_gate));
         assert_eq!(
             limit_out_gated,
             crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
         );
-        assert_eq!(copy_batch_limit(Direction::Out, false), BATCH_BYTES);
-        assert_eq!(copy_batch_limit(Direction::In, true), BATCH_BYTES);
+        assert_eq!(copy_batch_limit_for_gate(Direction::Out, None), BATCH_BYTES);
+        assert_eq!(
+            copy_batch_limit_for_gate(Direction::In, Some(&default_gate)),
+            BATCH_BYTES
+        );
 
         let mut descs = Vec::new();
         expand_with_limit(
@@ -1895,12 +1907,49 @@ mod tests {
             &layout.ranks[0],
             None,
             &in_job,
-            copy_batch_limit(Direction::In, true),
+            copy_batch_limit_for_gate(Direction::In, Some(&default_gate)),
             &mut descs,
         )
         .unwrap();
         assert_eq!(descs.len(), 1);
         assert_eq!(descs[0].bytes, 10 << 20);
+
+        // Explicit 16 MiB override coalesces full 16 MiB outbound descriptors, while a
+        // non-power-of-two override (3 MiB) splits and packs descriptors cleanly.
+        let wide_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(16 << 20)).unwrap();
+        assert_eq!(copy_batch_limit_for_gate(Direction::Out, Some(&wide_gate)), 16 << 20);
+        assert_eq!(copy_batch_limit_for_gate(Direction::In, Some(&wide_gate)), BATCH_BYTES);
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &out_job,
+            copy_batch_limit_for_gate(Direction::Out, Some(&wide_gate)),
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 1);
+        assert_eq!(descs[0].bytes, 10 << 20);
+
+        let custom_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(3 << 20)).unwrap();
+        let custom_limit = copy_batch_limit_for_gate(Direction::Out, Some(&custom_gate));
+        assert_eq!(custom_limit, 3 << 20);
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &out_job,
+            custom_limit,
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 4);
+        assert_eq!(
+            descs.iter().map(|d| d.bytes).collect::<Vec<_>>(),
+            vec![3 << 20, 3 << 20, 3 << 20, 1 << 20]
+        );
     }
 
     #[test]

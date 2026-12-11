@@ -27,7 +27,7 @@ _SECTIONS = {
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
-                     "compression": str},
+                     "compression": str, "background_batch_bytes": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
               "prefix_cache": str, "cuda": str},
     "roce": {"devices": list, "traffic_class": int},
@@ -50,6 +50,7 @@ _BUILT_IN = {
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
     "prefix_cache.compression": "off",
+    "prefix_cache.background_batch_bytes": "",
     "paths.hub_cache": "~/.cache/huggingface/hub", "paths.kernel_cache": "~/.cache/flare/kernels",
     "paths.core_cache": "~/.cache/flare/cores",
     "paths.export_staging": "",
@@ -172,6 +173,18 @@ class Configuration:
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
             if configuration.get(key).value:
                 parse_size(configuration.get(key).value, key.replace(".", " "))
+        background_batch = configuration.get("prefix_cache.background_batch_bytes").value
+        if background_batch.strip():
+            try:
+                batch_bytes = parse_size(background_batch, "prefix_cache background_batch_bytes")
+            except OverflowError as error:
+                raise UsageError(
+                    f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
+                ) from error
+            if not (1 << 20) <= batch_bytes <= (16 << 20):
+                raise UsageError(
+                    f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
+                )
         return configuration
 
     @staticmethod

@@ -44,6 +44,9 @@ pub struct LoadOptions {
     /// User-visible ordinals when the launcher renumbers CUDA devices.
     pub device_labels: Option<Vec<i32>>,
     pub prefix_cache: crate::offload::PrefixCacheOffload,
+    /// Optional gated background D2H Copy Engine batch quantum in bytes (`1M..=16M`).
+    /// When absent, defaults to `GATED_BACKGROUND_BATCH_BYTES` (4 MiB).
+    pub prefix_cache_background_batch_bytes: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
 }

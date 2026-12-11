@@ -306,6 +306,7 @@ pub(super) struct Metrics {
     host_dropped: [AtomicU64; 8],
     decode: std::sync::Mutex<flare_selene::codec_copy::DecodeStats>,
     codec_state: std::sync::OnceLock<crate::offload::KvCompression>,
+    pub(super) copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     host_refusal_drops: [AtomicU64; 5],
     pub(super) host_reoffer_calls: AtomicU64,
     pub(super) host_reoffer_present: AtomicU64,
@@ -929,6 +930,18 @@ impl Metrics {
             ("host_cache_copyout_headroom_deferrals_total", "counter", &self.copyout_headroom_deferrals),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {}", counter.load(Ordering::Relaxed));
+        }
+        let gate_stats = self
+            .copy_gate
+            .as_deref()
+            .map(crate::offload::CopyEngineGate::stats)
+            .unwrap_or_default();
+        for (name, kind, value) in [
+            ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
+            ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
+            ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
+        ] {
+            let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
         }
         for (name, labels, counters) in [
             (
@@ -1753,6 +1766,9 @@ mod tests {
             "flare_checkpoint_extra_work_nanoseconds_total 800\n",
             "flare_checkpoint_anchor_reservations 1\n",
             "flare_host_cache_copyout_headroom_deferrals_total 9\n",
+            "flare_host_cache_background_gate_wait_nanoseconds_total 0\n",
+            "flare_host_cache_background_gate_quanta_total 0\n",
+            "flare_host_cache_background_batch_bytes 0\n",
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
@@ -2296,4 +2312,40 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_gate_metrics_render_live_stats_when_attached() {
+    let gate = std::sync::Arc::new(
+        crate::offload::CopyEngineGate::with_background_batch_bytes(Some(8 << 20)).unwrap(),
+    );
+    let mut metrics = Metrics::new(0, 0, 0, 16);
+    metrics.copy_gate = Some(gate.clone());
+    let initial = metrics.render();
+    assert!(initial.contains("flare_host_cache_background_batch_bytes 8388608\n"));
+    assert!(initial.contains("flare_host_cache_background_gate_quanta_total 0\n"));
+    assert!(initial.contains("flare_host_cache_background_gate_wait_nanoseconds_total 0\n"));
+
+    let peer = gate.enter_peer_graph().unwrap();
+    let bg = gate.clone();
+    let waiter = std::thread::spawn(move || {
+        let _lease = bg
+            .enter_offload_batch(crate::offload::OffloadPriority::Background)
+            .unwrap();
+    });
+    gate.wait_offload_waiting(1, std::time::Duration::from_secs(2));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    drop(peer);
+    waiter.join().unwrap();
+
+    let after = metrics.render();
+    assert!(after.contains("flare_host_cache_background_batch_bytes 8388608\n"));
+    assert!(after.contains("flare_host_cache_background_gate_quanta_total 1\n"));
+    let wait_line = after
+        .lines()
+        .find(|line| line.starts_with("flare_host_cache_background_gate_wait_nanoseconds_total "))
+        .expect("missing wait metric");
+    let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(wait_ns > 0);
 }
