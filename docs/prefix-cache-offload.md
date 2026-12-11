@@ -390,10 +390,13 @@ contiguous VMA before CUDA registration.
 - **Shutdown drain (`--prefix-cache-drain-on-shutdown[=DURATION]`).** Off by
   default. Saves parked DRAM records to local disk (recent endpoints first after
   required ancestors) or to the pool when DRAM feeds the manager directly,
-  accepting bare flag (unlimited), positive duration, or `=off`. Size container
-  stop grace as normal stop time plus `DRAM bytes / disk write rate`. On timeout
-  or write error, shutdown still drains accepted transfers before releasing
-  memory.
+  accepting bare flag (unlimited), positive duration, or `=off`. While preserving
+  committed disk records, the local drain does not schedule new row truncations
+  to make space. Unreserved records that do not fit are skipped; extending the
+  timeout does not increase the disk budget.
+  Size container stop grace as normal stop time plus `DRAM bytes / disk write rate`.
+  On timeout or write error, shutdown still drains accepted transfers before
+  releasing memory.
 - **Expiry (`--prefix-cache-max-age DURATION|off`).** Off by default; does not
   apply to the GPU tier. When enabled, publication, admission reuse, completion,
   restore, and child publication refresh last-use timestamps for the record and

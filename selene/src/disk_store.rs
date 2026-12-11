@@ -3218,7 +3218,9 @@ impl DiskStore {
     }
 
     pub(crate) fn thin_rows(&mut self) {
-        self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
+        if !self.preserve_committed {
+            self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
+        }
     }
 
     fn free_retention_bytes(&self) -> u64 {

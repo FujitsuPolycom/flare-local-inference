@@ -5856,20 +5856,46 @@ mod tests {
         };
         let mut store = composite(&directory, 80, 8, 1 << 30);
         let mut ids = Ids::new();
-        let committed = parked_root(&mut store, &mut ids, 1, 640);
-        store.spill(committed.key);
-        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
-        let path = directory.join(record::file_name(&committed.key));
-        let before = fs::read(&path).unwrap();
+        let mut cold = PrefixHistory::new(IDENTITY);
+        cold.append(&[17; 192], &[]).unwrap();
+        let cold_keys = [64, 128, 192].map(|tokens| cold.key_at(tokens).unwrap());
+        for (i, key) in cold_keys.iter().enumerate() {
+            let parent = i.checked_sub(1).map(|p| cold_keys[p]);
+            let node = checkpoint(
+                &mut ids,
+                &cold,
+                key.consumed_tokens,
+                parent.map(|p| p.consumed_tokens),
+                pages(0..i as u32 + 1),
+                1,
+                StateSlotId(1),
+            );
+            written(&mut store, &node, parent, i as u64 + 1);
+        }
+        let before = cold_keys.map(|key| {
+            fs::read(directory.join(record::file_name(&key))).unwrap()
+        });
         store.disk.set_limit(store.disk.used());
-        store.disk.index_mut().pin(&committed.key).unwrap();
+        // Prevent normal admission from reclaiming the chain before shutdown.
+        for key in cold_keys {
+            store.disk.index_mut().pin(&key).unwrap();
+        }
         let parked = parked_root(&mut store, &mut ids, 2, 640);
-        store.disk.index_mut().unpin(&committed.key).unwrap();
+        for key in cold_keys {
+            store.disk.index_mut().unpin(&key).unwrap();
+        }
         assert!(!store.parked[&parked.key].reserved);
         store.drain_on_shutdown = Duration::MAX;
         store.drain_on_shutdown();
-        assert!(!path.with_file_name(record::file_name(&parked.key)).exists());
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!directory.join(record::file_name(&parked.key)).exists());
+        for (key, original) in cold_keys.iter().zip(before) {
+            assert_eq!(
+                fs::read(directory.join(record::file_name(key))).unwrap(),
+                original,
+                "committed bytes changed at {} tokens",
+                key.consumed_tokens
+            );
+        }
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
