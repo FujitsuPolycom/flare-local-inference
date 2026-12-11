@@ -359,6 +359,11 @@ impl RankExecutor {
         self.inner.wake_peers(current_level, timeout)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn is_multi_host(&self) -> bool {
+        matches!(self.inner, RankExecutorInner::Parallel(_))
+    }
+
     /// True when this executor supports copying KV pages between device VRAM and host-backed VMM tiers.
     #[cfg(feature = "server")]
     pub(crate) fn supports_kv_page_migration(&self) -> bool {

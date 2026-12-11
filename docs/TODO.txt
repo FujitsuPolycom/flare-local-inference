@@ -285,18 +285,25 @@
     TP4 Level-1 sleep on a host with enough free DRAM to back up all four
     ranks. Close when both configurations pass end-to-end on hardware.
 
-[ ] Support and qualify GPU sleep and wake on cores declaring
-    `Execution.async_transfers` (currently rejected with HTTP 400
-    `unsupported_feature` in `RankVmmState::validate_sleepable`). Requires
-    preserving `device_completions` monotonic state across wake and defining
-    how graph-owned `DEVICE_POOL` slot directories remain coherent when
-    `DEVICE_POOL` physical backing is unmapped and re-created. Close when
-    implemented, covered by conformance tests, and qualified on hardware with
-    an `Execution.async_transfers` core.
-
 [ ] Qualify cluster placement on a count-split GB10 partition that reports
     co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
     occupancy on the compute partition. Load and replay the TP4 core from #807
     with --lossless-kv-compression gpu. Also qualify structured partition
     placement on CUDA 13.1 and clustered cooperative replay with an effective
     preferred cluster dimension (attribute 11).
+
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`) on a physical
+    unified-memory integrated GPU host (GB10 or Jetson with
+    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`), verifying HTTP 400 rejection of
+    level-1 sleep and physical unified-DRAM reclamation plus post-wake serving
+    under level-2 sleep (including an `Execution.async_transfers` core). Close
+    when verified on physical GB10 or Jetson hardware.
+
+[ ] Support GPU sleep and wake for `Execution.async_transfers` cores on
+    multi-host distributed clusters (`RankExecutor::Parallel`) by splitting
+    multi-host wake into a cross-host VMM remap/channel-start barrier followed
+    by concurrent per-graph `TUNE`/`TUNED` replay with collective health
+    polling, then removing the multi-host `async_transfers` sleep admission
+    rejection in `helios/src/runtime_core/sleep.rs` and
+    `helios/src/server/runtime.rs`. Close when verified end-to-end on a
+    multi-host RoCE cluster.

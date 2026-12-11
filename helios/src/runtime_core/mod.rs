@@ -2980,41 +2980,70 @@ fn stop_rank_workers(
     worker_ok && transfers_ok
 }
 
+fn drain_rank_execution(
+    has_undrained_wake_work: bool,
+    stop_persistent_worker: impl FnOnce() -> Result<()>,
+    stop_async_transfers: impl FnOnce() -> Result<()>,
+    sync_context: impl FnOnce() -> bool,
+) -> bool {
+    if has_undrained_wake_work {
+        return false;
+    }
+    if !stop_rank_workers(stop_persistent_worker, stop_async_transfers) {
+        return false;
+    }
+    sync_context()
+}
+
 impl NativeResources {
+    fn has_undrained_wake_work(&self) -> bool {
+        self.vmm_sleep.as_ref().is_some_and(|vmm| {
+            vmm.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_undrained_wake_work()
+        })
+    }
+
     /// Phase 1 of teardown: stop any persistent worker and all async transfer channels without
     /// short-circuiting, then synchronize this rank's CUDA context while all peer-accessible
     /// device memory, `MappedHost` mailboxes, and host workers remain live.
     ///
-    /// Returns `false` when any worker, channel, or context fails to confirm drain, retaining
-    /// the driver and preventing subsequent teardown phases from unmapping live memory.
+    /// Returns `false` when an undrained wake-tuning stream is active or when any worker, channel,
+    /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
+    /// phases from unmapping live memory.
     pub(super) fn drain_execution_context(&mut self) -> bool {
         if self.context.is_null() {
             return true;
         }
-        let workers_drained = stop_rank_workers(
+        let has_undrained_wake_work = self.has_undrained_wake_work();
+        let drained = drain_rank_execution(
+            has_undrained_wake_work,
             || self.stop_persistent_worker(),
             || self.stop_async_transfers(),
+            || unsafe {
+                let mut previous = null_mut();
+                let had_previous = (self.driver.context_get)(&mut previous) == 0;
+                let synced = (self.driver.context_set)(self.context) == 0
+                    && (self.driver.context_sync)() == 0;
+                if had_previous && previous != self.context {
+                    let _ = (self.driver.context_set)(previous);
+                }
+                synced
+            },
         );
-        if !workers_drained {
+        if !drained {
             std::mem::forget(self.driver.clone());
+            if has_undrained_wake_work {
+                // Retain background workers and VMM state so dropping a bare `NativeResources`
+                // never stops a channel still serving an undrained wake tuning kernel.
+                std::mem::forget(std::mem::take(&mut self.async_transfers));
+                std::mem::forget(self.persistent_worker.take());
+                std::mem::forget(self.vmm_sleep.take());
+            }
             self.context = null_mut();
             return false;
         }
-        unsafe {
-            let mut previous = null_mut();
-            let had_previous = (self.driver.context_get)(&mut previous) == 0;
-            let synced = (self.driver.context_set)(self.context) == 0
-                && (self.driver.context_sync)() == 0;
-            if had_previous && previous != self.context {
-                let _ = (self.driver.context_set)(previous);
-            }
-            if !synced {
-                std::mem::forget(self.driver.clone());
-                self.context = null_mut();
-                return false;
-            }
-            true
-        }
+        true
     }
 
     /// Phase 2 of teardown: destroy all graphs, modules, events, streams, and device/host
@@ -3035,6 +3064,13 @@ impl NativeResources {
                 self.context = null_mut();
                 return false;
             }
+            // Poison and detach VMM sleep state before destroying graph executables so direct
+            // `ModelSleepController` holders cannot launch a destroyed `CUgraphExec`.
+            let teardown_vmm_mappings = self.vmm_sleep.take().map(|vmm| {
+                vmm.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_teardown_mappings()
+            });
             if let Some(partition) = self.green_partition.as_mut() {
                 partition.destroy_streams(&self.driver);
             }
@@ -3056,11 +3092,7 @@ impl NativeResources {
             for channel in &self.async_transfers {
                 channel.invalidate_control();
             }
-            if let Some(vmm) = self.vmm_sleep.take() {
-                let remaining = vmm
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take_teardown_mappings();
+            if let Some(remaining) = teardown_vmm_mappings {
                 for (address, bytes) in remaining {
                     (self.driver.unmap)(address, bytes);
                 }
@@ -6607,6 +6639,64 @@ mod peer_usage_tests {
             err_720.contains("CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE"),
             "unexpected 720 error: {err_720}"
         );
+    }
+
+    #[test]
+    fn drain_rank_execution_skips_worker_stop_and_context_sync_when_wake_work_is_undrained() {
+        let mut persistent_stopped = false;
+        let mut transfers_stopped = false;
+        let mut context_synced = false;
+        let drained = drain_rank_execution(
+            true,
+            || {
+                persistent_stopped = true;
+                Ok(())
+            },
+            || {
+                transfers_stopped = true;
+                Ok(())
+            },
+            || {
+                context_synced = true;
+                true
+            },
+        );
+        assert!(!drained);
+        assert!(
+            !persistent_stopped && !transfers_stopped && !context_synced,
+            "undrained wake work must retain workers and skip unbounded context sync"
+        );
+
+        let mut synced = false;
+        assert!(drain_rank_execution(
+            false,
+            || Ok(()),
+            || Ok(()),
+            || {
+                synced = true;
+                true
+            }
+        ));
+        assert!(synced);
+
+        let mut synced_after_worker_err = false;
+        assert!(!drain_rank_execution(
+            false,
+            || Err(invalid("worker failed")),
+            || Ok(()),
+            || {
+                synced_after_worker_err = true;
+                true
+            }
+        ));
+        assert!(!synced_after_worker_err);
+
+        assert!(!drain_rank_execution(
+            false,
+            || Ok(()),
+            || Ok(()),
+            || false
+        ));
     }
 }
 

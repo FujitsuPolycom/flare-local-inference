@@ -1034,6 +1034,15 @@ fn collect_async_transfer_health(
     checks
 }
 
+fn apply_sleep_undrained_shutdown(
+    shutdown: &mut Shutdown,
+    controller: Option<&Arc<dyn crate::execution::SleepController>>,
+) {
+    if controller.is_some_and(|c| c.has_undrained_work()) {
+        shutdown.drained = false;
+    }
+}
+
 fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
     for health in &metrics.async_transfer_health {
         health.check()?;
@@ -1385,6 +1394,14 @@ impl ModelRuntime {
                 });
                 worker.fail_all(&final_error);
                 let mut shutdown = executor.close();
+                apply_sleep_undrained_shutdown(
+                    &mut shutdown,
+                    worker
+                        .sleep_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref(),
+                );
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
@@ -2184,6 +2201,12 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
+        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
+            ));
+        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());

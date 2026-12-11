@@ -15250,3 +15250,44 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     );
     worker.scheduler.cancel(handle).unwrap();
 }
+
+#[test]
+fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags_leaked_work() {
+    struct UndrainedMock(bool);
+
+    impl crate::execution::SleepController for UndrainedMock {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn sleep(
+            &self,
+            _level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            Ok(crate::execution::SleepOutcome::default())
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            Ok(crate::execution::WakeOutcome::default())
+        }
+        fn has_undrained_work(&self) -> bool {
+            self.0
+        }
+    }
+
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: None,
+    };
+    apply_sleep_undrained_shutdown(&mut shutdown, None);
+    assert!(shutdown.drained);
+
+    let clean: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(false));
+    apply_sleep_undrained_shutdown(&mut shutdown, Some(&clean));
+    assert!(shutdown.drained);
+
+    let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
+    apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
+    assert!(!shutdown.drained);
+}

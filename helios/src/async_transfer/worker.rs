@@ -31,10 +31,10 @@ use crate::{
 use super::{
     io_backend::{IoBackend, IoCompletion},
     ring::{
-        ABI_VERSION, COMPLETION_ERROR_BIT, ChannelState, ControlHeader, ErrorCode, ExtentEntry,
-        FLAG_DEVICE_COMPLETIONS, FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, Priority,
+        ABI_VERSION, COMMAND_BYTES, COMPLETION_ERROR_BIT, ChannelState, ControlHeader, ErrorCode,
+        ExtentEntry, FLAG_DEVICE_COMPLETIONS, FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, Priority,
         TransferCommand, ValidatedCommand, completion_error_sentinel, host_completions_offset,
-        validate_command,
+        required_control_bytes, validate_command,
     },
     scheduler::{CompletionNotice, OpId, TransferScheduler},
 };
@@ -400,6 +400,68 @@ impl ControlRegionGuard {
         }
     }
 
+    fn reset_ring_and_completions(
+        &self,
+        control_bytes: usize,
+        ring_capacity: u32,
+        completion_slots: u32,
+    ) -> Result<()> {
+        let guard = self
+            .access
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !matches!(*guard, ControlAccess::Live) {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "async transfer control region has been invalidated",
+            ));
+        }
+        let Some(host_comp_offset) = host_completions_offset(ring_capacity) else {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "async transfer host completion table offset overflow",
+            ));
+        };
+        let Some(required) = required_control_bytes(ring_capacity, completion_slots) else {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "async transfer control region size overflow",
+            ));
+        };
+        if (control_bytes as u64) < required {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "async transfer control region is smaller than ring and completion geometry",
+            ));
+        }
+        let ring_bytes = (ring_capacity as usize)
+            .checked_mul(COMMAND_BYTES)
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    "async transfer command ring byte size overflow",
+                )
+            })?;
+        // SAFETY: Holding the shared read guard guarantees `self.address..+control_bytes` stays
+        // mapped, and the caller holds `AsyncTransferRuntime.inner` while in `ChannelState::Idle`
+        // with no live worker thread or active GPU graphs accessing the ring. Cache line 0
+        // (startup geometry) and cumulative cache-line-3 lifetime counters stay untouched while
+        // resetting the `active_inflight` gauge.
+        unsafe {
+            std::ptr::write_bytes((self.address + HEADER_BYTES) as *mut u8, 0, ring_bytes);
+            let host_comp_base = (self.address + host_comp_offset as usize) as *const AtomicU64;
+            for slot in 0..completion_slots as usize {
+                (&*host_comp_base.add(slot)).store(0, Ordering::Release);
+            }
+            let header = &*(self.address as *const ControlHeader);
+            header.cmd_tail.store(0, Ordering::Release);
+            header.active_epoch.store(0, Ordering::Release);
+            header.cmd_head.store(0, Ordering::Release);
+            header.active_inflight.store(0, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn invalidate(&self) {
         let mut guard = self
             .access
@@ -721,6 +783,49 @@ impl AsyncTransferRuntime {
 
     pub fn device_pool_bytes(&self) -> u64 {
         self.config.device_pool_bytes
+    }
+
+    /// Device virtual address and byte length of VRAM completion slots, if configured.
+    pub fn device_completions_span(&self) -> Option<(u64, usize)> {
+        if self.config.device_completions_base == 0 || self.config.completion_slots == 0 {
+            return None;
+        }
+        let nbytes =
+            (self.config.completion_slots as usize).checked_mul(std::mem::size_of::<u64>())?;
+        Some((self.config.device_completions_base, nbytes))
+    }
+
+    /// Reset command-ring indices, cancellation epoch, ring slots, and host completion words while
+    /// paused in `ChannelState::Idle` so a woken channel starts from clean zeroed state while
+    /// preserving startup geometry and lifetime telemetry counters.
+    pub fn reset_control_for_wake(&self) -> Result<()> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(code) = self.fatal_error() {
+            return Err(Error::execution(
+                ExecutionError::Worker,
+                format!(
+                    "async transfer channel {:?} faulted with {code:?}",
+                    self.config.name
+                ),
+            ));
+        }
+        if inner.state != ChannelState::Idle {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!(
+                    "cannot reset async transfer channel {:?} while in state {:?}",
+                    self.config.name, inner.state
+                ),
+            ));
+        }
+        self.control.reset_ring_and_completions(
+            self.config.control_bytes,
+            self.config.ring_capacity,
+            self.config.completion_slots,
+        )
     }
 
     /// Drain active control-header readers, capture final telemetry counters, and prevent
@@ -3965,6 +4070,149 @@ mod unit_tests {
                 ChannelState::Stopped
             );
             assert!(runtime.start().is_err());
+            assert!(runtime.reset_control_for_wake().is_err());
+        }
+
+        #[test]
+        fn async_transfer_runtime_reset_control_for_wake_clears_ring_epoch_and_completions_preserving_telemetry()
+        {
+            let rig = TestRig::new(4, 2);
+            let runtime = rig.runtime(Box::new(ScriptedIoBackend::new()), 2, true);
+            // Populate startup geometry in cache line 0 (matching `AsyncTransferRuntime::prepare`)
+            // so the test proves reset_control_for_wake leaves cache line 0 intact.
+            unsafe {
+                let hdr = &mut *(rig.control_addr() as *mut ControlHeader);
+                hdr.abi_version = ABI_VERSION;
+                hdr.flags = FLAG_DEVICE_COMPLETIONS | FLAG_STREAM_WRITE_VALUE64;
+                hdr.ring_capacity = 16;
+                hdr.completion_slots = 4;
+                hdr.device_pool_bytes = runtime.device_pool_bytes();
+                hdr.host_pool_bytes = runtime.host_pool_bytes();
+                hdr.device_completions_base = rig.dev_comp.as_ptr() as u64;
+            }
+            assert_eq!(
+                runtime.device_completions_span(),
+                Some((rig.dev_comp.as_ptr() as u64, 4 * 8))
+            );
+            runtime.start().unwrap();
+
+            // Reset must fail while the worker is Running.
+            assert!(runtime.reset_control_for_wake().is_err());
+
+            // Advance ring tail/head, active_epoch, completion slot, and lifetime telemetry.
+            rig.header().active_epoch.store(9, Ordering::Release);
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 9,
+                signal_value: 500,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 500);
+            assert_eq!(rig.dev_comp(1), 500);
+
+            runtime.pause().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Idle);
+            // Seed nonzero values across all cumulative cache-line-3 counters and the
+            // `active_inflight` gauge to prove reset preserves every cumulative counter while
+            // zeroing `active_inflight`.
+            rig.header().canceled_cmds.store(3, Ordering::Release);
+            rig.header().rejected_cmds.store(2, Ordering::Release);
+            rig.header().bytes_disk_to_host.store(8192, Ordering::Release);
+            rig.header().bytes_disk_to_dev.store(16384, Ordering::Release);
+            rig.header().active_inflight.store(5, Ordering::Release);
+            let snap_before = runtime.snapshot();
+            assert_eq!(snap_before.completed_cmds, 1);
+            assert_eq!(snap_before.canceled_cmds, 3);
+            assert_eq!(snap_before.rejected_cmds, 2);
+            assert_eq!(snap_before.bytes_disk_to_host, 8192);
+            assert_eq!(snap_before.bytes_host_to_dev, 4096);
+            assert_eq!(snap_before.bytes_disk_to_dev, 16384);
+            assert_eq!(rig.header().active_inflight.load(Ordering::Acquire), 5);
+            assert!(rig.header().cmd_tail.load(Ordering::Acquire) > 0);
+            assert!(rig.header().cmd_head.load(Ordering::Acquire) > 0);
+            assert_eq!(rig.header().active_epoch.load(Ordering::Acquire), 9);
+
+            // Reset control state while paused in Idle and zero mock device_completions to match
+            // VMM wake behavior.
+            runtime.reset_control_for_wake().unwrap();
+            for slot in &rig.dev_comp {
+                slot.store(0, Ordering::Release);
+            }
+
+            // Geometry and cumulative lifetime telemetry counters must survive reset unchanged.
+            let hdr = rig.header();
+            assert_eq!(hdr.abi_version, ABI_VERSION);
+            assert_eq!(hdr.ring_capacity, 16);
+            assert_eq!(hdr.completion_slots, 4);
+            assert_eq!(hdr.device_pool_bytes, runtime.device_pool_bytes());
+            assert_eq!(hdr.host_pool_bytes, runtime.host_pool_bytes());
+            assert_eq!(hdr.cmd_tail.load(Ordering::Acquire), 0);
+            assert_eq!(hdr.cmd_head.load(Ordering::Acquire), 0);
+            assert_eq!(hdr.active_epoch.load(Ordering::Acquire), 0);
+            assert_eq!(hdr.active_inflight.load(Ordering::Acquire), 0);
+            for slot in 0..4u32 {
+                assert_eq!(rig.host_comp(slot), 0);
+            }
+            let snap_after_reset = runtime.snapshot();
+            assert_eq!(snap_after_reset.submitted_cmds, snap_before.submitted_cmds);
+            assert_eq!(snap_after_reset.completed_cmds, snap_before.completed_cmds);
+            assert_eq!(snap_after_reset.canceled_cmds, snap_before.canceled_cmds);
+            assert_eq!(snap_after_reset.rejected_cmds, snap_before.rejected_cmds);
+            assert_eq!(
+                snap_after_reset.bytes_disk_to_host,
+                snap_before.bytes_disk_to_host
+            );
+            assert_eq!(
+                snap_after_reset.bytes_host_to_dev,
+                snap_before.bytes_host_to_dev
+            );
+            assert_eq!(
+                snap_after_reset.bytes_disk_to_dev,
+                snap_before.bytes_disk_to_dev
+            );
+
+            // Restart worker and verify both lower cookies (100 < 500) and lower background epochs
+            // (epoch 1 < prior epoch 9) execute cleanly without suppression or spurious cancellation.
+            runtime.start().unwrap();
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Prefetch as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 100,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(1) < 100 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 100);
+            assert_eq!(rig.dev_comp(1), 100);
+            let snap_after_wake = runtime.snapshot();
+            assert_eq!(snap_after_wake.completed_cmds, 2);
+            assert_eq!(snap_after_wake.canceled_cmds, snap_before.canceled_cmds);
+            assert_eq!(snap_after_wake.bytes_host_to_dev, 8192);
+
+            // Invalidated control region and Stopped state must reject reset_control_for_wake.
+            runtime.pause().unwrap();
+            runtime.invalidate_control();
+            assert!(runtime.reset_control_for_wake().is_err());
+            runtime.stop().unwrap();
+            assert!(runtime.reset_control_for_wake().is_err());
         }
     }
 }
