@@ -7008,12 +7008,14 @@ mod tests {
             Shared::layout_fixture(
                 Index {
                     tables: vec![Table {
+                        layer: 1,
                         planes: Planes::two(
                             Plane::single(partition.unwrap_or(0), 0, 2560, 256),
                             Plane::single(partition.unwrap_or(0), 2560, 80, 8),
                         ),
                         partition,
                         heads: 8,
+                        per_rank: false,
                         weights: "w".into(),
                         scales: Some("s".into()),
                         hashes: "h".into(),

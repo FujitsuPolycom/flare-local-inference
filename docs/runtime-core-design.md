@@ -403,7 +403,8 @@ options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
 feasibility shares sizing helpers with `helios/src/runtime_core/memory.rs`:
 per-KV-plane alignment with `(draft_page_offset + 1) * active` minimum pages
 for `context` and `concurrency` KV limits, Engram host and unified-DRAM
-accounting (`plan_engram_host_memory`), prefix-cache offload and vision
+accounting (`plan_engram_host_memory`, including per-rank staging and prefetch
+queue lanes for unpartitioned compact tables), prefix-cache offload and vision
 input-window overhead (`plan_prefix_cache_overhead`), sequential `DEVICE_POOL`
 floor checks, and a `3,688 MiB` SM120 TMA driver reserve beyond the `512 MiB`
 base pre-context allowance on SM120 ranks referencing TMA tensor-map

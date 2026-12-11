@@ -85,7 +85,12 @@ Offloaded embedding tables store each full two-plane table in
 `weights/engram-<index>-weights.safetensors` and
 `weights/engram-<index>-scales.safetensors` (single-plane encodings such as
 `BF16` and `FP8_E4M3_GLOBAL` omit `-scales`), independent of TP size so every
-host receives the full table and local ranks share one reader and row cache.
+host receives the full table. Local ranks share the resident table storage and
+row cache; when an unpartitioned GPU-request table uses compact per-rank head
+staging (`staged_heads = heads / world`, `per_rank = true`), each local rank
+owns its own staging and prefetch delivery lane (with per-rank RAM worker
+threads when RAM-resident, or coalesced multi-lane disk batching on a shared
+disk reader when disk-backed).
 Tables with rank-owned row partitions (`EngramTable.shards`) assign one or more
 contiguous row shards per rank in non-decreasing rank order covering `0..ranks-1`
 and `0..rows-1` contiguously: single-deployment exports store

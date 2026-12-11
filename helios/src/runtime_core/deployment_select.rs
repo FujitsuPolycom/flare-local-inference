@@ -1111,15 +1111,7 @@ fn rank_engram_max_tokens(rank: &pwire::RankBody) -> u64 {
         .unwrap_or(0)
 }
 
-fn rank_engram_heads(rank: &pwire::RankBody, table: &pwire::EngramTable) -> u64 {
-    if let Some(cols) = rank
-        .execution
-        .as_ref()
-        .and_then(|exec| exec.buffers.iter().find(|b| b.name == table.hash_buffer))
-        .and_then(|buf| buf.shape.get(1).copied())
-    {
-        return cols;
-    }
+fn table_full_heads(table: &pwire::EngramTable) -> u64 {
     match table
         .hash
         .as_ref()
@@ -1130,6 +1122,18 @@ fn rank_engram_heads(rank: &pwire::RankBody, table: &pwire::EngramTable) -> u64 
         Some(pwire::engram_hash::Method::Identity) => 1,
         _ => 0,
     }
+}
+
+fn rank_engram_heads(rank: &pwire::RankBody, table: &pwire::EngramTable) -> u64 {
+    if let Some(cols) = rank
+        .execution
+        .as_ref()
+        .and_then(|exec| exec.buffers.iter().find(|b| b.name == table.hash_buffer))
+        .and_then(|buf| buf.shape.get(1).copied())
+    {
+        return cols;
+    }
+    table_full_heads(table)
 }
 
 fn table_staging_bytes(
@@ -1226,21 +1230,55 @@ fn extract_engram_profile(
                 .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
             if let Some(first_rank) = ranks.first() {
                 let heads = rank_engram_heads(first_rank, table);
-                let staging = table_staging_bytes(
-                    weight_row_bytes,
-                    scale_row_bytes,
-                    heads,
-                    max_tokens_all_ranks,
-                )?;
-                profile.shared_staging_bytes = profile
-                    .shared_staging_bytes
-                    .checked_add(staging)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-                let prefetch = table_prefetch_queue_bytes(first_rank, table)?;
-                profile.shared_prefetch_queue_bytes = profile
-                    .shared_prefetch_queue_bytes
-                    .checked_add(prefetch)
-                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))?;
+                let full_heads = table_full_heads(table);
+                let per_rank = full_heads > 0 && heads < full_heads;
+                if per_rank {
+                    // Unpartitioned compact tables (`per_rank = true`, `table_heads < full_heads`)
+                    // share resident weight/scale storage across local ranks but allocate one
+                    // staging buffer and advisory prefetch queue lane per participating local rank.
+                    for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+                        let rank_heads = rank_engram_heads(rank, table);
+                        let staging = table_staging_bytes(
+                            weight_row_bytes,
+                            scale_row_bytes,
+                            rank_heads,
+                            max_tokens_all_ranks,
+                        )?;
+                        rank_profile.engram.staging_bytes = rank_profile
+                            .engram
+                            .staging_bytes
+                            .checked_add(staging)
+                            .ok_or_else(|| {
+                                invalid("embedding staging exceeds the memory budget")
+                            })?;
+                        let prefetch = table_prefetch_queue_bytes(rank, table)?;
+                        rank_profile.engram.prefetch_queue_bytes = rank_profile
+                            .engram
+                            .prefetch_queue_bytes
+                            .checked_add(prefetch)
+                            .ok_or_else(|| {
+                                invalid("embedding prefetch queue exceeds the memory budget")
+                            })?;
+                    }
+                } else {
+                    let staging = table_staging_bytes(
+                        weight_row_bytes,
+                        scale_row_bytes,
+                        heads,
+                        max_tokens_all_ranks,
+                    )?;
+                    profile.shared_staging_bytes = profile
+                        .shared_staging_bytes
+                        .checked_add(staging)
+                        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+                    let prefetch = table_prefetch_queue_bytes(first_rank, table)?;
+                    profile.shared_prefetch_queue_bytes = profile
+                        .shared_prefetch_queue_bytes
+                        .checked_add(prefetch)
+                        .ok_or_else(|| {
+                            invalid("embedding prefetch queue exceeds the memory budget")
+                        })?;
+                }
             }
         } else {
             for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
@@ -4588,5 +4626,106 @@ mod tests {
         let cap = DeploymentCapabilities::from_bodies(0, "gb202", &dep, &[rank]).unwrap();
         assert_eq!(cap.spec_state_rows_per_request, 4);
         assert_eq!(cap.plain_state_rows_per_request, 4);
+    }
+
+    #[test]
+    fn extract_engram_profile_scales_staging_and_prefetch_for_unpartitioned_per_rank_tables() {
+        let make_rank = |rank: u32, heads: u64| pwire::RankBody {
+            rank,
+            execution: Some(rwire::Execution {
+                buffers: vec![
+                    rwire::Buffer {
+                        name: "engram_hashes".into(),
+                        dtype: "int64".into(),
+                        shape: vec![128, heads],
+                        strides: vec![heads, 1],
+                        nbytes: 128 * heads * 8,
+                        ..Default::default()
+                    },
+                    rwire::Buffer {
+                        name: "engram_prefetch".into(),
+                        dtype: "int64".into(),
+                        shape: vec![770],
+                        strides: vec![1],
+                        nbytes: 770 * 8,
+                        ..Default::default()
+                    },
+                ],
+                graphs: vec![rwire::ExecutionGraph {
+                    name: "prefill".into(),
+                    kind: "prefill".into(),
+                    batch_capacity: 1,
+                    token_capacity: 128,
+                    packed_token_capacity: 128,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let make_profile = |rank: u32| RankMemoryProfile {
+            rank,
+            fixed_device_bytes: 0,
+            fixed_mapped_host_bytes: 0,
+            uses_tma: false,
+            device_pools: vec![],
+            kv_planes: vec![],
+            state_row_name: String::new(),
+            state_row_unit_bytes: 0,
+            state_row_alignment: 0,
+            state_row_maximum: 0,
+            codec_fields: vec![],
+            async_channels: vec![],
+            has_external_extents: false,
+            engram: EngramRankBytes::default(),
+        };
+        let table = pwire::EngramTable {
+            layer: 1,
+            rows: 1024,
+            embedding_width: 256,
+            scale_block: 32,
+            encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+            hash_buffer: "engram_hashes".into(),
+            prefetch_buffer: "engram_prefetch".into(),
+            hash: Some(pwire::EngramHash {
+                method: pwire::engram_hash::Method::EosXorModulo as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let catalog = pwire::Engram {
+            tables: vec![table],
+            ..Default::default()
+        };
+
+        // Unpartitioned compact TP4 table (staged heads 4 < full 16 -> per_rank = true):
+        // staging and prefetch queue scale by all 4 local ranks, while resident planes stay shared.
+        let ranks: Vec<_> = (0..4).map(|r| make_rank(r, 4)).collect();
+        let mut profiles: Vec<_> = (0..4).map(make_profile).collect();
+        let engram = extract_engram_profile(Some(&catalog), &ranks, &mut profiles).unwrap();
+        let expected_lane_staging = ((256 + 8) * 4 * 128 + 4) * 2;
+        let expected_lane_prefetch = 768 * 8;
+        assert_eq!(engram.shared_staging_bytes, 0);
+        assert_eq!(engram.shared_prefetch_queue_bytes, 0);
+        for rp in &profiles {
+            assert_eq!(rp.engram.staging_bytes, expected_lane_staging);
+            assert_eq!(rp.engram.prefetch_queue_bytes, expected_lane_prefetch);
+        }
+        let total_staging: u64 = profiles.iter().map(|p| p.engram.staging_bytes).sum();
+        let total_prefetch: u64 = profiles.iter().map(|p| p.engram.prefetch_queue_bytes).sum();
+        assert_eq!(total_staging, expected_lane_staging * 4);
+        assert_eq!(total_prefetch, expected_lane_prefetch * 4);
+
+        // Full-head unpartitioned table (heads == 16 -> per_rank = false) counts staging once.
+        let full_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16)).collect();
+        let mut full_profiles: Vec<_> = (0..4).map(make_profile).collect();
+        let full_engram =
+            extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles).unwrap();
+        assert_eq!(
+            full_engram.shared_staging_bytes,
+            ((256 + 8) * 16 * 128 + 4) * 2
+        );
+        assert_eq!(full_engram.shared_prefetch_queue_bytes, expected_lane_prefetch);
+        assert!(full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
     }
 }

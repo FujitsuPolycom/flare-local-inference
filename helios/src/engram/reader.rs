@@ -28,11 +28,86 @@ mod windows;
 const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
-const LOAD_CHUNK: usize = 4 << 20;
-const LOAD_READERS: usize = 4;
+const LOAD_CHUNK: usize = 8 << 20;
+pub(crate) const MAX_LOAD_READERS: usize = 16;
+/// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
+const DISK_BATCH_SCRATCH_MAX_BYTES: usize = 8 << 20;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
-const MAX_GATHER_THREADS: usize = 16;
+const MAX_GATHER_THREADS: usize = 36;
 const PREFETCH_DISTANCE: usize = 8;
+const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
+
+/// Aggregate concurrency limiter shared across all Engram startup loader groups, tables, and
+/// planes so concurrent direct-I/O worker threads and multi-segment bounce buffers stay bounded
+/// at `<= max_active` (`MAX_LOAD_READERS`).
+pub(crate) struct LoaderBudget {
+    state: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+    max_active: usize,
+    #[cfg(test)]
+    peak_active: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) struct LoaderPermit<'a> {
+    budget: &'a LoaderBudget,
+}
+
+impl LoaderBudget {
+    pub(crate) fn new(max_active: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(0),
+            ready: std::sync::Condvar::new(),
+            max_active: max_active.max(1),
+            #[cfg(test)]
+            peak_active: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> LoaderPermit<'_> {
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active >= self.max_active {
+            active = self
+                .ready
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *active += 1;
+        #[cfg(test)]
+        self.peak_active.fetch_max(*active, Ordering::Relaxed);
+        LoaderPermit { budget: self }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_active(&self) -> usize {
+        self.peak_active.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for LoaderPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.budget.ready.notify_one();
+    }
+}
+
+/// Default cap on CPU threads one RAM-resident gather fans out across.
+pub fn default_gather_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, MAX_GATHER_THREADS)
+    })
+}
 
 /// Returns `(active_lanes, reads_per_lane)` when a read batch exceeds one lane's queue depth.
 /// Each worker owns `DEPTH / lanes` slots, so fanning out once `reads > lane_depth` preserves
@@ -216,6 +291,7 @@ pub(crate) struct Resident {
     storage: ResidentMapping,
     #[cfg(windows)]
     storage: Aligned,
+    /// The sealed memfd backing this shareable resident plane.
     #[cfg(unix)]
     file: File,
     skip: usize,
@@ -380,152 +456,286 @@ fn has_resident_seals(seals: i32) -> bool {
 }
 
 impl Resident {
-    pub(super) fn load_plane(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_plane_cancel(
         files: &[Arc<File>],
         plane: &Plane,
         thp: ThpAdvice,
-        progress: Option<&Phase>,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        if let [seg] = plane.segments.as_slice() {
-            return Self::load_with_progress(&files[seg.file], plane, thp, progress);
-        }
-        Self::initialize(plane, thp, |address, _, _| {
-            let mut destination = 0usize;
-            for seg in &plane.segments {
-                let end = destination
-                    .checked_add(seg.nbytes)
-                    .filter(|end| *end <= plane.nbytes)
-                    .ok_or("embedding plane segments exceed plane length")?;
-                let file = &files[seg.file];
-                let seg_offset = seg.offset;
-                let seg_nbytes = seg.nbytes;
-                let seg_dst = address + destination;
+        let readers = readers.clamp(1, MAX_LOAD_READERS);
+        let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
+            if let [seg] = plane.segments.as_slice() {
+                Self::read_single_segment(
+                    &files[seg.file],
+                    seg.offset,
+                    address,
+                    extent,
+                    required,
+                    readers,
+                    budget,
+                    progress_phase,
+                    progress_bytes,
+                    cancel,
+                )
+            } else {
+                Self::read_multi_segment(
+                    files,
+                    plane,
+                    address,
+                    readers,
+                    budget,
+                    progress_phase,
+                    progress_bytes,
+                    cancel,
+                )
+            }
+        };
+        Self::initialize(plane, thp, fill)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_multi_segment(
+        files: &[Arc<File>],
+        plane: &Plane,
+        address: usize,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let readers = readers.clamp(1, MAX_LOAD_READERS);
+        let mut destination = 0usize;
+        for seg in &plane.segments {
+            let end = destination
+                .checked_add(seg.nbytes)
+                .filter(|end| *end <= plane.nbytes)
+                .ok_or("embedding plane segments exceed plane length")?;
+            let file = &files[seg.file];
+            let seg_offset = seg.offset;
+            let seg_nbytes = seg.nbytes;
+            let seg_dst = address + destination;
+            let worker_count = readers.min(seg_nbytes.div_ceil(LOAD_CHUNK)).max(1);
+            let run_worker = |reader: usize| -> Result<()> {
+                let _permit = budget.map(LoaderBudget::acquire);
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("resident Engram load cancelled".into());
+                }
+                // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
+                let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
+                for begin in
+                    (reader * LOAD_CHUNK..seg_nbytes).step_by(worker_count * LOAD_CHUNK)
+                {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err("resident Engram load cancelled".into());
+                    }
+                    let needed = LOAD_CHUNK.min(seg_nbytes - begin);
+                    let raw_start = seg_offset
+                        .checked_add(begin as u64)
+                        .ok_or("resident Engram file offset exceeds range")?;
+                    let lead = (raw_start % BLOCK as u64) as usize;
+                    let aligned_start = raw_start - lead as u64;
+                    let aligned_len = (lead + needed).div_ceil(BLOCK) * BLOCK;
+                    // SAFETY: `bounce` is BLOCK-aligned with length >= LOAD_CHUNK + 2 * BLOCK >= aligned_len.
+                    let count = unsafe {
+                        crate::os::read_at_raw(
+                            file,
+                            bounce.0 as *mut u8,
+                            aligned_len,
+                            aligned_start,
+                        )
+                    }
+                    .map_err(|e| {
+                        format!("resident Engram read at {aligned_start}: {e}")
+                    })?;
+                    let required_bytes = lead + needed;
+                    if count < required_bytes {
+                        return Err(format!(
+                            "resident Engram read at {aligned_start} returned {count}, requires {required_bytes} bytes"
+                        )
+                        .into());
+                    }
+                    // SAFETY: Each worker writes a disjoint `[seg_dst + begin .. + needed]` range.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (bounce.0 + lead) as *const u8,
+                            (seg_dst + begin) as *mut u8,
+                            needed,
+                        );
+                    }
+                    if let Some(phase) = progress_phase {
+                        phase.advance_bytes(needed as u64);
+                    }
+                    if let Some(bytes) = progress_bytes {
+                        bytes.fetch_add(needed as u64, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            };
+            if worker_count == 1 {
+                run_worker(0)?;
+            } else {
                 std::thread::scope(|scope| -> Result<()> {
-                    let mut workers = Vec::new();
-                    for reader in 0..LOAD_READERS.min(seg_nbytes.div_ceil(LOAD_CHUNK)).max(1) {
+                    let mut workers = Vec::with_capacity(worker_count);
+                    for reader in 0..worker_count {
                         workers.push(
                             std::thread::Builder::new()
                                 .name(format!("flare-table-loader-{reader}"))
-                                .spawn_scoped(scope, move || -> Result<()> {
-                                    // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
-                                    let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
-                                    for begin in (reader * LOAD_CHUNK..seg_nbytes)
-                                        .step_by(LOAD_READERS * LOAD_CHUNK)
-                                    {
-                                        let needed = LOAD_CHUNK.min(seg_nbytes - begin);
-                                        let raw_start = seg_offset
-                                            .checked_add(begin as u64)
-                                            .ok_or("resident Engram file offset exceeds range")?;
-                                        let lead = (raw_start % BLOCK as u64) as usize;
-                                        let aligned_start = raw_start - lead as u64;
-                                        let aligned_len = (lead + needed).div_ceil(BLOCK) * BLOCK;
-                                        // SAFETY: `bounce` is BLOCK-aligned with length >= LOAD_CHUNK + 2 * BLOCK >= aligned_len.
-                                        let count = unsafe {
-                                            crate::os::read_at_raw(
-                                                file,
-                                                bounce.0 as *mut u8,
-                                                aligned_len,
-                                                aligned_start,
-                                            )
-                                        }
-                                        .map_err(|e| format!("resident Engram read at {aligned_start}: {e}"))?;
-                                        let required_bytes = lead + needed;
-                                        if count < required_bytes {
-                                            return Err(format!(
-                                                "resident Engram read at {aligned_start} returned {count}, requires {required_bytes} bytes"
-                                            )
-                                            .into());
-                                        }
-                                        // SAFETY: Each worker writes a disjoint `[seg_dst + begin .. + needed]` range.
-                                        unsafe {
-                                            std::ptr::copy_nonoverlapping(
-                                                (bounce.0 + lead) as *const u8,
-                                                (seg_dst + begin) as *mut u8,
-                                                needed,
-                                            );
-                                        }
-                                        if let Some(phase) = progress {
-                                            phase.advance_bytes(needed as u64);
-                                        }
-                                    }
-                                    Ok(())
-                                })
+                                .spawn_scoped(scope, move || run_worker(reader))
                                 .map_err(|e| format!("start resident Engram loader: {e}"))?,
                         );
                     }
+                    let mut first_err: Option<crate::Error> = None;
                     for worker in workers {
-                        worker
-                            .join()
-                            .map_err(|_| "resident Engram loader panicked")??;
+                        match worker.join() {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                if let Some(c) = cancel {
+                                    c.store(true, Ordering::Release);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(c) = cancel {
+                                    c.store(true, Ordering::Release);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some("resident Engram loader panicked".into());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                     Ok(())
                 })?;
-                destination = end;
             }
-            if destination != plane.nbytes {
-                return Err("embedding plane segments do not fill their plane".into());
-            }
-            Ok(())
-        })
+            destination = end;
+        }
+        if destination != plane.nbytes {
+            return Err("embedding plane segments do not fill their plane".into());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub(super) fn load(file: &File, plane: &Plane) -> Result<Self> {
-        Self::load_with_progress(file, plane, ThpAdvice::Default, None)
-    }
-
-    fn load_with_progress(
-        file: &File,
-        plane: &Plane,
-        thp: ThpAdvice,
-        progress: Option<&Phase>,
-    ) -> Result<Self> {
         let [seg] = plane.segments.as_slice() else {
             return Err("single-file resident load requires a single-segment plane".into());
         };
-        let seg_offset = seg.offset;
-        Self::initialize(plane, thp, |address, extent, required| {
-            let skip = (seg_offset % BLOCK as u64) as usize;
-            let offset = seg_offset - skip as u64;
-            std::thread::scope(|scope| -> Result<()> {
-                let mut workers = Vec::new();
-                for reader in 0..LOAD_READERS.min(extent.div_ceil(LOAD_CHUNK)) {
-                    workers.push(
-                        std::thread::Builder::new()
-                            .name(format!("flare-table-loader-{reader}"))
-                            .spawn_scoped(scope, move || -> Result<()> {
-                                for begin in (reader * LOAD_CHUNK..extent)
-                                    .step_by(LOAD_READERS * LOAD_CHUNK)
-                                {
-                                    let nbytes = LOAD_CHUNK.min(extent - begin);
-                                    let source = offset
-                                        .checked_add(begin as u64)
-                                        .ok_or("resident Engram file offset exceeds range")?;
-                                    // SAFETY: Each reader initializes a disjoint aligned allocation range.
-                                    let count = unsafe { crate::os::read_at_raw(file, (address + begin) as *mut u8, nbytes, source) }
-                                        .map_err(|e| format!("resident Engram read at {source}: {e}"))?;
-                                    let needed = nbytes.min(required - begin);
-                                    if count < needed {
-                                        return Err(format!(
-                                            "resident Engram read at {source} returned {count}, requires {needed} bytes"
-                                        ).into());
-                                    }
-                                    if let Some(phase) = progress {
-                                        phase.advance_bytes(nbytes as u64);
-                                    }
-                                }
-                                Ok(())
-                            })
-                            .map_err(|e| format!("start resident Engram loader: {e}"))?,
-                    );
+        Self::initialize(plane, ThpAdvice::Default, |address, extent, required| {
+            Self::read_single_segment(
+                file,
+                seg.offset,
+                address,
+                extent,
+                required,
+                MAX_LOAD_READERS,
+                None,
+                None,
+                None,
+                None,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_single_segment(
+        file: &File,
+        seg_offset: u64,
+        address: usize,
+        extent: usize,
+        required: usize,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let skip = (seg_offset % BLOCK as u64) as usize;
+        let offset = seg_offset - skip as u64;
+        let worker_count = readers
+            .clamp(1, MAX_LOAD_READERS)
+            .min(extent.div_ceil(LOAD_CHUNK))
+            .max(1);
+        let run_worker = |reader: usize| -> Result<()> {
+            let _permit = budget.map(LoaderBudget::acquire);
+            for begin in (reader * LOAD_CHUNK..extent).step_by(worker_count * LOAD_CHUNK) {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("resident Engram load cancelled".into());
                 }
-                for worker in workers {
-                    worker
-                        .join()
-                        .map_err(|_| "resident Engram loader panicked")??;
+                let nbytes = LOAD_CHUNK.min(extent - begin);
+                let source = offset
+                    .checked_add(begin as u64)
+                    .ok_or("resident Engram file offset exceeds range")?;
+                // SAFETY: Each reader initializes a disjoint aligned allocation range.
+                let count = unsafe {
+                    crate::os::read_at_raw(file, (address + begin) as *mut u8, nbytes, source)
                 }
-                Ok(())
-            })
+                .map_err(|e| format!("resident Engram read at {source}: {e}"))?;
+                let needed = nbytes.min(required - begin);
+                if count < needed {
+                    return Err(format!(
+                        "resident Engram read at {source} returned {count}, requires {needed} bytes"
+                    )
+                    .into());
+                }
+                if let Some(phase) = progress_phase {
+                    phase.advance_bytes(nbytes as u64);
+                }
+                if let Some(bytes) = progress_bytes {
+                    bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        };
+        if worker_count == 1 {
+            return run_worker(0);
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::with_capacity(worker_count);
+            for reader in 0..worker_count {
+                workers.push(
+                    std::thread::Builder::new()
+                        .name(format!("flare-table-loader-{reader}"))
+                        .spawn_scoped(scope, move || run_worker(reader))
+                        .map_err(|e| format!("start resident Engram loader: {e}"))?,
+                );
+            }
+            let mut first_err: Option<crate::Error> = None;
+            for worker in workers {
+                match worker.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if let Some(c) = cancel {
+                            c.store(true, Ordering::Release);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(c) = cancel {
+                            c.store(true, Ordering::Release);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some("resident Engram loader panicked".into());
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
         })
     }
 
@@ -970,6 +1180,13 @@ pub(crate) struct DiskReader {
     fragments: Vec<Fragment>,
     reads: Vec<Read>,
     resident_scales: Option<Resident>,
+    /// Bounded coalesced multi-lane batch capacity and reusable scratch buffers
+    /// (populated only for uncached `Data::Disk`; zero-sized when owned by `CachedReader`).
+    max_batch_rows: usize,
+    batch_reqs: Vec<(i64, usize)>,
+    batch_unique_ids: Vec<i64>,
+    batch_groups: Vec<(usize, usize)>,
+    batch_scratch: Vec<u8>,
     stats: Arc<Stats>,
 }
 
@@ -1027,11 +1244,62 @@ impl DiskReader {
             fragments: Vec::new(),
             reads: Vec::new(),
             resident_scales: None,
+            max_batch_rows: 0,
+            batch_reqs: Vec::new(),
+            batch_unique_ids: Vec::new(),
+            batch_groups: Vec::new(),
+            batch_scratch: Vec::new(),
             stats,
         })
     }
 
-    pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
+    /// Preallocate bounded scratch buffers for uncached coalesced multi-lane disk gathers
+    /// (`Data::Disk`) so hot-path batches perform zero heap allocations and stay memory-bounded.
+    fn enable_batch_scratch(&mut self, max_rows: usize, row_bytes: usize) -> Result<()> {
+        if max_rows == 0 || row_bytes == 0 {
+            self.max_batch_rows = 0;
+            return Ok(());
+        }
+        let capped = max_rows.min((DISK_BATCH_SCRATCH_MAX_BYTES / row_bytes).max(1));
+        let scratch_bytes = capped
+            .checked_mul(row_bytes)
+            .ok_or("uncached Engram batch scratch size overflow")?;
+        self.batch_reqs
+            .try_reserve_exact(capped)
+            .map_err(|e| format!("uncached Engram batch workspace: {e}"))?;
+        self.batch_unique_ids
+            .try_reserve_exact(capped)
+            .map_err(|e| format!("uncached Engram batch workspace: {e}"))?;
+        self.batch_groups
+            .try_reserve_exact(capped)
+            .map_err(|e| format!("uncached Engram batch workspace: {e}"))?;
+        self.batch_scratch
+            .try_reserve_exact(scratch_bytes)
+            .map_err(|e| format!("uncached Engram batch scratch: {e}"))?;
+        self.batch_scratch.resize(scratch_bytes, 0);
+        self.max_batch_rows = capped;
+        Ok(())
+    }
+
+    pub(super) fn is_poisoned(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.lanes.iter().any(|lane| lane.broken.is_some())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn gather(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        priority: GatherPriority,
+        preemptible: bool,
+    ) -> Result<()> {
         let mut timing = DiskTimings {
             stats: &self.stats,
             plan: 0,
@@ -1045,7 +1313,15 @@ impl DiskReader {
         for (ordinal, plane) in planes.iter().enumerate() {
             if ordinal == 1 {
                 if let Some(scales) = &self.resident_scales {
-                    gather_resident(scales, plane.row_bytes, ids, &mut output[base..]);
+                    gather_resident_with_priority(
+                        scales,
+                        plane.row_bytes,
+                        ids,
+                        &mut output[base..],
+                        default_gather_threads(),
+                        priority,
+                        preemptible,
+                    );
                     base += ids.len() * plane.row_bytes;
                     continue;
                 }
@@ -1118,6 +1394,7 @@ impl DiskReader {
                             std::thread::Builder::new()
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
+                                    crate::os::unpin_current_thread();
                                     lane.gather(reads, fragments, output, stats)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
@@ -1173,6 +1450,25 @@ fn gather_thread_count(work_items: usize) -> usize {
         .unwrap_or(1)
         .clamp(1, MAX_GATHER_THREADS)
         .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
+}
+
+/// Maximum number of sibling TP lanes coalesced into one batched disk gather.
+pub(super) const MAX_COALESCED_LANES: usize = u32::BITS as usize;
+
+/// Per-lane destination slices for coalesced multi-rank Engram gathers.
+pub(super) struct LaneOutput<'a> {
+    pub(super) weights: &'a mut [u8],
+    pub(super) scales: Option<&'a mut [u8]>,
+}
+
+#[inline]
+fn locate_lane_row(offsets: &[usize], flat_row: usize) -> (usize, usize) {
+    for lane in 0..offsets.len() - 1 {
+        if flat_row < offsets[lane + 1] {
+            return (lane, flat_row - offsets[lane]);
+        }
+    }
+    unreachable!("flat_row out of lane offset bounds")
 }
 
 struct CachedReader {
@@ -1244,6 +1540,7 @@ fn copy_cached_hits(
         let first = parts.next().unwrap_or(&[]);
         for part in parts {
             scope.spawn(move || {
+                crate::os::unpin_current_thread();
                 copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
             });
         }
@@ -1329,6 +1626,8 @@ impl CachedReader {
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
+        priority: GatherPriority,
+        preemptible: bool,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if ids.len() > self.max_rows {
@@ -1387,6 +1686,8 @@ impl CachedReader {
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
+            priority,
+            preemptible,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -1400,6 +1701,149 @@ impl CachedReader {
                 if scales > 0 {
                     output[scale_base + row * scales..scale_base + (row + 1) * scales]
                         .copy_from_slice(s);
+                }
+            }
+        }
+        self.pending_commit = Some([weights, scales]);
+        Ok(true)
+    }
+
+    /// Coalesced multi-lane gather: merge all collected TP ranks' unique cache misses into
+    /// one `DiskReader::gather` (`io_uring` submission), scatter cache hits and misses
+    /// directly into each lane's `(weights, scales)` output slices, and defer
+    /// [`Self::commit_misses`] until after the caller signals all collected ranks together.
+    fn gather_batch_into_lanes(
+        &mut self,
+        planes: &Planes,
+        lane_ids: &[&[i64]],
+        lane_outputs: &mut [LaneOutput<'_>],
+        priority: GatherPriority,
+        preemptible: bool,
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        if lane_ids.len() != lane_outputs.len()
+            || lane_ids.is_empty()
+            || lane_ids.len() > MAX_COALESCED_LANES
+        {
+            return Err("invalid coalesced Engram batch lane count".into());
+        }
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let has_scales = planes.scales.is_some();
+        let mut offsets = [0usize; MAX_COALESCED_LANES + 1];
+        let mut total_rows = 0usize;
+        for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter()).enumerate() {
+            let expected_w = ids
+                .len()
+                .checked_mul(weights)
+                .ok_or("Engram host delivery size overflow")?;
+            if out.weights.len() != expected_w {
+                return Err("Engram staging size differs from row count".into());
+            }
+            match (has_scales, out.scales.as_deref()) {
+                (true, Some(out_s)) => {
+                    let expected_s = ids
+                        .len()
+                        .checked_mul(scales)
+                        .ok_or("Engram host delivery size overflow")?;
+                    if out_s.len() != expected_s {
+                        return Err("Engram staging size differs from row count".into());
+                    }
+                }
+                (false, None) => {}
+                _ => return Err("Engram scale plane differs from destination".into()),
+            }
+            total_rows = total_rows
+                .checked_add(ids.len())
+                .ok_or("Engram coalesced batch row count overflow")?;
+            offsets[lane + 1] = total_rows;
+        }
+        if total_rows > self.max_rows {
+            return Err("embedding gather exceeds the row cache workspace capacity".into());
+        }
+        let lane_offsets = &offsets[..=lane_ids.len()];
+        self.requests.clear();
+        self.miss_groups.clear();
+        self.hit_groups.clear();
+        for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter_mut()).enumerate() {
+            let base = lane_offsets[lane];
+            for (row, &id) in ids.iter().enumerate() {
+                if id < 0 {
+                    out.weights[row * weights..(row + 1) * weights].fill(0);
+                    if let Some(out_s) = out.scales.as_deref_mut() {
+                        out_s[row * scales..(row + 1) * scales].fill(0);
+                    }
+                } else {
+                    self.requests.push((id, base + row));
+                }
+            }
+        }
+        self.requests.sort_unstable_by_key(|&(id, _)| id);
+        let mut begin = 0;
+        let mut hits = 0u64;
+        while begin < self.requests.len() {
+            let id = self.requests[begin].0;
+            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
+            if let Some(payload) = self.cache.get(id) {
+                hits += 1;
+                self.hit_groups
+                    .push((payload.as_ptr() as usize, begin, end));
+            } else {
+                self.miss_ids.push(id);
+                self.miss_groups.push((begin, end));
+            }
+            begin = end;
+        }
+        for (index, &(source, begin, end)) in self.hit_groups.iter().enumerate() {
+            if let Some(&(next_source, _, _)) = self.hit_groups.get(index + PREFETCH_DISTANCE) {
+                prefetch_read(next_source as *const u8);
+            }
+            // SAFETY: `source` addresses one immutable cached row of `weights + scales` bytes
+            // while no thread mutates `RowCache`.
+            let row_bytes =
+                unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
+            let w = &row_bytes[..weights];
+            let s = &row_bytes[weights..];
+            for &(_, flat_row) in &self.requests[begin..end] {
+                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
+                if scales > 0
+                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
+                {
+                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
+                }
+            }
+        }
+        self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
+        self.disk
+            .stats
+            .misses
+            .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
+        if self.miss_ids.is_empty() {
+            return Ok(false);
+        }
+        let count = self.miss_ids.len();
+        if let Err(error) = self.disk.gather(
+            planes,
+            &self.miss_ids,
+            &mut self.miss_output[..count * (weights + scales)],
+            priority,
+            preemptible,
+        ) {
+            self.clear_pending_commit();
+            return Err(error);
+        }
+        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
+            let w = &self.miss_output[index * weights..(index + 1) * weights];
+            let s = &self.miss_output
+                [count * weights + index * scales..count * weights + (index + 1) * scales];
+            for &(_, flat_row) in &self.requests[begin..end] {
+                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
+                if scales > 0
+                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
+                {
+                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
                 }
             }
         }
@@ -1475,6 +1919,11 @@ impl CachedReader {
                 planes,
                 &self.miss_ids,
                 &mut self.miss_output[..count * (weights + scales)],
+                GatherPriority {
+                    sequence: u64::MAX,
+                    layer: u32::MAX,
+                },
+                true,
             ) {
                 self.miss_ids.clear();
                 return Err(error);
@@ -1506,6 +1955,10 @@ impl CachedReader {
         }
         Ok(total_loaded)
     }
+
+    fn is_poisoned(&self) -> bool {
+        self.disk.is_poisoned()
+    }
 }
 
 enum Data {
@@ -1514,14 +1967,541 @@ enum Data {
     Cached(Box<CachedReader>),
 }
 
-fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+/// Threads a gather of `bytes` may use, capped by the configured `max_threads`.
+fn gather_threads(bytes: usize, max_threads: usize) -> usize {
+    (bytes / GATHER_BYTES_PER_THREAD).clamp(1, max_threads.max(1))
+}
+
+/// Chronological urgency key for CPU gather dispatch across Engram layers and TP ranks.
+/// Lower `(sequence, layer)` always preempts higher `(sequence, layer)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct GatherPriority {
+    sequence: u64,
+    layer: u32,
+}
+
+const PREEMPT_SLICE_ROWS: usize = 24_576;
+
+struct PriorityDispatchState {
+    held: bool,
+    next_ticket: u64,
+    waiters: Vec<(GatherPriority, u64)>,
+}
+
+struct PriorityDispatchLock {
+    state: std::sync::Mutex<PriorityDispatchState>,
+    wake: std::sync::Condvar,
+    waiter_count: std::sync::atomic::AtomicUsize,
+}
+
+struct PriorityDispatchGuard<'a> {
+    lock: &'a PriorityDispatchLock,
+}
+
+impl Drop for PriorityDispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.held = false;
+        if !state.waiters.is_empty() {
+            self.lock.wake.notify_all();
+        }
+    }
+}
+
+impl PriorityDispatchLock {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(PriorityDispatchState {
+                held: false,
+                next_ticket: 0,
+                waiters: Vec::with_capacity(8),
+            }),
+            wake: std::sync::Condvar::new(),
+            waiter_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire(&self, priority: GatherPriority) -> PriorityDispatchGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.held && state.waiters.is_empty() {
+            state.held = true;
+            return PriorityDispatchGuard { lock: self };
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        let me = (priority, ticket);
+        state.waiters.push(me);
+        self.waiter_count
+            .store(state.waiters.len(), Ordering::Release);
+        while state.held || state.waiters.iter().copied().min() != Some(me) {
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(pos) = state.waiters.iter().position(|&entry| entry == me) {
+            state.waiters.swap_remove(pos);
+        }
+        self.waiter_count
+            .store(state.waiters.len(), Ordering::Release);
+        state.held = true;
+        PriorityDispatchGuard { lock: self }
+    }
+
+    #[inline]
+    fn has_higher_priority_waiter(&self, priority: GatherPriority) -> bool {
+        if self.waiter_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters.iter().any(|&(waiter, _)| waiter < priority)
+    }
+}
+
+struct GatherJob {
+    data: *const u8,
+    data_len: usize,
+    scales: *const u8,
+    scales_len: usize,
+    ids: *const i64,
+    ids_len: usize,
+    output: *mut u8,
+    out_scales: *mut u8,
+    row_bytes: usize,
+    scale_row_bytes: usize,
+    threads: usize,
+    generation: u64,
+    shutdown: bool,
+}
+// SAFETY: Pointers inside GatherJob reference caller-owned slices whose lifetime strictly outlives
+// the dispatch barrier (`remaining == 0`) before `GatherPool::run` returns.
+unsafe impl Send for GatherJob {}
+unsafe impl Sync for GatherJob {}
+
+struct GatherShared {
+    job: std::sync::Mutex<GatherJob>,
+    wake: std::sync::Condvar,
+    remaining: std::sync::atomic::AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+struct GatherPool {
+    dispatch_lock: PriorityDispatchLock,
+    shared: Arc<GatherShared>,
+    workers: usize,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GatherPool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            job.shutdown = true;
+            job.generation = job.generation.wrapping_add(1);
+            self.shared.wake.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl GatherPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<GatherPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| Self::new_with_workers(default_gather_threads().saturating_sub(1)))
+    }
+
+    fn new_with_workers(workers: usize) -> Self {
+        let shared = Arc::new(GatherShared {
+            job: std::sync::Mutex::new(GatherJob {
+                data: std::ptr::null(),
+                data_len: 0,
+                scales: std::ptr::null(),
+                scales_len: 0,
+                ids: std::ptr::null(),
+                ids_len: 0,
+                output: std::ptr::null_mut(),
+                out_scales: std::ptr::null_mut(),
+                row_bytes: 0,
+                scale_row_bytes: 0,
+                threads: 0,
+                generation: 0,
+                shutdown: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            remaining: std::sync::atomic::AtomicUsize::new(0),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let worker_id = handles.len();
+            let s = shared.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("flare-gather-{}", worker_id + 1))
+                .spawn(move || {
+                    crate::os::unpin_current_thread();
+                    let mut seen = 0u64;
+                    loop {
+                        let (
+                            data,
+                            data_len,
+                            scales,
+                            scales_len,
+                            ids,
+                            ids_len,
+                            output,
+                            out_scales,
+                            row_bytes,
+                            scale_row_bytes,
+                            threads,
+                        ) = {
+                            let mut guard = s.job.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.generation == seen && !guard.shutdown {
+                                guard = s.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if guard.shutdown {
+                                break;
+                            }
+                            seen = guard.generation;
+                            (
+                                guard.data,
+                                guard.data_len,
+                                guard.scales,
+                                guard.scales_len,
+                                guard.ids,
+                                guard.ids_len,
+                                guard.output,
+                                guard.out_scales,
+                                guard.row_bytes,
+                                guard.scale_row_bytes,
+                                guard.threads,
+                            )
+                        };
+                        let chunk_idx = worker_id + 1;
+                        if chunk_idx < threads {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let rows_per = ids_len.div_ceil(threads);
+                                let start = chunk_idx * rows_per;
+                                if start < ids_len {
+                                    let end = (start + rows_per).min(ids_len);
+                                    unsafe {
+                                        let data_slice = std::slice::from_raw_parts(data, data_len);
+                                        let ids_slice =
+                                            std::slice::from_raw_parts(ids.add(start), end - start);
+                                        let out_slice = std::slice::from_raw_parts_mut(
+                                            output.add(start * row_bytes),
+                                            (end - start) * row_bytes,
+                                        );
+                                        if !scales.is_null() {
+                                            let scales_slice =
+                                                std::slice::from_raw_parts(scales, scales_len);
+                                            let out_scales_slice = std::slice::from_raw_parts_mut(
+                                                out_scales.add(start * scale_row_bytes),
+                                                (end - start) * scale_row_bytes,
+                                            );
+                                            copy_rows_fused(
+                                                data_slice,
+                                                row_bytes,
+                                                scales_slice,
+                                                scale_row_bytes,
+                                                ids_slice,
+                                                out_slice,
+                                                out_scales_slice,
+                                            );
+                                        } else {
+                                            copy_rows(data_slice, row_bytes, ids_slice, out_slice);
+                                        }
+                                    }
+                                }
+                            }));
+                            if res.is_err() {
+                                s.panicked.store(true, Ordering::Release);
+                            }
+                            s.remaining.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                })
+            {
+                handles.push(handle);
+            }
+        }
+        let spawned = handles.len();
+        GatherPool {
+            dispatch_lock: PriorityDispatchLock::new(),
+            shared,
+            workers: spawned,
+            handles,
+        }
+    }
+
+    fn dispatch_slice(
+        &self,
+        data: &[u8],
+        row_bytes: usize,
+        ids: &[i64],
+        output: &mut [u8],
+        threads: usize,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let rows_per = ids.len().div_ceil(threads);
+        let active_chunks = ids.len().div_ceil(rows_per);
+        if active_chunks <= 1 {
+            copy_rows(data, row_bytes, ids, output);
+            return;
+        }
+        let worker_chunks = active_chunks - 1;
+        self.shared.panicked.store(false, Ordering::Release);
+        self.shared.remaining.store(worker_chunks, Ordering::Release);
+        {
+            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            job.data = data.as_ptr();
+            job.data_len = data.len();
+            job.scales = std::ptr::null();
+            job.scales_len = 0;
+            job.ids = ids.as_ptr();
+            job.ids_len = ids.len();
+            job.output = output.as_mut_ptr();
+            job.out_scales = std::ptr::null_mut();
+            job.row_bytes = row_bytes;
+            job.scale_row_bytes = 0;
+            job.threads = active_chunks;
+            job.generation = job.generation.wrapping_add(1);
+            self.shared.wake.notify_all();
+        }
+        let end0 = rows_per.min(ids.len());
+        let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy_rows(data, row_bytes, &ids[..end0], &mut output[..end0 * row_bytes]);
+        }));
+        let mut spins = 0u32;
+        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            if spins < 4096 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        if let Err(payload) = local_res {
+            std::panic::resume_unwind(payload);
+        }
+        if self.shared.panicked.load(Ordering::Acquire) {
+            panic!("engram gather worker panicked");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_fused_slice(
+        &self,
+        weights: &[u8],
+        weight_row_bytes: usize,
+        scales: &[u8],
+        scale_row_bytes: usize,
+        ids: &[i64],
+        out_weights: &mut [u8],
+        out_scales: &mut [u8],
+        threads: usize,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let rows_per = ids.len().div_ceil(threads);
+        let active_chunks = ids.len().div_ceil(rows_per);
+        if active_chunks <= 1 {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                ids,
+                out_weights,
+                out_scales,
+            );
+            return;
+        }
+        let worker_chunks = active_chunks - 1;
+        self.shared.panicked.store(false, Ordering::Release);
+        self.shared.remaining.store(worker_chunks, Ordering::Release);
+        {
+            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            job.data = weights.as_ptr();
+            job.data_len = weights.len();
+            job.scales = scales.as_ptr();
+            job.scales_len = scales.len();
+            job.ids = ids.as_ptr();
+            job.ids_len = ids.len();
+            job.output = out_weights.as_mut_ptr();
+            job.out_scales = out_scales.as_mut_ptr();
+            job.row_bytes = weight_row_bytes;
+            job.scale_row_bytes = scale_row_bytes;
+            job.threads = active_chunks;
+            job.generation = job.generation.wrapping_add(1);
+            self.shared.wake.notify_all();
+        }
+        let end0 = rows_per.min(ids.len());
+        let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                &ids[..end0],
+                &mut out_weights[..end0 * weight_row_bytes],
+                &mut out_scales[..end0 * scale_row_bytes],
+            );
+        }));
+        let mut spins = 0u32;
+        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            if spins < 4096 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        if let Err(payload) = local_res {
+            std::panic::resume_unwind(payload);
+        }
+        if self.shared.panicked.load(Ordering::Acquire) {
+            panic!("engram gather worker panicked");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        data: &[u8],
+        row_bytes: usize,
+        ids: &[i64],
+        output: &mut [u8],
+        threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let threads = threads.min(self.workers + 1);
+        if threads <= 1 || ids.len() <= 1 {
+            copy_rows(data, row_bytes, ids, output);
+            return;
+        }
+        let slice_rows = if preemptible && ids.len() > PREEMPT_SLICE_ROWS {
+            PREEMPT_SLICE_ROWS
+        } else {
+            ids.len()
+        };
+        let mut dispatch = self.dispatch_lock.acquire(priority);
+        let mut offset = 0usize;
+        while offset < ids.len() {
+            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
+                drop(dispatch);
+                dispatch = self.dispatch_lock.acquire(priority);
+            }
+            let end = (offset + slice_rows).min(ids.len());
+            self.dispatch_slice(
+                data,
+                row_bytes,
+                &ids[offset..end],
+                &mut output[offset * row_bytes..end * row_bytes],
+                threads,
+            );
+            offset = end;
+        }
+        drop(dispatch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fused(
+        &self,
+        weights: &[u8],
+        weight_row_bytes: usize,
+        scales: &[u8],
+        scale_row_bytes: usize,
+        ids: &[i64],
+        out_weights: &mut [u8],
+        out_scales: &mut [u8],
+        threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let threads = threads.min(self.workers + 1);
+        if threads <= 1 || ids.len() <= 1 {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                ids,
+                out_weights,
+                out_scales,
+            );
+            return;
+        }
+        let slice_rows = if preemptible && ids.len() > PREEMPT_SLICE_ROWS {
+            PREEMPT_SLICE_ROWS
+        } else {
+            ids.len()
+        };
+        let mut dispatch = self.dispatch_lock.acquire(priority);
+        let mut offset = 0usize;
+        while offset < ids.len() {
+            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
+                drop(dispatch);
+                dispatch = self.dispatch_lock.acquire(priority);
+            }
+            let end = (offset + slice_rows).min(ids.len());
+            self.dispatch_fused_slice(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                &ids[offset..end],
+                &mut out_weights[offset * weight_row_bytes..end * weight_row_bytes],
+                &mut out_scales[offset * scale_row_bytes..end * scale_row_bytes],
+                threads,
+            );
+            offset = end;
+        }
+        drop(dispatch);
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_row(base: *const u8, row_bytes: usize, id: i64) {
+    if id >= 0 {
+        let ptr = unsafe { base.add(id as usize * row_bytes) };
+        if row_bytes == 256 {
+            prefetch_read(ptr);
+            prefetch_read(unsafe { ptr.add(64) });
+            prefetch_read(unsafe { ptr.add(128) });
+            prefetch_read(unsafe { ptr.add(192) });
+        } else {
+            let mut offset = 0;
+            while offset < row_bytes {
+                prefetch_read(unsafe { ptr.add(offset) });
+                offset += 64;
+            }
+        }
+    }
+}
+
+fn copy_rows(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let base = data.as_ptr();
+    let prefetch_init = ids.len().min(PREFETCH_DISTANCE);
+    for &id in &ids[..prefetch_init] {
+        // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
+        unsafe { prefetch_row(base, row_bytes, id) };
+    }
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
-            if next_id >= 0 {
-                // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-                prefetch_read(unsafe { base.add(next_id as usize * row_bytes) });
-            }
+            // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
+            unsafe { prefetch_row(base, row_bytes, next_id) };
         }
         let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
         if id < 0 {
@@ -1533,32 +2513,164 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     }
 }
 
-fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+fn copy_rows_fused(
+    weights: &[u8],
+    weight_row_bytes: usize,
+    scales: &[u8],
+    scale_row_bytes: usize,
+    ids: &[i64],
+    out_weights: &mut [u8],
+    out_scales: &mut [u8],
+) {
+    let w_base = weights.as_ptr();
+    let s_base = scales.as_ptr();
+    let prefetch_init = ids.len().min(PREFETCH_DISTANCE);
+    for &id in &ids[..prefetch_init] {
+        // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
+        unsafe {
+            prefetch_row(w_base, weight_row_bytes, id);
+            prefetch_row(s_base, scale_row_bytes, id);
+        }
+    }
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
+            // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
+            unsafe {
+                prefetch_row(w_base, weight_row_bytes, next_id);
+                prefetch_row(s_base, scale_row_bytes, next_id);
+            }
+        }
+        let w_target = &mut out_weights[row * weight_row_bytes..(row + 1) * weight_row_bytes];
+        let s_target = &mut out_scales[row * scale_row_bytes..(row + 1) * scale_row_bytes];
+        if id < 0 {
+            w_target.fill(0);
+            s_target.fill(0);
+        } else {
+            let idx = id as usize;
+            let w_start = idx * weight_row_bytes;
+            let s_start = idx * scale_row_bytes;
+            w_target.copy_from_slice(&weights[w_start..w_start + weight_row_bytes]);
+            s_target.copy_from_slice(&scales[s_start..s_start + scale_row_bytes]);
+        }
+    }
+}
+
+#[cfg(test)]
+fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    copy_rows(data, row_bytes, ids, output);
+}
+
+fn gather_resident_with_priority(
+    data: &Resident,
+    row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+    max_threads: usize,
+    priority: GatherPriority,
+    preemptible: bool,
+) {
     let data = data.bytes();
-    let threads = gather_thread_count(ids.len());
-    if threads <= 1 {
-        gather_resident_slice(data, row_bytes, ids, output);
+    let output = &mut output[..ids.len() * row_bytes];
+    let threads = gather_threads(output.len(), max_threads);
+    if threads > 1 {
+        GatherPool::global().run(data, row_bytes, ids, output, threads, priority, preemptible);
         return;
     }
-    let chunk_rows = ids.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut id_chunks = ids.chunks(chunk_rows);
-        let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
-        let first_ids = id_chunks.next().unwrap_or(&[]);
-        let first_out = out_chunks.next().unwrap_or(&mut []);
-        for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
-            scope.spawn(move || gather_resident_slice(data, row_bytes, id_chunk, out_chunk));
-        }
-        gather_resident_slice(data, row_bytes, first_ids, first_out);
-    });
+    copy_rows(data, row_bytes, ids, output);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn gather_resident_pair_slices(
+    weights: &Resident,
+    weight_row_bytes: usize,
+    scales: &Resident,
+    scale_row_bytes: usize,
+    ids: &[i64],
+    out_weights: &mut [u8],
+    out_scales: &mut [u8],
+    max_threads: usize,
+    priority: GatherPriority,
+    preemptible: bool,
+) {
+    let threads = gather_threads(out_weights.len() + out_scales.len(), max_threads);
+    if threads > 1 {
+        GatherPool::global().run_fused(
+            weights.bytes(),
+            weight_row_bytes,
+            scales.bytes(),
+            scale_row_bytes,
+            ids,
+            out_weights,
+            out_scales,
+            threads,
+            priority,
+            preemptible,
+        );
+        return;
+    }
+    copy_rows_fused(
+        weights.bytes(),
+        weight_row_bytes,
+        scales.bytes(),
+        scale_row_bytes,
+        ids,
+        out_weights,
+        out_scales,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_resident_pair(
+    weights: &Resident,
+    weight_row_bytes: usize,
+    scales: &Resident,
+    scale_row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+    max_threads: usize,
+    priority: GatherPriority,
+    preemptible: bool,
+) {
+    let weight_bytes = ids.len() * weight_row_bytes;
+    let scale_bytes = ids.len() * scale_row_bytes;
+    let (out_weights, rest) = output.split_at_mut(weight_bytes);
+    let out_scales = &mut rest[..scale_bytes];
+    gather_resident_pair_slices(
+        weights,
+        weight_row_bytes,
+        scales,
+        scale_row_bytes,
+        ids,
+        out_weights,
+        out_scales,
+        max_threads,
+        priority,
+        preemptible,
+    );
+}
+
+pub(super) fn validate_row_ids(planes: &Planes, ids: &[i64]) -> Result<()> {
+    for plane in planes.iter() {
+        if ids
+            .iter()
+            .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
+        {
+            return Err("Engram row exceeds its table".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
+    gather_threads: usize,
+    priority_layer: u32,
+    preemptible: bool,
 }
 impl Reader {
     #[cfg(test)]
-    fn open(
+    pub(super) fn open(
         path: &Path,
         planes: &Planes,
         resident: bool,
@@ -1576,8 +2688,10 @@ impl Reader {
             1,
             false,
         )
+        .map(|reader| reader.with_gather_threads(4))
     }
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_files(
         files: &[Arc<File>],
         planes: &Planes,
@@ -1599,6 +2713,10 @@ impl Reader {
             resident_scales,
             DEPTH,
             ThpAdvice::Default,
+            MAX_LOAD_READERS,
+            None,
+            None,
+            None,
             None,
         )
     }
@@ -1627,12 +2745,16 @@ impl Reader {
             resident_scales,
             total_depth,
             ThpAdvice::Default,
+            MAX_LOAD_READERS,
+            None,
+            None,
+            None,
             None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_files_with_progress(
+    pub(super) fn from_files_with_progress_cancel(
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
@@ -1642,7 +2764,11 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
         thp: ThpAdvice,
-        progress: Option<&Phase>,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -1655,7 +2781,11 @@ impl Reader {
             resident_scales,
             DEPTH,
             thp,
-            progress,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
         )
     }
 
@@ -1671,7 +2801,11 @@ impl Reader {
         resident_scales: bool,
         total_depth: usize,
         thp: ThpAdvice,
-        progress: Option<&Phase>,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -1683,22 +2817,73 @@ impl Reader {
         {
             return Err("embedding plane references an unknown file".into());
         }
+        let load_readers = load_readers.clamp(1, MAX_LOAD_READERS);
         let data = if resident {
-            Data::Ram(
-                Arc::new(Resident::load_plane(files, &planes.weights, thp, progress)?),
-                planes
-                    .scales
-                    .as_ref()
-                    .map(|plane| Resident::load_plane(files, plane, thp, progress).map(Arc::new))
-                    .transpose()?,
-            )
+            if let Some(scale_plane) = &planes.scales {
+                // Load weights and scales planes concurrently while respecting the shared
+                // aggregate loader concurrency budget.
+                let plane_readers = (load_readers / 2).max(1);
+                let (weights, scales) =
+                    std::thread::scope(|scope| -> Result<(Resident, Resident)> {
+                        let scale_handle = std::thread::Builder::new()
+                            .name("flare-table-scales".into())
+                            .spawn_scoped(scope, move || {
+                                Resident::load_plane_cancel(
+                                    files,
+                                    scale_plane,
+                                    thp,
+                                    plane_readers,
+                                    budget,
+                                    progress_phase,
+                                    progress_bytes,
+                                    cancel,
+                                )
+                            })
+                            .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
+                        let weights = Resident::load_plane_cancel(
+                            files,
+                            &planes.weights,
+                            thp,
+                            plane_readers,
+                            budget,
+                            progress_phase,
+                            progress_bytes,
+                            cancel,
+                        );
+                        let scales = scale_handle
+                            .join()
+                            .map_err(|_| "resident Engram scales loader panicked")?;
+                        Ok((weights?, scales?))
+                    })?;
+                Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
+            } else {
+                let weights = Resident::load_plane_cancel(
+                    files,
+                    &planes.weights,
+                    thp,
+                    load_readers,
+                    budget,
+                    progress_phase,
+                    progress_bytes,
+                    cancel,
+                )?;
+                Data::Ram(Arc::new(weights), None)
+            }
         } else {
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales =
-                        Some(Resident::load_plane(files, scale_plane, thp, progress)?);
+                    disk.resident_scales = Some(Resident::load_plane_cancel(
+                        files,
+                        scale_plane,
+                        thp,
+                        load_readers,
+                        budget,
+                        progress_phase,
+                        progress_bytes,
+                        cancel,
+                    )?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
                         Ordering::Relaxed,
@@ -1713,12 +2898,41 @@ impl Reader {
                     max_rows,
                 )?))
             } else {
+                disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
                 Data::Disk(disk)
             }
         };
-        Ok(Self { data, stats })
+        Ok(Self {
+            data,
+            stats,
+            gather_threads: default_gather_threads(),
+            priority_layer: 0,
+            preemptible: false,
+        })
     }
-    #[cfg(unix)]
+
+    pub fn with_gather_threads(mut self, threads: usize) -> Self {
+        self.gather_threads = threads.max(1);
+        self
+    }
+
+    pub fn with_priority_layer(mut self, layer: u32, preemptible: bool) -> Self {
+        self.priority_layer = layer;
+        self.preemptible = preemptible;
+        self
+    }
+
+    pub(super) fn gather_threads(&self) -> usize {
+        self.gather_threads
+    }
+
+    pub(super) fn ram_planes(&self) -> Option<(&Arc<Resident>, Option<&Arc<Resident>>)> {
+        match &self.data {
+            Data::Ram(weights, scales) => Some((weights, scales.as_ref())),
+            Data::Disk(_) | Data::Cached(_) => None,
+        }
+    }
+
     pub(super) fn resident(
         weights: Arc<Resident>,
         scales: Option<Arc<Resident>>,
@@ -1727,8 +2941,36 @@ impl Reader {
         Self {
             data: Data::Ram(weights, scales),
             stats,
+            gather_threads: default_gather_threads(),
+            priority_layer: 0,
+            preemptible: false,
         }
     }
+
+    pub(super) fn is_poisoned(&self) -> bool {
+        match &self.data {
+            Data::Disk(reader) => reader.is_poisoned(),
+            Data::Cached(reader) => reader.is_poisoned(),
+            Data::Ram(_, _) => false,
+        }
+    }
+
+    pub(super) fn max_warm_rows(&self) -> usize {
+        match &self.data {
+            Data::Cached(reader) => reader.max_rows,
+            Data::Disk(_) | Data::Ram(_, _) => usize::MAX,
+        }
+    }
+
+    /// Maximum total rows across all lanes in one coalesced multi-rank gather batch.
+    pub(super) fn max_batch_rows(&self) -> usize {
+        match &self.data {
+            Data::Cached(reader) => reader.max_rows,
+            Data::Disk(reader) => reader.max_batch_rows,
+            Data::Ram(_, _) => usize::MAX,
+        }
+    }
+
     #[cfg(test)]
     pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
         if self.gather_into_output(planes, ids, output)? {
@@ -1740,41 +2982,345 @@ impl Reader {
     /// Gather rows into `output` without inserting row-cache misses yet.
     /// Records pre-signal staging duration in `flare_engram_gather_nanoseconds_total`;
     /// call [`Self::commit_misses`] after signaling the consumer when this returns `Ok(true)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn gather_into_output(
         &mut self,
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
     ) -> Result<bool> {
+        self.gather_into_output_with_sequence(planes, ids, output, 0)
+    }
+
+    /// Gather rows for execution step `sequence`, prioritizing lower `(sequence, layer)`
+    /// requests when multiple TP ranks / layers contend on `GatherPool`.
+    pub fn gather_into_output_with_sequence(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        sequence: u64,
+    ) -> Result<bool> {
         self.clear_pending_commit();
         if ids.len().checked_mul(planes.row_bytes()) != Some(output.len()) {
             return Err("Engram staging size differs from row count".into());
         }
-        for plane in planes.iter() {
-            if ids
-                .iter()
-                .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
-            {
-                return Err("Engram row exceeds its table".into());
-            }
-        }
+        validate_row_ids(planes, ids)?;
         let begin = Instant::now();
+        let priority = GatherPriority {
+            sequence,
+            layer: self.priority_layer,
+        };
         let result = match &mut self.data {
-            Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
-            Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
+            Data::Disk(reader) => reader
+                .gather(planes, ids, output, priority, self.preemptible)
+                .map(|()| false),
+            Data::Cached(reader) => {
+                reader.gather_into_output(planes, ids, output, priority, self.preemptible)
+            }
             Data::Ram(weights, scales) => {
                 if planes.scales.is_some() != scales.is_some() {
                     return Err("Engram scale plane differs from resident storage".into());
                 }
-                let base = ids.len() * planes.weights.row_bytes;
-                gather_resident(weights, planes.weights.row_bytes, ids, &mut output[..base]);
-                if let (Some(plane), Some(data)) = (&planes.scales, scales) {
-                    gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
+                if let (Some(scale_plane), Some(scale_data)) = (&planes.scales, scales) {
+                    gather_resident_pair(
+                        weights,
+                        planes.weights.row_bytes,
+                        scale_data,
+                        scale_plane.row_bytes,
+                        ids,
+                        output,
+                        self.gather_threads,
+                        priority,
+                        self.preemptible,
+                    );
+                } else {
+                    gather_resident_with_priority(
+                        weights,
+                        planes.weights.row_bytes,
+                        ids,
+                        output,
+                        self.gather_threads,
+                        priority,
+                        self.preemptible,
+                    );
                 }
                 Ok(false)
             }
         };
         self.stats.gathers.fetch_add(1, Ordering::Relaxed);
+        self.stats.gather_ns.fetch_add(
+            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        result
+    }
+
+    /// Gather RAM-resident rows directly into separate `(out_weights, out_scales)` destinations
+    /// (zero-double-copy `MAPPED_HOST` fast path).
+    pub(super) fn gather_resident_split_with_sequence(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        out_weights: &mut [u8],
+        out_scales: Option<&mut [u8]>,
+        sequence: u64,
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        let Data::Ram(weights, scales) = &self.data else {
+            return Err("direct split Engram gather requires RAM-resident tables".into());
+        };
+        let expected_w = ids
+            .len()
+            .checked_mul(planes.weights.row_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        if out_weights.len() != expected_w {
+            return Err("Engram staging size differs from row count".into());
+        }
+        validate_row_ids(planes, ids)?;
+        let begin = Instant::now();
+        let priority = GatherPriority {
+            sequence,
+            layer: self.priority_layer,
+        };
+        match (&planes.scales, scales, out_scales) {
+            (Some(scale_plane), Some(scale_data), Some(out_s)) => {
+                let expected_s = ids
+                    .len()
+                    .checked_mul(scale_plane.row_bytes)
+                    .ok_or("Engram host delivery size overflow")?;
+                if out_s.len() != expected_s {
+                    return Err("Engram staging size differs from row count".into());
+                }
+                gather_resident_pair_slices(
+                    weights,
+                    planes.weights.row_bytes,
+                    scale_data,
+                    scale_plane.row_bytes,
+                    ids,
+                    out_weights,
+                    out_s,
+                    self.gather_threads,
+                    priority,
+                    self.preemptible,
+                );
+            }
+            (None, None, None) => {
+                gather_resident_with_priority(
+                    weights,
+                    planes.weights.row_bytes,
+                    ids,
+                    out_weights,
+                    self.gather_threads,
+                    priority,
+                    self.preemptible,
+                );
+            }
+            _ => {
+                return Err("Engram scale plane differs from resident storage".into());
+            }
+        }
+        self.stats.gathers.fetch_add(1, Ordering::Relaxed);
+        self.stats.gather_ns.fetch_add(
+            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(false)
+    }
+
+    /// Coalesced multi-lane gather: merge all collected TP ranks' unique disk misses into
+    /// one `DiskReader::gather` (`io_uring` submission) and scatter directly into each
+    /// rank's `(weights, scales)` output slices.
+    pub(super) fn gather_batch_into_lanes(
+        &mut self,
+        planes: &Planes,
+        lane_ids: &[&[i64]],
+        lane_outputs: &mut [LaneOutput<'_>],
+        sequence: u64,
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        if lane_ids.len() != lane_outputs.len()
+            || lane_ids.is_empty()
+            || lane_ids.len() > MAX_COALESCED_LANES
+        {
+            return Err("invalid coalesced Engram batch lane count".into());
+        }
+        for ids in lane_ids {
+            validate_row_ids(planes, ids)?;
+        }
+        let begin = Instant::now();
+        let priority = GatherPriority {
+            sequence,
+            layer: self.priority_layer,
+        };
+        let result = match &mut self.data {
+            Data::Cached(reader) => reader.gather_batch_into_lanes(
+                planes,
+                lane_ids,
+                lane_outputs,
+                priority,
+                self.preemptible,
+            ),
+            Data::Disk(disk) => {
+                let weights = planes.weights.row_bytes;
+                let scales = planes.scale_row_bytes();
+                let has_scales = planes.scales.is_some();
+                let mut offsets = [0usize; MAX_COALESCED_LANES + 1];
+                let mut total_rows = 0usize;
+                for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter()).enumerate() {
+                    let expected_w = ids
+                        .len()
+                        .checked_mul(weights)
+                        .ok_or("Engram host delivery size overflow")?;
+                    if out.weights.len() != expected_w {
+                        return Err("Engram staging size differs from row count".into());
+                    }
+                    match (has_scales, out.scales.as_deref()) {
+                        (true, Some(out_s)) => {
+                            let expected_s = ids
+                                .len()
+                                .checked_mul(scales)
+                                .ok_or("Engram host delivery size overflow")?;
+                            if out_s.len() != expected_s {
+                                return Err("Engram staging size differs from row count".into());
+                            }
+                        }
+                        (false, None) => {}
+                        _ => return Err("Engram scale plane differs from destination".into()),
+                    }
+                    total_rows = total_rows
+                        .checked_add(ids.len())
+                        .ok_or("Engram coalesced batch row count overflow")?;
+                    offsets[lane + 1] = total_rows;
+                }
+                if total_rows > disk.max_batch_rows {
+                    return Err(
+                        "Engram coalesced batch exceeds bounded disk scratch capacity".into(),
+                    );
+                }
+                let lane_offsets = &offsets[..=lane_ids.len()];
+                disk.batch_reqs.clear();
+                for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter_mut()).enumerate()
+                {
+                    let base = lane_offsets[lane];
+                    for (row, &id) in ids.iter().enumerate() {
+                        if id < 0 {
+                            out.weights[row * weights..(row + 1) * weights].fill(0);
+                            if let Some(out_s) = out.scales.as_deref_mut() {
+                                out_s[row * scales..(row + 1) * scales].fill(0);
+                            }
+                        } else {
+                            disk.batch_reqs.push((id, base + row));
+                        }
+                    }
+                }
+                if !disk.batch_reqs.is_empty() {
+                    disk.batch_reqs.sort_unstable_by_key(|&(id, _)| id);
+                    disk.batch_unique_ids.clear();
+                    disk.batch_groups.clear();
+                    let mut start = 0;
+                    while start < disk.batch_reqs.len() {
+                        let id = disk.batch_reqs[start].0;
+                        let end = start
+                            + disk.batch_reqs[start..]
+                                .partition_point(|&(next, _)| next == id);
+                        disk.batch_unique_ids.push(id);
+                        disk.batch_groups.push((start, end));
+                        start = end;
+                    }
+                    let count = disk.batch_unique_ids.len();
+                    let needed = count * (weights + scales);
+                    // Take scratch buffers out temporarily so `disk.gather` can borrow `&mut DiskReader`,
+                    // then restore them before returning so their preallocated capacity is preserved.
+                    let unique_ids = std::mem::take(&mut disk.batch_unique_ids);
+                    let mut scratch = std::mem::take(&mut disk.batch_scratch);
+                    let gather_res = disk.gather(
+                        planes,
+                        &unique_ids,
+                        &mut scratch[..needed],
+                        priority,
+                        self.preemptible,
+                    );
+                    disk.batch_unique_ids = unique_ids;
+                    let res = gather_res.map(|()| {
+                        for (index, &(g_start, g_end)) in disk.batch_groups.iter().enumerate() {
+                            let w = &scratch[index * weights..(index + 1) * weights];
+                            let s = &scratch[count * weights + index * scales
+                                ..count * weights + (index + 1) * scales];
+                            for &(_, flat_row) in &disk.batch_reqs[g_start..g_end] {
+                                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                                lane_outputs[lane].weights[row * weights..(row + 1) * weights]
+                                    .copy_from_slice(w);
+                                if scales > 0
+                                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
+                                {
+                                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
+                                }
+                            }
+                        }
+                    });
+                    disk.batch_scratch = scratch;
+                    res?;
+                }
+                Ok(false)
+            }
+            Data::Ram(weights_data, scales_data) => {
+                if planes.scales.is_some() != scales_data.is_some() {
+                    return Err("Engram scale plane differs from resident storage".into());
+                }
+                let weights = planes.weights.row_bytes;
+                for (ids, out) in lane_ids.iter().zip(lane_outputs.iter_mut()) {
+                    let expected_w = ids
+                        .len()
+                        .checked_mul(weights)
+                        .ok_or("Engram host delivery size overflow")?;
+                    if out.weights.len() != expected_w {
+                        return Err("Engram staging size differs from row count".into());
+                    }
+                    match (&planes.scales, scales_data.as_ref(), out.scales.as_deref_mut()) {
+                        (Some(scale_plane), Some(scale_data), Some(out_s)) => {
+                            let expected_s = ids
+                                .len()
+                                .checked_mul(scale_plane.row_bytes)
+                                .ok_or("Engram host delivery size overflow")?;
+                            if out_s.len() != expected_s {
+                                return Err("Engram staging size differs from row count".into());
+                            }
+                            gather_resident_pair_slices(
+                                weights_data,
+                                weights,
+                                scale_data,
+                                scale_plane.row_bytes,
+                                ids,
+                                out.weights,
+                                out_s,
+                                self.gather_threads,
+                                priority,
+                                self.preemptible,
+                            );
+                        }
+                        (None, None, None) => {
+                            gather_resident_with_priority(
+                                weights_data,
+                                weights,
+                                ids,
+                                out.weights,
+                                self.gather_threads,
+                                priority,
+                                self.preemptible,
+                            );
+                        }
+                        _ => {
+                            return Err("Engram scale plane differs from resident storage".into());
+                        }
+                    }
+                }
+                Ok(false)
+            }
+        };
+        self.stats
+            .gathers
+            .fetch_add(lane_ids.len() as u64, Ordering::Relaxed);
         self.stats.gather_ns.fetch_add(
             begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
@@ -2003,12 +3549,21 @@ mod tests {
         );
         let shared = (
             Arc::new(
-                Resident::from_shared(original.0.file.try_clone().unwrap(), &planes.weights)
-                    .unwrap(),
+                Resident::from_shared(
+                    original.0.file.try_clone().unwrap(),
+                    &planes.weights,
+                )
+                .unwrap(),
             ),
             Some(Arc::new(
                 Resident::from_shared(
-                    original.1.as_ref().unwrap().file.try_clone().unwrap(),
+                    original
+                        .1
+                        .as_ref()
+                        .unwrap()
+                        .file
+                        .try_clone()
+                        .unwrap(),
                     planes.scales.as_ref().unwrap(),
                 )
                 .unwrap(),
@@ -2058,20 +3613,29 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let plane = Plane::single(0, 97, 8192, 128);
         let original = Resident::load(&open_file(&path).unwrap(), &plane).unwrap();
-        let peer = Resident::from_shared(original.file.try_clone().unwrap(), &plane).unwrap();
+        let original_file = &original.file;
+        let peer = Resident::from_shared(original_file.try_clone().unwrap(), &plane).unwrap();
+        let peer_file = &peer.file;
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
-            original.file.metadata().unwrap().ino(),
-            peer.file.metadata().unwrap().ino()
+            original_file.metadata().unwrap().ino(),
+            peer_file.metadata().unwrap().ino()
         );
-        assert!(original.file.set_len(1).is_err());
+        assert!(original_file.set_len(1).is_err());
         let value = 255u8;
         assert_eq!(
-            unsafe { libc::pwrite(original.descriptor(), (&value as *const u8).cast(), 1, 97) },
+            unsafe {
+                libc::pwrite(
+                    original.descriptor(),
+                    (&value as *const u8).cast(),
+                    1,
+                    97,
+                )
+            },
             -1
         );
         let wrong = Plane::single(0, 97, plane.nbytes + BLOCK, 128);
-        assert!(Resident::from_shared(original.file.try_clone().unwrap(), &wrong).is_err());
+        assert!(Resident::from_shared(original_file.try_clone().unwrap(), &wrong).is_err());
         std::fs::remove_file(path).unwrap();
         drop(original);
         assert_eq!(peer.bytes(), &bytes[97..97 + 8192]);
@@ -2726,7 +4290,8 @@ mod tests {
         let file = unsealed_resident_file();
         let plane = Plane::single(0, 0, BLOCK, 64);
         let resident = Resident::load(&file, &plane).unwrap();
-        let seals = unsafe { libc::fcntl(resident.file.as_raw_fd(), libc::F_GET_SEALS) };
+        let fd = resident.file.as_raw_fd();
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
         assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
 
         let writable = unsafe {
@@ -2735,7 +4300,7 @@ mod tests {
                 BLOCK,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
-                resident.file.as_raw_fd(),
+                fd,
                 0,
             )
         };
@@ -2966,5 +4531,63 @@ mod tests {
         assert_eq!(single_plane.locate_row(8), None);
         assert_eq!(single_plane.locate_row(u64::MAX), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_caller_disk_gather_and_cached_hits_unpin_scoped_helpers() {
+        // Run from a freshly spawned thread pinned to a single CPU so we exercise both
+        // `DiskReader::gather` (`workers = 2` scoped `flare-table-io-*` helpers) and
+        // `copy_cached_hits` (`hits.len() >= 2048` scoped fan-out helpers) with
+        // `crate::os::unpin_current_thread()` on worker entry.
+        let rows = 2304usize;
+        let row_bytes = 2048usize;
+        let data: Vec<u8> = (0..rows * row_bytes)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-pinned-helpers-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(open_file(&path).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, rows * row_bytes, row_bytes));
+        // 2304 unique rows * 2048 B = 4.5 MiB = 72 64 KiB chunks (> lane_depth 64),
+        // exercising both `DiskReader::gather` (`flare-table-io-1` fan-out) and
+        // `copy_cached_hits` (`hit_groups.len() == 2304 >= PARALLEL_GATHER_MIN_ROWS`).
+        let ids: Vec<i64> = (0..rows).map(|i| i as i64).collect();
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        for (slot, &id) in ids.iter().enumerate() {
+            let r = id as usize;
+            expected[slot * row_bytes..(slot + 1) * row_bytes]
+                .copy_from_slice(&data[r * row_bytes..(r + 1) * row_bytes]);
+        }
+
+        let handle = std::thread::spawn(move || {
+            crate::os::pin_current_thread(0);
+            let mut reader = Reader::from_files(
+                std::slice::from_ref(&file),
+                &planes,
+                false,
+                8 << 20,
+                ids.len(),
+                Arc::default(),
+                2,
+                false,
+            )
+            .unwrap();
+            // First gather spans 72 64 KiB reads (`lane_fanout(72, 2) == Some((2, 36))`) -> spawns `flare-table-io-1`.
+            let mut out1 = vec![0xAAu8; expected.len()];
+            reader.gather(&planes, &ids, &mut out1).unwrap();
+            assert_eq!(out1, expected);
+            // Second gather hits the row cache for all 2304 unique rows (`>= 2048` -> `copy_cached_hits` fan-out).
+            let mut out2 = vec![0xBBu8; expected.len()];
+            reader.gather(&planes, &ids, &mut out2).unwrap();
+            assert_eq!(out2, expected);
+            crate::os::unpin_current_thread();
+        });
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1220,6 +1220,64 @@ pub fn total_host_memory() -> Option<u64> {
     Some(clamp_cgroup_memory(physical, physical).1)
 }
 
+#[cfg(target_os = "linux")]
+fn online_cpus() -> usize {
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if n > 0 { n as usize } else { 1 }
+}
+
+/// Decode every CPU ID present in a Linux `cpu_set_t`, scanning up to
+/// `CPU_SETSIZE` so sparse masks or offlined lower CPUs above online count
+/// are preserved.
+#[cfg(target_os = "linux")]
+pub fn decode_cpu_set(set: &libc::cpu_set_t) -> Vec<usize> {
+    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+    let mut cpus = Vec::new();
+    for cpu in 0..max_cpus {
+        if unsafe { libc::CPU_ISSET(cpu, set) } {
+            cpus.push(cpu);
+        }
+    }
+    cpus
+}
+
+/// Process-initial allowed CPU list from `sched_getaffinity`, captured before
+/// any thread narrows its affinity via [`prefer_high_capacity_cpus`], so
+/// `taskset`/cgroup CPU sets (including sparse masks or offlined lower CPUs)
+/// are preserved and [`unpin_current_thread`] always restores the full initial
+/// mask rather than a narrowed high-capacity subset.
+#[cfg(target_os = "linux")]
+pub fn allowed_cpus() -> &'static [usize] {
+    static ALLOWED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    ALLOWED.get_or_init(|| {
+        let mut cpus = Vec::new();
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                cpus = decode_cpu_set(&set);
+            }
+        }
+        if cpus.is_empty() {
+            let max_cpus =
+                (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+            cpus.extend(0..online_cpus().min(max_cpus));
+        }
+        cpus
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_cpu_capacities(cpus: &[usize]) -> Option<Vec<(usize, u32)>> {
+    let mut allowed_with_capacity = Vec::with_capacity(cpus.len());
+    for &cpu in cpus {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        let text = std::fs::read_to_string(&path).ok()?;
+        let cap = text.trim().parse::<u32>().ok()?;
+        allowed_with_capacity.push((cpu, cap));
+    }
+    Some(allowed_with_capacity)
+}
+
 /// Select the high-capacity CPU subset from `(cpu_id, cpu_capacity)` pairs
 /// when the allowed set spans asymmetric core tiers (such as ARM big.LITTLE).
 ///
@@ -1263,12 +1321,54 @@ fn select_high_capacity_cpus(allowed_with_capacity: &[(usize, u32)]) -> Option<V
     }
 }
 
+/// Derive the worker pin-candidate CPU list from the process-initial `allowed`
+/// set and optional sysfs `(cpu_id, cpu_capacity)` pairs.
+///
+/// Returns `(candidates, is_asymmetric)`:
+/// - On asymmetric topologies (`select_high_capacity_cpus` returns `Some`),
+///   candidates are restricted to the high-capacity performance cores so worker
+///   slots never land on efficiency cores.
+/// - On homogeneous hosts or single-tier cpusets, `allowed` is preserved verbatim.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pin_candidates_for_topology(
+    allowed: &[usize],
+    allowed_with_capacity: Option<&[(usize, u32)]>,
+) -> (Vec<usize>, bool) {
+    if let Some(high_cap) = allowed_with_capacity.and_then(select_high_capacity_cpus) {
+        return (high_cap, true);
+    }
+    (allowed.to_vec(), false)
+}
+
+/// Pick the single CPU for `slot` from `candidates`. Returns `None` when fewer
+/// than 8 candidate CPUs are available or `slot >= candidates.len()`, avoiding
+/// wrapping onto CPU 0 or rank execution threads on small hosts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_pin_cpu(candidates: &[usize], slot: usize) -> Option<usize> {
+    (candidates.len() >= 8)
+        .then(|| candidates.get(slot).copied())
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn cached_pin_candidates() -> &'static (Vec<usize>, bool) {
+    static CANDIDATES: std::sync::OnceLock<(Vec<usize>, bool)> = std::sync::OnceLock::new();
+    CANDIDATES.get_or_init(|| {
+        let allowed = allowed_cpus();
+        let capacities = read_cpu_capacities(allowed);
+        pin_candidates_for_topology(allowed, capacities.as_deref())
+    })
+}
+
 /// Restrict the calling thread to high-capacity CPUs within its current
 /// affinity mask on asymmetric Linux systems. No-op on homogeneous CPUs,
 /// restricted cpusets that already cover one tier, or non-Linux targets.
 pub fn prefer_high_capacity_cpus() {
     #[cfg(target_os = "linux")]
     {
+        // Capture the process-initial full affinity mask before narrowing this
+        // thread so `unpin_current_thread()` never restores a narrowed subset.
+        let _ = allowed_cpus();
         let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
@@ -1276,20 +1376,10 @@ pub fn prefer_high_capacity_cpus() {
         {
             return;
         }
-        let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
-        let mut allowed_with_capacity = Vec::new();
-        for cpu in 0..max_cpus {
-            if unsafe { libc::CPU_ISSET(cpu, &allowed) } {
-                let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    return;
-                };
-                let Ok(cap) = text.trim().parse::<u32>() else {
-                    return;
-                };
-                allowed_with_capacity.push((cpu, cap));
-            }
-        }
+        let cpus = decode_cpu_set(&allowed);
+        let Some(allowed_with_capacity) = read_cpu_capacities(&cpus) else {
+            return;
+        };
         let Some(selected) = select_high_capacity_cpus(&allowed_with_capacity) else {
             return;
         };
@@ -1300,6 +1390,55 @@ pub fn prefer_high_capacity_cpus() {
         let _ =
             unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &next) };
     }
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_affinity(cpus: &[usize], context: &str) {
+    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let mut count = 0usize;
+    for &cpu in cpus {
+        if cpu < max_cpus {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) } != 0 {
+        eprintln!(
+            "warning: sched_setaffinity({context}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Pin the calling thread to `slot` within the host's high-capacity worker CPU
+/// candidate list (or full process-initial allowed list on homogeneous hosts).
+///
+/// On small hosts (`< 8` candidate CPUs) or out-of-range slots, skips single-CPU
+/// pinning rather than wrapping onto CPU 0 / rank headroom, while still keeping
+/// threads on high-capacity cores on asymmetric Linux topologies.
+pub fn pin_current_thread(slot: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let (candidates, asymmetric) = cached_pin_candidates();
+        if let Some(cpu) = select_pin_cpu(candidates, slot) {
+            set_thread_affinity(&[cpu], &format!("cpu={cpu}"));
+        } else if *asymmetric {
+            set_thread_affinity(candidates, "high-capacity");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = slot;
+}
+
+/// Restore the calling thread's affinity mask to the full process-initial
+/// allowed CPU set (all tiers permitted by the process's initial cpuset).
+pub fn unpin_current_thread() {
+    #[cfg(target_os = "linux")]
+    set_thread_affinity(allowed_cpus(), "unpin");
 }
 
 #[cfg(test)]
@@ -1366,6 +1505,149 @@ mod tests {
             select_high_capacity_cpus(&three_tier),
             Some(vec![4, 5, 6, 7])
         );
+    }
+
+    #[test]
+    fn pin_candidates_on_gb10_asymmetric_topology_select_high_capacity_p_cores() {
+        // Synthetic DGX Spark (GB10 / SM121): E-cores 0..5 (718) and 10..15 (731),
+        // P-cores 5..10 (997) and 15..19 (1017), 19 (1024).
+        let allowed: Vec<usize> = (0..20).collect();
+        let mut gb10 = Vec::new();
+        for cpu in 0..5 {
+            gb10.push((cpu, 718));
+        }
+        for cpu in 5..10 {
+            gb10.push((cpu, 997));
+        }
+        for cpu in 10..15 {
+            gb10.push((cpu, 731));
+        }
+        for cpu in 15..19 {
+            gb10.push((cpu, 1017));
+        }
+        gb10.push((19, 1024));
+
+        let (candidates, asymmetric) = pin_candidates_for_topology(&allowed, Some(&gb10));
+        assert!(asymmetric);
+        assert_eq!(candidates, vec![5, 6, 7, 8, 9, 15, 16, 17, 18, 19]);
+
+        // On 1-GPU DGX Spark, Engram worker slots start at `1 + devices.len() == 2`.
+        // Slots 2, 3, 4 must select Cortex-X925 P-cores (7, 8, 9), never E-cores (2, 3, 4).
+        assert_eq!(select_pin_cpu(&candidates, 2), Some(7));
+        assert_eq!(select_pin_cpu(&candidates, 3), Some(8));
+        assert_eq!(select_pin_cpu(&candidates, 4), Some(9));
+        assert_eq!(select_pin_cpu(&candidates, 5), Some(15));
+        // Out-of-range slots never wrap onto CPU 0 or rank execution headroom.
+        assert_eq!(select_pin_cpu(&candidates, 10), None);
+    }
+
+    #[test]
+    fn pin_candidates_on_homogeneous_sparse_and_small_hosts_preserve_non_collision() {
+        // Homogeneous workstation without sysfs cpu_capacity (x86_64 SM120):
+        // preserves the allowed list verbatim.
+        let homogeneous: Vec<usize> = (0..16).collect();
+        let (candidates, asymmetric) = pin_candidates_for_topology(&homogeneous, None);
+        assert!(!asymmetric);
+        assert_eq!(candidates, homogeneous);
+        assert_eq!(select_pin_cpu(&candidates, 2), Some(2));
+        assert_eq!(select_pin_cpu(&candidates, 15), Some(15));
+        assert_eq!(select_pin_cpu(&candidates, 16), None);
+
+        // Sparse taskset / cgroup mask with uniform capacities:
+        let sparse = vec![8, 10, 12, 14, 16, 18, 20, 22];
+        let uniform_caps: Vec<_> = sparse.iter().map(|&cpu| (cpu, 1024)).collect();
+        let (sparse_candidates, sparse_asym) =
+            pin_candidates_for_topology(&sparse, Some(&uniform_caps));
+        assert!(!sparse_asym);
+        assert_eq!(sparse_candidates, sparse);
+        assert_eq!(select_pin_cpu(&sparse_candidates, 2), Some(12));
+        assert_eq!(select_pin_cpu(&sparse_candidates, 8), None);
+
+        // Small hosts (< 8 candidates) skip single-CPU pinning rather than wrapping:
+        let small_hom: Vec<usize> = (0..6).collect();
+        assert_eq!(select_pin_cpu(&small_hom, 0), None);
+        let small_asym = vec![
+            (0, 700),
+            (1, 700),
+            (2, 700),
+            (3, 700),
+            (4, 1024),
+            (5, 1024),
+            (6, 1024),
+            (7, 1024),
+        ];
+        let (small_p, is_asym) =
+            pin_candidates_for_topology(&(0..8).collect::<Vec<_>>(), Some(&small_asym));
+        assert!(is_asym);
+        assert_eq!(small_p, vec![4, 5, 6, 7]);
+        assert_eq!(select_pin_cpu(&small_p, 2), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decode_cpu_set_preserves_sparse_ids_at_or_above_online_cpus() {
+        let onln = online_cpus();
+        let max_id = (std::mem::size_of::<libc::cpu_set_t>() * 8)
+            .min(libc::CPU_SETSIZE as usize)
+            - 1;
+        let expected: Vec<usize> = [
+            0,
+            onln.min(max_id),
+            onln.saturating_add(2).min(max_id),
+            max_id,
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut set);
+            for &cpu in &expected {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        assert_eq!(decode_cpu_set(&set), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpin_current_thread_restores_full_process_mask_in_scoped_child() {
+        let allowed = allowed_cpus();
+        let (candidates, _) = cached_pin_candidates();
+        if candidates.len() < 8 {
+            return;
+        }
+        let current_cpus = || {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
+            };
+            assert_eq!(rc, 0);
+            decode_cpu_set(&set)
+        };
+        std::thread::scope(|outer| {
+            outer.spawn(|| {
+                prefer_high_capacity_cpus();
+                pin_current_thread(0);
+                let pinned = current_cpus();
+                assert_eq!(pinned, vec![candidates[0]]);
+                std::thread::scope(|inner| {
+                    let inherited = inner.spawn(|| current_cpus()).join().unwrap();
+                    assert_eq!(inherited, vec![candidates[0]]);
+                    let unpinned = inner
+                        .spawn(|| {
+                            unpin_current_thread();
+                            current_cpus()
+                        })
+                        .join()
+                        .unwrap();
+                    assert_eq!(unpinned.as_slice(), allowed);
+                });
+                unpin_current_thread();
+            });
+        });
     }
 
     #[test]

@@ -2150,12 +2150,14 @@ mod tests {
                     Shared::layout_fixture(
                         Index {
                             tables: vec![Table {
+                                layer: 1,
                                 planes: crate::engram::Planes::two(
                                     Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
                                     Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                 ),
                                 partition: partitioned.then_some(rank),
                                 heads: 24,
+                                per_rank: false,
                                 weights: "weights".into(),
                                 scales: Some("scales".into()),
                                 hashes: "hashes".into(),
@@ -2282,12 +2284,14 @@ mod tests {
                         Shared::layout_fixture(
                             Index {
                                 tables: vec![Table {
+                                    layer: 1,
                                     planes: crate::engram::Planes::two(
                                         Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
                                         Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                     ),
                                     partition: partitioned.then_some(rank),
                                     heads: 24,
+                                    per_rank: false,
                                     weights: "weights".into(),
                                     scales: Some("scales".into()),
                                     hashes: "hashes".into(),

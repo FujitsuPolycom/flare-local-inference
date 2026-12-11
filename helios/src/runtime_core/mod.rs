@@ -1223,7 +1223,37 @@ impl NativeResources {
 
     /// Map and pre-fault fixed `MappedHost` VMAs (without CUDA context locks) while concurrently
     /// streaming `Device` payload bytes into GPU memory. Returns the `512 MiB` registration chunks
-    /// queued for `cuMemHostRegister_v2` during host payload loading.
+    /// Reserve fixed `Memory::MappedHost` virtual address spans ahead of background
+    /// `mmap(NULL, ...)` callers (such as the overlapped Engram table loader) without
+    /// pre-faulting physical pages yet. On `host_vmm` ranks, performs the VMM mapped-host
+    /// reservation directly.
+    unsafe fn reserve_mapped_host_for_overlap(
+        &mut self,
+        core: &Core,
+    ) -> Result<ReservedMappedHostVmas> {
+        if self.host_vmm {
+            let silent = StartupProgress::silent().phase("Allocate model memory", None);
+            unsafe { self.allocate_mapped_host_vmm(core, &silent)? };
+            return Ok(ReservedMappedHostVmas::default());
+        }
+        #[cfg(unix)]
+        {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            unsafe {
+                reserve_mapped_host_vmas(&self.peer_readers, &self.allocations, core, &cancel)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            unreachable!("non-unix platforms always set host_vmm = true")
+        }
+    }
+
+    /// Overlap device payload loading with pre-faulting of already-reserved fixed
+    /// `Memory::MappedHost` VMAs. Fixed virtual address spans must be reserved first via
+    /// [`Self::reserve_mapped_host_for_overlap`] so concurrent `mmap(NULL, ...)` allocations
+    /// cannot collide with recorded host addresses. Registration chunks are returned for
+    /// `cuMemHostRegister_v2` during host payload loading.
     unsafe fn load_device_overlapping_mapped_host(
         &mut self,
         path: &Path,
@@ -1231,11 +1261,11 @@ impl NativeResources {
         phase: &Phase,
         ranks: usize,
         device_plan: &payload::DeviceLoadPlan,
+        reserved: ReservedMappedHostVmas,
     ) -> Result<PendingHostRegistration> {
         if self.host_vmm {
-            let silent = StartupProgress::silent().phase("Allocate model memory", None);
+            let _ = reserved;
             unsafe {
-                self.allocate_mapped_host_vmm(core, &silent)?;
                 let peer_tables = self.load_device_plan(path, core, phase, device_plan)?;
                 self.peer_table_allocations.extend(peer_tables);
             }
@@ -1246,15 +1276,14 @@ impl NativeResources {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (device_result, host_result) = std::thread::scope(|scope| {
                 let integrated = self.integrated;
-                let peer_readers = &self.peer_readers;
                 let existing = &self.allocations;
                 let cancel_ref = &cancel;
                 let host_worker = std::thread::Builder::new()
                     .name(format!("flare-host-alloc-{}", self.rank))
                     .spawn_scoped(scope, move || unsafe {
-                        prepare_mapped_host_vmas(
+                        finalize_mapped_host_vmas(
+                            reserved,
                             integrated,
-                            peer_readers,
                             existing,
                             core,
                             ranks,
@@ -1291,6 +1320,7 @@ impl NativeResources {
         }
         #[cfg(not(unix))]
         {
+            let _ = reserved;
             unreachable!("non-unix platforms always set host_vmm = true")
         }
     }
@@ -6751,6 +6781,7 @@ struct MappedHostAllocation {
 }
 
 #[cfg(unix)]
+#[derive(Default)]
 struct MappedHostGuard {
     outcome: MappedHostAllocation,
 }
@@ -6772,12 +6803,256 @@ impl MappedHostGuard {
 impl Drop for MappedHostGuard {
     fn drop(&mut self) {
         for (addr, bytes) in self.outcome.mappings.drain(..).rev() {
-            // SAFETY: Every entry was mapped in `prepare_mapped_host_vmas_with_spawner` and has
+            // SAFETY: Every entry was mapped in `reserve_mapped_host_vmas` and has
             // not been transferred to `NativeResources::host_mmap_spans`.
             unsafe {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+}
+
+/// Fixed `Memory::MappedHost` VMAs claimed via `MAP_FIXED_NOREPLACE`, awaiting pre-faulting,
+/// optional `mlock`, zeroing of unstored allocations, and registration chunk construction.
+/// Dropping without finalizing unmaps every reserved VMA cleanly.
+#[derive(Default)]
+pub(super) struct ReservedMappedHostVmas {
+    #[cfg(unix)]
+    guard: MappedHostGuard,
+    #[cfg(unix)]
+    mapped_spans: Vec<(u64, usize, u32)>,
+}
+
+/// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`
+/// and apply non-blocking THP advice without pre-faulting physical pages.
+#[cfg(unix)]
+unsafe fn reserve_mapped_host_vmas(
+    peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
+    existing_allocations: &HashMap<String, Storage>,
+    core: &Core,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ReservedMappedHostVmas> {
+    use std::sync::atomic::Ordering;
+
+    unsafe {
+        // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
+        // transparent huge pages can span layer boundaries without losing alignment edges.
+        let mut spans: Vec<(u64, usize, u32)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| {
+                let addr = a.address?;
+                let flags = if peer_readers.contains_key(&addr) {
+                    3
+                } else {
+                    2
+                };
+                Some((addr, a.nbytes, flags))
+            })
+            .collect();
+        if spans.is_empty() {
+            return Ok(ReservedMappedHostVmas::default());
+        }
+        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
+        let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
+        for (addr, nbytes, flags) in spans {
+            if let Some(last) = merged.last_mut()
+                && last.2 == flags
+                && last.0.checked_add(last.1 as u64) == Some(addr)
+            {
+                last.1 = last
+                    .1
+                    .checked_add(nbytes)
+                    .ok_or_else(|| invalid("coalesced mapped host size overflow"))?;
+            } else {
+                merged.push((addr, nbytes, flags));
+            }
+        }
+        let mut guard = MappedHostGuard::new();
+        let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
+        for (span_addr, span_bytes, flags) in merged {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(ReservedMappedHostVmas::default());
+            }
+            let mapped = libc::mmap(
+                span_addr as Handle,
+                span_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            );
+            if mapped != span_addr as Handle {
+                let error = std::io::Error::last_os_error();
+                return Err(invalid(format!(
+                    "host address collision at {span_addr:#x}: {error}"
+                )));
+            }
+            guard.outcome.mappings.push((span_addr, span_bytes));
+            #[cfg(target_os = "linux")]
+            {
+                // Advise transparent huge pages only when Linux THP defrag is non-blocking
+                // (`defer` or `never`), matching `eos::map_host` to avoid synchronous direct
+                // compaction stalls on fragmented host memory.
+                crate::os::advise_hugepage_if_nonblocking(mapped as usize, span_bytes, false);
+            }
+            mapped_spans.push((span_addr, span_bytes, flags));
+        }
+        Ok(ReservedMappedHostVmas {
+            guard,
+            mapped_spans,
+        })
+    }
+}
+
+/// Pre-fault, optionally `mlock`, zero unstored allocations, and slice `512 MiB` registration
+/// chunks on VMAs previously reserved by [`reserve_mapped_host_vmas`].
+#[cfg(unix)]
+unsafe fn finalize_mapped_host_vmas(
+    reserved: ReservedMappedHostVmas,
+    integrated: bool,
+    existing_allocations: &HashMap<String, Storage>,
+    core: &Core,
+    ranks: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(MappedHostAllocation, PendingHostRegistration)> {
+    unsafe {
+        finalize_mapped_host_vmas_with_spawner(
+            reserved,
+            integrated,
+            existing_allocations,
+            core,
+            ranks,
+            cancel,
+            #[cfg(target_os = "linux")]
+            crate::os::thp_prefault_is_nonblocking(),
+            |scope, worker_idx, work| {
+                std::thread::Builder::new()
+                    .name(format!("flare-prefault-{worker_idx}"))
+                    .spawn_scoped(scope, work)
+                    .map(|_| ())
+            },
+        )
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finalize_mapped_host_vmas_with_spawner<F>(
+    mut reserved: ReservedMappedHostVmas,
+    integrated: bool,
+    existing_allocations: &HashMap<String, Storage>,
+    core: &Core,
+    ranks: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")] prefault_enabled: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    spawn_worker: F,
+) -> Result<(MappedHostAllocation, PendingHostRegistration)>
+where
+    F: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'scope>,
+    ) -> std::io::Result<()>,
+{
+    use std::sync::atomic::Ordering;
+
+    let mut pending = PendingHostRegistration::default();
+    if reserved.mapped_spans.is_empty() {
+        return Ok((MappedHostAllocation::default(), pending));
+    }
+    let guard = &mut reserved.guard;
+    let mapped_spans = &reserved.mapped_spans;
+    // SAFETY: Any partial mappings are owned by `reserved.guard` and unmapped on error,
+    // cancellation, or unwind until `reserved.guard.into_inner()` transfers them to the caller.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        if prefault_enabled {
+            // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
+            // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
+            // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
+            // zero-page faulting without holding any CUDA locks. Only run when Linux THP
+            // faulting is non-blocking so fragmented `defrag=madvise`/`always` hosts never
+            // stall in synchronous direct reclaim or compaction.
+            let slices = prefault_slices(
+                core.allocations
+                    .iter()
+                    .filter(|a| {
+                        a.sizing.is_none()
+                            && matches!(a.memory, Memory::MappedHost)
+                            && a.nbytes > 0
+                            && !existing_allocations
+                                .get(&a.name)
+                                .is_some_and(|s| s.nbytes > 0)
+                    })
+                    .filter_map(|a| a.address.map(|addr| (addr as usize, a.nbytes))),
+            );
+            let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+            let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
+            prefault_mapped_slices(&slices, workers, cancel, spawn_worker)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((
+                    MappedHostAllocation::default(),
+                    PendingHostRegistration::default(),
+                ));
+            }
+        }
+        for &(span_addr, span_bytes, flags) in mapped_spans {
+            // Registration does not pin host memory for an integrated GPU, and a
+            // swapped-out page turns each GPU access during replay into a fault.
+            if integrated && libc::mlock(span_addr as Handle, span_bytes) != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(invalid(format!(
+                    "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
+                )));
+            }
+            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+                pending.chunks.push((chunk_addr, chunk_bytes, flags));
+            }
+        }
+        for allocation in &core.allocations {
+            if allocation.sizing.is_some()
+                || !matches!(allocation.memory, Memory::MappedHost)
+                || existing_allocations
+                    .get(&allocation.name)
+                    .is_some_and(|s| s.nbytes > 0)
+            {
+                continue;
+            }
+            let Some(address) = allocation.address else {
+                continue;
+            };
+            if allocation.nbytes > 0
+                && allocation
+                    .stored_bytes()
+                    .saturating_add(core.strided_destination_bytes(&allocation.name))
+                    < allocation.nbytes
+            {
+                std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes);
+            }
+            guard.outcome.storages.push((
+                allocation.name.clone(),
+                Storage {
+                    base: 0,
+                    address,
+                    nbytes: allocation.nbytes,
+                    memory: allocation.memory,
+                    fixed: true,
+                    mappings: Vec::new(),
+                },
+            ));
+        }
+        let outcome = reserved.guard.into_inner();
+        Ok((outcome, pending))
     }
 }
 
@@ -6832,164 +7107,20 @@ where
         Box<dyn FnOnce() + Send + 'scope>,
     ) -> std::io::Result<()>,
 {
-    use std::sync::atomic::Ordering;
-
-    let mut pending = PendingHostRegistration::default();
-    // SAFETY: Any partial mappings are owned by `MappedHostGuard` and unmapped on error,
-    // cancellation, or unwind until `guard.into_inner()` transfers them to the caller.
     unsafe {
-        // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
-        // transparent huge pages can span layer boundaries without losing alignment edges.
-        let mut spans: Vec<(u64, usize, u32)> = core
-            .allocations
-            .iter()
-            .filter(|a| {
-                a.sizing.is_none()
-                    && matches!(a.memory, Memory::MappedHost)
-                    && a.nbytes > 0
-                    && !existing_allocations
-                        .get(&a.name)
-                        .is_some_and(|s| s.nbytes > 0)
-            })
-            .filter_map(|a| {
-                let addr = a.address?;
-                let flags = if peer_readers.contains_key(&addr) {
-                    3
-                } else {
-                    2
-                };
-                Some((addr, a.nbytes, flags))
-            })
-            .collect();
-        if spans.is_empty() {
-            return Ok((MappedHostAllocation::default(), pending));
-        }
-        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
-        let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
-        for (addr, nbytes, flags) in spans {
-            if let Some(last) = merged.last_mut()
-                && last.2 == flags
-                && last.0.checked_add(last.1 as u64) == Some(addr)
-            {
-                last.1 = last
-                    .1
-                    .checked_add(nbytes)
-                    .ok_or_else(|| invalid("coalesced mapped host size overflow"))?;
-            } else {
-                merged.push((addr, nbytes, flags));
-            }
-        }
-        let mut guard = MappedHostGuard::new();
-        let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
-        for (span_addr, span_bytes, flags) in merged {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok((
-                    MappedHostAllocation::default(),
-                    PendingHostRegistration::default(),
-                ));
-            }
-            let mapped = libc::mmap(
-                span_addr as Handle,
-                span_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            );
-            if mapped != span_addr as Handle {
-                let error = std::io::Error::last_os_error();
-                return Err(invalid(format!(
-                    "host address collision at {span_addr:#x}: {error}"
-                )));
-            }
-            guard.outcome.mappings.push((span_addr, span_bytes));
+        let reserved =
+            reserve_mapped_host_vmas(peer_readers, existing_allocations, core, cancel)?;
+        finalize_mapped_host_vmas_with_spawner(
+            reserved,
+            integrated,
+            existing_allocations,
+            core,
+            ranks,
+            cancel,
             #[cfg(target_os = "linux")]
-            {
-                // Advise transparent huge pages only when Linux THP defrag is non-blocking
-                // (`defer` or `never`), matching `eos::map_host` to avoid synchronous direct
-                // compaction stalls on fragmented host memory.
-                crate::os::advise_hugepage_if_nonblocking(mapped as usize, span_bytes, false);
-            }
-            mapped_spans.push((span_addr, span_bytes, flags));
-        }
-        #[cfg(target_os = "linux")]
-        if prefault_enabled {
-            // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
-            // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
-            // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
-            // zero-page faulting without holding any CUDA locks. Only run when Linux THP
-            // faulting is non-blocking so fragmented `defrag=madvise`/`always` hosts never
-            // stall in synchronous direct reclaim or compaction.
-            let slices = prefault_slices(
-                core.allocations
-                    .iter()
-                    .filter(|a| {
-                        a.sizing.is_none()
-                            && matches!(a.memory, Memory::MappedHost)
-                            && a.nbytes > 0
-                            && !existing_allocations
-                                .get(&a.name)
-                                .is_some_and(|s| s.nbytes > 0)
-                    })
-                    .filter_map(|a| a.address.map(|addr| (addr as usize, a.nbytes))),
-            );
-            let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-            let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
-            prefault_mapped_slices(&slices, workers, cancel, spawn_worker)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Ok((
-                    MappedHostAllocation::default(),
-                    PendingHostRegistration::default(),
-                ));
-            }
-        }
-        for &(span_addr, span_bytes, flags) in &mapped_spans {
-            // Registration does not pin host memory for an integrated GPU, and a
-            // swapped-out page turns each GPU access during replay into a fault.
-            if integrated && libc::mlock(span_addr as Handle, span_bytes) != 0 {
-                let error = std::io::Error::last_os_error();
-                return Err(invalid(format!(
-                    "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
-                )));
-            }
-            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
-                pending.chunks.push((chunk_addr, chunk_bytes, flags));
-            }
-        }
-        for allocation in &core.allocations {
-            if allocation.sizing.is_some()
-                || !matches!(allocation.memory, Memory::MappedHost)
-                || existing_allocations
-                    .get(&allocation.name)
-                    .is_some_and(|s| s.nbytes > 0)
-            {
-                continue;
-            }
-            let Some(address) = allocation.address else {
-                continue;
-            };
-            if allocation.nbytes > 0
-                && allocation
-                    .stored_bytes()
-                    .saturating_add(core.strided_destination_bytes(&allocation.name))
-                    < allocation.nbytes
-            {
-                std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes);
-            }
-            guard.outcome.storages.push((
-                allocation.name.clone(),
-                Storage {
-                    base: 0,
-                    address,
-                    nbytes: allocation.nbytes,
-                    memory: allocation.memory,
-                    fixed: true,
-                    mappings: Vec::new(),
-                },
-            ));
-        }
-        let outcome = guard.into_inner();
-        Ok((outcome, pending))
+            prefault_enabled,
+            spawn_worker,
+        )
     }
 }
 
@@ -7375,5 +7506,119 @@ mod persisting_l2_limit_tests {
             requested,
             [(1, 1_048_576), (PERSISTING_L2_CACHE_LIMIT as i32, 20_971_520)]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserve_mapped_host_vmas_claims_fixed_va_before_finalize() {
+        use super::{
+            Core, Handle, HashMap, Memory, PREFAULT_STRIDE, finalize_mapped_host_vmas,
+            format::{Allocation, Context, Graph},
+            reserve_mapped_host_vmas,
+        };
+
+        let span_bytes = 2 * PREFAULT_STRIDE; // 4 MiB
+        let probe = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span_bytes + PREFAULT_STRIDE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(probe, libc::MAP_FAILED);
+        let aligned_addr = ((probe as usize) + PREFAULT_STRIDE - 1) & !(PREFAULT_STRIDE - 1);
+        unsafe {
+            libc::munmap(probe, span_bytes + PREFAULT_STRIDE);
+        }
+
+        let core = Core {
+            resources: HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![Allocation {
+                name: "host_fixed".into(),
+                nbytes: span_bytes,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(aligned_addr as u64),
+                memory: Memory::MappedHost,
+                sizing: None,
+            }],
+            strided_initializers: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![Graph {
+                name: "dummy".into(),
+                flags: 0,
+                resource: "dummy".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let peer_readers = HashMap::new();
+        let existing = HashMap::new();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        let reserved =
+            unsafe { reserve_mapped_host_vmas(&peer_readers, &existing, &core, &cancel).unwrap() };
+        // Fixed VA must already be claimed in the process page tables so a competing fixed map fails
+        // and any unhinted `mmap(NULL, ...)` (such as background Engram table loads) lands outside.
+        let collide = unsafe {
+            libc::mmap(
+                aligned_addr as Handle,
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(collide, libc::MAP_FAILED);
+        let bg = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(bg, libc::MAP_FAILED);
+        let bg_addr = bg as usize;
+        assert!(
+            bg_addr + span_bytes <= aligned_addr || bg_addr >= aligned_addr + span_bytes,
+            "unhinted mmap overlapped reserved fixed MappedHost VMA"
+        );
+        unsafe {
+            libc::munmap(bg, span_bytes);
+        }
+
+        // Dropping `ReservedMappedHostVmas` without finalizing unmaps the span cleanly.
+        drop(reserved);
+        let retry =
+            unsafe { reserve_mapped_host_vmas(&peer_readers, &existing, &core, &cancel).unwrap() };
+        let (outcome, pending) =
+            unsafe { finalize_mapped_host_vmas(retry, false, &existing, &core, 1, &cancel).unwrap() };
+        assert_eq!(outcome.storages.len(), 1);
+        assert!(!pending.chunks.is_empty());
+        for (addr, bytes) in outcome.mappings {
+            unsafe {
+                libc::munmap(addr as Handle, bytes);
+            }
+        }
     }
 }
