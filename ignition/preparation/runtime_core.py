@@ -97,6 +97,75 @@ def _cuda_driver() -> _Cuda:
 
 
 
+def _graph_operation_kind_name(raw_kind) -> str | None:
+    """Resolve a GraphContract `kind` int or enum string to its lowercase GraphSignature kind."""
+    from . import runtime_core_pb2 as pb
+
+    if isinstance(raw_kind, str):
+        return raw_kind.lower()
+    if type(raw_kind) is int:
+        try:
+            return pb.GraphOperation.Name(raw_kind).lower()
+        except ValueError:
+            return None
+    return None
+
+
+def _populate_default_text_outputs(server, execution):
+    """Populate default frame-telemetry OutputBindings on text cores whose graphs declare none.
+
+    Returns a shallow copy without mutating ``server`` so recipes that predate explicit
+    ``GraphContract.outputs`` automatically emit typed ``TEXT_TOKENS``, ``LOGPROBS``, and
+    ``PROMPT_LOGPROBS`` bindings on wire.
+    """
+    from .contract import _TEXT_FORWARD_KINDS, text_outputs
+
+    if not isinstance(server, Mapping) or not isinstance(execution, Mapping):
+        return server
+    model_contract = server.get("model_contract")
+    if not isinstance(model_contract, Mapping):
+        return server
+    vocabulary = model_contract.get("vocabulary")
+    if type(vocabulary) is not int or vocabulary <= 0:
+        return server
+    graphs = model_contract.get("graphs")
+    if not isinstance(graphs, list) or not graphs:
+        return server
+    if any(
+        isinstance(graph, Mapping)
+        and _graph_operation_kind_name(graph.get("kind")) in _TEXT_FORWARD_KINDS
+        and graph.get("outputs")
+        for graph in graphs
+    ):
+        return server
+    buffers = execution.get("buffers")
+    if not isinstance(buffers, list):
+        return server
+    buffer_names = {buf.get("name") for buf in buffers if isinstance(buf, Mapping)}
+    has_logprobs = "completion_logprobs" in buffer_names
+    has_prompt_logprobs = "prompt_logprobs" in buffer_names
+    updated_graphs = []
+    changed = False
+    for graph in graphs:
+        if not isinstance(graph, Mapping):
+            updated_graphs.append(graph)
+            continue
+        kind_name = _graph_operation_kind_name(graph.get("kind"))
+        default_outputs = (
+            text_outputs(kind_name, logprobs=has_logprobs, prompt_logprobs=has_prompt_logprobs)
+            if kind_name is not None
+            else []
+        )
+        if default_outputs:
+            updated_graphs.append({**graph, "outputs": default_outputs})
+            changed = True
+        else:
+            updated_graphs.append(graph)
+    if not changed:
+        return server
+    return {**server, "model_contract": {**model_contract, "graphs": updated_graphs}}
+
+
 class RuntimeCore:
     """Metadata adapter retaining captured graph and allocation owners during native export."""
 
@@ -125,6 +194,7 @@ class RuntimeCore:
         # Absent cache configuration stays absent: the native exporter owns
         # default destination and cache selection.
         cache = _OPTIONS.get()
+        server = _populate_default_text_outputs(server, execution)
         request = dict(path=str(path), context=context, graphs=_graphs(graphs, recorder=self.recorder),
             allocations=[asdict(a) for a in self.allocations], kernels=[asdict(k) for k in self.kernels],
             modules={name: str(path) for name,path in self.modules.items()},
@@ -446,6 +516,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         kernel_cache = None if cache is None else cache.kernel_cache
         extra_modules[source.stem] = str(compile_cubin(source, (8, 9), kernel_cache, "queued_upload"))
     server = None if bundle_only else {**prepared.server_config, **options}
+    if server is not None and "sampling_defaults" in server and server["sampling_defaults"] is None:
+        server = {key: value for key, value in server.items() if key != "sampling_defaults"}
     model_contract = prepared.server_config.get("model_contract")
     has_codec_layout = (
         isinstance(model_contract, dict)
@@ -468,6 +540,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             cache_copy["codec_layout"] = layout_copy
             contract_copy["cache"] = cache_copy
             server = {**server, "model_contract": contract_copy}
+    execution_manifest = prepared.export_manifest()
+    server = _populate_default_text_outputs(server, execution_manifest)
     request = dict(path=str(path), context=context, rank=storage.rank, granularity=storage.granularity,
         world_size=storage.world, local_ranks=storage.local_ranks,
         publisher=_publisher_metadata(publisher),
@@ -479,7 +553,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         events=prepared.export_events, numeric=numeric, inactive=inactive,
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
-        execution=prepared.export_manifest(), server=server,
+        execution=execution_manifest, server=server,
         external_extents=[
             {
                 "channel": ch.name,

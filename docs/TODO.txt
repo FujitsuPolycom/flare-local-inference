@@ -269,9 +269,6 @@
     tensor-parallel export with replicated attention weights and native flare
     run serving pass on that hardware and transport.
 
-[ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
-    in ignition/components/state.py row kernels.
-
 [ ] Measure the unresolved kernel-argument diagnostic on a four-GPU DeepSeek
     V4.1 export (issue #266) and an eight-GPU W4A8 MoE export, recording
     per-rank aligned occurrence and distinct-address counts. Close when both

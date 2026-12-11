@@ -1356,6 +1356,10 @@ def _declared_context_limit(group: RecipeParameters, context: ParameterContext) 
     return root.adjust_context(context.recipe.base_context(context.checkpoint), ctx)
 
 
+def _has_paged_prefill(_group: Any, context: ParameterContext) -> bool:
+    return context.recipe is None or context.recipe.page_tokens > 0
+
+
 @dataclass(frozen=True)
 class RecipeParameters(ParameterGroup):
     """Base parameter schema for every Ignition model recipe.
@@ -1387,6 +1391,7 @@ class RecipeParameters(ParameterGroup):
         min_value=64,
         max_fn=_declared_context_limit,
         multiple_of=64,
+        enabled_fn=_has_paged_prefill,
         manifest_key="prefill_chunk",
         scope=ParameterScope.DEPLOYMENT,
         repro_always=True,
@@ -1535,20 +1540,26 @@ class RecipeParameters(ParameterGroup):
             subgroup.validate(ctx)
         if ctx.recipe is not None:
             limit = _declared_context_limit(self, ctx)
-            if type(limit) is not int or not 64 <= limit < 2**31 or limit % 64:
-                raise UsageError(
-                    f"{ctx.alias} declared context ({limit!r}) must be a 64-aligned positive int32"
-                )
-            if limit % ctx.recipe.page_tokens:
-                raise UsageError(
-                    f"{ctx.alias} context ({limit:,}) must be a multiple of"
-                    f" the recipe page size ({ctx.recipe.page_tokens})"
-                )
-            if self.prefill_chunk % 64 or not 64 <= self.prefill_chunk <= limit:
-                raise UsageError(
-                    f"--prefill-chunk-size for {ctx.alias} must be a multiple of 64"
-                    f" from 64 through {limit:,}"
-                )
+            if ctx.recipe.page_tokens == 0:
+                if type(limit) is not int or not 1 <= limit < 2**31:
+                    raise UsageError(
+                        f"{ctx.alias} declared context ({limit!r}) must be a positive int32"
+                    )
+            else:
+                if type(limit) is not int or not 64 <= limit < 2**31 or limit % 64:
+                    raise UsageError(
+                        f"{ctx.alias} declared context ({limit!r}) must be a 64-aligned positive int32"
+                    )
+                if limit % ctx.recipe.page_tokens:
+                    raise UsageError(
+                        f"{ctx.alias} context ({limit:,}) must be a multiple of"
+                        f" the recipe page size ({ctx.recipe.page_tokens})"
+                    )
+                if self.prefill_chunk % 64 or not 64 <= self.prefill_chunk <= limit:
+                    raise UsageError(
+                        f"--prefill-chunk-size for {ctx.alias} must be a multiple of 64"
+                        f" from 64 through {limit:,}"
+                    )
         self.validate_fields(ctx)
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
@@ -1570,7 +1581,8 @@ class RecipeParameters(ParameterGroup):
                 args.extend(["--gpus", gpus])
 
         args.extend(["--max-concurrency", str(self.max_concurrency)])
-        args.extend(["--prefill-chunk-size", str(self.prefill_chunk)])
+        if _has_paged_prefill(self, ctx):
+            args.extend(["--prefill-chunk-size", str(self.prefill_chunk)])
 
         if self.speculation is None and ctx.defaults is not None and ctx.defaults.speculation is not None:
             args.append("--no-mtp")

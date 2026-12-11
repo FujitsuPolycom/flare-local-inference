@@ -194,8 +194,8 @@ class RankCosts:
     """Device bytes one tensor-parallel rank spends per unit of capacity."""
 
     state_row_bytes: int
-    page_bytes: int
-    graph_bytes: int
+    page_bytes: int = 0
+    graph_bytes: int = 0
     # Global positions per page when ranks share each page's context; the recipe's page size otherwise.
     page_tokens: int | None = None
     # Additional costs of a plan with image slots, for a recipe whose language-only
@@ -279,7 +279,7 @@ class Recipe:
     ranks: Mapping[int, RankCosts]
     prepare: Callable
     usage: Callable
-    sampling_defaults: SamplingDefaults
+    sampling_defaults: SamplingDefaults | None = None
     parameters: RecipeParameters = field(default_factory=RecipeParameters)
     preparation_capabilities: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
     mapped_host_name: str = ""
@@ -299,6 +299,10 @@ class Recipe:
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
 
     def __post_init__(self):
+        if type(self.page_tokens) is not int or self.page_tokens < 0:
+            raise ValueError("recipe page_tokens must be a nonnegative integer")
+        if self.sampling_defaults is not None and not isinstance(self.sampling_defaults, SamplingDefaults):
+            raise TypeError("recipe sampling_defaults must be a SamplingDefaults instance or None")
         if not isinstance(self.parameters, RecipeParameters):
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
@@ -331,7 +335,7 @@ class Recipe:
             if (checkpoint.ranks is None) != (checkpoint.plain_ranks is None) or (
                     checkpoint.ranks is not None and set(checkpoint.ranks) != set(checkpoint.plain_ranks)):
                 raise ValueError(f"{checkpoint.alias} declares costs with and without speculation for different sizes")
-            if checkpoint.context is not None and checkpoint.context % self.page_tokens:
+            if self.page_tokens > 0 and checkpoint.context is not None and checkpoint.context % self.page_tokens:
                 raise ValueError(f"{checkpoint.alias} context must be a multiple of the recipe page size ({self.page_tokens})")
 
     @property

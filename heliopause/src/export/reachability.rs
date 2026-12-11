@@ -120,6 +120,7 @@ impl Reachability {
     }
 
     pub(crate) fn execution(&mut self, execution: &wire::Execution) -> ExportResult<()> {
+        let mut buffer_names = HashSet::with_capacity(execution.buffers.len());
         for buffer in &execution.buffers {
             self.reference(
                 &buffer
@@ -128,6 +129,17 @@ impl Reachability {
                     .ok_or_else(|| invalid("execution buffer lacks allocation reference"))?
                     .allocation,
             )?;
+            buffer_names.insert(buffer.name.as_str());
+        }
+        for graph in &execution.graphs {
+            for binding in &graph.output_bindings {
+                if !buffer_names.contains(binding.buffer_name.as_str()) {
+                    return Err(invalid(format!(
+                        "graph output_binding references unregistered buffer {:?}",
+                        binding.buffer_name
+                    )));
+                }
+            }
         }
         for worker in &execution.persistent_workers {
             if let Some(stop_flag) = &worker.stop_flag {
@@ -1427,5 +1439,95 @@ mod tests {
             assert!(!dropped_worker.reached.contains(&plane.name));
             assert!(!dropped_serve.reached.contains(&plane.name));
         }
+    }
+
+    #[test]
+    fn graph_output_bindings_retain_backing_allocations_without_pointer_scan_false_positives() {
+        let mut rgb_alloc = allocation("rgb-storage", 0x0800_0000_0000);
+        rgb_alloc.nbytes = 64 * 64 * 3;
+        let mut audio_alloc = allocation("audio-storage", 0x0800_0100_0000);
+        audio_alloc.nbytes = 2 * 1024 * 4;
+        let mut unreferenced = allocation("unrelated", 0x0800_1000_0000);
+        unreferenced.nbytes = 4096;
+        let execution = wire::Execution {
+            buffers: vec![
+                wire::Buffer {
+                    name: "rgb_output".into(),
+                    nbytes: rgb_alloc.nbytes,
+                    dtype: "uint8".into(),
+                    shape: vec![1, 64, 64, 3],
+                    strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+                    reference: Some(wire::Reference {
+                        allocation: "rgb-storage".into(),
+                        offset: 0,
+                    }),
+                },
+                wire::Buffer {
+                    name: "audio_pcm".into(),
+                    nbytes: audio_alloc.nbytes,
+                    dtype: "float32".into(),
+                    shape: vec![1, 2, 1024],
+                    strides: vec![2048, 1024, 1],
+                    reference: Some(wire::Reference {
+                        allocation: "audio-storage".into(),
+                        offset: 0,
+                    }),
+                },
+            ],
+            graphs: vec![
+                wire::ExecutionGraph {
+                    name: "decode_64x64".into(),
+                    kind: "diffusion_decode".into(),
+                    batch_capacity: 1,
+                    token_capacity: 16,
+                    output_bindings: vec![wire::OutputReadback {
+                        buffer_name: "rgb_output".into(),
+                        rank_zero_only: true,
+                    }],
+                    ..Default::default()
+                },
+                wire::ExecutionGraph {
+                    name: "decode_audio".into(),
+                    kind: "decode".into(),
+                    batch_capacity: 1,
+                    token_capacity: 1,
+                    output_bindings: vec![wire::OutputReadback {
+                        buffer_name: "audio_pcm".into(),
+                        rank_zero_only: true,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // Fill RGB pixels with the exact little-endian address of `unrelated` to confirm
+        // numeric classification suppresses false-positive pointer retention.
+        let mut pixel_bytes = vec![0u8; rgb_alloc.nbytes as usize];
+        for chunk in pixel_bytes.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&unreferenced.address.to_le_bytes());
+        }
+        let numeric = [
+            (rgb_alloc.address, rgb_alloc.address + rgb_alloc.nbytes),
+            (audio_alloc.address, audio_alloc.address + audio_alloc.nbytes),
+        ];
+        let mut reach = Reachability::new(
+            &[rgb_alloc.clone(), audio_alloc.clone(), unreferenced.clone()],
+            &numeric,
+            &[],
+            &[],
+        )
+        .unwrap();
+        reach.execution(&execution).unwrap();
+        reach.contents(&rgb_alloc, 0, &pixel_bytes).unwrap();
+        assert!(reach.reached.contains("rgb-storage"));
+        assert!(reach.reached.contains("audio-storage"));
+        assert!(!reach.reached.contains("unrelated"));
+        assert_eq!(reach.unresolved_count(), 0);
+
+        // Unregistered output_bindings buffer fails closed.
+        let mut broken = execution;
+        broken.graphs[1].output_bindings[0].buffer_name = "missing_buffer".into();
+        let mut bad_reach = Reachability::new(&[rgb_alloc, audio_alloc], &numeric, &[], &[]).unwrap();
+        assert!(bad_reach.execution(&broken).is_err());
     }
 }

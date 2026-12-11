@@ -130,8 +130,174 @@ def text_inputs(kind):
     return {v["buffer"]: v for v in values}
 
 
-def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, rows=1, embedding_tables=()):
-    """Bind semantic uploads to the captured catalog; omitted transfers retain device bytes."""
+from .execution import _DIFFUSION_KINDS
+_TEXT_FORWARD_KINDS = frozenset({
+    "prefill",
+    "terminal_prefill",
+    "scored_prefill",
+    "decode",
+    "speculative",
+    "mixed",
+    "resume",
+})
+_FRAME_TELEMETRY_OUTPUT_KINDS = {
+    p.TEXT_TOKENS: "completion_records",
+    p.LOGPROBS: "completion_logprobs",
+    p.PROMPT_LOGPROBS: "prompt_logprobs",
+}
+_RATED_OUTPUT_KINDS = frozenset({p.VIDEO_RGB_U8, p.AUDIO_PCM_F32})
+_VALID_OUTPUT_KINDS = frozenset({
+    p.IMAGE_RGB_U8,
+    p.IMAGE_RGBA_U8,
+    p.IMAGE_PREVIEW_RGB_U8,
+    p.VIDEO_RGB_U8,
+    p.AUDIO_PCM_F32,
+    p.TEXT_TOKENS,
+    p.LOGPROBS,
+    p.PROMPT_LOGPROBS,
+})
+_DIFFUSION_GRAPH_OPS = frozenset({
+    p.DIFFUSION_ENCODE,
+    p.DIFFUSION_DENOISE,
+    p.DIFFUSION_DECODE,
+    "DIFFUSION_ENCODE",
+    "DIFFUSION_DENOISE",
+    "DIFFUSION_DECODE",
+})
+_TEXT_FORWARD_GRAPH_OPS = frozenset({
+    p.PREFILL,
+    p.TERMINAL_PREFILL,
+    p.SCORED_PREFILL,
+    p.DECODE,
+    p.SPECULATIVE,
+    p.MIXED,
+    p.RESUME,
+    "PREFILL",
+    "TERMINAL_PREFILL",
+    "SCORED_PREFILL",
+    "DECODE",
+    "SPECULATIVE",
+    "MIXED",
+    "RESUME",
+})
+
+
+def output_binding(buffer, kind, *, rate_hz=0, default_variant=False):
+    """Declare one semantic graph output port matching Helios OutputBinding."""
+    if not isinstance(buffer, str) or not buffer.strip():
+        raise ValueError("output_binding requires a nonempty buffer name")
+    if isinstance(kind, str):
+        try:
+            kind_value = p.OutputKind.Value(kind)
+        except ValueError as error:
+            raise ValueError(f"unsupported OutputKind {kind!r}") from error
+    elif _is_int(kind):
+        kind_value = int(kind)
+    else:
+        raise ValueError("output_binding kind must be a valid OutputKind")
+    if kind_value not in _VALID_OUTPUT_KINDS:
+        raise ValueError(f"unsupported OutputKind {kind!r}")
+    if not _is_int(rate_hz) or not 0 <= int(rate_hz) < 1 << 32:
+        raise ValueError("output_binding rate_hz must be a uint32")
+    rate_value = int(rate_hz)
+    if type(default_variant) is not bool:
+        raise TypeError("output_binding default_variant must be a bool")
+    if kind_value in _FRAME_TELEMETRY_OUTPUT_KINDS:
+        expected_buffer = _FRAME_TELEMETRY_OUTPUT_KINDS[kind_value]
+        if buffer != expected_buffer:
+            raise ValueError(
+                f"frame-telemetry output {p.OutputKind.Name(kind_value)} requires buffer {expected_buffer!r}"
+            )
+        if rate_value != 0 or default_variant:
+            raise ValueError("frame-telemetry outputs require rate_hz == 0 and default_variant == False")
+    else:
+        if kind_value in _RATED_OUTPUT_KINDS:
+            if rate_value <= 0:
+                raise ValueError(f"{p.OutputKind.Name(kind_value)} requires positive rate_hz")
+        elif rate_value != 0:
+            raise ValueError(f"{p.OutputKind.Name(kind_value)} requires rate_hz == 0")
+    return dict(buffer=buffer, kind=kind_value, rate_hz=rate_value, default_variant=default_variant)
+
+
+def iteration_bounds(*, default_steps, min_steps, max_steps):
+    """Declare inclusive step-count bounds for iterative graph families."""
+    for label, value in (("min_steps", min_steps), ("default_steps", default_steps), ("max_steps", max_steps)):
+        if not _is_int(value) or not 0 < int(value) < 1 << 32:
+            raise ValueError(f"{label} must be a positive uint32")
+    min_s, def_s, max_s = int(min_steps), int(default_steps), int(max_steps)
+    if not min_s <= def_s <= max_s:
+        raise ValueError("iteration bounds must satisfy 1 <= min_steps <= default_steps <= max_steps")
+    return dict(default_steps=def_s, min_steps=min_s, max_steps=max_s)
+
+
+def text_outputs(kind, *, logprobs=False, prompt_logprobs=False):
+    """Frame-telemetry OutputBindings for a text-forward graph operation."""
+    if kind not in _TEXT_FORWARD_KINDS:
+        return []
+    result = [output_binding("completion_records", p.TEXT_TOKENS)]
+    if logprobs:
+        result.append(output_binding("completion_logprobs", p.LOGPROBS))
+    if prompt_logprobs and kind == "scored_prefill":
+        result.append(output_binding("prompt_logprobs", p.PROMPT_LOGPROBS))
+    return result
+
+
+def diffusion_inputs(kind, *, core_parameters=(), core_parameter_indexing=p.SUBMISSION_ROW):
+    """Uploads for text-to-image diffusion encode, denoise, and decode graphs."""
+    if kind not in _DIFFUSION_KINDS:
+        raise ValueError(f"unsupported diffusion graph operation {kind!r}")
+    if core_parameter_indexing not in (p.SUBMISSION_ROW, p.REQUEST_ROW, p.ACTIVE_ROW):
+        raise ValueError("core_parameter_indexing must be SUBMISSION_ROW, REQUEST_ROW, or ACTIVE_ROW")
+    b = binding
+    values = [
+        b("request_state_rows", p.LIVE_STATE_ROWS, p.REQUEST_ROW),
+        b("row_slot_ids", p.REQUEST_SLOT, padding=-1),
+        b("row_generations", p.REQUEST_GENERATION),
+        b("live_rows", p.LIVE_ROWS, p.SCALAR),
+        b("sampling_seed", p.SAMPLING_SEED),
+        b("image_width", p.IMAGE_WIDTH),
+        b("image_height", p.IMAGE_HEIGHT),
+        b("diffusion_step_count", p.DIFFUSION_STEP_COUNT),
+    ]
+    if kind == "diffusion_encode":
+        values += [
+            b("token_ids", p.PROMPT_TOKEN, p.PACKED_TOKEN),
+            b("query_lengths", p.QUERY_LENGTH),
+            b("prefill_positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
+            b("vision_token_indices", p.IMAGE_FEATURE_INDEX, p.PACKED_TOKEN, padding=-1),
+            b("vision_feature_slot", p.IMAGE_FEATURE_SLOT, p.SCALAR, padding=-1),
+        ]
+    elif kind == "diffusion_denoise":
+        values += [
+            b("diffusion_step_index", p.DIFFUSION_STEP_INDEX),
+        ]
+    result = {v["buffer"]: v for v in values}
+    if isinstance(core_parameters, dict):
+        items = list(core_parameters.items())
+    else:
+        items = []
+        for entry in core_parameters:
+            if isinstance(entry, dict):
+                param_name = entry.get("name")
+                if not isinstance(param_name, str) or not param_name:
+                    raise ValueError("core parameter entry requires a nonempty string name")
+                items.append((param_name, param_name))
+            elif isinstance(entry, str) and entry:
+                items.append((entry, entry))
+            else:
+                raise ValueError("core_parameters entries must be nonempty strings or core_parameter dicts")
+    for buffer_name, param_name in items:
+        if not isinstance(buffer_name, str) or not buffer_name or not isinstance(param_name, str) or not param_name:
+            raise ValueError("core parameter buffer and parameter names must be nonempty strings")
+        if buffer_name in result:
+            raise ValueError(f"core parameter buffer {buffer_name!r} collides with a diffusion input")
+        result[buffer_name] = b(buffer_name, p.CORE_PARAMETER, core_parameter_indexing, parameter=param_name)
+    return result
+
+
+def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=None, rows=1,
+                    embedding_tables=(), outputs=None, buffers=None):
+    """Bind semantic uploads and outputs to the captured catalog; omitted transfers retain device bytes."""
     result = []
     for name, signature in signatures.items():
         kind = signature.kind
@@ -139,16 +305,30 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
         if kind == "speculative" and "speculative_prefix_limits" in signature.inputs:
             selected["speculative_prefix_limits"] = binding("speculative_prefix_limits", p.SPECULATIVE_PREFIX_LIMIT)
         values = [selected[field] for field in signature.inputs if field in selected]
-        states = [] if kind == "vision" else [dict(view=continuation, access=p.READ_WRITE)]
-        if pending is not None and kind not in ("snapshot", "vision"):
+        states = (
+            []
+            if kind == "vision" or continuation is None
+            else [dict(view=continuation, access=p.READ_WRITE)]
+        )
+        if pending is not None and kind not in ("snapshot", "vision", *_DIFFUSION_KINDS):
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
-        result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, state=states,
-            tuned_bindings=[],
+        if outputs is not None and name in outputs:
+            graph_outputs = list(outputs[name])
+        elif buffers is not None and kind in _TEXT_FORWARD_KINDS:
+            graph_outputs = text_outputs(
+                kind,
+                logprobs="completion_logprobs" in buffers,
+                prompt_logprobs="prompt_logprobs" in buffers,
+            )
+        else:
+            graph_outputs = []
+        result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, outputs=graph_outputs,
+            state=states, tuned_bindings=[],
             state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision") else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", *_DIFFUSION_KINDS) else None))
     return result
 
 
@@ -196,14 +376,51 @@ def core_parameter(name, default, *, minimum=None, maximum=None):
     return result
 
 
-def model_contract(*, vocabulary, input_vocabulary=None, vision=None, page_tokens, page_tables, graphs, frontend,
-                   regions, codec_layout=None, core_parameters=()):
-    result = dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
+def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
+    """Minimal FrontendContract for text-to-image diffusion cores."""
+    if position_dimensions not in (0, 3):
+        raise ValueError("position_dimensions must be 0 or 3")
+    return dict(
+        tools=None,
+        reasoning=None,
+        image_preparation=None,
+        image_layout=None,
+        position_dimensions=position_dimensions,
+        rejected_tokens=list(rejected_tokens),
+        assistant_marker="",
+        message_end_markers=[],
+        prefix_boundary=None,
+        image_tokens=None,
+    )
+
+
+def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tokens=0, page_tables=(), graphs,
+                   frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
+    resolved_input_vocabulary = vocabulary if input_vocabulary is None else input_vocabulary
+    has_text = any(graph.get("kind") in _TEXT_FORWARD_GRAPH_OPS for graph in graphs)
+    has_diffusion = any(graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs)
+    if (iteration_bounds is not None) != has_diffusion:
+        if has_diffusion:
+            raise ValueError("diffusion model_contract requires iteration_bounds")
+        raise ValueError("iteration_bounds is only valid on a diffusion model_contract")
+    if has_text or not has_diffusion:
+        if not vocabulary or not page_tokens:
+            raise ValueError("text-generation model_contract requires positive vocabulary and page_tokens")
+    if has_diffusion:
+        if not resolved_input_vocabulary:
+            raise ValueError("diffusion model_contract requires positive input_vocabulary")
+        if page_tokens == 0 and page_tables:
+            raise ValueError("page_tables requires positive page_tokens")
+    if resolved_input_vocabulary < vocabulary:
+        raise ValueError("input_vocabulary must be at least vocabulary")
+    result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
         vision={"feature_slots": 0, **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
-        cache=dict(page_tokens=page_tokens, page_tables=page_tables, regions=regions,
+        cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:
         result["core_parameters"] = list(core_parameters)
+    if iteration_bounds is not None:
+        result["iteration_bounds"] = iteration_bounds
     return result
 
 

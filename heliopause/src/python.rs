@@ -235,8 +235,27 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                 .map(|value| value.extract::<usize>()).transpose()?.unwrap_or(0),
             prefill_capacity: field!(graph, "prefill_capacity", usize),
             estimated_duration_ns: field!(graph, "estimated_duration_ns", u64),
+            output_bindings: match graph.get_item("output_bindings") {
+                Ok(bindings) if !bindings.is_none() => {
+                    let mut parsed = Vec::new();
+                    for item in bindings.try_iter()? {
+                        let item = item?;
+                        parsed.push(helios_core::execution::OutputReadback {
+                            buffer_name: field!(item, "buffer_name", String),
+                            rank_zero_only: item
+                                .get_item("rank_zero_only")
+                                .ok()
+                                .filter(|v| !v.is_none())
+                                .map(|v| v.extract::<bool>())
+                                .transpose()?
+                                .unwrap_or(false),
+                        });
+                    }
+                    parsed
+                }
+                _ => Vec::new(),
+            },
             input_bindings,
-            output_bindings: Vec::new(),
             tuned_bindings,
         });
     }

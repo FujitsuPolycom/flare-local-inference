@@ -210,10 +210,16 @@ def collect_inventory(prepared, storage, core, *, external=()):
                 claims.append(Claim(start + live, start + size, "Allocator slack", "inactive blocks / alignment", priority=100))
     dynamic = {region.address: region for region in storage.dynamic_regions}
     persistent = tuple(getattr(storage, "persistent_regions", ()))
-    arena = getattr(storage, "_persistent_arena", None)
-    if arena is not None:
-        claims.extend(Claim(start, end, "Allocator slack", "persistent tensor alignment / mapping tail", priority=100)
-                      for start, end in arena.unused_ranges())
+    arenas = getattr(storage, "_persistent_arenas", None)
+    if arenas:
+        for arena in arenas:
+            claims.extend(Claim(start, end, "Allocator slack", "persistent tensor alignment / mapping tail", priority=100)
+                          for start, end in arena.unused_ranges())
+    else:
+        arena = getattr(storage, "_persistent_arena", None)
+        if arena is not None:
+            claims.extend(Claim(start, end, "Allocator slack", "persistent tensor alignment / mapping tail", priority=100)
+                          for start, end in arena.unused_ranges())
     for region in dynamic.values():
         claims.append(Claim(region.address, region.address + region.nbytes,
                             "Preparation cache backing", region.name,

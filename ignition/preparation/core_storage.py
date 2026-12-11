@@ -109,6 +109,7 @@ class CoreStorage:
         self.host_regions = []
         self.dynamic_regions = []
         self.persistent_regions = []
+        self._persistent_arenas = []
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
@@ -519,25 +520,47 @@ class CoreStorage:
                 live = 0 if block["state"] == "inactive" else block["requested_size"]
                 if live < block["size"]:
                     ranges.append((block["address"] + live, block["address"] + block["size"]))
-        if getattr(self, "_persistent_arena", None) is not None:
+        arenas = getattr(self, "_persistent_arenas", None)
+        if arenas:
+            for arena in arenas:
+                ranges.extend(arena.unused_ranges())
+        elif getattr(self, "_persistent_arena", None) is not None:
             ranges.extend(self._persistent_arena.unused_ranges())
         return ranges
+
+    # Keep each persistent slab below Heliopause's single-blob publish limit
+    # (MAX_PUBLISHED_BLOB_BYTES = 64_000_000_000 bytes, ~59.6 GiB).
+    MAX_PERSISTENT_ARENA_BYTES = 32 << 30
 
     def _persistent_empty(self, shape, stride, dtype, nbytes, alignment):
         from .persistent import PersistentTensorArena
 
         if self._persistent_closed:
             raise RuntimeError("persistent tensor storage is closed")
-        if self._persistent_arena is None:
-            capacity = -(-self._persistent_total_bytes // self.granularity) * self.granularity
+        arenas = getattr(self, "_persistent_arenas", None)
+        if arenas is None:
+            arenas = [] if self._persistent_arena is None else [self._persistent_arena]
+            self._persistent_arenas = arenas
+        arena = self._persistent_arena
+        if arena is None or not arena.can_fit(dtype, nbytes, alignment):
+            used_total = sum(item.region.nbytes for item in arenas)
+            remaining = self._persistent_total_bytes - used_total
+            if nbytes > remaining:
+                raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
+            slab_limit = min(remaining, self.MAX_PERSISTENT_ARENA_BYTES)
+            if nbytes > slab_limit:
+                raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
+            reserved = -(-slab_limit // self.granularity) * self.granularity
             address = self._device_cursor
-            if address + capacity > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            if address + reserved > self.DEVICE_BASE + self.RESERVATION_BYTES:
                 raise MemoryError("persistent storage address range exhausted")
             region = DeviceRegion(self.cuda, address, 0, self.device, gpudirect=self.gpudirect)
-            self._persistent_arena = PersistentTensorArena(region, capacity, self.granularity)
+            arena = PersistentTensorArena(region, slab_limit, self.granularity)
+            arenas.append(arena)
+            self._persistent_arena = arena
             self.persistent_regions.append(region)
-            self._device_cursor += capacity
-        return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
+            self._device_cursor += reserved
+        return arena.empty(shape, stride, dtype, nbytes, alignment)
 
     def _device_constant_allocator_cm(self):
         try:
@@ -562,7 +585,11 @@ class CoreStorage:
             scope = getattr(self, "_device_constant_scope", None)
             if scope is not None:
                 scope.clear()
-            if self._persistent_arena is not None:
+            arenas = getattr(self, "_persistent_arenas", None)
+            if arenas:
+                for arena in arenas:
+                    arena.close()
+            elif self._persistent_arena is not None:
                 self._persistent_arena.close()
             self._persistent_closed = True
 

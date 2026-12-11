@@ -164,11 +164,18 @@ def allocated_tensor_bytes(device=None):
     """Count active Torch allocations and packed model tensor destinations."""
     allocated = torch.cuda.memory_allocated(device)
     storage = active_core_storage()
-    if storage is None or storage._persistent_arena is None or storage._persistent_arena.closed:
+    if storage is None:
+        return allocated
+    arenas = getattr(storage, "_persistent_arenas", None)
+    if arenas is None:
+        arena = getattr(storage, "_persistent_arena", None)
+        arenas = () if arena is None else (arena,)
+    active = [arena for arena in arenas if not arena.closed]
+    if not active:
         return allocated
     target = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
     if target.type == "cuda" and (target.index is None or target.index == storage.device):
-        allocated += storage._persistent_arena.used
+        allocated += sum(arena.used for arena in active)
     return allocated
 
 
@@ -255,6 +262,14 @@ class PersistentTensorArena:
         self.used = 0
         self.padding = []
         self.closed = False
+
+    def can_fit(self, dtype, nbytes, alignment):
+        if self.closed:
+            return False
+        alignment = max(alignment, dtype.itemsize)
+        start = -(-(self.region.address + self.used) // alignment) * alignment
+        end = start + nbytes - self.region.address
+        return end <= self.capacity
 
     def empty(self, shape, stride, dtype, nbytes, alignment):
         if self.closed:

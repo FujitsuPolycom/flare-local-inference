@@ -151,7 +151,9 @@ stored-data blobs; neither falls back on missing or incompatible metadata. See
 Weights and immutable constants use `persistent_empty`, `persistent_zeros`,
 `persistent_copy`, and `persistent_cat` (`ignition/preparation/persistent.py`),
 placing aligned, disjoint descriptors in `CoreStorage`'s persistent arena, which
-grows physically at device allocation granularity without moving addresses.
+grows physically at device allocation granularity without moving addresses and
+spills into successive slabs of at most 32 GiB so each slab stays below
+Heliopause's single-blob publish limit.
 Shared loaders target it by default; pass `temporary=True` for discarded
 conversion inputs, and pass allocation callbacks for retained quantized output
 planes while keeping conversion arithmetic transient. Never move bound tensors

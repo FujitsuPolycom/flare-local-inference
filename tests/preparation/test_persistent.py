@@ -447,3 +447,30 @@ def test_runtime_patches_workers_guard_missing_b12x(monkeypatch):
         workers.register_hooks()
     with pytest.raises(ModuleNotFoundError, match="missing internal b12x module"):
         workers.unregister_hooks()
+
+
+def test_persistent_multi_slab_rollover_enforces_aggregate_budget(packed_storage, monkeypatch):
+    storage = packed_storage
+    # packed_storage has granularity=128 and _persistent_total_bytes=4096.
+    # Cap each slab at 2048 bytes so allocations roll across slabs and enforce aggregate budget.
+    monkeypatch.setattr(CoreStorage, "MAX_PERSISTENT_ARENA_BYTES", 2048)
+    with storage:
+        a = persistent_empty((1500,), torch.uint8, "cuda:0")
+        # 1500 bytes backed to 1536 bytes in slab 0; next 1024-byte tensor rolls into slab 1.
+        b = persistent_empty((1024,), torch.uint8, "cuda:0")
+        assert len(storage._persistent_arenas) == 2
+        assert len(storage.persistent_regions) == 2
+        # Slab 1 capacity is capped at min(remaining=4096-1536=2560, 2048) = 2048.
+        assert storage._persistent_arenas[1].capacity == 2048
+        c = persistent_empty((1024,), torch.uint8, "cuda:0")
+        assert sum(item.used for item in storage._persistent_arenas) == 1500 + 1024 + 1024
+        # Slab 0 has 1536 - 1500 = 36 bytes of tail slack.
+        unused = storage._persistent_arenas[0].unused_ranges() + storage._persistent_arenas[1].unused_ranges()
+        assert unused == [(a.data_ptr() + 1500, a.data_ptr() + 1536)]
+        # Remaining aggregate budget is 4096 - 1536 - 2048 = 512 bytes; 1024 must raise MemoryError.
+        with pytest.raises(MemoryError, match="reserved device capacity"):
+            persistent_empty((1024,), torch.uint8, "cuda:0")
+        assert a.data_ptr() != b.data_ptr() and b.data_ptr() != c.data_ptr()
+    storage.close()
+    assert storage._persistent_closed
+    assert not storage.memory.mapped

@@ -17,6 +17,33 @@ from ignition.components.completion import validate_completion_buffers
 from .graphs import PreparedGraphBundle
 
 
+_DIFFUSION_KINDS = ("diffusion_encode", "diffusion_denoise", "diffusion_decode")
+_RESERVED_OUTPUT_BUFFERS = frozenset({
+    "frame_index",
+    "submission_sequence",
+    "completion_records",
+    "completion_logprobs",
+    "prompt_logprobs",
+    "proposal_confidence",
+    "completion_speculative_survival",
+    "readiness_timestamps",
+})
+
+
+@dataclass(frozen=True)
+class OutputReadback:
+    """Registered device buffer copied back to the host when a graph completes."""
+
+    buffer_name: str
+    rank_zero_only: bool = True
+
+    def __post_init__(self):
+        if not isinstance(self.buffer_name, str) or not self.buffer_name.strip():
+            raise ValueError("output readback requires a nonempty buffer_name")
+        if type(self.rank_zero_only) is not bool:
+            raise TypeError("output readback rank_zero_only must be a bool")
+
+
 @dataclass(frozen=True)
 class GraphSignature:
     kind: str
@@ -29,10 +56,11 @@ class GraphSignature:
     packed_token_capacity: int = 0
     draft_tokens: int | None = None
     confidence_width: int = 0
+    output_bindings: tuple[OutputReadback, ...] = ()
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "speculative", "mixed"):
+                             "decode", "resume", "vision", "speculative", "mixed", *_DIFFUSION_KINDS):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64
@@ -48,8 +76,26 @@ class GraphSignature:
             raise ValueError("speculative graphs require speculation")
         if self.kind == "decode" and self.speculation_enabled is True:
             raise ValueError("ordinary decode graphs require disabled speculation")
+        if self.kind in _DIFFUSION_KINDS and self.speculation_enabled is True:
+            raise ValueError("diffusion graphs cannot enable speculation")
         if any(type(value) is not int or value <= 0 for value in (self.batch_capacity, self.token_capacity)):
             raise ValueError("graph capacities must be positive integers")
+        if self.kind in _DIFFUSION_KINDS and not 1 <= self.batch_capacity <= MAX_CONCURRENCY:
+            raise ValueError(f"diffusion graphs require batch capacities in [1, {MAX_CONCURRENCY}]")
+        if not isinstance(self.output_bindings, tuple) or any(
+            not isinstance(binding, OutputReadback) for binding in self.output_bindings
+        ):
+            raise TypeError("output_bindings must be a tuple of OutputReadback objects")
+        output_names = [binding.buffer_name for binding in self.output_bindings]
+        if len(set(output_names)) != len(output_names):
+            raise ValueError("graph output_bindings buffer names must be unique")
+        for output_name in output_names:
+            if output_name in _RESERVED_OUTPUT_BUFFERS:
+                raise ValueError(f"output_binding cannot alias reserved buffer {output_name!r}")
+            if output_name in self.inputs:
+                raise ValueError(f"output_binding {output_name!r} cannot be listed in graph inputs")
+        if self.kind == "diffusion_decode" and not self.output_bindings:
+            raise ValueError("diffusion_decode graphs require at least one output_binding")
         if self.kind == "speculative" and (
                 not 1 <= self.batch_capacity <= MAX_CONCURRENCY or not 1 <= self.token_capacity < 1 << 31):
             raise ValueError(f"speculative graphs require batch capacities in [1, {MAX_CONCURRENCY}] and positive Int32 verification widths")
@@ -418,6 +464,32 @@ class PreparedExecution(PreparedGraphBundle):
                 raise ValueError("graph width, draft depth, or confidence exceeds completion token capacity")
         uploads = {"frame_index", "submission_sequence", "logprob_requested", "logprob_token_ids", "logprob_token_id_counts"}
         uploads.update(field for signature in signatures.values() for field in signature.inputs)
+        all_outputs = set()
+        for name, signature in signatures.items():
+            for binding in signature.output_bindings:
+                if binding.buffer_name not in self.buffers:
+                    raise ValueError(
+                        f"graph {name!r} output_binding references unregistered buffer {binding.buffer_name!r}"
+                    )
+                out_tensor = self.buffers[binding.buffer_name]
+                if not out_tensor.is_contiguous():
+                    raise ValueError(
+                        f"output_binding {binding.buffer_name!r} in graph {name!r} must be contiguous"
+                    )
+                nbytes = out_tensor.numel() * out_tensor.element_size()
+                if (
+                    out_tensor.ndim < 1
+                    or out_tensor.shape[0] != signature.batch_capacity
+                    or nbytes <= 0
+                    or nbytes % signature.batch_capacity != 0
+                ):
+                    raise ValueError(
+                        f"output_binding {binding.buffer_name!r} in graph {name!r} must have shape[0] == "
+                        f"{signature.batch_capacity} with positive byte extent divisible by batch_capacity"
+                    )
+                all_outputs.add(binding.buffer_name)
+        if uploads.intersection(all_outputs):
+            raise ValueError("graph output_bindings cannot receive host uploads")
         for name, tuner in tuners.items():
             if not {*tuner.outputs, tuner.status_buffer} <= self.buffers.keys():
                 raise ValueError("tuning graphs reference unregistered persistent buffers")
@@ -426,6 +498,8 @@ class PreparedExecution(PreparedGraphBundle):
                 raise ValueError("tuning graph status must be int32[1]")
             if uploads.intersection((*tuner.outputs, tuner.status_buffer)):
                 raise ValueError("tuning outputs and status cannot receive host uploads")
+            if all_outputs.intersection((*tuner.outputs, tuner.status_buffer)):
+                raise ValueError("tuning storage cannot overlap graph output_bindings")
         for values in bindings.values():
             if any(not isinstance(value, TunedBinding) for value in values):
                 raise TypeError("serving tuning dependencies must be TunedBinding objects")
@@ -534,6 +608,11 @@ class PreparedExecution(PreparedGraphBundle):
             if signature.draft_tokens is not None:
                 graphs[-1].update(draft_tokens=signature.draft_tokens,
                                   verify_tokens=signature.token_capacity, draft_source=1)
+            if signature.output_bindings:
+                graphs[-1]["output_bindings"] = [
+                    {"buffer_name": binding.buffer_name, "rank_zero_only": binding.rank_zero_only}
+                    for binding in signature.output_bindings
+                ]
         abi_version = 6
         return {"abi_version": abi_version, "completion_token_capacity": self.completion_token_capacity,
                 "context": context, "device": self.device,
