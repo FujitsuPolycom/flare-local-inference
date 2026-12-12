@@ -423,32 +423,37 @@ fn filter_global_nvinfo(raw: &[u8], dead_syms: &BTreeSet<usize>) -> Option<Vec<u
     Some(out)
 }
 
-fn is_direct_callgraph_sentinel(a: u32, b: u32) -> bool {
-    a == 0 && b == 0xffff_ffff
-}
-
-fn filter_callgraph(raw: &[u8], dead_syms: &BTreeSet<usize>) -> Option<Vec<u8>> {
+// Sentinel pairs have a == 0; direct-call edges have a >= 1.
+fn parse_callgraph(raw: &[u8]) -> Option<Vec<(u32, u32)>> {
     if raw.len() % 8 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(raw.len());
+    let mut pairs = Vec::with_capacity(raw.len() / 8);
+    let mut in_trailing = false;
     for chunk in raw.chunks_exact(8) {
         let a = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let b = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        if is_direct_callgraph_sentinel(a, b) {
-            out.extend_from_slice(chunk);
+        // CUDA 13.2 ptxas appends empty CG_PROTO (0xffff_fffe), CG_ICALL (0xffff_fffd),
+        // and 0xffff_fffc headers with zero entries; any payload pair after them holds
+        // .strtab offsets rather than symbol indices and must fall back to passthrough.
+        match (in_trailing, a, b) {
+            (_, 0, 0xffff_fffe | 0xffff_fffd | 0xffff_fffc) => in_trailing = true,
+            (false, 0, 0xffff_ffff) | (false, 1.., ..0xffff_fff0) => {}
+            _ => return None,
+        }
+        pairs.push((a, b));
+    }
+    Some(pairs)
+}
+
+fn filter_callgraph(raw: &[u8], dead_syms: &BTreeSet<usize>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (a, b) in parse_callgraph(raw)? {
+        if a != 0 && (dead_syms.contains(&(a as usize)) || dead_syms.contains(&(b as usize))) {
             continue;
         }
-        // Any other sentinel (including 0xffff_fffe CG_PROTO and 0xffff_fffd CG_ICALL)
-        // introduces subsections whose payloads hold .strtab byte offsets rather than
-        // symbol indices; fall back to passthrough instead of corrupting offsets.
-        if a == 0 || b >= 0xffff_fff0 {
-            return None;
-        }
-        if dead_syms.contains(&(a as usize)) || dead_syms.contains(&(b as usize)) {
-            continue;
-        }
-        out.extend_from_slice(chunk);
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
     }
     Some(out)
 }
@@ -642,30 +647,23 @@ fn compute_reachable_text(
         }
     }
 
-    // Build direct-call edges from .nv.callgraph; bail if prototype/icall subsections appear.
+    // Build direct-call edges from .nv.callgraph; bail on non-empty trailing or unknown subsections.
     let mut cg_edges: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (si, s) in elf.sections.iter().enumerate() {
         if s.kind != SHT_CUDA_CALLGRAPH {
             continue;
         }
-        let raw = elf.contents(si)?;
-        if raw.len() % 8 != 0 {
+        let Some(pairs) = parse_callgraph(elf.contents(si)?) else {
             return Ok(None);
-        }
-        for chunk in raw.chunks_exact(8) {
-            let a = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let b = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            if is_direct_callgraph_sentinel(a, b) {
-                continue;
+        };
+        for (a, b) in pairs {
+            if a != 0 {
+                let (a, b) = (a as usize, b as usize);
+                if a >= syms.len() || b >= syms.len() {
+                    return Ok(None);
+                }
+                cg_edges.entry(a).or_default().push(b);
             }
-            if a == 0 || b >= 0xffff_fff0 {
-                return Ok(None);
-            }
-            let (a, b) = (a as usize, b as usize);
-            if a >= syms.len() || b >= syms.len() {
-                return Ok(None);
-            }
-            cg_edges.entry(a).or_default().push(b);
         }
     }
 
@@ -1343,7 +1341,7 @@ mod tests {
     struct FixtureOptions {
         use_externs_attr: bool,
         extra_section: Option<(Vec<u8>, u32, u64, u32, u32, u64, u64, Vec<u8>)>,
-        extra_callgraph_pair: Option<(u32, u32)>,
+        extra_callgraph_pairs: Vec<(u32, u32)>,
         corrupt_live_info: bool,
         rw_nobits_align: Option<u64>,
     }
@@ -1422,7 +1420,7 @@ mod tests {
         // Direct-call sentinel entry
         callgraph.extend_from_slice(&0u32.to_le_bytes());
         callgraph.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
-        if let Some((a, b)) = opts.extra_callgraph_pair {
+        for (a, b) in opts.extra_callgraph_pairs {
             callgraph.extend_from_slice(&a.to_le_bytes());
             callgraph.extend_from_slice(&b.to_le_bytes());
         }
@@ -1706,9 +1704,18 @@ mod tests {
     fn pruning_falls_back_on_callgraph_proto_icall_and_prototype_sections() {
         let keep = BTreeSet::from(["live_kernel"]);
 
-        for sentinel in [0xffff_fffe, 0xffff_fffd] {
+        // Use in-bounds symbol indices (1, 2) so non-empty trailing subsections are rejected by
+        // parse_callgraph's in_trailing guard rather than compute_reachable_text's syms.len() check.
+        for pairs in [
+            vec![(0, 0xffff_fffe), (1, 2)],
+            vec![(0, 0xffff_fffd), (1, 2)],
+            vec![(0, 0xffff_fffc), (1, 2)],
+            vec![(0, 0xffff_fffe), (0, 0xffff_fffd), (1, 2)],
+            vec![(0, 0xffff_fffb)],
+            vec![(0, 0xffff_fffe), (0, 0xffff_ffff)],
+        ] {
             let image = multi_kernel_cubin_with(FixtureOptions {
-                extra_callgraph_pair: Some((0, sentinel)),
+                extra_callgraph_pairs: pairs,
                 ..Default::default()
             });
             assert_eq!(
@@ -1734,6 +1741,54 @@ mod tests {
             strip_and_prune(&prototype, &keep).unwrap(),
             strip_debug(&prototype).unwrap()
         );
+    }
+
+    #[test]
+    fn pruning_allows_empty_trailing_cuda132_callgraph_subsections() {
+        let keep = BTreeSet::from(["live_kernel"]);
+        for trailing in [
+            vec![(0, 0xffff_fffe)],
+            vec![(0, 0xffff_fffe), (0, 0xffff_fffd), (0, 0xffff_fffc)],
+        ] {
+            let image = multi_kernel_cubin_with(FixtureOptions {
+                extra_callgraph_pairs: trailing.clone(),
+                ..Default::default()
+            });
+            let stripped = strip_debug(&image).unwrap();
+            let pruned = strip_and_prune(&image, &keep).unwrap();
+            validate_pruned_cubin(&pruned).unwrap();
+            assert!(pruned.len() < stripped.len());
+
+            let elf = Elf::parse(&pruned).unwrap();
+            let names: Vec<&[u8]> = elf
+                .sections
+                .iter()
+                .map(|s| elf.string(elf.names, s.name).unwrap())
+                .collect();
+            assert!(names.contains(&b".text.live_kernel".as_slice()));
+            assert!(names.contains(&b".text.helper_fn".as_slice()));
+            assert!(!names.contains(&b".text.dead_kernel".as_slice()));
+
+            let cg_si = elf
+                .sections
+                .iter()
+                .position(|s| s.kind == SHT_CUDA_CALLGRAPH)
+                .unwrap();
+            let pairs: Vec<(u32, u32)> = elf
+                .contents(cg_si)
+                .unwrap()
+                .chunks_exact(8)
+                .map(|c| {
+                    (
+                        u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    )
+                })
+                .collect();
+            let mut expected = vec![(1, 2), (0, 0xffff_ffff)];
+            expected.extend(trailing);
+            assert_eq!(pairs, expected);
+        }
     }
 
     #[test]
