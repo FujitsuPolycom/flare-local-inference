@@ -425,3 +425,114 @@ def test_captured_shared_memory_exceeds_function_allowance(tmp_path):
         "captured_shared_memory_exceeding_function_allowance_replays", "--", "--ignored",
     ], check=True, cwd=root, timeout=180,
         env={**os.environ, "FLARE_SHARED_MEMORY_TEST_CORE": str(tmp_path)})
+
+
+@pytest.mark.parametrize("proxy_abi", [15, 14])
+def test_export_model_emits_named_device_regions_and_dmabuf_ctrl_zero_range(
+    monkeypatch, tmp_path, proxy_abi
+):
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation import memory_inventory, provenance, runtime_core, tensor_metadata
+
+    captured = {}
+
+    class FakeTransport:
+        def __init__(self):
+            self.closed = False
+
+        def native_description(self):
+            return {
+                "proxy_abi": proxy_abi,
+                "world_size": 2,
+                "rank": 0,
+                "region": {"address": 0x4000_0000, "nbytes": 65536},
+                "counters": {"address": 0x5000_0000, "nbytes": 4096},
+                "ctrl_address": 0x3000_0000,
+                "region_memory": "ROCE_REGION_MEMORY_DEVICE_DMABUF",
+            }
+
+        def close(self):
+            self.closed = True
+
+    transport = FakeTransport()
+    live_named = SimpleNamespace(
+        name="roce_dmabuf", address=0x4000_0000, extent=2 << 20, nbytes=2 << 20, closed=False
+    )
+    closed_named = SimpleNamespace(
+        name="roce_closed", address=0x4020_0000, extent=2 << 20, nbytes=0, closed=True
+    )
+    storage = SimpleNamespace(
+        error=None,
+        device=0,
+        rank=0,
+        world=2,
+        local_ranks=1,
+        granularity=2 << 20,
+        integrated=False,
+        EXTERNAL_FLOOR=0,
+        graph_pool=SimpleNamespace(id=(0, 1)),
+        dynamic_regions=[],
+        mappings={},
+        peer_storage=None,
+        host_regions=[SimpleNamespace(address=0x3000_0000, extent=8192, closed=False)],
+        named_device_regions=[live_named, closed_named],
+        transports=[transport],
+        numeric_storage=SimpleNamespace(),
+        unused_ranges=lambda: [],
+    )
+    prepared = SimpleNamespace(
+        _consumed=False,
+        export_zero_ranges=(),
+        buffers={},
+        graphs={},
+        export_events=[],
+        server_config={},
+        core_data=None,
+        export_manifest=lambda: {},
+    )
+    images = SimpleNamespace(allocations={}, native=None)
+
+    fake_heliopause = SimpleNamespace(
+        current_context=lambda: (0x1234, 0),
+        export_synchronize=lambda ctx, owners: None,
+    )
+    monkeypatch.setitem(sys.modules, "flare_heliopause", fake_heliopause)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda include_traces=False: [])
+    monkeypatch.setattr(
+        tensor_metadata, "live_metadata", lambda bounds, ns, bufs, zero_ranges=(): ({}, {})
+    )
+    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
+    monkeypatch.setattr(
+        runtime_core.RuntimeCore,
+        "_capture",
+        lambda self, request, owners, native: (
+            captured.setdefault("request", request),
+            setattr(self, "external", ()),
+        ),
+    )
+    monkeypatch.setattr(
+        memory_inventory, "collect_inventory", lambda prepared, storage, core, external=(): {}
+    )
+
+    if proxy_abi != 15:
+        with pytest.raises(ValueError, match="requires proxy ABI 15"):
+            runtime_core.export_model(prepared, images, storage, tmp_path / "out.core", options={})
+        assert transport.closed is True
+        assert "request" not in captured
+        return
+    runtime_core.export_model(prepared, images, storage, tmp_path / "out.core", options={})
+    assert transport.closed is True
+    req = captured["request"]
+    assert (0x3000_0000, 8192) in req["zero_ranges"]
+    assert (0x4000_0000, 65536) in req["zero_ranges"]
+    assert (0x5000_0000, 4096) in req["zero_ranges"]
+    named_allocs = [a for a in req["allocations"] if a["name"] == "roce_dmabuf"]
+    assert len(named_allocs) == 1
+    assert named_allocs[0]["address"] == 0x4000_0000
+    assert named_allocs[0]["nbytes"] == 2 << 20
+    assert named_allocs[0]["initialize"] == "zero"
+    assert named_allocs[0]["preserve_address"] is True
+    assert named_allocs[0]["memory"] == "device"
+    assert named_allocs[0]["sizing"] is None
+    assert not any(a["name"] == "roce_closed" for a in req["allocations"])

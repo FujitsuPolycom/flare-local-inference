@@ -484,6 +484,10 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     for transport in transports:
         zero_ranges.extend((transport[part]["address"], transport[part]["nbytes"])
                            for part in ("region", "counters"))
+        if transport.get("ctrl_address"):
+            if int(transport.get("proxy_abi", 15)) != 15:
+                raise ValueError("split-region RoCE ctrl_address requires proxy ABI 15")
+            zero_ranges.append((int(transport["ctrl_address"]), 8192))
     allocations = [Allocation(f"device-{index}", mapping.address, mapping.nbytes,
         alignment=storage.granularity, preserve_address=True)
         for index, mapping in enumerate(sorted(storage.mappings.values(), key=lambda m: m.address))]
@@ -494,6 +498,9 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     allocations.extend(Allocation(f"host-{index}", region.address, region.extent, alignment=4096,
         preserve_address=True, memory="mapped_host") for index, region in enumerate(storage.host_regions)
         if not region.closed)
+    allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
+        initialize="zero", preserve_address=True)
+        for region in getattr(storage, "named_device_regions", ()) if not region.closed)
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum,

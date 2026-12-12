@@ -35,6 +35,7 @@ struct MockMrEntry {
     addr: usize,
     len: usize,
     is_region: bool,
+    is_dmabuf: bool,
 }
 
 struct MockQpState {
@@ -77,6 +78,8 @@ struct MockFabricInner {
     zero_byte_signaled_writes: usize,
     region_inline_4b_writes: usize,
     region_inline_8b_writes: usize,
+    reg_dmabuf_mr_calls: usize,
+    inline_payload_ops_on_dmabuf: usize,
 }
 
 #[derive(Clone)]
@@ -113,6 +116,8 @@ impl MockVerbs {
                 zero_byte_signaled_writes: 0,
                 region_inline_4b_writes: 0,
                 region_inline_8b_writes: 0,
+                reg_dmabuf_mr_calls: 0,
+                inline_payload_ops_on_dmabuf: 0,
             })),
         }
     }
@@ -205,6 +210,43 @@ impl MockVerbs {
     fn zero_byte_signaled_writes(&self) -> usize {
         self.inner.lock().unwrap().zero_byte_signaled_writes
     }
+
+    fn reg_dmabuf_mr_calls(&self) -> usize {
+        self.inner.lock().unwrap().reg_dmabuf_mr_calls
+    }
+
+    fn reg_mr_calls(&self) -> usize {
+        self.inner.lock().unwrap().reg_mr_calls
+    }
+
+    fn inline_payload_ops_on_dmabuf(&self) -> usize {
+        self.inner.lock().unwrap().inline_payload_ops_on_dmabuf
+    }
+
+    fn insert_mr(
+        g: &mut MockFabricInner,
+        addr: usize,
+        len: usize,
+        is_dmabuf: bool,
+    ) -> RegisteredMr<u32> {
+        let key = g.next_id as u32;
+        g.next_id += 1;
+        let is_region = g.region_addrs.contains(&addr);
+        g.mrs_by_rkey.insert(
+            key,
+            MockMrEntry {
+                addr,
+                len,
+                is_region,
+                is_dmabuf,
+            },
+        );
+        RegisteredMr {
+            handle: key,
+            lkey: key,
+            rkey: key,
+        }
+    }
 }
 
 impl VerbsBackend for MockVerbs {
@@ -248,22 +290,25 @@ impl VerbsBackend for MockVerbs {
         if g.fail_reg_mr_on_call == Some(g.reg_mr_calls) {
             return Err("injected reg_mr ENOMEM".into());
         }
-        let key = g.next_id as u32;
-        g.next_id += 1;
-        let is_region = g.region_addrs.contains(&(addr as usize));
-        g.mrs_by_rkey.insert(
-            key,
-            MockMrEntry {
-                addr: addr as usize,
-                len,
-                is_region,
-            },
-        );
-        Ok(RegisteredMr {
-            handle: key,
-            lkey: key,
-            rkey: key,
-        })
+        Ok(Self::insert_mr(&mut g, addr as usize, len, false))
+    }
+
+    unsafe fn reg_dmabuf_mr(
+        &self,
+        _hca: Self::HcaHandle,
+        _offset: u64,
+        len: usize,
+        iova: u64,
+        fd: i32,
+    ) -> Result<RegisteredMr<Self::MrHandle>, String> {
+        if fd < 0 {
+            return Err("invalid mock dmabuf fd".into());
+        }
+        assert_eq!(len % 65536, 0, "dmabuf MR length must be 64 KiB aligned");
+        assert_eq!(iova % 65536, 0, "dmabuf MR iova must be 64 KiB aligned");
+        let mut g = self.inner.lock().unwrap();
+        g.reg_dmabuf_mr_calls += 1;
+        Ok(Self::insert_mr(&mut g, iova as usize, len, true))
     }
 
     fn dereg_mr(&self, _hca: Self::HcaHandle, mr: Self::MrHandle) {
@@ -339,6 +384,9 @@ impl VerbsBackend for MockVerbs {
         };
 
         for op in ops {
+            if op.inline && g.mrs_by_rkey.get(&op.lkey).is_some_and(|m| m.is_dmabuf) {
+                g.inline_payload_ops_on_dmabuf += 1;
+            }
             let mr = g.mrs_by_rkey.get(&op.rkey).ok_or(libc::EFAULT)?.clone();
             let remote = op.remote_addr as usize;
             let len = op.length as usize;
@@ -2909,4 +2957,194 @@ mod wfet_wait {
             );
         }
     }
+}
+
+fn dmabuf_test_buffers(total_bytes: u64) -> (Box<[u8]>, usize, usize, Box<[u64]>) {
+    let aligned_len = (total_bytes as usize).next_multiple_of(65536);
+    let backing = vec![0u8; aligned_len + 65536].into_boxed_slice();
+    let align_off = backing.as_ptr().align_offset(65536);
+    let ctrl = vec![0u64; (ROCE_CTRL_BYTES_V15 as usize) / 8].into_boxed_slice();
+    (backing, align_off, aligned_len, ctrl)
+}
+
+#[test]
+fn dmabuf_split_region_uses_reg_dmabuf_mr_no_inline_and_zero_vram_cpu_touch() {
+    let layout = roce_layout_for_abi(RoceSeqAbi::V15U64, 2, 4096, 0, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let (mut dev_backing, align_off, aligned_len, mut ctrl0_backing) =
+        dmabuf_test_buffers(layout.total_bytes);
+    let dev_region0 = &mut dev_backing[align_off..align_off + aligned_len];
+    // Poison the unused VRAM control shadow (0xCC) and flag range (0xDD): any host CPU read
+    // from dev_region0[ctrl_off..] triggers seq > i64::MAX failure, and any CPU write
+    // mutates the sentinel bytes.
+    let ctrl_lo = layout.ctrl_off as usize;
+    let ctrl_hi = ctrl_lo + ROCE_CTRL_BYTES_V15 as usize;
+    dev_region0[ctrl_lo..ctrl_hi].fill(0xCC);
+    let flag_lo = layout.flag_off as usize;
+    let flag_hi = layout.send_off as usize;
+    dev_region0[flag_lo..flag_hi].fill(0xDD);
+
+    let ctrl0_ptr = ctrl0_backing.as_mut_ptr().cast::<u8>();
+    let mut host_region1_backing =
+        vec![0u64; (layout.total_bytes as usize).div_ceil(8)].into_boxed_slice();
+    let host_region1_ptr = host_region1_backing.as_mut_ptr().cast::<u8>();
+    let host_region1 = unsafe {
+        std::slice::from_raw_parts_mut(host_region1_ptr, layout.total_bytes as usize)
+    };
+
+    fabric.set_current_rank(0);
+    let p0 = unsafe {
+        RoceProxy::create_with_backend_and_dmabuf(
+            fabric.clone(),
+            RoceSeqAbi::V15U64,
+            2,
+            0,
+            &["mlx5_0"],
+            &[3],
+            0,
+            4,
+            dev_region0.as_mut_ptr(),
+            layout.total_bytes,
+            Some((ctrl0_ptr, 42)),
+            4096,
+            0,
+            0,
+        )
+    }
+    .unwrap();
+    // Ring and relay modes are rejected on dmabuf device regions.
+    assert!(p0.enable_ring().is_err());
+
+    fabric.set_current_rank(1);
+    let p1 = unsafe {
+        RoceProxy::create_with_backend_and_abi(
+            fabric.clone(),
+            RoceSeqAbi::V15U64,
+            2,
+            1,
+            &["mlx5_0"],
+            &[3],
+            0,
+            4,
+            host_region1_ptr,
+            layout.total_bytes,
+            4096,
+            0,
+            0,
+        )
+    }
+    .unwrap();
+
+    assert_eq!(fabric.reg_dmabuf_mr_calls(), 1);
+    assert_eq!(fabric.reg_mr_calls(), 1);
+
+    let mut blobs = Vec::with_capacity(ROCE_BLOB_BYTES * 2);
+    blobs.extend_from_slice(&p0.local_blob().unwrap());
+    blobs.extend_from_slice(&p1.local_blob().unwrap());
+    let routes = vec![0i32; 2 * 2];
+    p0.connect(&blobs, &routes, 1).unwrap();
+    p1.connect(&blobs, &routes, 1).unwrap();
+    assert!(p0.set_relay(&[-1, -1, -1, -1]).is_err());
+    p0.start().unwrap();
+    p1.start().unwrap();
+
+    // Send a 64-byte payload (<= max_inline=256) from dmabuf rank 0 to rank 1 using ABI 15 u64 seq.
+    let slot = 1usize;
+    let send_base = layout.send_off as usize + slot * 4096;
+    for i in 0..64 {
+        dev_region0[send_base + i] = (0xA0u8).wrapping_add(i as u8);
+    }
+    let ctrl0_u32 = |byte_off: usize| -> &AtomicU32 {
+        unsafe { &*(ctrl0_ptr.add(byte_off) as *const AtomicU32) }
+    };
+    let ctrl0_u64 = |byte_off: usize| -> &AtomicU64 {
+        unsafe { &*(ctrl0_ptr.add(byte_off) as *const AtomicU64) }
+    };
+    ctrl0_u32(CTRL15_SLOT_NBYTES + slot * 4).store(64, Ordering::Relaxed);
+    ctrl0_u32(CTRL15_SLOT_KIND + slot * 4).store(KIND_ONESHOT, Ordering::Relaxed);
+    ctrl0_u64(CTRL15_SEQ).store(1, Ordering::Release);
+
+    let flag_off = layout.flag_off + ((0 * ROCE_SLOTS + slot) as u64) * ROCE_FLAG_STRIDE;
+    let flag1 = unsafe { &*(host_region1_ptr.add(flag_off as usize) as *const AtomicU64) };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while flag1.load(Ordering::Acquire) != 1 && Instant::now() < deadline {
+        assert!(!p0.failed(), "rank 0 failed: {}", p0.error());
+        std::thread::yield_now();
+    }
+    assert_eq!(flag1.load(Ordering::Acquire), 1);
+    let recv_off = layout.recv_off as usize + (0 * ROCE_SLOTS + slot) * 4096;
+    for i in 0..64 {
+        assert_eq!(host_region1[recv_off + i], (0xA0u8).wrapping_add(i as u8));
+    }
+    assert_eq!(
+        fabric.inline_payload_ops_on_dmabuf(),
+        0,
+        "dmabuf payload WR must never use IBV_SEND_INLINE"
+    );
+    assert!(
+        dev_region0[ctrl_lo..ctrl_hi].iter().all(|&b| b == 0xCC),
+        "proxy must never read or write GPU VRAM control shadow"
+    );
+
+    // pause_and_drain reads host ctrl0 (never VRAM) and succeeds; reset_and_resume fails closed
+    // without touching GPU VRAM control or flag memory.
+    p0.pause_and_drain().unwrap();
+    let reset_err = p0
+        .reset_and_resume()
+        .expect_err("reset_and_resume must fail closed on dmabuf device regions");
+    assert!(reset_err.contains("dmabuf"), "{reset_err}");
+    assert!(p0.failed());
+    assert!(
+        dev_region0[ctrl_lo..ctrl_hi].iter().all(|&b| b == 0xCC),
+        "reset_and_resume rejection must not touch VRAM control shadow"
+    );
+    assert!(
+        dev_region0[flag_lo..flag_hi].iter().all(|&b| b == 0xDD),
+        "reset_and_resume rejection must not zero VRAM flag range"
+    );
+
+    p0.stop();
+    p1.stop();
+}
+
+#[test]
+fn dmabuf_invalid_arguments_fail_closed() {
+    let layout = roce_layout_for_abi(RoceSeqAbi::V15U64, 2, 4096, 0, 0).unwrap();
+    let v14_layout = roce_layout_for_abi(RoceSeqAbi::V14U32, 2, 4096, 0, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let (mut backing, align_off, _, mut ctrl) = dmabuf_test_buffers(layout.total_bytes);
+    let region_ptr = unsafe { backing.as_mut_ptr().add(align_off) };
+    let ctrl_ptr = ctrl.as_mut_ptr().cast::<u8>();
+
+    let call = |seq_abi, ptr, bytes, dmabuf, pipe, varlen| unsafe {
+        RoceProxy::create_with_backend_and_dmabuf(
+            fabric.clone(),
+            seq_abi,
+            2,
+            0,
+            &["mlx5_0"],
+            &[3],
+            0,
+            4,
+            ptr,
+            bytes,
+            dmabuf,
+            4096,
+            pipe,
+            varlen,
+        )
+    };
+    assert!(call(RoceSeqAbi::V15U64, region_ptr, layout.total_bytes, Some((std::ptr::null_mut(), 42)), 0, 0).is_err());
+    assert!(call(RoceSeqAbi::V15U64, region_ptr, layout.total_bytes, Some((unsafe { ctrl_ptr.add(4) }, 42)), 0, 0).is_err());
+    let v14_err = call(RoceSeqAbi::V14U32, region_ptr, v14_layout.total_bytes, Some((ctrl_ptr, 42)), 0, 0)
+        .err()
+        .expect("V14U32 dmabuf must fail closed");
+    assert!(v14_err.contains("ABI 15"), "{v14_err}");
+    assert!(call(RoceSeqAbi::V15U64, region_ptr, layout.total_bytes, Some((ctrl_ptr, -1)), 0, 0).is_err());
+    assert!(call(RoceSeqAbi::V15U64, region_ptr, layout.total_bytes, Some((ctrl_ptr, 42)), 4096, 0).is_err());
+    assert!(call(RoceSeqAbi::V15U64, region_ptr, layout.total_bytes, Some((ctrl_ptr, 42)), 0, 4096).is_err());
+    assert!(call(RoceSeqAbi::V15U64, unsafe { region_ptr.add(4096) }, layout.total_bytes, Some((ctrl_ptr, 42)), 0, 0).is_err());
+    assert!(call(RoceSeqAbi::V15U64, region_ptr, u64::MAX, Some((ctrl_ptr, 42)), 0, 0).is_err());
+    assert_eq!(fabric.reg_dmabuf_mr_calls(), 0);
+    assert_eq!(fabric.reg_mr_calls(), 0);
 }

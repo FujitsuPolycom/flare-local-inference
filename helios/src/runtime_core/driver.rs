@@ -15,6 +15,10 @@ pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
 pub const CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 99;
 pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED: c_int = 116;
+/// `CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD`: export a CUDA address range as a Linux dma-buf FD.
+pub const CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD: c_int = 1;
+/// `CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE`: request PCIe BAR1 dma-buf mapping.
+pub const CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE: u64 = 1;
 pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
 /// `CU_MEMORYTYPE_HOST`: host memory pointer for `CUDA_MEMCPY2D_v2`.
@@ -323,6 +327,8 @@ macro_rules! driver {
                 Option<unsafe extern "C" fn(*mut c_int, Handle, *const LaunchConfig) -> c_int>,
             pub occupancy_max_active_clusters:
                 Option<unsafe extern "C" fn(*mut c_int, Handle, *const LaunchConfig) -> c_int>,
+            pub mem_get_handle_for_address_range:
+                Option<unsafe extern "C" fn(*mut c_void, u64, usize, c_int, u64) -> c_int>,
             $(pub $field: unsafe extern "C" fn($($arg),*) -> c_int,)*
         }
 
@@ -350,12 +356,17 @@ macro_rules! driver {
                         .get(b"cuOccupancyMaxActiveClusters\0")
                         .ok()
                         .map(|symbol| *symbol);
+                    let mem_get_handle_for_address_range = library
+                        .get(b"cuMemGetHandleForAddressRange\0")
+                        .ok()
+                        .map(|symbol| *symbol);
                     Ok::<Self, crate::Error>(Self {
                         _library: library,
                         green_ctx,
                         stream_write_value64,
                         occupancy_max_potential_cluster_size,
                         occupancy_max_active_clusters,
+                        mem_get_handle_for_address_range,
                         $($field,)*
                     })
                         }
@@ -506,6 +517,81 @@ impl Driver {
         })
         .into())
     }
+
+    /// Export a Linux dma-buf file descriptor for a 64 KiB-aligned CUDA device address range
+    /// using the calling thread's current CUDA context.
+    ///
+    /// # Safety
+    /// The calling thread must have a live CUDA context current that owns the mapped device range
+    /// `[address, address + aligned_bytes)`.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn export_dmabuf_fd(
+        &self,
+        address: u64,
+        nbytes: u64,
+    ) -> Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+
+        let Some(export_fn) = self.mem_get_handle_for_address_range else {
+            return Err(super::format::invalid(
+                "CUDA driver does not expose cuMemGetHandleForAddressRange for GPUDirect dmabuf",
+            ));
+        };
+        let fd = export_dmabuf_raw_with(address, nbytes, |addr, len, flag| {
+            let mut raw_fd: c_int = -1;
+            let rc = unsafe {
+                export_fn(
+                    (&mut raw_fd as *mut c_int).cast(),
+                    addr,
+                    len,
+                    CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+                    flag,
+                )
+            };
+            (rc, raw_fd)
+        })?;
+        // SAFETY: CUDA returned a newly owned Linux dma-buf file descriptor.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn export_dmabuf_raw_with(
+    address: u64,
+    nbytes: u64,
+    mut call: impl FnMut(u64, usize, u64) -> (c_int, c_int),
+) -> Result<c_int> {
+    if address == 0 || nbytes == 0 {
+        return Err(super::format::invalid(
+            "GPUDirect dmabuf region address/size must be non-zero",
+        ));
+    }
+    if address % 65536 != 0 {
+        return Err(super::format::invalid(
+            "GPUDirect dmabuf region address must be 64 KiB aligned",
+        ));
+    }
+    let aligned_bytes = usize::try_from(nbytes)
+        .ok()
+        .and_then(|n| n.checked_next_multiple_of(65536))
+        .ok_or_else(|| {
+            super::format::invalid("GPUDirect dmabuf region size overflows 64 KiB alignment")
+        })?;
+    let mut statuses = [0 as c_int; 2];
+    for (slot, &flag) in statuses
+        .iter_mut()
+        .zip(&[0u64, CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE])
+    {
+        let (rc, fd) = call(address, aligned_bytes, flag);
+        if rc == 0 && fd >= 0 {
+            return Ok(fd);
+        }
+        *slot = rc;
+    }
+    Err(super::format::invalid(format!(
+        "cuMemGetHandleForAddressRange(DMA_BUF_FD) failed for {address:#x} ({aligned_bytes} bytes): flags=0 rc={}, flags=PCIE rc={}",
+        statuses[0], statuses[1]
+    )))
 }
 
 #[cfg(test)]
@@ -600,5 +686,64 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LaunchConfig, stream), 32);
         assert_eq!(std::mem::offset_of!(LaunchConfig, attrs), 40);
         assert_eq!(std::mem::offset_of!(LaunchConfig, num_attrs), 48);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_dmabuf_raw_with_validates_and_retries_pcie_flag() {
+        let mut called = false;
+        for (addr, len) in [
+            (0, 65536),
+            (0x4000_0000, 0),
+            (0x4000_1000, 65536),
+            (0x4000_0000, u64::MAX),
+        ] {
+            assert!(
+                export_dmabuf_raw_with(addr, len, |_, _, _| {
+                    called = true;
+                    (0, 7)
+                })
+                .is_err()
+            );
+        }
+        assert!(!called);
+
+        let mut seen = Vec::new();
+        let fd = export_dmabuf_raw_with(0x4000_0000, 4096, |addr, len, flag| {
+            seen.push((addr, len, flag));
+            (0, 17)
+        })
+        .unwrap();
+        assert_eq!(fd, 17);
+        assert_eq!(seen, vec![(0x4000_0000, 65536, 0)]);
+
+        seen.clear();
+        let fd = export_dmabuf_raw_with(0x4000_0000, 65537, |addr, len, flag| {
+            seen.push((addr, len, flag));
+            if flag == 0 { (801, -1) } else { (0, 23) }
+        })
+        .unwrap();
+        assert_eq!(fd, 23);
+        assert_eq!(
+            seen,
+            vec![
+                (0x4000_0000, 131072, 0),
+                (
+                    0x4000_0000,
+                    131072,
+                    CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE
+                ),
+            ]
+        );
+
+        let err = export_dmabuf_raw_with(0x4000_0000, 65536, |_, _, flag| {
+            if flag == 0 { (1, -1) } else { (801, -1) }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("flags=0 rc=1") && err.contains("flags=PCIE rc=801"),
+            "{err}"
+        );
     }
 }

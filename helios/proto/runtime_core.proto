@@ -759,9 +759,20 @@ message BundleIndex {
   // Absent in cores without a prepared-weight catalog. Ignored during replay.
   RebuildWeights rebuild_weights = 12;
 }
-// A RoCEnante (b12x.comm.roce) transport whose kernels the rank's graphs launch. Its pinned region
-// and device counters are allocations restored at their recorded addresses and zeroed; the native
-// runtime registers the region with the HCAs, reconnects every peer and runs the posting proxy.
+// Backing memory placement for a RoCE transport's payload and flag region.
+// UNSPECIFIED preserves legacy cores whose region resides in MappedHost with inline control at
+// `region_address + ctrl_offset`.
+enum RoceRegionMemory {
+  ROCE_REGION_MEMORY_UNSPECIFIED = 0;
+  ROCE_REGION_MEMORY_MAPPED_HOST = 1;
+  // Split GPUDirect dmabuf: payload/flag region resides in Memory::Device (gpuDirectRDMACapable),
+  // and the control record resides in Memory::MappedHost at `ctrl_address`.
+  ROCE_REGION_MEMORY_DEVICE_DMABUF = 2;
+}
+// A RoCEnante (b12x.comm.roce) transport whose kernels the rank's graphs launch. Its pinned or
+// device region and device counters are allocations restored at their recorded addresses and
+// zeroed; the native runtime registers the region with the HCAs, reconnects every peer and runs
+// the posting proxy.
 message RoceTransport {
   uint32 proxy_abi = 1;
   uint32 world = 2;
@@ -778,6 +789,11 @@ message RoceTransport {
   reserved 11 to 15;
   // Per-rank capacity of the variable-length all-gather area; 0 without one (proxy ABI 7).
   uint64 varlen_bytes = 16;
+  // Host-mapped control record address when region_memory == ROCE_REGION_MEMORY_DEVICE_DMABUF
+  // (8 KiB for proxy ABI 15). Zero retains inline `region_address + ctrl_offset`.
+  uint64 ctrl_address = 17;
+  // Backing memory placement for the RoCE payload/flag region; UNSPECIFIED means MappedHost.
+  RoceRegionMemory region_memory = 18;
 }
 message GraphIndex {
   string name = 1;

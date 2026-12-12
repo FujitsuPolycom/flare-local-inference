@@ -327,7 +327,9 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   credits) and proxy ABI 14 (32-bit collective sequences over a 4 KiB control page with
   4-byte inline RDMA flags and credits) directly in Rust
   ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)), dynamically
-  loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C build step.
+  loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`, plus optional `IBVERBS_1.12`
+  `ibv_reg_dmabuf_mr` for device-resident GPUDirect dma-buf (`DeviceDmabuf`) regions) without a C
+  build step.
   Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables all-gather
   relay, tags queue-pair rendezvous records with the active wire ABI (`14` for cores
   recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15) so every rank verifies
@@ -361,16 +363,17 @@ Helios enforces three runtime safety boundaries around the proxy:
 
 On cores with 64-bit collective sequence numbers (proxy ABI 15, 8 KiB control page), each
 collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is reserved
-for uninitialized ready words and the healthy error sentinel). Between-frame rollover is
-disabled for ABI 15 cores; sequence exhaustion past `2^63 - 1` fails before posting with
+for uninitialized ready words and the healthy error sentinel). Device-resident GPUDirect dma-buf
+(`DeviceDmabuf`) regions require proxy ABI 15. Between-frame rollover is disabled for ABI 15
+cores; sequence exhaustion past `2^63 - 1` fails before posting with
 `RoCE sequence space exhausted`.
 
 On cores with 32-bit collective sequence numbers (proxy ABIs 9, 10, 11, and 14, 4 KiB control
-page), each collective generation runs within `1..=2,147,483,647` across mesh, ring, and chain
-modes (zero is reserved for uninitialized ready words and the healthy error sentinel). To
-prevent sequence exhaustion during long-running serving, Helios triggers an automatic
-coordinated between-frame rollover once rank zero's control sequence reaches `2^30`
-(`1,073,741,824`, leaving over one billion collectives of headroom):
+page, host-mapped `MappedHost` regions), each collective generation runs within
+`1..=2,147,483,647` across mesh, ring, and chain modes (zero is reserved for uninitialized ready
+words and the healthy error sentinel). To prevent sequence exhaustion during long-running serving,
+Helios triggers an automatic coordinated between-frame rollover once rank zero's control sequence
+reaches `2^30` (`1,073,741,824`, leaving over one billion collectives of headroom):
 
 - Rank zero stops submitting additional frames until the 1–2 in-flight frames complete.
 - Once all ranks are idle, rank zero broadcasts `PAUSE_ROCE` (`20`); every rank synchronizes its

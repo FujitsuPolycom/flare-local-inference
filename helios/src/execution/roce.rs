@@ -66,12 +66,14 @@ pub struct RoceTransport {
     spec: RoceSpec,
     seq_abi: RoceSeqAbi,
     topology: Topology,
-    // Base pointer of the live control page (`ctrl_off`, 4 KiB for V14U32, 8 KiB for V15U64).
+    // Base pointer of the live host control page (inline `ctrl_off` for `MappedHost` or split
+    // `ctrl_address` for `DeviceDmabuf`; 4 KiB for V14U32, 8 KiB for V15U64).
     control: *const u8,
 }
 
 // SAFETY: `RoceProxy` manages its worker thread with internal synchronization and `control` points
-// to atomic words inside the core's live pinned region.
+// to atomic words inside the core's live pinned host control page (inline `ctrl_off` or split
+// `ctrl_address`).
 unsafe impl Send for RoceTransport {}
 unsafe impl Sync for RoceTransport {}
 
@@ -83,6 +85,33 @@ impl RoceTransport {
     /// core restored for this rank and that outlives the transport; no graph may run on it
     /// before `connect` returns.
     pub unsafe fn open(spec: &RoceSpec, topology: &Topology) -> Result<Self> {
+        unsafe { Self::open_inner(spec, topology, None) }
+    }
+
+    /// Open the topology's devices and register either a legacy `MappedHost` region or a
+    /// GPUDirect `dmabuf` device region, closing `dmabuf_fd` once registration finishes.
+    ///
+    /// # Safety
+    /// Same invariants as [`Self::open`]. When `spec.region_is_device` is true, `spec.proxy_abi`
+    /// must be ABI 15, `spec.ctrl_address` must point to an 8 KiB mapped host control buffer, and
+    /// `dmabuf_fd`
+    /// must be a valid dma-buf FD exported for `[spec.region_address, spec.region_address + spec.region_bytes)`.
+    #[cfg(unix)]
+    pub unsafe fn open_with_dmabuf(
+        spec: &RoceSpec,
+        topology: &Topology,
+        dmabuf_fd: Option<std::os::fd::OwnedFd>,
+    ) -> Result<Self> {
+        let raw_fd = dmabuf_fd.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+        // `dmabuf_fd` stays open across registration and closes automatically when dropped.
+        unsafe { Self::open_inner(spec, topology, raw_fd) }
+    }
+
+    unsafe fn open_inner(
+        spec: &RoceSpec,
+        topology: &Topology,
+        dmabuf_fd: Option<i32>,
+    ) -> Result<Self> {
         // ABI 9, 10, 11, and 14 share the 32-bit sequence and 4 KiB control-page layout
         // (`RoceSeqAbi::V14U32`, with automatic between-frame rollover). ABI 15 widens
         // sequences, readiness flags, and credits to 64-bit over an 8 KiB control page
@@ -166,22 +195,88 @@ impl RoceTransport {
         if topology.hcas.iter().any(|name| name.as_bytes().contains(&0)) {
             return Err(failure("RoCE HCA name contains a NUL byte"));
         }
+        let seq_align = u64::from(seq_abi.flag_bytes());
         if spec.region_address == 0 {
             return Err(failure("RoCE transport region address is null"));
         }
-        if spec.region_address % u64::from(seq_abi.flag_bytes()) != 0 {
+        if spec.region_address % seq_align != 0 {
             return Err(failure("RoCE transport region address is misaligned"));
         }
+        let (ctrl_addr, dmabuf, zero_ptr, zero_len) = if spec.region_is_device {
+            if !matches!(seq_abi, RoceSeqAbi::V15U64) {
+                return Err(failure(
+                    "device-resident RoCE dmabuf region requires proxy ABI 15",
+                ));
+            }
+            if spec.ctrl_address == 0 {
+                return Err(failure(
+                    "device-resident RoCE region requires a non-null host ctrl_address",
+                ));
+            }
+            if spec.ctrl_address % seq_align != 0 {
+                return Err(failure("RoCE transport control address is misaligned"));
+            }
+            if spec.region_address % 65536 != 0 {
+                return Err(failure(
+                    "device-resident RoCE region address must be 64 KiB aligned",
+                ));
+            }
+            if spec.pipe_bytes != 0 || spec.varlen_bytes != 0 {
+                return Err(failure(
+                    "device-resident RoCE dmabuf region does not support pipe_bytes or varlen_bytes",
+                ));
+            }
+            if matches!(topology.shape, Shape::Ring | Shape::Chain) {
+                return Err(failure(
+                    "device-resident RoCE dmabuf region does not support CPU relay ring or chain",
+                ));
+            }
+            let Some(fd) = dmabuf_fd else {
+                return Err(failure(
+                    "device-resident RoCE region requires a valid GPUDirect dma-buf fd",
+                ));
+            };
+            // GPU VRAM region is zeroed via cuMemsetD8_v2 during allocate_device().
+            // Zero only the host control record on CPU; never dereference GPU VRAM.
+            (
+                spec.ctrl_address,
+                Some((spec.ctrl_address as *mut u8, fd)),
+                spec.ctrl_address as *mut u8,
+                seq_abi.ctrl_bytes() as usize,
+            )
+        } else {
+            let inline_ctrl = spec
+                .region_address
+                .checked_add(spec.ctrl_offset)
+                .ok_or_else(|| failure("RoCE transport control address overflows"))?;
+            if spec.ctrl_address != 0 && spec.ctrl_address != inline_ctrl {
+                return Err(failure(
+                    "MappedHost RoCE transport ctrl_address must be 0 or match region_address + ctrl_offset",
+                ));
+            }
+            if dmabuf_fd.is_some() {
+                return Err(failure(
+                    "unexpected dma-buf fd passed for MappedHost RoCE region",
+                ));
+            }
+            // Flags and the control record must start at zero: every rank begins again at sequence 1.
+            (
+                inline_ctrl,
+                None,
+                spec.region_address as *mut u8,
+                spec.region_bytes as usize,
+            )
+        };
         if let Err(text) = ensure_libibverbs() {
             return Err(failure(format!("RoCE transport setup failed: {text}")));
         }
+        unsafe { std::ptr::write_bytes(zero_ptr, 0, zero_len) };
         let region = spec.region_address as *mut u8;
-        // Flags and the control record must start at zero: every rank begins again at sequence 1.
-        unsafe { std::ptr::write_bytes(region, 0, spec.region_bytes as usize) };
         let hca_names: Vec<&str> = topology.hcas.iter().map(|s| s.as_str()).collect();
         let gid_indices: Vec<i32> = topology.gid_indices.iter().map(|&g| g as i32).collect();
         let proxy = unsafe {
-            RoceProxy::create_with_gids_and_abi(
+            RoceProxy::create_with_backend_and_dmabuf(
+                LiveVerbs,
                 seq_abi,
                 spec.world,
                 spec.rank,
@@ -191,6 +286,7 @@ impl RoceTransport {
                 PROXY_LANES,
                 region,
                 spec.region_bytes,
+                dmabuf,
                 spec.slot_bytes,
                 spec.pipe_bytes,
                 spec.varlen_bytes,
@@ -215,7 +311,7 @@ impl RoceTransport {
             spec: spec.clone(),
             seq_abi,
             topology: topology.clone(),
-            control: (spec.region_address + spec.ctrl_offset) as *const u8,
+            control: ctrl_addr as *const u8,
         })
     }
 
@@ -290,10 +386,11 @@ impl super::manifest::CollectiveTransport for RoceTransport {
 
     /// True when this legacy 32-bit sequence transport (proxy ABIs 9, 10, 11, and 14) has a
     /// nonzero device counters region and its CPU-tracked proxy sequence has reached the
-    /// between-frame rollover threshold. Always `false` for 64-bit ABI 15 transports. Reads only
-    /// CPU proxy state (never GPU-written control words).
+    /// between-frame rollover threshold. Always `false` for 64-bit ABI 15 transports
+    /// (`DeviceDmabuf` regions require ABI 15). Reads only CPU proxy state (never GPU-written
+    /// control words).
     fn needs_rollover(&self) -> bool {
-        if !matches!(self.seq_abi, RoceSeqAbi::V14U32) || self.counters_region().is_none() {
+        if self.counters_region().is_none() {
             return false;
         }
         legacy_needs_rollover(
@@ -415,6 +512,8 @@ mod tests {
             pipe_bytes: 4096,
             varlen_bytes: 4096,
             ctrl_offset: layout.ctrl_off,
+            region_is_device: false,
+            ctrl_address: region.as_mut_ptr() as u64 + layout.ctrl_off,
             requires_closed_ring_proxy: false,
         };
         let topology = Topology {
@@ -676,6 +775,8 @@ mod tests {
             pipe_bytes: 4096,
             varlen_bytes: 4096,
             ctrl_offset: layout.ctrl_off,
+            region_is_device: false,
+            ctrl_address: region.as_mut_ptr() as u64 + layout.ctrl_off,
             requires_closed_ring_proxy: false,
         };
         let full_routes = vec![
@@ -1013,5 +1114,96 @@ mod tests {
                 assert!(region.iter().all(|byte| *byte == 0x5a));
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dmabuf_split_region_validation_fails_closed() {
+        let expect_err = |spec: &RoceSpec, topo: &Topology, fd: Option<std::os::fd::OwnedFd>, needle: &str| {
+            let err = unsafe { RoceTransport::open_with_dmabuf(spec, topo, fd) }
+                .err()
+                .expect("expected open_with_dmabuf to fail")
+                .to_string();
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        };
+        let dev_null = || Some(std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()));
+
+        let (region, mut spec, topo) = specification();
+        // Legacy MappedHost rejects unexpected dma-buf FD, mismatched ctrl_address, and overflow.
+        expect_err(&spec, &topo, dev_null(), "unexpected dma-buf fd");
+        let mut mismatched_host = spec.clone();
+        mismatched_host.ctrl_address = spec.region_address + spec.ctrl_offset + 8;
+        expect_err(&mismatched_host, &topo, None, "region_address + ctrl_offset");
+        let mut overflow_host = spec.clone();
+        overflow_host.region_address = u64::MAX - 7;
+        expect_err(&overflow_host, &topo, None, "overflows");
+        assert!(region.iter().all(|&b| b == 0x5a));
+
+        // Device region checks fail closed before ensure_libibverbs or zeroing ctrl.
+        let mut mesh_topo = topo.clone();
+        mesh_topo.shape = Shape::Mesh;
+        mesh_topo.routes[2] = vec![(0, 0), (1, 1)];
+        let mut chain_topo = topo.clone();
+        chain_topo.shape = Shape::Chain;
+        chain_topo.routes[3].clear();
+
+        let mut ctrl = vec![0xA5u8; 8192];
+        let dev_layout = roce_layout_for_abi(RoceSeqAbi::V15U64, spec.world, spec.slot_bytes, 0, 0).unwrap();
+        spec.region_address = 0xDEAD_BEEF_0000;
+        spec.region_bytes = dev_layout.total_bytes;
+        spec.ctrl_offset = dev_layout.ctrl_off;
+        spec.pipe_bytes = 0;
+        spec.varlen_bytes = 0;
+        spec.region_is_device = true;
+        spec.ctrl_address = ctrl.as_mut_ptr() as u64;
+        expect_err(&spec, &mesh_topo, None, "dma-buf fd");
+
+        let mut unaligned_dev = spec.clone();
+        unaligned_dev.region_address = 0xDEAD_BEEF_1000;
+        expect_err(&unaligned_dev, &mesh_topo, dev_null(), "64 KiB aligned");
+
+        let mut misaligned_ctrl = spec.clone();
+        misaligned_ctrl.ctrl_address += 4;
+        expect_err(
+            &misaligned_ctrl,
+            &mesh_topo,
+            dev_null(),
+            "control address is misaligned",
+        );
+
+        for (pipe, varlen) in [(4096, 0), (0, 4096)] {
+            let mut unsupported = spec.clone();
+            unsupported.pipe_bytes = pipe;
+            unsupported.varlen_bytes = varlen;
+            let layout = roce_layout_for_abi(
+                RoceSeqAbi::V15U64,
+                unsupported.world,
+                unsupported.slot_bytes,
+                pipe,
+                varlen,
+            )
+            .unwrap();
+            unsupported.ctrl_offset = layout.ctrl_off;
+            unsupported.region_bytes = layout.total_bytes;
+            expect_err(&unsupported, &mesh_topo, dev_null(), "pipe_bytes or varlen_bytes");
+        }
+
+        expect_err(&spec, &topo, dev_null(), "CPU relay ring or chain");
+        expect_err(&spec, &chain_topo, dev_null(), "CPU relay ring or chain");
+
+        for legacy_abi in [9, 10, 11, 14] {
+            let mut legacy_dev = spec.clone();
+            let legacy_layout =
+                roce_layout_for_abi(RoceSeqAbi::V14U32, legacy_dev.world, legacy_dev.slot_bytes, 0, 0)
+                    .unwrap();
+            legacy_dev.proxy_abi = legacy_abi;
+            legacy_dev.ctrl_offset = legacy_layout.ctrl_off;
+            legacy_dev.region_bytes = legacy_layout.total_bytes;
+            expect_err(&legacy_dev, &mesh_topo, dev_null(), "requires proxy ABI 15");
+        }
+
+        spec.ctrl_address = 0;
+        expect_err(&spec, &mesh_topo, dev_null(), "ctrl_address");
+        assert!(ctrl.iter().all(|&b| b == 0xA5));
     }
 }

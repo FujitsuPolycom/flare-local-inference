@@ -245,6 +245,7 @@ pub struct NativeResources {
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
+    roce_dmabuf_range: Option<(u64, u64)>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -937,6 +938,7 @@ impl NativeResources {
                 applied_stack_limit: None,
                 shared_cache_plan: None,
                 vmm_sleep: None,
+                roce_dmabuf_range: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -1051,6 +1053,22 @@ impl NativeResources {
         Ok(())
     }
 
+    /// Export a Linux dma-buf file descriptor for a device-resident RoCE region.
+    ///
+    /// Calls `cuMemGetHandleForAddressRange` with this rank's CUDA context current.
+    #[cfg(target_os = "linux")]
+    pub(super) fn export_dmabuf_fd(&self, address: u64, nbytes: u64) -> Result<std::os::fd::OwnedFd> {
+        // SAFETY: `self.context` is live for the lifetime of `NativeResources` and
+        // `[address, address + nbytes)` was mapped and zeroed inside `allocate_device`.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.driver.export_dmabuf_fd(address, nbytes)
+        }
+    }
+
     /// Split `allocate()` into device-only allocation so mapped-host VMA preparation and
     /// pre-faulting can overlap with device weight loading.
     unsafe fn allocate_device(&mut self, core: &Core, phase: &Phase) -> Result<()> {
@@ -1107,6 +1125,13 @@ impl NativeResources {
                 let address = if let Some(address) = allocation.address {
                     match allocation.memory {
                         Memory::Device => {
+                            let gpudirect = allocation_requests_gpudirect_rdma(
+                                self.integrated,
+                                cfg!(windows),
+                                self.roce_dmabuf_range,
+                                address,
+                                allocation.nbytes as u64,
+                            );
                             let properties = AllocationProperties {
                                 kind: 1,
                                 handles: 0,
@@ -1115,7 +1140,8 @@ impl NativeResources {
                                     device: self.device,
                                 },
                                 windows: null_mut(),
-                                flags: [0; 8],
+                                // Windows (WDDM) cannot map VMM allocations with gpuDirectRDMACapable = 1.
+                                flags: [0, u8::from(gpudirect), 0, 0, 0, 0, 0, 0],
                             };
                             let mut physical = 0;
                             driver.check(
@@ -7429,6 +7455,46 @@ mod startup_overlap_tests {
         assert!(!pending.chunks.is_empty());
         // Release the retry mapping via the same owning guard.
         drop(MappedHostGuard { outcome: mapped });
+    }
+}
+
+fn allocation_requests_gpudirect_rdma(
+    integrated: bool,
+    windows: bool,
+    roce_dmabuf_range: Option<(u64, u64)>,
+    address: u64,
+    nbytes: u64,
+) -> bool {
+    !integrated
+        && !windows
+        && roce_dmabuf_range.is_some_and(|(r_addr, r_bytes)| {
+            sleep::range_overlaps(address, nbytes, r_addr, r_bytes)
+        })
+}
+
+#[cfg(test)]
+mod gpudirect_rdma_tests {
+    #[test]
+    fn gpudirect_rdma_allocation_flag_requires_discrete_non_windows_overlap() {
+        let range = Some((0x4000_0000, 65536));
+        for (integrated, is_windows, dmabuf_range, address, expected) in [
+            (false, false, range, 0x4000_0000, true),
+            (false, false, range, 0x5000_0000, false),
+            (false, false, None, 0x4000_0000, false),
+            (true, false, range, 0x4000_0000, false),
+            (false, true, range, 0x4000_0000, false),
+        ] {
+            assert_eq!(
+                super::allocation_requests_gpudirect_rdma(
+                    integrated,
+                    is_windows,
+                    dmabuf_range,
+                    address,
+                    65536,
+                ),
+                expected
+            );
+        }
     }
 }
 

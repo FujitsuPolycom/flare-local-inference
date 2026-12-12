@@ -108,6 +108,7 @@ class CoreStorage:
 
         self.host_regions = []
         self.dynamic_regions = []
+        self.named_device_regions = []
         self.persistent_regions = []
         self._persistent_arenas = []
         self._persistent_arena = None
@@ -581,6 +582,8 @@ class CoreStorage:
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
+            for runtime in reversed(getattr(self, "transports", ())):
+                runtime.close()
             self.cuda.call("cuCtxSynchronize")
             scope = getattr(self, "_device_constant_scope", None)
             if scope is not None:
@@ -591,6 +594,9 @@ class CoreStorage:
                     arena.close()
             elif self._persistent_arena is not None:
                 self._persistent_arena.close()
+            for region in reversed(self.named_device_regions):
+                if not region.closed:
+                    region.close()
             self._persistent_closed = True
 
     def host_allocate(self, name, shape, dtype):
@@ -613,6 +619,30 @@ class CoreStorage:
         self._host_cursor += region.extent
         self.host_regions.append(region)
         return region
+
+    def device_fixed_allocate(self, name, shape, dtype, *, gpudirect=True):
+        """Allocate a fixed-size named CUDA VMM device region (e.g., GPUDirect dmabuf RoCE)."""
+        import torch
+        from .persistent import tensor_from_pointer
+
+        if self._persistent_closed:
+            raise RuntimeError("persistent tensor storage is closed")
+        size = math.prod(shape) * dtype.itemsize
+        if size <= 0:
+            raise ValueError("named device allocation must be non-empty")
+        extent = -(-size // self.granularity) * self.granularity
+        address = self._device_cursor
+        if address + extent > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            raise MemoryError("named device storage address range exhausted")
+        use_gdr = bool(gpudirect) and self.gpudirect and os.name != "nt"
+        region = DeviceRegion(self.cuda, address, extent, self.device, gpudirect=use_gdr)
+        region.name = str(name)
+        region.extent = extent
+        self.named_device_regions.append(region)
+        self._device_cursor += extent
+        return tensor_from_pointer(
+            address, shape=shape, dtype=dtype, device=torch.device("cuda", self.device), nbytes=size
+        )
 
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
@@ -675,7 +705,8 @@ class CoreStorage:
         if stack is not None:
             stack.__exit__(kind, value, traceback)
         native_error = self.error if kind is None else None
-        if (self._persistent_arena is not None and not self._persistent_model_owned
+        if ((self._persistent_arena is not None or self.named_device_regions)
+                and not self._persistent_model_owned
                 and (kind is not None or native_error is not None)):
             try:
                 self.close()

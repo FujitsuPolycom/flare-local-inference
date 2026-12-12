@@ -256,3 +256,311 @@ def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatc
             region_bytes=4096,
             slot_bytes=4096,
         )
+
+
+def test_proxy_forwards_ctrl_ptr_to_native_roce_proxy(monkeypatch):
+    from ignition.components.roce import _proxy
+
+    base_kwargs = dict(
+        world_size=2,
+        rank=0,
+        hca_names=("mlx5_0",),
+        gid_index=3,
+        region_ptr=0x4000_0000,
+        region_bytes=65536,
+        slot_bytes=4096,
+    )
+    # Exercise the real rebuilt PyO3 12-argument RoceProxy signature on CPU when present.
+    if hasattr(_proxy.flare_heliopause, "RoceProxy"):
+        with pytest.raises(ValueError, match="null"):
+            _proxy.Proxy(**{**base_kwargs, "region_ptr": 0, "ctrl_ptr": 0x3000_0000})
+
+    recorded = []
+
+    class FakeNativeRoceProxy:
+        def __init__(self, *args):
+            recorded.append(args)
+
+        def close(self):
+            pass
+
+    fake_heliopause = SimpleNamespace(
+        roce_abi_version=lambda: _proxy.ABI_VERSION,
+        roce_blob_bytes=lambda: 1176,
+        RoceProxy=FakeNativeRoceProxy,
+    )
+    monkeypatch.setattr(_proxy, "flare_heliopause", fake_heliopause)
+
+    p_default = _proxy.Proxy(**base_kwargs)
+    p_split = _proxy.Proxy(**base_kwargs, ctrl_ptr=0x3000_0000)
+    assert len(recorded) == 2
+    assert len(recorded[0]) == 12 and recorded[0][11] == 0
+    assert len(recorded[1]) == 12 and recorded[1][11] == 0x3000_0000
+    p_default.close()
+    p_split.close()
+
+
+def test_roce_oneshot_split_region_validation_relay_skip_and_native_description(monkeypatch):
+    import contextlib
+    import torch
+    import torch.distributed as dist
+    from ignition.components.roce import roce_oneshot
+
+    class FakeCudaByteTensor:
+        def __init__(self, nbytes: int, ptr: int, dev: str = "cuda:0", _parent=None):
+            self._nbytes = nbytes
+            self._ptr = ptr
+            self.device = torch.device(dev)
+            self.dtype = torch.uint8
+            self._parent = _parent
+            self.zeroed = False
+
+        def numel(self) -> int:
+            return self._nbytes
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def __getitem__(self, item):
+            assert isinstance(item, slice) and item.start in (None, 0)
+            stop = self._nbytes if item.stop is None else item.stop
+            return FakeCudaByteTensor(stop, self._ptr, str(self.device), _parent=self)
+
+        def zero_(self):
+            self.zeroed = True
+            if self._parent is not None:
+                self._parent.zeroed = True
+            return self
+
+    class FakeProxy:
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.traffic_class = kwargs.get("traffic_class", 0)
+            self.relay_calls = []
+            self.closed = False
+            FakeProxy.instances.append(self)
+
+        def local_blob(self):
+            return b"\x00" * 16
+
+        def connect(self, blobs, routes):
+            pass
+
+        def set_relay(self, plan):
+            self.relay_calls.append(plan)
+
+        def start(self):
+            pass
+
+        def failed(self):
+            return False
+
+        def close(self):
+            self.closed = True
+
+    def aligned_host_tensor(nbytes: int, alignment: int = 4096) -> torch.Tensor:
+        raw = torch.empty(nbytes + alignment, dtype=torch.uint8)
+        off = (-raw.data_ptr()) % alignment
+        return raw[off : off + nbytes]
+
+    real_zeros = torch.zeros
+
+    def fake_zeros(*shape, dtype=None, device=None, pin_memory=False):
+        return real_zeros(*shape, dtype=dtype)
+
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: None)
+    monkeypatch.setattr(torch, "zeros", fake_zeros)
+    monkeypatch.setattr(roce_oneshot, "_normalize_device", lambda dev: torch.device("cuda:0"))
+    monkeypatch.setattr(roce_oneshot, "_load_proxy_library", lambda: SimpleNamespace(roce_abi_version=lambda: 15))
+    monkeypatch.setattr(roce_oneshot, "_exchange", lambda payload, group: [payload] * 4)
+    monkeypatch.setattr(roce_oneshot, "_resolve_hcas_and_gids", lambda *, hca_names, gid_index, gid_indices: (["mlx5_0"], [3]))
+    monkeypatch.setattr(roce_oneshot, "local_endpoints", lambda hcas, gids, root=None: ("ep0",))
+    monkeypatch.setattr(roce_oneshot, "plan_routes", lambda endpoints, rank, rails, ring=False, ring_open=False: [[] for _ in range(4)])
+    relay_plan_calls = []
+    monkeypatch.setattr(
+        roce_oneshot,
+        "relay_plan",
+        lambda endpoints, rank, rails: (relay_plan_calls.append((rank, rails)), [1, 2, 3, 0, -1, -1, -1, -1])[1],
+    )
+    monkeypatch.setattr(roce_oneshot, "Proxy", FakeProxy)
+    monkeypatch.setattr(roce_oneshot.RoceOneshotAllReduce, "_device_pointer", lambda self, ptr: ptr)
+
+    def make_rt(**overrides):
+        kwargs = dict(
+            exchange_group=None,
+            device="cuda:0",
+            max_size=4096,
+            pipe_bytes=0,
+            ctrl_allocator=lambda n: aligned_host_tensor(n),
+        )
+        kwargs.update(overrides)
+        return roce_oneshot.RoceOneshotAllReduce(**kwargs)
+
+    # 1. Invalid split-region inputs fail closed without mutating wrong-device tensors.
+    wrong_dev_holder = []
+
+    def alloc_wrong_dev(n):
+        t = FakeCudaByteTensor(n, 0x4000_0000, dev="cuda:1")
+        wrong_dev_holder.append(t)
+        return t
+
+    for match, overrides in (
+        ("65536-byte-aligned", dict(region_allocator=lambda n: FakeCudaByteTensor(n, 0x4000_1000))),
+        ("at least", dict(region_allocator=lambda n: FakeCudaByteTensor(n - 4096, 0x4000_0000))),
+        ("expected cuda:0", dict(region_allocator=alloc_wrong_dev)),
+        ("8192", dict(region_allocator=lambda n: FakeCudaByteTensor(n, 0x4000_0000), ctrl_allocator=lambda n: aligned_host_tensor(4096))),
+        ("ctrl_allocator.*CPU", dict(region_allocator=lambda n: FakeCudaByteTensor(n, 0x4000_0000), ctrl_allocator=lambda n: FakeCudaByteTensor(n, 0x3000_0000))),
+    ):
+        with pytest.raises(ValueError, match=match):
+            make_rt(**overrides)
+    assert len(wrong_dev_holder) == 1 and wrong_dev_holder[0].zeroed is False
+
+    # 1b. Unsupported CUDA dmabuf modes fail closed before zero_() and before calling ctrl_allocator.
+    for mode_overrides in (
+        dict(pipe_bytes=4096),
+        dict(max_varlen_bytes=4096),
+        dict(ring=True),
+        dict(ring_open=True),
+    ):
+        mode_holder = []
+        ctrl_calls = []
+
+        def _mode_region_alloc(n, _holder=mode_holder):
+            t = FakeCudaByteTensor(n, 0x4000_0000)
+            _holder.append(t)
+            return t
+
+        def _counting_ctrl_alloc(n, _calls=ctrl_calls):
+            _calls.append(n)
+            return aligned_host_tensor(n)
+
+        with pytest.raises(ValueError, match="ring, ring_open, pipe_bytes, or max_varlen_bytes"):
+            make_rt(
+                region_allocator=_mode_region_alloc,
+                ctrl_allocator=_counting_ctrl_alloc,
+                **mode_overrides,
+            )
+        assert len(mode_holder) == 1 and mode_holder[0].zeroed is False
+        assert ctrl_calls == []
+
+    # 1c. ctrl_allocator validates 8-byte ABI-15 alignment (rejecting 4-byte offset without zeroing,
+    # while accepting an 8-byte-aligned non-4 KiB-aligned 8192-byte view).
+    unaligned_ctrl_backing = aligned_host_tensor(8192 + 64)
+    unaligned_ctrl_backing.fill_(0xA5)
+    ctrl_4b = unaligned_ctrl_backing[4 : 4 + 8192]
+    assert ctrl_4b.data_ptr() % 4 == 0 and ctrl_4b.data_ptr() % 8 != 0
+    with pytest.raises(ValueError, match="8-byte-aligned"):
+        make_rt(
+            region_allocator=lambda n: FakeCudaByteTensor(n, 0x4000_0000),
+            ctrl_allocator=lambda n: ctrl_4b,
+        )
+    assert bool((ctrl_4b == 0xA5).all())
+
+    ctrl_8b = unaligned_ctrl_backing[8 : 8 + 8192]
+    assert ctrl_8b.data_ptr() % 8 == 0 and ctrl_8b.data_ptr() % 4096 != 0
+    FakeProxy.instances.clear()
+    rt_8b = make_rt(
+        region_allocator=lambda n: FakeCudaByteTensor(n, 0x4000_0000),
+        ctrl_allocator=lambda n: ctrl_8b,
+    )
+    assert bool((ctrl_8b == 0).all())
+    assert FakeProxy.instances[0].kwargs["ctrl_ptr"] == ctrl_8b.data_ptr()
+    assert rt_8b.native_description()["ctrl_address"] == ctrl_8b.data_ptr()
+    rt_8b.close()
+
+    # 2. Valid 4-rank split-region dmabuf with explicit ctrl_allocator skips relay and emits typed description.
+    requested = []
+    ctrl_requested = []
+    ctrl_buf = aligned_host_tensor(8192)
+    FakeProxy.instances.clear()
+    rt = make_rt(
+        relay=True,
+        region_allocator=lambda n: (requested.append(n), FakeCudaByteTensor(n, 0x4000_0000))[1],
+        ctrl_allocator=lambda n: (ctrl_requested.append(n), ctrl_buf)[1],
+    )
+    assert len(requested) == 1 and requested[0] % 65536 == 0 and requested[0] >= rt._layout.total_bytes
+    assert ctrl_requested == [8192]
+    assert relay_plan_calls == []
+    assert rt.relay_plan is None
+    assert len(FakeProxy.instances) == 1
+    proxy = FakeProxy.instances[0]
+    assert proxy.relay_calls == []
+    assert proxy.kwargs["ctrl_ptr"] == ctrl_buf.data_ptr()
+    assert "dmabuf_fd" not in proxy.kwargs
+    assert rt._ctrl_u64.data_ptr() == ctrl_buf.data_ptr()
+    assert rt._ctrl_u32.data_ptr() == ctrl_buf.data_ptr()
+    assert rt.poisoned is False
+    ctrl_buf[8:16].view(torch.uint64)[0] = (1 << 32) + 7
+    assert rt.poisoned is True
+
+    desc = rt.native_description()
+    assert desc["proxy_abi"] == 15
+    assert desc["ctrl_address"] == ctrl_buf.data_ptr()
+    assert desc["region_memory"] == "ROCE_REGION_MEMORY_DEVICE_DMABUF"
+    assert desc["region"]["address"] == 0x4000_0000
+    rt.close()
+    assert proxy.closed is True
+    assert rt._proxy is None
+
+    # 3. CUDA region_allocator with ctrl_allocator=None allocates an 8192-byte host control tensor.
+    FakeProxy.instances.clear()
+    rt_default_ctrl = make_rt(
+        relay=True,
+        region_allocator=lambda n: FakeCudaByteTensor(n, 0x4000_0000),
+        ctrl_allocator=None,
+    )
+    assert rt_default_ctrl._region_is_device is True
+    assert rt_default_ctrl._ctrl_region is not None
+    assert rt_default_ctrl._ctrl_region.device.type == "cpu"
+    assert rt_default_ctrl._ctrl_region.numel() == 8192
+    assert FakeProxy.instances[0].kwargs["ctrl_ptr"] == rt_default_ctrl._ctrl_region.data_ptr()
+    assert rt_default_ctrl.native_description()["ctrl_address"] == rt_default_ctrl._ctrl_region.data_ptr()
+    rt_default_ctrl.close()
+
+    # 4. CPU MappedHost region_allocator accepts unrounded 4 KiB-aligned total_bytes tensors,
+    # skips relay when pipe_bytes == 0, enables relay when pipe_bytes > 0, and omits dmabuf fields.
+    def unrounded_4k_host_tensor(nbytes: int) -> torch.Tensor:
+        raw = torch.empty(nbytes + 65536 + 4096, dtype=torch.uint8)
+        off = (-raw.data_ptr()) % 4096
+        if (raw.data_ptr() + off) % 65536 == 0:
+            off += 4096
+        t = raw[off : off + nbytes]
+        assert t.data_ptr() % 4096 == 0 and t.data_ptr() % 65536 != 0
+        return t
+
+    from ignition.components.roce import _proxy
+
+    for pipe_bytes, expect_relay in ((0, False), (4096, True)):
+        expected_layout = _proxy.Layout(4, 4096, pipe_bytes, 0)
+        assert expected_layout.total_bytes % 65536 != 0
+        cpu_requested = []
+        FakeProxy.instances.clear()
+        relay_plan_calls.clear()
+        rt_cpu = make_rt(
+            relay=True,
+            max_gather_bytes=4096,
+            pipe_bytes=pipe_bytes,
+            region_allocator=lambda n, exact=expected_layout.total_bytes: (
+                cpu_requested.append(n),
+                unrounded_4k_host_tensor(exact),
+            )[1],
+            ctrl_allocator=None,
+        )
+        assert len(cpu_requested) == 1 and cpu_requested[0] % 65536 == 0
+        assert cpu_requested[0] > expected_layout.total_bytes
+        assert rt_cpu._region_is_device is False
+        assert len(relay_plan_calls) == (1 if expect_relay else 0)
+        assert len(FakeProxy.instances[0].relay_calls) == (1 if expect_relay else 0)
+        assert FakeProxy.instances[0].kwargs["ctrl_ptr"] == 0
+        cpu_desc = rt_cpu.native_description()
+        assert "ctrl_address" not in cpu_desc
+        assert "region_memory" not in cpu_desc
+        rt_cpu.close()

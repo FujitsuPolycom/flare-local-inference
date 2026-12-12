@@ -594,3 +594,132 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
     assert prepared_no_storage.runtime is runtime
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
+
+def test_device_fixed_allocate_propagates_gpudirect_and_enforces_windows_wddm_guard(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage, persistent
+
+    calls = []
+    closed = []
+    synced = []
+
+    class FakeDeviceRegion:
+        def __init__(self, cuda, address, extent, device, *, gpudirect=False):
+            calls.append((address, extent, device, gpudirect))
+            self.address = address
+            self.extent = extent
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            closed.append(self.address)
+
+    def fake_tensor_from_pointer(address, *, shape, dtype, device, nbytes):
+        return dict(address=address, shape=shape, dtype=dtype, device=str(device), nbytes=nbytes)
+
+    monkeypatch.setattr(core_storage, "DeviceRegion", FakeDeviceRegion)
+    monkeypatch.setattr(persistent, "tensor_from_pointer", fake_tensor_from_pointer)
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.cuda = SimpleNamespace(call=lambda fn: synced.append(fn))
+    storage.device = 0
+    storage.granularity = 2 << 20
+    storage.DEVICE_BASE = 0x10_0000_0000
+    storage.RESERVATION_BYTES = 16 << 20
+    storage._device_cursor = storage.DEVICE_BASE
+    storage.gpudirect = True
+    storage.named_device_regions = []
+    storage._persistent_arena = None
+    storage._persistent_closed = False
+    storage._persistent_model_owned = False
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+
+    # Non-Windows discrete GPU propagates gpudirect=True and honors explicit False.
+    monkeypatch.setattr(core_storage.os, "name", "posix")
+    t_default = storage.device_fixed_allocate("roce_default", (1024,), torch.uint8)
+    t_explicit = storage.device_fixed_allocate("roce_gdr", (1024,), torch.uint8, gpudirect=True)
+    t_off = storage.device_fixed_allocate("roce_nogdr", (1024,), torch.uint8, gpudirect=False)
+    assert [c[3] for c in calls] == [True, True, False]
+    assert t_default["address"] == storage.DEVICE_BASE
+    assert t_explicit["address"] == storage.DEVICE_BASE + (2 << 20)
+    assert t_off["address"] == storage.DEVICE_BASE + (4 << 20)
+    assert [r.name for r in storage.named_device_regions] == ["roce_default", "roce_gdr", "roce_nogdr"]
+
+    # Integrated GPU (self.gpudirect=False) never enables GPUDirect even if requested.
+    storage.gpudirect = False
+    storage.device_fixed_allocate("roce_integrated", (1024,), torch.uint8, gpudirect=True)
+    assert calls[-1][3] is False
+
+    # Windows WDDM guard: os.name == "nt" forces gpudirect=False even when gpudirect=True.
+    storage.gpudirect = True
+    monkeypatch.setattr(core_storage.os, "name", "nt")
+    storage.device_fixed_allocate("roce_wddm_explicit", (1024,), torch.uint8, gpudirect=True)
+    storage.device_fixed_allocate("roce_wddm_default", (1024,), torch.uint8)
+    assert calls[-2][3] is False
+    assert calls[-1][3] is False
+
+    # Range exhaustion fails cleanly without advancing _device_cursor or appending a region.
+    cursor_before = storage._device_cursor
+    count_before = len(storage.named_device_regions)
+    with pytest.raises(MemoryError, match="named device storage address range exhausted"):
+        storage.device_fixed_allocate("roce_overflow", (16 << 20,), torch.uint8)
+    assert storage._device_cursor == cursor_before
+    assert len(storage.named_device_regions) == count_before
+
+    # Non-positive allocation sizes fail closed before creating any region.
+    with pytest.raises(ValueError, match="non-empty"):
+        storage.device_fixed_allocate("roce_empty", (0,), torch.uint8)
+
+    # __exit__ on exception closes named_device_regions even when _persistent_arena is None.
+    storage.__exit__(RuntimeError, RuntimeError("boom"), None)
+    assert synced == ["cuCtxSynchronize"]
+    assert closed == [r.address for r in reversed(storage.named_device_regions)]
+    assert storage._persistent_closed is True
+
+    # Allocations after close() fail closed without leaking new mappings.
+    with pytest.raises(RuntimeError, match="closed"):
+        storage.device_fixed_allocate("roce_after_close", (1024,), torch.uint8)
+
+
+def test_core_storage_close_drains_transports_before_unmapping_named_device_regions():
+    from types import SimpleNamespace
+
+    events = []
+
+    class FakeTransport:
+        def __init__(self, label):
+            self.label = label
+            self.closed = False
+
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                events.append(("transport", self.label))
+
+    class FakeRegion:
+        def __init__(self, label):
+            self.label = label
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            events.append(("region", self.label))
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.cuda = SimpleNamespace(call=lambda fn: events.append(("cuda", fn)))
+    storage._persistent_arena = None
+    storage._persistent_closed = False
+    storage.transports = [FakeTransport("t0"), FakeTransport("t1")]
+    storage.named_device_regions = [FakeRegion("r0"), FakeRegion("r1")]
+
+    storage.close()
+    assert events == [
+        ("transport", "t1"),
+        ("transport", "t0"),
+        ("cuda", "cuCtxSynchronize"),
+        ("region", "r1"),
+        ("region", "r0"),
+    ]
+    # Repeated close() is idempotent.
+    storage.close()
+    assert len(events) == 5

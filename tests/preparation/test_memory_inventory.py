@@ -117,25 +117,55 @@ def test_overlapping_views_bound_claims_and_preserve_first_owner():
     assert not any(row['category'] == 'Unknown storage' for row in rows)
 
 
+def _patch_inventory_runtime(
+    monkeypatch,
+    *,
+    mappings,
+    total_bytes,
+    free_bytes,
+    integrated=False,
+    allocated=0,
+    reserved=0,
+):
+    import sys
+    import torch
+
+    fake_heliopause = SimpleNamespace(
+        memory_inventory=lambda: dict(
+            device=0, total_bytes=total_bytes, free_bytes=free_bytes, mappings=mappings
+        )
+    )
+    monkeypatch.setitem(sys.modules, 'flare_heliopause', fake_heliopause)
+    monkeypatch.setattr(
+        torch.cuda, 'get_device_properties', lambda device: SimpleNamespace(is_integrated=integrated)
+    )
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free_bytes, total_bytes))
+
+    def snapshot(*, include_traces=False):
+        assert include_traces is False
+        return []
+
+    monkeypatch.setattr(torch.cuda, 'memory_snapshot', snapshot)
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda device: allocated)
+    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda device: reserved)
+
+
 @pytest.mark.parametrize('integrated', [False, True])
 def test_inventory_separates_physical_cache_host_peers_and_core_alignment(monkeypatch, integrated):
-    import flare_heliopause
-    import torch
     from ignition.preparation import host_memory, memory_inventory
     from ignition.preparation.runtime_core import Allocation
 
-    monkeypatch.setattr(flare_heliopause, 'memory_inventory', lambda: dict(
-        device=0, total_bytes=10000, free_bytes=8000, mappings=[(100, 300)]))
-    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda device: SimpleNamespace(is_integrated=integrated))
-    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (8000, 10000))
+    _patch_inventory_runtime(
+        monkeypatch,
+        mappings=[(100, 300)],
+        total_bytes=10000,
+        free_bytes=8000,
+        integrated=integrated,
+        allocated=300,
+        reserved=300,
+    )
     monkeypatch.setattr(host_memory, 'os', SimpleNamespace(name='posix'))
     monkeypatch.setattr(host_memory, 'available_bytes', lambda: 9000)
-    def snapshot(*, include_traces):
-        assert include_traces is False
-        return []
-    monkeypatch.setattr(torch.cuda, 'memory_snapshot', snapshot)
-    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda device: 300)
-    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda device: 300)
     monkeypatch.setattr(memory_inventory, 'owner_claims', lambda prepared: [
         Claim(100, 200, '', 'layer.weight', 'weights.py:7', tensor=True)])
     prepared = SimpleNamespace(export_zero_ranges=[(200, 200)], buffers={}, graphs={'decode': None})
@@ -236,3 +266,56 @@ with CoreStorage() as storage:
     assert any('scratch.py:' in claim.source for claim in claims)
     assert prefill.hidden.data_ptr() == decode.hidden.data_ptr()
 '''], check=True, timeout=60)
+
+
+def test_collect_inventory_accounts_for_named_device_regions(monkeypatch):
+    from ignition.preparation.runtime_core import Allocation
+
+    region_addr = 0x10_0000_0000
+    region_bytes = 2 << 20
+    live_region = SimpleNamespace(
+        name="roce_dmabuf", address=region_addr, nbytes=region_bytes, extent=region_bytes, closed=False
+    )
+    closed_region = SimpleNamespace(
+        name="roce_closed", address=region_addr + region_bytes, nbytes=region_bytes, extent=region_bytes, closed=True
+    )
+    storage = SimpleNamespace(
+        rank=0,
+        device=0,
+        numeric_storage=SimpleNamespace(ranges=lambda: ()),
+        graph_pool=SimpleNamespace(id=(0, 1)),
+        dynamic_regions=[],
+        named_device_regions=[live_region, closed_region],
+        persistent_regions=[],
+        host_regions=[],
+        peer_storage=None,
+    )
+    prepared = SimpleNamespace(
+        device=0,
+        resources=(),
+        buffers={},
+        export_zero_ranges=(),
+        graphs={"decode": None},
+    )
+    core = SimpleNamespace(
+        allocations=[Allocation("roce_dmabuf", region_addr, region_bytes, memory="device")],
+        module_globals=[],
+        export_counts={"kernels": 0, "modules": 0, "cubin_bytes": 0},
+    )
+    _patch_inventory_runtime(
+        monkeypatch,
+        mappings=[],
+        total_bytes=32 << 30,
+        free_bytes=(32 << 30) - region_bytes,
+    )
+
+    report = collect_inventory(prepared, storage, core)
+    assert report["tracked_physical_bytes"] == region_bytes
+    assert report["core_padding_bytes"] == 0
+    assert report["device_unattributed_bytes"] == 0
+    assert any(
+        row["category"] == "Named device storage"
+        and row["owner"] == "roce_dmabuf"
+        and row["nbytes"] == region_bytes
+        for row in report["entries"]
+    )

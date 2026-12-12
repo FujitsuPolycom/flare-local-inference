@@ -124,6 +124,7 @@ class Proxy:
         ring_open: bool = False,
         lanes: int = 1,
         traffic_class: int = 0,
+        ctrl_ptr: int = 0,
     ) -> None:
         if not 1 <= int(lanes) <= MAX_LANES:
             raise ValueError(f"lanes must be 1..{MAX_LANES}, got {lanes}")
@@ -166,6 +167,7 @@ class Proxy:
             int(slot_bytes),
             int(pipe_bytes),
             int(varlen_bytes),
+            int(ctrl_ptr),
         )
         try:
             if self.ring_open:

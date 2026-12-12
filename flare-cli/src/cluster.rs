@@ -87,16 +87,19 @@ fn open(
         .map(|bytes| roce_fabric::decode(bytes))
         .collect::<flare_helios::Result<Vec<_>>>()?;
     let topology = fabric.topology(&endpoints, spec.rank, routing.shape, routing.links)?;
+    let dmabuf_fd = owner.export_roce_dmabuf_fd(0)?;
     // SAFETY: The core restored the region at its recorded address; owner outlives the
     // transport, and no graph runs before every rank connected.
-    Ok(unsafe { RoceTransport::open(spec, &topology)? })
+    Ok(unsafe { RoceTransport::open_with_dmabuf(spec, &topology, dmabuf_fd)? })
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn connected(transport: &RoceTransport) -> String {
-    let topology = transport.topology();
+fn format_connected(
+    topology: &flare_helios::execution::roce_fabric::Topology,
+    region_is_device: bool,
+) -> String {
     format!(
-        "{} rails per {}{}{}: {}",
+        "{} rails per {}{}{}{}: {}",
         topology.rails,
         match topology.shape {
             Shape::Mesh => "peer",
@@ -113,8 +116,14 @@ fn connected(transport: &RoceTransport) -> String {
             0 => String::new(),
             class => format!(", traffic class {class}"),
         },
+        if region_is_device { " [dmabuf GPUDirect]" } else { "" },
         topology.peer_routes().join("; ")
     )
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+fn connected(transport: &RoceTransport) -> String {
+    format_connected(transport.topology(), transport.spec().region_is_device)
 }
 
 /// The transport shape a rank was started with, the links it may route over, and the traffic class
@@ -451,6 +460,29 @@ mod routing_tests {
         assert!(
             error.contains("rank 1 selected RoCE transport shape ring switch-only where this rank selected ring switch-only traffic-class 106"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn format_connected_tags_dmabuf_gpudirect_only_for_device_regions() {
+        let topology = flare_helios::execution::roce_fabric::Topology {
+            hcas: vec!["mlx5_0".into()],
+            gid_indices: vec![3],
+            traffic_class: 106,
+            rails: 1,
+            routes: vec![vec![], vec![(0, 0)]],
+            direct: vec![false, true],
+            hairpin_transit: vec![false, false],
+            shape: Shape::Mesh,
+            links: Links::All,
+        };
+        let host = format_connected(&topology, false);
+        assert!(!host.contains("[dmabuf GPUDirect]"), "{host}");
+        assert!(host.contains("1 rails per peer, traffic class 106:"), "{host}");
+        let device = format_connected(&topology, true);
+        assert!(
+            device.contains("1 rails per peer, traffic class 106 [dmabuf GPUDirect]:"),
+            "{device}"
         );
     }
 }
