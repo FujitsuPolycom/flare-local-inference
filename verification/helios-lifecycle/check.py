@@ -1393,6 +1393,32 @@ def main():
                      "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
                      "                }",
                      "packed prefill must reject image-conditioned lanes"),
+                    ("packed prefill audio lane bypass",
+                     "                if live.audio_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject audio-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::audio_tests::audio_slot_remains_retired_until_inflight_gpu_fence_completes",
+                [
+                    ("audio slot released prematurely before inflight fence completes",
+                     "            audio_slot: request.audio_slot,",
+                     "            audio_slot: request.audio_slot.and_then(|s| { self.free_audio_slots.insert(s); None }),",
+                     "audio slot must remain retired while GPU fence is inflight"),
+                    ("audio slot leaked when retired fence completes",
+                     "                if let Some(slot) = retired.audio_slot {\n"
+                     "                    self.free_audio_slots.insert(slot);\n"
+                     "                }",
+                     "                if let Some(_slot) = retired.audio_slot {\n"
+                     "                }",
+                     "audio slot must be released when retired fence completes"),
                 ],
             )
             check_mutations(

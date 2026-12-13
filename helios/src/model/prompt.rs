@@ -41,6 +41,17 @@ pub fn prepare_image_inputs(
     rendered: &RenderedPrompt,
     inputs: Vec<crate::frontend::images::ImageInput>,
 ) -> Result<PreparedInput> {
+    prepare_multimodal_inputs(config, frontend, processor, rendered, inputs, Vec::new())
+}
+
+pub fn prepare_multimodal_inputs(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    rendered: &RenderedPrompt,
+    inputs: Vec<crate::frontend::images::ImageInput>,
+    audios: Vec<crate::frontend::audio::ProcessedAudioClip>,
+) -> Result<PreparedInput> {
     let images = inputs.iter().map(|i| i.description.clone()).collect::<Vec<_>>();
     if rendered
         .token_ids
@@ -117,6 +128,7 @@ pub fn prepare_image_inputs(
                 },
                 conditioning: vec![],
                 conditioned_inputs: vec![],
+                conditioned_audio_inputs: vec![],
             }
         }
     };
@@ -139,47 +151,385 @@ pub fn prepare_image_inputs(
             expansion_offset += additional;
         }
     }
+    apply_audio_inputs(config, &mut prepared, audios)?;
     super::validate_prompt_data(config, &prepared.tokens, &prepared.data)?;
     validate_conditioned_inputs(config, &prepared.tokens, &prepared.data, &prepared.conditioned_inputs)?;
+    validate_conditioned_audio_inputs(
+        config,
+        &prepared.tokens,
+        &prepared.data,
+        &prepared.conditioned_audio_inputs,
+        &prepared.conditioning,
+    )?;
     Ok(prepared)
 }
 
-pub(crate) fn validate_conditioned_inputs(
-    config: &ModelConfig, tokens: &[u32], data: &PromptData,
-    inputs: &[crate::frontend::images::PreparedImageInput],
+fn apply_audio_inputs(
+    config: &ModelConfig,
+    prepared: &mut PreparedInput,
+    audios: Vec<crate::frontend::audio::ProcessedAudioClip>,
 ) -> Result<()> {
-    let mut token_end = 0;
-    let mut feature_end = 0;
-    let vision = &config.contract.vision;
-    for input in inputs {
-        if input.token_span.start < token_end || input.token_span.start >= input.token_span.end
-            || input.token_span.end > tokens.len() || input.feature_range.start != feature_end
-            || input.feature_range.end.checked_sub(feature_end) != Some(input.geometry.tokens)
-            || input.geometry.tokens == 0 || input.geometry.tokens > vision.features_per_request
-            || input.geometry.patches > vision.patch_capacities.last().copied().unwrap_or(0)
-            || input.geometry.tokens.checked_mul(vision.patches_per_feature) != Some(input.geometry.patches)
-            || input.feature_range.end > tokens.len() || input.feature_range.end > i32::MAX as usize
+    let audio_cap = &config.contract.audio;
+    let audio_tokens_layout = config.contract.frontend.audio_tokens.as_ref();
+    let placeholder_id = audio_tokens_layout.map(|t| t.feature_token);
+    if audios.is_empty() {
+        if audio_cap.enabled()
+            && let Some(pid) = placeholder_id
+            && prepared.tokens.contains(&pid)
         {
-            return Err("conditioned input spans or features violate prompt geometry".into());
+            return Err("audio placeholder count does not match input audio clips".into());
         }
-        let indices = data.vision_token_indices.get(input.token_span.clone())
-            .ok_or("conditioned input has no prompt feature indices")?;
-        let mut seen = vec![false; input.geometry.tokens];
-        for index in indices.iter().copied().filter(|index| *index >= 0) {
-            let local = (index as usize).checked_sub(feature_end)
-                .filter(|local| *local < seen.len()).ok_or("conditioned feature belongs to another input")?;
-            if std::mem::replace(&mut seen[local], true) {
-                return Err("conditioned feature appears more than once in the prompt".into());
+        return Ok(());
+    }
+    if !audio_cap.enabled() {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Feature,
+            "model core does not support audio inputs",
+        ));
+    }
+    if audios.len() > audio_cap.max_clips {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Context,
+            format!(
+                "request contains {} audio clips, exceeding the prepared limit of {}",
+                audios.len(),
+                audio_cap.max_clips
+            ),
+        ));
+    }
+    let audio_layout =
+        audio_tokens_layout.ok_or("audio input contract lacks an audio token layout")?;
+    let feature_token = audio_layout.feature_token;
+    let envelope = audio_layout.start_token.zip(audio_layout.end_token);
+
+    let total_features: usize = audios.iter().map(|c| c.geometry.tokens).sum();
+    if total_features > audio_cap.features_per_request {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Context,
+            format!(
+                "audio clips require {total_features} features, exceeding the prepared limit of {}",
+                audio_cap.features_per_request
+            ),
+        ));
+    }
+
+    let has_vision_indices = !prepared.data.vision_token_indices.is_empty();
+    let has_positions = !prepared.data.positions.is_empty();
+    let placeholder_positions: Vec<usize> = prepared
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|&(pos, &id)| {
+            id == feature_token
+                && (!has_vision_indices || prepared.data.vision_token_indices[pos] < 0)
+        })
+        .map(|(pos, _)| pos)
+        .collect();
+    if placeholder_positions.len() != audios.len() {
+        return Err("audio placeholder count does not match input audio clips".into());
+    }
+
+    if audios.iter().any(|c| c.geometry.tokens == 0) {
+        return Err("audio clip produced zero feature tokens".into());
+    }
+    let old_len = prepared.tokens.len();
+    let envelope_extra = if envelope.is_some() { 2 } else { 0 };
+    let extra_total: usize = audios
+        .iter()
+        .map(|c| c.geometry.tokens + envelope_extra - 1)
+        .sum();
+    let new_len = old_len + extra_total;
+
+    let mut new_tokens = Vec::with_capacity(new_len);
+    let mut new_vision_indices = if has_vision_indices {
+        Vec::with_capacity(new_len)
+    } else {
+        Vec::new()
+    };
+    let mut new_audio_indices = Vec::with_capacity(new_len);
+    let mut new_positions = if has_positions {
+        Vec::with_capacity(new_len)
+    } else {
+        Vec::new()
+    };
+    let mut old_to_new = vec![0usize; old_len + 1];
+    let mut audio_iter = audios.into_iter();
+    let mut next_placeholder = 0usize;
+    let mut feature_cursor = 0usize;
+    let mut new_audio_expansions: Vec<(usize, usize)> = Vec::new();
+    let mut new_audio_conditioning: Vec<crate::cache::ConditioningEvent> = Vec::new();
+    let mut prepared_audio_inputs: Vec<crate::frontend::audio::PreparedAudioInput> = Vec::new();
+
+    // Map expanded index back to original rendered index before image expansions.
+    let map_to_original = |pos: usize, img_expansions: &[(usize, usize)]| -> usize {
+        let mut shift = 0usize;
+        for &(orig, add) in img_expansions {
+            if orig + shift < pos {
+                shift += add;
+            } else {
+                break;
             }
         }
-        if seen.iter().any(|seen| !seen) {
-            return Err("conditioned input features are absent from its prompt span".into());
+        pos.saturating_sub(shift)
+    };
+
+    let mut pos_delta = 0i64;
+    for old_idx in 0..old_len {
+        old_to_new[old_idx] = new_tokens.len();
+        if placeholder_positions.get(next_placeholder) == Some(&old_idx) {
+            let clip = audio_iter.next().unwrap();
+            let count = clip.geometry.tokens;
+            let span_start = new_tokens.len();
+            let additional = count + envelope_extra - 1;
+            let base_pos = if has_positions {
+                prepared.data.positions[old_idx][0] + pos_delta
+            } else {
+                0
+            };
+            let mut local_p = base_pos;
+            let mut push_token = |token: u32, audio_idx: i32| {
+                new_tokens.push(token);
+                if has_vision_indices {
+                    new_vision_indices.push(-1);
+                }
+                new_audio_indices.push(audio_idx);
+                if has_positions {
+                    new_positions.push([local_p; 3]);
+                    local_p += 1;
+                }
+            };
+            if let Some((start_tok, _)) = envelope {
+                push_token(start_tok, -1);
+            }
+            for offset in 0..count {
+                push_token(feature_token, (feature_cursor + offset) as i32);
+            }
+            if let Some((_, end_tok)) = envelope {
+                push_token(end_tok, -1);
+            }
+            let span_end = new_tokens.len();
+            pos_delta += additional as i64;
+            new_audio_conditioning.push(crate::cache::ConditioningEvent {
+                position: span_start as u64,
+                identity: clip.identity,
+            });
+            let orig_idx = map_to_original(old_idx, &prepared.token_expansions);
+            new_audio_expansions.push((orig_idx, additional));
+            prepared_audio_inputs.push(crate::frontend::audio::PreparedAudioInput {
+                clip,
+                token_span: span_start..span_end,
+                feature_range: feature_cursor..feature_cursor + count,
+            });
+            feature_cursor += count;
+            next_placeholder += 1;
+        } else {
+            new_tokens.push(prepared.tokens[old_idx]);
+            if has_vision_indices {
+                new_vision_indices.push(prepared.data.vision_token_indices[old_idx]);
+            }
+            new_audio_indices.push(-1);
+            if has_positions {
+                let p = prepared.data.positions[old_idx];
+                new_positions.push([p[0] + pos_delta, p[1] + pos_delta, p[2] + pos_delta]);
+            }
         }
-        token_end = input.token_span.end;
-        feature_end = input.feature_range.end;
     }
-    if data.vision_token_indices.iter().filter(|index| **index >= 0).count() != feature_end {
-        return Err("prompt features are not owned by conditioned input spans".into());
+    old_to_new[old_len] = new_tokens.len();
+
+    for span in &mut prepared.data.spans {
+        span.start = old_to_new[span.start];
+        span.end = old_to_new[span.end];
+    }
+    for input in &mut prepared.conditioned_inputs {
+        input.token_span.start = old_to_new[input.token_span.start];
+        input.token_span.end = old_to_new[input.token_span.end];
+    }
+    for event in &mut prepared.conditioning {
+        let old_pos = event.position as usize;
+        if let Some(&mapped) = old_to_new.get(old_pos) {
+            event.position = mapped as u64;
+        }
+    }
+    prepared.conditioning.extend(new_audio_conditioning);
+    prepared.conditioning.sort_by_key(|e| e.position);
+    prepared.token_expansions.extend(new_audio_expansions);
+    prepared.token_expansions.sort_by_key(|&(orig, _)| orig);
+    prepared.tokens = new_tokens;
+    if has_vision_indices {
+        prepared.data.vision_token_indices = new_vision_indices;
+    }
+    prepared.data.audio_token_indices = new_audio_indices;
+    if has_positions {
+        prepared.data.positions = new_positions;
+    }
+    prepared.conditioned_audio_inputs = prepared_audio_inputs;
+    Ok(())
+}
+
+fn validate_feature_span(
+    all_indices: &[i32],
+    token_span: std::ops::Range<usize>,
+    feature_start: usize,
+    feature_count: usize,
+    require_monotonic: bool,
+) -> Result<()> {
+    let indices = all_indices
+        .get(token_span)
+        .ok_or("conditioned input has no prompt feature indices")?;
+    let mut seen = vec![false; feature_count];
+    let mut expected_local = 0usize;
+    for index in indices.iter().copied().filter(|index| *index >= 0) {
+        let local = (index as usize)
+            .checked_sub(feature_start)
+            .filter(|local| *local < seen.len())
+            .ok_or("conditioned feature belongs to another input")?;
+        if std::mem::replace(&mut seen[local], true) {
+            return Err("conditioned feature appears more than once in the prompt".into());
+        }
+        if require_monotonic && local != expected_local {
+            return Err(
+                "conditioned audio feature indices must be strictly monotonic within each span"
+                    .into(),
+            );
+        }
+        expected_local += 1;
+    }
+    if seen.iter().any(|seen| !seen) {
+        return Err("conditioned input features are absent from its prompt span".into());
+    }
+    Ok(())
+}
+
+fn validate_conditioned_spans<T>(
+    tokens_len: usize,
+    all_indices: &[i32],
+    inputs: &[T],
+    require_monotonic: bool,
+    geometry_err: &'static str,
+    ownership_err: &'static str,
+    mut inspect: impl FnMut(&T) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)>,
+) -> Result<()> {
+    let mut token_end = 0usize;
+    let mut feature_end = 0usize;
+    for input in inputs {
+        let Some((token_span, feature_range, feature_count)) = inspect(input) else {
+            return Err(geometry_err.into());
+        };
+        if token_span.start < token_end
+            || token_span.start >= token_span.end
+            || token_span.end > tokens_len
+            || feature_range.start != feature_end
+            || feature_range.end.checked_sub(feature_end) != Some(feature_count)
+            || feature_count == 0
+            || feature_range.end > i32::MAX as usize
+        {
+            return Err(geometry_err.into());
+        }
+        validate_feature_span(
+            all_indices,
+            token_span.clone(),
+            feature_end,
+            feature_count,
+            require_monotonic,
+        )?;
+        token_end = token_span.end;
+        feature_end = feature_range.end;
+    }
+    if all_indices.iter().filter(|index| **index >= 0).count() != feature_end {
+        return Err(ownership_err.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_conditioned_inputs(
+    config: &ModelConfig,
+    tokens: &[u32],
+    data: &PromptData,
+    inputs: &[crate::frontend::images::PreparedImageInput],
+) -> Result<()> {
+    let vision = &config.contract.vision;
+    let max_patches = vision.patch_capacities.last().copied().unwrap_or(0);
+    validate_conditioned_spans(
+        tokens.len(),
+        &data.vision_token_indices,
+        inputs,
+        false,
+        "conditioned input spans or features violate prompt geometry",
+        "prompt features are not owned by conditioned input spans",
+        |input| {
+            let valid = input.geometry.tokens <= vision.features_per_request
+                && input.geometry.patches <= max_patches
+                && input
+                    .geometry
+                    .tokens
+                    .checked_mul(vision.patches_per_feature)
+                    == Some(input.geometry.patches)
+                && input.feature_range.end <= tokens.len();
+            valid.then(|| {
+                (
+                    input.token_span.clone(),
+                    input.feature_range.clone(),
+                    input.geometry.tokens,
+                )
+            })
+        },
+    )
+}
+
+pub(crate) fn validate_conditioned_audio_inputs(
+    config: &ModelConfig,
+    tokens: &[u32],
+    data: &PromptData,
+    inputs: &[crate::frontend::audio::PreparedAudioInput],
+    conditioning: &[crate::cache::ConditioningEvent],
+) -> Result<()> {
+    let audio = &config.contract.audio;
+    if !inputs.is_empty() && !audio.enabled() {
+        return Err("conditioned audio inputs require prepared audio capabilities".into());
+    }
+    if inputs.len() > audio.max_clips {
+        return Err("conditioned audio clip count exceeds prepared limit".into());
+    }
+    let max_frames = audio.frame_capacities.last().copied().unwrap_or(0);
+    validate_conditioned_spans(
+        tokens.len(),
+        &data.audio_token_indices,
+        inputs,
+        true,
+        "conditioned audio spans or features violate prompt geometry",
+        "prompt audio features are not owned by conditioned audio spans",
+        |input| {
+            let frames = input.clip.geometry.frames;
+            let clip_tokens = input.clip.geometry.tokens;
+            let valid = frames > 0
+                && frames <= max_frames
+                && clip_tokens == frames.div_ceil(audio.frames_per_feature)
+                && frames.checked_mul(audio.mel_bins) == Some(input.clip.mel_features.len())
+                && input.feature_range.end <= audio.features_per_request;
+            valid.then(|| {
+                (
+                    input.token_span.clone(),
+                    input.feature_range.clone(),
+                    clip_tokens,
+                )
+            })
+        },
+    )?;
+    for input in inputs {
+        let mut matched = false;
+        for event in conditioning {
+            if event.position == input.token_span.start as u64 {
+                if event.identity != input.clip.identity {
+                    return Err(
+                        "prompt conditioning identity does not match conditioned audio clip".into(),
+                    );
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err("conditioned audio clip lacks a matching conditioning event".into());
+        }
     }
     Ok(())
 }
@@ -223,6 +573,7 @@ pub fn declared_control_tokens(
         tokens.extend(frontend.encode(marker, false)?);
     }
     tokens.extend(syntax.image_tokens.iter().flat_map(super::contract::ImageTokenLayout::token_ids));
+    tokens.extend(syntax.audio_tokens.iter().flat_map(super::contract::AudioTokenLayout::token_ids));
     Ok(tokens)
 }
 
@@ -485,7 +836,8 @@ mod tests {
             };
             let processor = ImageProcessor::load(settings, limits).unwrap();
             let text = format!("a{placeholder}b{placeholder}c{placeholder}d");
-            let rendered = RenderedPrompt { message_boundaries: Vec::new(), token_ids: frontend.encode(&text, false).unwrap(),
+            let rendered = RenderedPrompt {
+                audio_sources: vec![], message_boundaries: Vec::new(), token_ids: frontend.encode(&text, false).unwrap(),
                 text, image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![] };
             let images = (0..3).map(|i| RgbImage::new(64, 64, vec![i; 64 * 64 * 3]).unwrap()).collect();
             let prepared = prepare_input(&config, &frontend, Some(&processor), &rendered, images).unwrap();
@@ -587,7 +939,8 @@ mod tests {
             let prefix = config.contract.frontend.assistant_marker.clone() + protocol;
             let mut token_ids = frontend.encode(&prefix, false).unwrap();
             token_ids.extend(literal.bytes().map(u32::from));
-            let rendered = RenderedPrompt { message_boundaries: Vec::new(),
+            let rendered = RenderedPrompt {
+                audio_sources: vec![], message_boundaries: Vec::new(),
                 image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                 text: prefix + literal,
                 token_ids,
@@ -725,6 +1078,7 @@ mod tests {
         .unwrap()
         .frontend;
         let rendered = RenderedPrompt {
+            audio_sources: vec![],
             message_boundaries: Vec::new(),
             image_sources: vec![],
             image_checkpoint_hints: vec![],
@@ -832,7 +1186,8 @@ mod tests {
                 .iter()
                 .find(|case| case["name"] == name)
                 .unwrap();
-            let rendered = RenderedPrompt { message_boundaries: Vec::new(),
+            let rendered = RenderedPrompt {
+                audio_sources: vec![], message_boundaries: Vec::new(),
                 image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                 text: case["rendered"].as_str().unwrap().into(),
                 token_ids: vec![],
@@ -868,7 +1223,8 @@ mod tests {
                     true,
                 ),
             ] {
-                let rendered = RenderedPrompt { message_boundaries: Vec::new(),
+                let rendered = RenderedPrompt {
+                    audio_sources: vec![], message_boundaries: Vec::new(),
                     image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                     text: format!("<|im_start|>{role}\nliteral <think><|im_end|>\n{suffix}"),
                     token_ids: vec![],
@@ -892,7 +1248,8 @@ mod tests {
             }
         }
         let messages = vec![json!({"role":"user","content":"<think>"})];
-        let rendered = RenderedPrompt { message_boundaries: Vec::new(),
+        let rendered = RenderedPrompt {
+            audio_sources: vec![], message_boundaries: Vec::new(),
             image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
             text: "<|im_start|>user\n<think>".into(),
             token_ids: vec![],
@@ -943,7 +1300,8 @@ mod tests {
                 ("<think>".into(), OutputStart::Reasoning),
                 ("</think>".into(), OutputStart::Content),
             ] {
-                let rendered = RenderedPrompt { message_boundaries: Vec::new(),
+                let rendered = RenderedPrompt {
+                    audio_sources: vec![], message_boundaries: Vec::new(),
                     image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                     text: format!("<｜User｜>Hello<｜Assistant｜>{suffix}"),
                     token_ids: vec![],
@@ -1003,6 +1361,7 @@ mod tests {
             ),
         ] {
             let rendered = RenderedPrompt {
+                audio_sources: vec![],
                 message_boundaries: Vec::new(),
                 image_sources: vec![],
                 image_checkpoint_hints: vec![],
@@ -1066,6 +1425,7 @@ mod tests {
             let at = text.rfind(spelled).unwrap();
             for (ordinary, expected) in [(vec![], templated), (vec![at..at + spelled.len()], requested)] {
                 let rendered = RenderedPrompt {
+                    audio_sources: vec![],
                     message_boundaries: Vec::new(),
                     image_sources: vec![],
                     image_checkpoint_hints: vec![],
@@ -1113,6 +1473,7 @@ mod tests {
             let mut config = super::super::tests::config();
             config.contract.frontend = syntax.clone();
             let rendered = RenderedPrompt {
+                audio_sources: vec![],
                 message_boundaries: Vec::new(),
                 image_sources: vec![],
                 image_checkpoint_hints: vec![],
@@ -1191,6 +1552,7 @@ mod tests {
         // 91x37 under max_soft_tokens=280 resizes to 260 soft tokens (262-token envelope).
         let text = "Compare <|image|> and <|image|>".to_string();
         let rendered = RenderedPrompt {
+            audio_sources: vec![],
             token_ids: frontend.encode(&text, false).unwrap(),
             message_boundaries: vec![],
             text,
@@ -1340,5 +1702,385 @@ mod tests {
         for (event, input) in prepared.conditioning.iter().zip(&prepared.conditioned_inputs) {
             assert_eq!(event.position, (input.token_span.start + 1) as u64);
         }
+    }
+
+    #[test]
+    fn simultaneous_vision_and_audio_prompt_expansion_preserves_disjoint_indices_and_spans() {
+        use crate::frontend::{
+            audio::{AudioGeometry, ProcessedAudioClip},
+            images::{AreaBudgetImageSettings, ImageInput, ImageLimits, ImageSettings, ImageSource, RgbImage},
+        };
+        use crate::model::{
+            AudioCapabilities, VisionCapabilities,
+            contract::{AudioPreparationKind, AudioTokenLayout, ImagePreparationKind, ImageSpan, ImageTokenLayout},
+        };
+
+        let frontend = image_frontend();
+        let tok_id = |s: &str| frontend.encode(s, false).unwrap()[0];
+        let mut config = super::super::tests::config();
+        config.limits.max_sequence_tokens = 8192;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1000;
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 280,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![64, 280],
+            patch_features: 768,
+        };
+        config.contract.audio = AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 750,
+            max_clips: 2,
+            frames_per_feature: 4,
+            frame_capacities: vec![256, 3000],
+            mel_bins: 128,
+        };
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::AreaBudget);
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Bracketed);
+        config.contract.frontend.position_dimensions = 0;
+        config.contract.frontend.rejected_tokens.clear();
+        let boi = tok_id("<|image>");
+        let img_tok = tok_id("<|image|>");
+        let eoi = tok_id("<image|>");
+        let boa = tok_id("<|media_begin|>");
+        let aud_tok = tok_id("<|media_content|>");
+        let eoa = tok_id("<|media_end|>");
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: img_tok,
+            span: Some(ImageSpan {
+                start_token: boi,
+                end_token: eoi,
+                max_tokens: 282,
+                interior_tokens: vec![],
+                unscoped_tokens: vec![],
+            }),
+        });
+        config.contract.frontend.audio_preparation = Some(AudioPreparationKind::Gemma4);
+        config.contract.frontend.audio_tokens = Some(AudioTokenLayout {
+            feature_token: aud_tok,
+            start_token: Some(boa),
+            end_token: Some(eoa),
+        });
+
+        let img_proc = ImageProcessor::load(
+            ImageSettings::AreaBudget(AreaBudgetImageSettings {
+                patch_size: 16,
+                pooling_kernel_size: 2,
+                max_soft_tokens: 70,
+            }),
+            ImageLimits {
+                max_patches_per_image: 280,
+                max_total_patches: 280,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let rgb = std::sync::Arc::new(RgbImage::new(32, 32, vec![100; 32 * 32 * 3]).unwrap());
+        let img_input = ImageInput {
+            description: img_proc.describe_image(&rgb).unwrap(),
+            source: ImageSource::Decoded(rgb.clone()),
+        };
+        let audio_clip = ProcessedAudioClip {
+            geometry: AudioGeometry {
+                frames: 12,
+                tokens: 3,
+            },
+            mel_features: std::sync::Arc::from(vec![0.25; 12 * 128]),
+            identity: [42u8; 32],
+        };
+
+        // Audio placeholder BEFORE Image placeholder:
+        // [0, aud_tok, img_tok, 1]
+        let rendered = RenderedPrompt {
+            audio_sources: vec![],
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            text: "a <|media_content|> <|image|> b".into(),
+            token_ids: vec![0, aud_tok, img_tok, 1],
+            message_boundaries: vec![],
+            ordinary: vec![],
+        };
+        let img_tokens = img_input.description.geometry.tokens;
+        assert!(img_tokens > 0);
+        let prepared = prepare_multimodal_inputs(
+            &config,
+            &frontend,
+            Some(&img_proc),
+            &rendered,
+            vec![img_input],
+            vec![audio_clip],
+        )
+        .unwrap();
+
+        // Audio expands aud_tok -> [boa, aud_tok x 3, eoa] at indices 1..6 (audio features 0..3).
+        // Image expands img_tok -> [boi, img_tok x img_tokens, eoi] at indices 6..(8 + img_tokens).
+        let mut expected_tokens = vec![0, boa, aud_tok, aud_tok, aud_tok, eoa, boi];
+        expected_tokens.extend(std::iter::repeat_n(img_tok, img_tokens));
+        expected_tokens.extend([eoi, 1]);
+        assert_eq!(prepared.tokens, expected_tokens);
+
+        let mut expected_audio = vec![-1, -1, 0, 1, 2, -1, -1];
+        expected_audio.extend(std::iter::repeat_n(-1, img_tokens + 2));
+        assert_eq!(prepared.data.audio_token_indices, expected_audio);
+
+        let mut expected_vision = vec![-1; 7];
+        expected_vision.extend(0..(img_tokens as i32));
+        expected_vision.extend([-1, -1]);
+        assert_eq!(prepared.data.vision_token_indices, expected_vision);
+
+        // Zero overlap between vision and audio token indices!
+        for (v, a) in prepared
+            .data
+            .vision_token_indices
+            .iter()
+            .zip(&prepared.data.audio_token_indices)
+        {
+            assert!(!(*v >= 0 && *a >= 0), "vision and audio indices collided!");
+        }
+        // Vision atomic span and conditioned_inputs token_span shifted cleanly to 6..(8 + img_tokens).
+        let img_end = 8 + img_tokens;
+        assert_eq!(prepared.data.spans, vec![6..img_end]);
+        assert_eq!(prepared.conditioned_inputs[0].token_span, 6..img_end);
+        assert_eq!(prepared.conditioned_audio_inputs[0].token_span, 1..6);
+        assert_eq!(prepared.conditioned_audio_inputs[0].feature_range, 0..3);
+        // Conditioning events sorted by position: audio at 1, image at 6.
+        assert_eq!(prepared.conditioning.len(), 2);
+        assert_eq!(prepared.conditioning[0].position, 1);
+        assert_eq!(prepared.conditioning[1].position, 6);
+
+        // Zero-token audio clip must be rejected cleanly without underflow even with no envelope tokens.
+        let mut no_env_cfg = config.clone();
+        no_env_cfg.contract.frontend.audio_tokens.as_mut().unwrap().start_token = None;
+        no_env_cfg.contract.frontend.audio_tokens.as_mut().unwrap().end_token = None;
+        let zero_clip = ProcessedAudioClip {
+            geometry: AudioGeometry {
+                frames: 0,
+                tokens: 0,
+            },
+            mel_features: std::sync::Arc::from([]),
+            identity: [0u8; 32],
+        };
+        let audio_only_rendered = RenderedPrompt {
+            audio_sources: vec![],
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            text: "a <|media_content|> b".into(),
+            token_ids: vec![0, aud_tok, 1],
+            message_boundaries: vec![],
+            ordinary: vec![],
+        };
+        let err = prepare_multimodal_inputs(
+            &no_env_cfg,
+            &frontend,
+            Some(&img_proc),
+            &audio_only_rendered,
+            vec![],
+            vec![zero_clip],
+        )
+        .err()
+        .expect("expected zero-token audio clip error");
+        assert!(
+            err.to_string().contains("zero feature tokens"),
+            "unexpected error: {err}"
+        );
+
+        // Image placeholder BEFORE audio placeholder with 3D positions (Qwen layout):
+        // exercises `map_to_original` shift across preceding image expansion and 3D position updates.
+        let qwen_img_tok = tok_id("<|image_pad|>");
+        let qwen_vid_tok = tok_id("<|video_pad|>");
+        let qwen_proc = ImageProcessor::load(
+            ImageSettings::Qwen(crate::frontend::images::QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65536,
+                position_side: 48,
+                image_token_id: qwen_img_tok,
+                video_token_id: qwen_vid_tok,
+            }),
+            ImageLimits {
+                max_patches_per_image: 280,
+                max_total_patches: 280,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let mut cfg_3d = config.clone();
+        cfg_3d.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        cfg_3d.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        cfg_3d.contract.frontend.position_dimensions = 3;
+        cfg_3d.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: qwen_img_tok,
+            span: None,
+        });
+        let img_before_audio_rendered = RenderedPrompt {
+            audio_sources: vec![],
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            text: "a <|image_pad|> <|media_content|> b".into(),
+            token_ids: vec![0, qwen_img_tok, aud_tok, 1],
+            message_boundaries: vec![],
+            ordinary: vec![],
+        };
+        let qwen_rgb = std::sync::Arc::new(RgbImage::new(64, 64, vec![100; 64 * 64 * 3]).unwrap());
+        let img_input_3d = ImageInput {
+            description: qwen_proc.describe_image(&qwen_rgb).unwrap(),
+            source: ImageSource::Decoded(qwen_rgb),
+        };
+        let qwen_img_tokens = img_input_3d.description.geometry.tokens;
+        let audio_clip_3d = ProcessedAudioClip {
+            geometry: AudioGeometry {
+                frames: 12,
+                tokens: 3,
+            },
+            mel_features: std::sync::Arc::from(vec![0.25; 12 * 128]),
+            identity: [99u8; 32],
+        };
+        let prepared_3d = prepare_multimodal_inputs(
+            &cfg_3d,
+            &frontend,
+            Some(&qwen_proc),
+            &img_before_audio_rendered,
+            vec![img_input_3d],
+            vec![audio_clip_3d],
+        )
+        .unwrap();
+        let img_additional = qwen_img_tokens - 1;
+        let audio_start = 1 + qwen_img_tokens;
+        let audio_end = audio_start + 5;
+        assert_eq!(prepared_3d.token_expansions, vec![(1, img_additional), (2, 4)]);
+        assert_eq!(prepared_3d.conditioned_inputs[0].token_span, 1..audio_start);
+        assert_eq!(prepared_3d.conditioned_audio_inputs[0].token_span, audio_start..audio_end);
+        assert_eq!(prepared_3d.conditioning.len(), 2);
+        assert_eq!(prepared_3d.conditioning[0].position, 1);
+        assert_eq!(prepared_3d.conditioning[1].position, audio_start as u64);
+        assert_eq!(prepared_3d.data.positions.len(), prepared_3d.tokens.len());
+        let audio_base = prepared_3d.data.positions[audio_start][0];
+        assert!(audio_base > 0);
+        for offset in 0..5usize {
+            assert_eq!(
+                prepared_3d.data.positions[audio_start + offset],
+                [audio_base + offset as i64; 3]
+            );
+        }
+        assert_eq!(
+            prepared_3d.data.positions[audio_end],
+            [audio_base + 5; 3]
+        );
+
+        // Literal audio placeholder token with empty audio inputs must be rejected.
+        let literal_err = prepare_multimodal_inputs(
+            &config,
+            &frontend,
+            Some(&img_proc),
+            &audio_only_rendered,
+            vec![],
+            vec![],
+        )
+        .err()
+        .expect("expected literal audio placeholder rejection");
+        assert!(
+            literal_err
+                .to_string()
+                .contains("audio placeholder count does not match"),
+            "unexpected error: {literal_err}"
+        );
+    }
+
+    #[test]
+    fn validate_conditioned_audio_inputs_rejects_non_monotonic_feature_indices() {
+        use crate::cache::ConditioningEvent;
+        use crate::frontend::audio::{AudioGeometry, PreparedAudioInput, ProcessedAudioClip};
+        use crate::model::AudioCapabilities;
+        use crate::model::contract::AudioTokenLayout;
+
+        let mut cfg = crate::model::tests::config();
+        cfg.contract.vision = crate::model::VisionCapabilities::disabled();
+        cfg.contract.frontend.image_tokens = None;
+        cfg.contract.audio = AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 16,
+            max_clips: 2,
+            frames_per_feature: 4,
+            frame_capacities: vec![256],
+            mel_bins: 128,
+        };
+        cfg.contract.frontend.audio_tokens = Some(AudioTokenLayout {
+            feature_token: 20,
+            start_token: Some(19),
+            end_token: Some(21),
+        });
+
+        let make_clip = |id: u8, token_span, feature_range| PreparedAudioInput {
+            clip: ProcessedAudioClip {
+                geometry: AudioGeometry { frames: 8, tokens: 2 },
+                mel_features: std::sync::Arc::from(vec![0.0; 8 * 128]),
+                identity: [id; 32],
+            },
+            token_span,
+            feature_range,
+        };
+
+        let tokens = vec![1, 19, 20, 20, 21, 2];
+        let inputs = vec![make_clip(0xAB, 1..5, 0..2)];
+        let conditioning = vec![ConditioningEvent {
+            position: 1,
+            identity: [0xAB; 32],
+        }];
+        let mut data = PromptData {
+            positions: (0..tokens.len()).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: vec![-1, -1, 0, 1, -1, -1],
+            spans: vec![],
+        };
+        validate_conditioned_audio_inputs(&cfg, &tokens, &data, &inputs, &conditioning).unwrap();
+
+        // Reversing [0, 1] -> [1, 0] keeps identical tokens and conditioning events, so it must be rejected.
+        data.audio_token_indices = vec![-1, -1, 1, 0, -1, -1];
+        let err = validate_conditioned_audio_inputs(&cfg, &tokens, &data, &inputs, &conditioning)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("strictly monotonic"),
+            "unexpected error: {err}"
+        );
+
+        // Multi-clip canonical ordering passes, while reversing the second clip [2, 3] -> [3, 2] fails.
+        let multi_tokens = vec![1, 19, 20, 20, 21, 19, 20, 20, 21, 2];
+        let multi_inputs = vec![
+            make_clip(0xAB, 1..5, 0..2),
+            make_clip(0xCD, 5..9, 2..4),
+        ];
+        let multi_cond = vec![
+            ConditioningEvent { position: 1, identity: [0xAB; 32] },
+            ConditioningEvent { position: 5, identity: [0xCD; 32] },
+        ];
+        let mut multi_data = PromptData {
+            positions: (0..multi_tokens.len()).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: vec![-1, -1, 0, 1, -1, -1, 2, 3, -1, -1],
+            spans: vec![],
+        };
+        validate_conditioned_audio_inputs(
+            &cfg,
+            &multi_tokens,
+            &multi_data,
+            &multi_inputs,
+            &multi_cond,
+        )
+        .unwrap();
+        multi_data.audio_token_indices = vec![-1, -1, 0, 1, -1, -1, 3, 2, -1, -1];
+        assert!(
+            validate_conditioned_audio_inputs(
+                &cfg,
+                &multi_tokens,
+                &multi_data,
+                &multi_inputs,
+                &multi_cond,
+            )
+            .is_err()
+        );
     }
 }

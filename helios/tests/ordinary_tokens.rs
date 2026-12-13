@@ -500,6 +500,7 @@ fn check_native(
             image_placeholder_token_id,
             template_encoding: Default::default(),
             image: None,
+            audio: None,
         },
     )
     .unwrap();

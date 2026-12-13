@@ -31,10 +31,11 @@ pub use packing::Inputs;
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
 #[cfg(feature = "server")]
 pub use prompt::{
-    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
+    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_multimodal_inputs,
+    prepare_output, reasoning_delimiter_tokens,
 };
 #[cfg(feature = "server")]
-pub(crate) use prompt::validate_conditioned_inputs;
+pub(crate) use prompt::{validate_conditioned_audio_inputs, validate_conditioned_inputs};
 
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -101,6 +102,56 @@ impl VisionCapabilities {
             || self.patch_capacities.windows(2).any(|p| p[0] >= p[1])
         {
             return Err("invalid prepared vision capabilities".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(default, deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioCapabilities {
+    pub feature_slots: usize,
+    pub features_per_request: usize,
+    pub max_clips: usize,
+    pub frames_per_feature: usize,
+    pub frame_capacities: Vec<usize>,
+    pub mel_bins: usize,
+}
+
+impl AudioCapabilities {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.max_clips > 0
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self == &Self::disabled() {
+            return Ok(());
+        }
+        if self.feature_slots == 0
+            || self.feature_slots > crate::execution::REQUEST_LANES
+            || self.frames_per_feature == 0
+            || self.mel_bins == 0
+            || self.max_clips == 0
+            || self.features_per_request == 0
+            || self.frame_capacities.is_empty()
+            || self
+                .frame_capacities
+                .iter()
+                .any(|n| *n == 0 || !n.is_multiple_of(self.frames_per_feature))
+            || self.frame_capacities.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err("invalid prepared audio capabilities".into());
         }
         Ok(())
     }
@@ -306,12 +357,14 @@ impl ModelConfig {
 pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
+    pub audio_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
 }
 
 impl PromptData {
     pub fn is_image_position(&self, position: usize) -> bool {
         self.vision_token_indices.get(position).is_some_and(|index| *index >= 0)
+            || self.audio_token_indices.get(position).is_some_and(|index| *index >= 0)
             || self.spans.iter().any(|span| span.contains(&position))
     }
 }
@@ -324,6 +377,7 @@ pub struct PreparedInput {
     pub data: PromptData,
     pub conditioning: Vec<crate::cache::ConditioningEvent>,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
+    pub conditioned_audio_inputs: Vec<crate::frontend::audio::PreparedAudioInput>,
 }
 
 pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
@@ -332,6 +386,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
         vocabulary: config.contract.vocabulary,
         page_tokens: config.contract.cache.page_tokens,
         vision: config.contract.vision.clone(),
+        audio: config.contract.audio.clone(),
         draft_pages_per_request: config
             .contract
             .cache
@@ -444,25 +499,31 @@ pub fn validate_continuation_prompt_data(
     initial_prompt_tokens: usize,
 ) -> Result<()> {
     let positions = config.contract.frontend.position_dimensions;
+    let indices_invalid = |indices: &[i32], enabled: bool, limit: usize| {
+        !indices.is_empty()
+            && (indices.len() != tokens.len()
+                || indices.iter().enumerate().any(|(position, i)| {
+                    *i < -1
+                        || (*i >= 0
+                            && (!enabled || position >= initial_prompt_tokens || *i as usize >= limit))
+                }))
+    };
     if (initial_prompt_tokens == 0 && !tokens.is_empty())
         || initial_prompt_tokens > tokens.len()
         || (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()
                 || data.positions.iter().flatten().any(|p| *p < 0)))
-        || (!data.vision_token_indices.is_empty()
-            && (data.vision_token_indices.len() != tokens.len()
-                || data
-                    .vision_token_indices
-                    .iter()
-                    .enumerate()
-                    .any(|(position, i)| {
-                        *i < -1
-                            || (*i >= 0
-                                && (!config.contract.vision.enabled()
-                                    || position >= initial_prompt_tokens
-                                    || *i as usize >= initial_prompt_tokens))
-                    })))
+        || indices_invalid(
+            &data.vision_token_indices,
+            config.contract.vision.enabled(),
+            initial_prompt_tokens,
+        )
+        || indices_invalid(
+            &data.audio_token_indices,
+            config.contract.audio.enabled(),
+            config.contract.audio.features_per_request,
+        )
         || data.spans.windows(2).any(|p| p[0].end > p[1].start)
         || data.spans.iter().any(|s| {
             s.start >= s.end
@@ -476,20 +537,18 @@ pub fn validate_continuation_prompt_data(
     {
         return Err("prompt arrays violate prepared geometry".into());
     }
+    let feature_tokens_match = |indices: &[i32], feature_token: u32| {
+        indices.len() == tokens.len()
+            && !tokens.iter().zip(indices).enumerate().any(|(position, (token, index))| {
+                if position < initial_prompt_tokens {
+                    (*token == feature_token) != (*index >= 0)
+                } else {
+                    *index != -1
+                }
+            })
+    };
     if let Some(layout) = &config.contract.frontend.image_tokens {
-        if data.vision_token_indices.len() != tokens.len()
-            || tokens
-                .iter()
-                .zip(&data.vision_token_indices)
-                .enumerate()
-                .any(|(position, (token, index))| {
-                    if position < initial_prompt_tokens {
-                        (*token == layout.feature_token) != (*index >= 0)
-                    } else {
-                        *index != -1
-                    }
-                })
-        {
+        if !feature_tokens_match(&data.vision_token_indices, layout.feature_token) {
             return Err("image feature tokens do not match their feature indices".into());
         }
         if let Some(span) = &layout.span {
@@ -524,6 +583,18 @@ pub fn validate_continuation_prompt_data(
             return Err("image layout does not declare atomic spans".into());
         }
     }
+    if let Some(layout) = &config.contract.frontend.audio_tokens {
+        if data.audio_token_indices.is_empty() {
+            if tokens[..initial_prompt_tokens]
+                .iter()
+                .any(|token| *token == layout.feature_token)
+            {
+                return Err("audio feature tokens do not match their feature indices".into());
+            }
+        } else if !feature_tokens_match(&data.audio_token_indices, layout.feature_token) {
+            return Err("audio feature tokens do not match their feature indices".into());
+        }
+    }
     Ok(())
 }
 
@@ -533,6 +604,8 @@ pub fn prompt_metadata(data: &mut PromptData) -> admission::PromptMetadataMut<'_
         positions: (!data.positions.is_empty()).then_some(&mut data.positions),
         vision_token_indices: (!data.vision_token_indices.is_empty())
             .then_some(&mut data.vision_token_indices),
+        audio_token_indices: (!data.audio_token_indices.is_empty())
+            .then_some(&mut data.audio_token_indices),
     }
 }
 

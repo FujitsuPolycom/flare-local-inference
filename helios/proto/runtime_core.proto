@@ -275,6 +275,7 @@ message ModelContract {
   repeated CoreParameter core_parameters = 8;
   // Step bounds for iterative graph families such as diffusion; absent otherwise.
   IterationBounds iteration_bounds = 9;
+  AudioCapacity audio = 10;
 }
 message IterationBounds {
   uint32 default_steps = 1;
@@ -299,6 +300,14 @@ message VisionCapacity {
   repeated uint64 patch_capacities = 4;
   // Float32 elements per vision patch; zero inherits the layout's legacy width.
   uint64 patch_features = 6;
+}
+message AudioCapacity {
+  uint64 feature_slots = 1;
+  uint64 features_per_request = 2;
+  uint64 max_clips = 3;
+  uint64 frames_per_feature = 4;
+  repeated uint64 frame_capacities = 5;
+  uint64 mel_bins = 6;
 }
 enum HistoryKind {
   HISTORY_UNSPECIFIED = 0;
@@ -400,6 +409,9 @@ enum ValueSource {
   IMAGE_WIDTH = 46;
   // Target output image height in pixels.
   IMAGE_HEIGHT = 47;
+  AUDIO_FEATURE_INDEX = 48;
+  AUDIO_FEATURE_SLOT = 49;
+  AUDIO_TENSOR = 50;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -457,6 +469,7 @@ enum GraphOperation {
   DIFFUSION_ENCODE = 15;
   DIFFUSION_DENOISE = 16;
   DIFFUSION_DECODE = 17;
+  AUDIO = 18;
 }
 enum OutputKind {
   OUTPUT_KIND_UNSPECIFIED = 0;
@@ -538,6 +551,10 @@ enum ImageLayoutKind {
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
 }
+enum AudioPreparationKind {
+  AUDIO_PREPARATION_UNSPECIFIED = 0;
+  GEMMA4_AUDIO_PREPARATION = 1;
+}
 message ToolParser {
   ToolParserKind kind = 1;
   uint32 wrapping_newlines = 2;
@@ -572,6 +589,11 @@ message ImageTokenLayout {
   uint32 feature_token = 1;
   ImageSpan span = 2;
 }
+message AudioTokenLayout {
+  uint32 feature_token = 1;
+  optional uint32 start_token = 2;
+  optional uint32 end_token = 3;
+}
 message FrontendContract {
   ToolParser tools = 1;
   ReasoningParser reasoning = 2;
@@ -583,6 +605,8 @@ message FrontendContract {
   repeated string message_end_markers = 8;
   PrefixBoundary prefix_boundary = 9;
   ImageTokenLayout image_tokens = 10;
+  optional AudioPreparationKind audio_preparation = 11;
+  AudioTokenLayout audio_tokens = 12;
 }
 message Cluster {
   uint32 world = 1;
@@ -626,6 +650,7 @@ message FrontendSettings {
   TemplateEncoding template_encoding = 4;
   PromptEncoder prompt_encoder = 5;
   optional uint32 image_placeholder_token_id = 6;
+  AudioSettings audio = 7;
 }
 enum PromptEncoder {
   PROMPT_JINJA = 0;
@@ -698,6 +723,22 @@ message MimoImageSettings {
   uint64 max_pixels = 2;
   repeated float image_mean = 3;
   repeated float image_std = 4;
+}
+message AudioSettings {
+  oneof profile {
+    Gemma4AudioSettings gemma4 = 1;
+  }
+}
+message Gemma4AudioSettings {
+  uint32 sample_rate_hz = 1;
+  uint32 frame_length = 2;
+  uint32 hop_length = 3;
+  uint32 fft_length = 4;
+  uint32 n_mels = 5;
+  float min_frequency = 6;
+  float max_frequency = 7;
+  float mel_floor = 8;
+  uint32 max_audio_tokens = 9;
 }
 message Engram {
   // Raw token ID to normalized vocabulary ID; normalization runs only during preparation.

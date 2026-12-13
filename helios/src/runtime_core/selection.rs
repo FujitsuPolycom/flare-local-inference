@@ -163,6 +163,7 @@ impl LoadOptions {
                 .is_ok_and(crate::execution::GraphKind::is_text_forward)
         });
         let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
+        let has_audio = execution.graphs.iter().any(|g| g.kind == "audio");
         let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
         if zero_kv
             && (self.prefix_cache.enabled()
@@ -302,6 +303,7 @@ impl LoadOptions {
             let mut saw_diffusion = false;
             let mut saw_text = false;
             let mut saw_vision = false;
+            let mut saw_audio = false;
             let mut saw_text_lifecycle = false;
             for graph in &execution.graphs {
                 use crate::execution::GraphKind;
@@ -310,6 +312,8 @@ impl LoadOptions {
                     saw_diffusion = true;
                 } else if kind == GraphKind::Vision {
                     saw_vision = true;
+                } else if kind == GraphKind::Audio {
+                    saw_audio = true;
                 } else if kind.is_text_forward() {
                     saw_text = true;
                 } else {
@@ -344,7 +348,7 @@ impl LoadOptions {
                                 })
                         }
                     }
-                    GraphKind::ScoredPrefill | GraphKind::Vision => {
+                    GraphKind::ScoredPrefill | GraphKind::Vision | GraphKind::Audio => {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
                     }
                     GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
@@ -395,7 +399,11 @@ impl LoadOptions {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }
-            if saw_diffusion != has_diffusion || saw_text != has_text || saw_vision != has_vision {
+            if saw_diffusion != has_diffusion
+                || saw_text != has_text
+                || saw_vision != has_vision
+                || saw_audio != has_audio
+            {
                 return Err(invalid("selected graph families differ between ranks"));
             }
             if !saw_text && saw_text_lifecycle {
@@ -470,6 +478,11 @@ impl LoadOptions {
             if saw_vision && !execution.graphs.iter().any(|g| g.kind == "vision") {
                 return Err(invalid(format!(
                     "rank {rank} lacks vision graph within selected geometry"
+                )));
+            }
+            if saw_audio && !execution.graphs.iter().any(|g| g.kind == "audio") {
+                return Err(invalid(format!(
+                    "rank {rank} lacks audio graph within selected geometry"
                 )));
             }
             if saw_text {
@@ -654,7 +667,7 @@ fn within_batch_limit(
     if is_diffusion_kind(&graph.kind) {
         return graph.batch_capacity <= limits.diffusion_max_batch;
     }
-    if graph.kind == "vision" {
+    if graph.kind == "vision" || graph.kind == "audio" {
         return graph.batch_capacity == 1;
     }
     let needs_multiple = graph.kind == "mixed"
@@ -3366,6 +3379,55 @@ mod tests {
                 selected.iter().any(|g| g.kind == required_kind),
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
+        }
+    }
+
+    #[test]
+    fn audio_without_vision_selection_retains_audio_graphs_across_concurrency_limits() {
+        use super::super::protobuf::wire;
+
+        let make_rank = || {
+            let mut rank = core();
+            let exec = rank.execution.as_mut().unwrap();
+            for (name, kind, tokens) in [
+                ("prefill256", "prefill", 256),
+                ("audio256", "audio", 256),
+                ("audio1000", "audio", 1000),
+                ("audio3000", "audio", 3000),
+            ] {
+                exec.graphs.push(wire::ExecutionGraph {
+                    name: name.into(),
+                    kind: kind.into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: 1,
+                    token_capacity: tokens,
+                    ..Default::default()
+                });
+            }
+            refresh_graph_resources(&mut rank);
+            rank
+        };
+
+        for (max_concurrency, expected_active) in [(None, 4), (Some(1), 1)] {
+            let mut ranks = vec![make_rank()];
+            let mut cfg = config();
+            let active = LoadOptions {
+                max_concurrency,
+                ..LoadOptions::default()
+            }
+            .select(&mut ranks, &mut cfg)
+            .unwrap();
+            assert_eq!(active, expected_active);
+            let audio_names: Vec<_> = ranks[0]
+                .execution
+                .as_ref()
+                .unwrap()
+                .graphs
+                .iter()
+                .filter(|g| g.kind == "audio")
+                .map(|g| g.name.as_str())
+                .collect();
+            assert_eq!(audio_names, vec!["audio256", "audio1000", "audio3000"]);
         }
     }
 

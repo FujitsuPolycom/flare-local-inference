@@ -64,5 +64,6 @@ pub(crate) fn prepare_input(
         data,
         conditioning,
         conditioned_inputs: vec![],
+        conditioned_audio_inputs: vec![],
     })
 }

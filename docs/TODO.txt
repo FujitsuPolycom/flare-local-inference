@@ -1,3 +1,12 @@
+[ ] Qualify native audio input (`GraphOperation::AUDIO`, `AudioState`) beyond
+    SM120 TP1 (`gemma-4-e2b` and `gemma-4-e4b-nvfp4` MTP+Audio): run signed
+    exports and live `flare run` audio serving on SM121/GB10, SM103, TP>1, and
+    simultaneous vision + audio prompts, and extend `verification/helios-lifecycle/`
+    TLA+ specs to model `audio_slot` / `image_slot` retirement states alongside
+    the Rust lifecycle mutation guards. Remove when each listed target passes
+    signed export + live `flare run` transcription with zero errors and
+    `verification/helios-lifecycle/check.py` passes with modeled slot retirement.
+
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA

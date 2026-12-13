@@ -324,17 +324,22 @@ impl DeploymentCapabilities {
             .map(|e| e.buffers.as_slice())
             .unwrap_or(&[]);
         let mut max_input_bytes = 0u64;
+        #[cfg(feature = "images")]
+        let mut has_vision_input = false;
         for graph in model_graphs {
             let mut graph_bytes = 0u64;
-            for binding in graph
-                .inputs
-                .iter()
-                .filter(|b| b.source == rwire::ValueSource::ImageTensor as i32)
-            {
+            for binding in graph.inputs.iter().filter(|b| {
+                b.source == rwire::ValueSource::ImageTensor as i32
+                    || b.source == rwire::ValueSource::AudioTensor as i32
+            }) {
+                #[cfg(feature = "images")]
+                if binding.source == rwire::ValueSource::ImageTensor as i32 {
+                    has_vision_input = true;
+                }
                 if let Some(buf) = rank0_buffers.iter().find(|buf| buf.name == binding.buffer) {
                     graph_bytes = graph_bytes
                         .checked_add(buf.nbytes)
-                        .ok_or_else(|| invalid("prepared image input extent overflows"))?;
+                        .ok_or_else(|| invalid("prepared input extent overflows"))?;
                 }
             }
             max_input_bytes = max_input_bytes.max(graph_bytes);
@@ -347,7 +352,7 @@ impl DeploymentCapabilities {
                 .ok_or_else(|| invalid("prepared input staging extent overflows"))?
         };
         #[cfg(feature = "images")]
-        let source_window_bytes = if input_window_bytes == 0 {
+        let source_window_bytes = if !has_vision_input {
             0
         } else if let Some(vision_proto) = model_contract
             .and_then(|m| m.vision.as_ref())
@@ -3585,6 +3590,7 @@ mod tests {
             allocations: core_allocs,
         };
         let make_contract = |speculating: bool| PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 1,
             vocabulary: 32_000,
             input_vocabulary: 32_000,
@@ -3653,6 +3659,8 @@ mod tests {
                 }
             }],
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None,
                 reasoning: None,
                 image_preparation: None,
@@ -4923,5 +4931,64 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn audio_only_deployment_sizes_input_staging_window_without_vision_source_retention() {
+        let mel_bytes = 3000u64 * 128 * 4;
+        let deployment = pwire::DeploymentBody {
+            architecture: vec![12, 0],
+            contract: Some(rwire::ServingContract {
+                max_active: Some(4),
+                max_sequence_tokens: 4096,
+                page_tokens: 128,
+                model_contract: Some(rwire::ModelContract {
+                    version: 3,
+                    vocabulary: 32_000,
+                    input_vocabulary: 32_000,
+                    graphs: vec![rwire::GraphContract {
+                        graph: "audio3000".into(),
+                        kind: rwire::GraphOperation::Audio as i32,
+                        inputs: vec![rwire::ValueBinding {
+                            buffer: "audio_mel_features".into(),
+                            source: rwire::ValueSource::AudioTensor as i32,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    audio: Some(rwire::AudioCapacity {
+                        feature_slots: 4,
+                        features_per_request: 750,
+                        max_clips: 4,
+                        frames_per_feature: 4,
+                        frame_capacities: vec![3000],
+                        mel_bins: 128,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = pwire::RankBody {
+            execution: Some(rwire::Execution {
+                max_active: 4,
+                buffers: vec![rwire::Buffer {
+                    name: "audio_mel_features".into(),
+                    nbytes: mel_bytes,
+                    ..Default::default()
+                }],
+                graphs: vec![rwire::ExecutionGraph {
+                    name: "audio3000".into(),
+                    kind: "audio".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cap = DeploymentCapabilities::from_bodies(0, "sm120", &deployment, &[rank]).unwrap();
+        assert_eq!(cap.input_window_bytes, mel_bytes + 4096);
+        assert_eq!(cap.source_window_bytes, 0);
     }
 }

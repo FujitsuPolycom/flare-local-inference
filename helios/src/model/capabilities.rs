@@ -67,6 +67,7 @@ impl CoreCapabilities {
         let legacy_implicit_outputs = contract.graphs.iter().all(|graph| graph.outputs.is_empty());
         let mut has_text_input = false;
         let mut has_image_input = contract.vision.enabled();
+        let mut has_audio_input = contract.audio.enabled();
         let mut has_text_output = false;
         let mut has_image_output = false;
         let mut has_video_output = false;
@@ -93,6 +94,9 @@ impl CoreCapabilities {
                     }
                     ValueSource::ImageFeatureSlot if is_diffusion_encode => {
                         diffusion_encode_binds_image = true;
+                    }
+                    ValueSource::AudioTensor => {
+                        has_audio_input = true;
                     }
                     _ => {}
                 }
@@ -184,6 +188,9 @@ impl CoreCapabilities {
         }
         if has_image_input {
             input_modalities.push(Modality::Image);
+        }
+        if has_audio_input {
+            input_modalities.push(Modality::Audio);
         }
 
         let mut output_modalities = Vec::new();
@@ -346,6 +353,7 @@ mod tests {
             VisionCapabilities::disabled()
         };
         let contract = PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 3,
             vocabulary: 0,
             input_vocabulary: 256,
@@ -388,6 +396,8 @@ mod tests {
                 },
             ],
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None,
                 reasoning: None,
                 image_preparation: None,

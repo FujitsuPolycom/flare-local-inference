@@ -47,8 +47,8 @@ fn prompt_prefill_gpu_and_native_costs() {
                     let prompt = Prompt {
                         tokens, message_boundaries: vec![],
                         data: crate::model::PromptData { positions: (0..length).map(|i| [i as i64; 3]).collect(),
-                            vision_token_indices: vec![-1; length], spans: vec![] },
-                        conditioned_inputs: vec![], conditioning: vec![], sampling: crate::model::SamplingParameters {
+                            vision_token_indices: vec![-1; length], audio_token_indices: vec![-1; length], spans: vec![] },
+                        conditioned_inputs: vec![], conditioned_audio_inputs: vec![], conditioning: vec![], sampling: crate::model::SamplingParameters {
                             top_k: 1, ..Default::default()
                         }, core_parameters: Default::default(), max_new_tokens: budget, reasoning_cut: None, stop_sequences: vec![], stop_strings: vec![],
                         grammar: None, grammar_reasoning: None, tml_guard: None, ignore_eos: false, cache_salt: None, logprobs: false,

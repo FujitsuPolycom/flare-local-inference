@@ -76,6 +76,7 @@ fn estimate_part_bytes(part: &inference::Part) -> usize {
     match part {
         inference::Part::Text(s)
         | inference::Part::Image(s)
+        | inference::Part::Audio(s)
         | inference::Part::Reasoning(s) => base + s.len(),
         inference::Part::ToolCall {
             id,

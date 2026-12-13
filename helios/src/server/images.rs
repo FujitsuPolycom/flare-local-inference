@@ -2167,6 +2167,7 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(&raw));
         std::fs::write(&tok_path, &raw).unwrap();
         let settings = FrontendSettings {
+            audio: None,
             prompt_encoder: PromptEncoder::RawText,
             image_placeholder_token_id: None,
             tokenizer: TokenizerSettings::default(),
@@ -2243,6 +2244,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -2983,6 +2985,7 @@ mod tests {
         std::fs::write(&tpl_path, raw_tpl).unwrap();
         let eos_id = tokenizer.token_to_id("<|eos|>").unwrap();
         let settings = FrontendSettings {
+            audio: None,
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
             tokenizer: TokenizerSettings::default(),
@@ -3798,6 +3801,7 @@ mod tests {
             message_boundaries: Vec::new(),
             data: PromptData::default(),
             conditioned_inputs: Vec::new(),
+            conditioned_audio_inputs: Vec::new(),
             conditioning: Vec::new(),
             sampling: SamplingParameters {
                 top_k: -1,
@@ -3953,6 +3957,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -4161,6 +4166,7 @@ mod tests {
             video_token_id: video_pad_id,
         };
         let settings = FrontendSettings {
+            audio: None,
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
             tokenizer: TokenizerSettings::default(),
@@ -4479,6 +4485,7 @@ mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            audio: None,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -4778,6 +4785,7 @@ mod tests {
             video_token_id: video_pad_id,
         };
         let settings = FrontendSettings {
+            audio: None,
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
             tokenizer: TokenizerSettings::default(),
@@ -5160,6 +5168,7 @@ mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            audio: None,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -5521,6 +5530,7 @@ mod tests {
             video_token_id: video_pad_id,
         };
         let settings = FrontendSettings {
+            audio: None,
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
             tokenizer: TokenizerSettings::default(),
@@ -5597,6 +5607,7 @@ mod tests {
         let response_model = runtime.config().model_id.clone();
 
         let state = Arc::new(HttpState {
+            audio: None,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -5930,6 +5941,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -6106,6 +6118,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -6503,6 +6516,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -6744,6 +6758,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -6989,6 +7004,7 @@ mod tests {
             capabilities,
             frontend,
             images: None,
+            audio: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,

@@ -14,6 +14,7 @@ pub(crate) mod tml;
 mod templates;
 #[cfg(feature = "images")]
 pub mod images;
+pub mod audio;
 mod json;
 mod jinja;
 
@@ -137,6 +138,8 @@ pub struct FrontendSettings {
     pub template_encoding: TemplateEncoding,
     #[cfg(feature = "images")]
     pub image: Option<images::ImageSettings>,
+    #[serde(default)]
+    pub audio: Option<audio::AudioSettings>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -291,6 +294,7 @@ fn token_segments(text: &str, hints: &mut Vec<usize>) -> serde_json::Result<Vec<
 
 pub struct RenderedPrompt {
     pub image_sources: Vec<String>,
+    pub audio_sources: Vec<String>,
     /// Indices in image_sources whose expanded spans end at requested checkpoints.
     pub image_checkpoint_hints: Vec<usize>,
     pub text: String,
@@ -1639,6 +1643,7 @@ impl Frontend {
         }
         let mut messages = messages.to_vec();
         let mut image_sources = Vec::new();
+        let mut audio_sources = Vec::new();
         let mut image_checkpoint_hints = Vec::new();
         let mut checkpoint_hints = Vec::new();
         for (index, message) in messages.iter_mut().enumerate() {
@@ -1654,6 +1659,7 @@ impl Frontend {
                         .filter_map(|hint| hint.as_u64().map(|count| (index, count as usize))),
                 );
             }
+            let is_user_role = message.get("role").and_then(Json::as_str) == Some("user");
             if let Some(parts) = message.get_mut("content").and_then(Json::as_array_mut) {
                 for (part_index, part) in parts.iter_mut().enumerate() {
                     let kind = part
@@ -1673,6 +1679,24 @@ impl Frontend {
                         let image_index = image_sources.len();
                         image_sources.push(url.to_owned());
                         *part = serde_json::json!({"type":"image", "image_index":image_index});
+                    } else if kind == "input_audio" {
+                        if !is_user_role {
+                            return Err(Error::admission(
+                                crate::AdmissionError::Feature,
+                                "input_audio is only supported in user messages",
+                            ));
+                        }
+                        if matches!(self.template_encoding, TemplateEncoding::TokenSegments) {
+                            return Err(Error::admission(
+                                crate::AdmissionError::Feature,
+                                "audio input is not supported for segmented prompt templates",
+                            ));
+                        }
+                        let data = part["input_audio"]["data"]
+                            .as_str()
+                            .ok_or_else(|| deepseek::invalid("input_audio.data must be a string"))?;
+                        audio_sources.push(data.to_owned());
+                        *part = serde_json::json!({"type":"audio"});
                     }
                 }
             }
@@ -1799,6 +1823,7 @@ impl Frontend {
                         text,
                         token_ids,
                         image_sources,
+                        audio_sources,
                         image_checkpoint_hints,
                         ordinary,
                     },
@@ -1836,6 +1861,7 @@ impl Frontend {
                         text,
                         token_ids,
                         image_sources,
+                        audio_sources,
                         image_checkpoint_hints,
                         ordinary: Vec::new(),
                     },
@@ -1937,6 +1963,7 @@ impl Frontend {
                 text,
                 token_ids,
                 image_sources,
+                audio_sources,
                 image_checkpoint_hints,
                 // Segmented text is not the template output the ranges index.
                 ordinary: if segmented { Vec::new() } else { ordinary },
@@ -3651,6 +3678,7 @@ mod tests {
             template_encoding: encoding,
             #[cfg(feature = "images")]
             image: None,
+            audio: None,
         };
         Frontend::load_with_settings(
             FrontendAssets {

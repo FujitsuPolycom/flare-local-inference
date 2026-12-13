@@ -598,6 +598,7 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
             snapshots,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 248320,
             page_tokens,
@@ -1060,6 +1061,7 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                 snapshots: 2,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 vocabulary: 248320,
                 page_tokens: 64,
@@ -1142,6 +1144,7 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                 snapshots: 2,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 vocabulary: 248320,
                 page_tokens: 64,
@@ -2871,6 +2874,7 @@ fn fixed_and_adaptive_widths_are_independent_of_batch_capacity() {
 #[test]
 fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
     let capabilities = SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,        vocabulary: 32,
         page_tokens: 64,
         vision: crate::model::VisionCapabilities {

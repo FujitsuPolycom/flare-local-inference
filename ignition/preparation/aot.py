@@ -1209,6 +1209,7 @@ _COMPILE_KIND_WEIGHT = {
     "decode": 2,
     "resume": 2,
     "vision": 1,
+    "audio": 1,
 }
 
 

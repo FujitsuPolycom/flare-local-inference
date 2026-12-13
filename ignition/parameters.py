@@ -1507,6 +1507,13 @@ class RecipeParameters(ParameterGroup):
             resolved = subgroup.adjust_resolved(resolved, sub_ctx)
         return resolved
 
+    @property
+    def effective_language_model_only(self) -> bool:
+        return bool(
+            (self.vision is not None and self.vision.language_model_only)
+            or getattr(self, "language_model_only", False)
+        )
+
     def without_speculation(self) -> RecipeParameters:
         """Return a copy with speculation disabled and speculation-only fields cleared."""
         updates: dict[str, Any] = {"speculation": None}

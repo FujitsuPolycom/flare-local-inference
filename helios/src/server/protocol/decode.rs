@@ -121,6 +121,17 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "text" | "input_text" | "output_text" => Ok(Part::Text(field(part, "text")?.into())),
             "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
+            "input_audio" if protocol == Protocol::Chat => {
+                let audio = &part["input_audio"];
+                let data = field(audio, "data")?.to_owned();
+                let format = field(audio, "format")?.to_ascii_lowercase();
+                if format != "wav" {
+                    return Err(unsupported(format!(
+                        "unsupported input_audio format {format:?}; only \"wav\" is supported"
+                    )));
+                }
+                Ok(Part::Audio(data))
+            }
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {
@@ -199,14 +210,24 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>> {
             }
             if role == Role::Tool {
                 let (content, failed) = tool_error_parts(&v["content"])?;
+                let content_parts = plain_parts(&content, Protocol::Chat)?;
+                if content_parts.iter().any(|part| matches!(part, Part::Audio(_))) {
+                    return Err(unsupported("input_audio is only supported in user messages"));
+                }
                 parts.push(Part::ToolResult {
                     id: optional_id(v, "tool_call_id")?,
                     name: optional_id(v, "name")?,
-                    content: plain_parts(&content, Protocol::Chat)?,
+                    content: content_parts,
                     is_error: flag(v, "is_error", false)? || failed,
                 });
             } else {
-                parts.extend(plain_parts(&v["content"], Protocol::Chat)?);
+                let content_parts = plain_parts(&v["content"], Protocol::Chat)?;
+                if role != Role::User
+                    && content_parts.iter().any(|part| matches!(part, Part::Audio(_)))
+                {
+                    return Err(unsupported("input_audio is only supported in user messages"));
+                }
+                parts.extend(content_parts);
                 if present(v, "tool_calls") {
                     for call in array(v, "tool_calls")? {
                         parts.push(Part::ToolCall {
@@ -3123,6 +3144,152 @@ mod native_prompt_tests {
                 "expected invalid request error, got {err:?}"
             );
             assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn chat_completions_decodes_input_audio_wav_and_rejects_mp3_as_unsupported() {
+        let ok_body = json!({
+            "model": "gemma4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Transcribe:"},
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]
+            }]
+        });
+        let decoded = decode(Protocol::Chat, ok_body.clone(), false).unwrap();
+        match decoded.request.input {
+            crate::server::inference::Input::Conversation(msgs) => {
+                assert_eq!(msgs.len(), 1);
+                assert!(matches!(
+                    &msgs[0].parts[1],
+                    crate::server::inference::Part::Audio(data) if data == "UklGRg=="
+                ));
+            }
+            _ => panic!("expected conversation"),
+        }
+
+        let bad_body = json!({
+            "model": "gemma4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}}
+                ]
+            }]
+        });
+        let err = decode(Protocol::Chat, bad_body, false).err().unwrap();
+        assert!(
+            matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+            "expected AdmissionError::Feature (HTTP 400 unsupported_feature), got {err:?}"
+        );
+
+        let messages_body = json!({
+            "model": "gemma4",
+            "max_tokens": 16,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]
+            }]
+        });
+        let err = decode(Protocol::Messages, messages_body, false).err().unwrap();
+        assert!(
+            matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+            "expected Messages input_audio to return unsupported_feature, got {err:?}"
+        );
+
+        let responses_body = json!({
+            "model": "gemma4",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]
+            }]
+        });
+        let err = decode(Protocol::Responses, responses_body, false).err().unwrap();
+        assert!(
+            matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+            "expected Responses input_audio to return unsupported_feature, got {err:?}"
+        );
+
+        // input_audio is only supported in user messages; assistant, tool, system, and developer
+        // roles must be rejected as AdmissionError::Feature so templates cannot reorder clips.
+        for non_user_body in [
+            json!({
+                "model": "gemma4",
+                "messages": [{"role": "assistant", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]}]
+            }),
+            json!({
+                "model": "gemma4",
+                "messages": [{"role": "system", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]}]
+            }),
+            json!({
+                "model": "gemma4",
+                "messages": [{"role": "developer", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]}]
+            }),
+            json!({
+                "model": "gemma4",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": [
+                        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                    ]}
+                ]
+            }),
+        ] {
+            let err = decode(Protocol::Chat, non_user_body, false).err().unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected non-user input_audio to return AdmissionError::Feature, got {err:?}"
+            );
+        }
+
+        // Non-audio DeepSeek V4 and TML v0 cores must reject user input_audio as
+        // AdmissionError::Feature before invoking the prompt encoder.
+        let (ds_fe, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV4);
+        let tml_fe = tml_frontend(true);
+        let tml_compiler = crate::grammar::GrammarCompiler::new(
+            tml_fe.tokenizer(),
+            tml_fe.tokenizer().get_vocab_size(true),
+            &ds_config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        let mut tml_config = ds_config.clone();
+        tml_config.contract.vocabulary = tml_fe.tokenizer().get_vocab_size(true);
+        tml_config.contract.input_vocabulary = tml_config.contract.vocabulary;
+        let decoded = decode(Protocol::Chat, ok_body, false).unwrap();
+        for (fe, comp, cfg) in [
+            (&ds_fe, &ds_compiler, &ds_config),
+            (&tml_fe, &tml_compiler, &tml_config),
+        ] {
+            let err = crate::server::request::prepare_inference(
+                fe,
+                None,
+                comp,
+                cfg,
+                &decoded.request,
+                0,
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected AdmissionError::Feature on non-audio core, got {err:?}"
+            );
         }
     }
 }

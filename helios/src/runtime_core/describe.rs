@@ -150,6 +150,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             model.vision.as_ref(), frontend,
             (contract.max_sequence_tokens > 0).then_some(contract.max_sequence_tokens),
         ),
+        "audio": audio_json(model.audio.as_ref(), frontend),
         "assets": sections.assets,
         "engram": sections.engram,
         "ranks": sections.ranks,
@@ -175,7 +176,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             .unwrap_or_default()
     );
     if !options.frontend && !options.all {
-        for key in ["frontend", "vision", "engram", "assets"] {
+        for key in ["frontend", "vision", "audio", "engram", "assets"] {
             value.as_object_mut().unwrap().remove(key);
         }
     }
@@ -637,6 +638,41 @@ pub(super) fn vision_json(
         value["patch_features"] = json!(vision.patch_features);
     }
     value
+}
+
+pub(super) fn audio_json(
+    audio: Option<&wire::AudioCapacity>,
+    settings: &wire::FrontendSettings,
+) -> Value {
+    let Some(audio) = audio.filter(|a| a.max_clips > 0) else {
+        return Value::Null;
+    };
+    let profile = settings.audio.as_ref().and_then(|audio| audio.profile.as_ref()).map(|profile| {
+        use wire::audio_settings::Profile;
+        match profile {
+            Profile::Gemma4(c) => json!({
+                "profile": "gemma4",
+                "sample_rate_hz": c.sample_rate_hz,
+                "frame_length": c.frame_length,
+                "hop_length": c.hop_length,
+                "fft_length": c.fft_length,
+                "n_mels": c.n_mels,
+                "min_frequency": c.min_frequency,
+                "max_frequency": c.max_frequency,
+                "mel_floor": c.mel_floor,
+                "max_audio_tokens": c.max_audio_tokens,
+            }),
+        }
+    });
+    json!({
+        "feature_slots": audio.feature_slots,
+        "features_per_request": audio.features_per_request,
+        "max_clips": audio.max_clips,
+        "frames_per_feature": audio.frames_per_feature,
+        "frame_capacities": audio.frame_capacities,
+        "mel_bins": audio.mel_bins,
+        "audio": profile,
+    })
 }
 
 fn engram_json(engram: &wire::Engram) -> Value {
@@ -1477,6 +1513,7 @@ mod tests {
     #[test]
     fn vision_is_null_without_images_and_names_the_profile_with_them() {
         let settings = wire::FrontendSettings {
+            audio: None,
             tokenizer: None,
             image: Some(wire::ImageSettings {
                 profile: Some(wire::image_settings::Profile::Deepseek4(wire::Empty {})),
@@ -2059,5 +2096,92 @@ mod tests {
             ext_repos[0]["commit_sha"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn audio_json_reports_disabled_as_null_and_enabled_settings() {
+        let empty_settings = wire::FrontendSettings::default();
+        assert_eq!(audio_json(None, &empty_settings), Value::Null);
+        assert_eq!(
+            audio_json(Some(&wire::AudioCapacity::default()), &empty_settings),
+            Value::Null
+        );
+
+        let audio = wire::AudioCapacity {
+            feature_slots: 4,
+            features_per_request: 750,
+            max_clips: 4,
+            frames_per_feature: 4,
+            frame_capacities: vec![256, 1000, 3000],
+            mel_bins: 128,
+        };
+        let settings = wire::FrontendSettings {
+            audio: Some(wire::AudioSettings {
+                profile: Some(wire::audio_settings::Profile::Gemma4(
+                    wire::Gemma4AudioSettings {
+                        sample_rate_hz: 16_000,
+                        frame_length: 320,
+                        hop_length: 160,
+                        fft_length: 512,
+                        n_mels: 128,
+                        min_frequency: 0.0,
+                        max_frequency: 8_000.0,
+                        mel_floor: 1e-3,
+                        max_audio_tokens: 750,
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+        let described = audio_json(Some(&audio), &settings);
+        assert_eq!(described["feature_slots"], 4);
+        assert_eq!(described["frame_capacities"], json!([256, 1000, 3000]));
+        assert_eq!(described["audio"]["profile"], "gemma4");
+        assert_eq!(described["audio"]["max_audio_tokens"], 750);
+        assert!(described["audio"].get("audio_ms_per_token").is_none());
+
+        // Verify describe_common hides top-level "audio" unless options.frontend || options.all.
+        let contract = wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                audio: Some(audio),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let make_sections = || DescribeSections {
+            contract: &contract,
+            frontend: &settings,
+            sampling: None,
+            preparation: None,
+            rebuild: None,
+            first_rank_max_active: None,
+            kv_page_bytes: 0,
+            state_row_bytes: 0,
+            max_pages: None,
+            assets: vec![],
+            engram: None,
+            ranks: vec![],
+        };
+        let default_desc = describe_common(make_sections(), InspectionOptions::default()).unwrap();
+        assert!(default_desc.get("audio").is_none());
+        let frontend_desc = describe_common(
+            make_sections(),
+            InspectionOptions {
+                frontend: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(frontend_desc["audio"]["feature_slots"], 4);
+        assert_eq!(frontend_desc["audio"]["audio"]["profile"], "gemma4");
+        let all_desc = describe_common(
+            make_sections(),
+            InspectionOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_desc["audio"]["feature_slots"], 4);
     }
 }

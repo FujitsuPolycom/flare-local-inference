@@ -346,6 +346,7 @@ impl Ingress {
             prepared.push(prepare_validated_inference_with_prefix(
                 &self.frontend,
                 None,
+                None,
                 &self.compiler,
                 &self.config,
                 &decoded.request,

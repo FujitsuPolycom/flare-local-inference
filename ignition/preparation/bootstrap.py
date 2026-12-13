@@ -114,7 +114,7 @@ class BasePreparationConfig:
 
     @property
     def language_model_only(self) -> bool:
-        return bool(self.parameters.vision and self.parameters.vision.language_model_only)
+        return self.parameters.effective_language_model_only
 
     @property
     def mixed_prefill(self) -> bool:

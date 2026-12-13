@@ -778,6 +778,7 @@ impl RequestScheduler {
             state_rows_per_request: Some(state.catalog.state_rows_per_request),
             draft_pages_per_request: 0,
             vision,
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_inputs: Vec::new(),
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
@@ -788,6 +789,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots,
+            free_audio_slots: BTreeSet::new(),
             capabilities,
             identity: [0u8; 32],
             cache,
@@ -3056,6 +3058,7 @@ mod tests {
             });
         }
         let contract = PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 3,
             vocabulary: 0,
             input_vocabulary: 1024,
@@ -3068,6 +3071,8 @@ mod tests {
             },
             graphs: contract_graphs,
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None,
                 reasoning: None,
                 image_preparation: None,
@@ -4285,6 +4290,7 @@ mod lifecycle_tests {
             },
         ];
         let contract = PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 3,
             vocabulary: 0,
             input_vocabulary: 1024,
@@ -4351,6 +4357,8 @@ mod lifecycle_tests {
                 },
             ],
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None,
                 reasoning: None,
                 image_preparation: None,
@@ -4982,6 +4990,7 @@ mod omni_tests {
             snapshots: 16,
         };
         let capabilities = SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             page_tokens: 16,
             vocabulary: 256,
             completion_token_capacity: 1,
@@ -5467,6 +5476,7 @@ mod omni_tests {
             snapshots: 16,
         };
         let capabilities = SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             page_tokens: 16,
             vocabulary: 256,
             completion_token_capacity: 4,
@@ -5522,6 +5532,7 @@ mod omni_tests {
             patch_features: 0,
         };
         let capabilities = SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             page_tokens: 16,
             vocabulary: 256,
             completion_token_capacity: 1,
@@ -5620,6 +5631,7 @@ mod omni_tests {
             },
         ];
         let contract = PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 3,
             vocabulary: 256,
             input_vocabulary: 256,
@@ -5706,6 +5718,8 @@ mod omni_tests {
                 },
             ],
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None,
                 reasoning: None,
                 image_preparation: None,
@@ -6196,6 +6210,7 @@ mod omni_tests {
             async_transfers: None,
         };
         let contract = PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 3,
             vocabulary: 0,
             input_vocabulary: 1024,
@@ -6277,6 +6292,8 @@ mod omni_tests {
                 },
             ],
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None,
                 reasoning: None,
                 image_preparation: None,

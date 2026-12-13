@@ -77,6 +77,7 @@ impl LoadedSession {
                 bootstrap.model,
                 bootstrap.frontend,
                 bootstrap.images,
+                bootstrap.audio,
                 bootstrap.server,
                 peers,
                 graph_cost_cache,

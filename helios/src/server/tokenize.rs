@@ -141,8 +141,8 @@ fn tokenize(state: &HttpState, body: Value, raw: &[u8], opts: Options) -> Result
                 |tokens| super::inference::ThinkingBudget::Required(u64::from(tokens)),
             ));
         let prepared = request::prepare_for_tokenization(
-            frontend, state.images.as_deref(), grammar, model.config(), &decoded.request,
-            model.input_store(),
+            frontend, state.images.as_deref(), state.audio.as_deref(), grammar, model.config(),
+            &decoded.request, model.input_store(),
         )?;
         prepared.prompt.tokens
     };

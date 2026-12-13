@@ -31,6 +31,7 @@ fn scheduler_with_resources(
             snapshots,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 248_320,
             page_tokens,

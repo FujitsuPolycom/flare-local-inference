@@ -2364,6 +2364,7 @@ mod tests {
                 snapshots: FIXTURE_SNAPSHOTS,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 vocabulary: 248_320,
                 page_tokens: 128,
@@ -3628,6 +3629,7 @@ mod tests {
                             .filter_map(|_| s.free_pages.pop_first())
                             .collect();
                         s.retired.push(RetiredRequest {
+                            audio_slot: None,
                             image_slot: None,
                             pages: tail,
                             snapshots: [Some(snap), None, None, None, None],

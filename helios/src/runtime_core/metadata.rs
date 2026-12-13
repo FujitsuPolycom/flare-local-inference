@@ -325,6 +325,14 @@ fn unverified_payload(
         } else {
             Value::Null
         };
+        let audio_detail = if options.frontend || options.all {
+            super::describe::audio_json(
+                model_contract.and_then(|model| model.audio.as_ref()),
+                frontend,
+            )
+        } else {
+            Value::Null
+        };
         #[allow(deprecated)]
         let rebuild = &body.rebuild;
         let dep_ranks: Vec<&crate::core::schema::wire::RankBody> = rank_bodies
@@ -359,6 +367,7 @@ fn unverified_payload(
             "rebuild": rebuild,
             "frontend": frontend_detail,
             "vision": vision_detail,
+            "audio": audio_detail,
             "tensor_parallel": body.tensor_parallel,
             "architecture": body.architecture,
             "has_device_pool": has_device_pool,
@@ -617,21 +626,30 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn unverified_metadata_exposes_3d_strided_fields_and_external_repositories() {
+    fn write_single_rank_core(
+        tag: &str,
+        core_id: [u8; 32],
+        mut core: crate::core::schema::wire::CoreBody,
+        mut deployment: crate::core::schema::wire::DeploymentBody,
+        rank: crate::core::schema::wire::RankBody,
+        locations: crate::core::schema::wire::LocationSet,
+    ) -> std::path::PathBuf {
         use crate::core::{
-            PayloadId,
             container::{self, Source, Writer},
             protection::EnvelopeBuilder,
             reader,
-            schema::{self, wire as pwire},
+            schema::wire as pwire,
         };
         use prost::Message as _;
         use ring::signature::{Ed25519KeyPair, KeyPair};
 
         let root = std::env::temp_dir().join(format!(
-            "flare-unverified-3d-ext-{}",
-            std::process::id()
+            "flare-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -639,99 +657,21 @@ mod tests {
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let shard_id = PayloadId::of(b"3d-strided-external-shard");
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-
-        let rank = pwire::RankBody {
-            rank: 0,
-            deployment_id: "sm120-tp1".into(),
-            context: Some(Default::default()),
-            allocations: vec![pwire::Allocation {
-                name: "w3d".into(),
-                nbytes: 2048,
-                alignment: 64,
-                address: Some(0x1000),
-                memory: crate::runtime_core::protobuf::wire::Memory::Device as i32,
-                ..Default::default()
-            }],
-            strided_initializers: vec![pwire::StridedInitializer {
-                source: Some(pwire::PayloadUse {
-                    slice: Some(pwire::PayloadSlice {
-                        payload_id: shard_id.as_bytes().to_vec(),
-                        offset: 0,
-                        nbytes: 1024,
-                    }),
-                    role: pwire::PayloadRole::Weights as i32,
-                }),
-                record_stride: 256,
-                record_count: 4,
-                fields: vec![pwire::StridedField {
-                    allocation: "w3d".into(),
-                    destination_offset: 32,
-                    destination_stride: 512,
-                    source_offset: 0,
-                    nbytes: 32,
-                    inner_count: 8,
-                    inner_source_stride: 32,
-                    inner_destination_stride: 64,
-                }],
-            }],
-            payloads: vec![pwire::PayloadDescriptor {
-                id: shard_id.as_bytes().to_vec(),
-                nbytes: 1024,
-            }],
-            ..Default::default()
-        };
         let rank_bytes = rank.encode_to_vec();
-        let deployment = pwire::DeploymentBody {
-            deployment_id: "sm120-tp1".into(),
-            architecture: vec![12, 0],
-            tensor_parallel: 1,
-            contract: Some(Default::default()),
-            ranks: vec![pwire::RankCommitment {
-                rank: 0,
-                body_digest: crate::core::protection::sha256(&rank_bytes).to_vec(),
-            }],
-            payloads: vec![pwire::PayloadDescriptor {
-                id: shard_id.as_bytes().to_vec(),
-                nbytes: 1024,
-            }],
-            ..Default::default()
-        };
+        deployment.ranks = vec![pwire::RankCommitment {
+            rank: 0,
+            body_digest: crate::core::protection::sha256(&rank_bytes).to_vec(),
+        }];
         let dep_bytes = deployment.encode_to_vec();
-        let core = pwire::CoreBody {
-            format_version: schema::FORMAT_VERSION,
-            core_id: vec![0x55; 32],
-            model_identity: "org/inspect-3d".into(),
-            hardware_identity: "sm120".into(),
-            frontend: Some(Default::default()),
-            sampling_defaults: Some(Default::default()),
-            deployments: vec![pwire::DeploymentCommitment {
-                deployment_id: "sm120-tp1".into(),
-                body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
-            }],
-            ..Default::default()
-        };
-        let mut builder = EnvelopeBuilder::new(core.encode_to_vec(), public_key, [0x55; 32]).unwrap();
+        core.deployments = vec![pwire::DeploymentCommitment {
+            deployment_id: deployment.deployment_id.clone(),
+            body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
+        }];
+        let mut builder = EnvelopeBuilder::new(core.encode_to_vec(), public_key, core_id).unwrap();
         builder.deployment(0, dep_bytes).unwrap();
         builder.rank(0, 0, rank_bytes).unwrap();
         let envelope = builder.sign(&key).unwrap();
-        let locations = pwire::LocationSet {
-            version: schema::FORMAT_VERSION,
-            locations: vec![pwire::PayloadLocation {
-                payload_id: shard_id.as_bytes().to_vec(),
-                file: "weights/shard-00/group-000.safetensors".into(),
-                tensor: container::COMPANION_TENSOR.into(),
-                external_repository_id: 1,
-            }],
-            available_deployments: vec!["sm120-tp1".into()],
-            external_repositories: vec![pwire::ExternalRepositoryHint {
-                id: 1,
-                repository: "org/weights--v2".into(),
-                commit_sha: sha.into(),
-            }],
-        }
-        .encode_to_vec();
+        let loc_bytes = locations.encode_to_vec();
 
         let primary = root.join("model.safetensors");
         let mut out = fs::File::create(&primary).unwrap();
@@ -740,10 +680,100 @@ mod tests {
             .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
             .unwrap();
         writer
-            .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+            .add(reader::LOCATIONS, loc_bytes.len() as u64, Source::Bytes(loc_bytes))
             .unwrap();
         writer.finish().unwrap();
-        drop(out);
+        root
+    }
+
+    #[test]
+    fn unverified_metadata_exposes_3d_strided_fields_and_external_repositories() {
+        use crate::core::{
+            PayloadId, container,
+            schema::{self, wire as pwire},
+        };
+
+        let shard_id = PayloadId::of(b"3d-strided-external-shard");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let root = write_single_rank_core(
+            "unverified-3d-ext",
+            [0x55; 32],
+            pwire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x55; 32],
+                model_identity: "org/inspect-3d".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                ..Default::default()
+            },
+            pwire::DeploymentBody {
+                deployment_id: "sm120-tp1".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 1,
+                contract: Some(Default::default()),
+                payloads: vec![pwire::PayloadDescriptor {
+                    id: shard_id.as_bytes().to_vec(),
+                    nbytes: 1024,
+                }],
+                ..Default::default()
+            },
+            pwire::RankBody {
+                rank: 0,
+                deployment_id: "sm120-tp1".into(),
+                context: Some(Default::default()),
+                allocations: vec![pwire::Allocation {
+                    name: "w3d".into(),
+                    nbytes: 2048,
+                    alignment: 64,
+                    address: Some(0x1000),
+                    memory: crate::runtime_core::protobuf::wire::Memory::Device as i32,
+                    ..Default::default()
+                }],
+                strided_initializers: vec![pwire::StridedInitializer {
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: shard_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 1024,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                    record_stride: 256,
+                    record_count: 4,
+                    fields: vec![pwire::StridedField {
+                        allocation: "w3d".into(),
+                        destination_offset: 32,
+                        destination_stride: 512,
+                        source_offset: 0,
+                        nbytes: 32,
+                        inner_count: 8,
+                        inner_source_stride: 32,
+                        inner_destination_stride: 64,
+                    }],
+                }],
+                payloads: vec![pwire::PayloadDescriptor {
+                    id: shard_id.as_bytes().to_vec(),
+                    nbytes: 1024,
+                }],
+                ..Default::default()
+            },
+            pwire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                locations: vec![pwire::PayloadLocation {
+                    payload_id: shard_id.as_bytes().to_vec(),
+                    file: "weights/shard-00/group-000.safetensors".into(),
+                    tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 1,
+                }],
+                available_deployments: vec!["sm120-tp1".into()],
+                external_repositories: vec![pwire::ExternalRepositoryHint {
+                    id: 1,
+                    repository: "org/weights--v2".into(),
+                    commit_sha: sha.into(),
+                }],
+            },
+        );
 
         let inspected = super::unverified_metadata(
             &root,
@@ -763,6 +793,108 @@ mod tests {
         assert_eq!(strided["fields"][0]["inner_count"], 8);
         assert_eq!(strided["fields"][0]["inner_source_stride"], 32);
         assert_eq!(strided["fields"][0]["inner_destination_stride"], 64);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unverified_metadata_reports_deployment_audio_under_frontend_and_all_options() {
+        use crate::core::schema::{self, wire as pwire};
+        use crate::runtime_core::wire as rwire;
+
+        let root = write_single_rank_core(
+            "metadata-audio",
+            [0x66; 32],
+            pwire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x66; 32],
+                model_identity: "org/audio-meta".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(rwire::FrontendSettings {
+                    audio: Some(rwire::AudioSettings {
+                        profile: Some(rwire::audio_settings::Profile::Gemma4(
+                            rwire::Gemma4AudioSettings {
+                                sample_rate_hz: 16000,
+                                frame_length: 320,
+                                hop_length: 160,
+                                fft_length: 512,
+                                n_mels: 128,
+                                min_frequency: 0.0,
+                                max_frequency: 8000.0,
+                                mel_floor: 1e-3,
+                                max_audio_tokens: 750,
+                            },
+                        )),
+                    }),
+                    ..Default::default()
+                }),
+                sampling_defaults: Some(Default::default()),
+                ..Default::default()
+            },
+            pwire::DeploymentBody {
+                deployment_id: "sm120-tp1".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 1,
+                contract: Some(rwire::ServingContract {
+                    model_contract: Some(rwire::ModelContract {
+                        audio: Some(rwire::AudioCapacity {
+                            feature_slots: 4,
+                            features_per_request: 750,
+                            max_clips: 4,
+                            frames_per_feature: 4,
+                            frame_capacities: vec![256, 1000, 3000],
+                            mel_bins: 128,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            pwire::RankBody {
+                deployment_id: "sm120-tp1".into(),
+                rank: 0,
+                ..Default::default()
+            },
+            pwire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                available_deployments: vec!["sm120-tp1".into()],
+                ..Default::default()
+            },
+        );
+
+        let default_view = super::unverified_metadata(
+            &root,
+            crate::runtime_core::InspectionOptions {
+                memory_map: true,
+                ..Default::default()
+            },
+            Some(0),
+        )
+        .unwrap();
+        assert!(default_view["deployments"][0]["audio"].is_null());
+
+        for options in [
+            crate::runtime_core::InspectionOptions {
+                memory_map: true,
+                frontend: true,
+                ..Default::default()
+            },
+            crate::runtime_core::InspectionOptions {
+                memory_map: true,
+                all: true,
+                ..Default::default()
+            },
+        ] {
+            let detailed = super::unverified_metadata(&root, options, Some(0)).unwrap();
+            let audio = &detailed["deployments"][0]["audio"];
+            assert_eq!(audio["feature_slots"], 4);
+            assert_eq!(audio["frame_capacities"], serde_json::json!([256, 1000, 3000]));
+            assert_eq!(audio["mel_bins"], 128);
+            assert_eq!(audio["audio"]["profile"], "gemma4");
+            assert_eq!(audio["audio"]["fft_length"], 512);
+            assert_eq!(audio["audio"]["max_audio_tokens"], 750);
+        }
 
         let _ = fs::remove_dir_all(root);
     }

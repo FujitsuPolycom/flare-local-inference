@@ -37,6 +37,7 @@ pub struct Prompt {
     pub message_boundaries: Vec<usize>,
     pub data: crate::model::PromptData,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
+    pub conditioned_audio_inputs: Vec<crate::frontend::audio::PreparedAudioInput>,
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
     pub core_parameters: crate::model::CoreParameters,
@@ -982,6 +983,8 @@ struct Active<'a> {
     next_image: usize,
     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
     prepared_image: Option<crate::frontend::images::ProcessedImages>,
+    next_audio: usize,
+    selected_audios: Vec<crate::frontend::audio::PreparedAudioInput>,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
     carried: Carried,
@@ -4092,8 +4095,31 @@ impl<'a> Worker<'a> {
                 .filter(|input| input.token_span.end > consumed)
                 .cloned()
                 .collect();
+            let selected_audios: Vec<_> = incoming
+                .prompt
+                .conditioned_audio_inputs
+                .iter()
+                .filter(|input| input.token_span.end > consumed)
+                .cloned()
+                .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
-            if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
+            let conditioning_result = self
+                .scheduler
+                .set_conditioned_inputs(handle, &inputs)
+                .and_then(|()| {
+                    if selected_audios.is_empty() {
+                        Ok(())
+                    } else {
+                        let frames: Vec<usize> = selected_audios
+                            .iter()
+                            .map(|input| input.clip.geometry.frames)
+                            .collect();
+                        let feature_base = selected_audios[0].feature_range.start;
+                        self.scheduler
+                            .set_audio_clips(handle, &frames, feature_base)
+                    }
+                });
+            if let Err(error) = conditioning_result {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
@@ -4215,6 +4241,8 @@ impl<'a> Worker<'a> {
                 next_image: 0,
                 selected_images,
                 prepared_image: None,
+                next_audio: 0,
+                selected_audios,
                 carried: parked.carried,
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
@@ -5707,6 +5735,32 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if step.kind == GraphKind::Audio {
+            let request = self.active[step.lanes[0].request.slot as usize]
+                .as_mut()
+                .ok_or("missing active audio request")?;
+            let audio_input = request
+                .selected_audios
+                .get(request.next_audio)
+                .ok_or("missing selected audio input")?;
+            let live = self.scheduler.request(request.request)?;
+            let audio_slot = live
+                .audio_slot
+                .ok_or("audio request lacks an audio feature slot")?;
+            let destination_feature_offset = audio_input
+                .feature_range
+                .start
+                .checked_sub(live.audio_feature_base())
+                .ok_or("conditioned audio feature destination is negative")?;
+            inputs.pack_audio_step(
+                step.token_capacity,
+                self.config,
+                request.request,
+                audio_slot,
+                &audio_input.clip,
+                destination_feature_offset,
+            )?;
+            request.next_audio += 1;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -5813,7 +5867,7 @@ impl<'a> Worker<'a> {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
-        if step.kind.is_text_forward() || step.kind == GraphKind::Vision {
+        if step.kind.is_text_forward() || matches!(step.kind, GraphKind::Vision | GraphKind::Audio) {
             for lane in &step.lanes {
                 if let Some(active) = self.active(lane.request) {
                     active.incoming.record_submission(submitted_ns);
@@ -6388,7 +6442,8 @@ impl<'a> Worker<'a> {
                 && live.generated_tokens == 0
                 && !(live.phase == RequestPhase::Prefill
                     && live.last_use() > self.scheduler.completed())
-                && active.incoming.prompt.conditioned_inputs.is_empty();
+                && active.incoming.prompt.conditioned_inputs.is_empty()
+                && active.incoming.prompt.conditioned_audio_inputs.is_empty();
             let state = ticket.state();
             if !eligible || matches!(state, LookupState::None) {
                 active.incoming.clear_pool_lookup();
@@ -7338,6 +7393,7 @@ mod tests {
                 snapshots: 40,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
                 vocabulary: 248320,
@@ -7445,6 +7501,7 @@ mod tests {
                     ..Default::default()
                 },
                 conditioned_inputs: vec![],
+                conditioned_audio_inputs: vec![],
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
@@ -7617,6 +7674,7 @@ mod tests {
                 snapshots: 40,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
                 vocabulary: 6,
@@ -7768,6 +7826,8 @@ mod tests {
             next_image: 0,
             selected_images: vec![],
             prepared_image: None,
+            next_audio: 0,
+            selected_audios: vec![],
             stops: super::super::stops::TokenStops::new(vec![], 6).unwrap(),
             text_stops: None,
             held_logprobs: VecDeque::new(),
@@ -7962,6 +8022,8 @@ mod tests {
             next_image: 0,
             selected_images: vec![],
             prepared_image: None,
+            next_audio: 0,
+            selected_audios: vec![],
             stops: super::super::stops::TokenStops::new(vec![], 248320).unwrap(),
             held_logprobs: VecDeque::new(),
             text_stops: Some(
@@ -8325,6 +8387,7 @@ mod tests {
                 snapshots: 2,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
                 vocabulary: 248320,

@@ -30,6 +30,82 @@ pub fn binding(
     }
 }
 
+pub fn audio_graph_contract(name: &str) -> GraphContract {
+    let tensor_binding = |name: &str| ValueBinding {
+        tensor: name.into(),
+        ..binding(name, ValueSource::AudioTensor, InputIndexing::Scalar, 0, 0)
+    };
+    GraphContract {
+        graph: name.into(),
+        kind: GraphOperation::Audio,
+        inputs: vec![
+            binding("audio_slot", ValueSource::RequestSlot, InputIndexing::Scalar, 0, 0),
+            binding("audio_generation", ValueSource::RequestGeneration, InputIndexing::Scalar, 0, 0),
+            binding("audio_feature_slot", ValueSource::AudioFeatureSlot, InputIndexing::Scalar, 0, -1),
+            tensor_binding("audio_mel_features"),
+            tensor_binding("audio_num_frames"),
+            tensor_binding("audio_num_features"),
+            tensor_binding("audio_feature_offset"),
+        ],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs: vec![],
+    }
+}
+
+pub fn attach_audio(
+    contract: &mut PreparedContract,
+    caps: super::AudioCapabilities,
+    tokens: AudioTokenLayout,
+    bind_prefill: bool,
+) {
+    let capacities = caps.frame_capacities.clone();
+    contract.audio = caps;
+    contract.frontend.audio_preparation = Some(AudioPreparationKind::Gemma4);
+    contract.frontend.audio_tokens = Some(tokens);
+    for cap in capacities {
+        contract
+            .graphs
+            .push(audio_graph_contract(&format!("audio-1-{cap}")));
+    }
+    if bind_prefill {
+        for graph in &mut contract.graphs {
+            graph.inputs.retain(|b| {
+                !matches!(
+                    b.source,
+                    ValueSource::ImageFeatureIndex | ValueSource::ImageFeatureSlot
+                )
+            });
+            let is_single_row_prefill = matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+            ) && graph.graph.split('-').nth(1) == Some("1");
+            if is_single_row_prefill || graph.kind == GraphOperation::Mixed {
+                graph.inputs.push(binding(
+                    "audio_token_indices",
+                    ValueSource::AudioFeatureIndex,
+                    InputIndexing::PackedToken,
+                    0,
+                    -1,
+                ));
+                graph.inputs.push(binding(
+                    "prefill_audio_slot",
+                    ValueSource::AudioFeatureSlot,
+                    InputIndexing::Scalar,
+                    0,
+                    -1,
+                ));
+            }
+        }
+    }
+}
+
 pub fn metadata() -> PreparedContract {
     use InputIndexing::*;
     use ValueSource::*;
@@ -222,6 +298,7 @@ pub fn metadata() -> PreparedContract {
         input_vocabulary: 248320,
         iteration_bounds: None,
         vision: VisionCapabilities::disabled(),
+        audio: crate::model::AudioCapabilities::disabled(),
         cache: CacheContract {
             codec_layout: None,
             page_tokens: 64,
@@ -243,6 +320,8 @@ pub fn metadata() -> PreparedContract {
             message_end_markers: vec![],
             prefix_boundary: None,
             image_tokens: None,
+            audio_preparation: None,
+            audio_tokens: None,
         },
         core_parameters: vec![],
     }
@@ -266,6 +345,10 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 _ => 1,
             };
             let shape = match b.indexing {
+                InputIndexing::Scalar if b.source == AudioTensor && b.tensor == "audio_mel_features" => {
+                    let cap = config.contract.audio.frame_capacities.last().copied().unwrap_or(256);
+                    vec![cap, config.contract.audio.mel_bins.max(1)]
+                }
                 InputIndexing::Scalar => vec![1],
                 InputIndexing::PackedToken => {
                     if width == 1 {
@@ -284,13 +367,21 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
             };
             let dtype = match b.source {
                 SamplingParameters | CoreParameter => Dtype::Float32,
-                RequestSlot if b.buffer == "row_slot_ids" || b.buffer == "admission_slots" => {
+                AudioTensor if b.tensor == "audio_mel_features" => Dtype::Float32,
+                AudioTensor => Dtype::Int32,
+                RequestSlot
+                    if matches!(
+                        b.buffer.as_str(),
+                        "row_slot_ids" | "admission_slots" | "audio_slot"
+                    ) =>
+                {
                     Dtype::Int32
                 }
                 CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength
                 | PromptLookaheadLength | LiveRows
                 | SampleEnabled | SamplingTopK | EosCount | PromptHistogram | GrammarMask
-                | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,
+                | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | AudioFeatureIndex
+                | AudioFeatureSlot | PageTable => Dtype::Int32,
                 Constant
                     if matches!(
                         b.buffer.as_str(),
@@ -372,6 +463,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 GraphOperation::Decode => GraphKind::Decode,
                 GraphOperation::Resume => GraphKind::Resume,
                 GraphOperation::Speculative => GraphKind::Speculative,
+                GraphOperation::Audio => GraphKind::Audio,
                 _ => unreachable!(),
             };
             let batch_capacity: usize = fields[1].parse().unwrap();

@@ -54,6 +54,7 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
             snapshots,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 248320,
             page_tokens,

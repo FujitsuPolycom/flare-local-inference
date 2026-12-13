@@ -68,6 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         image_placeholder_token_id: Some(placeholder),
         template_encoding: Default::default(),
         image: None,
+        audio: None,
     };
     let frontend = Frontend::load_with_settings(
         FrontendAssets {
@@ -95,6 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         message_boundaries: Vec::new(),
         image_sources: Vec::new(),
         image_checkpoint_hints: Vec::new(),
+        audio_sources: Vec::new(),
         ordinary: Vec::new(),
         text: case["prompt"].as_str().unwrap().into(),
         token_ids: frontend.encode(case["prompt"].as_str().unwrap(), false)?,

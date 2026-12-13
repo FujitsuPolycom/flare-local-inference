@@ -241,12 +241,34 @@ pub(super) fn frontend_settings_for(
             })
         })
         .transpose()?;
-    Ok(
-        serde_json::json!({"tokenizer": tokenizer, "image": image, "eos_token_ids": value.eos_token_ids,
-                          "template_encoding": value.template_encoding,
-                          "prompt_encoder": value.prompt_encoder,
-                          "image_placeholder_token_id": value.image_placeholder_token_id}),
-    )
+    let audio = value
+        .audio
+        .map(|audio| -> Result<serde_json::Value> {
+            use wire::audio_settings::Profile;
+            Ok(match required(audio.profile, "audio profile")? {
+                Profile::Gemma4(config) => serde_json::json!({"gemma4": {
+                    "sample_rate_hz": config.sample_rate_hz,
+                    "frame_length": config.frame_length,
+                    "hop_length": config.hop_length,
+                    "fft_length": config.fft_length,
+                    "n_mels": config.n_mels,
+                    "min_frequency": config.min_frequency,
+                    "max_frequency": config.max_frequency,
+                    "mel_floor": config.mel_floor,
+                    "max_audio_tokens": config.max_audio_tokens,
+                }}),
+            })
+        })
+        .transpose()?;
+    Ok(serde_json::json!({
+        "tokenizer": tokenizer,
+        "image": image,
+        "audio": audio,
+        "eos_token_ids": value.eos_token_ids,
+        "template_encoding": value.template_encoding,
+        "prompt_encoder": value.prompt_encoder,
+        "image_placeholder_token_id": value.image_placeholder_token_id,
+    }))
 }
 fn required<T>(value: Option<T>, name: &str) -> Result<T> {
     value.ok_or_else(|| invalid(format!("missing protobuf {name}")))
@@ -911,6 +933,7 @@ mod tests {
             }),
             eos_token_ids: vec![17, 23],
             image: None,
+            audio: None,
         };
         let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
         let json = frontend_settings(decoded).unwrap();
@@ -1102,6 +1125,7 @@ mod tests {
     #[test]
     fn image_contract_contains_only_the_selected_profile() {
         let value = wire::FrontendSettings {
+            audio: None,
             template_encoding: 0,
             prompt_encoder: 0,
             image_placeholder_token_id: None,
@@ -2595,6 +2619,137 @@ mod payload_tests {
         assert_eq!(
             contract.inputs[2].source,
             crate::model::contract::ValueSource::ImageFeatureSlot
+        );
+    }
+
+    #[test]
+    fn protobuf_audio_round_trip_and_non_audio_backward_compatibility() {
+        use crate::model::contract::{AudioPreparationKind, AudioTokenLayout, PreparedContract};
+        use prost::Message;
+
+        assert_eq!(wire::GraphOperation::Audio as i32, 18);
+        assert_eq!(wire::ValueSource::AudioFeatureIndex as i32, 48);
+        assert_eq!(wire::ValueSource::AudioFeatureSlot as i32, 49);
+        assert_eq!(wire::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(crate::model::contract::ValueSource::AudioFeatureIndex as i32, 48);
+        assert_eq!(crate::model::contract::ValueSource::AudioFeatureSlot as i32, 49);
+        assert_eq!(crate::model::contract::ValueSource::AudioTensor as i32, 50);
+
+        let legacy_fe = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            eos_token_ids: vec![1],
+            ..Default::default()
+        };
+        let fe_val = frontend_settings(legacy_fe.clone()).unwrap();
+        assert!(fe_val["audio"].is_null());
+        #[cfg(feature = "frontend")]
+        {
+            let parsed_legacy_fe: crate::frontend::FrontendSettings =
+                serde_json::from_value(fe_val).unwrap();
+            assert!(parsed_legacy_fe.audio.is_none());
+        }
+
+        // Legacy non-audio and --language-model-only cores serialize `model_contract.audio` as
+        // JSON null when `ModelContract.audio` is absent in Protobuf; verify PreparedContract
+        // accepts that round-trip cleanly as disabled audio capabilities.
+        let legacy_sc = wire::ServingContract {
+            model_id: "gemma4-e2b-lmonly".into(),
+            identity: "11".repeat(32),
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                vocabulary: 262144,
+                input_vocabulary: 262144,
+                vision: Some(wire::VisionCapacity::default()),
+                cache: Some(wire::CacheContract {
+                    page_tokens: 64,
+                    ..Default::default()
+                }),
+                frontend: Some(wire::FrontendContract::default()),
+                ..Default::default()
+            }),
+            max_sequence_tokens: 8192,
+            prefill_chunk_size: 2048,
+            pages: 128,
+            state_rows: 4,
+            snapshots: 8,
+            page_tokens: 64,
+            ..Default::default()
+        };
+        let legacy_bytes = legacy_sc.encode_to_vec();
+        let legacy_decoded = wire::ServingContract::decode(legacy_bytes.as_slice()).unwrap();
+        let legacy_json = serving_contract(legacy_decoded, 4).unwrap();
+        assert!(legacy_json["model_contract"]["audio"].is_null());
+        let legacy_parsed: PreparedContract =
+            serde_json::from_value(legacy_json["model_contract"].clone()).unwrap();
+        assert!(!legacy_parsed.audio.enabled());
+        assert_eq!(
+            legacy_parsed.audio,
+            crate::model::AudioCapabilities::disabled()
+        );
+        assert!(legacy_parsed.frontend.audio_preparation.is_none());
+        assert!(legacy_parsed.frontend.audio_tokens.is_none());
+
+        let mut audio_fe = legacy_fe;
+        audio_fe.audio = Some(wire::AudioSettings {
+            profile: Some(wire::audio_settings::Profile::Gemma4(
+                wire::Gemma4AudioSettings {
+                    sample_rate_hz: 16000,
+                    frame_length: 320,
+                    hop_length: 160,
+                    fft_length: 512,
+                    n_mels: 128,
+                    min_frequency: 0.0,
+                    max_frequency: 8000.0,
+                    mel_floor: 1e-3,
+                    max_audio_tokens: 750,
+                },
+            )),
+        });
+        let encoded = audio_fe.encode_to_vec();
+        let decoded = wire::FrontendSettings::decode(encoded.as_slice()).unwrap();
+        let decoded_json = frontend_settings(decoded).unwrap();
+        assert_eq!(decoded_json["audio"]["gemma4"]["fft_length"], 512);
+        assert_eq!(decoded_json["audio"]["gemma4"]["n_mels"], 128);
+
+        let mut sc = legacy_sc;
+        sc.model_id = "gemma4-e2b".into();
+        sc.identity = "00".repeat(32);
+        let mc = sc.model_contract.as_mut().unwrap();
+        mc.audio = Some(wire::AudioCapacity {
+            feature_slots: 2,
+            features_per_request: 750,
+            max_clips: 4,
+            frames_per_feature: 4,
+            frame_capacities: vec![256, 512, 3000],
+            mel_bins: 128,
+        });
+        let fe_contract = mc.frontend.as_mut().unwrap();
+        fe_contract.audio_preparation =
+            Some(wire::AudioPreparationKind::Gemma4AudioPreparation as i32);
+        fe_contract.audio_tokens = Some(wire::AudioTokenLayout {
+            feature_token: 258881,
+            start_token: Some(256000),
+            end_token: Some(258883),
+        });
+        let sc_bytes = sc.encode_to_vec();
+        let sc_decoded = wire::ServingContract::decode(sc_bytes.as_slice()).unwrap();
+        let sc_json = serving_contract(sc_decoded, 4).unwrap();
+        let parsed: PreparedContract =
+            serde_json::from_value(sc_json["model_contract"].clone()).unwrap();
+        assert!(parsed.audio.enabled());
+        assert_eq!(parsed.audio.mel_bins, 128);
+        assert_eq!(parsed.audio.frame_capacities, vec![256, 512, 3000]);
+        assert_eq!(
+            parsed.frontend.audio_preparation,
+            Some(AudioPreparationKind::Gemma4)
+        );
+        assert_eq!(
+            parsed.frontend.audio_tokens,
+            Some(AudioTokenLayout {
+                feature_token: 258881,
+                start_token: Some(256000),
+                end_token: Some(258883),
+            })
         );
     }
 }

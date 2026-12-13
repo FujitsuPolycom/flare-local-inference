@@ -315,13 +315,13 @@ pub fn input_staging_bytes(
         for binding in graph
             .inputs
             .iter()
-            .filter(|binding| binding.source == ValueSource::ImageTensor)
+            .filter(|binding| matches!(binding.source, ValueSource::ImageTensor | ValueSource::AudioTensor))
         {
             let input =
-                buffer_bytes(&binding.buffer).ok_or("prepared image input buffer is absent")?;
+                buffer_bytes(&binding.buffer).ok_or("prepared input buffer is absent")?;
             bytes = bytes
                 .checked_add(input)
-                .ok_or("prepared image input extent overflows")?;
+                .ok_or("prepared input extent overflows")?;
         }
         maximum = maximum.max(bytes);
     }

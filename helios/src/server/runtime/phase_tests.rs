@@ -226,6 +226,7 @@ impl Fixture {
             message_boundaries: vec![],
             data,
             conditioned_inputs: vec![],
+            conditioned_audio_inputs: vec![],
             conditioning: vec![],
             sampling: SamplingParameters::default(),
             core_parameters: Default::default(),
@@ -5137,6 +5138,7 @@ fn http_state_for_manifest(
             .unwrap(),
     );
     Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -11827,6 +11829,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
     let prompt_data = |n: usize| PromptData {
         positions: (0..n).map(|p| [p as i64; 3]).collect(),
         vision_token_indices: vec![-1; n],
+        audio_token_indices: vec![],
         spans: vec![],
     };
 
@@ -12030,6 +12033,7 @@ fn vlm_feature_and_span_tokens_survive_grammar_transition_readmission() {
         vec![3, 3],
         16,
         PromptData {
+            audio_token_indices: vec![],
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
@@ -12130,6 +12134,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
         enable_vlm_image_tokens(&mut fixture.config, 18, None);
         let (sender, receiver) = mpsc::channel();
         let good_data = PromptData {
+            audio_token_indices: vec![],
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
@@ -15715,6 +15720,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     });
     model.attach_sleep_controller(mock_sleep.clone());
     let state = Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -16056,6 +16062,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     });
     model.attach_sleep_controller(faulty.clone());
     let state = Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -16858,6 +16865,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -17172,6 +17180,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -17352,6 +17361,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
     );
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -17653,6 +17663,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let idle_timeout = Duration::from_millis(400);
     let state = Arc::new(HttpState {
+        audio: None,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -18261,6 +18272,7 @@ impl ControlledWakeHarness {
 
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(HttpState {
+            audio: None,
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -20210,4 +20222,842 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
+}
+
+#[test]
+fn worker_audio_prefix_reuse_restore_audio_prefill_and_slot_capacity_park_resume() {
+    use crate::frontend::audio::{AudioGeometry, PreparedAudioInput, ProcessedAudioClip};
+    use crate::model::contract::{
+        AudioTokenLayout,
+    };
+
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>", "<audio>", "<boa>", "<eoa>"],
+        &[],
+    );
+    let audio_tok = fixture.frontend.tokenizer().token_to_id("<audio>").unwrap();
+    let boa_tok = fixture.frontend.tokenizer().token_to_id("<boa>").unwrap();
+    let eoa_tok = fixture.frontend.tokenizer().token_to_id("<eoa>").unwrap();
+    let vocab = fixture.frontend.tokenizer().get_vocab_size(true);
+    fixture.config.contract.vocabulary = vocab;
+    fixture.config.contract.input_vocabulary = vocab;
+    crate::model::testing::attach_audio(
+        &mut fixture.config.contract,
+        crate::model::AudioCapabilities {
+            feature_slots: 1,
+            features_per_request: 64,
+            max_clips: 4,
+            frames_per_feature: 4,
+            frame_capacities: vec![256],
+            mel_bins: 128,
+        },
+        AudioTokenLayout {
+            feature_token: audio_tok,
+            start_token: Some(boa_tok),
+            end_token: Some(eoa_tok),
+        },
+        true,
+    );
+
+    // Build Turn 2 prompt (64 tokens): Clip 0 at tokens 10..18 (features 0..8, covered by prefix
+    // cache 0..32), Clip 1 at tokens 36..44 (features 8..16 -> re-based offset 0), and Clip 2 at
+    // tokens 48..56 (features 16..24 -> re-based offset 8).
+    let mut tokens = vec![0u32; 64];
+    let mut audio_indices = vec![-1i32; 64];
+    for i in 0..8 {
+        tokens[10 + i] = audio_tok;
+        audio_indices[10 + i] = i as i32;
+        tokens[36 + i] = audio_tok;
+        audio_indices[36 + i] = (8 + i) as i32;
+        tokens[48 + i] = audio_tok;
+        audio_indices[48 + i] = (16 + i) as i32;
+    }
+    let clip = |id: u8| ProcessedAudioClip {
+        geometry: AudioGeometry { frames: 32, tokens: 8 },
+        mel_features: Arc::from(vec![0.5f32; 32 * 128]),
+        identity: [id; 32],
+    };
+    let conditioning = vec![
+        crate::cache::ConditioningEvent {
+            position: 10,
+            identity: [0xA1; 32],
+        },
+        crate::cache::ConditioningEvent {
+            position: 36,
+            identity: [0xB2; 32],
+        },
+        crate::cache::ConditioningEvent {
+            position: 48,
+            identity: [0xB3; 32],
+        },
+    ];
+    let (sender, receiver) = mpsc::channel();
+    let (mut turn2, mut gen_turn2) = fixture.incoming_for(
+        tokens.clone(),
+        4,
+        PromptData {
+            positions: (0..64).map(|n| [n as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: audio_indices,
+            spans: vec![],
+        },
+    );
+    turn2.prompt.sampling.top_k = -1;
+    turn2.prompt.conditioning = conditioning.clone();
+    turn2.prompt.conditioned_audio_inputs = vec![
+        PreparedAudioInput {
+            clip: clip(0xA1),
+            token_span: 10..18,
+            feature_range: 0..8,
+        },
+        PreparedAudioInput {
+            clip: clip(0xB2),
+            token_span: 36..44,
+            feature_range: 8..16,
+        },
+        PreparedAudioInput {
+            clip: clip(0xB3),
+            token_span: 48..56,
+            feature_range: 16..24,
+        },
+    ];
+
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&tokens, &conditioning).unwrap();
+    sender.send(WorkerMessage::Text(vec![turn2])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    for (work, ns) in [(16, 500_000), (64, 2_000_000), (64, 2_000_000)] {
+        observe_prefill(&mut worker, 64, work, 0, ns);
+    }
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 32))))));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    let handle = {
+        let active = worker.active.iter().flatten().next().unwrap_or_else(|| {
+            panic!(
+                "turn2 not active; pending={}, parked={}, event={:?}, failure={:?}",
+                worker.pending.len(),
+                worker.parked.len(),
+                gen_turn2.events.try_recv(),
+                gen_turn2.failure()
+            )
+        });
+        let live = worker.scheduler.request(active.request).unwrap();
+        assert_eq!(live.consumed_tokens, 32);
+        assert_eq!(active.selected_audios.len(), 2);
+        assert_eq!(active.selected_audios[0].feature_range, 8..16);
+        assert_eq!(active.selected_audios[1].feature_range, 16..24);
+        assert_eq!(active.next_audio, 0);
+        assert_eq!(live.audio_slot, Some(0));
+        assert_eq!(live.audio_feature_base(), 8);
+        assert_eq!(live.audio_feature_index(8).unwrap(), 0);
+        assert_eq!(live.audio_feature_index(23).unwrap(), 15);
+        active.request
+    };
+
+    // Complete the host-store fetch so the scheduler transitions into Restore -> Audio x2 -> Prefill.
+    let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: ticket.key,
+            result: Ok(0),
+        });
+    worker.service_store().unwrap();
+
+    // Drive Restore -> Audio (Clip 1) -> Audio (Clip 2) -> Prefill via real Worker::reserve_and_pack.
+    let step_restore = worker.scheduler.plan().unwrap();
+    assert_eq!(step_restore.kind, GraphKind::Restore);
+    worker.scheduler.commit(&step_restore, Fence(1)).unwrap();
+    let mut recs = vec![CompletionRecord::default(); 4];
+    recs[handle.slot as usize] = CompletionRecord {
+        status: 1,
+        generation: handle.generation as i64,
+        submission_sequence: 1,
+        consumed_tokens: 32,
+        generated_tokens: 0,
+        token_id: -1,
+        error_code: 0,
+        reserved: 0,
+        vector: None,
+    };
+    worker
+        .scheduler
+        .complete(Fence(1), &recs, Default::default())
+        .unwrap();
+
+    for (clip_idx, (fence_id, expected_offset)) in [(2u64, 0i32), (3u64, 8i32)].into_iter().enumerate() {
+        let step_audio = worker.scheduler.plan().unwrap();
+        assert_eq!(step_audio.kind, GraphKind::Audio);
+        worker.reserve_and_pack(&step_audio, Fence(fence_id)).unwrap();
+        let active = worker.active[handle.slot as usize].as_ref().unwrap();
+        assert_eq!(active.next_audio, clip_idx + 1);
+        let off_up = worker
+            .inputs
+            .as_mut()
+            .unwrap()
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "audio_feature_offset")
+            .unwrap();
+        assert_eq!(
+            i32::from_le_bytes(off_up.bytes.try_into().unwrap()),
+            expected_offset,
+            "unexpected re-based audio_feature_offset for uncached clip {clip_idx}"
+        );
+        recs[handle.slot as usize].submission_sequence = fence_id as i64;
+        worker
+            .scheduler
+            .complete(Fence(fence_id), &recs, Default::default())
+            .unwrap();
+    }
+
+    let step_prefill = worker.scheduler.plan().unwrap();
+    assert_eq!(step_prefill.kind, GraphKind::Prefill);
+    assert_eq!(step_prefill.lanes[0].start_position, 32);
+    assert_eq!(step_prefill.lanes[0].tokens, 32);
+    worker.reserve_and_pack(&step_prefill, Fence(4)).unwrap();
+    {
+        let pre_idx = worker
+            .inputs
+            .as_mut()
+            .unwrap()
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "audio_token_indices")
+            .unwrap();
+        let vals: Vec<i32> = pre_idx
+            .bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // Positions 32..64 have Clip 1 at relative offsets 4..12 -> re-based indices 0..8
+        // and Clip 2 at relative offsets 16..24 -> re-based indices 8..16.
+        for i in 0..32 {
+            let expected = if (4..12).contains(&i) {
+                (i - 4) as i32
+            } else if (16..24).contains(&i) {
+                (i - 16 + 8) as i32
+            } else {
+                -1
+            };
+            assert_eq!(vals[i], expected, "mismatch at relative prefill pos {i}");
+        }
+    }
+    recs[handle.slot as usize].submission_sequence = 4;
+    recs[handle.slot as usize].consumed_tokens = 64;
+    worker
+        .scheduler
+        .complete(Fence(4), &recs, Default::default())
+        .unwrap();
+
+    // Part B: AdmissionBlock::Capacity parks a second audio request while audio_slot 0 is held,
+    // and wakes it once audio_slot 0 retires.
+    let mut second_tokens = vec![1u32; 20];
+    let mut second_indices = vec![-1i32; 20];
+    for i in 0..8 {
+        second_tokens[4 + i] = audio_tok;
+        second_indices[4 + i] = i as i32;
+    }
+    let (mut req2, _gen2) = fixture.incoming_for(
+        second_tokens,
+        4,
+        PromptData {
+            positions: (0..20).map(|n| [n as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: second_indices,
+            spans: vec![],
+        },
+    );
+    req2.prompt.sampling.top_k = -1;
+    req2.prompt.conditioning = vec![crate::cache::ConditioningEvent {
+        position: 4,
+        identity: [0xC3; 32],
+    }];
+    req2.prompt.conditioned_audio_inputs = vec![PreparedAudioInput {
+        clip: clip(0xC3),
+        token_span: 4..12,
+        feature_range: 0..8,
+    }];
+    worker.attach_store(None);
+    sender.send(WorkerMessage::Text(vec![req2])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    // Retiring Turn 2 frees audio_slot 0 so Request 2 admits on the next pass.
+    worker.scheduler.cancel(handle).unwrap();
+    worker.active[handle.slot as usize] = None;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active2 = worker.active.iter().flatten().next().unwrap();
+    let live2 = worker.scheduler.request(active2.request).unwrap();
+    assert_eq!(live2.audio_slot, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_audio_chat_valid_wav_and_typed_rejections_across_routes_and_cores() {
+    use axum::http::StatusCode;
+    use base64::Engine as _;
+    use crate::frontend::audio::{AudioProcessor, AudioSettings, Gemma4AudioSettings};
+    use serde_json::{Value, json};
+
+    let make_audio_state = |with_audio: bool| {
+        let mut fixture = Fixture::with_template(
+            b"{% mark %}{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% elif p.type == 'audio' %}<audio>{% endif %}{% endfor %}{% endif %}{% endfor %}",
+            &["<eos>", "<audio>", "<boa>", "<eoa>"],
+            &[],
+        );
+        let audio_tok = fixture.frontend.tokenizer().token_to_id("<audio>").unwrap();
+        let boa_tok = fixture.frontend.tokenizer().token_to_id("<boa>").unwrap();
+        let eoa_tok = fixture.frontend.tokenizer().token_to_id("<eoa>").unwrap();
+        fixture.config.limits.max_sequence_tokens = 256;
+        fixture.config.prepared_sequence_tokens = 256;
+        let audio_caps = crate::model::AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 750,
+            max_clips: 2,
+            frames_per_feature: 4,
+            frame_capacities: vec![256],
+            mel_bins: 128,
+        };
+        if with_audio {
+            crate::model::testing::attach_audio(
+                &mut fixture.config.contract,
+                audio_caps.clone(),
+                crate::model::contract::AudioTokenLayout {
+                    feature_token: audio_tok,
+                    start_token: Some(boa_tok),
+                    end_token: Some(eoa_tok),
+                },
+                true,
+            );
+        }
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut state = http_state_for(fixture, sender, None, &[]);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.audio = with_audio.then(|| {
+                Arc::new(
+                    AudioProcessor::load(
+                        AudioSettings::Gemma4(Gemma4AudioSettings {
+                            sample_rate_hz: 16_000,
+                            frame_length: 320,
+                            hop_length: 160,
+                            fft_length: 512,
+                            n_mels: 128,
+                            min_frequency: 0.0,
+                            max_frequency: 8_000.0,
+                            mel_floor: 1e-3,
+                            max_audio_tokens: 750,
+                        }),
+                        audio_caps,
+                    )
+                    .unwrap(),
+                )
+            });
+            s.max_body_bytes = 2 * 1024 * 1024;
+        }
+        (state, receiver)
+    };
+
+    async fn post_err(
+        state: &Arc<super::super::HttpState>,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let resp = send_http_generate(state, path, body).await.await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    let audio_chat_body = |data: &str, format: &str| {
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": data, "format": format}}
+            ]}]
+        })
+    };
+
+    let wav_b64 = base64::engine::general_purpose::STANDARD
+        .encode(crate::frontend::audio::tests::encode_pcm16_wav(16_000, 1, &vec![1000i16; 1600]));
+    let data_uri = format!("data:audio/wav;base64,{wav_b64}");
+
+    // 1. Valid WAV (raw base64 and data:audio/wav;base64,) succeeds through request preparation.
+    let (state, receiver) = make_audio_state(true);
+    for payload_data in [&wav_b64, &data_uri] {
+        let body = json!({
+            "model": "qwen-worker-phases",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "input_audio", "input_audio": {"data": payload_data, "format": "wav"}}
+                ]
+            }],
+            "max_tokens": 1
+        });
+        let handle = send_http_generate(&state, "/v1/chat/completions", body).await;
+        let msg = match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(msg) => msg,
+            Err(e) => {
+                let resp = handle.await.unwrap();
+                let st = resp.status();
+                let b = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
+                panic!(
+                    "timed out waiting for worker message ({e}); http status={st} body={}",
+                    String::from_utf8_lossy(&b)
+                );
+            }
+        };
+        match msg {
+            WorkerMessage::Text(mut list) => {
+                let req = list.pop().unwrap();
+                assert_eq!(req.prompt.conditioned_audio_inputs.len(), 1);
+                assert!(req.prompt.conditioned_audio_inputs[0].clip.geometry.frames > 0);
+                req.notify_admission(Ok(()));
+                req.emit_token(1);
+                req.emit(GenerationEvent::Finished {
+                    prompt_tokens: req.prompt.tokens.len(),
+                    generated_tokens: 1,
+                    reused_prompt_tokens: 0,
+                    reason: "length",
+                    stop_sequence: None,
+                    termination: crate::output::Termination::OutputLimit,
+                });
+            }
+            _ => panic!("expected text worker message"),
+        }
+        assert_eq!(handle.await.unwrap().status(), StatusCode::OK);
+    }
+
+    // 2. Non-WAV format ("mp3") -> HTTP 400 unsupported_feature.
+    let (st_mp3, body_mp3) = post_err(
+        &state,
+        "/v1/chat/completions",
+        audio_chat_body(&wav_b64, "mp3"),
+    )
+    .await;
+    assert_eq!(st_mp3, StatusCode::BAD_REQUEST);
+    assert_eq!(body_mp3["error"]["code"], "unsupported_feature");
+
+    // 3. Malformed base64 and non-finite float32 WAV -> HTTP 400 invalid_request_error.
+    let nan_wav_b64 = base64::engine::general_purpose::STANDARD
+        .encode(crate::frontend::audio::tests::encode_f32_wav(16_000, 1, &[0.0, f32::NAN, 0.1]));
+    for bad_data in ["!!!not-base64!!!", &nan_wav_b64] {
+        let (status, err_body) = post_err(
+            &state,
+            "/v1/chat/completions",
+            audio_chat_body(bad_data, "wav"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_body["error"]["type"], "invalid_request_error");
+    }
+
+    // 4. Oversized clip count (> max_clips = 2) -> HTTP 400 context_length_exceeded.
+    let (st_over, body_over) = post_err(
+        &state,
+        "/v1/chat/completions",
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]}]
+        }),
+    )
+    .await;
+    assert_eq!(st_over, StatusCode::BAD_REQUEST);
+    assert_eq!(body_over["error"]["code"], "context_length_exceeded");
+
+    // 4b. Two distinct WAV clips in user messages preserve exact clip order and identity across
+    //     spans, while non-user roles (assistant, tool, system, developer) are rejected as
+    //     unsupported_feature so chat templates can never reorder clips.
+    let wav_a_b64 = base64::engine::general_purpose::STANDARD
+        .encode(crate::frontend::audio::tests::encode_pcm16_wav(16_000, 1, &vec![500i16; 1600]));
+    let wav_b_b64 = base64::engine::general_purpose::STANDARD
+        .encode(crate::frontend::audio::tests::encode_pcm16_wav(16_000, 1, &vec![2000i16; 3200]));
+    {
+        let two_clip_body = json!({
+            "model": "qwen-worker-phases",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": wav_a_b64, "format": "wav"}},
+                    {"type": "text", "text": "a"},
+                    {"type": "input_audio", "input_audio": {"data": wav_b_b64, "format": "wav"}}
+                ]
+            }],
+            "max_tokens": 1
+        });
+        let handle = send_http_generate(&state, "/v1/chat/completions", two_clip_body).await;
+        let WorkerMessage::Text(mut list) =
+            receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected text worker message");
+        };
+        let req = list.pop().unwrap();
+        assert_eq!(req.prompt.conditioned_audio_inputs.len(), 2);
+        let c0 = &req.prompt.conditioned_audio_inputs[0];
+        let c1 = &req.prompt.conditioned_audio_inputs[1];
+        assert!(c0.token_span.end <= c1.token_span.start);
+        assert!(c0.clip.geometry.frames < c1.clip.geometry.frames);
+        assert_ne!(c0.clip.identity, c1.clip.identity);
+        assert_eq!(req.prompt.conditioning.len(), 2);
+        assert_eq!(req.prompt.conditioning[0].position, c0.token_span.start as u64);
+        assert_eq!(req.prompt.conditioning[0].identity, c0.clip.identity);
+        assert_eq!(req.prompt.conditioning[1].position, c1.token_span.start as u64);
+        assert_eq!(req.prompt.conditioning[1].identity, c1.clip.identity);
+
+        // Two prompts with identical tokens but swapped/distinct clip identities must produce
+        // distinct fanout_prompt_hash values so intra-batch fan-out never aliases them.
+        let mut alt_prompt = req.prompt.clone();
+        alt_prompt.conditioning[0].identity = c1.clip.identity;
+        assert_ne!(fanout_prompt_hash(&req.prompt), fanout_prompt_hash(&alt_prompt));
+
+        req.notify_admission(Ok(()));
+        req.emit_token(1);
+        req.emit(GenerationEvent::Finished {
+            prompt_tokens: req.prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        });
+        assert_eq!(handle.await.unwrap().status(), StatusCode::OK);
+    }
+    for non_user_body in [
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": [
+                    {"type": "input_audio", "input_audio": {"data": wav_a_b64, "format": "wav"}}
+                ]}
+            ]
+        }),
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "input_audio", "input_audio": {"data": wav_b_b64, "format": "wav"}}
+                ]}
+            ]
+        }),
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "system", "content": [
+                {"type": "input_audio", "input_audio": {"data": wav_a_b64, "format": "wav"}}
+            ]}]
+        }),
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "developer", "content": [
+                {"type": "input_audio", "input_audio": {"data": wav_a_b64, "format": "wav"}}
+            ]}]
+        }),
+    ] {
+        let (st_role, body_role) = post_err(&state, "/v1/chat/completions", non_user_body).await;
+        assert_eq!(st_role, StatusCode::BAD_REQUEST, "{body_role}");
+        assert_eq!(body_role["error"]["code"], "unsupported_feature", "{body_role}");
+    }
+
+    // 5. Non-Chat routes: /v1/messages returns Anthropic invalid_request_error; /v1/responses returns unsupported_feature.
+    let (st_msg, body_msg) = post_err(
+        &state,
+        "/v1/messages",
+        json!({
+            "model": "qwen-worker-phases",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]}]
+        }),
+    )
+    .await;
+    assert_eq!(st_msg, StatusCode::BAD_REQUEST);
+    assert_eq!(body_msg["error"]["type"], "invalid_request_error");
+    assert!(
+        body_msg["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported"),
+        "{body_msg}"
+    );
+
+    let (st_resp, body_resp) = post_err(
+        &state,
+        "/v1/responses",
+        json!({
+            "model": "qwen-worker-phases",
+            "input": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]}]
+        }),
+    )
+    .await;
+    assert_eq!(st_resp, StatusCode::BAD_REQUEST);
+    assert_eq!(body_resp["error"]["code"], "unsupported_feature");
+
+    // 6. Non-audio Jinja core rejects input_audio with HTTP 400 unsupported_feature
+    //    (not invalid_request_error), both direct and nested inside tool results.
+    let (no_audio_state, _rx) = make_audio_state(false);
+    for body in [
+        audio_chat_body(&wav_b64, "wav"),
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+                ]}
+            ]
+        }),
+    ] {
+        let (status, err_body) = post_err(&no_audio_state, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err_body}");
+        assert_eq!(err_body["error"]["code"], "unsupported_feature", "{err_body}");
+    }
+
+    // 7. POST /tokenize shares the chat audio processor: audio-enabled cores return the exact
+    //    expanded token IDs matching prepare_validated_inference_with_prefix, while non-audio
+    //    cores reject input_audio with HTTP 400 unsupported_feature.
+    let tok_body = json!({
+        "model": "qwen-worker-phases",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "a"},
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]
+        }]
+    });
+    let tok_resp = super::super::tokenize::handle(
+        axum::extract::State(state.clone()),
+        axum::Extension(Arc::from(["qwen-worker-phases".to_string()])),
+        axum::Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+        axum::extract::Request::post("/tokenize")
+            .body(axum::body::Body::from(tok_body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tok_resp.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    let (model, grammar) = state.text_runtime().unwrap();
+    let decoded =
+        super::super::protocol::decode(super::super::protocol::Protocol::Chat, tok_body.clone(), false)
+            .unwrap();
+    let expected = super::super::request::prepare_validated_inference_with_prefix(
+        &state.frontend,
+        state.images.as_deref(),
+        state.audio.as_deref(),
+        grammar,
+        model.config(),
+        &decoded.request,
+        0,
+        true,
+        model.input_store(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(tok_json["count"], expected.prompt.tokens.len());
+    assert_eq!(tok_json["tokens"], json!(expected.prompt.tokens));
+
+    let no_audio_tok_resp = super::super::tokenize::handle(
+        axum::extract::State(no_audio_state.clone()),
+        axum::Extension(Arc::from(["qwen-worker-phases".to_string()])),
+        axum::Extension(Arc::new(
+            no_audio_state.ingress_slots.clone().acquire_owned().await.unwrap(),
+        )),
+        axum::extract::Request::post("/tokenize")
+            .body(axum::body::Body::from(tok_body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(no_audio_tok_resp.status(), StatusCode::BAD_REQUEST);
+    let no_audio_tok_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(no_audio_tok_resp.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(no_audio_tok_json["error"]["code"], "unsupported_feature", "{no_audio_tok_json}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_audio_chat_multi_choice_fanout_reuses_prompt_checkpoint_and_shares_mel_buffer() {
+    use base64::Engine as _;
+    use crate::frontend::audio::{AudioProcessor, AudioSettings, Gemma4AudioSettings};
+    use serde_json::json;
+
+    let make_fixture = || {
+        let mut fixture = Fixture::with_template(
+            b"{% mark %}{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% elif p.type == 'audio' %}<audio>{% endif %}{% endfor %}{% endif %}{% endfor %}",
+            &["<eos>", "<audio>", "<boa>", "<eoa>"],
+            &[],
+        );
+        let audio_tok = fixture.frontend.tokenizer().token_to_id("<audio>").unwrap();
+        let boa_tok = fixture.frontend.tokenizer().token_to_id("<boa>").unwrap();
+        let eoa_tok = fixture.frontend.tokenizer().token_to_id("<eoa>").unwrap();
+        let vocab = fixture.frontend.tokenizer().get_vocab_size(true);
+        fixture.config.contract.vocabulary = vocab;
+        fixture.config.contract.input_vocabulary = vocab;
+        fixture.config.limits.max_sequence_tokens = 256;
+        fixture.config.prepared_sequence_tokens = 256;
+        let audio_caps = crate::model::AudioCapabilities {
+            feature_slots: 1,
+            features_per_request: 750,
+            max_clips: 2,
+            frames_per_feature: 4,
+            frame_capacities: vec![256],
+            mel_bins: 128,
+        };
+        crate::model::testing::attach_audio(
+            &mut fixture.config.contract,
+            audio_caps.clone(),
+            crate::model::contract::AudioTokenLayout {
+                feature_token: audio_tok,
+                start_token: Some(boa_tok),
+                end_token: Some(eoa_tok),
+            },
+            true,
+        );
+        (fixture, audio_caps)
+    };
+
+    let (http_fixture, audio_caps) = make_fixture();
+    let (http_tx, http_rx) = mpsc::sync_channel(4);
+    let mut state = http_state_for(http_fixture, http_tx, None, &[]);
+    {
+        let s = Arc::get_mut(&mut state).unwrap();
+        s.audio = Some(Arc::new(
+            AudioProcessor::load(
+                AudioSettings::Gemma4(Gemma4AudioSettings {
+                    sample_rate_hz: 16_000,
+                    frame_length: 320,
+                    hop_length: 160,
+                    fft_length: 512,
+                    n_mels: 128,
+                    min_frequency: 0.0,
+                    max_frequency: 8_000.0,
+                    mel_floor: 1e-3,
+                    max_audio_tokens: 750,
+                }),
+                audio_caps,
+            )
+            .unwrap(),
+        ));
+        s.max_body_bytes = 2 * 1024 * 1024;
+    }
+
+    let wav_b64 = base64::engine::general_purpose::STANDARD
+        .encode(crate::frontend::audio::tests::encode_pcm16_wav(16_000, 1, &vec![1000i16; 1600]));
+    let body = json!({
+        "model": "qwen-worker-phases",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "a"},
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]
+        }],
+        "max_tokens": 2,
+        "n": 2,
+        "seed": 42
+    });
+    let http_handle = send_http_generate(&state, "/v1/chat/completions", body).await;
+    let WorkerMessage::Text(mut choices) = http_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() else {
+        panic!("expected text worker message");
+    };
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].prompt.sampling.seed, 42);
+    assert_eq!(choices[1].prompt.sampling.seed, 43);
+    assert_eq!(choices[0].prompt.conditioned_audio_inputs.len(), 1);
+    assert_eq!(choices[1].prompt.conditioned_audio_inputs.len(), 1);
+    assert!(
+        Arc::ptr_eq(
+            &choices[0].prompt.conditioned_audio_inputs[0].clip.mel_features,
+            &choices[1].prompt.conditioned_audio_inputs[0].clip.mel_features,
+        ),
+        "clone_for_choice must share mel_features via Arc without deep-cloning"
+    );
+    let prompt_len = choices[0].prompt.tokens.len() as u64;
+    for choice in &mut choices {
+        choice.prompt.sampling.top_k = -1;
+    }
+
+    // Drive both choices through Worker intra-batch fan-out:
+    // Leader runs Init -> Audio -> Prefill -> Snapshot; sibling restores at 100% into Restore -> Resume
+    // without re-running GraphKind::Audio or allocating an audio feature slot.
+    let (worker_fixture, _) = make_fixture();
+    let (worker_tx, worker_rx) = mpsc::channel();
+    let mut worker = worker_fixture.worker(worker_rx);
+    worker_tx.send(WorkerMessage::Text(choices)).unwrap();
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::GroupLeader(_))));
+
+    let mut seq = 0u64;
+    let mut audio_steps = 0usize;
+    let mut snapshot_steps = 0usize;
+    let mut restore_steps = 0usize;
+    let mut resume_steps = 0usize;
+    for _ in 0..24 {
+        let _ = worker.admit().unwrap();
+        let Some(step) = worker.plan().unwrap().0 else {
+            if worker.active.iter().flatten().count() == 0 && worker.pending.is_empty() {
+                break;
+            }
+            panic!("worker stalled before completing n=2 audio fan-out");
+        };
+        match step.kind {
+            GraphKind::Audio => audio_steps += 1,
+            GraphKind::Snapshot => snapshot_steps += 1,
+            GraphKind::Restore => restore_steps += 1,
+            GraphKind::Resume => resume_steps += 1,
+            _ => {}
+        }
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let emits = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+            || (step.kind.is_prefill()
+                && step.lanes.iter().all(|lane| {
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+                }));
+        let frame = completion(&worker, &step, seq, emits.then_some(1));
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        if restore_steps > 0 && resume_steps > 0 {
+            let sibling_reused = worker
+                .active
+                .iter()
+                .flatten()
+                .any(|a| w_reused(&worker, a.request) == prompt_len && a.selected_audios.is_empty());
+            if sibling_reused {
+                break;
+            }
+        }
+    }
+    assert_eq!(audio_steps, 1, "sibling must reuse leader checkpoint without re-running GraphKind::Audio");
+    assert!(snapshot_steps >= 1, "leader must snapshot prompt end for fan-out sibling");
+    assert_eq!(restore_steps, 1, "sibling must enter Restore from leader's prompt checkpoint");
+    assert_eq!(resume_steps, 1, "sibling must advance Restore -> Resume");
+    drop(worker);
+    let _ = http_handle.await;
 }

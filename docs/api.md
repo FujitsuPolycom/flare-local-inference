@@ -2,13 +2,13 @@
 
 Helios serves the loaded runtime core through generation, tokenization,
 classification, and discovery endpoints. The endpoints share the core's
-tokenizer, prompt encoder, and image processor. Generation also uses the
-core's sampling contract, scheduler, prefix cache, and CUDA graph catalog.
-Clients execute tools and return results in subsequent turns.
+tokenizer, prompt encoder, image processor, and audio processor. Generation
+also uses the core's sampling contract, scheduler, prefix cache, and CUDA
+graph catalog. Clients execute tools and return results in subsequent turns.
 
 | Route | Input | Output |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | Chat messages | Assistant message or chat SSE chunks |
+| `POST /v1/chat/completions` | Chat messages (text, images, and `input_audio` WAV clips on audio-enabled cores) | Assistant message or chat SSE chunks |
 | `POST /tokenize` | Raw text or chat messages | Token IDs, count, model context limit, optional vocabulary strings |
 | `POST /v1/completions` | Raw text or token IDs (optionally batched) | Text choices or completion SSE chunks |
 | `POST /v1/messages` | Anthropic messages and system blocks | Content blocks or named SSE events |
@@ -41,7 +41,7 @@ encoder. Pass the same prompt options as Chat Completions, including `tools`,
 `enable_thinking`), and continuation options, to include their effect on the
 input; fields the pipeline parses but only echoes in the response, such
 as `metadata`, are accepted and never change the count. Chat uses the loaded
-template and image processor. Fields outside the honoured set are rejected by
+template, image processor, and audio processor. Fields outside the honoured set are rejected by
 name on both input shapes, including prompt truncation (`truncation` values
 other than `false`, non-null `max_length`, `truncate_prompt_tokens`, or
 `truncation_side`), vLLM tokenization options the route cannot honour
@@ -138,8 +138,8 @@ alternatives (`flare.max_top_logprobs`; requesting more returns HTTP 400).
 Requires a core exported with `--prompt-logprobs` (else HTTP 400). Chat and
 Completions accept non-streaming integer `prompt_logprobs: 0..20` (streaming
 rejected even for `0`), placing a prompt-aligned list at top-level
-`prompt_logprobs` (Chat) or `choices[i].prompt_logprobs` (Completions). Index 0
-and image positions are `null`; others map token ID strings to `{logprob, rank,
+`prompt_logprobs` (Chat) or `choices[i].prompt_logprobs` (Completions). Index 0,
+image positions, and audio feature positions are `null`; others map token ID strings to `{logprob, rank,
 decoded_token}` (`rank` = 1 + count of strictly greater logprobs; non-finite as
 `-9999.0`; `decoded_token` stays decoded text under `return_tokens_as_token_ids`).
 Completions `echo: true` + integer `logprobs: 0..20` enables prompt scoring
@@ -739,12 +739,30 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `response.completed` / `response.incomplete` beside `response`. `cache_n` counts
   reused prompt tokens and `prompt_n` counts the remaining uncached prompt tokens
   (gateways must not subtract `cache_n` from `prompt_n` again). `prompt_ms` spans
-  the first forward graph submission (prefill/vision) to the first committed
+  the first forward graph submission (prefill/vision/audio) to the first committed
   token. `predicted_n` counts generated tokens; `predicted_ms` spans the first to
   last committed token. The `_per_token_ms` and `_per_second` fields use uncached
   prompt tokens and generated-token intervals (`predicted_n - 1`) respectively
   and return zero for zero denominators. `draft_n` and `draft_n_accepted` appear
   only when speculative drafts were offered.
+
+- **Audio input (`POST /v1/chat/completions` and chat `POST /tokenize`).** Cores advertising `"audio"` in
+  `input_modalities` accept OpenAI Chat Completions `input_audio` content parts
+  (`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`)
+  in `user` messages. Non-`user` roles (`assistant`, `tool`, `system`, `developer`)
+  return HTTP 400 `code: "unsupported_feature"`.
+  Helios decodes RIFF/WAVE PCM16 LE and IEEE float32 LE payloads (1–16 channels
+  downmixed to mono, 1–384 kHz, bounded to 64 MiB and prepared frame/token/clip
+  limits, with strict RIFF container size and unique `fmt `/`data` chunk checks)
+  in pure Rust, resamples with anti-aliased Lanczos-3 windowed sinc, and
+  extracts log-Mel features for `GraphKind::Audio` (`flare_graph_launches_total{kind="audio"}`).
+  Non-WAV formats (such as `"mp3"`), audio parts sent to non-audio cores, and
+  audio parts on unsupported OpenAI-compatible routes (`/v1/responses`) return
+  HTTP 400 `code: "unsupported_feature"`; `/v1/messages` returns HTTP 400 with
+  Anthropic's `invalid_request_error` envelope (`error.type`);
+  malformed or non-finite WAV data returns HTTP 400 `invalid_request_error`;
+  clips exceeding prepared frame, token, or clip budgets return HTTP 400
+  `context_length_exceeded`.
 
 ## Raw completions
 

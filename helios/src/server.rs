@@ -367,6 +367,7 @@ struct HttpState {
     capabilities: Arc<crate::model::CoreCapabilities>,
     frontend: Arc<Frontend>,
     images: Option<Arc<ImageProcessor>>,
+    audio: Option<Arc<crate::frontend::audio::AudioProcessor>>,
     frontend_slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
     max_body_bytes: usize,
@@ -564,11 +565,14 @@ impl Server {
         model: ModelConfig,
         frontend: Frontend,
         images: Option<ImageProcessor>,
+        audio: Option<crate::frontend::audio::AudioProcessor>,
         config: ServerConfig,
         peers: Option<crate::execution::RankPeers>,
     ) -> std::result::Result<Self, StartFailure> {
         unsafe {
-            Self::start_with_graph_cost_cache(manifest, model, frontend, images, config, peers, None)
+            Self::start_with_graph_cost_cache(
+                manifest, model, frontend, images, audio, config, peers, None,
+            )
         }
     }
 
@@ -579,12 +583,16 @@ impl Server {
         model: ModelConfig,
         frontend: Frontend,
         mut images: Option<ImageProcessor>,
+        audio: Option<crate::frontend::audio::AudioProcessor>,
         config: ServerConfig,
         peers: Option<crate::execution::RankPeers>,
         graph_cost_cache: Option<GraphCostCacheLocation>,
     ) -> std::result::Result<Self, StartFailure> {
         if model.contract.vision.enabled() != images.is_some() {
             return Err("image processor must match prepared vision capabilities".into());
+        }
+        if model.contract.audio.enabled() != audio.is_some() {
+            return Err("audio processor must match prepared audio capabilities".into());
         }
         if let Some(processor) = images.as_mut() {
             crate::server::config::validate_loaded_image_processor(
@@ -673,6 +681,7 @@ impl Server {
             capabilities,
             frontend,
             images: images.map(Arc::new),
+            audio: audio.map(Arc::new),
             frontend_slots: Arc::new(Semaphore::new(config.frontend_workers)),
             ingress_slots: Arc::new(Semaphore::new(ingress_capacity)),
             max_body_bytes: config.max_body_bytes,

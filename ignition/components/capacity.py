@@ -49,14 +49,23 @@ def request_capacity(concurrency: int) -> int:
     return 1 << (concurrency - 1).bit_length()
 
 
-def image_capacity(concurrency: int, capacity: int | None = None) -> int:
-    """Reserve independent feature slots for concurrently active image requests."""
+def _feature_capacity(kind: str, concurrency: int, capacity: int | None = None) -> int:
     request_capacity(concurrency)
     if capacity is None:
         return min(4, concurrency)
     if type(capacity) is not int or not 1 <= capacity <= concurrency:
-        raise ValueError("image concurrency must be an integer from 1 through max_active")
+        raise ValueError(f"{kind} concurrency must be an integer from 1 through max_active")
     return capacity
+
+
+def image_capacity(concurrency: int, capacity: int | None = None) -> int:
+    """Reserve independent feature slots for concurrently active image requests."""
+    return _feature_capacity("image", concurrency, capacity)
+
+
+def audio_capacity(concurrency: int, capacity: int | None = None) -> int:
+    """Reserve independent feature slots for concurrently active audio requests."""
+    return _feature_capacity("audio", concurrency, capacity)
 
 
 def prefill_capacities(chunk_size: int) -> tuple[int, ...]:

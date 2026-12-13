@@ -163,5 +163,6 @@ fn prepare(
         data,
         conditioning,
         conditioned_inputs: vec![],
+        conditioned_audio_inputs: vec![],
     })
 }

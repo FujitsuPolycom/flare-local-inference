@@ -7,7 +7,7 @@
 use super::{inference::ToolChoice, runtime::{Prompt, ReasoningCut}};
 use crate::{
     AdmissionError, Error, Failure, FrontendError, Result,
-    frontend::{Frontend, images::ImageProcessor},
+    frontend::{Frontend, audio::AudioProcessor, images::ImageProcessor},
     model::{ModelConfig, SamplingParameters, SamplingRange, SamplingRanges},
 };
 use base64::Engine;
@@ -199,6 +199,7 @@ pub(super) fn prepare_validated_inference(
     prepare_validated_inference_with_prefix(
         frontend,
         processor,
+        None,
         compiler,
         config,
         request,
@@ -214,6 +215,7 @@ pub(super) fn prepare_validated_inference(
 pub(super) fn prepare_validated_inference_with_prefix(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
+    audio_processor: Option<&AudioProcessor>,
     compiler: &crate::grammar::GrammarCompiler,
     config: &ModelConfig,
     request: &super::inference::Request,
@@ -223,19 +225,21 @@ pub(super) fn prepare_validated_inference_with_prefix(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
-    prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
+    prepare_inference_inner(frontend, processor, audio_processor, compiler, config, request, index, count_only,
         input_store, previous_prefix, capture_prefix, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_for_tokenization(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
+    audio_processor: Option<&AudioProcessor>,
     compiler: &crate::grammar::GrammarCompiler,
     config: &ModelConfig,
     request: &super::inference::Request,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
-    prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
+    prepare_inference_inner(frontend, processor, audio_processor, compiler, config, request, 0, true,
         input_store, None, false, true)
 }
 
@@ -243,6 +247,7 @@ pub(super) fn prepare_for_tokenization(
 fn prepare_inference_inner(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
+    audio_processor: Option<&AudioProcessor>,
     compiler: &crate::grammar::GrammarCompiler,
     config: &ModelConfig,
     request: &super::inference::Request,
@@ -289,6 +294,18 @@ fn prepare_inference_inner(
     }
     let object = &object;
     let structured = opts.constraint.is_some();
+    if audio_processor.is_none()
+        && matches!(
+            &request.input,
+            super::inference::Input::Conversation(messages)
+                if messages.iter().any(|m| parts_have_audio(&m.parts))
+        )
+    {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support audio inputs",
+        ));
+    }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
@@ -322,6 +339,7 @@ fn prepare_inference_inner(
                 text,
                 token_ids,
                 image_sources: Vec::new(),
+                audio_sources: Vec::new(),
                 image_checkpoint_hints: Vec::new(),
                 ordinary: Vec::new(),
             },
@@ -336,6 +354,7 @@ fn prepare_inference_inner(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let audios = describe_audio(&rendered.audio_sources, audio_processor)?;
     let mut output = if raw.is_some() {
         None
     } else {
@@ -426,7 +445,15 @@ fn prepare_inference_inner(
         data,
         conditioning,
         conditioned_inputs,
-    } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
+        conditioned_audio_inputs,
+    } = crate::model::prepare_multimodal_inputs(
+        config,
+        frontend,
+        processor,
+        &rendered,
+        images,
+        audios,
+    )?;
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
     for boundary in &mut message_boundaries {
@@ -589,6 +616,7 @@ fn prepare_inference_inner(
             message_boundaries,
             data,
             conditioned_inputs,
+            conditioned_audio_inputs,
             conditioning,
             sampling,
             core_parameters,
@@ -1490,6 +1518,141 @@ fn describe_images(
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
     }
     Ok(images)
+}
+
+fn parts_have_audio(parts: &[super::inference::Part]) -> bool {
+    parts.iter().any(|part| match part {
+        super::inference::Part::Audio(_) => true,
+        super::inference::Part::ToolResult { content, .. } => parts_have_audio(content),
+        _ => false,
+    })
+}
+
+fn describe_audio(
+    sources: &[String],
+    processor: Option<&AudioProcessor>,
+) -> Result<Vec<crate::frontend::audio::ProcessedAudioClip>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let processor = processor.ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support audio inputs",
+        )
+    })?;
+    if sources.len() > processor.capabilities().max_clips {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            format!(
+                "request contains {} audio clips, exceeding the prepared limit of {}",
+                sources.len(),
+                processor.capabilities().max_clips
+            ),
+        ));
+    }
+    let max_b64 = crate::frontend::audio::MAX_AUDIO_FILE_BYTES
+        .div_ceil(3)
+        .saturating_mul(4);
+    let mut payloads = Vec::with_capacity(sources.len());
+    let mut total_tokens = 0usize;
+    for raw in sources {
+        let b64 = raw
+            .strip_prefix("data:audio/wav;base64,")
+            .or_else(|| raw.strip_prefix("data:audio/x-wav;base64,"))
+            .unwrap_or(raw);
+        if b64.len() > max_b64 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "encoded audio exceeds the configured byte limit",
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    "input_audio.data is not valid base64",
+                )
+            })?;
+        let geometry = processor.inspect_wav_geometry(&bytes)?;
+        total_tokens = total_tokens.checked_add(geometry.tokens).ok_or_else(|| {
+            Error::admission(AdmissionError::Context, "audio token count overflows")
+        })?;
+        if total_tokens > processor.capabilities().features_per_request {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                format!(
+                    "audio clips require {total_tokens} features, exceeding the prepared limit of {}",
+                    processor.capabilities().features_per_request
+                ),
+            ));
+        }
+        payloads.push(bytes);
+    }
+    let mut clips = Vec::with_capacity(payloads.len());
+    for bytes in &payloads {
+        clips.push(processor.process_wav(bytes)?);
+    }
+    Ok(clips)
+}
+
+#[cfg(test)]
+mod audio_budget_tests {
+    use super::*;
+    use crate::frontend::audio::{AudioSettings, Gemma4AudioSettings};
+
+    #[test]
+    fn describe_audio_rejects_aggregate_token_overrun_before_sample_extraction() {
+        let processor = AudioProcessor::load(
+            AudioSettings::Gemma4(Gemma4AudioSettings {
+                sample_rate_hz: 16_000,
+                frame_length: 320,
+                hop_length: 160,
+                fft_length: 512,
+                n_mels: 128,
+                min_frequency: 0.0,
+                max_frequency: 8_000.0,
+                mel_floor: 1e-3,
+                max_audio_tokens: 40,
+            }),
+            crate::model::AudioCapabilities {
+                feature_slots: 1,
+                features_per_request: 40,
+                max_clips: 4,
+                frames_per_feature: 4,
+                frame_capacities: vec![256],
+                mel_bins: 128,
+            },
+        )
+        .unwrap();
+
+        // 1.0 s at 16 kHz -> 99 frames -> 25 tokens per clip.
+        // Clip 1 contains a NaN float32 sample in its payload: if extraction ran before
+        // the aggregate budget pre-check, clip 1 would fail with AdmissionError::Invalid.
+        let mut nan_samples = vec![0.0f32; 16_000];
+        nan_samples[42] = f32::NAN;
+        let clip1_b64 = base64::engine::general_purpose::STANDARD
+            .encode(crate::frontend::audio::tests::encode_f32_wav(16_000, 1, &nan_samples));
+        let clip2_b64 = base64::engine::general_purpose::STANDARD
+            .encode(crate::frontend::audio::tests::encode_pcm16_wav(16_000, 1, &vec![0i16; 16_000]));
+
+        // Two clips (25 + 25 = 50 > features_per_request 40) must fail in the header
+        // pre-check with AdmissionError::Context before decoding/extracting clip 1.
+        let err = describe_audio(&[clip1_b64.clone(), clip2_b64], Some(&processor)).unwrap_err();
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Context(_))),
+            "expected Context rejection from early aggregate pre-check, got {err}"
+        );
+
+        // A single clip (25 <= 40) passes the geometry pre-check and then fails payload
+        // validation on the NaN sample with AdmissionError::Invalid.
+        let err = describe_audio(&[clip1_b64], Some(&processor)).unwrap_err();
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+            "expected Invalid rejection during payload decode, got {err}"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -3193,7 +3193,11 @@ mod tests {
                 r.consumed_tokens + emitted as u64
             } else if matches!(
                 lane_kind,
-                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+                GraphKind::Init
+                    | GraphKind::Restore
+                    | GraphKind::Snapshot
+                    | GraphKind::Vision
+                    | GraphKind::Audio
             ) {
                 r.consumed_tokens
             } else {

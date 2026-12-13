@@ -857,6 +857,7 @@ fn serve(
             bootstrap.model,
             bootstrap.frontend,
             bootstrap.images,
+            bootstrap.audio,
             bootstrap.server,
             peers,
         )

@@ -60,7 +60,7 @@ class GraphSignature:
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "speculative", "mixed", *_DIFFUSION_KINDS):
+                             "decode", "resume", "vision", "audio", "speculative", "mixed", *_DIFFUSION_KINDS):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64
@@ -134,8 +134,9 @@ class GraphSignature:
                     "packed prefill graphs require aligned total token capacity within the batch and per-request bounds"
                 )
             if any(name in self.inputs for name in (
-                    "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right")):
-                raise ValueError("packed prefill graphs do not support vision inputs")
+                    "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right",
+                    "audio_token_indices", "audio_feature_slot")):
+                raise ValueError("packed prefill graphs do not support vision or audio inputs")
         elif self.packed_token_capacity and (
                 self.kind != "speculative"
                 or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):

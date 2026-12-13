@@ -10,6 +10,7 @@ use crate::{
     execution::ExecutionManifest,
     frontend::{
         Asset, Frontend, FrontendAssets, FrontendSettings,
+        audio::AudioProcessor,
         images::{ImageLimits, ImageProcessor},
     },
     model::ModelConfig,
@@ -161,6 +162,7 @@ pub struct Bootstrap {
     pub model: ModelConfig,
     pub frontend: Frontend,
     pub images: Option<ImageProcessor>,
+    pub audio: Option<AudioProcessor>,
     pub server: ServerConfig,
 }
 impl Bootstrap {
@@ -423,6 +425,27 @@ impl Bootstrap {
             }
             None
         };
+        if frontend_settings
+            .audio
+            .as_ref()
+            .map(|settings| settings.preparation_kind())
+            != model.contract.frontend.audio_preparation
+        {
+            return Err("audio preparation identifier differs from its settings".into());
+        }
+        let audio = if model.contract.audio.enabled() {
+            Some(AudioProcessor::load(
+                frontend_settings
+                    .audio
+                    .ok_or("audio requires prepared audio settings")?,
+                model.contract.audio.clone(),
+            )?)
+        } else {
+            if frontend_settings.audio.is_some() {
+                return Err("non-audio model must not declare audio settings".into());
+            }
+            None
+        };
         let optional_text = |name: &str| match object.get(name) {
             None => Ok(String::new()),
             Some(Value::String(value)) => Ok(value.clone()),
@@ -656,6 +679,7 @@ impl Bootstrap {
             model,
             frontend,
             images,
+            audio,
             server,
         })
     }
@@ -826,6 +850,37 @@ mod tests {
     use super::*;
     use crate::{frontend::images::ImageSettings, model::VisionCapabilities};
 
+    struct FixtureDirectory(std::path::PathBuf);
+    impl FixtureDirectory {
+        fn new(prefix: &str) -> Self {
+            let dir = Self(std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+            std::fs::create_dir(&dir.0).unwrap();
+            dir
+        }
+
+        fn write_asset(&self, name: &str, bytes: &[u8]) -> serde_json::Value {
+            use sha2::{Digest, Sha256};
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            serde_json::json!({
+                "path": path,
+                "sha256": format!("{:x}", Sha256::digest(bytes)),
+            })
+        }
+    }
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn image_limits_follow_graph_and_feature_storage_capacities() {
         for (features, merge, graph_patches, total) in [
@@ -871,20 +926,8 @@ mod tests {
         use crate::frontend::PromptEncoder;
         use crate::model::contract::GraphOperation;
         use serde_json::json;
-        use sha2::{Digest, Sha256};
-        use std::path::PathBuf;
 
-        struct FixtureDirectory(PathBuf);
-        impl Drop for FixtureDirectory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory = FixtureDirectory(std::env::temp_dir().join(format!(
-            "flare-bootstrap-assets-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        )));
-        std::fs::create_dir(&directory.0).unwrap();
+        let directory = FixtureDirectory::new("flare-bootstrap-assets");
         let vocab: tokenizers::models::bpe::Vocab = (0..128)
             .map(|id| ((id as u8 as char).to_string(), id))
             .collect();
@@ -911,16 +954,12 @@ mod tests {
                 .map(|text| tokenizers::AddedToken::from(text, true)),
             )
             .unwrap();
-        let asset = |name: &str, bytes: &[u8]| {
-            let path = directory.0.join(name);
-            std::fs::write(&path, bytes).unwrap();
-            json!({"path":path,"sha256":format!("{:x}", Sha256::digest(bytes))})
-        };
-        let tokenizer_asset = asset(
+        let tokenizer_asset = directory.write_asset(
             "tokenizer.json",
             tokenizer.to_string(false).unwrap().as_bytes(),
         );
-        let template_asset = asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+        let template_asset =
+            directory.write_asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
         let mut model =
             crate::frontend::test_support::model_config(crate::model::testing::metadata());
         model.prepared_sequence_tokens = 2048;
@@ -957,7 +996,7 @@ mod tests {
         ] {
             let template = format!("{{% mark %}}<|start|>assistant{suffix}");
             let mut configured = config.clone();
-            configured["assets"]["chat_template"] = asset("recipient.jinja", template.as_bytes());
+            configured["assets"]["chat_template"] = directory.write_asset("recipient.jinja", template.as_bytes());
             configured["thinking_token_budget"] = json!(16);
             let syntax = &mut configured["model_contract"]["frontend"];
             syntax["assistant_marker"] = json!("<|start|>assistant");
@@ -1016,7 +1055,7 @@ mod tests {
             }
             let mut configured = native.clone();
             configured["thinking_token_budget"] = json!(16);
-            configured["assets"]["tokenizer"] = asset(
+            configured["assets"]["tokenizer"] = directory.write_asset(
                 "budget-tokenizer.json",
                 tokenizer.to_string(false).unwrap().as_bytes(),
             );
@@ -1054,7 +1093,7 @@ mod tests {
             let mut configured = config.clone();
             configured["frontend"]["prompt_encoder"] = json!(3);
             configured["thinking_token_budget"] = json!(16);
-            configured["assets"]["tokenizer"] = asset(
+            configured["assets"]["tokenizer"] = directory.write_asset(
                 "tml-budget-tokenizer.json",
                 tml_tokenizer.to_string(false).unwrap().as_bytes(),
             );
@@ -1252,7 +1291,7 @@ mod tests {
             .unwrap();
         let mut declared = config.clone();
         declared["assets"] = json!({
-            "tokenizer": asset("declared-tokenizer.json", ordinary.to_string(false).unwrap().as_bytes()),
+            "tokenizer": directory.write_asset("declared-tokenizer.json", ordinary.to_string(false).unwrap().as_bytes()),
             "chat_template": template_asset,
         });
         declared["model_contract"]["frontend"]["tools"] = json!(crate::model::contract::ToolParser {
@@ -1848,6 +1887,7 @@ mod tests {
                 bad_model,
                 frontend,
                 Some(wide_area_proc),
+                None,
                 crate::server::ServerConfig::default(),
                 None,
             )
@@ -1858,6 +1898,146 @@ mod tests {
         assert!(err.drained);
         assert!(
             err.message.to_string().contains("patch width (768) differs from image processor (3072)"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn bootstrap_and_server_start_validate_audio_configuration() {
+        use crate::model::contract::{AudioTokenLayout, GraphOperation};
+        use serde_json::json;
+
+        let dir = FixtureDirectory::new("flare-audio-bootstrap");
+        let vocab: tokenizers::models::bpe::Vocab =
+            ["a", "b", "c", "<eos>", "<audio>", "<boa>", "<eoa>"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_owned(), i as u32))
+                .collect();
+        let mut tok = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tok.add_special_tokens([
+            tokenizers::AddedToken::from("<eos>", true),
+            tokenizers::AddedToken::from("<audio>", true),
+            tokenizers::AddedToken::from("<boa>", true),
+            tokenizers::AddedToken::from("<eoa>", true),
+        ])
+        .unwrap();
+        let tok_bytes = tok.to_string(false).unwrap().into_bytes();
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        let vocab_size = tok.get_vocab_size(true);
+        model.prepared_sequence_tokens = 2048;
+        model.limits = SchedulerLimits {
+            request_slots: 4,
+            max_active: 4,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 512,
+            pages: 64,
+            snapshots: 40,
+        };
+        model.eos_token_ids = vec![3];
+        model.sampling_defaults.top_k = -1;
+        model.contract.vocabulary = vocab_size;
+        model.contract.input_vocabulary = vocab_size;
+        model.contract.graphs.retain(|graph| graph.kind != GraphOperation::Speculative);
+        crate::model::testing::attach_audio(
+            &mut model.contract,
+            crate::model::AudioCapabilities {
+                feature_slots: 2,
+                features_per_request: 64,
+                max_clips: 2,
+                frames_per_feature: 4,
+                frame_capacities: vec![256],
+                mel_bins: 128,
+            },
+            AudioTokenLayout {
+                feature_token: 4,
+                start_token: Some(5),
+                end_token: Some(6),
+            },
+            true,
+        );
+        let mut manifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        let audio_settings_json = json!({
+            "gemma4": {
+                "sample_rate_hz": 16000,
+                "frame_length": 320,
+                "hop_length": 160,
+                "fft_length": 512,
+                "n_mels": 128,
+                "min_frequency": 0.0,
+                "max_frequency": 8000.0,
+                "mel_floor": 1e-3,
+                "max_audio_tokens": 750
+            }
+        });
+        let base_cfg = json!({
+            "identity": "11".repeat(32),
+            "model_id": "bootstrap-audio",
+            "max_sequence_tokens": model.prepared_sequence_tokens,
+            "prefill_chunk_size": model.limits.prefill_chunk_size,
+            "pages": model.limits.pages,
+            "snapshots": model.limits.snapshots,
+            "assets": {
+                "tokenizer": dir.write_asset("tokenizer.json", &tok_bytes),
+                "chat_template": dir.write_asset("chat.jinja", b"{% mark %}{{ messages[0].content }}"),
+            },
+            "frontend": {
+                "tokenizer": {},
+                "eos_token_ids": [3],
+                "audio": audio_settings_json,
+            },
+            "model_contract": model.contract,
+            "sampling_defaults": model.sampling_defaults,
+        });
+
+        let loaded = Bootstrap::load(&base_cfg.to_string(), &manifest).unwrap();
+        assert_eq!(loaded.model.contract.audio.feature_slots, 2);
+        assert!(loaded.audio.is_some());
+
+        // Zero feature_slots on an audio-enabled contract must be rejected.
+        let mut zero_slots = base_cfg.clone();
+        zero_slots["model_contract"]["audio"]["feature_slots"] = json!(0);
+        assert!(Bootstrap::load(&zero_slots.to_string(), &manifest).is_err());
+
+        // Missing frontend audio settings on audio-enabled contract must fail.
+        let mut missing_fe_audio = base_cfg.clone();
+        missing_fe_audio["frontend"]["audio"] = Value::Null;
+        assert!(Bootstrap::load(&missing_fe_audio.to_string(), &manifest).is_err());
+
+        // Audio settings on non-audio contract must fail.
+        let mut non_audio = base_cfg.clone();
+        non_audio["model_contract"]["audio"] = json!(crate::model::AudioCapabilities::disabled());
+        non_audio["model_contract"]["frontend"]["audio_preparation"] = Value::Null;
+        non_audio["model_contract"]["frontend"]["audio_tokens"] = Value::Null;
+        assert!(Bootstrap::load(&non_audio.to_string(), &manifest).is_err());
+
+        // Server::start rejects audio processor presence mismatch.
+        let err = match unsafe {
+            crate::server::Server::start(
+                manifest,
+                loaded.model,
+                loaded.frontend,
+                None,
+                None,
+                crate::server::ServerConfig::default(),
+                None,
+            )
+        } {
+            Ok(_) => panic!("expected Server::start to reject missing AudioProcessor"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message.to_string().contains("audio processor must match prepared audio capabilities"),
             "{}",
             err.message
         );

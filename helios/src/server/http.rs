@@ -446,6 +446,7 @@ pub(super) async fn start_generation(
             let first = request::prepare_validated_inference_with_prefix(
                 &prepare_state.frontend,
                 prepare_state.images.as_deref(),
+                prepare_state.audio.as_deref(),
                 grammar,
                 model.config(),
                 &decoded.request,

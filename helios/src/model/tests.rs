@@ -15,15 +15,103 @@ use crate::{
 
 #[test]
 fn prompt_scoring_recognizes_features_without_protected_image_spans() {
-    let data = PromptData { positions: vec![], vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
-        spans: vec![4..5] };
+    let data = PromptData {
+        positions: vec![],
+        vision_token_indices: vec![-1, 0, 1, -1, -1, -1, -1],
+        audio_token_indices: vec![-1, -1, -1, -1, -1, 0, -1],
+        spans: vec![4..5],
+    };
     assert!(!data.is_image_position(0));
     assert!(data.is_image_position(1));
     assert!(data.is_image_position(2));
     assert!(!data.is_image_position(3));
     assert!(data.is_image_position(4));
-    assert!(!data.is_image_position(5));
+    assert!(data.is_image_position(5));
     assert!(!data.is_image_position(6));
+    assert!(!data.is_image_position(7));
+
+    // Verify PromptTargetToken packing masks audio placeholder positions to -1.
+    let mut cfg = config();
+    let mut scored_graph = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Prefill && g.graph == "Prefill-1-1")
+        .unwrap()
+        .clone();
+    scored_graph.graph = format!("ScoredPrefill-1-{}", cfg.limits.prefill_chunk_size);
+    scored_graph.kind = GraphOperation::ScoredPrefill;
+    scored_graph.inputs.push(testing::binding(
+        "prompt_target_tokens",
+        ValueSource::PromptTargetToken,
+        InputIndexing::PackedToken,
+        0,
+        -1,
+    ));
+    cfg.contract.graphs.push(scored_graph);
+    let m = manifest(&cfg);
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut sched = RequestScheduler::new(cfg.identity, cfg.limits.clone(), scheduler_capabilities(&cfg)).unwrap();
+    sched.scored_prefill_graphs(&[cfg.limits.prefill_chunk_size]).unwrap();
+    sched.graph_durations(&m.graphs).unwrap();
+    let prompt = vec![10u32, 20, 30, 40, 50];
+    let handle = sched
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: true,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut admissions: Vec<Option<Admission>> = (0..cfg.limits.request_slots).map(|_| None).collect();
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 1,
+        prompt,
+        data: PromptData {
+            positions: (0..5).map(|n| [n as i64; 3]).collect(),
+            vision_token_indices: vec![-1; 5],
+            audio_token_indices: vec![-1, 0, 1, -1, -1],
+            spans: vec![],
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: true,
+    });
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::ScoredPrefill,
+        batch_capacity: 1,
+        token_capacity: cfg.limits.prefill_chunk_size,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 0,
+            tokens: 5,
+        }],
+        requires_feedback: true,
+    };
+    pack_inputs(&mut inputs, &cfg, &sched, &step, &admissions).unwrap();
+    let targets = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "prompt_target_tokens")
+        .unwrap();
+    let target_vals: Vec<i64> = targets
+        .bytes
+        .chunks_exact(8)
+        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // Next tokens for positions 0..5 are positions 1..=5: positions 1 and 2 are audio -> -1,
+    // positions 3 and 4 are text (40, 50), position 5 is past prompt end -> -1.
+    assert_eq!(&target_vals[..5], &[-1, -1, 40, 50, -1]);
 }
 
 pub(super) fn config() -> ModelConfig {
@@ -2997,6 +3085,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     // Initial prompt with matched image features passes strict validation.
     let initial_tokens = vec![1, 18, 18, 2];
     let initial_data = PromptData {
+        audio_token_indices: vec![],
         positions: positions(4),
         vision_token_indices: vec![-1, 0, 1, -1],
         spans: vec![],
@@ -3005,6 +3094,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
 
     // Initial prompt with an unindexed feature token fails strict validation.
     let unindexed_initial = PromptData {
+        audio_token_indices: vec![],
         positions: positions(4),
         vision_token_indices: vec![-1, -1, 1, -1],
         spans: vec![],
@@ -3014,6 +3104,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     // Continuation appending an in-vocab feature token with index -1 passes continuation validation.
     let cont_tokens = vec![1, 18, 18, 2, 7, 18];
     let cont_data = PromptData {
+        audio_token_indices: vec![],
         positions: positions(6),
         vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
         spans: vec![],
@@ -3041,6 +3132,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
 
     // Rejects unindexed feature token inside the original prompt prefix.
     let bad_prefix = PromptData {
+        audio_token_indices: vec![],
         positions: positions(6),
         vision_token_indices: vec![-1, -1, 1, -1, -1, -1],
         spans: vec![],
@@ -3049,6 +3141,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
 
     // Rejects nonnegative feature indices in the generated continuation suffix.
     let bad_suffix_index = PromptData {
+        audio_token_indices: vec![],
         positions: positions(6),
         vision_token_indices: vec![-1, 0, 1, -1, -1, 2],
         spans: vec![],
@@ -3079,6 +3172,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     let span_data = PromptData {
         positions: positions(10),
         vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
+        audio_token_indices: vec![],
         spans: vec![1..5],
     };
     assert!(validate_prompt_data(&cfg, &span_tokens, &span_data).is_err());
@@ -3093,6 +3187,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     let bad_span_end = PromptData {
         positions: positions(10),
         vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
+        audio_token_indices: vec![],
         spans: vec![1..5, 6..10],
     };
     assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
@@ -3245,6 +3340,12 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
     caps.vision.max_images = 1;
     caps.vision.patches_per_feature = 4;
     caps.vision.patch_capacities = vec![4];
+    caps.audio.feature_slots = 4;
+    caps.audio.features_per_request = 16;
+    caps.audio.max_clips = 1;
+    caps.audio.frames_per_feature = 4;
+    caps.audio.frame_capacities = vec![4];
+    caps.audio.mel_bins = 128;
     let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
     scheduler
         .prefill_graphs(&[cfg.limits.prefill_chunk_size])
@@ -3379,4 +3480,312 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
             .contains("packed prefill graph does not support image-conditioned lanes"),
         "unexpected error: {err}"
     );
+
+    // Reject an audio-conditioned lane submitted to a B >= 2 packed prefill graph.
+    scheduler.set_audio_clips(h3, &[4], 0).unwrap();
+    let audio_step = crate::scheduler::ScheduledStep {
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 64 },
+            crate::scheduler::ScheduledLane { request: h3, start_position: 0, tokens: 32 },
+        ],
+        ..step
+    };
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &audio_step, &admissions)
+        .expect_err("packed prefill must reject audio-conditioned lanes");
+    assert!(
+        err.to_string()
+            .contains("packed prefill graph does not support audio-conditioned lanes"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn audio_only_validate_prompt_accepts_audio_conditioning_and_rejects_when_disabled() {
+    use crate::cache::ConditioningEvent;
+    use crate::frontend::audio::{AudioGeometry, PreparedAudioInput, ProcessedAudioClip};
+    use crate::model::contract::AudioTokenLayout;
+    use crate::server::Prompt;
+
+    let mut cfg = config();
+    cfg.contract.vocabulary = 100;
+    cfg.contract.input_vocabulary = 105;
+    cfg.contract.audio = AudioCapabilities {
+        feature_slots: 4,
+        features_per_request: 750,
+        max_clips: 4,
+        frames_per_feature: 4,
+        mel_bins: 128,
+        frame_capacities: vec![256, 1000, 3000],
+    };
+    cfg.contract.frontend.audio_tokens = Some(AudioTokenLayout {
+        feature_token: 20,
+        start_token: Some(19),
+        end_token: Some(21),
+    });
+
+    let make_prompt = || {
+        let clip = PreparedAudioInput {
+            clip: ProcessedAudioClip {
+                geometry: AudioGeometry { frames: 8, tokens: 2 },
+                mel_features: std::sync::Arc::from(vec![0.0; 8 * 128]),
+                identity: [0xAB; 32],
+            },
+            token_span: 1..5,
+            feature_range: 0..2,
+        };
+        Prompt {
+            tokens: vec![1, 19, 20, 20, 21, 2],
+            message_boundaries: vec![],
+            data: PromptData {
+                positions: (0..6).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: vec![],
+                audio_token_indices: vec![-1, -1, 0, 1, -1, -1],
+                spans: vec![],
+            },
+            conditioned_inputs: vec![],
+            conditioned_audio_inputs: vec![clip],
+            conditioning: vec![ConditioningEvent {
+                position: 1,
+                identity: [0xAB; 32],
+            }],
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            reasoning_cut: None,
+            stop_sequences: vec![],
+            stop_strings: vec![],
+            grammar: None,
+            grammar_reasoning: None,
+            tml_guard: None,
+            ignore_eos: false,
+            cache_salt: None,
+            logprobs: false,
+            logprob_token_ids: vec![],
+            prompt_logprobs: false,
+            preserve_message_anchor: false,
+        }
+    };
+    let prompt = make_prompt();
+
+    // Audio-only contract (vision disabled) accepts audio inputs and conditioning events.
+    assert!(!cfg.contract.vision.enabled());
+    assert!(cfg.contract.audio.enabled());
+    crate::model::admission::validate_prompt(&cfg, &prompt).unwrap();
+
+    // Unindexed literal feature_token must be rejected both when audio_token_indices is non-empty and when empty.
+    let mut bad_unindexed = make_prompt();
+    bad_unindexed.data.audio_token_indices[2] = -1;
+    assert!(crate::model::admission::validate_prompt(&cfg, &bad_unindexed).is_err());
+    let mut bad_empty_indices = make_prompt();
+    bad_empty_indices.data.audio_token_indices.clear();
+    bad_empty_indices.conditioned_audio_inputs.clear();
+    assert!(crate::model::admission::validate_prompt(&cfg, &bad_empty_indices).is_err());
+
+    // Malformed conditioned_audio_inputs (wrong mel_features length or overlapping span) must fail admission.
+    let mut bad_mel = make_prompt();
+    bad_mel.conditioned_audio_inputs[0].clip.mel_features = std::sync::Arc::from(vec![0.0; 8 * 128 - 1]);
+    assert!(crate::model::admission::validate_prompt(&cfg, &bad_mel).is_err());
+
+    // Native audio prompt with empty or mismatched conditioning must fail admission so different
+    // audio clips sharing identical token IDs can never alias in the prefix cache.
+    let mut missing_cond = make_prompt();
+    missing_cond.conditioning.clear();
+    assert!(crate::model::admission::validate_prompt(&cfg, &missing_cond).is_err());
+
+    let mut wrong_id_cond = make_prompt();
+    wrong_id_cond.conditioning[0].identity = [0xCD; 32];
+    assert!(crate::model::admission::validate_prompt(&cfg, &wrong_id_cond).is_err());
+
+    let mut wrong_pos_cond = make_prompt();
+    wrong_pos_cond.conditioning[0].position = 2;
+    assert!(crate::model::admission::validate_prompt(&cfg, &wrong_pos_cond).is_err());
+
+    // Identical token IDs paired with distinct audio clips must hash to distinct PrefixHistory keys.
+    let mut prompt_b = make_prompt();
+    prompt_b.conditioned_audio_inputs[0].clip.identity = [0xCD; 32];
+    prompt_b.conditioning[0].identity = [0xCD; 32];
+    crate::model::admission::validate_prompt(&cfg, &prompt_b).unwrap();
+    let mut hist_a = crate::cache::PrefixHistory::new(cfg.identity);
+    let mut hist_b = crate::cache::PrefixHistory::new(cfg.identity);
+    hist_a.append(&prompt.tokens, &prompt.conditioning).unwrap();
+    hist_b.append(&prompt_b.tokens, &prompt_b.conditioning).unwrap();
+    assert_ne!(
+        hist_a.key_at(prompt.tokens.len() as u64),
+        hist_b.key_at(prompt_b.tokens.len() as u64)
+    );
+
+    // Disabling audio must reject conditioned_audio_inputs and conditioning.
+    cfg.contract.audio = AudioCapabilities::default();
+    cfg.contract.frontend.audio_tokens = None;
+    assert!(crate::model::admission::validate_prompt(&cfg, &prompt).is_err());
+}
+
+#[test]
+fn mixed_step_packs_audio_feature_slot_and_indices_for_audio_prefill_lane() {
+    let mut cfg = config();
+    testing::attach_audio(
+        &mut cfg.contract,
+        AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 64,
+            max_clips: 2,
+            frames_per_feature: 4,
+            frame_capacities: vec![256],
+            mel_bins: 128,
+        },
+        AudioTokenLayout {
+            feature_token: 25_888,
+            start_token: Some(25_600),
+            end_token: Some(25_889),
+        },
+        true,
+    );
+    let manifest = mixed_manifest(&mut cfg, 1);
+    let mut inputs = Inputs::new(&cfg, &manifest).unwrap();
+    let mut sched = RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+    sched.mixed_graphs(&[(2, 1, 64)]).unwrap();
+    sched.measured_graph_durations(&manifest.graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let make_spec = |prompt: Vec<u32>, max_new_tokens: u32| RequestSpec {
+        prompt,
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let audio_handle = sched
+        .admit(make_spec(vec![5, 25_600, 25_888, 25_888, 25_889, 7], 4))
+        .unwrap();
+    sched.set_audio_clips(audio_handle, &[8], 0).unwrap();
+    admissions[audio_handle.slot as usize] = Some(Admission {
+        handle: audio_handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: vec![5, 25_600, 25_888, 25_888, 25_889, 7],
+        data: PromptData {
+            positions: (0..6).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: vec![-1, -1, 0, 1, -1, -1],
+            spans: vec![],
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    for (fence, expected_kind) in [(1u64, GraphKind::Init), (2u64, GraphKind::Audio)] {
+        let plan = sched.plan().unwrap();
+        assert_eq!(plan.kind, expected_kind);
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        recs[audio_handle.slot as usize] = CompletionRecord {
+            generation: audio_handle.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: 0,
+            generated_tokens: 0,
+            token_id: -1,
+            status: 1,
+            ..Default::default()
+        };
+        sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+    }
+
+    let decode_handle = sched.admit(make_spec(vec![10, 11, 12], 8)).unwrap();
+    admissions[decode_handle.slot as usize] = Some(Admission {
+        handle: decode_handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: vec![10, 11, 12],
+        data: PromptData {
+            positions: (0..3).map(|p| [p as i64; 3]).collect(),
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    for (fence, kind, consumed, generated, token) in [
+        (3u64, GraphKind::Init, 0i64, 0i64, -1i64),
+        (4, GraphKind::Prefill, 3, 1, 10),
+    ] {
+        let plan = sched.phase_plan(kind, Some(decode_handle));
+        sched.commit(&plan, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        recs[decode_handle.slot as usize] = CompletionRecord {
+            generation: decode_handle.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            ..Default::default()
+        };
+        sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+    }
+    if sched.request(decode_handle).unwrap().phase == crate::scheduler::RequestPhase::Snapshot {
+        let snap = sched.phase_plan(GraphKind::Snapshot, Some(decode_handle));
+        sched.commit(&snap, Fence(5)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        recs[decode_handle.slot as usize] = CompletionRecord {
+            generation: decode_handle.generation as i64,
+            submission_sequence: 5,
+            consumed_tokens: 3,
+            generated_tokens: 1,
+            token_id: -1,
+            status: 1,
+            ..Default::default()
+        };
+        sched.complete(Fence(5), &recs, Default::default()).unwrap();
+    }
+    assert_eq!(
+        sched.request(decode_handle).unwrap().phase,
+        crate::scheduler::RequestPhase::Decode
+    );
+    assert_eq!(
+        sched.request(audio_handle).unwrap().phase,
+        crate::scheduler::RequestPhase::Prefill
+    );
+
+    let mixed_step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(crate::scheduler::MixedStep {
+            prefill_capacity: 64,
+            prefill_row: Some(1),
+            speculative: false,
+        }),
+        lanes: vec![
+            crate::scheduler::ScheduledLane {
+                request: decode_handle,
+                start_position: 3,
+                tokens: 1,
+            },
+            crate::scheduler::ScheduledLane {
+                request: audio_handle,
+                start_position: 0,
+                tokens: 6,
+            },
+        ],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &sched, &mixed_step, &admissions).unwrap();
+    let uploads = inputs.uploads();
+    let slot_up = uploads.iter().find(|u| u.buffer == "prefill_audio_slot").unwrap();
+    assert_eq!(i32::from_le_bytes(slot_up.bytes.try_into().unwrap()), 0);
+    let idx_up = uploads.iter().find(|u| u.buffer == "audio_token_indices").unwrap();
+    let idx_vals: Vec<i32> = idx_up
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(idx_vals, vec![-1, -1, 0, 1, -1, -1]);
 }

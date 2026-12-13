@@ -1004,6 +1004,7 @@ impl NativeServer {
                     bootstrap.model,
                     bootstrap.frontend,
                     bootstrap.images,
+                    bootstrap.audio,
                     bootstrap.server,
                     peers.map(crate::execution::RankPeers::Processes),
                 )

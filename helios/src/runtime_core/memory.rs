@@ -2391,7 +2391,13 @@ fn source_window_bytes(
     input_window: u64,
     context: u64,
 ) -> Result<u64> {
-    if input_window == 0 {
+    let has_vision_input = contract.graphs.iter().any(|graph| {
+        graph
+            .inputs
+            .iter()
+            .any(|binding| binding.source == crate::model::contract::ValueSource::ImageTensor)
+    });
+    if input_window == 0 || !has_vision_input {
         Ok(0)
     } else if contract.vision.enabled() {
         let context_tokens = usize::try_from(context)
@@ -7579,5 +7585,31 @@ Threads:\t48
             !err.contains("17592186044416 MiB"),
             "unexpected u64::MAX subtraction artifact in error: {err}"
         );
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn audio_only_contract_reserves_zero_vision_source_window_bytes() {
+        let mut contract = crate::model::testing::metadata();
+        contract.graphs.clear();
+        contract.vision = crate::model::VisionCapabilities::disabled();
+        crate::model::testing::attach_audio(
+            &mut contract,
+            crate::model::AudioCapabilities {
+                feature_slots: 1,
+                features_per_request: 750,
+                max_clips: 4,
+                frames_per_feature: 4,
+                frame_capacities: vec![256, 3000],
+                mel_bins: 128,
+            },
+            crate::model::contract::AudioTokenLayout {
+                feature_token: 258881,
+                start_token: Some(256000),
+                end_token: Some(258883),
+            },
+            false,
+        );
+        assert_eq!(source_window_bytes(&contract, 1 << 20, 4096).unwrap(), 0);
     }
 }

@@ -79,7 +79,8 @@ fn validate_diffusion_inner(
                 || config.limits.pages != 0
                 || config.limits.snapshots != 0
                 || !config.speculative_widths.is_empty()
-                || config.speculative_fixed_width.is_some()))
+                || config.speculative_fixed_width.is_some()
+                || config.contract.audio.enabled()))
     {
         return Err("invalid prepared diffusion model configuration".into());
     }
@@ -376,6 +377,17 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             SamplingMode::General,
         )?;
     }
+    for &frames in &config.contract.audio.frame_capacities {
+        select(
+            config,
+            manifest,
+            GraphKind::Audio,
+            1,
+            frames,
+            0,
+            SamplingMode::General,
+        )?;
+    }
     if !config.speculative_widths.is_empty() {
         let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
         for &batch in &required_batches {
@@ -486,6 +498,9 @@ pub fn select_shape_with_drafts(
             }
             GraphKind::Vision => {
                 batch == 1 && config.contract.vision.patch_capacities.contains(&tokens)
+            }
+            GraphKind::Audio => {
+                batch == 1 && config.contract.audio.frame_capacities.contains(&tokens)
             }
             GraphKind::Speculative => {
                 config.speculative_widths.contains(&tokens)

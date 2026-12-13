@@ -18,6 +18,7 @@ use crate::{
 pub struct PromptMetadataMut<'a> {
     pub positions: Option<&'a mut Vec<[i64; 3]>>,
     pub vision_token_indices: Option<&'a mut Vec<i32>>,
+    pub audio_token_indices: Option<&'a mut Vec<i32>>,
 }
 
 #[cfg(feature = "server")]
@@ -29,6 +30,10 @@ impl PromptMetadataMut<'_> {
                 .vision_token_indices
                 .as_ref()
                 .is_some_and(|v| v.len() != before)
+            || self
+                .audio_token_indices
+                .as_ref()
+                .is_some_and(|a| a.len() != before)
         {
             return Err("text continuation metadata does not match its token history".into());
         }
@@ -50,6 +55,9 @@ impl PromptMetadataMut<'_> {
             positions.extend((next..end).map(|position| [position; 3]));
         }
         if let Some(indices) = self.vision_token_indices {
+            indices.resize(after, -1);
+        }
+        if let Some(indices) = self.audio_token_indices {
             indices.resize(after, -1);
         }
         Ok(())
@@ -265,8 +273,11 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
         || prompt.sampling.top_k > config.contract.vocabulary as i32
         || (prompt.max_new_tokens == 0 && !prompt.prompt_logprobs)
         || prompt.max_new_tokens > i32::MAX as u32
+        || (!config.contract.vision.enabled() && !prompt.conditioned_inputs.is_empty())
+        || (!config.contract.audio.enabled() && !prompt.conditioned_audio_inputs.is_empty())
         || (!config.contract.vision.enabled()
-            && (!prompt.conditioned_inputs.is_empty() || !prompt.conditioning.is_empty()))
+            && !config.contract.audio.enabled()
+            && !prompt.conditioning.is_empty())
     {
         return Err("prompt, output limit, or inputs violate the prepared model contract".into());
     }
@@ -276,6 +287,13 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
         &prompt.tokens,
         &prompt.data,
         &prompt.conditioned_inputs,
+    )?;
+    crate::model::validate_conditioned_audio_inputs(
+        config,
+        &prompt.tokens,
+        &prompt.data,
+        &prompt.conditioned_audio_inputs,
+        &prompt.conditioning,
     )
 }
 
@@ -290,6 +308,7 @@ mod continuation_tests {
         PromptMetadataMut {
             positions: Some(&mut positions),
             vision_token_indices: Some(&mut indices),
+            audio_token_indices: None,
         }
         .extend_text(3, 5)
         .unwrap();

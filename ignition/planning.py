@@ -319,7 +319,7 @@ class Plan:
 
     @property
     def language_model_only(self) -> bool:
-        return bool(self.parameters.vision and self.parameters.vision.language_model_only)
+        return self.parameters.effective_language_model_only
 
     @property
     def image_concurrency(self) -> int:

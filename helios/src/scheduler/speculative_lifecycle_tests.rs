@@ -34,6 +34,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
             snapshots: 16,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: geometry.completion_token_capacity(),
             vocabulary: 1024,
             page_tokens: geometry.page,

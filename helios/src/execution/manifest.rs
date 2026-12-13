@@ -79,6 +79,7 @@ pub enum GraphKind {
     Mixed,
     Resume,
     Vision,
+    Audio,
     DiffusionEncode,
     DiffusionDenoise,
     DiffusionDecode,
@@ -155,6 +156,7 @@ impl TryFrom<&str> for GraphKind {
             "mixed" => Ok(Self::Mixed),
             "resume" => Ok(Self::Resume),
             "vision" => Ok(Self::Vision),
+            "audio" => Ok(Self::Audio),
             "diffusion_encode" => Ok(Self::DiffusionEncode),
             "diffusion_denoise" => Ok(Self::DiffusionDenoise),
             "diffusion_decode" => Ok(Self::DiffusionDecode),
@@ -1205,7 +1207,9 @@ impl ExecutionManifest {
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
-                GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::Vision | GraphKind::Audio => {
+                    graph.batch_capacity == 1 && graph.token_capacity > 0
+                }
                 GraphKind::DiffusionEncode
                 | GraphKind::DiffusionDenoise
                 | GraphKind::DiffusionDecode => {

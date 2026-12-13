@@ -46,6 +46,10 @@ IMAGE_PROFILES = frozenset({
     "area_budget",
 })
 
+AUDIO_PROFILES = frozenset({
+    "gemma4",
+})
+
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
 
 
@@ -340,7 +344,39 @@ def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEnc
     return assets
 
 
+def audio_settings(profile: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and wrap structural audio frontend settings for Protobuf serialization."""
+    if profile not in AUDIO_PROFILES:
+        raise ValueError(f"unsupported audio preprocessing profile {profile!r}")
+    if not isinstance(payload, Mapping):
+        raise ValueError("audio settings payload must be a mapping")
+    int_keys = ("sample_rate_hz", "frame_length", "hop_length", "fft_length", "n_mels", "max_audio_tokens")
+    float_keys = ("min_frequency", "max_frequency", "mel_floor")
+    if set(payload) != set(int_keys) | set(float_keys):
+        raise ValueError("unsupported gemma4 audio payload fields")
+    ints = {key: _validate_positive_int(payload[key], key) for key in int_keys}
+    if not (1_000 <= ints["sample_rate_hz"] <= 384_000):
+        raise ValueError("unsupported audio processor sample_rate_hz")
+    fft_length = ints["fft_length"]
+    if not (2 <= fft_length <= 65_536) or fft_length < ints["frame_length"] or (fft_length & (fft_length - 1)) != 0:
+        raise ValueError("unsupported audio processor fft_length")
+    if ints["n_mels"] > 1024:
+        raise ValueError("unsupported audio processor n_mels")
+    floats = {}
+    for key in float_keys:
+        raw = payload[key]
+        if type(raw) not in (int, float) or not math.isfinite(raw):
+            raise ValueError("unsupported audio processor frequency or mel_floor")
+        floats[key] = float(raw)
+    if not (0.0 <= floats["min_frequency"] < floats["max_frequency"] <= ints["sample_rate_hz"] * 0.5 + 1e-3):
+        raise ValueError("unsupported audio processor frequency bounds")
+    if floats["mel_floor"] <= 0.0:
+        raise ValueError("unsupported audio processor mel_floor")
+    return {profile: {**ints, **floats}}
+
+
 def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSpec | None = None,
+                     audio: Mapping[str, Any] | None = None,
                      preprocessor=None, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
                      overlay=None, encode_only: bool | None = None):
     """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
@@ -397,4 +433,9 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
             path = snapshot / image_spec.default_preprocessor if preprocessor is None else Path(preprocessor)
             processor_config = json.loads(path.read_text())
         result["image"] = image_settings(processor_config, model, image_spec)
+    if audio is not None:
+        if not isinstance(audio, Mapping) or len(audio) != 1:
+            raise ValueError("audio settings must specify exactly one profile")
+        profile, payload = next(iter(audio.items()))
+        result["audio"] = audio_settings(profile, payload)
     return result

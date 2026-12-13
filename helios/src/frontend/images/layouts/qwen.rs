@@ -104,9 +104,11 @@ pub(crate) fn prepare_input(
         data: PromptData {
             positions,
             vision_token_indices,
+            audio_token_indices: Vec::new(),
             spans: Vec::new(),
         },
         conditioning,
         conditioned_inputs: vec![],
+        conditioned_audio_inputs: vec![],
     })
 }

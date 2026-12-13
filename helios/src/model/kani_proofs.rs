@@ -61,6 +61,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
             vocabulary: vocabulary as usize,
             input_vocabulary: vocabulary as usize,
             vision: VisionCapabilities::disabled(),
+            audio: AudioCapabilities::disabled(),
             cache: CacheContract {
                 codec_layout: None,
                 page_tokens: 64,
@@ -79,6 +80,8 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 message_end_markers: Vec::new(),
                 prefix_boundary: None,
                 image_tokens: None,
+                audio_preparation: None,
+                audio_tokens: None,
             },
             core_parameters: Vec::new(),
             iteration_bounds: None,

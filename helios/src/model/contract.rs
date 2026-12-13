@@ -6,7 +6,7 @@
 
 //! Prepared storage, value sources, and frontend syntax independent of model identity.
 
-use super::VisionCapabilities;
+use super::{AudioCapabilities, VisionCapabilities};
 use crate::{
     Result,
     execution::{BufferDescriptor, Dtype, ExecutionManifest, GraphKind, TunedBinding},
@@ -62,6 +62,7 @@ contract_enum!(ValueSource {
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47,
+    AudioFeatureIndex = 48, AudioFeatureSlot = 49, AudioTensor = 50,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -69,10 +70,11 @@ contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xt
 contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
 contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11 });
 contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10 });
+contract_enum!(AudioPreparationKind { Gemma4 = 1 });
 contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
-    DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17,
+    DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17, Audio = 18,
 });
 contract_enum!(OutputKind {
     ImageRgbU8 = 1,
@@ -263,6 +265,7 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::Decode => Self::Decode,
             GraphKind::Resume => Self::Resume,
             GraphKind::Vision => Self::Vision,
+            GraphKind::Audio => Self::Audio,
             GraphKind::Speculative => Self::Speculative,
             GraphKind::Mixed => Self::Mixed,
             GraphKind::DiffusionEncode => Self::DiffusionEncode,
@@ -270,6 +273,19 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::DiffusionDecode => Self::DiffusionDecode,
         })
     }
+}
+
+#[cfg(any(feature = "frontend", feature = "runtime-core"))]
+fn deserialize_audio_capabilities<'de, D>(
+    deserializer: D,
+) -> std::result::Result<AudioCapabilities, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        <Option<AudioCapabilities> as serde::Deserialize>::deserialize(deserializer)?
+            .unwrap_or_default(),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +302,11 @@ pub struct PreparedContract {
     pub vocabulary: usize,
     pub input_vocabulary: usize,
     pub vision: VisionCapabilities,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, deserialize_with = "deserialize_audio_capabilities")
+    )]
+    pub audio: AudioCapabilities,
     pub cache: CacheContract,
     pub graphs: Vec<GraphContract>,
     pub frontend: FrontendContract,
@@ -608,6 +629,35 @@ pub struct FrontendContract {
     pub message_end_markers: Vec<String>,
     pub prefix_boundary: Option<PrefixBoundary>,
     pub image_tokens: Option<ImageTokenLayout>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub audio_preparation: Option<AudioPreparationKind>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub audio_tokens: Option<AudioTokenLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct AudioTokenLayout {
+    pub feature_token: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub start_token: Option<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub end_token: Option<u32>,
+}
+
+impl AudioTokenLayout {
+    pub fn token_ids(&self) -> impl Iterator<Item = u32> {
+        std::iter::once(self.feature_token)
+            .chain(self.start_token)
+            .chain(self.end_token)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -806,12 +856,34 @@ impl PreparedContract {
             return Err("page-table views require a positive cache page size".into());
         }
         self.vision.validate()?;
+        self.audio.validate()?;
+        if self.audio.enabled() != self.frontend.audio_preparation.is_some() {
+            return Err("audio processing and prepared audio capacities must agree".into());
+        }
+        if self.audio.enabled() != self.frontend.audio_tokens.is_some()
+            || self.frontend.audio_tokens.as_ref().is_some_and(|layout| {
+                layout.start_token.is_some() != layout.end_token.is_some()
+                    || layout
+                        .token_ids()
+                        .any(|id| id as usize >= self.input_vocabulary)
+                    || layout
+                        .start_token
+                        .zip(layout.end_token)
+                        .is_some_and(|(s, e)| {
+                            s == e || s == layout.feature_token || e == layout.feature_token
+                        })
+            })
+        {
+            return Err("invalid prepared audio-token layout".into());
+        }
         validate_core_parameter_declarations(&self.core_parameters)?;
         let mut text_forward_count = 0usize;
         let mut text_parameter_counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         let mut saw_diffusion = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
+        let mut saw_audio_graph = false;
+        let mut saw_audio_consumer = false;
         self.frontend.validate_for(diffusion_only)?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
@@ -1199,6 +1271,63 @@ impl PreparedContract {
             {
                 return Err("decode graph must declare its pending token source".into());
             }
+            if descriptor.kind == GraphKind::Audio {
+                if !self.audio.enabled()
+                    || descriptor.batch_capacity != 1
+                    || !self.audio.frame_capacities.contains(&descriptor.token_capacity)
+                {
+                    return Err("audio graph requires matching enabled audio capabilities".into());
+                }
+                validate_audio_graph_inputs(&graph.inputs)?;
+                saw_audio_graph = true;
+            } else {
+                if graph
+                    .inputs
+                    .iter()
+                    .any(|b| b.source == ValueSource::AudioTensor)
+                {
+                    return Err("audio tensor bindings belong only to audio graphs".into());
+                }
+                let has_audio_slot = graph
+                    .inputs
+                    .iter()
+                    .any(|b| b.source == ValueSource::AudioFeatureSlot);
+                let has_audio_idx = graph
+                    .inputs
+                    .iter()
+                    .any(|b| b.source == ValueSource::AudioFeatureIndex);
+                if !self.audio.enabled() {
+                    if has_audio_slot || has_audio_idx {
+                        return Err(
+                            "audio feature bindings require enabled audio capabilities".into(),
+                        );
+                    }
+                } else {
+                    let audio_consumer = (descriptor.kind.is_prefill()
+                        && descriptor.batch_capacity == 1)
+                        || descriptor.kind == GraphKind::Mixed;
+                    if audio_consumer {
+                        if !has_audio_slot || !has_audio_idx {
+                            return Err(
+                                "audio-enabled prefill and mixed graphs must bind both audio feature slot and index"
+                                    .into(),
+                            );
+                        }
+                        saw_audio_consumer = true;
+                    } else if has_audio_slot || has_audio_idx {
+                        return Err(
+                            "audio feature bindings belong only to single-row prefill or mixed graphs"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if self.audio.enabled() && (!saw_audio_graph || !saw_audio_consumer) {
+            return Err(
+                "enabled audio contract requires at least one audio graph and one prefill or mixed consumer"
+                    .into(),
+            );
         }
         if !self.core_parameters.is_empty() {
             if diffusion_only {
@@ -1253,6 +1382,61 @@ impl PreparedContract {
         }
         Ok(())
     }
+}
+
+pub(crate) const REQUIRED_AUDIO_TENSORS: [&str; 4] = [
+    "audio_mel_features",
+    "audio_num_frames",
+    "audio_num_features",
+    "audio_feature_offset",
+];
+
+pub(crate) fn validate_audio_graph_inputs(inputs: &[ValueBinding]) -> Result<()> {
+    let mut slots = 0usize;
+    let mut generations = 0usize;
+    let mut feature_slots = 0usize;
+    let mut tensors = std::collections::HashSet::new();
+    for input in inputs {
+        match input.source {
+            ValueSource::RequestSlot => {
+                if input.buffer != "audio_slot" {
+                    return Err("audio graph binds request slot to unexpected buffer".into());
+                }
+                slots += 1;
+            }
+            ValueSource::RequestGeneration => {
+                if input.buffer != "audio_generation" {
+                    return Err("audio graph binds request generation to unexpected buffer".into());
+                }
+                generations += 1;
+            }
+            ValueSource::AudioFeatureSlot => {
+                if input.buffer != "audio_feature_slot" {
+                    return Err("audio graph binds audio feature slot to unexpected buffer".into());
+                }
+                feature_slots += 1;
+            }
+            ValueSource::AudioTensor => {
+                if !REQUIRED_AUDIO_TENSORS.contains(&input.tensor.as_str())
+                    || input.buffer != input.tensor
+                    || !tensors.insert(input.tensor.as_str())
+                {
+                    return Err(
+                        "audio graph binds duplicate, unknown, or miswired audio tensor".into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if slots != 1
+        || generations != 1
+        || feature_slots != 1
+        || tensors.len() != REQUIRED_AUDIO_TENSORS.len()
+    {
+        return Err("audio graph lacks required audio inputs".into());
+    }
+    Ok(())
 }
 
 impl StateView {
@@ -1912,6 +2096,7 @@ mod tests {
         };
 
         let contract = PreparedContract {
+            audio: crate::model::AudioCapabilities::disabled(),
             version: 3,
             vocabulary: 0,
             input_vocabulary: 32_000,
@@ -1954,6 +2139,8 @@ mod tests {
                 },
             ],
             frontend: FrontendContract {
+                audio_preparation: None,
+                audio_tokens: None,
                 tools: None, reasoning: None, image_preparation: None, image_layout: None,
                 rejected_tokens: vec![], position_dimensions: 0,
                 assistant_marker: String::new(),
@@ -2048,6 +2235,25 @@ mod tests {
         let mut bad_pages = config.clone();
         bad_pages.limits.pages = 1;
         assert!(crate::model::catalog::validate_diffusion(&bad_pages, &manifest).is_err());
+
+        // Enabled audio capabilities on a diffusion-only core fail catalog validation.
+        let mut bad_audio = config.clone();
+        bad_audio.contract.audio = crate::model::AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 64,
+            max_clips: 2,
+            frames_per_feature: 4,
+            frame_capacities: vec![256],
+            mel_bins: 128,
+        };
+        bad_audio.contract.frontend.audio_preparation = Some(AudioPreparationKind::Gemma4);
+        bad_audio.contract.frontend.audio_tokens = Some(AudioTokenLayout {
+            feature_token: 4,
+            start_token: Some(5),
+            end_token: Some(6),
+        });
+        assert!(crate::model::catalog::validate(&bad_audio, &manifest).is_err());
+        assert!(crate::model::catalog::validate_diffusion(&bad_audio, &manifest).is_err());
     }
 
     #[test]
@@ -3006,5 +3212,90 @@ mod tests {
             err.to_string().contains("iteration_bounds"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(any(feature = "frontend", feature = "runtime-core"))]
+    #[test]
+    fn prepared_contract_accepts_null_and_missing_audio_fields() {
+        let base = crate::model::tests::config().contract;
+        let mut with_null = serde_json::to_value(&base).unwrap();
+        with_null["audio"] = serde_json::Value::Null;
+        with_null["frontend"]["audio_preparation"] = serde_json::Value::Null;
+        with_null["frontend"]["audio_tokens"] = serde_json::Value::Null;
+        let parsed_null: PreparedContract = serde_json::from_value(with_null).unwrap();
+        assert_eq!(parsed_null.audio, AudioCapabilities::disabled());
+        assert!(!parsed_null.audio.enabled());
+        assert!(parsed_null.frontend.audio_preparation.is_none());
+        assert!(parsed_null.frontend.audio_tokens.is_none());
+
+        let mut with_missing = serde_json::to_value(&base).unwrap();
+        with_missing.as_object_mut().unwrap().remove("audio");
+        let fe = with_missing["frontend"].as_object_mut().unwrap();
+        fe.remove("audio_preparation");
+        fe.remove("audio_tokens");
+        let parsed_missing: PreparedContract = serde_json::from_value(with_missing).unwrap();
+        assert_eq!(parsed_missing.audio, AudioCapabilities::disabled());
+        assert!(!parsed_missing.audio.enabled());
+        assert!(parsed_missing.frontend.audio_preparation.is_none());
+        assert!(parsed_missing.frontend.audio_tokens.is_none());
+    }
+
+    #[test]
+    fn audio_contract_rejects_swapped_slot_and_feature_offset_buffers() {
+        let mut base = crate::model::tests::config();
+        crate::model::testing::attach_audio(
+            &mut base.contract,
+            crate::model::AudioCapabilities {
+                feature_slots: 2,
+                features_per_request: 64,
+                max_clips: 2,
+                frames_per_feature: 4,
+                frame_capacities: vec![256],
+                mel_bins: 128,
+            },
+            AudioTokenLayout {
+                feature_token: 25_888,
+                start_token: Some(25_600),
+                end_token: Some(25_889),
+            },
+            true,
+        );
+        let manifest = crate::model::testing::manifest(&base);
+        base.contract.validate(&manifest).unwrap();
+
+        for (lhs, rhs) in [
+            ("audio_slot", "audio_feature_offset"),
+            ("audio_feature_slot", "audio_feature_offset"),
+            ("audio_slot", "audio_feature_slot"),
+        ] {
+            let mut swapped = base.clone();
+            let audio_graph = swapped
+                .contract
+                .graphs
+                .iter_mut()
+                .find(|g| g.kind == GraphOperation::Audio)
+                .unwrap();
+            let i = audio_graph
+                .inputs
+                .iter()
+                .position(|b| b.buffer == lhs)
+                .unwrap();
+            let j = audio_graph
+                .inputs
+                .iter()
+                .position(|b| b.buffer == rhs)
+                .unwrap();
+            let tmp = audio_graph.inputs[i].buffer.clone();
+            audio_graph.inputs[i].buffer = audio_graph.inputs[j].buffer.clone();
+            audio_graph.inputs[j].buffer = tmp;
+            assert!(
+                swapped.contract.validate(&manifest).is_err(),
+                "expected validate() to reject swapped {lhs} <-> {rhs}"
+            );
+            assert!(
+                crate::model::Inputs::new(&swapped, &manifest).is_err(),
+                "expected Inputs::new() to reject swapped {lhs} <-> {rhs}"
+            );
+        }
     }
 }

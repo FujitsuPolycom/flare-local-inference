@@ -680,6 +680,7 @@ mod tests {
             token_ids: frontend.encode("Look <|image|> now", false).unwrap(),
             message_boundaries: vec![],
             image_sources: vec![],
+            audio_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
         };

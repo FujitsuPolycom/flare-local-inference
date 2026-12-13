@@ -16,6 +16,25 @@ use crate::{
     },
 };
 
+#[cfg(feature = "frontend")]
+fn validate_row_layout(
+    shape: &[usize],
+    token_capacity: usize,
+    expected_width: usize,
+    tensor: &str,
+) -> Result<()> {
+    if shape.len() >= 2 {
+        let row_width = shape[1..]
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul);
+        if shape[0] < token_capacity || row_width != Some(expected_width) {
+            return Err(format!("{tensor} buffer shape differs from its row layout").into());
+        }
+    }
+    Ok(())
+}
+
 struct BoundInput {
     binding: ValueBinding,
     dtype: Dtype,
@@ -93,24 +112,39 @@ impl Inputs {
                                     "image tensor type or extent differs from its layout".into()
                                 );
                             }
-                            if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2 {
+                            if binding.tensor == "vision_pixel_values" {
                                 let expected_width =
                                     crate::frontend::images::packing::pixel_row_width(
                                         layout,
                                         &config.contract.vision,
                                     )?;
-                                let row_width = buffer.shape[1..]
-                                    .iter()
-                                    .copied()
-                                    .try_fold(1usize, usize::checked_mul);
-                                if buffer.shape[0] < graph.token_capacity
-                                    || row_width != Some(expected_width)
-                                {
-                                    return Err(
-                                        "vision_pixel_values buffer shape differs from its row layout"
-                                            .into(),
-                                    );
-                                }
+                                validate_row_layout(
+                                    &buffer.shape,
+                                    graph.token_capacity,
+                                    expected_width,
+                                    "vision_pixel_values",
+                                )?;
+                            }
+                        }
+                        #[cfg(feature = "frontend")]
+                        if binding.source == ValueSource::AudioTensor {
+                            let (dtype, minimum) = crate::frontend::audio::packing::tensor_layout(
+                                &config.contract.audio,
+                                &binding.tensor,
+                                graph.token_capacity,
+                            )?;
+                            if buffer.dtype != dtype || elements < minimum {
+                                return Err(
+                                    "audio tensor type or extent differs from its layout".into(),
+                                );
+                            }
+                            if binding.tensor == "audio_mel_features" {
+                                validate_row_layout(
+                                    &buffer.shape,
+                                    graph.token_capacity,
+                                    config.contract.audio.mel_bins,
+                                    "audio_mel_features",
+                                )?;
                             }
                         }
                         let width = match binding.indexing {
@@ -132,9 +166,15 @@ impl Inputs {
                             ImageTensor => {
                                 graph.kind == GraphKind::Vision && binding.indexing == Scalar
                             }
+                            AudioTensor => {
+                                graph.kind == GraphKind::Audio && binding.indexing == Scalar
+                            }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
                                 && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
+                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
+                            AudioFeatureSlot => binding.indexing == Scalar && elements == 1
+                                && (matches!(graph.kind, GraphKind::Audio | GraphKind::Mixed)
                                     || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
@@ -143,13 +183,16 @@ impl Inputs {
                             | PromptPosition => binding.indexing == PackedToken,
                             ImageFeatureIndex
                             | ImageLeftContext
-                            | ImageRightContext => {
+                            | ImageRightContext
+                            | AudioFeatureIndex => {
                                 binding.indexing == PackedToken
                                     && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
                             }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
-                            RequestSlot | RequestGeneration if graph.kind == GraphKind::Vision => {
+                            RequestSlot | RequestGeneration
+                                if matches!(graph.kind, GraphKind::Vision | GraphKind::Audio) =>
+                            {
                                 binding.indexing == Scalar
                             }
                             CoreParameter => {
@@ -177,7 +220,7 @@ impl Inputs {
                         }
                         if matches!(
                             binding.source,
-                            SamplingParameters | CoreParameter | ImageTensor | PageTable
+                            SamplingParameters | CoreParameter | ImageTensor | AudioTensor | PageTable
                         ) && binding.value_offset != 0
                         {
                             return Err("value offset requires an integer value source".into());
@@ -189,7 +232,9 @@ impl Inputs {
                         {
                             return Err("page-table view cannot cover the prepared context".into());
                         }
-                        if binding.indexing == PackedToken && graph.kind != GraphKind::Vision {
+                        if binding.indexing == PackedToken
+                            && !matches!(graph.kind, GraphKind::Vision | GraphKind::Audio)
+                        {
                             let rows = if graph.kind == GraphKind::Mixed {
                                 graph.prefill_capacity
                                     + (graph.batch_capacity - 1) * graph.token_capacity
@@ -238,7 +283,7 @@ impl Inputs {
                             ValueSource::PromptPosition => {
                                 config.contract.frontend.position_dimensions
                             }
-                            ValueSource::PageTable | ValueSource::ImageTensor => width,
+                            ValueSource::PageTable | ValueSource::ImageTensor | ValueSource::AudioTensor => width,
                             _ => 1,
                         };
                         if width == 0
@@ -260,6 +305,7 @@ impl Inputs {
                                 ValueSource::SamplingParameters
                                     | ValueSource::CoreParameter
                                     | ValueSource::ImageTensor
+                                    | ValueSource::AudioTensor
                             ) && !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64))
                             || (binding.indexing != InputIndexing::Scalar
                                 && graph
@@ -289,6 +335,9 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if graph.kind == GraphKind::Audio {
+                    crate::model::contract::validate_audio_graph_inputs(&semantics.inputs)?;
+                }
                 Ok(Some(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
@@ -317,7 +366,7 @@ impl Inputs {
             .iter()
             .flatten()
             .flat_map(|g| &g.inputs)
-            .filter(|b| b.binding.source != ValueSource::ImageTensor)
+            .filter(|b| !matches!(b.binding.source, ValueSource::ImageTensor | ValueSource::AudioTensor))
             .map(|b| b.elements)
             .max()
             .unwrap_or(0);
@@ -378,6 +427,77 @@ impl Inputs {
         )
     }
 
+    #[cfg(feature = "frontend")]
+    #[allow(clippy::too_many_arguments)]
+    fn pack_encoder_step(
+        &mut self,
+        kind: GraphKind,
+        token_capacity: usize,
+        handle: crate::scheduler::RequestHandle,
+        feature_slot: usize,
+        feature_slot_limit: usize,
+        slot_source: ValueSource,
+        tensor_source: ValueSource,
+        label: &str,
+        prepare: impl FnOnce() -> Result<crate::model::inputs::UploadBatch>,
+    ) -> Result<()> {
+        let graph = self
+            .contract
+            .graphs
+            .iter()
+            .flatten()
+            .find(|g| g.kind == kind && g.tokens == token_capacity)
+            .ok_or_else(|| format!("{label} submission lacks a prepared packing plan"))?;
+        let tensors = prepare()?;
+        let tensors = tensors.uploads();
+        self.staging.clear();
+        // Only retain cached bytes while this graph treats the same registered
+        // buffer as a read-only mask input. Other bindings, graph state writes,
+        // and graphs without that input may replace its contents.
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        for input in &graph.inputs {
+            match input.binding.source {
+                ValueSource::RequestSlot => {
+                    write_integers(&mut self.staging, input, 0, &[handle.slot as i64])?
+                }
+                ValueSource::RequestGeneration => {
+                    write_integers(&mut self.staging, input, 0, &[handle.generation as i64])?
+                }
+                source if source == slot_source => {
+                    if feature_slot >= feature_slot_limit {
+                        return Err(format!("{label} feature slot exceeds the prepared arena").into());
+                    }
+                    write_integers(&mut self.staging, input, 0, &[feature_slot as i64])?
+                }
+                source if source == tensor_source => {
+                    let tensor = tensors
+                        .iter()
+                        .find(|t| t.buffer == input.binding.tensor)
+                        .ok_or_else(|| format!("{label} layout did not produce a required tensor"))?;
+                    if tensor
+                        .offset
+                        .checked_add(tensor.bytes.len())
+                        .is_none_or(|end| end > input.elements * input.dtype.size())
+                    {
+                        return Err(format!("{label} tensor exceeds prepared graph capacity").into());
+                    }
+                    self.staging.put(
+                        &input.binding.buffer,
+                        tensor.offset,
+                        tensor.bytes.iter().copied(),
+                    );
+                }
+                _ => return Err(format!("invalid {label} graph value source").into()),
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "images")]
     #[allow(clippy::too_many_arguments)]
     pub fn pack_vision_step(
@@ -390,63 +510,56 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
-        let graph = self
-            .contract
-            .graphs
-            .iter()
-            .flatten()
-            .find(|g| g.kind == GraphKind::Vision && g.tokens == token_capacity)
-            .ok_or("vision submission lacks a prepared packing plan")?;
-        let tensors = crate::frontend::images::packing::prepare(
-            config,
+        self.pack_encoder_step(
+            GraphKind::Vision,
+            token_capacity,
             handle,
-            images,
-            image,
-            destination_feature_offset,
-        )?;
-        let tensors = tensors.uploads();
-        self.staging.clear();
-        // Only retain cached bytes while this graph treats the same registered
-        // buffer as a read-only mask input. Other bindings, graph state writes,
-        // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain(|(name, _, _)|
-            graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        for input in &graph.inputs {
-            match input.binding.source {
-                ValueSource::RequestSlot => {
-                    write_integers(&mut self.staging, input, 0, &[handle.slot as i64])?
-                }
-                ValueSource::RequestGeneration => {
-                    write_integers(&mut self.staging, input, 0, &[handle.generation as i64])?
-                }
-                ValueSource::ImageFeatureSlot => {
-                    if image_slot >= config.contract.vision.feature_slots {
-                        return Err("image feature slot exceeds the prepared arena".into());
-                    }
-                    write_integers(&mut self.staging, input, 0, &[image_slot as i64])?
-                }
-                ValueSource::ImageTensor => {
-                    let tensor = tensors
-                        .iter()
-                        .find(|t| t.buffer == input.binding.tensor)
-                        .ok_or("image layout did not produce a required tensor")?;
-                    if tensor
-                        .offset
-                        .checked_add(tensor.bytes.len())
-                        .is_none_or(|end| end > input.elements * input.dtype.size())
-                    {
-                        return Err("image tensor exceeds prepared graph capacity".into());
-                    }
-                    self.staging.put(
-                        &input.binding.buffer,
-                        tensor.offset,
-                        tensor.bytes.iter().copied(),
-                    );
-                }
-                _ => return Err("invalid image graph value source".into()),
-            }
-        }
-        Ok(())
+            image_slot,
+            config.contract.vision.feature_slots,
+            ValueSource::ImageFeatureSlot,
+            ValueSource::ImageTensor,
+            "image",
+            || {
+                crate::frontend::images::packing::prepare(
+                    config,
+                    handle,
+                    images,
+                    image,
+                    destination_feature_offset,
+                )
+            },
+        )
+    }
+
+    #[cfg(feature = "frontend")]
+    pub fn pack_audio_step(
+        &mut self,
+        frame_capacity: usize,
+        config: &ModelConfig,
+        handle: crate::scheduler::RequestHandle,
+        audio_slot: usize,
+        clip: &crate::frontend::audio::ProcessedAudioClip,
+        destination_feature_offset: usize,
+    ) -> Result<()> {
+        self.pack_encoder_step(
+            GraphKind::Audio,
+            frame_capacity,
+            handle,
+            audio_slot,
+            config.contract.audio.feature_slots,
+            ValueSource::AudioFeatureSlot,
+            ValueSource::AudioTensor,
+            "audio",
+            || {
+                crate::frontend::audio::packing::prepare(
+                    config,
+                    handle,
+                    clip,
+                    frame_capacity,
+                    destination_feature_offset,
+                )
+            },
+        )
     }
 
     pub fn pack(&mut self, frame: &InputStep<'_>) -> Result<()> {
@@ -485,6 +598,9 @@ impl Inputs {
                 let live = frame.scheduler.request(lane.request)?;
                 if live.image_slot.is_some() {
                     return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                if live.audio_slot.is_some() {
+                    return Err("packed prefill graph does not support audio-conditioned lanes".into());
                 }
                 total_tokens = total_tokens
                     .checked_add(lane.tokens)
@@ -559,6 +675,9 @@ impl Inputs {
             if binding.source == ValueSource::ImageTensor {
                 return Err("vision tensors require an image submission".into());
             }
+            if binding.source == ValueSource::AudioTensor {
+                return Err("audio tensors require an audio submission".into());
+            }
             if binding.indexing == InputIndexing::Scalar {
                 self.integers.clear();
                 self.integers.resize(
@@ -566,10 +685,19 @@ impl Inputs {
                     match binding.source {
                         ValueSource::Constant => 0,
                         ValueSource::LiveRows => frame.step.lanes.len() as i64,
-                        ValueSource::ImageFeatureSlot => {
-                            match frame.step.lanes.iter().enumerate().find(|(row, _)|
-                                frame.step.lane_kind(*row).is_prefill()) {
-                                Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
+                        ValueSource::ImageFeatureSlot | ValueSource::AudioFeatureSlot => {
+                            match frame.step.lanes.iter().enumerate().find(|(row, _)| {
+                                frame.step.lane_kind(*row).is_prefill()
+                            }) {
+                                Some((_, lane)) => {
+                                    let req = frame.scheduler.request(lane.request)?;
+                                    let slot = if binding.source == ValueSource::ImageFeatureSlot {
+                                        req.image_slot
+                                    } else {
+                                        req.audio_slot
+                                    };
+                                    slot.map_or(-1, |slot| slot as i64)
+                                }
                                 None => -1,
                             }
                         }
@@ -770,7 +898,11 @@ impl Inputs {
                             );
                         }
                     }
-                    PromptPosition | ImageFeatureIndex | ImageLeftContext | ImageRightContext => {
+                    PromptPosition
+                    | ImageFeatureIndex
+                    | ImageLeftContext
+                    | ImageRightContext
+                    | AudioFeatureIndex => {
                         if !lane_kind.is_prefill() {
                             continue;
                         }
@@ -805,6 +937,26 @@ impl Inputs {
                                     })
                                     .collect::<Result<Vec<_>>>()?,
                             ),
+                            AudioFeatureIndex => {
+                                if admission.data.audio_token_indices.is_empty()
+                                    && live.audio_slot.is_none()
+                                {
+                                    values.resize(lane.tokens, -1);
+                                } else {
+                                    let slice = admission
+                                        .data
+                                        .audio_token_indices
+                                        .get(start..end)
+                                        .ok_or("audio indices exceed admission")?;
+                                    for &v in slice {
+                                        let idx = live.audio_feature_index(v)?;
+                                        if idx >= frame.config.contract.audio.features_per_request as i64 {
+                                            return Err("audio feature index exceeds prepared execution arena".into());
+                                        }
+                                        values.push(idx);
+                                    }
+                                }
+                            }
                             _ => {
                                 values.resize(lane.tokens, 0);
                                 for span in admission

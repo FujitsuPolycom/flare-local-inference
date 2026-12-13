@@ -104,6 +104,8 @@ def text_inputs(kind):
                    b("vision_feature_slot", p.IMAGE_FEATURE_SLOT, p.SCALAR, padding=-1),
                    b("vision_left", p.IMAGE_LEFT_CONTEXT, p.PACKED_TOKEN),
                    b("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN),
+                   b("audio_token_indices", p.AUDIO_FEATURE_INDEX, p.PACKED_TOKEN),
+                   b("audio_feature_slot", p.AUDIO_FEATURE_SLOT, p.SCALAR, padding=-1),
                    b("lookahead_token_ids", p.PROMPT_LOOKAHEAD_TOKEN, p.PACKED_TOKEN),
                    b("lookahead_query_lengths", p.PROMPT_LOOKAHEAD_LENGTH)]
     if kind == "scored_prefill":
@@ -307,10 +309,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
         values = [selected[field] for field in signature.inputs if field in selected]
         states = (
             []
-            if kind == "vision" or continuation is None
+            if kind in ("vision", "audio") or continuation is None
             else [dict(view=continuation, access=p.READ_WRITE)]
         )
-        if pending is not None and kind not in ("snapshot", "vision", *_DIFFUSION_KINDS):
+        if pending is not None and kind not in ("snapshot", "vision", "audio", *_DIFFUSION_KINDS):
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
         if outputs is not None and name in outputs:
             graph_outputs = list(outputs[name])
@@ -328,14 +330,15 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", *_DIFFUSION_KINDS) else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio", *_DIFFUSION_KINDS) else None))
     return result
 
 
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
              tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
              reasoning_close="</think>", terminal_markers=(), image_preparation=None,
-             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None):
+             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None,
+             audio_preparation=None, audio_tokens=None):
     if bool(tool_open) != bool(tool_close):
         raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
     if tool_open and tool_open == tool_close:
@@ -344,12 +347,17 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
     if tool_open:
         tool_spec["open"] = tool_open
         tool_spec["close"] = tool_close
-    return dict(tools=tool_spec,
+    result = dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,
         message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens)
+    if audio_preparation is not None:
+        result["audio_preparation"] = audio_preparation
+    if audio_tokens is not None:
+        result["audio_tokens"] = audio_tokens
+    return result
 
 
 def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_start="", required_end="", required_marker=""):
@@ -394,7 +402,7 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
-def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tokens=0, page_tables=(), graphs,
+def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio=None, page_tokens=0, page_tables=(), graphs,
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
     """Build a version-3 `ModelContract` dict.
 
@@ -423,6 +431,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tok
                 **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
+    if audio is not None:
+        result["audio"] = dict(audio)
     if core_parameters:
         result["core_parameters"] = list(core_parameters)
     if iteration_bounds is not None:
@@ -555,11 +565,26 @@ def codec_layout(pool, regions, buffers, *, field_encoding=None, state_buffer=No
     return dict(revision=1, fields=fields)
 
 
+def _feature_inputs(fields, prefix, slot_source, tensor_source):
+    return {
+        name: binding(
+            name,
+            p.REQUEST_SLOT if name == f"{prefix}_slot" else
+            p.REQUEST_GENERATION if name == f"{prefix}_generation" else
+            slot_source if name == f"{prefix}_feature_slot" else tensor_source,
+            p.SCALAR,
+            tensor=name,
+        )
+        for name in fields
+    }
+
+
 def vision_inputs(fields):
-    return {name: binding(name, p.REQUEST_SLOT if name == "vision_slot" else
-                         p.REQUEST_GENERATION if name == "vision_generation" else
-                         p.IMAGE_FEATURE_SLOT if name == "vision_feature_slot" else p.IMAGE_TENSOR,
-                         p.SCALAR, tensor=name) for name in fields}
+    return _feature_inputs(fields, "vision", p.IMAGE_FEATURE_SLOT, p.IMAGE_TENSOR)
+
+
+def audio_inputs(fields):
+    return _feature_inputs(fields, "audio", p.AUDIO_FEATURE_SLOT, p.AUDIO_TENSOR)
 
 
 def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0):

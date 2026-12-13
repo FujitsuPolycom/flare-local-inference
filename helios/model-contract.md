@@ -50,13 +50,14 @@ preparation metadata and weight catalogs do not affect serving even when absent
 or using unfamiliar versions.
 
 `ModelContract` (`proto/runtime_core.proto`) carries semantic version 1, 2, or 3
-(exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, `cache`,
+(exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, optional
+`audio` (`AudioCapacity`), `cache`,
 `graphs`, `frontend`, optional `core_parameters`, and optional
 `iteration_bounds` (`default_steps`, `min_steps`, `max_steps` satisfying
 `1 <= min_steps <= default_steps <= max_steps` for iterative graph families such
 as diffusion). Enum zero is unspecified, unknown identifiers/versions/semantic
 JSON fields are rejected, enum numbers are stable, and removed wire fields or
-values must be reserved. Two fields require strict structural validation:
+values must be reserved. Three fields require strict structural validation:
 
 - `vision` (`VisionCapacity` / `VisionCapabilities`) must decode non-null:
   text-only cores encode explicit zeros (`feature_slots`, `features_per_request`,
@@ -67,6 +68,14 @@ values must be reserved. Two fields require strict structural validation:
   inherits the legacy width `1176`; nonzero values must be a positive multiple
   of 3 and match the loaded image processor and captured `vision_pixel_values`
   row stride).
+- `audio` (`AudioCapacity` / `AudioCapabilities`) defaults to disabled when
+  omitted (all zero counts and empty `frame_capacities`) so existing cores decode
+  unchanged. When enabled, `feature_slots`, `features_per_request`, `max_clips`,
+  `frames_per_feature`, and `mel_bins` must be positive, `frame_capacities` must
+  be strictly increasing positive Mel-frame buckets matching the catalog's
+  `GraphOperation::AUDIO` (`18`) graphs, and `FrontendSettings.audio` plus
+  `FrontendContract.{audio_preparation, audio_tokens}` must match the declared
+  `mel_bins` and feature-token contract.
 - Every graph contract's `embedding_tables` indices are checked against the
   core's embedding-table catalog length; cores without embedding-table resources
   require empty `embedding_tables` on every graph, and out-of-range entries fail
@@ -91,7 +100,7 @@ with `SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW` indexing, zero offset and
 padding, and empty `tensor`. Text forward graphs (`PREFILL`, `TERMINAL_PREFILL`,
 `SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`, `MIXED`) and diffusion
 graphs (`DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, `DIFFUSION_DECODE`) may bind
-it (never `VISION`, `INIT`, `RESTORE`, `SNAPSHOT`). Every selected text forward
+it (never `VISION`, `AUDIO`, `INIT`, `RESTORE`, `SNAPSHOT`). Every selected text forward
 graph binds every declared parameter on text cores, while diffusion cores bind
 each declared parameter on the diffusion graph stages that consume it;
 declarations require at least one participating graph. Inactive `SUBMISSION_ROW`
@@ -142,11 +151,31 @@ Under contract version 3, a prepared model may additionally declare multi-reques
 `P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
 retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
 Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
-`IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
+`IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, `IMAGE_RIGHT_CONTEXT`,
+`AUDIO_FEATURE_SLOT`, and `AUDIO_FEATURE_INDEX` when
 `B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
 `QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
 completing lane), packs active tokens contiguously within `P`, and rejects
-image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+image-conditioned or audio-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+
+### Audio encoder graphs
+
+Cores declaring enabled `ModelContract.audio` include `GraphOperation::AUDIO`
+(`18`) graphs (`batch_capacity == 1`, `token_capacity` equal to each Mel-frame
+bucket in `AudioCapacity.frame_capacities`). Every `AUDIO` graph must bind
+exactly one `REQUEST_SLOT`, `REQUEST_GENERATION`, and `AUDIO_FEATURE_SLOT` (`49`),
+plus all four unique `AUDIO_TENSOR` (`50`) inputs (`audio_mel_features`,
+`audio_num_frames`, `audio_num_features`, `audio_feature_offset`) to write
+encoded audio soft tokens into a generation-scoped feature arena independent of
+`VISION`. Every single-row prefill graph (`prefill`, `terminal_prefill`,
+`scored_prefill`) and every `mixed` graph on an audio-enabled core must bind
+paired `AUDIO_FEATURE_INDEX` (`48`, `PACKED_TOKEN`) and `AUDIO_FEATURE_SLOT`
+(`49`, `SCALAR`, padding `-1`), and the contract must include at least one such
+consumer alongside at least one `AUDIO` graph. When prefix reuse skips an
+earlier clip, Helios re-bases `audio_feature_offset` and nonnegative
+`AUDIO_FEATURE_INDEX` entries relative to the first uncached clip so each
+generation writes contiguously from offset `0`. Audio slots retire only after
+their terminal GPU fence completes across finish, cancel, error, and shutdown.
 
 ### Typed output bindings and capability derivation
 
@@ -172,7 +201,8 @@ single-buffered bulk readback outputs:
 
 `CoreCapabilities::from_contract` (`helios/src/model/capabilities.rs`) derives
 input modalities (`text` from `PROMPT_TOKEN` / `PROMPT_AND_PENDING_TOKEN`,
-`image` from `vision` capacity or `IMAGE_TENSOR`), output modalities (`text`,
+`image` from `vision` capacity or `IMAGE_TENSOR`, `audio` from `audio` capacity
+or `AUDIO_TENSOR`), output modalities (`text`,
 `image`, `video`, `audio`), image-editing support (`vision.enabled()` paired
 with a `DIFFUSION_ENCODE` graph binding `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`),
 logprob support, image output variants (reading `(width, height)` from each
@@ -327,9 +357,10 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
-parsers, reasoning parsers, image preparation, and image layouts as reusable
-algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
+Independent enums in `proto/runtime_core.proto` select tool
+parsers, reasoning parsers, image preparation, image layouts, and audio
+preparation (`AudioPreparationKind`, currently `GEMMA4_AUDIO_PREPARATION = 1`)
+as reusable algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
 `close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
 reasoning; `XTML` and `XTML_THINK` require each other; and `RECIPIENT_HEADERS`
 pairs with `ATEM`. Wrapping newlines, tag separators, assistant boundaries, and
@@ -373,7 +404,7 @@ with `add_special_tokens = false` and no chat-template asset; encode-only
 diffusion cores using `PROMPT_JINJA` may compile chat templates without
 assistant boundary markers. Only `tokenizer.json` and the chat template (when
 required by the prompt encoder) are frontend payload assets (EOS/template
-tokens, image settings, and sampling defaults are typed Protobuf metadata;
+tokens, image settings, audio settings, and sampling defaults are typed Protobuf metadata;
 explicit request values win). Per
 [the core principles](../docs/core-principles.md), frontend identifiers never
 select scheduling, cache, text-graph packing, or completion policy. For HTTP

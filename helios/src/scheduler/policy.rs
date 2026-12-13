@@ -1346,6 +1346,7 @@ impl RequestScheduler {
             RequestPhase::Initialize => GraphKind::Init,
             RequestPhase::Restore => GraphKind::Restore,
             RequestPhase::Vision => GraphKind::Vision,
+            RequestPhase::Audio => GraphKind::Audio,
             RequestPhase::Prefill => request.prefill_kind(),
             RequestPhase::Resume => GraphKind::Resume,
             RequestPhase::Decode if self.speculative_widths.is_empty() => GraphKind::Decode,
@@ -2178,21 +2179,30 @@ impl RequestScheduler {
             following = following.saturating_add(restore);
         }
         let patches = next_window.map_or(&r.vision_patches, |window| &window.patches);
-        let skip = usize::from(kind == GraphKind::Vision);
-        for patches in patches.iter().skip(skip) {
-            let cost = self
-                .capabilities
-                .vision
-                .patch_capacities
-                .iter()
-                .filter(|n| *n >= patches)
-                .filter_map(|n| self.costs.duration(GraphKind::Vision, 1, *n))
-                .min()
-                .unwrap_or(0);
-            if cost == 0 {
-                return work;
+        for (encoder_kind, capacities, items) in [
+            (
+                GraphKind::Vision,
+                &self.capabilities.vision.patch_capacities[..],
+                patches,
+            ),
+            (
+                GraphKind::Audio,
+                &self.capabilities.audio.frame_capacities[..],
+                &r.audio_frames,
+            ),
+        ] {
+            for units in items.iter().skip(usize::from(kind == encoder_kind)) {
+                let cost = capacities
+                    .iter()
+                    .filter(|n| *n >= units)
+                    .filter_map(|n| self.costs.duration(encoder_kind, 1, *n))
+                    .min()
+                    .unwrap_or(0);
+                if cost == 0 {
+                    return work;
+                }
+                following = following.saturating_add(cost);
             }
-            following = following.saturating_add(cost);
         }
         work * duration_ns as f64 / duration_ns.saturating_add(following) as f64
     }
@@ -2200,8 +2210,11 @@ impl RequestScheduler {
     fn following_kind(&self, r: &LiveRequest, kind: GraphKind) -> Option<GraphKind> {
         let phase = match kind {
             GraphKind::Snapshot => r.boundary_capture?.resume,
-            GraphKind::Init | GraphKind::Restore | GraphKind::Vision => {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Vision | GraphKind::Audio => {
                 if r.vision_patches.len() > usize::from(kind == GraphKind::Vision) {
+                    return None;
+                }
+                if r.audio_frames.len() > usize::from(kind == GraphKind::Audio) {
                     return None;
                 }
                 if r.consumed_tokens == r.prompt_tokens as u64 {
@@ -2235,7 +2248,11 @@ impl RequestScheduler {
     ) -> Option<(u64, ValueRate)> {
         if !matches!(
             kind,
-            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+            GraphKind::Init
+                | GraphKind::Restore
+                | GraphKind::Snapshot
+                | GraphKind::Vision
+                | GraphKind::Audio
         ) {
             return None;
         }
@@ -3029,6 +3046,8 @@ impl RequestScheduler {
             && r.image_slot.is_none()
             && r.vision_patches.is_empty()
             && r.conditioned_windows.is_empty()
+            && r.audio_slot.is_none()
+            && r.audio_frames.is_empty()
     }
 
     /// Select the highest-value packed prefill cohort of `2..=batch` lanes whose aggregate token
@@ -3492,6 +3511,9 @@ impl RequestScheduler {
             if kind == GraphKind::Vision && capacity < r.vision_patches[0] {
                 continue;
             }
+            if kind == GraphKind::Audio && capacity < r.audio_frames[0] {
+                continue;
+            }
             offers[count] = (
                 slot,
                 self.cached_lane_value(r, kind, batch, capacity, duration_ns, values[slot], curves),
@@ -3689,6 +3711,7 @@ impl RequestScheduler {
             GraphKind::TerminalPrefill,
             GraphKind::ScoredPrefill,
             GraphKind::Vision,
+            GraphKind::Audio,
             GraphKind::Init,
             GraphKind::Restore,
             GraphKind::Snapshot,
@@ -3709,8 +3732,13 @@ impl RequestScheduler {
                         &mut prefill_plans, &mut cover_cache,
                     );
                 }
-            } else if kind == GraphKind::Vision {
-                for &capacity in &self.capabilities.vision.patch_capacities {
+            } else if matches!(kind, GraphKind::Vision | GraphKind::Audio) {
+                let capacities = if kind == GraphKind::Vision {
+                    &self.capabilities.vision.patch_capacities
+                } else {
+                    &self.capabilities.audio.frame_capacities
+                };
+                for &capacity in capacities {
                     self.add_candidate(
                         output, kind, 1, capacity, mask, values, age_price, discovery, curves,
                     );
@@ -4302,6 +4330,10 @@ impl RequestScheduler {
             for &capacity in &self.capabilities.vision.patch_capacities {
                 self.add_candidate(output, kind, 1, capacity, 1 << slot, values, age_price, discovery, curves);
             }
+        } else if kind == GraphKind::Audio {
+            for &capacity in &self.capabilities.audio.frame_capacities {
+                self.add_candidate(output, kind, 1, capacity, 1 << slot, values, age_price, discovery, curves);
+            }
         } else {
             let mask = self
                 .slots
@@ -4359,10 +4391,10 @@ impl RequestScheduler {
     }
 
     /// Rounds other work may take before the overdue request is forced again: refilled by a
-    /// prompt or image chunk of it, kept by its lifecycle steps, spent by any other round, and
-    /// cleared when nothing is overdue. Under `TtftOrder::Shortest` a prompt or image chunk of
-    /// a protected request other than the oldest overdue one owes the next guarded round to the
-    /// oldest; a chunk of the oldest repays it.
+    /// prompt, image, or audio chunk of it, kept by its lifecycle steps, spent by any other round,
+    /// and cleared when nothing is overdue. Under `TtftOrder::Shortest` a prompt, image, or audio
+    /// chunk of a protected request other than the oldest overdue one owes the next guarded round
+    /// to the oldest; a chunk of the oldest repays it.
     pub(super) fn note_ttft_round(&mut self, step: &ScheduledStep) {
         if self.policy.ttft_target_ms <= 0.0 {
             return;
@@ -4377,7 +4409,10 @@ impl RequestScheduler {
             .iter()
             .position(|lane| lane.request == overdue)
             .map(|row| step.lane_kind(row));
-        let chunk = matches!(role, Some(kind) if kind.is_prefill() || kind == GraphKind::Vision);
+        let chunk = matches!(
+            role,
+            Some(kind) if kind.is_prefill() || matches!(kind, GraphKind::Vision | GraphKind::Audio)
+        );
         self.ttft_interleave = match role {
             _ if chunk => self.policy.ttft_decode_interleave,
             Some(GraphKind::Decode | GraphKind::Speculative) | None => {
@@ -4841,6 +4876,7 @@ pub(super) fn awaiting_first_token(request: &LiveRequest) -> bool {
             RequestPhase::Initialize
                 | RequestPhase::Restore
                 | RequestPhase::Vision
+                | RequestPhase::Audio
                 | RequestPhase::Prefill
                 | RequestPhase::Resume
                 | RequestPhase::Snapshot

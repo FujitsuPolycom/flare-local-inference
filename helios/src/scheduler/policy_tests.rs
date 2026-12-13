@@ -339,6 +339,7 @@ fn engine_with_geometry(
             snapshots: 256,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 1024,
             page_tokens,
@@ -1385,6 +1386,7 @@ fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
             snapshots: 256,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 1024,
             page_tokens: 64,
@@ -3506,6 +3508,7 @@ fn feedback_window_engine(rows: Option<usize>, policy: PolicyConfig) -> RequestS
             snapshots: 256,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 1024,
             page_tokens: 64,
@@ -4965,6 +4968,7 @@ fn prefill_catalog_engine(
         [7; 32],
         limits,
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 1024,
             page_tokens: 64,
@@ -6553,6 +6557,7 @@ fn retention_engine(pages: u32, snapshots: u32) -> RequestScheduler {
             snapshots,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 1024,
             page_tokens: 64,
@@ -8180,6 +8185,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             snapshots: 256,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -8395,6 +8401,7 @@ fn continuation_candidate_excludes_oversized_padded_unmeasured_prefill() {
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -8480,6 +8487,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
             snapshots: 2,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -8608,6 +8616,7 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
             snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -8707,6 +8716,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
             snapshots: 2,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -8833,6 +8843,7 @@ fn service_rates_falls_back_to_measured_prefill_when_terminal_unmeasured_under_a
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -8954,6 +8965,7 @@ fn service_rates_prefers_faster_feasible_prefill_over_slower_measured_terminal_u
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -9189,6 +9201,7 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
             snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -9275,6 +9288,7 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
             snapshots: 256,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 16,
             vocabulary: 1024,
             page_tokens: 64,
@@ -10326,6 +10340,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         snapshots: 64,
     };
     let caps = SchedulerCapabilities {
+        audio: crate::model::AudioCapabilities::disabled(),
         completion_token_capacity: 8,
         vocabulary: 32000,
         page_tokens: 64,
@@ -11220,6 +11235,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         // 2nd snapshot for lane 1, so checkpoint_anchor_waiting must stay false.
         let held_page = s.free_pages.pop_first().unwrap();
         s.retired.push(RetiredRequest {
+            audio_slot: None,
             image_slot: None,
             pages: vec![held_page],
             snapshots: [None; 5],
@@ -11618,6 +11634,7 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
             snapshots: 128,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -11785,6 +11802,7 @@ fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates
                 snapshots: 128,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -11928,6 +11946,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -12014,6 +12033,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
             prefill_chunk_size: 4096, pages: 4096, snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1, vocabulary: 1024, page_tokens: 128,
             vision: crate::model::VisionCapabilities::disabled(), draft_pages_per_request: 0,
             completion_inputs: vec![], speculative_allocations: vec![],
@@ -12110,6 +12130,7 @@ fn fast_gpu_upward_extrapolation_still_discovers_large_prefill_immediately() {
             snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -12202,6 +12223,7 @@ fn cold_seed_missing_gpu_timing_yields_to_waiting_decoder_then_retries_and_no_de
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -12384,6 +12406,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -12632,6 +12655,7 @@ fn throughput_preset_with_terminal_cleanup_activates_cold_seed_and_backoff_yield
             snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 1,
             vocabulary: 1024,
             page_tokens: 128,
@@ -12747,6 +12771,7 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,
@@ -12972,6 +12997,7 @@ fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
                 snapshots: 256,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 16,
                 vocabulary: 1024,
                 page_tokens: 64,
@@ -13657,6 +13683,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 4,
                 vocabulary: 1024,
                 page_tokens: 64,
@@ -13828,6 +13855,7 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
             snapshots: 64,
         },
         SchedulerCapabilities {
+            audio: crate::model::AudioCapabilities::disabled(),
             completion_token_capacity: 6,
             vocabulary: 1024,
             page_tokens: 64,
@@ -13990,6 +14018,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 4,
                 vocabulary: 1024,
                 page_tokens: 64,
@@ -14295,6 +14324,7 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
                 snapshots: 64,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 4,
                 vocabulary: 1024,
                 page_tokens: 64,
@@ -14465,6 +14495,7 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
                 snapshots: 2,
             },
             SchedulerCapabilities {
+                audio: crate::model::AudioCapabilities::disabled(),
                 completion_token_capacity: 1,
                 vocabulary: 1024,
                 page_tokens: 128,

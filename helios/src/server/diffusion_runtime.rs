@@ -3429,6 +3429,7 @@ pub(crate) mod tests {
             logprob_token_id_capacity: 0,
             prepared_sequence_tokens: prompt_cap,
             contract: PreparedContract {
+                audio: crate::model::AudioCapabilities::disabled(),
                 version: 3,
                 vocabulary: 0,
                 input_vocabulary: 256,
@@ -3441,6 +3442,8 @@ pub(crate) mod tests {
                 },
                 graphs: graph_contracts,
                 frontend: FrontendContract {
+                    audio_preparation: None,
+                    audio_tokens: None,
                     tools: None,
                     reasoning: None,
                     image_preparation: None,

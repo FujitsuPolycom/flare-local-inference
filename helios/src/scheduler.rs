@@ -145,6 +145,7 @@ pub struct SchedulerCapabilities {
     /// Recurrent state and sliding windows occupy separately reserved continuation rows.
     pub page_tokens: usize,
     pub vision: crate::model::VisionCapabilities,
+    pub audio: crate::model::AudioCapabilities,
     pub draft_pages_per_request: usize,
     /// Host completion inputs keyed by kind, batch, draft depth, width, packed rows and prefill rows.
     /// Graphs requiring these values drain before another generation round.
@@ -241,6 +242,7 @@ pub enum RequestPhase {
     Inbound,
     Restore,
     Vision,
+    Audio,
     Prefill,
     Resume,
     Decode,
@@ -285,6 +287,7 @@ struct ConditionedWindow {
 
 pub struct LiveRequest {
     pub image_slot: Option<usize>,
+    pub audio_slot: Option<usize>,
     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
     conditioned_inputs_ready: bool,
     conditioned_windows: VecDeque<ConditionedWindow>,
@@ -334,6 +337,8 @@ pub struct LiveRequest {
     pending: usize,
     terminal_snapshot_ready: bool,
     vision_patches: VecDeque<usize>,
+    audio_frames: VecDeque<usize>,
+    audio_feature_base: usize,
     prefill_spans: Vec<std::ops::Range<usize>>,
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
@@ -391,6 +396,24 @@ impl LiveRequest {
         Err("prefill references an image feature omitted from execution".into())
     }
 
+    #[cfg(any(test, feature = "server"))]
+    pub(crate) fn audio_feature_base(&self) -> usize {
+        self.audio_feature_base
+    }
+
+    pub(crate) fn audio_feature_index(&self, canonical: i32) -> Result<i64> {
+        if canonical < 0 {
+            return Ok(i64::from(canonical));
+        }
+        if self.audio_slot.is_none() {
+            return Err("prefill references an audio feature without an assigned audio slot".into());
+        }
+        let rebased = (canonical as usize)
+            .checked_sub(self.audio_feature_base)
+            .ok_or("prefill references an audio feature omitted from execution")?;
+        i64::try_from(rebased).map_err(|_| "audio feature index exceeds integer range".into())
+    }
+
     pub fn accounting(&self) -> &RequestAccounting {
         &self.accounting
     }
@@ -436,6 +459,8 @@ impl LiveRequest {
     fn prompt_phase(&self) -> RequestPhase {
         if !self.vision_patches.is_empty() {
             RequestPhase::Vision
+        } else if !self.audio_frames.is_empty() {
+            RequestPhase::Audio
         } else if self.consumed_tokens == self.prompt_tokens as u64 {
             RequestPhase::Resume
         } else {
@@ -754,6 +779,7 @@ pub struct GeneratedToken {
 
 struct RetiredRequest {
     image_slot: Option<usize>,
+    audio_slot: Option<usize>,
     pages: Vec<PageId>,
     snapshots: [Option<SnapshotId>; 5],
     slot: usize,
@@ -859,6 +885,7 @@ pub struct RequestScheduler {
     /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
     free_device_pages: usize,
     free_image_slots: BTreeSet<usize>,
+    free_audio_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
@@ -936,6 +963,7 @@ impl RequestScheduler {
     ) -> Result<Self> {
         limits.validate_prefill()?;
         capabilities.vision.validate()?;
+        capabilities.audio.validate()?;
         crate::model::contract::validate_core_parameter_declarations(&capabilities.core_parameters)?;
         if capabilities.completion_token_capacity == 0
             || capabilities.draft_pages_per_request > limits.pages as usize
@@ -966,6 +994,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots: (0..capabilities.vision.feature_slots).collect(),
+            free_audio_slots: (0..capabilities.audio.feature_slots).collect(),
             capabilities,
             identity,
             cache,
@@ -2945,6 +2974,7 @@ impl RequestScheduler {
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
+            audio_slot: None,
             conditioned_features: None,
             conditioned_inputs_ready: true,
             conditioned_windows: VecDeque::new(),
@@ -2997,6 +3027,8 @@ impl RequestScheduler {
             pending: 0,
             terminal_snapshot_ready: false,
             vision_patches: VecDeque::new(),
+            audio_frames: VecDeque::new(),
+            audio_feature_base: 0,
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
             preempted: false,
@@ -3489,6 +3521,12 @@ impl RequestScheduler {
         {
             return Err("request generation cannot cover its conditioned input windows".into());
         }
+        if windows.len() > 1 && request.audio_slot.is_some() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "audio inputs cannot be combined with multi-window vision requests",
+            ));
+        }
         if let Some(window) = windows.front() {
             self.set_vision_images(handle, &window.patches.iter().copied().collect::<Vec<_>>())?;
         }
@@ -3734,6 +3772,55 @@ impl RequestScheduler {
             return plan;
         }
         balanced
+    }
+
+    pub fn set_audio_clips(
+        &mut self,
+        handle: RequestHandle,
+        frames: &[usize],
+        feature_base: usize,
+    ) -> Result<()> {
+        let audio = &self.capabilities.audio;
+        let maximum = *audio
+            .frame_capacities
+            .last()
+            .ok_or("audio is unsupported")?;
+        let maximum_features = audio.features_per_request;
+        let merge = audio.frames_per_feature;
+        if frames.len() > audio.max_clips
+            || frames
+                .iter()
+                .try_fold(0usize, |total, count| total.checked_add(count.div_ceil(merge)))
+                .is_none_or(|total| total > maximum_features)
+        {
+            return Err("audio clips exceed prepared feature storage".into());
+        }
+        let request = self.request_mut(handle)?;
+        if request.conditioned_windows.len() > 1 {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "audio inputs cannot be combined with multi-window vision requests",
+            ));
+        }
+        if request.last_use != Fence(0)
+            || !request.audio_frames.is_empty()
+            || request.audio_slot.is_some()
+            || frames.is_empty()
+            || frames.iter().any(|count| *count == 0 || *count > maximum)
+        {
+            return Err("audio clips must be assigned once before request initialization".into());
+        }
+        let slot = self.free_audio_slots.pop_first().ok_or_else(|| {
+            crate::Error::admission(
+                crate::AdmissionError::Capacity,
+                "audio feature slots are occupied or awaiting GPU retirement",
+            )
+        })?;
+        let request = self.request_mut(handle)?;
+        request.audio_slot = Some(slot);
+        request.audio_feature_base = feature_base;
+        request.audio_frames.extend(frames.iter().copied());
+        Ok(())
     }
 
     /// Plans one autoregressive text operation without submitting GPU work or reserving new pages.
@@ -4274,6 +4361,7 @@ impl RequestScheduler {
                     | GraphKind::Restore
                     | GraphKind::Snapshot
                     | GraphKind::Vision
+                    | GraphKind::Audio
             ) {
                 let record = &records[lane.request.slot as usize];
                 if !(1..=3).contains(&record.status)
@@ -4395,6 +4483,7 @@ impl RequestScheduler {
                     | GraphKind::Restore
                     | GraphKind::Snapshot
                     | GraphKind::Vision
+                    | GraphKind::Audio
             ) {
                 let Ok(request) = self.request_mut(lane.request) else {
                     continue;
@@ -4423,6 +4512,9 @@ impl RequestScheduler {
                 } else {
                     if kind == GraphKind::Vision {
                         request.vision_patches.pop_front();
+                    }
+                    if kind == GraphKind::Audio {
+                        request.audio_frames.pop_front();
                     }
                     if kind == GraphKind::Restore && request.window_restore {
                         request.window_restore = false;
@@ -4783,6 +4875,9 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
+                if let Some(slot) = retired.audio_slot {
+                    self.free_audio_slots.insert(slot);
+                }
                 self.extend_free_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
                     self.release_snapshot(snapshot);
@@ -5042,6 +5137,7 @@ impl RequestScheduler {
         request.private_pages.extend(request.reserved_pages);
         self.retired.push(RetiredRequest {
             image_slot: request.image_slot,
+            audio_slot: request.audio_slot,
             pages: request.private_pages,
             snapshots: [
                 snapshot,
@@ -5073,6 +5169,8 @@ mod policy_tests;
 
 #[cfg(test)]
 mod vision_window_tests;
+#[cfg(test)]
+mod audio_tests;
 
 #[cfg(test)]
 mod kv_migration_lifecycle_tests;
@@ -5110,6 +5208,7 @@ mod tail_balance_tests {
             vocabulary: 129_280,
             page_tokens: 128,
             vision: VisionCapabilities::disabled(),
+            audio: crate::model::AudioCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: Vec::new(),
             speculative_allocations: Vec::new(),
