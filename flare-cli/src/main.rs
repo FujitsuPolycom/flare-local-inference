@@ -233,6 +233,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Err("--hosts applies only to rank zero".into());
         }
         let received = distribution::peer(&mut args, &mut progress).map_err(|e| e.to_string())?;
+        if !args.stage_only
+            && let Some(capabilities) = received.authorized.deployment_capabilities()?
+        {
+            capabilities.validate_deferred_primary_startup()?;
+        }
         configuration
             .apply_model(&mut args.serving, &received.authorized.model_names()?)
             .map_err(|error| error.to_string())?;
@@ -245,6 +250,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
+        if !args.stage_only
+            && let Some(capabilities) = authorized.deployment_capabilities()?
+        {
+            capabilities.validate_deferred_primary_startup()?;
+        }
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
             && !args.stage_only
@@ -777,6 +787,14 @@ fn serve(
         Ok(server) => {
             server.attach_async_transfers(owner.async_transfer_handles());
             server.attach_sleep_controller(owner.sleep_controller());
+            let deferred_handles = owner.deferred_extent_handles();
+            if !deferred_handles.is_empty()
+                && let Err(err) = server
+                    .attach_deferred_extents(deferred_handles)
+                    .and_then(|()| owner.start_deferred_extents())
+            {
+                eprintln!("warning: deferred extent hydration failed to start: {err}");
+            }
             server
         }
         Err(error) => {
@@ -920,6 +938,64 @@ mod tests {
     use clap::Parser as _;
     use flare_helios::core::cache::{CoreSource, Root, model_key};
     use flare_helios::core::reader;
+
+    #[test]
+    fn deferred_primary_startup_requires_one_process() {
+        use flare_helios::core::schema::wire;
+        use flare_helios::runtime_core::{DeploymentCapabilities, wire as runtime_wire};
+
+        for (clustered, deferred, accepted) in [
+            (false, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let deployment = wire::DeploymentBody {
+                deployment_id: "deferred-startup".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 2,
+                cluster: clustered.then_some(runtime_wire::Cluster {
+                    world: 2,
+                    export_id: "deferred-startup".into(),
+                }),
+                ranks: (0..2)
+                    .map(|rank| wire::RankCommitment {
+                        rank,
+                        body_digest: vec![1; 32],
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let ranks: Vec<_> = (0..2)
+                .map(|rank| wire::RankBody {
+                    rank,
+                    external_extents: if deferred {
+                        vec![wire::ExternalExtentTable {
+                            channel: "deferred".into(),
+                            deferred: Some(wire::DeferredExtentConfig {
+                                deferred_load: true,
+                                target_allocation: "target".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            let capabilities =
+                DeploymentCapabilities::from_bodies(0, "sm120", &deployment, &ranks).unwrap();
+            let result = capabilities.validate_deferred_primary_startup();
+            assert_eq!(result.is_ok(), accepted);
+            if let Err(error) = result {
+                assert!(
+                    error.to_string().contains("all primary ranks in one process"),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     fn run_args(
         core: &Path,

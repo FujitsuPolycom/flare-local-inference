@@ -505,9 +505,39 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     allocations.extend(Allocation(f"peer-{index}", address, size, alignment=storage.granularity,
         initialize="zero", preserve_address=True, memory="peer")
         for index, (address, size) in enumerate(sorted(imports.items())))
-    allocations.extend(Allocation(f"host-{index}", region.address, region.extent, alignment=4096,
-        preserve_address=True, memory="mapped_host") for index, region in enumerate(storage.host_regions)
-        if not region.closed)
+    deferred_targets = {
+        ext.deferred_extent["target_allocation"]
+        for ext in getattr(prepared, "async_transfers", ())
+        if isinstance(getattr(ext, "deferred_extent", None), Mapping)
+        and ext.deferred_extent.get("target_allocation")
+    } | {
+        ext["deferred"]["target_allocation"]
+        for ext in (getattr(prepared, "external_extents", ()) or ())
+        if isinstance(ext, Mapping)
+        and isinstance(ext.get("deferred"), Mapping)
+        and ext["deferred"].get("target_allocation")
+    }
+    seen_host_names = {a.name for a in allocations}
+    host_name_counts = {}
+    for region in storage.host_regions:
+        if not region.closed and getattr(region, "name", None):
+            host_name_counts[region.name] = host_name_counts.get(region.name, 0) + 1
+    for index, region in enumerate(storage.host_regions):
+        if region.closed:
+            continue
+        rname = getattr(region, "name", None)
+        if rname and host_name_counts.get(rname, 0) == 1 and rname not in seen_host_names:
+            alloc_name = rname
+        else:
+            alloc_name = f"host-{index}"
+        seen_host_names.add(alloc_name)
+        if alloc_name in deferred_targets:
+            zero_ranges.append((region.address, region.extent))
+            allocations.append(Allocation(alloc_name, region.address, region.extent, alignment=4096,
+                initialize="zero", preserve_address=True, memory="mapped_host"))
+        else:
+            allocations.append(Allocation(alloc_name, region.address, region.extent, alignment=4096,
+                preserve_address=True, memory="mapped_host"))
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum,
@@ -570,14 +600,18 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
         execution=execution_manifest, server=server,
         external_extents=[
-            {
-                "channel": ch.name,
-                "directory": str(ch.extent_directory),
-                "segments": [str(segment) for segment in ch.extent_segments],
-                **({"segment_names": list(ch.extent_segment_names)} if ch.extent_segment_names else {}),
-            }
-            for ch in getattr(prepared, "async_transfers", ())
-            if ch.extent_directory
+            *[
+                {
+                    "channel": ch.name,
+                    "directory": str(ch.extent_directory),
+                    "segments": [str(segment) for segment in ch.extent_segments],
+                    **({"segment_names": list(ch.extent_segment_names)} if ch.extent_segment_names else {}),
+                    **({"deferred": ch.deferred_extent} if getattr(ch, "deferred_extent", None) is not None else {}),
+                }
+                for ch in getattr(prepared, "async_transfers", ())
+                if ch.extent_directory or getattr(ch, "deferred_extent", None) is not None
+            ],
+            *list(getattr(prepared, "external_extents", ()) or ()),
         ],
         strided_initializers=[
             spec.to_native_dict()

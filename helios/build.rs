@@ -87,6 +87,8 @@ fn main() {
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
             .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
+            .field_attribute(".flare.core.ExternalExtentTable.deferred", "#[serde(default)]")
+            .field_attribute(".flare.core.DeferredExtentConfig.host_ready_flag", "#[serde(default)]")
             .field_attribute(".flare.core.PayloadLocation.external_repository_id", "#[serde(default)]")
             .field_attribute(".flare.core.LocationSet.external_repositories", "#[serde(default)]")
             .field_attribute(".flare.core.StridedField.inner_count", "#[serde(default)]")

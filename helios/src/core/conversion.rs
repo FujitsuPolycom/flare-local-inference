@@ -6626,6 +6626,7 @@ mod tests {
                         }),
                         role: wire::PayloadRole::Weights as i32,
                     }],
+                    deferred: None,
                 }]
             } else {
                 vec![]
@@ -6883,6 +6884,7 @@ mod tests {
                         }),
                         role: wire::PayloadRole::Weights as i32,
                     }],
+                    deferred: None,
                 });
             } else {
                 allocations.push(wire::Allocation {

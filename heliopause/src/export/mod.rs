@@ -180,6 +180,24 @@ pub(crate) enum DeviceIdentity {
     None,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct DeferredExtentReferenceInput {
+    pub allocation: String,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct DeferredExtentInput {
+    pub deferred_load: bool,
+    pub target_allocation: String,
+    pub ready_flag: DeferredExtentReferenceInput,
+    #[serde(default)]
+    pub host_ready_flag: Option<DeferredExtentReferenceInput>,
+    /// 32-byte assembled digest encoded either as 32 integer bytes or a 64-char hex string.
+    pub assembled_sha256: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ExternalExtentInput {
     pub channel: String,
@@ -188,6 +206,9 @@ pub(crate) struct ExternalExtentInput {
     /// Optional relative stems under `weights/` for each segment companion.
     #[serde(default)]
     pub segment_names: Vec<String>,
+    /// Optional post-READY deferred host-hydration configuration.
+    #[serde(default)]
+    pub deferred: Option<DeferredExtentInput>,
 }
 
 /// One destination tensor slice scattered from each fixed-stride record of a shared slab payload.
@@ -580,6 +601,7 @@ impl RankOutput {
                 directory,
                 segments,
                 segment_names: _,
+                deferred: _,
             } = ext;
             visit(RankSourcePath::ExternalExtentDirectory {
                 channel,
@@ -645,6 +667,7 @@ impl RankOutput {
                 directory,
                 segments,
                 segment_names: _,
+                deferred: _,
             } = ext;
             visit(directory);
             for path in segments {

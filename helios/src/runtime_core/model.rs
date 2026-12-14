@@ -1830,6 +1830,7 @@ impl NativeModel {
                     stage_progress,
                     slots,
                     planned.offload_host,
+                    planned.deferred_host_bytes,
                     planned.max_sequence_pages,
                 )?;
                 Ok(ControlFlow::Break(PreparedRuntime {
@@ -2062,6 +2063,7 @@ impl NativeModel {
                 device_plans,
                 &prepared.capacity_publication,
             )?;
+            model.prepare_deferred_extents(files, &cores)?;
         }
         #[cfg(feature = "server")]
         {
@@ -2378,6 +2380,56 @@ impl NativeModel {
             .collect()
     }
 
+    /// True when primary ranks span multiple host processes.
+    pub fn has_remote_primary_ranks(&self) -> bool {
+        self.cluster.is_some()
+    }
+
+    unsafe fn prepare_deferred_extents<F: super::payload::Files>(
+        &mut self,
+        files: &F,
+        cores: &[Core],
+    ) -> Result<()> {
+        let has_deferred = cores
+            .iter()
+            .any(|core| core.external_extents.iter().any(|t| t.deferred.is_some()));
+        validate_deferred_extents_platform(has_deferred, cfg!(windows))?;
+        validate_deferred_extents_locality(has_deferred, self.has_remote_primary_ranks())?;
+        let cluster_rank = self.cluster.as_ref().map(|c| c.rank);
+        for (idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
+            let global_rank = cluster_rank.unwrap_or(idx);
+            unsafe {
+                rank.prepare_deferred_extents(files, core, global_rank)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start post-READY background deferred extent hydration across all local ranks.
+    pub fn start_deferred_extents(&self) -> Result<()> {
+        for rank in &self.ranks {
+            rank.start_deferred_extents()?;
+        }
+        Ok(())
+    }
+
+    /// Stop and join all deferred extent hydration threads across all local ranks.
+    pub fn stop_deferred_extents(&self) {
+        for rank in &self.ranks {
+            rank.stop_deferred_extents();
+        }
+    }
+
+    /// Shared handles to all deferred extent hydration workers across local ranks.
+    pub fn deferred_extent_handles(
+        &self,
+    ) -> Vec<std::sync::Arc<crate::async_transfer::DeferredExtentHandle>> {
+        self.ranks
+            .iter()
+            .flat_map(NativeResources::deferred_extent_handles)
+            .collect()
+    }
+
     /// Resolve the host prefix store configuration, map and register its
     /// pools, and scan its record directory.
     unsafe fn prepare_offload(
@@ -2386,6 +2438,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        reserved_future_host_bytes: u64,
         max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
@@ -2439,22 +2492,24 @@ impl NativeModel {
         }
         let reporter = phase.reporter();
         let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
-        let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
-            &options.prefix_cache,
-            identity,
-            geometry,
-            contexts,
-            crate::offload::PrepareInputs {
-                max_active,
-                input_staging: staging,
-                shard,
-                integrated,
-                max_sequence_pages: Some(max_sequence_pages),
-            },
-            planned_host_budget,
-            |step| reporter.step(step),
-            Some(scan_observer),
-        )?;
+        let prepared =
+            crate::offload::prepare_with_inputs_budget_with_scan_progress_and_future(
+                &options.prefix_cache,
+                identity,
+                geometry,
+                contexts,
+                crate::offload::PrepareInputs {
+                    max_active,
+                    input_staging: staging,
+                    shard,
+                    integrated,
+                    max_sequence_pages: Some(max_sequence_pages),
+                },
+                planned_host_budget,
+                reserved_future_host_bytes,
+                |step| reporter.step(step),
+                Some(scan_observer),
+            )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())
     }
@@ -3002,8 +3057,56 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
     Ok(())
 }
 
+/// Enforce that multi-host primary startups fail closed when a core declares `deferred_load`
+/// external extents, because deferred readiness coordination runs across local handles in one
+/// process rather than across the remote rank-control protocol.
+pub(super) fn validate_deferred_extents_locality(
+    has_deferred: bool,
+    has_remote_primary_ranks: bool,
+) -> Result<()> {
+    if has_deferred && has_remote_primary_ranks {
+        return Err(invalid(
+            "deferred extents require all primary ranks in one process; multi-host primary hydration is not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject `deferred_load` cores on Windows until Windows `VirtualAlloc(MEM_RESERVE)` lazy
+/// mapped-host hydration is implemented, avoiding pre-committed WDDM memory accounting drift.
+pub(super) fn validate_deferred_extents_platform(
+    has_deferred: bool,
+    is_windows: bool,
+) -> Result<()> {
+    if has_deferred && is_windows {
+        return Err(invalid(
+            "deferred external extents are not supported on Windows until lazy MappedHost virtual reservation is implemented",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_extents_guards_reject_remote_primary_ranks_and_windows_platform() {
+        assert!(super::validate_deferred_extents_locality(false, false).is_ok());
+        assert!(super::validate_deferred_extents_locality(false, true).is_ok());
+        assert!(super::validate_deferred_extents_locality(true, false).is_ok());
+        let err = super::validate_deferred_extents_locality(true, true).unwrap_err();
+        assert!(
+            err.to_string().contains("all primary ranks in one process"),
+            "unexpected locality error: {err}"
+        );
+
+        assert!(super::validate_deferred_extents_platform(false, true).is_ok());
+        assert!(super::validate_deferred_extents_platform(true, false).is_ok());
+        let win_err = super::validate_deferred_extents_platform(true, true).unwrap_err();
+        assert!(
+            win_err.to_string().contains("not supported on Windows"),
+            "unexpected Windows platform error: {win_err}"
+        );
+    }
     use super::*;
 
     #[test]
@@ -3143,7 +3246,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)).unwrap();
+                model.prepare_offload(&options, &progress, 1, None, 0, Some(NonZeroU64::MIN)).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -3155,7 +3258,7 @@ mod tests {
             ..Default::default()
         };
         let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)) }.unwrap_err();
+            unsafe { model.prepare_offload(&options, &progress, 1, None, 0, Some(NonZeroU64::MIN)) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 

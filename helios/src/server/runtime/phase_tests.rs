@@ -4546,6 +4546,7 @@ fn group_runtime(
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     (
         ModelRuntime {
+            max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
             sender,
             admin_tx,
             stop: Arc::new(AtomicBool::new(false)),
@@ -5072,6 +5073,7 @@ fn http_state_for(
     .unwrap();
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -14928,6 +14930,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
     let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
     let sleep_transitioning = Arc::new(AtomicBool::new(false));
     let model = ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -15145,6 +15148,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         &crate::model::testing::manifest(&fixture.config),
     ).unwrap());
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -15486,6 +15490,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         &crate::model::testing::manifest(&fixture.config),
     ).unwrap());
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -16281,6 +16286,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         .unwrap(),
     );
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -16595,6 +16601,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         .unwrap(),
     );
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -16763,6 +16770,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
     let (admin_tx, _arx) = mpsc::sync_channel(4);
     let mock = Arc::new(FeatureRejectSleep(AtomicUsize::new(0)));
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -17063,6 +17071,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         sleep_calls: AtomicUsize::new(0),
     });
     let model = Arc::new(ModelRuntime {
+        max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
         sender,
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
@@ -17684,6 +17693,7 @@ impl ControlledWakeHarness {
             .unwrap(),
         );
         let model = Arc::new(ModelRuntime {
+            max_in_flight_frames: crate::execution::EXECUTION_FRAME_SLOTS,
             sender,
             admin_tx,
             stop: Arc::new(AtomicBool::new(false)),

@@ -1065,6 +1065,23 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>>;
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
+    fn max_in_flight_frames(&self) -> usize {
+        crate::execution::EXECUTION_FRAME_SLOTS
+    }
+    #[cfg(feature = "runtime-core")]
+    fn attach_deferred_gate(
+        &mut self,
+        _gate: Arc<crate::async_transfer::DeferredExtentGate>,
+    ) {
+    }
+    #[cfg(feature = "runtime-core")]
+    fn has_deferred_gate(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "runtime-core")]
+    fn poll_deferred_extents(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn has_copy_gate(&self) -> bool;
     fn is_multi_host(&self) -> bool {
         false
@@ -1141,6 +1158,24 @@ impl RuntimeExecutor for RankExecutor {
     fn outstanding(&self) -> usize {
         RankExecutor::outstanding(self)
     }
+    fn max_in_flight_frames(&self) -> usize {
+        RankExecutor::max_in_flight_frames(self)
+    }
+    #[cfg(feature = "runtime-core")]
+    fn attach_deferred_gate(
+        &mut self,
+        gate: Arc<crate::async_transfer::DeferredExtentGate>,
+    ) {
+        RankExecutor::attach_deferred_gate(self, gate);
+    }
+    #[cfg(feature = "runtime-core")]
+    fn has_deferred_gate(&self) -> bool {
+        RankExecutor::has_deferred_gate(self)
+    }
+    #[cfg(feature = "runtime-core")]
+    fn poll_deferred_extents(&mut self) -> Result<bool> {
+        RankExecutor::poll_deferred_extents(self)
+    }
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
     }
@@ -1198,6 +1233,8 @@ pub struct ModelRuntime {
     config: Arc<ModelConfig>,
     diffusion_catalog: Option<Arc<crate::scheduler::DiffusionCatalog>>,
     event_capacity: usize,
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    max_in_flight_frames: usize,
     capacity: Arc<tokio::sync::Semaphore>,
     thread: Mutex<Option<JoinHandle<Shutdown>>>,
     shutdown: Mutex<Option<Shutdown>>,
@@ -1731,7 +1768,7 @@ impl ModelRuntime {
                 flare_eos::prefer_high_capacity_cpus();
                 worker.update_metrics();
                 worker_health.store(true, Ordering::Release);
-                let _ = ready_tx.send(Ok(()));
+                let _ = ready_tx.send(Ok(executor.max_in_flight_frames()));
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     worker.run(&mut executor)
                 }));
@@ -1777,7 +1814,7 @@ impl ModelRuntime {
                 )))
             })?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(max_in_flight_frames)) => Ok(Self {
                 sender,
                 admin_tx,
                 stop,
@@ -1785,6 +1822,7 @@ impl ModelRuntime {
                 config,
                 diffusion_catalog,
                 event_capacity,
+                max_in_flight_frames,
                 input_store,
                 capacity,
                 thread: Mutex::new(Some(thread)),
@@ -1810,7 +1848,7 @@ impl ModelRuntime {
                         disconnected,
                         shutdown.error,
                     ),
-                    Ok(Ok(())) => unreachable!("ready success handled above"),
+                    Ok(Ok(_)) => unreachable!("ready success handled above"),
                 };
                 Err(super::StartFailure {
                     message,
@@ -2032,6 +2070,21 @@ impl ModelRuntime {
     /// Re-create VMM physical backing, restore weights and multi-VA cache aliases, and resume workers.
     pub fn wake_up(&self) -> Result<WakeReport> {
         self.admin_request(AdminCommand::Wake)
+    }
+
+    #[cfg(feature = "runtime-core")]
+    pub fn attach_deferred_extents(
+        &self,
+        handles: Vec<Arc<crate::async_transfer::DeferredExtentHandle>>,
+    ) -> Result<()> {
+        if !handles.is_empty() {
+            let gate = crate::async_transfer::DeferredExtentGate::new(
+                handles,
+                self.max_in_flight_frames,
+            )?;
+            let _ = self.metrics.deferred_extents.set(gate);
+        }
+        Ok(())
     }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2507,6 +2560,15 @@ impl<'a> Worker<'a> {
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
                 continue;
+            }
+            #[cfg(feature = "runtime-core")]
+            {
+                if !executor.has_deferred_gate()
+                    && let Some(gate) = self.metrics.deferred_extents.get()
+                {
+                    executor.attach_deferred_gate(Arc::clone(gate));
+                }
+                let _ = executor.poll_deferred_extents()?;
             }
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
                 return Ok(());

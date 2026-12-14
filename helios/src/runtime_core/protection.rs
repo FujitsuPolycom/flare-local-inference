@@ -5418,6 +5418,7 @@ mod payload_core_tests {
                         role: pw::PayloadRole::InitialState as i32,
                     },
                 ],
+                deferred: None,
             }],
             ..Default::default()
         };

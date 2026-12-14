@@ -778,6 +778,10 @@ impl protocol::PendingFrame for InFlightFrame {
 trait ThreadedRankEngine {
     fn manifest(&self) -> &ExecutionManifest;
     fn outstanding(&self) -> usize;
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        super::transport::EXECUTION_FRAME_SLOTS
+    }
     fn can_submit(&self, grammar: bool) -> bool;
     fn can_submit_step(
         &self,
@@ -837,6 +841,10 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn outstanding(&self) -> usize {
         GraphExecutor::outstanding(self)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        GraphExecutor::max_in_flight_frames(self)
     }
     fn can_submit(&self, grammar: bool) -> bool {
         GraphExecutor::can_submit(self, grammar)
@@ -1130,6 +1138,11 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
+    #[inline]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn max_in_flight_frames(&self) -> usize {
+        self.0.max_in_flight_frames()
+    }
     #[cfg(test)]
     #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
@@ -1213,6 +1226,10 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
     fn outstanding(&self) -> usize {
         self.pending.len()
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        self.local.max_in_flight_frames()
     }
     #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {

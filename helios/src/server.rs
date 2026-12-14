@@ -278,6 +278,17 @@ impl ServingRuntime {
         }
     }
 
+    #[cfg(feature = "runtime-core")]
+    fn attach_deferred_extents(
+        &self,
+        handles: Vec<Arc<crate::async_transfer::DeferredExtentHandle>>,
+    ) -> Result<()> {
+        if let Self::Text { model, .. } = self {
+            model.attach_deferred_extents(handles)?;
+        }
+        Ok(())
+    }
+
     fn sleep_status(&self) -> SleepStatus {
         match self {
             Self::Text { model, .. } => model.sleep_status(),
@@ -820,6 +831,14 @@ impl Server {
     /// Attach a VMM sleep/wake controller owned by the loaded model.
     pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
         self.runtime.attach_sleep_controller(controller);
+    }
+    /// Attach deferred extent hydration handles for step-boundary activation and Prometheus metrics.
+    #[cfg(feature = "runtime-core")]
+    pub fn attach_deferred_extents(
+        &self,
+        handles: Vec<Arc<crate::async_transfer::DeferredExtentHandle>>,
+    ) -> Result<()> {
+        self.runtime.attach_deferred_extents(handles)
     }
     /// Current VMM sleep state.
     pub fn sleep_status(&self) -> SleepStatus {

@@ -12,12 +12,22 @@ pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Manifest, message)
 }
 
+/// Resolved post-READY deferred hydration contract for one `ExternalExtentTable`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeferredExtent {
+    pub target_allocation: String,
+    pub ready_flag: Reference,
+    pub host_ready_flag: Option<Reference>,
+    pub assembled_sha256: [u8; 32],
+}
+
 /// Resolved external extent table for one `AsyncTransfer` channel in payload-format cores.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExternalExtentTable {
     pub channel: String,
     pub segments: Vec<String>,
     pub directory: String,
+    pub deferred: Option<DeferredExtent>,
 }
 
 /// One scattered 2D or 3D slice extracted from each record of a `StridedInitializer`.
@@ -63,6 +73,15 @@ pub(super) struct Core {
 }
 
 impl Core {
+    /// Fixed `Memory::MappedHost` allocations hydrated asynchronously post-READY through
+    /// `ExternalExtentTable.deferred`.
+    pub(super) fn deferred_target_allocations(&self) -> HashSet<&str> {
+        self.external_extents
+            .iter()
+            .filter_map(|table| table.deferred.as_ref().map(|d| d.target_allocation.as_str()))
+            .collect()
+    }
+
     /// Total bytes written into `allocation` by `strided_initializers`.
     pub(super) fn strided_destination_bytes(&self, allocation: &str) -> usize {
         let mut total = 0usize;
@@ -935,6 +954,58 @@ impl Core {
             return Err(invalid(
                 "external extent tables require an execution manifest",
             ));
+        }
+        let mut deferred_targets = HashSet::new();
+        for table in &self.external_extents {
+            let Some(deferred) = &table.deferred else {
+                continue;
+            };
+            let target = self
+                .allocations
+                .iter()
+                .find(|a| a.name == deferred.target_allocation)
+                .ok_or_else(|| invalid("deferred extent target allocation is absent"))?;
+            if target.sizing.is_some() || !matches!(target.memory, Memory::MappedHost) {
+                return Err(invalid(
+                    "deferred extent target allocation must be a fixed MappedHost allocation",
+                ));
+            }
+            if !deferred_targets.insert(deferred.target_allocation.as_str()) {
+                return Err(invalid(
+                    "duplicate deferred external extent target allocation",
+                ));
+            }
+            let validate_flag = |flag: &Reference, require_mapped_host: bool| -> Result<()> {
+                if flag.allocation == deferred.target_allocation {
+                    return Err(invalid(
+                        "deferred extent flag cannot alias target_allocation",
+                    ));
+                }
+                let alloc = self
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == flag.allocation)
+                    .ok_or_else(|| invalid("deferred extent flag names an absent allocation"))?;
+                if alloc.sizing.is_some()
+                    || matches!(alloc.memory, Memory::Peer)
+                    || (require_mapped_host && !matches!(alloc.memory, Memory::MappedHost))
+                {
+                    return Err(invalid("deferred extent flag targets invalid memory kind"));
+                }
+                if !crate::core::schema::validate_u32_flag_reference(
+                    flag.offset as u64,
+                    alloc.extent() as u64,
+                ) {
+                    return Err(invalid(
+                        "deferred extent flag must be 4-byte aligned and in bounds",
+                    ));
+                }
+                Ok(())
+            };
+            validate_flag(&deferred.ready_flag, false)?;
+            if let Some(host_flag) = &deferred.host_ready_flag {
+                validate_flag(host_flag, true)?;
+            }
         }
         Ok(())
     }
@@ -1964,5 +2035,121 @@ mod tests {
         let mut with_dev107 = core();
         with_dev107.allocations[0].name = "device-107".into();
         assert!(with_dev107.validate_node(&decoded).is_ok());
+    }
+
+    #[test]
+    fn deferred_external_extents_validate_target_uniqueness_and_flag_bounds() {
+        let mut value = core();
+        let control_bytes =
+            crate::async_transfer::required_control_bytes(64, 64).unwrap() as u64;
+        value.execution = Some(super::super::protobuf::wire::Execution {
+            async_transfers: vec![super::super::protobuf::wire::AsyncTransfer {
+                name: "warm".into(),
+                device_pool: "state".into(),
+                ring_capacity: 64,
+                completion_slots: 64,
+                alignment: 4096,
+                control: Some(super::super::protobuf::wire::Reference {
+                    allocation: "ctrl_host".into(),
+                    offset: 0,
+                }),
+                control_bytes,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        value.allocations.push(Allocation {
+            name: "ctrl_host".into(),
+            nbytes: (control_bytes as usize).next_multiple_of(4096),
+            alignment: 4096,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x1000_2000_0000),
+            memory: Memory::MappedHost,
+            sizing: None,
+        });
+        value.resources.insert(
+            "dir".into(),
+            super::super::protobuf::wire::Span {
+                filename: String::new(),
+                offset: 0,
+                nbytes: 24,
+            },
+        );
+        value.resources.insert(
+            "seg".into(),
+            super::super::protobuf::wire::Span {
+                filename: String::new(),
+                offset: 0,
+                nbytes: 4096,
+            },
+        );
+        value.allocations.push(Allocation {
+            name: "warm_slab".into(),
+            nbytes: 8192,
+            alignment: 4096,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x1000_0000_0000),
+            memory: Memory::MappedHost,
+            sizing: None,
+        });
+        value.allocations.push(Allocation {
+            name: "flag_host".into(),
+            nbytes: 4096,
+            alignment: 4096,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x1000_1000_0000),
+            memory: Memory::MappedHost,
+            sizing: None,
+        });
+        value.external_extents.push(ExternalExtentTable {
+            channel: "warm".into(),
+            segments: vec!["seg".into()],
+            directory: "dir".into(),
+            deferred: Some(DeferredExtent {
+                target_allocation: "warm_slab".into(),
+                ready_flag: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                host_ready_flag: Some(Reference {
+                    allocation: "flag_host".into(),
+                    offset: 4092,
+                }),
+                assembled_sha256: [0x11; 32],
+            }),
+        });
+        value.validate().unwrap();
+
+        // Misaligned ready_flag fails.
+        value.external_extents[0]
+            .deferred
+            .as_mut()
+            .unwrap()
+            .ready_flag
+            .offset = 2;
+        assert!(value.validate().is_err());
+
+        // Non-MappedHost target fails.
+        value.external_extents[0]
+            .deferred
+            .as_mut()
+            .unwrap()
+            .ready_flag
+            .offset = 0;
+        value.external_extents[0]
+            .deferred
+            .as_mut()
+            .unwrap()
+            .target_allocation = "state".into();
+        assert!(value.validate().is_err());
     }
 }

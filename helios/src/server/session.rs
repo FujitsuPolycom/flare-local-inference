@@ -74,6 +74,11 @@ impl LoadedSession {
                 if let Some(model) = owner.value.as_ref() {
                     server.attach_async_transfers(model.async_transfer_handles());
                     server.attach_sleep_controller(model.sleep_controller());
+                    let deferred_handles = model.deferred_extent_handles();
+                    if !deferred_handles.is_empty() {
+                        server.attach_deferred_extents(deferred_handles)?;
+                        model.start_deferred_extents()?;
+                    }
                 }
                 Ok(ServingSession {
                     server,

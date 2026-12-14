@@ -1608,3 +1608,225 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
     assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
     assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
 }
+
+#[test]
+fn headroom_with_inputs_and_future_zero_matches_legacy_and_clamps_deferred_extents() {
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    // Four-rank local geometry (~8.30 MiB/page, ~511 MiB/state row across 4 ranks).
+    let geo4: Vec<_> = (0..4)
+        .map(|_| {
+            crate::testing::geometry(
+                512,
+                &[("latent", 24 * 73_728), ("indexer", 24 * 16_896)],
+                133_921_024,
+            )
+        })
+        .collect();
+    let layout = Layout::new(&geo4).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "selene-deferred-future-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        disk: Some(dir.clone()),
+        disk_limit: Some(200 * gib),
+        ..Default::default()
+    };
+    let inp = PrepareInputs {
+        max_active: 8,
+        input_staging: 0,
+        shard: None,
+        integrated: false,
+        max_sequence_pages: None,
+    };
+
+    // 1. reserved_future_host_bytes == 0 matches legacy APIs identically.
+    let legacy_live = options.headroom_with_inputs(4, &layout, inp, None).unwrap();
+    let zero_live = options
+        .headroom_with_inputs_and_future(4, &layout, inp, None, 0)
+        .unwrap();
+    assert_eq!(zero_live, legacy_live);
+
+    let full_intake_bytes = intake_slots(&layout, 8) as u64 * layout.page_record_bytes;
+    let floor_intake_bytes = intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
+    assert!(full_intake_bytes > floor_intake_bytes);
+
+    // 2. Under a 125 GiB host with 65 GiB available before reserve (56.75 GiB post-reserve),
+    // reserving 51 GiB clamps intake cleanly to ~5.75 GiB, and reserving 62.33 GiB clamps down
+    // to the intake_slots(layout, 1) floor (with a warning rather than OOM).
+    let total_125g = 125 * gib;
+    let base_budget_tight = host_pool_budget_from(65 * gib, total_125g, 0, true);
+    let legacy_unclamped = options
+        .headroom_with_inputs_for_budget(4, &layout, inp, None, base_budget_tight)
+        .unwrap();
+    assert_eq!(legacy_unclamped.1, full_intake_bytes);
+    assert_eq!(
+        options
+            .headroom_with_inputs_for_budget_and_future(4, &layout, inp, None, base_budget_tight, 0)
+            .unwrap(),
+        legacy_unclamped
+    );
+
+    let deferred_51g = 51 * gib;
+    let (_, host_51g) = options
+        .headroom_with_inputs_for_budget_and_future(
+            4,
+            &layout,
+            inp,
+            None,
+            base_budget_tight,
+            deferred_51g,
+        )
+        .unwrap();
+    let expected_51g_slots = (base_budget_tight - deferred_51g) / layout.page_record_bytes;
+    assert!(expected_51g_slots >= intake_slots(&layout, 1) as u64);
+    assert!(expected_51g_slots < intake_slots(&layout, 8) as u64);
+    assert_eq!(host_51g, expected_51g_slots * layout.page_record_bytes);
+
+    let deferred_62g = 62 * gib + 338 * mib;
+    let (_, host_62g) = options
+        .headroom_with_inputs_for_budget_and_future(
+            4,
+            &layout,
+            inp,
+            None,
+            base_budget_tight,
+            deferred_62g,
+        )
+        .unwrap();
+    assert_eq!(host_62g, floor_intake_bytes);
+
+    // 3. Discrete GPU with `--prefix-cache-memory > 0` and NO `--prefix-cache-disk` respects
+    // `reserved_future_host_bytes` symmetrically: accepts when `memory + deferred <= budget`,
+    // fails closed with OutOfMemory when `memory + deferred > budget`.
+    let mem_only_4g = PrefixCacheOffload {
+        memory_bytes: Some(4 * gib),
+        disk: None,
+        disk_limit: None,
+        ..Default::default()
+    };
+    let budget_after_4g = host_pool_budget_from(65 * gib, total_125g, 4 * gib, true);
+    assert!(budget_after_4g >= deferred_51g);
+    let (_, mem_host_ok) = mem_only_4g
+        .headroom_with_inputs_for_budget_and_future(
+            4,
+            &layout,
+            inp,
+            None,
+            budget_after_4g,
+            deferred_51g,
+        )
+        .unwrap();
+    assert_eq!(mem_host_ok, 4 * gib);
+
+    let mem_only_16g = PrefixCacheOffload {
+        memory_bytes: Some(16 * gib),
+        disk: None,
+        disk_limit: None,
+        ..Default::default()
+    };
+    let budget_after_16g = host_pool_budget_from(65 * gib, total_125g, 16 * gib, true);
+    assert!(budget_after_16g < deferred_51g);
+    let mem_err = mem_only_16g
+        .headroom_with_inputs_for_budget_and_future(
+            4,
+            &layout,
+            inp,
+            None,
+            budget_after_16g,
+            deferred_51g,
+        )
+        .unwrap_err();
+    assert!(
+        mem_err.to_string().contains("deferred extents"),
+        "unexpected memory-only deferred budget error: {mem_err}"
+    );
+
+    // 4. prepare_with_inputs_and_future clamps disk intake pool down to intake_slots(layout, 1)
+    // and rejects memory-only configs exceeding live host RAM minus deferred extents.
+    let small_geo = vec![crate::testing::geometry(64, &[("kv", 4096)], 4 * 4096)];
+    let small_layout = Layout::new(&small_geo).unwrap();
+    let small_inp = PrepareInputs {
+        max_active: 8,
+        input_staging: 0,
+        shard: None,
+        integrated: false,
+        max_sequence_pages: None,
+    };
+    let Preparation::Store(prep_zero) = super::prepare_with_inputs_and_future(
+        &options,
+        [21; 32],
+        small_geo.clone(),
+        vec![(0, 0)],
+        small_inp,
+        0,
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("expected disk store for reserved_future=0");
+    };
+    let slots_zero = prep_zero.memory_pool.as_ref().unwrap().intake_slots();
+    drop(prep_zero);
+
+    let Preparation::Store(prep_legacy) = super::prepare_with_inputs(
+        &options,
+        [22; 32],
+        small_geo.clone(),
+        vec![(0, 0)],
+        small_inp,
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("expected disk store for legacy prepare_with_inputs");
+    };
+    assert_eq!(
+        slots_zero,
+        prep_legacy.memory_pool.as_ref().unwrap().intake_slots()
+    );
+    drop(prep_legacy);
+
+    let Preparation::Store(prep_clamped) = super::prepare_with_inputs_and_future(
+        &options,
+        [23; 32],
+        small_geo.clone(),
+        vec![(0, 0)],
+        small_inp,
+        u64::MAX / 2,
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("expected clamped disk store for huge reserved_future");
+    };
+    assert_eq!(
+        prep_clamped.memory_pool.as_ref().unwrap().intake_slots(),
+        intake_slots(&small_layout, 1)
+    );
+    drop(prep_clamped);
+
+    let mem_only_small = PrefixCacheOffload {
+        memory_bytes: Some(16 * small_layout.page_record_bytes),
+        disk: None,
+        disk_limit: None,
+        ..Default::default()
+    };
+    let live_mem_err = super::prepare_with_inputs_and_future(
+        &mem_only_small,
+        [24; 32],
+        small_geo,
+        vec![(0, 0)],
+        small_inp,
+        u64::MAX / 2,
+        &crate::testing::IdentityRegistrar,
+    )
+    .err()
+    .expect("memory-only prefix cache exceeding host RAM minus deferred extents must fail");
+    assert!(
+        live_mem_err.to_string().contains("deferred extents"),
+        "unexpected live memory-only error: {live_mem_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

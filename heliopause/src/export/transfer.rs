@@ -2301,6 +2301,7 @@ mod tests {
 
         let mut source = output(payload_path.clone(), payload_bytes.len() as u64);
         source.external_extents = vec![super::super::ExternalExtentInput {
+            deferred: None,
             channel: "experts".into(),
             directory: ext_dir_path.clone(),
             segments: vec![ext_seg0_path.clone(), ext_seg1_path.clone()],

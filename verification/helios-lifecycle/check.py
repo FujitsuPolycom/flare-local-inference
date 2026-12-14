@@ -40,7 +40,10 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "KV_MIGRATION_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
-           "DIFFUSION_LIFECYCLE_EDGE ", 37)]
+           "DIFFUSION_LIFECYCLE_EDGE ", 37),
+          ("DeferredExtent",
+           "async_transfer::deferred::tests::deferred_extent_coordinator_matches_lifecycle_model",
+           "DEFERRED_EXTENT_EDGE ", 8)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 OBSERVED_BRIDGES = {
@@ -671,6 +674,36 @@ def main():
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("DeferredExtent",
+                 "PublishReadyFlag(before, after, r) ==\n"
+                 "    /\\ ~before.unmapped\n"
+                 "    /\\ before.coord = Activating\n"
+                 "    /\\ before.pending = 0",
+                 "PublishReadyFlag(before, after, r) ==\n"
+                 "    /\\ ~before.unmapped\n"
+                 "    /\\ before.coord \\in {Idle, WaitingQuiesce, Activating}\n"
+                 "    /\\ TRUE",
+                 "NoMidStepActivation"),
+                ("DeferredExtent",
+                 "AllVerified(st) == \\A r \\in Ranks : st.phase[r] = Verified",
+                 "AllVerified(st) == \\E r \\in Ranks : st.phase[r] = Verified",
+                 "UnanimousVerificationRequired"),
+                ("DeferredExtent",
+                 "Unmap(before, after) ==\n"
+                 "    /\\ ~before.unmapped\n"
+                 "    /\\ before.pending = 0\n"
+                 "    /\\ before.coord # Activating\n"
+                 "    /\\ NoActiveWorkers(before)",
+                 "Unmap(before, after) ==\n"
+                 "    /\\ ~before.unmapped\n"
+                 "    /\\ before.pending = 0\n"
+                 "    /\\ before.coord # Activating\n"
+                 "    /\\ TRUE",
+                 "NoUnmapWhileReadingOrInflight"),
+                ("DeferredExtent",
+                 "    /\\ before.coord \\notin {WaitingQuiesce, Activating, Poisoned}",
+                 "    /\\ before.coord \\notin {WaitingQuiesce, Activating}",
+                 "NoStepAfterPoison"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -1423,6 +1456,29 @@ def main():
                      "        let waiting = req.last_use > completed || rgb_owner_matches;",
                      "        let waiting = false;",
                      "queued lane lost slot ownership before completion"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/async_transfer/deferred.rs",
+                "async_transfer::deferred::tests::deferred_extent_coordinator_matches_lifecycle_model",
+                [
+                    ("deferred extent mid-step activate bypass",
+                     "        if self.pending != 0 {\n            return Err(\"cannot activate deferred extent while steps are in flight\");\n        }",
+                     "        if false {\n            return Err(\"cannot activate deferred extent while steps are in flight\");\n        }",
+                     "begin_activate must reject while steps are in flight"),
+                    ("deferred extent non-unanimous verify bypass",
+                     "    pub fn all_verified(&self) -> bool {\n        self.phases\n            .iter()\n            .all(|&phase| phase == RankHydrationPhase::Verified)\n    }",
+                     "    pub fn all_verified(&self) -> bool {\n        self.phases\n            .iter()\n            .any(|&phase| phase == RankHydrationPhase::Verified)\n    }",
+                     "request_quiesce must require unanimous verification across all primary ranks"),
+                    ("deferred extent unmap while reading bypass",
+                     "            && self.phases.iter().all(|&phase| {\n                !matches!(\n                    phase,\n                    RankHydrationPhase::Reading | RankHydrationPhase::Verifying\n                )\n            })",
+                     "            && true",
+                     "unmap must reject while any rank is reading or verifying"),
+                    ("deferred extent submit_step after torn rollback poison bypass",
+                     "            DeferredCoordPhase::WaitingQuiesce\n                | DeferredCoordPhase::Activating\n                | DeferredCoordPhase::Poisoned",
+                     "            DeferredCoordPhase::WaitingQuiesce\n                | DeferredCoordPhase::Activating",
+                     "submit_step must reject after torn rollback poison"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

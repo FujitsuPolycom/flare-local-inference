@@ -304,6 +304,7 @@ pub struct NativeResources {
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
+    deferred_extents: Vec<Arc<crate::async_transfer::DeferredExtentHandle>>,
     kernel_stack: stack_limit::StackNeed,
 }
 
@@ -856,6 +857,7 @@ impl NativeResources {
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
             owner.functions.clear();
+            owner.prepare_deferred_extents(files, &core, 0)?;
         }
         phase.finish("");
         Ok(owner)
@@ -1005,6 +1007,7 @@ impl NativeResources {
                 applied_stack_limit: None,
                 shared_cache_plan: None,
                 vmm_sleep: None,
+                deferred_extents: Vec::new(),
                 kernel_stack: stack_limit::StackNeed::Empty,
             };
             if !primary_context {
@@ -1252,6 +1255,7 @@ impl NativeResources {
         if self.host_mappings.is_empty() {
             unsafe { self.allocate_host(core)? };
         }
+        let deferred_targets = core.deferred_target_allocations();
         for allocation in &core.allocations {
             if allocation.sizing.is_some()
                 || !matches!(allocation.memory, Memory::MappedHost)
@@ -1266,6 +1270,7 @@ impl NativeResources {
                 continue;
             };
             if allocation.nbytes > 0
+                && !deferred_targets.contains(allocation.name.as_str())
                 && allocation
                     .stored_bytes()
                     .saturating_add(core.strided_destination_bytes(&allocation.name))
@@ -3093,6 +3098,223 @@ impl NativeResources {
         self.async_transfers.clone()
     }
 
+    /// Prepare all `ExternalExtentTable.deferred` (`deferred_load == true`) contracts on this
+    /// rank. Initializes `ready_flag = 0` (and optional `host_ready_flag = 0`) synchronously before
+    /// serving starts; background I/O, SHA-256 verification, and CUDA host registration begin only
+    /// once [`Self::start_deferred_extents`] is invoked post-READY.
+    pub(in crate::runtime_core) unsafe fn prepare_deferred_extents<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        global_rank: usize,
+    ) -> Result<()> {
+        let has_deferred = core.external_extents.iter().any(|t| t.deferred.is_some());
+        model::validate_deferred_extents_platform(has_deferred, cfg!(windows))?;
+        for table in &core.external_extents {
+            let Some(deferred) = table.deferred.as_ref() else {
+                continue;
+            };
+            let target = self
+                .allocations
+                .get(&deferred.target_allocation)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "deferred extent target allocation {:?} is absent",
+                        deferred.target_allocation
+                    ))
+                })?;
+            if !matches!(target.memory, Memory::MappedHost) {
+                return Err(invalid(format!(
+                    "deferred extent target allocation {:?} must reside in MappedHost memory",
+                    deferred.target_allocation
+                )));
+            }
+            let ready_alloc = self
+                .allocations
+                .get(&deferred.ready_flag.allocation)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "deferred extent ready_flag allocation {:?} is absent",
+                        deferred.ready_flag.allocation
+                    ))
+                })?;
+            if !crate::core::schema::validate_u32_flag_reference(
+                deferred.ready_flag.offset as u64,
+                ready_alloc.nbytes as u64,
+            ) {
+                return Err(invalid(format!(
+                    "deferred extent ready_flag on channel {:?} is misaligned or out of bounds",
+                    table.channel
+                )));
+            }
+            let ready_addr = ready_alloc
+                .address
+                .checked_add(deferred.ready_flag.offset as u64)
+                .ok_or_else(|| invalid("deferred extent ready_flag address overflow"))?;
+            let ready_flag = match ready_alloc.memory {
+                Memory::MappedHost => {
+                    crate::async_transfer::DeferredFlagTarget::MappedHost(ready_addr as usize)
+                }
+                Memory::Device => crate::async_transfer::DeferredFlagTarget::Device {
+                    address: ready_addr,
+                    driver: self.driver.clone(),
+                    context: self.context,
+                },
+                Memory::Peer => {
+                    return Err(invalid(
+                        "deferred extent ready_flag cannot reside in Peer memory",
+                    ));
+                }
+            };
+            let host_ready_flag = match deferred.host_ready_flag.as_ref() {
+                Some(host_ref) => {
+                    let host_alloc = self
+                        .allocations
+                        .get(&host_ref.allocation)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "deferred extent host_ready_flag allocation {:?} is absent",
+                                host_ref.allocation
+                            ))
+                        })?;
+                    if !matches!(host_alloc.memory, Memory::MappedHost) {
+                        return Err(invalid(
+                            "deferred extent host_ready_flag must reside in MappedHost memory",
+                        ));
+                    }
+                    if !crate::core::schema::validate_u32_flag_reference(
+                        host_ref.offset as u64,
+                        host_alloc.nbytes as u64,
+                    ) {
+                        return Err(invalid(
+                            "deferred extent host_ready_flag is misaligned or out of bounds",
+                        ));
+                    }
+                    Some(
+                        host_alloc
+                            .address
+                            .checked_add(host_ref.offset as u64)
+                            .ok_or_else(|| invalid("deferred extent host_ready_flag overflow"))?
+                            as usize,
+                    )
+                }
+                None => None,
+            };
+
+            let dir_bytes = files.read(core, &table.directory)?;
+            let mut seg_meta: Vec<(usize, u64, u64, std::path::PathBuf)> =
+                Vec::with_capacity(table.segments.len());
+            for seg_key in &table.segments {
+                let span = files.span(core, seg_key)?;
+                let src_idx = files.source_index(span)?;
+                let (_, abs_off) = files.source(span)?;
+                let asset_path = files.asset_path(span)?;
+                seg_meta.push((src_idx, abs_off, span.nbytes, asset_path));
+            }
+
+            let mut sources = Vec::new();
+            if dir_bytes.is_empty() {
+                for &(src_idx, abs_off, nbytes, ref asset_path) in &seg_meta {
+                    let direct_file = files
+                        .direct_file(src_idx)
+                        .ok()
+                        .and_then(|f| f.try_clone().ok());
+                    sources.push(crate::async_transfer::DeferredExtentSource {
+                        direct_file,
+                        fallback_path: Some(asset_path.clone()),
+                        fallback_file: None,
+                        offset: abs_off,
+                        nbytes,
+                    });
+                }
+            } else {
+                let resolved_segments: Vec<(u32, u64, u64)> = seg_meta
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &(_, abs_off, nbytes, _))| (idx as u32, abs_off, nbytes))
+                    .collect();
+                let entries = crate::async_transfer::decode_extent_directory(
+                    &dir_bytes,
+                    &resolved_segments,
+                    crate::async_transfer::MIN_ALIGNMENT,
+                )
+                .map_err(invalid)?;
+                for entry in entries {
+                    let &(src_idx, _, _, ref asset_path) = seg_meta
+                        .get(entry.file_index as usize)
+                        .ok_or_else(|| invalid("deferred extent entry references missing segment"))?;
+                    let direct_file = files
+                        .direct_file(src_idx)
+                        .ok()
+                        .and_then(|f| f.try_clone().ok());
+                    sources.push(crate::async_transfer::DeferredExtentSource {
+                        direct_file,
+                        fallback_path: Some(asset_path.clone()),
+                        fallback_file: None,
+                        offset: entry.offset,
+                        nbytes: entry.nbytes,
+                    });
+                }
+            }
+
+            let flags = if self.peer_readers.contains_key(&target.address) {
+                driver::CU_MEMHOSTREGISTER_DEVICEMAP | driver::CU_MEMHOSTREGISTER_PORTABLE
+            } else {
+                driver::CU_MEMHOSTREGISTER_DEVICEMAP
+            };
+            let handle = unsafe {
+                crate::async_transfer::DeferredExtentHandle::new(
+                    crate::async_transfer::DeferredExtentSpec {
+                        channel: table.channel.clone(),
+                        rank: global_rank,
+                        target_address: target.address as usize,
+                        target_nbytes: target.nbytes,
+                        ready_flag,
+                        host_ready_flag,
+                        assembled_sha256: deferred.assembled_sha256,
+                        sources,
+                        cuda: Some(crate::async_transfer::DeferredCudaRegistration {
+                            driver: self.driver.clone(),
+                            context: self.context,
+                            integrated: self.integrated,
+                            host_vmm: self.host_vmm,
+                            flags,
+                        }),
+                    },
+                )?
+            };
+            self.deferred_extents.push(handle);
+        }
+        Ok(())
+    }
+
+    /// Launch post-READY background hydration threads for all prepared deferred extent tables.
+    pub fn start_deferred_extents(&self) -> Result<()> {
+        for handle in &self.deferred_extents {
+            handle.start()?;
+        }
+        Ok(())
+    }
+
+    /// Cancel, join, and unregister all deferred extent hydration workers before unmapping memory.
+    pub fn stop_deferred_extents(&self) {
+        for handle in self.deferred_extents.iter().rev() {
+            handle.stop_and_join();
+        }
+    }
+
+    /// Shared handles to all deferred extent hydration workers owned by this rank.
+    pub fn deferred_extent_handles(
+        &self,
+    ) -> Vec<Arc<crate::async_transfer::DeferredExtentHandle>> {
+        self.deferred_extents.clone()
+    }
+
+    /// Lock-free telemetry snapshots for all deferred extent tables on this rank.
+    pub fn deferred_extent_snapshots(&self) -> Vec<crate::async_transfer::DeferredExtentSnapshot> {
+        self.deferred_extents.iter().map(|h| h.snapshot()).collect()
+    }
+
     /// Launch the prepared persistent worker graph once on its green-context worker stream.
     /// No-op when the core declares no persistent worker or the worker is already running.
     pub fn start_persistent_worker(&self) -> Result<()> {
@@ -3268,6 +3490,9 @@ impl NativeResources {
         if self.context.is_null() {
             return true;
         }
+        for handle in self.deferred_extents.iter().rev() {
+            handle.cancel_and_join();
+        }
         let has_undrained_wake_work = self.has_undrained_wake_work();
         let drained = drain_rank_execution(
             has_undrained_wake_work,
@@ -3286,6 +3511,7 @@ impl NativeResources {
         );
         if !drained {
             std::mem::forget(self.driver.clone());
+            std::mem::forget(std::mem::take(&mut self.deferred_extents));
             if has_undrained_wake_work {
                 // Retain background workers and VMM state so dropping a bare `NativeResources`
                 // never stops a channel still serving an undrained wake tuning kernel.
@@ -3306,6 +3532,8 @@ impl NativeResources {
         if self.context.is_null() {
             return true;
         }
+        // Every rank has drained before this phase; peer reads can no longer use these pins.
+        self.stop_deferred_extents();
         unsafe {
             let mut previous = null_mut();
             let had_previous = (self.driver.context_get)(&mut previous) == 0;
@@ -3387,6 +3615,7 @@ impl NativeResources {
             for (address, bytes) in self.host_mappings.drain(..).rev() {
                 (self.driver.unmap)(address, bytes);
             }
+            self.deferred_extents.clear();
             self.async_transfers.clear();
             self.persistent_worker = None;
             if had_previous && previous != self.context {
@@ -7766,6 +7995,8 @@ pub(super) struct ReservedMappedHostVmas {
     guard: MappedHostGuard,
     #[cfg(unix)]
     mapped_spans: Vec<(u64, usize, u32)>,
+    #[cfg(unix)]
+    deferred_spans: Vec<(u64, usize)>,
 }
 
 /// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`
@@ -7780,8 +8011,10 @@ unsafe fn reserve_mapped_host_vmas(
     use std::sync::atomic::Ordering;
 
     unsafe {
-        // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
+        let deferred_targets = core.deferred_target_allocations();
+        // Coalesce contiguous eager fixed MappedHost allocations into shared VMAs before pinning so
         // transparent huge pages can span layer boundaries without losing alignment edges.
+        // Deferred hydration targets reserve their own fixed VMAs without startup prefault/pinning.
         let mut spans: Vec<(u64, usize, u32)> = core
             .allocations
             .iter()
@@ -7789,6 +8022,7 @@ unsafe fn reserve_mapped_host_vmas(
                 a.sizing.is_none()
                     && matches!(a.memory, Memory::MappedHost)
                     && a.nbytes > 0
+                    && !deferred_targets.contains(a.name.as_str())
                     && !existing_allocations
                         .get(&a.name)
                         .is_some_and(|s| s.nbytes > 0)
@@ -7803,7 +8037,21 @@ unsafe fn reserve_mapped_host_vmas(
                 Some((addr, a.nbytes, flags))
             })
             .collect();
-        if spans.is_empty() {
+        let deferred_spans: Vec<(u64, usize)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && deferred_targets.contains(a.name.as_str())
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| a.address.map(|addr| (addr, a.nbytes)))
+            .collect();
+        if spans.is_empty() && deferred_spans.is_empty() {
             return Ok(ReservedMappedHostVmas::default());
         }
         spans.sort_unstable_by_key(|&(addr, _, _)| addr);
@@ -7851,9 +8099,36 @@ unsafe fn reserve_mapped_host_vmas(
             }
             mapped_spans.push((span_addr, span_bytes, flags));
         }
+        let mut reserved_deferred = Vec::with_capacity(deferred_spans.len());
+        for (span_addr, span_bytes) in deferred_spans {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(ReservedMappedHostVmas::default());
+            }
+            let mapped = libc::mmap(
+                span_addr as Handle,
+                span_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            );
+            if mapped != span_addr as Handle {
+                let error = std::io::Error::last_os_error();
+                return Err(invalid(format!(
+                    "deferred host address collision at {span_addr:#x}: {error}"
+                )));
+            }
+            guard.outcome.mappings.push((span_addr, span_bytes));
+            #[cfg(target_os = "linux")]
+            {
+                crate::os::advise_hugepage_if_nonblocking(mapped as usize, span_bytes, false);
+            }
+            reserved_deferred.push((span_addr, span_bytes));
+        }
         Ok(ReservedMappedHostVmas {
             guard,
             mapped_spans,
+            deferred_spans: reserved_deferred,
         })
     }
 }
@@ -7912,16 +8187,17 @@ where
     use std::sync::atomic::Ordering;
 
     let mut pending = PendingHostRegistration::default();
-    if reserved.mapped_spans.is_empty() {
+    if reserved.mapped_spans.is_empty() && reserved.deferred_spans.is_empty() {
         return Ok((MappedHostAllocation::default(), pending));
     }
+    let deferred_targets = core.deferred_target_allocations();
     let guard = &mut reserved.guard;
     let mapped_spans = &reserved.mapped_spans;
     // SAFETY: Any partial mappings are owned by `reserved.guard` and unmapped on error,
     // cancellation, or unwind until `reserved.guard.into_inner()` transfers them to the caller.
     unsafe {
         #[cfg(target_os = "linux")]
-        if prefault_enabled {
+        if prefault_enabled && !mapped_spans.is_empty() {
             // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
             // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
             // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
@@ -7935,6 +8211,7 @@ where
                         a.sizing.is_none()
                             && matches!(a.memory, Memory::MappedHost)
                             && a.nbytes > 0
+                            && !deferred_targets.contains(a.name.as_str())
                             && !existing_allocations
                                 .get(&a.name)
                                 .is_some_and(|s| s.nbytes > 0)
@@ -7977,6 +8254,7 @@ where
                 continue;
             };
             if allocation.nbytes > 0
+                && !deferred_targets.contains(allocation.name.as_str())
                 && allocation
                     .stored_bytes()
                     .saturating_add(core.strided_destination_bytes(&allocation.name))

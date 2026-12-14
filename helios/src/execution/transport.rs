@@ -608,10 +608,13 @@ impl InputCopyBatches {
     }
 }
 
+/// Number of pipelined in-flight execution frames owned by each executor.
+pub(crate) const EXECUTION_FRAME_SLOTS: usize = 2;
+
 struct Resources {
     model: Stream,
     copy: Stream,
-    frames: [Frame; 2],
+    frames: [Frame; EXECUTION_FRAME_SLOTS],
     output_readback: Option<PinnedHost>,
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
@@ -1195,6 +1198,13 @@ impl GraphExecutor {
                 .filter(|frame| frame.pending.is_some())
                 .count()
         })
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn max_in_flight_frames(&self) -> usize {
+        self.resources
+            .as_ref()
+            .map_or(EXECUTION_FRAME_SLOTS, |resources| resources.frames.len())
     }
 
     fn pending_matches_predecessor(&self, kind: GraphKind) -> bool {

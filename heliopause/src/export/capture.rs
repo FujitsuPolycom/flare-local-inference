@@ -3412,13 +3412,13 @@ fn validate_external_extents(
         let channel = execution
             .async_transfers
             .iter()
-            .find(|ch| ch.name == ext.channel)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "external_extents references unknown async transfer channel {:?}",
-                    ext.channel
-                ))
-            })?;
+            .find(|ch| ch.name == ext.channel);
+        if channel.is_none() && ext.deferred.is_none() {
+            return Err(invalid(format!(
+                "external_extents references unknown async transfer channel {:?}",
+                ext.channel
+            )));
+        }
         if ext.segments.is_empty() {
             return Err(invalid(format!(
                 "external_extents channel {:?} requires at least one segment",
@@ -3438,7 +3438,7 @@ fn validate_external_extents(
                 super::core::safe_relative_stem(name)?;
             }
         }
-        let align = u64::from(channel.alignment);
+        let align = channel.map(|ch| u64::from(ch.alignment)).unwrap_or(container_align);
         if align < min_align || !align.is_power_of_two() {
             return Err(invalid(format!(
                 "external_extents channel {:?} alignment {align} must be a power of two >= {min_align}",
@@ -3486,7 +3486,7 @@ fn validate_external_extents(
         helios_core::async_transfer::decode_extent_directory(
             &dir_bytes,
             &resolved_segments,
-            channel.alignment,
+            align as u32,
         )
         .map_err(invalid)?;
     }
@@ -4038,6 +4038,15 @@ pub(crate) fn capture_rank(
                 .as_u64()
                 .ok_or_else(|| invalid("transport storage address is missing"))?;
             roots.push(reference(&allocations, pointer, 1)?.allocation);
+        }
+    }
+    for ext in &request.external_extents {
+        if let Some(def) = &ext.deferred {
+            roots.push(def.target_allocation.clone());
+            roots.push(def.ready_flag.allocation.clone());
+            if let Some(hr) = &def.host_ready_flag {
+                roots.push(hr.allocation.clone());
+            }
         }
     }
     let mut reach = Reachability::new(&allocations, &request.numeric, &request.inactive, &roots)?;
@@ -6443,6 +6452,7 @@ mod tests {
             ..Default::default()
         };
         let input = vec![crate::export::ExternalExtentInput {
+            deferred: None,
             channel: "experts".into(),
             directory: dir_path.clone(),
             segments: vec![seg_path.clone()],
@@ -6468,6 +6478,7 @@ mod tests {
 
         // Empty directory cannot be wrapped as a non-empty safetensors payload.
         let empty_input = vec![crate::export::ExternalExtentInput {
+            deferred: None,
             channel: "experts".into(),
             directory: empty_dir_path,
             segments: vec![seg_path],

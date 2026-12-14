@@ -83,6 +83,15 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        match self {
+            Self::Local(executor) => executor.max_in_flight_frames(),
+            Self::Parallel(executor) => executor.max_in_flight_frames(),
+            Self::Threaded(executor) => executor.max_in_flight_frames(),
+        }
+    }
+
     #[cfg(feature = "server")]
     fn manifest(&self) -> &ExecutionManifest {
         match self {
@@ -183,6 +192,8 @@ impl RankExecutorInner {
 pub(crate) struct RankExecutor {
     inner: RankExecutorInner,
     leases: PeerGraphLeases,
+    #[cfg(feature = "runtime-core")]
+    deferred_gate: Option<std::sync::Arc<crate::async_transfer::DeferredExtentGate>>,
 }
 
 fn merge_peer_copy_graphs(manifest: &ExecutionManifest, peers: Option<&RankPeers>) -> Vec<bool> {
@@ -225,7 +236,32 @@ impl RankExecutor {
         Ok(Self {
             inner,
             leases: PeerGraphLeases::new(copy_gate, peer_copy_graphs),
+            #[cfg(feature = "runtime-core")]
+            deferred_gate: None,
         })
+    }
+
+    #[cfg(feature = "runtime-core")]
+    pub(crate) fn attach_deferred_gate(
+        &mut self,
+        gate: std::sync::Arc<crate::async_transfer::DeferredExtentGate>,
+    ) {
+        self.deferred_gate = Some(gate);
+    }
+
+    #[cfg(feature = "runtime-core")]
+    pub(crate) fn has_deferred_gate(&self) -> bool {
+        self.deferred_gate.is_some()
+    }
+
+    /// Enforce step-boundary activation for deferred extent tables: never flips `ready_flag`
+    /// while any step is in flight (`outstanding() > 0`).
+    #[cfg(feature = "runtime-core")]
+    pub(crate) fn poll_deferred_extents(&mut self) -> Result<bool> {
+        let Some(gate) = self.deferred_gate.as_ref() else {
+            return Ok(false);
+        };
+        gate.poll_step_boundary(self.inner.outstanding())
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -236,6 +272,17 @@ impl RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        #[cfg(feature = "runtime-core")]
+        {
+            let _ = self.poll_deferred_extents()?;
+            if self
+                .deferred_gate
+                .as_ref()
+                .is_some_and(|gate| gate.should_quiesce())
+            {
+                return Ok(None);
+            }
+        }
         let inner = &mut self.inner;
         self.leases.with_submit_lease(
             graph,
@@ -252,6 +299,17 @@ impl RankExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        #[cfg(feature = "runtime-core")]
+        {
+            let _ = self.poll_deferred_extents()?;
+            if self
+                .deferred_gate
+                .as_ref()
+                .is_some_and(|gate| gate.should_quiesce())
+            {
+                return Ok(None);
+            }
+        }
         let inner = &mut self.inner;
         self.leases.with_submit_lease(
             graph,
@@ -262,20 +320,25 @@ impl RankExecutor {
     }
 
     pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-        match self.inner.poll() {
+        let completion = match self.inner.poll() {
             Ok(completion) => {
                 if let Some(ref frame) = completion {
                     self.leases.release_through(frame.fence);
                 }
-                Ok(completion)
+                completion
             }
             Err(error) => {
                 if self.inner.is_poisoned() && !self.leases.is_empty() {
                     self.leases.poison(error.to_string());
                 }
-                Err(error)
+                return Err(error);
             }
+        };
+        #[cfg(feature = "runtime-core")]
+        {
+            let _ = self.poll_deferred_extents()?;
         }
+        Ok(completion)
     }
 
     /// Wait briefly for this rank's running frame; false when the caller should keep polling.
@@ -285,6 +348,11 @@ impl RankExecutor {
 
     pub(crate) fn outstanding(&self) -> usize {
         self.inner.outstanding()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn max_in_flight_frames(&self) -> usize {
+        self.inner.max_in_flight_frames()
     }
 
     #[cfg(feature = "server")]
@@ -299,6 +367,14 @@ impl RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
+        #[cfg(feature = "runtime-core")]
+        if self
+            .deferred_gate
+            .as_ref()
+            .is_some_and(|gate| gate.should_quiesce())
+        {
+            return false;
+        }
         !self.leases.should_drain_for_offload()
             && self
                 .inner
@@ -381,6 +457,10 @@ impl RankExecutor {
 
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
+        #[cfg(feature = "runtime-core")]
+        if let Some(gate) = self.deferred_gate.take() {
+            gate.finish_shutdown(&shutdown);
+        }
         self.leases.finish_shutdown(&shutdown);
         shutdown
     }

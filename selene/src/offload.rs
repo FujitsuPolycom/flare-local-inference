@@ -133,7 +133,28 @@ impl PrefixCacheOffload {
         inputs: PrepareInputs,
         local_pages: Option<u64>,
     ) -> Result<(u64, u64)> {
-        self.headroom_inner(ranks, layout, inputs, local_pages, None)
+        self.headroom_with_inputs_and_future(ranks, layout, inputs, local_pages, 0)
+    }
+
+    /// Like [`Self::headroom_with_inputs`], reserving `reserved_future_host_bytes`
+    /// (for example uncommitted `deferred_load` external extents) from host RAM when
+    /// sizing intake, memory-only, or capture buffers.
+    pub fn headroom_with_inputs_and_future(
+        &self,
+        ranks: usize,
+        layout: &Layout,
+        inputs: PrepareInputs,
+        local_pages: Option<u64>,
+        reserved_future_host_bytes: u64,
+    ) -> Result<(u64, u64)> {
+        self.headroom_inner(
+            ranks,
+            layout,
+            inputs,
+            local_pages,
+            None,
+            reserved_future_host_bytes,
+        )
     }
 
     /// Like [`Self::headroom_with_inputs`], using a caller-supplied host budget
@@ -147,7 +168,36 @@ impl PrefixCacheOffload {
         local_pages: Option<u64>,
         host_budget: u64,
     ) -> Result<(u64, u64)> {
-        self.headroom_inner(ranks, layout, inputs, local_pages, Some(host_budget))
+        self.headroom_with_inputs_for_budget_and_future(
+            ranks,
+            layout,
+            inputs,
+            local_pages,
+            host_budget,
+            0,
+        )
+    }
+
+    /// Like [`Self::headroom_with_inputs_for_budget`], subtracting
+    /// `reserved_future_host_bytes` (for example uncommitted `deferred_load` extents)
+    /// from `host_budget` before sizing intake, memory-only, or capture buffers.
+    pub fn headroom_with_inputs_for_budget_and_future(
+        &self,
+        ranks: usize,
+        layout: &Layout,
+        inputs: PrepareInputs,
+        local_pages: Option<u64>,
+        host_budget: u64,
+        reserved_future_host_bytes: u64,
+    ) -> Result<(u64, u64)> {
+        self.headroom_inner(
+            ranks,
+            layout,
+            inputs,
+            local_pages,
+            Some(host_budget),
+            reserved_future_host_bytes,
+        )
     }
 
     fn headroom_inner(
@@ -157,6 +207,7 @@ impl PrefixCacheOffload {
         inputs: PrepareInputs,
         local_pages: Option<u64>,
         budget_override: Option<u64>,
+        reserved_future_host_bytes: u64,
     ) -> Result<(u64, u64)> {
         if !self.enabled() {
             return Ok((0, 0));
@@ -172,8 +223,8 @@ impl PrefixCacheOffload {
                 .checked_add(layout.row_slots() as u64)
                 .ok_or("pool capture slot count overflow")?;
             let budget = match budget_override {
-                Some(budget) => budget,
-                None => host_pool_budget(0)?,
+                Some(budget) => budget.saturating_sub(reserved_future_host_bytes),
+                None => host_pool_budget(reserved_future_host_bytes)?,
             } / layout.page_record_bytes;
             if chain > budget {
                 return Err(crate::Error::caused_by(
@@ -185,18 +236,46 @@ impl PrefixCacheOffload {
                 .max(intake_slots(layout, inputs.max_active) as u64)
                 .min(budget)
         } else if disk {
-            let budget = match budget_override {
-                Some(budget) => budget,
-                None => host_pool_budget(memory)?,
-            } / layout.page_record_bytes;
+            let remaining_bytes = match budget_override {
+                Some(budget) => budget.saturating_sub(reserved_future_host_bytes),
+                None => host_pool_budget(memory.saturating_add(reserved_future_host_bytes))?,
+            };
+            let budget = remaining_bytes / layout.page_record_bytes;
+            let floor_slots = intake_slots(layout, 1) as u64;
+            if reserved_future_host_bytes > 0 && budget < floor_slots {
+                let floor_bytes = floor_slots.saturating_mul(layout.page_record_bytes);
+                eprintln!(
+                    "warning: host RAM budget after reserving {:.2} GiB for deferred extents ({:.2} GiB) is below minimum prefix-cache disk intake floor ({:.2} GiB); clamping intake to minimum floor",
+                    reserved_future_host_bytes as f64 / (1u64 << 30) as f64,
+                    remaining_bytes as f64 / (1u64 << 30) as f64,
+                    floor_bytes as f64 / (1u64 << 30) as f64,
+                );
+            }
             (target_intake_slots(
                 layout,
                 inputs.max_active,
                 inputs.integrated,
             ) as u64)
                 .min(budget)
-                .max(intake_slots(layout, 1) as u64)
+                .max(floor_slots)
         } else {
+            if reserved_future_host_bytes > 0 && memory > 0 {
+                let fits = match budget_override {
+                    // `budget_override` already represents bytes available beyond `memory`.
+                    Some(budget) => budget >= reserved_future_host_bytes,
+                    None => memory <= host_pool_budget(reserved_future_host_bytes)?,
+                };
+                if !fits {
+                    return Err(crate::Error::caused_by(
+                        format!(
+                            "host prefix-cache memory ({:.2} GiB) exceeds available host RAM after reserving {:.2} GiB for deferred extents",
+                            memory as f64 / (1u64 << 30) as f64,
+                            reserved_future_host_bytes as f64 / (1u64 << 30) as f64,
+                        ),
+                        std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+                    ));
+                }
+            }
             0
         };
         let intake = intake
@@ -621,7 +700,33 @@ pub fn prepare_with_inputs(
     inputs: PrepareInputs,
     registrar: &dyn crate::HostRegistrar,
 ) -> Result<Preparation> {
-    prepare_with_inputs_budget(options, identity, geometry, contexts, inputs, None, registrar)
+    prepare_with_inputs_and_future(options, identity, geometry, contexts, inputs, 0, registrar)
+}
+
+/// Like [`prepare_with_inputs`], reserving `reserved_future_host_bytes`
+/// (for example uncommitted `deferred_load` external extents) from host RAM so
+/// disk intake, memory-only prefix cache, or pool capture sizing cannot overshoot physical RAM.
+pub fn prepare_with_inputs_and_future(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    reserved_future_host_bytes: u64,
+    registrar: &dyn crate::HostRegistrar,
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_scan_progress_and_future(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        None,
+        reserved_future_host_bytes,
+        registrar,
+        |_| {},
+        None,
+    )
 }
 
 pub fn prepare_with_inputs_budget(
@@ -675,10 +780,37 @@ pub fn prepare_with_inputs_budget_with_progress(
 pub fn prepare_with_inputs_budget_with_scan_progress(
     options: &PrefixCacheOffload,
     identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_scan_progress_and_future(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        0,
+        registrar,
+        on_step,
+        scan_observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_scan_progress_and_future(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
     mut geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
     inputs: PrepareInputs,
     host_budget: Option<u64>,
+    reserved_future_host_bytes: u64,
     registrar: &dyn crate::HostRegistrar,
     mut on_step: impl FnMut(&str),
     scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
@@ -764,12 +896,47 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let capture = local_pages.is_some() && options.pool_only();
     let mut timings = PrepareTimings::default();
     let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
+        let (effective_budget, effective_future) = match host_budget {
+            Some(planned) if reserved_future_host_bytes > 0 && !integrated => {
+                if !capture && directory.is_none() && memory_bytes > 0 {
+                    // Belt-and-suspenders live RAM check for memory-only prefix cache with
+                    // uncommitted deferred extents.
+                    let live_for_memory = host_pool_budget(reserved_future_host_bytes)?;
+                    if memory_bytes > live_for_memory {
+                        return Err(crate::Error::caused_by(
+                            format!(
+                                "host prefix-cache memory ({:.2} GiB) exceeds live host RAM budget ({:.2} GiB) after reserving {:.2} GiB for deferred extents",
+                                memory_bytes as f64 / (1u64 << 30) as f64,
+                                live_for_memory as f64 / (1u64 << 30) as f64,
+                                reserved_future_host_bytes as f64 / (1u64 << 30) as f64,
+                            ),
+                            std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+                        ));
+                    }
+                    (Some(planned), 0)
+                } else {
+                    // `planned` is already the planned intake/capture ceiling; clamp it against
+                    // live host RAM minus uncommitted deferred extents so RAM tightening between
+                    // planning and offload setup cannot overshoot physical RAM.
+                    let future = if capture {
+                        reserved_future_host_bytes
+                    } else {
+                        memory_bytes.saturating_add(reserved_future_host_bytes)
+                    };
+                    let live_budget = host_pool_budget(future)?;
+                    (Some(planned.min(live_budget)), 0)
+                }
+            }
+            Some(planned) => (Some(planned), 0),
+            None => (None, reserved_future_host_bytes),
+        };
         let (_, host) = effective.headroom_inner(
             contexts.len(),
             &layout,
             inputs,
             local_pages,
-            host_budget,
+            effective_budget,
+            effective_future,
         )?;
         let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
         let intake = if capture { 0 } else { transfer_slots as usize };
