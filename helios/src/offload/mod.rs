@@ -109,7 +109,28 @@ pub fn prepare_with_inputs(
     contexts: Vec<(usize, i32)>,
     inputs: PrepareInputs,
 ) -> Result<Preparation> {
-    prepare_with_inputs_budget(options, identity, geometry, contexts, inputs, None)
+    prepare_with_inputs_and_future(options, identity, geometry, contexts, inputs, 0)
+}
+
+pub fn prepare_with_inputs_and_future(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    reserved_future_host_bytes: u64,
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_scan_progress_and_future(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        None,
+        reserved_future_host_bytes,
+        |_| {},
+        None,
+    )
 }
 
 pub fn prepare_with_inputs_budget(
@@ -165,17 +186,45 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     on_step: impl FnMut(&str),
     scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
 ) -> Result<Preparation> {
-    Ok(flare_selene::offload::prepare_with_inputs_budget_with_scan_progress(
+    prepare_with_inputs_budget_with_scan_progress_and_future(
         options,
         identity,
         geometry,
         contexts,
         inputs,
         host_budget,
-        &registrar::CudaRegistrar,
+        0,
         on_step,
         scan_observer,
-    )?)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_scan_progress_and_future(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    reserved_future_host_bytes: u64,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    Ok(
+        flare_selene::offload::prepare_with_inputs_budget_with_scan_progress_and_future(
+            options,
+            identity,
+            geometry,
+            contexts,
+            inputs,
+            host_budget,
+            reserved_future_host_bytes,
+            &registrar::CudaRegistrar,
+            on_step,
+            scan_observer,
+        )?,
+    )
 }
 
 /// Handle for releasing and reallocating non-VMM `GpuRankCodec` device scratch buffers

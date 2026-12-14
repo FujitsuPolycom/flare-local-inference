@@ -292,14 +292,20 @@ fn render_dynamic_rank_rows(canvas: &mut Canvas, rank: &Value, capitalized: bool
         );
     }
     for ext in rank["external_extents"].as_array().into_iter().flatten() {
+        let deferred_suffix = if ext["deferred_load"].as_bool() == Some(true) {
+            format!(" · deferred -> {}", text(&ext["target_allocation"]))
+        } else {
+            String::new()
+        };
         canvas.row(
             labels[2],
             &format!(
-                "{} · {} segments ({}) · dir {}",
+                "{} · {} segments ({}) · dir {}{}",
                 text(&ext["channel"]),
                 thousands(u64_of(&ext["segments"])),
                 bytes(u64_of(&ext["segment_bytes"])),
                 bytes(u64_of(&ext["directory_bytes"])),
+                deferred_suffix,
             ),
         );
     }

@@ -565,7 +565,7 @@ pub(super) fn validate_async_transfers(core: &Core, execution: &wire::Execution)
         }
     }
     for table in &core.external_extents {
-        if !names.contains(table.channel.as_str()) {
+        if table.deferred.is_none() && !names.contains(table.channel.as_str()) {
             return Err(invalid(format!(
                 "external extent table references unknown async transfer channel {:?}",
                 table.channel
@@ -1640,10 +1640,44 @@ pub(super) fn payload_rank(
                 seg_use,
             )?);
         }
+        let deferred = match &table.deferred {
+            Some(cfg) if cfg.deferred_load => {
+                let ready = cfg
+                    .ready_flag
+                    .as_ref()
+                    .ok_or_else(|| invalid("deferred extent requires a ready_flag reference"))?;
+                let host_ready = cfg
+                    .host_ready_flag
+                    .as_ref()
+                    .map(|r| {
+                        Ok::<_, crate::Error>(Reference {
+                            allocation: r.allocation.clone(),
+                            offset: size(r.offset)?,
+                        })
+                    })
+                    .transpose()?;
+                let assembled_sha256: [u8; 32] = cfg
+                    .assembled_sha256
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| invalid("deferred extent assembled digest must be 32 bytes"))?;
+                Some(crate::runtime_core::format::DeferredExtent {
+                    target_allocation: cfg.target_allocation.clone(),
+                    ready_flag: Reference {
+                        allocation: ready.allocation.clone(),
+                        offset: size(ready.offset)?,
+                    },
+                    host_ready_flag: host_ready,
+                    assembled_sha256,
+                })
+            }
+            _ => None,
+        };
         external_extents.push(ExternalExtentTable {
             channel: table.channel.clone(),
             segments,
             directory,
+            deferred,
         });
     }
 
@@ -2595,6 +2629,51 @@ mod payload_tests {
         assert_eq!(
             contract.inputs[2].source,
             crate::model::contract::ValueSource::ImageFeatureSlot
+        );
+    }
+
+    #[test]
+    fn validate_async_transfers_allows_standalone_deferred_extent_table() {
+        let mut core = Core {
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            events: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            resources: HashMap::new(),
+            context: Context {
+                flags: 0,
+                cache: 0,
+                limits: vec![],
+            },
+            execution: None,
+            external_extents: vec![ExternalExtentTable {
+                channel: "warm_experts".into(),
+                segments: vec!["seg0".into()],
+                directory: "dir0".into(),
+                deferred: Some(crate::runtime_core::format::DeferredExtent {
+                    target_allocation: "host-0".into(),
+                    ready_flag: Reference {
+                        allocation: "device-0".into(),
+                        offset: 0,
+                    },
+                    host_ready_flag: None,
+                    assembled_sha256: [0x11; 32],
+                }),
+            }],
+            strided_initializers: vec![],
+        };
+        let empty_exec = wire::Execution::default();
+        validate_async_transfers(&core, &empty_exec)
+            .expect("standalone deferred ExternalExtentTable must not require async_transfers");
+
+        // Non-deferred ExternalExtentTable without a matching async_transfers channel must still fail.
+        core.external_extents[0].deferred = None;
+        assert!(
+            validate_async_transfers(&core, &empty_exec).is_err(),
+            "non-deferred ExternalExtentTable without async_transfers must fail closed"
         );
     }
 }

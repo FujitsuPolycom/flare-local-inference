@@ -7,6 +7,7 @@
 //! Stateless, domain-agnostic asynchronous byte-copy engine between authenticated core extents,
 //! a runtime-sized pinned host byte pool, and a device byte pool.
 
+pub mod deferred;
 pub mod io_backend;
 #[cfg(kani)]
 mod kani_proofs;
@@ -17,6 +18,15 @@ pub mod scheduler;
 #[cfg(feature = "runtime-core")]
 pub mod worker;
 
+pub use deferred::{
+    DeferredCoordPhase, DeferredExtentCoordinator, RankHydrationPhase, align_up_page_size,
+    is_direct_io_aligned, runtime_page_size,
+};
+#[cfg(feature = "runtime-core")]
+pub use deferred::{
+    DeferredCudaRegistration, DeferredExtentGate, DeferredExtentHandle, DeferredExtentSnapshot,
+    DeferredExtentSource, DeferredExtentSpec, DeferredFlagTarget,
+};
 pub use ring::{
     ABI_VERSION, BOUNCE_HOST_OFFSET, COMMAND_BYTES, COMPLETION_ERROR_BIT, ChannelState,
     ControlHeader, EXTENT_ENTRY_BYTES, ErrorCode, ExtentEntry, FLAG_DEVICE_COMPLETIONS,

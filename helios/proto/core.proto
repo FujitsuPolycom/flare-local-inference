@@ -198,12 +198,32 @@ message RankBody {
   repeated StridedInitializer strided_initializers = 19;
 }
 
+// Configuration for asynchronous post-READY hydration of an authenticated extent table
+// into a fixed mapped-host allocation without CUDA graph recapture.
+message DeferredExtentConfig {
+  // If true, startup opens serving with `ready_flag = 0` while a bounded background
+  // loader verifies SHA-256 digests and populates `target_allocation`.
+  bool deferred_load = 1;
+  // Fixed `Memory::MAPPED_HOST` allocation receiving the verified extent bytes.
+  string target_allocation = 2;
+  // Declared 4-byte little-endian `uint32` device-visible flag (`0` = not ready,
+  // `1` = unanimously verified and published) read by captured graphs.
+  flare.runtime.Reference ready_flag = 3;
+  // Optional 4-byte `uint32` mapped-host mirror of `ready_flag` for host telemetry.
+  flare.runtime.Reference host_ready_flag = 4;
+  // Expected SHA-256 digest (32 bytes) over the assembled target byte range.
+  bytes assembled_sha256 = 5;
+}
+
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
 // Each directory entry is 24 little-endian bytes: `[u32 segment_index, u32 reserved, u64 offset, u64 nbytes]`.
 message ExternalExtentTable {
   string channel = 1;
   repeated PayloadUse segments = 2;
   PayloadUse directory = 3;
+  // Optional post-READY deferred hydration contract. Absent retains immediate
+  // external extent table behavior.
+  DeferredExtentConfig deferred = 4;
 }
 
 message Allocation {

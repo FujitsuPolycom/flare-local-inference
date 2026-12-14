@@ -135,6 +135,7 @@ impl wire::RankBody {
                 channel: _,
                 segments,
                 directory,
+                deferred: _,
             } = table;
             visit(RankPayloadUse::ExternalExtentDirectory(
                 table,
@@ -996,17 +997,128 @@ pub fn validate_rank(
     if let Some(weights) = &body.prepared_weights {
         validate_rank_prepared_weights(body, weights)?;
     }
-    validate_external_extents(body, catalog)?;
+    validate_external_extents(body, &extents, catalog)?;
     Ok(())
 }
 
-fn validate_external_extents(body: &wire::RankBody, catalog: &Catalog) -> Result<()> {
+/// Validate that a 4-byte `uint32` flag reference is 4-byte aligned and fits inside its
+/// allocation extent without overflow.
+pub fn validate_u32_flag_reference(offset: u64, allocation_extent: u64) -> bool {
+    offset % 4 == 0 && offset.checked_add(4).is_some_and(|end| end <= allocation_extent)
+}
+
+/// Round `value` up to a power-of-two OS page size (`>= 4096`, supporting both 4 KiB x86_64 and
+/// 64 KiB aarch64/Grace kernels), returning `None` on invalid page size or overflow.
+pub fn align_up_page_size(value: u64, page_size: u64) -> Option<u64> {
+    if page_size < 4096 || !page_size.is_power_of_two() {
+        return None;
+    }
+    let mask = page_size - 1;
+    Some(value.checked_add(mask)? & !mask)
+}
+
+fn validate_deferred_extent_config<'a>(
+    deferred: &'a wire::DeferredExtentConfig,
+    alloc_meta: &BTreeMap<&str, (&wire::Allocation, u64)>,
+    deferred_targets: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    if !deferred.deferred_load {
+        if !deferred.target_allocation.is_empty()
+            || deferred.ready_flag.is_some()
+            || deferred.host_ready_flag.is_some()
+            || !deferred.assembled_sha256.is_empty()
+        {
+            return Err(invalid(
+                "deferred external extent config carries fields while deferred_load is false",
+            ));
+        }
+        return Ok(());
+    }
+    bounded_name(
+        &deferred.target_allocation,
+        128,
+        "deferred extent target allocation",
+    )?;
+    let &(target_alloc, _) = alloc_meta
+        .get(deferred.target_allocation.as_str())
+        .ok_or_else(|| invalid("deferred extent target allocation is absent"))?;
+    if target_alloc.sizing.is_some() || target_alloc.memory != runtime::Memory::MappedHost as i32 {
+        return Err(invalid(
+            "deferred extent target allocation must be a fixed MappedHost allocation",
+        ));
+    }
+    if !deferred_targets.insert(deferred.target_allocation.as_str()) {
+        return Err(invalid(
+            "duplicate deferred external extent target allocation",
+        ));
+    }
+    let ready_flag = deferred
+        .ready_flag
+        .as_ref()
+        .ok_or_else(|| invalid("deferred extent requires a ready_flag reference"))?;
+    let &(flag_alloc, flag_extent) = alloc_meta
+        .get(ready_flag.allocation.as_str())
+        .ok_or_else(|| invalid("deferred extent ready_flag names an absent allocation"))?;
+    if flag_alloc.sizing.is_some() || flag_alloc.memory == runtime::Memory::Peer as i32 {
+        return Err(invalid(
+            "deferred extent ready_flag must reference a fixed local allocation",
+        ));
+    }
+    if ready_flag.allocation == deferred.target_allocation {
+        return Err(invalid(
+            "deferred extent ready_flag cannot alias target_allocation",
+        ));
+    }
+    if !validate_u32_flag_reference(ready_flag.offset, flag_extent) {
+        return Err(invalid(
+            "deferred extent ready_flag must be 4-byte aligned and in bounds",
+        ));
+    }
+    if let Some(host_flag) = &deferred.host_ready_flag {
+        let &(host_alloc, host_extent) = alloc_meta
+            .get(host_flag.allocation.as_str())
+            .ok_or_else(|| invalid("deferred extent host_ready_flag names an absent allocation"))?;
+        if host_alloc.sizing.is_some() || host_alloc.memory != runtime::Memory::MappedHost as i32 {
+            return Err(invalid(
+                "deferred extent host_ready_flag must reference a fixed MappedHost allocation",
+            ));
+        }
+        if host_flag.allocation == deferred.target_allocation {
+            return Err(invalid(
+                "deferred extent host_ready_flag cannot alias target_allocation",
+            ));
+        }
+        if !validate_u32_flag_reference(host_flag.offset, host_extent) {
+            return Err(invalid(
+                "deferred extent host_ready_flag must be 4-byte aligned and in bounds",
+            ));
+        }
+    }
+    digest(&deferred.assembled_sha256, "deferred extent assembled digest")?;
+    Ok(())
+}
+
+fn validate_external_extents(
+    body: &wire::RankBody,
+    extents: &BTreeMap<&str, u64>,
+    catalog: &Catalog,
+) -> Result<()> {
     let roles = [
         wire::PayloadRole::Weights,
         wire::PayloadRole::TunedWeights,
         wire::PayloadRole::InitialState,
     ];
+    let alloc_meta: BTreeMap<&str, (&wire::Allocation, u64)> = body
+        .allocations
+        .iter()
+        .filter_map(|alloc| {
+            extents
+                .get(alloc.name.as_str())
+                .map(|&extent| (alloc.name.as_str(), (alloc, extent)))
+        })
+        .collect();
     let mut channels = BTreeSet::new();
+    let mut deferred_targets = BTreeSet::new();
     for table in &body.external_extents {
         bounded_name(&table.channel, 128, "external extent channel")?;
         if !channels.insert(table.channel.as_str()) {
@@ -1030,6 +1142,9 @@ fn validate_external_extents(body: &wire::RankBody, catalog: &Catalog) -> Result
         }
         for segment in &table.segments {
             catalog.check_use(segment, &roles)?;
+        }
+        if let Some(deferred) = &table.deferred {
+            validate_deferred_extent_config(deferred, &alloc_meta, &mut deferred_targets)?;
         }
     }
     Ok(())
@@ -3054,6 +3169,7 @@ mod tests {
                     role: wire::PayloadRole::InitialState as i32,
                 },
             ],
+            deferred: None,
         });
 
         let mut visited = Vec::new();
@@ -3154,6 +3270,7 @@ mod tests {
                 }),
                 role: wire::PayloadRole::Weights as i32,
             }],
+            deferred: None,
         });
         validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
 
@@ -3892,13 +4009,165 @@ mod tests {
             &[StridedDestination { inner_count: 0, ..base_item }]
         ));
     }
+
+    #[test]
+    fn deferred_extent_config_validates_target_flags_digest_and_page_alignment() {
+        let (mut rank, mut catalog) = module_rank();
+        let dir_id = vec![0xA1; 32];
+        let seg_id = vec![0xA2; 32];
+        catalog
+            .insert_all(&[
+                wire::PayloadDescriptor {
+                    id: dir_id.clone(),
+                    nbytes: 24,
+                },
+                wire::PayloadDescriptor {
+                    id: seg_id.clone(),
+                    nbytes: 4096,
+                },
+            ])
+            .unwrap();
+        rank.allocations.push(wire::Allocation {
+            name: "warm_slab".into(),
+            nbytes: 65536,
+            alignment: 4096,
+            address: Some(0x3000_0000),
+            memory: runtime::Memory::MappedHost as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        rank.allocations.push(wire::Allocation {
+            name: "flag_dev".into(),
+            nbytes: 64,
+            alignment: 64,
+            address: Some(0x4000_0000),
+            memory: runtime::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        rank.allocations.push(wire::Allocation {
+            name: "flag_host".into(),
+            nbytes: 4096,
+            alignment: 4096,
+            address: Some(0x5000_0000),
+            memory: runtime::Memory::MappedHost as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        let make_table = |channel: &str, deferred: Option<wire::DeferredExtentConfig>| {
+            wire::ExternalExtentTable {
+                channel: channel.into(),
+                directory: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: dir_id.clone(),
+                        offset: 0,
+                        nbytes: 24,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+                segments: vec![wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: seg_id.clone(),
+                        offset: 0,
+                        nbytes: 4096,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }],
+                deferred,
+            }
+        };
+        let valid_cfg = wire::DeferredExtentConfig {
+            deferred_load: true,
+            target_allocation: "warm_slab".into(),
+            ready_flag: Some(runtime::Reference {
+                allocation: "flag_dev".into(),
+                offset: 60,
+            }),
+            host_ready_flag: Some(runtime::Reference {
+                allocation: "flag_host".into(),
+                offset: 0,
+            }),
+            assembled_sha256: vec![0x42; 32],
+        };
+
+        // Valid deferred extent config passes.
+        rank.external_extents = vec![make_table("warm_experts", Some(valid_cfg.clone()))];
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
+
+        // Default empty DeferredExtentConfig (deferred_load = false) passes; stray fields fail.
+        rank.external_extents = vec![make_table(
+            "warm_experts",
+            Some(wire::DeferredExtentConfig::default()),
+        )];
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
+        let mut stray = valid_cfg.clone();
+        stray.deferred_load = false;
+        rank.external_extents = vec![make_table("warm_experts", Some(stray))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Non-MappedHost target_allocation rejected.
+        let mut bad = valid_cfg.clone();
+        bad.target_allocation = "flag_dev".into();
+        rank.external_extents = vec![make_table("warm_experts", Some(bad))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Absent target_allocation rejected.
+        let mut bad = valid_cfg.clone();
+        bad.target_allocation = "missing".into();
+        rank.external_extents = vec![make_table("warm_experts", Some(bad))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Unaligned ready_flag (offset % 4 != 0) rejected.
+        let mut bad = valid_cfg.clone();
+        bad.ready_flag.as_mut().unwrap().offset = 2;
+        rank.external_extents = vec![make_table("warm_experts", Some(bad))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Out-of-bounds ready_flag (offset + 4 > extent) rejected.
+        let mut bad = valid_cfg.clone();
+        bad.ready_flag.as_mut().unwrap().offset = 64;
+        rank.external_extents = vec![make_table("warm_experts", Some(bad))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // ready_flag aliasing target_allocation rejected.
+        let mut bad = valid_cfg.clone();
+        bad.ready_flag = Some(runtime::Reference {
+            allocation: "warm_slab".into(),
+            offset: 0,
+        });
+        rank.external_extents = vec![make_table("warm_experts", Some(bad))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Invalid assembled_sha256 length rejected.
+        let mut bad = valid_cfg.clone();
+        bad.assembled_sha256 = vec![0x42; 31];
+        rank.external_extents = vec![make_table("warm_experts", Some(bad))];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Duplicate target_allocation across two tables rejected.
+        rank.external_extents = vec![
+            make_table("warm_a", Some(valid_cfg.clone())),
+            make_table("warm_b", Some(valid_cfg)),
+        ];
+        assert!(validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Page-size alignment helper works for both 4 KiB (x86_64) and 64 KiB (aarch64/Grace).
+        assert_eq!(align_up_page_size(1, 4096), Some(4096));
+        assert_eq!(align_up_page_size(4096, 4096), Some(4096));
+        assert_eq!(align_up_page_size(4097, 65536), Some(65536));
+        assert_eq!(align_up_page_size(65536, 65536), Some(65536));
+        assert_eq!(align_up_page_size(1, 2048), None);
+        assert_eq!(align_up_page_size(1, 6000), None);
+        assert_eq!(align_up_page_size(u64::MAX, 4096), None);
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        align_up_product, checked_strided_span, collapse_periodic_cluster, validate_strided_field,
-        validate_strided_field_3d, validate_strided_source,
+        align_up_page_size, align_up_product, checked_strided_span, collapse_periodic_cluster,
+        validate_strided_field, validate_strided_field_3d, validate_strided_source,
+        validate_u32_flag_reference,
     };
 
     #[kani::proof]
@@ -4288,5 +4557,29 @@ mod kani_proofs {
         let members = [(base, 4u64), (base + 4, 4u64), (base + 8, 4u64)];
         let got = collapse_periodic_cluster(&members, 0, repeat_count, 16, Some(repeat_count * 16));
         assert_eq!(got, Some((3, base, (repeat_count - 1) * 16 + 12)));
+    }
+
+    #[kani::proof]
+    fn u32_flag_reference_matches_u128_oracle() {
+        let offset: u64 = kani::any();
+        let extent: u64 = kani::any();
+        let got = validate_u32_flag_reference(offset, extent);
+        let expected = (offset % 4 == 0) && ((offset as u128) + 4 <= (extent as u128));
+        assert_eq!(got, expected);
+    }
+
+    #[kani::proof]
+    fn align_up_page_size_matches_u128_oracle() {
+        let value: u64 = kani::any();
+        let page_size: u64 = kani::any();
+        let got = align_up_page_size(value, page_size);
+        let expected = if page_size >= 4096 && page_size.is_power_of_two() {
+            let mask = (page_size - 1) as u128;
+            let aligned = ((value as u128) + mask) & !mask;
+            u64::try_from(aligned).ok()
+        } else {
+            None
+        };
+        assert_eq!(got, expected);
     }
 }

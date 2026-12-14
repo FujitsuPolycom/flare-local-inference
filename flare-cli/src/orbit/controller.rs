@@ -4813,9 +4813,10 @@ fn plan_deployment_on_pool(
     let host_mapped_total = if multi_host {
         0
     } else {
-        cand.ranks
-            .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes))
+        cand.ranks.iter().fold(0u64, |acc, r| {
+            acc.saturating_add(r.fixed_mapped_host_bytes)
+                .saturating_add(r.deferred_extent_bytes)
+        })
     };
     let single_host_engram_share = if integrated_pool && !multi_host {
         cand.engram_host_bytes(None, true, options)
@@ -4828,6 +4829,7 @@ fn plan_deployment_on_pool(
     for r in &cand.ranks {
         let mapped = if multi_host {
             r.fixed_mapped_host_bytes
+                .saturating_add(r.deferred_extent_bytes)
         } else {
             host_mapped_total
         };
@@ -7443,6 +7445,7 @@ mod tests {
                 rank,
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
+                deferred_extent_bytes: 0,
                 uses_tma: false,
                 device_pools: if pooled {
                     vec![runtime_core::DevicePoolBounds {
@@ -7484,6 +7487,7 @@ mod tests {
             has_device_pool: pooled,
             has_async_transfers: pooled,
             has_external_extents: pooled,
+            has_deferred_extents: false,
             has_mapped_host_weights: fixed_mapped_host_bytes >= GIB_U64,
             max_active: 16,
             speculative_widths: vec![1, 6],

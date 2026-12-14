@@ -78,9 +78,68 @@ pub(super) struct PendingCapacityPublication {
 /// never exceed the device page-table headroom reserved for them.
 pub(super) struct PlannedHostBudgets {
     pub offload_host: Option<u64>,
+    pub deferred_host_bytes: u64,
     pub max_sequence_pages: Option<NonZeroU64>,
     pub async_transfer_host_caps: Vec<u64>,
     pub capacity_publication: PendingCapacityPublication,
+}
+
+/// Checked sum of fixed `Memory::MappedHost` bytes owned by `deferred_load == true`
+/// external extents across `cores` whose ranks reserve them lazily (`rank_is_lazy[i] == true`).
+///
+/// Ranks whose mapped-host spans are pre-committed at startup (such as CUDA VMM `host_vmm` or
+/// Windows WDDM) contribute `0` so their bytes are never double-subtracted from already-reduced
+/// OS memory snapshots. Deduplicates repeated target references per core.
+pub(super) fn uncommitted_deferred_host_bytes(
+    cores: &[Core],
+    rank_is_lazy: &[bool],
+) -> Result<u64> {
+    let mut total = 0u64;
+    for (idx, core) in cores.iter().enumerate() {
+        if !rank_is_lazy.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let targets = core.deferred_target_allocations();
+        if targets.is_empty() {
+            continue;
+        }
+        for alloc in &core.allocations {
+            if alloc.sizing.is_none()
+                && matches!(alloc.memory, Memory::MappedHost)
+                && targets.contains(alloc.name.as_str())
+            {
+                total = total
+                    .checked_add(alloc.nbytes as u64)
+                    .ok_or_else(|| invalid("deferred external extent host memory overflow"))?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Adjust an integrated (unified-memory) GPU's observed memory snapshot and loaded footprint
+/// for uncommitted `deferred_load` mapped-host extents.
+///
+/// `fixed_with_embedding` already includes fixed `MappedHost` allocations (including deferred
+/// targets via `fixed_bytes(core, true)`), while `observed.free` has not yet faulted their
+/// physical pages into RAM. Subtracting `uncommitted_deferred_bytes` from `observed.free` and
+/// adding it to `observed_drop` ensures `MemoryLimit::None`, `Reserve`, `Bytes`, and `Fraction`
+/// each account for the deferred slab exactly once.
+pub(super) fn integrated_deferred_budget_inputs(
+    observed: MemorySnapshot,
+    initial_free: u64,
+    fixed_with_embedding: u64,
+    uncommitted_deferred_bytes: u64,
+) -> (MemorySnapshot, u64) {
+    let effective_memory = MemorySnapshot {
+        free: observed.free.saturating_sub(uncommitted_deferred_bytes),
+        total: observed.total,
+    };
+    let observed_drop = initial_free
+        .saturating_sub(observed.free)
+        .saturating_add(uncommitted_deferred_bytes);
+    let loaded = fixed_with_embedding.max(observed_drop);
+    (effective_memory, loaded)
 }
 
 #[derive(Clone, Copy)]
@@ -1880,6 +1939,7 @@ pub(super) fn plan_prefix_cache_overhead(
     integrated: bool,
     max_sequence_pages: Option<NonZeroU64>,
     minimum_pages: u64,
+    reserved_future_host_bytes: u64,
     initial_host_budget: impl FnOnce(u64) -> Result<u64>,
 ) -> Result<PrefixCachePlan> {
     cfg.validate_compression()
@@ -1976,7 +2036,7 @@ pub(super) fn plan_prefix_cache_overhead(
         } else {
             cfg.memory_bytes.unwrap_or(0)
         })?;
-        let (device, tier_host) = cfg.headroom_with_inputs_for_budget(
+        let (device, tier_host) = cfg.headroom_with_inputs_for_budget_and_future(
             rank_count,
             &layout,
             crate::offload::PrepareInputs {
@@ -1988,6 +2048,7 @@ pub(super) fn plan_prefix_cache_overhead(
             },
             capture.then_some(minimum_pages),
             initial_budget,
+            reserved_future_host_bytes,
         )?;
         let device = device
             .checked_add(codec_device)
@@ -2468,6 +2529,20 @@ impl NativeModel {
                     .ok_or_else(|| invalid("fixed memory and device pool minimum overflow"))?
             };
             let current = unsafe { rank.memory_snapshot()? };
+            let integrated_deferred = if rank.integrated {
+                let flags: Vec<bool> = self
+                    .ranks
+                    .iter()
+                    .map(|r| cfg!(unix) && r.integrated && !r.host_vmm)
+                    .collect();
+                uncommitted_deferred_host_bytes(cores, &flags)?
+            } else {
+                0
+            };
+            let effective_current = MemorySnapshot {
+                free: current.free.saturating_sub(integrated_deferred),
+                total: current.total,
+            };
             let loaded = fixed
                 .checked_add(if rank.integrated {
                     embedding_host_bytes
@@ -2477,7 +2552,7 @@ impl NativeModel {
                 .and_then(|fixed| fixed.checked_add(memory.free.saturating_sub(current.free)))
                 .ok_or_else(|| invalid("fixed memory and context footprint overflow"))?;
             limited_budget(
-                current,
+                effective_current,
                 loaded,
                 options.memory_limit,
                 headroom(&self.server_config)?,
@@ -2574,6 +2649,23 @@ impl NativeModel {
                 memory.free = memory.free.saturating_sub(additional_device_bytes);
             }
         }
+        let integrated_lazy_flags: Vec<bool> = self
+            .ranks
+            .iter()
+            .map(|r| cfg!(unix) && r.integrated && !r.host_vmm)
+            .collect();
+        let discrete_lazy_flags: Vec<bool> = self
+            .ranks
+            .iter()
+            .map(|r| cfg!(unix) && !r.integrated && !r.host_vmm)
+            .collect();
+        let integrated_deferred_host_bytes =
+            uncommitted_deferred_host_bytes(cores, &integrated_lazy_flags)?;
+        let discrete_deferred_host_bytes =
+            uncommitted_deferred_host_bytes(cores, &discrete_lazy_flags)?;
+        let deferred_host_bytes = integrated_deferred_host_bytes
+            .checked_add(discrete_deferred_host_bytes)
+            .ok_or_else(|| invalid("deferred external extent host memory overflow"))?;
         let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
         let integrated_state = (integrated > 0)
             .then(|| -> Result<(MemorySnapshot, u64)> {
@@ -2603,14 +2695,19 @@ impl NativeModel {
                     })?
                     .checked_add(embedding_host_bytes)
                     .ok_or_else(|| invalid("resident host memory overflows the shared budget"))?;
-                let observed_drop = initial
+                let initial_free = initial
                     .iter()
                     .zip(&self.ranks)
                     .filter(|(_, r)| r.integrated)
-                    .map(|(m, _)| m.free.saturating_sub(free))
+                    .map(|(m, _)| m.free)
                     .max()
-                    .unwrap_or(0);
-                Ok((MemorySnapshot { free, total }, fixed.max(observed_drop)))
+                    .unwrap_or(free);
+                Ok(integrated_deferred_budget_inputs(
+                    MemorySnapshot { free, total },
+                    initial_free,
+                    fixed,
+                    integrated_deferred_host_bytes,
+                ))
             })
             .transpose()?;
         let host_budget_for = |future: u64| -> Result<u64> {
@@ -2768,6 +2865,7 @@ impl NativeModel {
             integrated > 0,
             max_sequence_pages,
             minimum_pages,
+            discrete_deferred_host_bytes,
             &host_budget_for,
         ) {
             Ok(plan) => plan,
@@ -2780,11 +2878,14 @@ impl NativeModel {
         let offload_bytes = prefix_plan.device_bytes;
         let tier_host = prefix_plan.tier_host;
         let host_future = prefix_plan.host_future;
+        let discrete_host_future = host_future
+            .checked_add(discrete_deferred_host_bytes)
+            .ok_or_else(|| invalid("deferred external extent host memory overflows host memory"))?;
         let mut available = Vec::new();
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
             let (memory, loaded, future, share) = if rank.integrated {
-                let memory = MemorySnapshot {
+                let raw_memory = MemorySnapshot {
                     free: observations
                         .iter()
                         .zip(&self.ranks)
@@ -2807,9 +2908,15 @@ impl NativeModel {
                 let fixed = fixed.checked_add(embedding_host_bytes).ok_or_else(|| {
                     invalid("resident host memory overflows the shared budget")
                 })?;
+                let (memory, loaded) = integrated_deferred_budget_inputs(
+                    raw_memory,
+                    initial[index].free,
+                    fixed,
+                    integrated_deferred_host_bytes,
+                );
                 (
                     memory,
-                    fixed.max(initial[index].free.saturating_sub(memory.free)),
+                    loaded,
                     offload_bytes
                         .saturating_mul(integrated)
                         .saturating_add(host_future),
@@ -2899,7 +3006,7 @@ impl NativeModel {
                 ceiling,
                 |_, _| Some(0),
             )?;
-            let host = host_budget_for(host_future).map_err(|error| error.to_string());
+            let host = host_budget_for(discrete_host_future).map_err(|error| error.to_string());
             let budget = crate::offload::pool::Budget {
                 host,
                 devices: available
@@ -2993,7 +3100,7 @@ impl NativeModel {
                     })
                     .all(|a| (a.alignment as u64) != 0 && (a.alignment as u64).is_multiple_of(gran))
             });
-        let used_host_before_async = host_future
+        let used_host_before_async = discrete_host_future
             .saturating_add(pool_host_charge)
             .saturating_add(embedding_host_bytes);
         let host_ram_before_async = if host_vmm_supported {
@@ -3027,7 +3134,7 @@ impl NativeModel {
             let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
             let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
+                async_transfer_host_ram(discrete_host_future, options.pool_ram_limit.is_none())
             } else {
                 (0, total_host_ram)
             };
@@ -3049,7 +3156,7 @@ impl NativeModel {
                         .as_ref()
                         .and_then(|adapter| adapter.non_local_memory());
                     if options.pool_ram_limit.is_none() {
-                        available = wddm_host_budget(available, host_future, non_local);
+                        available = wddm_host_budget(available, discrete_host_future, non_local);
                     }
                     let mib = |v: Option<u64>| {
                         v.map_or_else(|| "unavailable".into(), |b| format!("{} MiB", b >> 20))
@@ -3146,7 +3253,7 @@ impl NativeModel {
         let capture_host_free = |integrated_pools| {
             if capture {
                 host_budget_for(
-                    host_future
+                    discrete_host_future
                         .saturating_add(pool_host_charge)
                         .saturating_add(async_transfer_host_total)
                         .saturating_add(integrated_pools),
@@ -3613,6 +3720,7 @@ impl NativeModel {
         };
         Ok(CacheSizing::Allocated(PlannedHostBudgets {
             offload_host: planned_offload_host,
+            deferred_host_bytes,
             max_sequence_pages,
             async_transfer_host_caps,
             capacity_publication,
@@ -4497,7 +4605,7 @@ mod tests {
         let pages = 128;
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
         let plan = |budget| plan_prefix_cache_overhead(
-            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
+            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, 0, |_| Ok(budget),
         );
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());
@@ -4948,6 +5056,248 @@ mod tests {
             planned_host_future(0, input_window, source_window).unwrap(),
             input_window + source_window
         );
+    }
+
+    #[test]
+    fn uncommitted_deferred_host_bytes_respects_lazy_flag_and_clamps_prefix_plan() {
+        let gib = 1u64 << 30;
+        let slab_bytes = (12 * gib + (768u64 << 20)) as usize;
+        let make_rank = |with_deferred: bool| {
+            let mut c = core(133_921_024, 24 * (73_728 + 16_896), 46_899);
+            c.allocations.push(Allocation {
+                name: "warm_host_slab".into(),
+                nbytes: slab_bytes,
+                alignment: 65536,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                memory: Memory::MappedHost,
+                address: None,
+                sizing: None,
+            });
+            c.allocations.push(Allocation {
+                name: "other_mapped_host".into(),
+                nbytes: 16 << 20,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                memory: Memory::MappedHost,
+                address: None,
+                sizing: None,
+            });
+            if with_deferred {
+                let table = super::super::format::ExternalExtentTable {
+                    channel: "warm_host_slab".into(),
+                    segments: vec!["extents/0/segment/0".into()],
+                    directory: "extents/0/directory".into(),
+                    deferred: Some(super::super::format::DeferredExtent {
+                        target_allocation: "warm_host_slab".into(),
+                        ready_flag: super::super::format::Reference {
+                            allocation: "warm_ready_flag".into(),
+                            offset: 0,
+                        },
+                        host_ready_flag: None,
+                        assembled_sha256: [0u8; 32],
+                    }),
+                };
+                // Duplicate reference on same rank must not double-count.
+                c.external_extents.push(table.clone());
+                c.external_extents.push(table);
+            }
+            c
+        };
+
+        let non_deferred = [make_rank(false), make_rank(false)];
+        assert_eq!(
+            uncommitted_deferred_host_bytes(&non_deferred, &[true, true]).unwrap(),
+            0
+        );
+
+        let deferred_ranks = [
+            make_rank(true),
+            make_rank(true),
+            make_rank(true),
+            make_rank(true),
+        ];
+        // Pre-committed host_vmm / Windows WDDM ranks contribute 0 (no double-counting).
+        assert_eq!(
+            uncommitted_deferred_host_bytes(&deferred_ranks, &[false, false, false, false])
+                .unwrap(),
+            0
+        );
+        let total_deferred =
+            uncommitted_deferred_host_bytes(&deferred_ranks, &[true, true, true, true]).unwrap();
+        assert_eq!(total_deferred, 4 * slab_bytes as u64);
+        assert_eq!(total_deferred, 51 * gib);
+
+        // Verify plan_prefix_cache_overhead clamps disk intake cleanly under a constrained
+        // 125 GiB host budget when 51 GiB of deferred extents are reserved.
+        let geo4: Vec<_> = (0..4)
+            .map(|_| {
+                flare_selene::testing::geometry(
+                    512,
+                    &[("latent", 24 * 73_728), ("indexer", 24 * 16_896)],
+                    133_921_024,
+                )
+            })
+            .collect();
+        let layout = flare_selene::Layout::new(&geo4).unwrap();
+        let cfg = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(0),
+            disk: Some(std::path::PathBuf::from("/tmp/selene-plan-test")),
+            disk_limit: Some(200 * gib),
+            ..Default::default()
+        };
+        let partial_host_budget =
+            flare_selene::offload::host_pool_budget_from(62 * gib, 125 * gib, 0, true);
+        let floor_host_budget =
+            flare_selene::offload::host_pool_budget_from(60 * gib, 125 * gib, 0, true);
+        let plan_zero = plan_prefix_cache_overhead(
+            &cfg,
+            &geo4,
+            4,
+            8,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(512),
+            1,
+            0,
+            |_| Ok(partial_host_budget),
+        )
+        .unwrap();
+        let plan_partial = plan_prefix_cache_overhead(
+            &cfg,
+            &geo4,
+            4,
+            8,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(512),
+            1,
+            total_deferred,
+            |_| Ok(partial_host_budget),
+        )
+        .unwrap();
+        let plan_floor = plan_prefix_cache_overhead(
+            &cfg,
+            &geo4,
+            4,
+            8,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(512),
+            1,
+            total_deferred,
+            |_| Ok(floor_host_budget),
+        )
+        .unwrap();
+        let full_intake =
+            flare_selene::offload::intake_slots(&layout, 8) as u64 * layout.page_record_bytes;
+        let floor_intake =
+            flare_selene::offload::intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
+        let expected_partial =
+            ((partial_host_budget - total_deferred) / layout.page_record_bytes)
+                * layout.page_record_bytes;
+        assert_eq!(plan_zero.tier_host, full_intake);
+        assert_eq!(plan_partial.tier_host, expected_partial);
+        assert!(plan_partial.tier_host > floor_intake && plan_partial.tier_host < full_intake);
+        assert_eq!(plan_floor.tier_host, floor_intake);
+    }
+
+    #[test]
+    fn integrated_deferred_budget_accounts_for_deferred_host_bytes_across_all_limits() {
+        let gib = 1u64 << 30;
+        let total = 128 * gib;
+        // Before load: 110 GiB free. Eager fixed device+host = 30 GiB (faulted in, so observed
+        // free drops to 80 GiB). Uncommitted deferred MappedHost slab = 20 GiB (already counted
+        // inside fixed_bytes(core, true) = 50 GiB, not yet subtracted from observed.free).
+        let initial_free = 110 * gib;
+        let observed = MemorySnapshot {
+            free: 80 * gib,
+            total,
+        };
+        let eager_fixed = 30 * gib;
+        let deferred = 20 * gib;
+        let fixed_total = eager_fixed + deferred;
+        let future = 4 * gib;
+
+        let (eff_zero, loaded_zero) =
+            integrated_deferred_budget_inputs(observed, initial_free, eager_fixed, 0);
+        let (eff_def, loaded_def) =
+            integrated_deferred_budget_inputs(observed, initial_free, fixed_total, deferred);
+
+        assert_eq!(eff_zero.free, 80 * gib);
+        assert_eq!(loaded_zero, 30 * gib);
+        assert_eq!(eff_def.free, 60 * gib);
+        assert_eq!(loaded_def, 50 * gib);
+
+        // 1. MemoryLimit::None: KV budget shrinks by exactly `deferred` (no unified RAM overshoot).
+        let kv_none_zero =
+            limited_budget(eff_zero, loaded_zero, None, HEADROOM_BYTES, true, future).unwrap();
+        let kv_none_def =
+            limited_budget(eff_def, loaded_def, None, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_none_zero - kv_none_def, deferred);
+
+        // 2. MemoryLimit::Reserve(10 GiB): KV budget shrinks by exactly `deferred`.
+        let reserve = Some(MemoryLimit::Reserve(10 * gib));
+        let kv_res_zero =
+            limited_budget(eff_zero, loaded_zero, reserve, HEADROOM_BYTES, true, future).unwrap();
+        let kv_res_def =
+            limited_budget(eff_def, loaded_def, reserve, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_res_def, 60 * gib - 10 * gib - future);
+        assert_eq!(kv_res_zero - kv_res_def, deferred);
+
+        // 3. MemoryLimit::Bytes(70 GiB): deferred slab counted ONCE (remaining = 70 - 50 - 4 = 16 GiB,
+        //    not double-counted as 70 - 70 - 4!).
+        let cap_bytes = Some(MemoryLimit::Bytes(70 * gib));
+        let kv_cap_def =
+            limited_budget(eff_def, loaded_def, cap_bytes, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_cap_def, 70 * gib - fixed_total - future);
+
+        // 4. MemoryLimit::Fraction(0.5) (= 64 GiB): deferred slab counted ONCE (64 - 50 - 4 = 10 GiB).
+        let cap_frac = Some(MemoryLimit::Fraction(0.5));
+        let kv_frac_def =
+            limited_budget(eff_def, loaded_def, cap_frac, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_frac_def, 64 * gib - fixed_total - future);
+
+        // 5. High caps respect both the cap minus loaded footprint and the deferred-adjusted
+        //    physical availability: under busy_observed (free=50 GiB, observed_drop=60 GiB,
+        //    loaded_busy=80 GiB, eff_busy.free=30 GiB), a 100 GiB cap bounds KV to
+        //    100 - 80 - 4 = 16 GiB while a 120 GiB cap clamps to physical 30 - 4 = 26 GiB.
+        let cap_100 = Some(MemoryLimit::Bytes(100 * gib));
+        let kv_cap_100 =
+            limited_budget(eff_def, loaded_def, cap_100, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_cap_100, 46 * gib);
+        let busy_observed = MemorySnapshot {
+            free: 50 * gib,
+            total,
+        };
+        let (eff_busy, loaded_busy) =
+            integrated_deferred_budget_inputs(busy_observed, initial_free, fixed_total, deferred);
+        assert_eq!(eff_busy.free, 30 * gib);
+        assert_eq!(loaded_busy, 80 * gib);
+        let kv_busy_100 =
+            limited_budget(eff_busy, loaded_busy, cap_100, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_busy_100, 100 * gib - loaded_busy - future);
+        let cap_120 = Some(MemoryLimit::Bytes(120 * gib));
+        let kv_busy_120 =
+            limited_budget(eff_busy, loaded_busy, cap_120, HEADROOM_BYTES, true, future).unwrap();
+        assert_eq!(kv_busy_120, 30 * gib - future);
+
+        // 6. integrated_offload_host_budget shrinks consistently with eff_def.
+        let offload_none_zero =
+            integrated_offload_host_budget(eff_zero, loaded_zero, None, future);
+        let offload_none_def = integrated_offload_host_budget(eff_def, loaded_def, None, future);
+        assert_eq!(offload_none_zero - offload_none_def, deferred);
     }
 
     #[test]

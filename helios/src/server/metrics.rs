@@ -270,6 +270,9 @@ pub(super) struct Metrics {
     #[cfg(feature = "runtime-core")]
     pub async_transfers:
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
+    #[cfg(feature = "runtime-core")]
+    pub deferred_extents:
+        std::sync::OnceLock<std::sync::Arc<crate::async_transfer::DeferredExtentGate>>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
@@ -1159,6 +1162,13 @@ impl Metrics {
                 render_async_transfer_metrics(&mut text, channels);
             }
         }
+        #[cfg(feature = "runtime-core")]
+        if let Some(gate) = self.deferred_extents.get() {
+            let snapshots = gate.snapshots();
+            if !snapshots.is_empty() {
+                render_deferred_extent_metrics(&mut text, &snapshots);
+            }
+        }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
             .into_iter()
@@ -1737,6 +1747,42 @@ fn render_persistent_worker_metrics(
                 "flare_persistent_worker_counter{{worker=\"{label}\",index=\"{index}\"}} {value}"
             );
         }
+    }
+}
+
+#[cfg(feature = "runtime-core")]
+fn render_deferred_extent_metrics(
+    text: &mut String,
+    snapshots: &[crate::async_transfer::DeferredExtentSnapshot],
+) {
+    text.push_str(
+        "# HELP flare_deferred_extent_phase Current hydration phase (0=unloaded, 1=reading, 2=verifying, 3=verified, 4=failed_closed).\n\
+         # TYPE flare_deferred_extent_phase gauge\n\
+         # HELP flare_deferred_extent_ready Whether ready_flag has been unanimously published at a step boundary (0 or 1).\n\
+         # TYPE flare_deferred_extent_ready gauge\n\
+         # HELP flare_deferred_extent_bytes_hydrated Bytes read into the deferred target buffer.\n\
+         # TYPE flare_deferred_extent_bytes_hydrated gauge\n\
+         # HELP flare_deferred_extent_total_bytes Total extent bytes scheduled for deferred hydration.\n\
+         # TYPE flare_deferred_extent_total_bytes gauge\n\
+         # HELP flare_deferred_extent_failed Whether deferred hydration failed closed (1 on failure, 0 otherwise).\n\
+         # TYPE flare_deferred_extent_failed gauge\n",
+    );
+    for s in snapshots {
+        let ch = escape_prometheus_label(&s.channel);
+        let rank = s.rank;
+        let failed = u8::from(s.phase == crate::async_transfer::RankHydrationPhase::FailedClosed);
+        let _ = writeln!(
+            text,
+            "flare_deferred_extent_phase{{channel=\"{ch}\",rank=\"{rank}\"}} {}\n\
+             flare_deferred_extent_ready{{channel=\"{ch}\",rank=\"{rank}\"}} {}\n\
+             flare_deferred_extent_bytes_hydrated{{channel=\"{ch}\",rank=\"{rank}\"}} {}\n\
+             flare_deferred_extent_total_bytes{{channel=\"{ch}\",rank=\"{rank}\"}} {}\n\
+             flare_deferred_extent_failed{{channel=\"{ch}\",rank=\"{rank}\"}} {failed}",
+            s.phase as u8,
+            s.ready_flag,
+            s.bytes_hydrated,
+            s.total_bytes,
+        );
     }
 }
 
@@ -2562,4 +2608,31 @@ fn copy_gate_metrics_render_live_stats_when_attached() {
         .expect("missing wait metric");
     let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(wait_ns > 0);
+}
+
+#[cfg(all(test, feature = "runtime-core"))]
+#[test]
+fn deferred_extent_metrics_render_and_omit_when_empty() {
+    let metrics = Metrics::new(0, 0, 0, 16);
+    let baseline = metrics.render();
+    assert!(!baseline.contains("flare_deferred_extent_"));
+
+    let mut rendered = String::new();
+    render_deferred_extent_metrics(
+        &mut rendered,
+        &[crate::async_transfer::DeferredExtentSnapshot {
+            channel: "engram_table".to_string(),
+            rank: 0,
+            phase: crate::async_transfer::RankHydrationPhase::Verified,
+            ready_flag: 1,
+            bytes_hydrated: 4096,
+            total_bytes: 4096,
+            error: None,
+        }],
+    );
+    assert!(rendered.contains("flare_deferred_extent_phase{channel=\"engram_table\",rank=\"0\"} 3\n"));
+    assert!(rendered.contains("flare_deferred_extent_ready{channel=\"engram_table\",rank=\"0\"} 1\n"));
+    assert!(rendered.contains("flare_deferred_extent_bytes_hydrated{channel=\"engram_table\",rank=\"0\"} 4096\n"));
+    assert!(rendered.contains("flare_deferred_extent_total_bytes{channel=\"engram_table\",rank=\"0\"} 4096\n"));
+    assert!(rendered.contains("flare_deferred_extent_failed{channel=\"engram_table\",rank=\"0\"} 0\n"));
 }

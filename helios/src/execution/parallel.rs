@@ -157,6 +157,10 @@ fn read_identity(bytes: &[u8]) -> Result<(Fence, usize)> {
 trait ParallelRankEngine {
     fn manifest(&self) -> &ExecutionManifest;
     fn outstanding(&self) -> usize;
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        super::transport::EXECUTION_FRAME_SLOTS
+    }
     fn park(&self) -> bool;
     #[cfg_attr(not(unix), allow(dead_code))]
     fn park_sleep_hint(&self) -> Option<Duration> {
@@ -219,6 +223,10 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn outstanding(&self) -> usize {
         GraphExecutor::outstanding(self)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        GraphExecutor::max_in_flight_frames(self)
     }
     fn park(&self) -> bool {
         GraphExecutor::park(self)
@@ -477,6 +485,11 @@ impl TensorParallelExecutor {
         self.0.outstanding()
     }
 
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn max_in_flight_frames(&self) -> usize {
+        self.0.max_in_flight_frames()
+    }
+
     /// Park briefly while waiting on peer handoff (`READY`/`COMPLETE`) or rank zero's
     /// running frame, waking immediately when any waited-on peer socket becomes readable.
     pub fn park(&self) -> bool {
@@ -624,6 +637,11 @@ fn drain_peers_on_close(
 impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     fn outstanding(&self) -> usize {
         self.pending.len()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn max_in_flight_frames(&self) -> usize {
+        self.local.max_in_flight_frames()
     }
 
     fn park(&self) -> bool {

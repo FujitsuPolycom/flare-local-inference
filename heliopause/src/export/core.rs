@@ -2702,6 +2702,11 @@ fn rank_plan_with_atoms(
                 role: pwire::PayloadRole::Weights as i32,
             }),
             segments: segment_uses,
+            deferred: ext
+                .deferred
+                .as_ref()
+                .map(build_deferred_extent)
+                .transpose()?,
         });
     }
 
@@ -2810,6 +2815,53 @@ fn rank_plan_with_atoms(
         body,
         payloads,
         resources,
+    })
+}
+
+fn decode_sha256_value(value: &serde_json::Value) -> Result<Vec<u8>> {
+    match value {
+        serde_json::Value::String(s) => hex_bytes(s),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let b = item
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| invalid("deferred assembled_sha256 byte out of range"))?;
+                out.push(b);
+            }
+            if out.len() != 32 {
+                return Err(invalid("deferred assembled_sha256 must be 32 bytes"));
+            }
+            Ok(out)
+        }
+        _ => Err(invalid(
+            "deferred assembled_sha256 must be a 64-char hex string or 32-byte array",
+        )),
+    }
+}
+
+fn build_deferred_extent(
+    input: &super::DeferredExtentInput,
+) -> Result<helios_core::core::schema::wire::DeferredExtentConfig> {
+    use helios_core::core::schema::wire as pwire;
+    let assembled_sha256 = if input.deferred_load {
+        decode_sha256_value(&input.assembled_sha256)?
+    } else {
+        Vec::new()
+    };
+    Ok(pwire::DeferredExtentConfig {
+        deferred_load: input.deferred_load,
+        target_allocation: input.target_allocation.clone(),
+        ready_flag: Some(wire::Reference {
+            allocation: input.ready_flag.allocation.clone(),
+            offset: input.ready_flag.offset,
+        }),
+        host_ready_flag: input.host_ready_flag.as_ref().map(|r| wire::Reference {
+            allocation: r.allocation.clone(),
+            offset: r.offset,
+        }),
+        assembled_sha256,
     })
 }
 
@@ -3298,6 +3350,116 @@ mod payload_export_tests {
 
     fn staged_rank(root: &Path) -> RankOutput {
         staged_rank_seeded(root, 0x11)
+    }
+
+    #[test]
+    fn deferred_extent_publish_verify_and_describe_roundtrip() -> Result<()> {
+        use crate::export::{
+            DeferredExtentInput, DeferredExtentReferenceInput, ExternalExtentInput,
+        };
+        use helios_core::core::protection::{self as core_protection, Selection};
+        use helios_core::core::reader::Metadata;
+        use helios_core::runtime_core::{
+            InspectionOptions, PayloadVerifiedCore, Publisher as RuntimePublisher,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let stage = dir.path().join("stage");
+        let ext_dir = dir.path().join("ext-segs");
+        fs::create_dir_all(&stage)?;
+        fs::create_dir_all(&ext_dir)?;
+        let ext_table = ext_dir.join("dir.bin");
+        fs::write(&ext_table, vec![0x42; helios_core::async_transfer::EXTENT_ENTRY_BYTES])?;
+        let seg0 = ext_dir.join("seg-0.bin");
+        fs::write(&seg0, vec![0x5a; 4096])?;
+
+        let mut r0 = staged_rank_seeded(&stage, 0x22);
+        r0.index.contract.as_mut().unwrap().model_contract = Some(Default::default());
+        r0.index.ranks[0].allocations.push(wire::Allocation {
+            name: "host-deferred-0".into(),
+            nbytes: 4096,
+            alignment: 4096,
+            memory: wire::Memory::MappedHost as i32,
+            address: Some(0x20000),
+            ..Default::default()
+        });
+        let deferred_sha_hex = "ab".repeat(32);
+        r0.external_extents = vec![ExternalExtentInput {
+            channel: "warm_experts".into(),
+            directory: ext_table,
+            segments: vec![seg0],
+            segment_names: vec!["seg-0.bin".into()],
+            deferred: Some(DeferredExtentInput {
+                deferred_load: true,
+                target_allocation: "host-deferred-0".into(),
+                ready_flag: DeferredExtentReferenceInput {
+                    allocation: "device-0".into(),
+                    offset: 0,
+                },
+                host_ready_flag: None,
+                assembled_sha256: serde_json::Value::String(deferred_sha_hex),
+            }),
+        }];
+
+        let signer = publisher();
+        let out_dir = dir.path().join("deferred-core");
+        publish_payload_with_fd_limits(
+            &out_dir,
+            &[r0],
+            vec![],
+            None,
+            &signer,
+            None,
+            false,
+            "directory",
+            None,
+        )?;
+
+        let pub_info = RuntimePublisher {
+            name: signer.namespace.clone(),
+            namespace: signer.namespace.clone(),
+            public_key: signer.public_key().try_into().unwrap(),
+            development: signer.development,
+        };
+        let meta = Metadata::open(&out_dir)?;
+        let verified = core_protection::verify_metadata(
+            &meta,
+            std::slice::from_ref(&pub_info),
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )?;
+        let ext = &verified.ranks()[0].external_extents[0];
+        assert_eq!(ext.channel, "warm_experts");
+        let deferred = ext
+            .deferred
+            .as_ref()
+            .expect("deferred extent must survive publish");
+        assert!(deferred.deferred_load);
+        assert_eq!(deferred.target_allocation, "host-deferred-0");
+        assert_eq!(deferred.assembled_sha256, vec![0xab; 32]);
+        assert_eq!(deferred.ready_flag.as_ref().unwrap().allocation, "device-0");
+
+        let inspected = PayloadVerifiedCore::open(
+            &out_dir,
+            std::slice::from_ref(&pub_info),
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )?;
+        let doc = inspected.describe(InspectionOptions {
+            memory_map: true,
+            graphs: true,
+            frontend: false,
+            all: true,
+        })?;
+        let ext_doc = &doc["ranks"][0]["external_extents"][0];
+        assert_eq!(ext_doc["channel"], "warm_experts");
+        assert_eq!(ext_doc["deferred_load"], true);
+        assert_eq!(ext_doc["target_allocation"], "host-deferred-0");
+        Ok(())
     }
 
     fn staged_rank_seeded(root: &Path, fill: u8) -> RankOutput {
@@ -7242,6 +7404,7 @@ mod payload_export_tests {
         let bare = staged_rank(&stages);
         let mut with_extents = staged_rank(&stages);
         with_extents.external_extents = vec![super::super::ExternalExtentInput {
+            deferred: None,
             channel: "experts".into(),
             directory: dir_path.clone(),
             segments: vec![seg0_path.clone(), seg1_path.clone()],
@@ -7906,6 +8069,7 @@ mod lcm_pipeline_tests {
             };
             let external_extents = if !resident {
                 vec![super::super::ExternalExtentInput {
+            deferred: None,
                     channel: "experts".into(),
                     directory: ext_dir_path.clone(),
                     segments: vec![slab_path.clone()],

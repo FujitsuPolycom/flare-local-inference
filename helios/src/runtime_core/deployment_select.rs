@@ -72,6 +72,8 @@ pub struct RankMemoryProfile {
     pub rank: u32,
     pub fixed_device_bytes: u64,
     pub fixed_mapped_host_bytes: u64,
+    /// Fixed `MappedHost` bytes reserved for post-READY `DeferredExtentConfig` hydration.
+    pub deferred_extent_bytes: u64,
     /// True when this rank's allocations, module globals, or kernels reference CUDA TMA (`CUtensorMap`).
     pub uses_tma: bool,
     pub device_pools: Vec<DevicePoolBounds>,
@@ -110,6 +112,7 @@ pub struct DeploymentCapabilities {
     pub has_device_pool: bool,
     pub has_async_transfers: bool,
     pub has_external_extents: bool,
+    pub has_deferred_extents: bool,
     pub has_mapped_host_weights: bool,
     pub max_active: u64,
     pub speculative_widths: Vec<u64>,
@@ -390,12 +393,28 @@ impl DeploymentCapabilities {
         let mut has_device_pool = false;
         let mut has_async_transfers = false;
         let mut has_external_extents = false;
+        let mut has_deferred_extents = false;
         let mut has_mapped_host_weights = false;
         let mut rank_profiles = Vec::with_capacity(ranks.len());
 
         for rank in ranks {
+            let deferred_targets: std::collections::HashSet<&str> = rank
+                .external_extents
+                .iter()
+                .filter_map(|table| {
+                    table
+                        .deferred
+                        .as_ref()
+                        .filter(|d| d.deferred_load)
+                        .map(|d| d.target_allocation.as_str())
+                })
+                .collect();
+            if !deferred_targets.is_empty() {
+                has_deferred_extents = true;
+            }
             let mut fixed_device_bytes = 0u64;
             let mut fixed_mapped_host_bytes = 0u64;
+            let mut deferred_extent_bytes = 0u64;
             let mut mapped_host_allocations = std::collections::HashSet::new();
             let mut named_device_pools = Vec::new();
             let mut kv_planes = Vec::new();
@@ -457,9 +476,15 @@ impl DeploymentCapabilities {
                                 .ok_or_else(|| invalid("fixed device memory overflow"))?;
                         }
                         Ok(rwire::Memory::MappedHost) => {
-                            fixed_mapped_host_bytes = fixed_mapped_host_bytes
-                                .checked_add(alloc.nbytes)
-                                .ok_or_else(|| invalid("fixed mapped host memory overflow"))?;
+                            if deferred_targets.contains(alloc.name.as_str()) {
+                                deferred_extent_bytes = deferred_extent_bytes
+                                    .checked_add(alloc.nbytes)
+                                    .ok_or_else(|| invalid("deferred extent memory overflow"))?;
+                            } else {
+                                fixed_mapped_host_bytes = fixed_mapped_host_bytes
+                                    .checked_add(alloc.nbytes)
+                                    .ok_or_else(|| invalid("fixed mapped host memory overflow"))?;
+                            }
                             mapped_host_allocations.insert(alloc.name.as_str());
                         }
                         Ok(rwire::Memory::Peer) | Err(_) => {}
@@ -533,6 +558,7 @@ impl DeploymentCapabilities {
                 rank: rank.rank,
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
+                deferred_extent_bytes,
                 uses_tma,
                 device_pools,
                 kv_planes,
@@ -565,6 +591,7 @@ impl DeploymentCapabilities {
             has_device_pool,
             has_async_transfers,
             has_external_extents,
+            has_deferred_extents,
             has_mapped_host_weights,
             max_active,
             speculative_widths,
@@ -585,6 +612,22 @@ impl DeploymentCapabilities {
             has_gpu_codec_module,
             ranks: rank_profiles,
         })
+    }
+
+    /// True when primary ranks span multiple host processes.
+    pub fn has_remote_primary_ranks(&self) -> bool {
+        self.cluster_world.is_some()
+    }
+
+    /// Reject multi-host primary startups for cores that declare `deferred_load` extents,
+    /// because deferred readiness coordination runs across local handles in one process.
+    pub fn validate_deferred_primary_startup(&self) -> Result<()> {
+        if self.has_deferred_extents && self.has_remote_primary_ranks() {
+            return Err(invalid(
+                "deferred extents require all primary ranks in one process; multi-host primary hydration is not supported",
+            ));
+        }
+        Ok(())
     }
 
     /// Structural preference rank: pure-VRAM residency first, then resident deployments backed by
@@ -859,6 +902,7 @@ impl DeploymentCapabilities {
                 integrated,
                 max_seq_pages,
                 minimum_pages,
+                0,
                 initial_host_budget,
             );
         }
@@ -927,6 +971,7 @@ impl DeploymentCapabilities {
             integrated,
             max_seq_pages,
             minimum_pages,
+            0,
             initial_host_budget,
         )
     }
@@ -973,9 +1018,12 @@ impl DeploymentCapabilities {
         preferred_tokens: Option<u64>,
     ) -> Result<RankMinimums> {
         let context_overhead = pre_context_overhead_bytes(self.architecture, rank.uses_tma);
+        let mapped_host_on_rank = rank
+            .fixed_mapped_host_bytes
+            .saturating_add(rank.deferred_extent_bytes);
         let fixed = if integrated {
             rank.fixed_device_bytes
-                .saturating_add(rank.fixed_mapped_host_bytes)
+                .saturating_add(mapped_host_on_rank)
                 .saturating_add(context_overhead)
         } else {
             rank.fixed_device_bytes
@@ -1840,9 +1888,9 @@ fn check_deployment_feasibility(
         return Ok(Feasibility::Feasible);
     }
 
-    // Aggregate fixed `MappedHost`, Engram host memory, and prefix-cache/input host reservations
-    // across all local discrete ranks before per-rank VRAM checks, and subtract those host bytes
-    // from the RAM available to async transfers.
+    // Aggregate fixed `MappedHost`, `DeferredExtent` target allocations, Engram host memory,
+    // and prefix-cache/input host reservations across all local discrete ranks before per-rank
+    // VRAM checks, and subtract those host bytes from the RAM available to async transfers.
     let total_fixed_mapped_host = selected_ranks
         .iter()
         .zip(devices.iter())
@@ -1850,12 +1898,29 @@ fn check_deployment_feasibility(
         .fold(0u64, |acc, (rank, _)| {
             acc.saturating_add(rank.fixed_mapped_host_bytes)
         });
-    if host_ram.total > 0 && total_fixed_mapped_host > host_ram.free {
+    let total_deferred_extents = selected_ranks
+        .iter()
+        .zip(devices.iter())
+        .filter(|(_, dev)| !dev.integrated)
+        .fold(0u64, |acc, (rank, _)| {
+            acc.saturating_add(rank.deferred_extent_bytes)
+        });
+    let total_mapped_and_deferred = total_fixed_mapped_host.saturating_add(total_deferred_extents);
+    if host_ram.total > 0 && total_mapped_and_deferred > host_ram.free {
+        let label = if total_deferred_extents > 0 {
+            format!(
+                "fixed mapped host ({}) + deferred extents ({})",
+                format_gib(total_fixed_mapped_host),
+                format_gib(total_deferred_extents),
+            )
+        } else {
+            "fixed mapped host memory".to_owned()
+        };
         return Ok(Feasibility::Infeasible {
             scope: InfeasibilityScope::Host,
             reason: format!(
-                "{host_prefix}needs {} fixed mapped host memory > {} available host RAM",
-                format_gib(total_fixed_mapped_host),
+                "{host_prefix}needs {} {label} > {} available host RAM",
+                format_gib(total_mapped_and_deferred),
                 format_gib(host_ram.free),
             ),
         });
@@ -1880,7 +1945,7 @@ fn check_deployment_feasibility(
     }
     let host_after_fixed = host_ram
         .free
-        .saturating_sub(total_fixed_mapped_host)
+        .saturating_sub(total_mapped_and_deferred)
         .saturating_sub(engram_plan.total_bytes);
     let offload_plan = match cap.plan_prefix_cache_for_ranks(
         &selected_ranks,
@@ -1910,16 +1975,24 @@ fn check_deployment_feasibility(
             });
         }
     };
-    let total_host_required = total_fixed_mapped_host
+    let total_host_required = total_mapped_and_deferred
         .saturating_add(engram_plan.total_bytes)
         .saturating_add(offload_plan.host_future);
     if host_ram.total > 0 && total_host_required > host_ram.free {
+        let mapped_label = if total_deferred_extents > 0 {
+            format!(
+                "mapped host {} + deferred extents {}",
+                format_gib(total_fixed_mapped_host),
+                format_gib(total_deferred_extents),
+            )
+        } else {
+            format!("mapped host {}", format_gib(total_fixed_mapped_host))
+        };
         return Ok(Feasibility::Infeasible {
             scope: InfeasibilityScope::Host,
             reason: format!(
-                "{host_prefix}needs {} host memory (mapped host {}, embedding tables {}, prefix cache/inputs {}) > {} available host RAM",
+                "{host_prefix}needs {} host memory ({mapped_label}, embedding tables {}, prefix cache/inputs {}) > {} available host RAM",
                 format_gib(total_host_required),
-                format_gib(total_fixed_mapped_host),
                 format_gib(engram_plan.total_bytes),
                 format_gib(offload_plan.host_future),
                 format_gib(host_ram.free),
@@ -1935,7 +2008,7 @@ fn check_deployment_feasibility(
         ),
         total: host_ram.total,
     };
-    let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
+    let pinned_host_for_pt = total_mapped_and_deferred.saturating_add(engram_plan.staging_bytes);
 
     // Per-rank feasibility for discrete GPUs.
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
@@ -2365,6 +2438,7 @@ mod tests {
             has_device_pool: false,
             has_async_transfers: false,
             has_external_extents: false,
+            has_deferred_extents: false,
             has_mapped_host_weights: false,
             max_active: 16,
             speculative_widths: vec![1, 6],
@@ -2387,6 +2461,7 @@ mod tests {
                 rank: 0,
                 fixed_device_bytes: 69 * GIB,
                 fixed_mapped_host_bytes: 64 * MIB,
+                deferred_extent_bytes: 0,
                 uses_tma: false,
                 device_pools: vec![],
                 kv_planes: vec![KvPlaneBounds {
@@ -2419,6 +2494,7 @@ mod tests {
             has_device_pool: true,
             has_async_transfers: true,
             has_external_extents: true,
+            has_deferred_extents: false,
             has_mapped_host_weights: false,
             max_active: 16,
             speculative_widths: vec![1, 6],
@@ -2441,6 +2517,7 @@ mod tests {
                 rank: 0,
                 fixed_device_bytes: 6 * GIB,
                 fixed_mapped_host_bytes: 64 * MIB,
+                deferred_extent_bytes: 0,
                 uses_tma: false,
                 device_pools: vec![DevicePoolBounds {
                     min_bytes: 338 * MIB,
@@ -4730,6 +4807,7 @@ mod tests {
             rank,
             fixed_device_bytes: 0,
             fixed_mapped_host_bytes: 0,
+            deferred_extent_bytes: 0,
             uses_tma: false,
             device_pools: vec![],
             kv_planes: vec![],

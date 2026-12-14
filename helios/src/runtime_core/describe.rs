@@ -292,12 +292,17 @@ fn external_extents_json(extents: &[pwire::ExternalExtentTable]) -> Vec<Value> {
                 .as_ref()
                 .and_then(|use_| use_.slice.as_ref())
                 .map_or(0, |slice| slice.nbytes);
-            json!({
+            let mut entry = json!({
                 "channel": table.channel,
                 "segments": table.segments.len(),
                 "segment_bytes": segment_bytes,
                 "directory_bytes": directory_bytes,
-            })
+            });
+            if let Some(deferred) = table.deferred.as_ref().filter(|d| d.deferred_load) {
+                entry["deferred_load"] = json!(true);
+                entry["target_allocation"] = json!(deferred.target_allocation);
+            }
+            entry
         })
         .collect()
 }
@@ -1689,6 +1694,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            deferred: None,
         }];
         let ext_json = external_extents_json(&extents);
         assert_eq!(ext_json[0]["channel"], "tiered_moe");
