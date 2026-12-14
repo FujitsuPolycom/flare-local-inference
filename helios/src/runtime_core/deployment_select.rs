@@ -66,10 +66,51 @@ pub struct EngramRankBytes {
     pub prefetch_queue_bytes: u64,
 }
 
+/// Execution role of one rank cohort within a deployment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RankRole {
+    #[default]
+    Primary,
+    Auxiliary,
+}
+
+/// Host placement rule for one rank cohort within a deployment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GroupLocality {
+    #[default]
+    SingleHost,
+    MultiHost,
+}
+
+/// Structural hardware and placement requirements of one rank group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RankGroupCapability {
+    pub group_id: u32,
+    pub role: RankRole,
+    pub architecture: [i32; 2],
+    pub hardware_identity: String,
+    pub ranks: Vec<u32>,
+    pub locality: GroupLocality,
+    pub min_compute_sms: u32,
+}
+
+/// Pre-context capabilities observed on one cluster node (zero or more GPUs sharing one host RAM).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeCapability {
+    pub devices: Vec<DeviceCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram: Option<MemorySnapshot>,
+}
+
 /// Per-rank static and runtime-sized memory profile extracted from one authenticated `RankBody`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankMemoryProfile {
     pub rank: u32,
+    pub group_id: u32,
+    pub role: RankRole,
+    pub architecture: [i32; 2],
+    pub min_compute_sms: u32,
+    pub max_cluster_size: u32,
     pub fixed_device_bytes: u64,
     pub fixed_mapped_host_bytes: u64,
     /// True when this rank's allocations, module globals, or kernels reference CUDA TMA (`CUtensorMap`).
@@ -129,6 +170,7 @@ pub struct DeploymentCapabilities {
     pub source_window_bytes: u64,
     pub has_codec_layout: bool,
     pub has_gpu_codec_module: bool,
+    pub groups: Vec<RankGroupCapability>,
     pub ranks: Vec<RankMemoryProfile>,
 }
 
@@ -304,6 +346,51 @@ impl DeploymentCapabilities {
                 .max(1);
         }
 
+        let groups: Vec<RankGroupCapability> = schema::effective_rank_groups(deployment)
+            .iter()
+            .map(|group| {
+                let arch = schema::validate_architecture(&group.architecture)?;
+                let role = match pwire::RankRole::try_from(group.role) {
+                    Ok(pwire::RankRole::Primary | pwire::RankRole::Unspecified) => RankRole::Primary,
+                    Ok(pwire::RankRole::Auxiliary) => RankRole::Auxiliary,
+                    Err(_) => return Err(invalid("rank group has an unknown role")),
+                };
+                let locality = match pwire::GroupLocality::try_from(group.locality) {
+                    Ok(pwire::GroupLocality::SingleHost) => GroupLocality::SingleHost,
+                    Ok(pwire::GroupLocality::MultiHost) => GroupLocality::MultiHost,
+                    _ if deployment.cluster.is_some() => GroupLocality::MultiHost,
+                    _ => GroupLocality::SingleHost,
+                };
+                let hw = if !group.hardware_identity.is_empty() {
+                    group.hardware_identity.clone()
+                } else if deployment.groups.is_empty() && !hardware_identity.is_empty() {
+                    hardware_identity.to_owned()
+                } else {
+                    format!("sm{}{}", arch[0], arch[1])
+                };
+                let g_ranks = if group.ranks.is_empty() && deployment.groups.is_empty() {
+                    ranks.iter().map(|r| r.rank).collect()
+                } else {
+                    group.ranks.clone()
+                };
+                Ok(RankGroupCapability {
+                    group_id: group.group_id,
+                    role,
+                    architecture: arch,
+                    hardware_identity: hw,
+                    ranks: g_ranks,
+                    locality,
+                    min_compute_sms: group.min_compute_sms,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let rank_group_of = |rank_id: u32| {
+            groups
+                .iter()
+                .find(|g| g.ranks.contains(&rank_id))
+                .or_else(|| groups.first())
+        };
+
         let codec_layout = model_contract
             .and_then(|m| m.cache.as_ref())
             .and_then(|c| c.codec_layout.as_ref());
@@ -312,10 +399,14 @@ impl DeploymentCapabilities {
             .and_then(|l| l.gpu_module.as_deref())
             .filter(|name| !name.is_empty())
             .is_some_and(|name| {
-                !ranks.is_empty()
-                    && ranks
-                        .iter()
+                let mut primary_iter = ranks.iter().filter(|rank| {
+                    rank_group_of(rank.rank).is_none_or(|g| g.role == RankRole::Primary)
+                });
+                primary_iter.next().is_some_and(|first| {
+                    std::iter::once(first)
+                        .chain(primary_iter)
                         .all(|rank| rank.modules.iter().any(|module| module.name == name))
+                })
             });
 
         let rank0_buffers = ranks
@@ -394,6 +485,24 @@ impl DeploymentCapabilities {
         let mut rank_profiles = Vec::with_capacity(ranks.len());
 
         for rank in ranks {
+            let group = rank_group_of(rank.rank);
+            let group_id = group.map_or(0, |g| g.group_id);
+            let role = group.map_or(RankRole::Primary, |g| g.role);
+            let rank_arch = group.map_or(architecture, |g| g.architecture);
+            let group_min_sms = group.map_or(0, |g| g.min_compute_sms);
+            let min_compute_sms = rank
+                .graphs
+                .iter()
+                .map(|g| g.min_compute_sms)
+                .max()
+                .unwrap_or(0)
+                .max(group_min_sms);
+            let max_cluster_size = rank
+                .graphs
+                .iter()
+                .map(|g| g.max_cluster_size)
+                .max()
+                .unwrap_or(0);
             let mut fixed_device_bytes = 0u64;
             let mut fixed_mapped_host_bytes = 0u64;
             let mut mapped_host_allocations = std::collections::HashSet::new();
@@ -531,6 +640,11 @@ impl DeploymentCapabilities {
 
             rank_profiles.push(RankMemoryProfile {
                 rank: rank.rank,
+                group_id,
+                role,
+                architecture: rank_arch,
+                min_compute_sms,
+                max_cluster_size,
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
                 uses_tma,
@@ -549,11 +663,8 @@ impl DeploymentCapabilities {
 
         let engram = extract_engram_profile(deployment.engram.as_ref(), ranks, &mut rank_profiles)?;
 
-        let tensor_parallel = if deployment.tensor_parallel == 0 {
-            ranks.len() as u32
-        } else {
-            deployment.tensor_parallel
-        };
+        let tensor_parallel =
+            schema::effective_tensor_parallel(deployment).unwrap_or(ranks.len() as u32);
 
         Ok(Self {
             index,
@@ -583,15 +694,55 @@ impl DeploymentCapabilities {
             source_window_bytes,
             has_codec_layout,
             has_gpu_codec_module,
+            groups,
             ranks: rank_profiles,
         })
     }
 
-    /// Structural preference rank: pure-VRAM residency first, then resident deployments backed by
-    /// mapped-host weights, then non-disk pooled, then disk-capable pooled offload, broken
-    /// deterministically by `deployment_id`.
-    pub fn structural_rank(&self) -> (bool, bool, bool, bool, &str) {
+    /// True when this deployment partitions ranks across multiple hardware/execution groups.
+    pub fn is_heterogeneous(&self) -> bool {
+        self.groups.len() > 1
+    }
+
+    fn rank_architecture(&self, rank: &RankMemoryProfile) -> [i32; 2] {
+        if self.is_heterogeneous() {
+            rank.architecture
+        } else {
+            self.architecture
+        }
+    }
+
+    /// Effective rank groups, synthesizing one implicit `Primary` group when `groups` is empty.
+    pub fn effective_groups(&self) -> Vec<RankGroupCapability> {
+        if !self.groups.is_empty() {
+            return self.groups.clone();
+        }
+        vec![RankGroupCapability {
+            group_id: 0,
+            role: RankRole::Primary,
+            architecture: self.architecture,
+            hardware_identity: self.hardware_identity.clone(),
+            ranks: self.ranks.iter().map(|r| r.rank).collect(),
+            locality: if self.cluster_world.is_some() {
+                GroupLocality::MultiHost
+            } else {
+                GroupLocality::SingleHost
+            },
+            min_compute_sms: self
+                .ranks
+                .iter()
+                .map(|r| r.min_compute_sms)
+                .max()
+                .unwrap_or(0),
+        }]
+    }
+
+    /// Structural preference rank: homogeneous single-group deployments before heterogeneous
+    /// deployments, then pure-VRAM residency first, mapped-host weights, non-disk pooled, and
+    /// disk-capable pooled offload, broken deterministically by `deployment_id`.
+    pub fn structural_rank(&self) -> (bool, bool, bool, bool, bool, &str) {
         (
+            self.is_heterogeneous(),
             self.has_external_extents,
             self.has_async_transfers,
             self.has_device_pool,
@@ -779,12 +930,24 @@ impl DeploymentCapabilities {
         }
     }
 
+    fn primary_ranks<'a>(ranks: &[&'a RankMemoryProfile]) -> Vec<&'a RankMemoryProfile> {
+        ranks
+            .iter()
+            .copied()
+            .filter(|r| r.role == RankRole::Primary)
+            .collect()
+    }
+
     fn plan_engram_for_ranks(
         &self,
         selected_ranks: &[&RankMemoryProfile],
         integrated: bool,
         options: &LoadOptions,
     ) -> Result<EngramHostPlan> {
+        let selected_ranks = Self::primary_ranks(selected_ranks);
+        if selected_ranks.is_empty() {
+            return Ok(EngramHostPlan::default());
+        }
         let weight_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_weight_bytes,
             |acc, rank| {
@@ -836,6 +999,15 @@ impl DeploymentCapabilities {
         options: &LoadOptions,
         initial_host_budget: impl FnOnce(u64) -> Result<u64>,
     ) -> Result<PrefixCachePlan> {
+        let selected_ranks = Self::primary_ranks(selected_ranks);
+        if selected_ranks.is_empty() {
+            return Ok(PrefixCachePlan {
+                codec_profile: None,
+                device_bytes: 0,
+                tier_host: 0,
+                host_future: 0,
+            });
+        }
         let cfg = &options.prefix_cache;
         let shard = self
             .cluster_world
@@ -879,7 +1051,7 @@ impl DeploymentCapabilities {
             });
         }
         let mut geometry = Vec::with_capacity(selected_ranks.len());
-        for rank in selected_ranks {
+        for rank in &selected_ranks {
             let row_name = if rank.state_row_name.is_empty() {
                 "state_pool".to_owned()
             } else {
@@ -972,7 +1144,8 @@ impl DeploymentCapabilities {
         async_host_ram: MemorySnapshot,
         preferred_tokens: Option<u64>,
     ) -> Result<RankMinimums> {
-        let context_overhead = pre_context_overhead_bytes(self.architecture, rank.uses_tma);
+        let context_overhead =
+            pre_context_overhead_bytes(self.rank_architecture(rank), rank.uses_tma);
         let fixed = if integrated {
             rank.fixed_device_bytes
                 .saturating_add(rank.fixed_mapped_host_bytes)
@@ -983,8 +1156,18 @@ impl DeploymentCapabilities {
                 .saturating_add(total_fixed_mapped_host_bytes.div_ceil(512))
         };
         let min_pools = Self::min_device_pool_bytes(rank)?;
-        let cache = self.min_cache_requirement(rank, options, preferred_tokens)?;
-        let min_cache = cache.total_bytes()?;
+        let (min_cache, state_bytes, execution_rows, minimum_pages) = match rank.role {
+            RankRole::Primary => {
+                let cache = self.min_cache_requirement(rank, options, preferred_tokens)?;
+                (
+                    cache.total_bytes()?,
+                    cache.state_bytes,
+                    cache.execution_rows,
+                    cache.minimum_pages,
+                )
+            }
+            RankRole::Auxiliary => (0, 0, 0, 0),
+        };
         let async_budget = if integrated {
             async_transfer_device_reserve_from_specs(
                 &rank.async_channels,
@@ -1008,9 +1191,9 @@ impl DeploymentCapabilities {
             fixed,
             min_pools,
             min_cache,
-            state_bytes: cache.state_bytes,
-            execution_rows: cache.execution_rows,
-            minimum_pages: cache.minimum_pages,
+            state_bytes,
+            execution_rows,
+            minimum_pages,
             async_reserve: async_budget.device_reserve,
         })
     }
@@ -1285,6 +1468,9 @@ fn extract_engram_profile(
             }
         } else {
             for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+                if rank_profile.role != RankRole::Primary {
+                    continue;
+                }
                 let (rank_weight, rank_scale) = if table.shards.is_empty() {
                     (unpartitioned_weight, unpartitioned_scale)
                 } else {
@@ -1547,6 +1733,26 @@ fn check_deployment_feasibility(
             });
         }
     };
+    check_ranks_feasibility_on_host(
+        cap,
+        &selected_ranks,
+        devices,
+        host_ram,
+        &host_prefix,
+        options,
+        preferred_tokens,
+    )
+}
+
+fn check_ranks_feasibility_on_host(
+    cap: &DeploymentCapabilities,
+    selected_ranks: &[&RankMemoryProfile],
+    devices: &[DeviceCapability],
+    host_ram: MemorySnapshot,
+    host_prefix: &str,
+    options: &LoadOptions,
+    preferred_tokens: Option<u64>,
+) -> Result<Feasibility> {
     if devices.len() < selected_ranks.len() {
         return Ok(Feasibility::Infeasible {
             scope: InfeasibilityScope::Host,
@@ -1558,21 +1764,48 @@ fn check_deployment_feasibility(
         });
     }
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
-        if dev.architecture != cap.architecture {
+        let rank_arch = cap.rank_architecture(rank);
+        if dev.architecture != rank_arch {
+            let gp = if cap.is_heterogeneous() {
+                format!("group {} ", rank.group_id)
+            } else {
+                String::new()
+            };
             return Ok(Feasibility::Infeasible {
                 scope: InfeasibilityScope::Device,
                 reason: format!(
-                    "rank {} targets SM{}.{}, device is SM{}.{}",
-                    rank.rank,
-                    cap.architecture[0],
-                    cap.architecture[1],
-                    dev.architecture[0],
-                    dev.architecture[1],
+                    "{gp}rank {} targets SM{}.{}, device is SM{}.{}",
+                    rank.rank, rank_arch[0], rank_arch[1], dev.architecture[0], dev.architecture[1],
                 ),
             });
         }
+        if let Some(sms) = dev.multi_processor_count {
+            if rank.min_compute_sms > sms {
+                return Ok(Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Device,
+                    reason: format!(
+                        "group {} rank {} requires at least {} compute SMs, device has {sms} SMs",
+                        rank.group_id, rank.rank, rank.min_compute_sms
+                    ),
+                });
+            }
+            if rank.max_cluster_size > sms {
+                return Ok(Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Device,
+                    reason: format!(
+                        "group {} rank {} declares cluster size {}, exceeding device SM count {sms}",
+                        rank.group_id, rank.rank, rank.max_cluster_size
+                    ),
+                });
+            }
+        }
     }
-    let headroom = cap.serving_headroom_bytes();
+    let has_primary = selected_ranks.iter().any(|rank| rank.role == RankRole::Primary);
+    let headroom = if has_primary {
+        cap.serving_headroom_bytes()
+    } else {
+        HEADROOM_BYTES
+    };
     let discrete_ranks = devices
         .iter()
         .take(selected_ranks.len())
@@ -1584,7 +1817,7 @@ fn check_deployment_feasibility(
         .filter(|d| d.integrated)
         .count();
     let any_integrated = integrated_count > 0;
-    if options.kv_cache_extend == KvCacheExtend::Ram && any_integrated {
+    if has_primary && options.kv_cache_extend == KvCacheExtend::Ram && any_integrated {
         return Ok(Feasibility::Infeasible {
             scope: InfeasibilityScope::Host,
             reason: format!(
@@ -1593,7 +1826,9 @@ fn check_deployment_feasibility(
         });
     }
     let active = cap.effective_active(options);
-    if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend {
+    if has_primary
+        && let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+    {
         let logical_page_tokens = cap.logical_page_tokens.max(1);
         let target_pages = target_tokens.get().div_ceil(logical_page_tokens);
         let virtual_pages = selected_ranks
@@ -1642,7 +1877,7 @@ fn check_deployment_feasibility(
             });
         }
     }
-    let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options) {
+    let engram_plan = match cap.plan_engram_for_ranks(selected_ranks, any_integrated, options) {
         Ok(plan) => plan,
         Err(err) => {
             return Ok(Feasibility::Infeasible {
@@ -1705,7 +1940,7 @@ fn check_deployment_feasibility(
             total: memory.total,
         };
         let offload_plan = match cap.plan_prefix_cache_for_ranks(
-            &selected_ranks,
+            selected_ranks,
             active,
             integrated_execution_rows,
             integrated_minimum_pages,
@@ -1733,6 +1968,23 @@ fn check_deployment_feasibility(
             .saturating_mul(integrated_count as u64)
             .saturating_add(offload_plan.host_future);
         shared_min_total = shared_min_total.saturating_add(future);
+        let integrated_reserve = match options.memory_limit {
+            None => super::memory::integrated_host_reserve_bytes(memory.total)
+                .saturating_add(headroom),
+            Some(MemoryLimit::Reserve(reserve)) => reserve,
+            Some(_) => 0,
+        };
+        if post_load_free < integrated_reserve.saturating_add(future) {
+            return Ok(Feasibility::Infeasible {
+                scope: InfeasibilityScope::Host,
+                reason: format!(
+                    "{host_prefix}needs {} + {} integrated host reserve > {} free unified memory",
+                    format_gib(shared_fixed.saturating_add(future)),
+                    format_gib(integrated_reserve),
+                    format_gib(memory.free.min(memory.total)),
+                ),
+            });
+        }
         let avail_after_fixed = match limited_budget(
             post_load_memory,
             shared_fixed,
@@ -1863,7 +2115,7 @@ fn check_deployment_feasibility(
     let mut discrete_execution_rows = 1u64;
     let mut discrete_minimum_pages = 1u64;
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
-        if dev.integrated {
+        if dev.integrated || rank.role != RankRole::Primary {
             continue;
         }
         let cache = match cap.min_cache_requirement(rank, options, preferred_tokens) {
@@ -1883,7 +2135,7 @@ fn check_deployment_feasibility(
         .saturating_sub(total_fixed_mapped_host)
         .saturating_sub(engram_plan.total_bytes);
     let offload_plan = match cap.plan_prefix_cache_for_ranks(
-        &selected_ranks,
+        selected_ranks,
         active,
         discrete_execution_rows,
         discrete_minimum_pages,
@@ -1959,6 +2211,11 @@ fn check_deployment_feasibility(
                 });
             }
         };
+        let rank_offload_device = if rank.role == RankRole::Primary {
+            offload_plan.device_bytes
+        } else {
+            0
+        };
         let Some(post_load_free) = dev.memory.free.min(dev.memory.total).checked_sub(mins.fixed)
         else {
             return Ok(Feasibility::Infeasible {
@@ -1966,7 +2223,7 @@ fn check_deployment_feasibility(
                 reason: format!(
                     "rank {} needs {} > {} free",
                     rank.rank,
-                    format_gib(mins.total().saturating_add(offload_plan.device_bytes)),
+                    format_gib(mins.total().saturating_add(rank_offload_device)),
                     format_gib(dev.memory.free.min(dev.memory.total)),
                 ),
             });
@@ -1981,7 +2238,7 @@ fn check_deployment_feasibility(
             options.memory_limit,
             headroom,
             false,
-            offload_plan.device_bytes,
+            rank_offload_device,
         ) {
             Ok(avail) => avail,
             Err(_) => {
@@ -1994,7 +2251,7 @@ fn check_deployment_feasibility(
                     reason: format!(
                         "rank {} needs {} > {} budget",
                         rank.rank,
-                        format_gib(mins.total().saturating_add(offload_plan.device_bytes)),
+                        format_gib(mins.total().saturating_add(rank_offload_device)),
                         format_gib(budget_cap),
                     ),
                 });
@@ -2012,12 +2269,12 @@ fn check_deployment_feasibility(
                     rank.rank,
                     format_gib(
                         mins.fixed
-                            .saturating_add(offload_plan.device_bytes)
+                            .saturating_add(rank_offload_device)
                             .saturating_add(post_fixed_needed)
                     ),
                     format_gib(
                         mins.fixed
-                            .saturating_add(offload_plan.device_bytes)
+                            .saturating_add(rank_offload_device)
                             .saturating_add(avail_after_fixed)
                     ),
                 ),
@@ -2035,7 +2292,8 @@ fn check_deployment_feasibility(
                 reason,
             });
         }
-        if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+        if rank.role == RankRole::Primary
+            && let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
             && !rank.kv_planes.is_empty()
         {
             let page_tokens = cap.logical_page_tokens.max(1);
@@ -2100,7 +2358,7 @@ fn select_from_matching<'a>(
     target_arch: Option<[i32; 2]>,
     options: &LoadOptions,
     target_label: &str,
-    mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
+    check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
 ) -> Result<SelectedDeployment> {
     if let Some(arch) = target_arch {
         let arch_matching: Vec<&DeploymentCapabilities> = matching
@@ -2143,10 +2401,19 @@ fn select_from_matching<'a>(
         });
     }
 
+    select_feasible_from_matching(&matching, options, target_label, check)
+}
+
+fn select_feasible_from_matching<'a>(
+    matching: &[&'a DeploymentCapabilities],
+    options: &LoadOptions,
+    target_label: &str,
+    mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
+) -> Result<SelectedDeployment> {
     // Stage 2: Requested runtime capability filters.
     let mut cap_rejections: Vec<String> = Vec::new();
     let mut capable: Vec<&DeploymentCapabilities> = Vec::new();
-    for &cand in &matching {
+    for &cand in matching {
         match cand.check_requested_capabilities(options) {
             Ok(()) => capable.push(cand),
             Err(reason) => cap_rejections.push(reason),
@@ -2342,6 +2609,250 @@ pub fn select_cluster_deployment(
     )
 }
 
+fn bipartite_augment(
+    unit: usize,
+    adj: &[Vec<usize>],
+    node_owner: &mut [Option<usize>],
+    visited: &mut [bool],
+) -> bool {
+    for &node in &adj[unit] {
+        if visited[node] {
+            continue;
+        }
+        visited[node] = true;
+        if node_owner[node].is_none()
+            || bipartite_augment(node_owner[node].unwrap(), adj, node_owner, visited)
+        {
+            node_owner[node] = Some(unit);
+            return true;
+        }
+    }
+    false
+}
+
+fn check_node_pool_feasibility(
+    cap: &DeploymentCapabilities,
+    nodes: &[NodeCapability],
+    options: &LoadOptions,
+    preferred_tokens: Option<u64>,
+    exact_node_count: bool,
+) -> Result<Option<String>> {
+    options
+        .prefix_cache
+        .validate_compression()
+        .map_err(|e| invalid(e.to_string()))?;
+    let groups = cap.effective_groups();
+    if groups.is_empty() {
+        return Ok(Some("deployment declares no rank groups".into()));
+    }
+
+    struct PlacementUnit<'a> {
+        label: String,
+        prefix: String,
+        architecture: [i32; 2],
+        ranks: Vec<&'a RankMemoryProfile>,
+    }
+
+    let mut units: Vec<PlacementUnit<'_>> = Vec::new();
+    for group in &groups {
+        let mut group_ranks = Vec::with_capacity(group.ranks.len());
+        for &rank_id in &group.ranks {
+            let Some(rank) = cap.ranks.iter().find(|r| r.rank == rank_id) else {
+                return Ok(Some(format!(
+                    "group {} references absent rank {rank_id}",
+                    group.group_id
+                )));
+            };
+            group_ranks.push(rank);
+        }
+        let role = match group.role {
+            RankRole::Primary => "PRIMARY",
+            RankRole::Auxiliary => "AUXILIARY",
+        };
+        let loc = match group.locality {
+            GroupLocality::SingleHost => "single-host",
+            GroupLocality::MultiHost => "multi-host",
+        };
+        let label = format!(
+            "group {} ({role}, SM{}.{}, {loc} ×{})",
+            group.group_id,
+            group.architecture[0],
+            group.architecture[1],
+            group_ranks.len()
+        );
+        match group.locality {
+            GroupLocality::SingleHost => units.push(PlacementUnit {
+                label,
+                prefix: format!("group {} ", group.group_id),
+                architecture: group.architecture,
+                ranks: group_ranks,
+            }),
+            GroupLocality::MultiHost => {
+                for rank in group_ranks {
+                    units.push(PlacementUnit {
+                        label: label.clone(),
+                        prefix: format!("group {} rank {} ", group.group_id, rank.rank),
+                        architecture: group.architecture,
+                        ranks: vec![rank],
+                    });
+                }
+            }
+        }
+    }
+
+    if exact_node_count && units.len() != nodes.len() {
+        return Ok(Some(format!(
+            "deployment requires {} host(s), cluster provides {}",
+            units.len(),
+            nodes.len()
+        )));
+    }
+    if units.len() > nodes.len() {
+        return Ok(Some(format!(
+            "deployment requires {} host(s), only {} available",
+            units.len(),
+            nodes.len()
+        )));
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+    let mut unit_failures: Vec<Option<String>> = vec![None; units.len()];
+    for (u_idx, unit) in units.iter().enumerate() {
+        let unit_has_primary = unit.ranks.iter().any(|r| r.role == RankRole::Primary);
+        let unit_needs_host_ram = unit
+            .ranks
+            .iter()
+            .any(|r| r.fixed_mapped_host_bytes > 0 || !r.async_channels.is_empty())
+            || (unit_has_primary
+                && (cap.engram.has_tables
+                    || options.prefix_cache.enabled()
+                    || matches!(options.kv_cache_extend, KvCacheExtend::Tokens(_))));
+        for (n_idx, node) in nodes.iter().enumerate() {
+            let mut devs: Vec<DeviceCapability> = node
+                .devices
+                .iter()
+                .copied()
+                .filter(|d| d.architecture == unit.architecture)
+                .collect();
+            if devs.len() < unit.ranks.len() {
+                unit_failures[u_idx].get_or_insert_with(|| {
+                    format!(
+                        "no node provides {} SM{}.{} GPU(s)",
+                        unit.ranks.len(),
+                        unit.architecture[0],
+                        unit.architecture[1]
+                    )
+                });
+                continue;
+            }
+            devs.sort_by(|a, b| {
+                (
+                    b.multi_processor_count.unwrap_or(0),
+                    b.memory.free,
+                    b.memory.total,
+                )
+                    .cmp(&(
+                        a.multi_processor_count.unwrap_or(0),
+                        a.memory.free,
+                        a.memory.total,
+                    ))
+            });
+            let chosen_devs = &devs[..unit.ranks.len()];
+            let unit_has_discrete = chosen_devs.iter().any(|d| !d.integrated);
+            if unit_has_discrete && unit_needs_host_ram && node.host_ram.is_none() {
+                unit_failures[u_idx] = Some(format!(
+                    "{}requires host RAM telemetry on discrete node {n_idx}",
+                    unit.prefix
+                ));
+                continue;
+            }
+            match check_ranks_feasibility_on_host(
+                cap,
+                &unit.ranks,
+                chosen_devs,
+                node.host_ram.unwrap_or_default(),
+                &unit.prefix,
+                options,
+                preferred_tokens,
+            )? {
+                Feasibility::Feasible => adj[u_idx].push(n_idx),
+                Feasibility::Infeasible { reason, .. } => unit_failures[u_idx] = Some(reason),
+            }
+        }
+        if adj[u_idx].is_empty() {
+            return Ok(Some(format!(
+                "{}: {}",
+                unit.label,
+                unit_failures[u_idx]
+                    .clone()
+                    .unwrap_or_else(|| "no matching host available".into())
+            )));
+        }
+    }
+
+    let mut node_owner: Vec<Option<usize>> = vec![None; nodes.len()];
+    for u_idx in 0..units.len() {
+        let mut visited = vec![false; nodes.len()];
+        if !bipartite_augment(u_idx, &adj, &mut node_owner, &mut visited) {
+            return Ok(Some(format!(
+                "{}: no disjoint host assignment satisfies all placement units",
+                units[u_idx].label
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Select one deployment across a mixed node pool (treating single-group deployments as a
+/// 1-element `RankGroupCapability` slice), verifying locality, architecture, SM, and RAM/VRAM bounds.
+///
+/// When `requested_deployment` is `None` and `nodes.len() > 1`, candidate deployments must match
+/// the exact host count `nodes.len()` so a multi-node launch does not silently pick a smaller
+/// subset deployment. An explicit `requested_deployment` may target a subset of `nodes`.
+pub fn select_cluster_deployment_nodes(
+    candidates: &[DeploymentCapabilities],
+    requested_deployment: Option<&str>,
+    nodes: &[NodeCapability],
+    options: &LoadOptions,
+) -> Result<SelectedDeployment> {
+    if candidates.is_empty() {
+        return Err(invalid("core holds no prepared deployment"));
+    }
+    if nodes.is_empty() {
+        return Err(invalid(
+            "cluster node deployment selection requires at least one node",
+        ));
+    }
+    let exact_node_count = requested_deployment.is_none() && nodes.len() > 1;
+    let matching: Vec<&DeploymentCapabilities> = match requested_deployment {
+        Some(target_id) => {
+            let found: Vec<_> = candidates
+                .iter()
+                .filter(|c| c.deployment_id == target_id)
+                .collect();
+            if found.is_empty() {
+                let available: Vec<_> = candidates
+                    .iter()
+                    .map(|c| c.deployment_id.as_str())
+                    .collect();
+                return Err(invalid(format!(
+                    "core has no deployment named {target_id:?}; available: {available:?}"
+                )));
+            }
+            found
+        }
+        None => candidates.iter().collect(),
+    };
+    select_feasible_from_matching(
+        &matching,
+        options,
+        "cluster node pool",
+        |cand, trial, preferred_tokens| {
+            check_node_pool_feasibility(cand, nodes, trial, preferred_tokens, exact_node_count)
+        },
+    )
+}
+
 /// Default `MemoryLimit::Reserve` helper exposed for tests and diagnostic formatting.
 #[allow(dead_code)]
 pub(crate) fn _memory_limit_marker(_: MemoryLimit) {}
@@ -2383,8 +2894,14 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            groups: vec![],
             ranks: vec![RankMemoryProfile {
                 rank: 0,
+                group_id: 0,
+                role: RankRole::Primary,
+                architecture: [12, 0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
                 fixed_device_bytes: 69 * GIB,
                 fixed_mapped_host_bytes: 64 * MIB,
                 uses_tma: false,
@@ -2437,8 +2954,14 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            groups: vec![],
             ranks: vec![RankMemoryProfile {
                 rank: 0,
+                group_id: 0,
+                role: RankRole::Primary,
+                architecture: [12, 0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
                 fixed_device_bytes: 6 * GIB,
                 fixed_mapped_host_bytes: 64 * MIB,
                 uses_tma: false,
@@ -4728,6 +5251,11 @@ mod tests {
         };
         let make_profile = |rank: u32| RankMemoryProfile {
             rank,
+            group_id: 0,
+            role: RankRole::Primary,
+            architecture: [12, 0],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
             fixed_device_bytes: 0,
             fixed_mapped_host_bytes: 0,
             uses_tma: false,
@@ -4922,5 +5450,466 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn heterogeneous_primary_and_auxiliary_node_pool_selection_and_bipartite_matching() {
+        let sm120_gpu = |free_gib: u64, sms: u32| DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: free_gib * GIB,
+                total: 96 * GIB,
+            },
+            multi_processor_count: Some(sms),
+        };
+        let gb10_gpu = |free_gib: u64, sms: u32| DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: MemorySnapshot {
+                free: free_gib * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(sms),
+        };
+
+        let make_hetero_deployment =
+            |id: &str, primary_n: u32, aux_n: u32, aux_graph_sms: u32, aux_fixed_gib: u64| {
+                let mut rank_bodies = Vec::new();
+                for r in 0..primary_n {
+                    rank_bodies.push(pwire::RankBody {
+                        rank: r,
+                        group_id: 0,
+                        allocations: vec![
+                            pwire::Allocation {
+                                name: "weights".into(),
+                                nbytes: 72 * GIB,
+                                alignment: 2 * MIB,
+                                address: Some(0x1000_0000),
+                                memory: rwire::Memory::Device as i32,
+                                sizing: None,
+                                relocations: vec![],
+                            },
+                            pwire::Allocation {
+                                name: "mapped_meta".into(),
+                                nbytes: 64 * MIB,
+                                alignment: 4096,
+                                address: Some(0x2000_0000),
+                                memory: rwire::Memory::MappedHost as i32,
+                                sizing: None,
+                                relocations: vec![],
+                            },
+                            pwire::Allocation {
+                                name: "state_pool".into(),
+                                nbytes: 0,
+                                alignment: 2 * MIB,
+                                address: Some(0x3000_0000),
+                                memory: rwire::Memory::Device as i32,
+                                sizing: Some(rwire::Sizing {
+                                    capacity: rwire::Capacity::StateRows as i32,
+                                    unit_bytes: 4 * MIB,
+                                    minimum: 1,
+                                    maximum: 256,
+                                    pin_in_device: false,
+                                }),
+                                relocations: vec![],
+                            },
+                            pwire::Allocation {
+                                name: "kv".into(),
+                                nbytes: 0,
+                                alignment: 2 * MIB,
+                                address: Some(0x4000_0000),
+                                memory: rwire::Memory::Device as i32,
+                                sizing: Some(rwire::Sizing {
+                                    capacity: rwire::Capacity::KvPages as i32,
+                                    unit_bytes: 64 * 1024,
+                                    minimum: 1,
+                                    maximum: 65_536,
+                                    pin_in_device: false,
+                                }),
+                                relocations: vec![],
+                            },
+                        ],
+                        functions: vec![pwire::Function {
+                            module: "m".into(),
+                            symbol: "tma_kernel".into(),
+                            parameter_sizes: vec![128],
+                            attributes: vec![],
+                        }],
+                        graphs: vec![pwire::Graph {
+                            name: "decode".into(),
+                            min_compute_sms: 188,
+                            max_cluster_size: 4,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }
+                let world = primary_n + aux_n;
+                for r in primary_n..world {
+                    rank_bodies.push(pwire::RankBody {
+                        rank: r,
+                        group_id: 1,
+                        allocations: vec![pwire::Allocation {
+                            name: "aux_weights".into(),
+                            nbytes: aux_fixed_gib * GIB,
+                            alignment: 2 * MIB,
+                            address: Some(0x1000_0000),
+                            memory: rwire::Memory::Device as i32,
+                            sizing: None,
+                            relocations: vec![],
+                        }],
+                        graphs: vec![pwire::Graph {
+                            name: "aux_step".into(),
+                            min_compute_sms: aux_graph_sms,
+                            max_cluster_size: 2,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }
+                let dep = pwire::DeploymentBody {
+                    deployment_id: id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: primary_n,
+                    contract: Some(rwire::ServingContract {
+                        max_sequence_tokens: 65_536,
+                        page_tokens: 64,
+                        reserve_bytes: Some(2 * GIB),
+                        max_active: Some(16),
+                        ..Default::default()
+                    }),
+                    cluster: Some(rwire::Cluster {
+                        world,
+                        export_id: format!("exp-{id}"),
+                    }),
+                    ranks: (0..world)
+                        .map(|rank| pwire::RankCommitment {
+                            rank,
+                            body_digest: vec![1; 32],
+                        })
+                        .collect(),
+                    groups: vec![
+                        pwire::RankGroup {
+                            group_id: 0,
+                            role: pwire::RankRole::Primary as i32,
+                            architecture: vec![12, 0],
+                            hardware_identity: "gb202".into(),
+                            ranks: (0..primary_n).collect(),
+                            locality: pwire::GroupLocality::SingleHost as i32,
+                            min_compute_sms: 188,
+                        },
+                        pwire::RankGroup {
+                            group_id: 1,
+                            role: pwire::RankRole::Auxiliary as i32,
+                            architecture: vec![12, 1],
+                            hardware_identity: "gb10".into(),
+                            ranks: (primary_n..world).collect(),
+                            locality: pwire::GroupLocality::MultiHost as i32,
+                            min_compute_sms: 48,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                DeploymentCapabilities::from_bodies(0, "gb202", &dep, &rank_bodies).unwrap()
+            };
+
+        let hetero = make_hetero_deployment("hetero-4p-4a", 4, 4, 48, 90);
+        assert!(hetero.is_heterogeneous());
+        assert_eq!(hetero.groups.len(), 2);
+        assert_eq!(hetero.ranks[0].role, RankRole::Primary);
+        assert_eq!(hetero.ranks[4].role, RankRole::Auxiliary);
+        assert_eq!(hetero.ranks[4].architecture, [12, 1]);
+
+        let opts = LoadOptions::default();
+        let primary_mins = hetero
+            .rank_minimums(
+                &hetero.ranks[0],
+                &opts,
+                false,
+                4,
+                0,
+                MemorySnapshot::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            primary_mins.fixed,
+            72 * GIB
+                + super::super::memory::PRE_CONTEXT_OVERHEAD_BYTES
+                + super::super::memory::SM120_TMA_RESERVE_BYTES
+        );
+        assert!(primary_mins.min_cache > 0);
+
+        let aux_mins = hetero
+            .rank_minimums(
+                &hetero.ranks[4],
+                &opts,
+                true,
+                1,
+                0,
+                MemorySnapshot::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            aux_mins.fixed,
+            90 * GIB + super::super::memory::PRE_CONTEXT_OVERHEAD_BYTES
+        );
+        assert_eq!(aux_mins.min_cache, 0);
+
+        let cluster_nodes = vec![
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188); 4],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![gb10_gpu(118, 48)],
+                host_ram: Some(ram(118 * GIB, 128 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![gb10_gpu(118, 48)],
+                host_ram: Some(ram(118 * GIB, 128 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![gb10_gpu(118, 48)],
+                host_ram: Some(ram(118 * GIB, 128 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![gb10_gpu(118, 48)],
+                host_ram: Some(ram(118 * GIB, 128 * GIB)),
+            },
+        ];
+        let selected =
+            select_cluster_deployment_nodes(&[hetero.clone()], None, &cluster_nodes, &opts)
+                .unwrap();
+        assert_eq!(selected.deployment_id, "hetero-4p-4a");
+
+        // `--kv-cache-extend ram` succeeds on discrete primary + integrated auxiliary without
+        // falsely rejecting the cache-free integrated auxiliary nodes.
+        let kv_extend_opts = LoadOptions {
+            kv_cache_extend: KvCacheExtend::Ram,
+            ..LoadOptions::default()
+        };
+        let selected_kv = select_cluster_deployment_nodes(
+            &[hetero.clone()],
+            None,
+            &cluster_nodes,
+            &kv_extend_opts,
+        )
+        .unwrap();
+        assert_eq!(selected_kv.deployment_id, "hetero-4p-4a");
+
+        // Non-power-of-two TP2 + 1 Spark (world = 3) and 32-rank TP4 + 28 Sparks both succeed.
+        let tp2_1s = make_hetero_deployment("tp2-1spark", 2, 1, 48, 90);
+        let tp2_nodes = vec![
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188); 2],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![gb10_gpu(118, 48)],
+                host_ram: None,
+            },
+        ];
+        assert_eq!(
+            select_cluster_deployment_nodes(&[tp2_1s], None, &tp2_nodes, &opts)
+                .unwrap()
+                .deployment_id,
+            "tp2-1spark"
+        );
+        let star32 = make_hetero_deployment("tp4-28sparks", 4, 28, 48, 90);
+        let mut nodes32 = vec![NodeCapability {
+            devices: vec![sm120_gpu(92, 188); 4],
+            host_ram: Some(ram(110 * GIB, 125 * GIB)),
+        }];
+        nodes32.extend((0..28).map(|_| NodeCapability {
+            devices: vec![gb10_gpu(118, 48)],
+            host_ram: None,
+        }));
+        assert_eq!(
+            select_cluster_deployment_nodes(&[star32], None, &nodes32, &opts)
+                .unwrap()
+                .deployment_id,
+            "tp4-28sparks"
+        );
+
+        // Group 1 graph requiring 64 SMs > 48 SMs on GB10 fails with explicit per-group diagnostic.
+        let sm_too_high = make_hetero_deployment("hetero-64sm-aux", 4, 4, 64, 90);
+        let err = select_cluster_deployment_nodes(
+            &[sm_too_high],
+            Some("hetero-64sm-aux"),
+            &cluster_nodes,
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("group 1") && err.contains("64") && err.contains("48"),
+            "expected explicit per-group SM diagnostic, got: {err}"
+        );
+
+        // Auxiliary unified RAM violating integrated_host_reserve_bytes fails on group 1.
+        let aux_too_big = make_hetero_deployment("hetero-aux-oom", 4, 4, 48, 115);
+        let err = select_cluster_deployment_nodes(&[aux_too_big], None, &cluster_nodes, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("group 1") && err.contains("unified"),
+            "expected integrated unified-DRAM reserve rejection on group 1, got: {err}"
+        );
+
+        // Missing host_ram on a discrete node with mapped-host allocations fails explicitly.
+        let mut no_ram_nodes = cluster_nodes.clone();
+        no_ram_nodes[0].host_ram = None;
+        let err = select_cluster_deployment_nodes(&[hetero.clone()], None, &no_ram_nodes, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host RAM telemetry"),
+            "expected missing host_ram rejection on discrete node, got: {err}"
+        );
+
+        // Heterogeneous GPU ordering on one host: best-SM / highest-VRAM GPUs are selected first.
+        let mut mixed_order_nodes = vec![
+            NodeCapability {
+                devices: vec![
+                    sm120_gpu(10, 40),
+                    sm120_gpu(92, 188),
+                    sm120_gpu(92, 188),
+                ],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![gb10_gpu(118, 48)],
+                host_ram: None,
+            },
+        ];
+        let tp2_sort = make_hetero_deployment("tp2-sort", 2, 1, 48, 90);
+        assert_eq!(
+            select_cluster_deployment_nodes(&[tp2_sort], None, &mixed_order_nodes, &opts)
+                .unwrap()
+                .deployment_id,
+            "tp2-sort"
+        );
+        // Removing one capable GPU leaves only 1 capable + 1 weak GPU -> rejected.
+        mixed_order_nodes[0].devices.pop();
+        assert!(
+            select_cluster_deployment_nodes(
+                &[make_hetero_deployment("tp2-sort-fail", 2, 1, 48, 90)],
+                None,
+                &mixed_order_nodes,
+                &opts,
+            )
+            .is_err()
+        );
+
+        // Exact bipartite matching: unit 0 (1-GPU) can fit on Node 0 (2-GPU) or Node 1 (1-GPU),
+        // while unit 1 (2-GPU) fits ONLY on Node 0. Greedy first-fit would take Node 0 for unit 0
+        // and fail; bipartite matching swaps unit 0 -> Node 1 and unit 1 -> Node 0.
+        let mut bipartite_dep = make_hetero_deployment("bipartite-1p-2a", 1, 2, 188, 70);
+        bipartite_dep.groups[0].locality = GroupLocality::MultiHost;
+        bipartite_dep.groups[1].architecture = [12, 0];
+        bipartite_dep.groups[1].locality = GroupLocality::SingleHost;
+        bipartite_dep.groups[1].min_compute_sms = 188;
+        for r in &mut bipartite_dep.ranks[1..] {
+            r.architecture = [12, 0];
+            r.min_compute_sms = 188;
+        }
+        let bipartite_nodes = vec![
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188), sm120_gpu(92, 188)],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188)],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+        ];
+        assert_eq!(
+            select_cluster_deployment_nodes(&[bipartite_dep], None, &bipartite_nodes, &opts)
+                .unwrap()
+                .deployment_id,
+            "bipartite-1p-2a"
+        );
+
+        // Unknown --deployment <id> fails cleanly naming available deployments.
+        let err = select_cluster_deployment_nodes(
+            &[hetero.clone()],
+            Some("missing-id"),
+            &cluster_nodes,
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("missing-id") && err.contains("hetero-4p-4a"),
+            "{err}"
+        );
+
+        // On a 5-node cluster with `requested_deployment = None`, exact host-count matching
+        // selects the 5-node heterogeneous deployment rather than silently picking a 1-node tp1;
+        // explicit `--deployment` still permits subset placement.
+        let mut homo_tp1 = qwen38_resident(1);
+        homo_tp1.deployment_id = "sm120-tp1-homo".into();
+        assert!(homo_tp1.structural_rank() < hetero.structural_rank());
+        let selected_exact = select_cluster_deployment_nodes(
+            &[hetero.clone(), homo_tp1.clone()],
+            None,
+            &cluster_nodes,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(selected_exact.deployment_id, "hetero-4p-4a");
+        let selected_explicit = select_cluster_deployment_nodes(
+            &[hetero.clone(), homo_tp1],
+            Some("sm120-tp1-homo"),
+            &cluster_nodes,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(selected_explicit.deployment_id, "sm120-tp1-homo");
+
+        // When both a 5-node homogeneous deployment and 5-node heterogeneous deployment fit,
+        // `structural_rank()` prefers the homogeneous deployment.
+        let mut homo_5node = qwen38_resident(2);
+        homo_5node.deployment_id = "sm120-5node-homo".into();
+        homo_5node.cluster_world = Some(5);
+        homo_5node.ranks = (0..5)
+            .map(|r| RankMemoryProfile {
+                rank: r,
+                ..homo_5node.ranks[0].clone()
+            })
+            .collect();
+        let five_sm120_nodes = vec![
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188); 4],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188), gb10_gpu(118, 48)],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188), gb10_gpu(118, 48)],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188), gb10_gpu(118, 48)],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+            NodeCapability {
+                devices: vec![sm120_gpu(92, 188), gb10_gpu(118, 48)],
+                host_ram: Some(ram(110 * GIB, 125 * GIB)),
+            },
+        ];
+        let selected_pref = select_cluster_deployment_nodes(
+            &[hetero, homo_5node],
+            None,
+            &five_sm120_nodes,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(selected_pref.deployment_id, "sm120-5node-homo");
     }
 }

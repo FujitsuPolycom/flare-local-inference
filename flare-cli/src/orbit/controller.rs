@@ -7441,6 +7441,11 @@ mod tests {
         let ranks = (0..tensor_parallel)
             .map(|rank| runtime_core::RankMemoryProfile {
                 rank,
+                group_id: 0,
+                role: runtime_core::RankRole::Primary,
+                architecture,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
                 uses_tma: false,
@@ -7502,6 +7507,7 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            groups: vec![],
             ranks,
         }
     }

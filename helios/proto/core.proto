@@ -157,7 +157,37 @@ message CoreBody {
   repeated DeploymentCommitment deployments = 10;
 }
 
-// One prepared deployment: one tensor-parallel topology on one hardware target.
+// Execution role of a rank group; zero is rejected inside non-empty `DeploymentBody.groups`.
+enum RankRole {
+  RANK_ROLE_UNSPECIFIED = 0;
+  // Owns ServingContract, KV/state caches, scheduler, sampling, and frontend (group 0).
+  RANK_ROLE_PRIMARY = 1;
+  // Stateless, cache-free lockstep graph-replay cohort triggered via `aux_graph_id`.
+  RANK_ROLE_AUXILIARY = 2;
+}
+
+// Host placement rule for ranks belonging to a `RankGroup`.
+enum GroupLocality {
+  GROUP_LOCALITY_UNSPECIFIED = 0;
+  // All ranks in this group share one host (intra-node PCIe/NVLink).
+  GROUP_LOCALITY_SINGLE_HOST = 1;
+  // Each rank in this group runs on its own host (one GPU per host).
+  GROUP_LOCALITY_MULTI_HOST = 2;
+}
+
+// One homogeneous hardware and execution cohort within a deployment.
+// When multiple auxiliary groups exist, they share one `aux_graph_id` index namespace.
+message RankGroup {
+  uint32 group_id = 1;
+  RankRole role = 2;
+  repeated int32 architecture = 3;      // Required compute capability `[major, minor]`.
+  string hardware_identity = 4;         // Platform identity; empty falls back to `"sm{major}{minor}"`.
+  repeated uint32 ranks = 5;            // Contiguous global rank IDs; groups partition `0..world`.
+  GroupLocality locality = 6;
+  uint32 min_compute_sms = 7;           // Per-group SM lower bound; 0 uses per-graph bounds only.
+}
+
+// One prepared deployment: one tensor-parallel topology on one or more hardware groups.
 message DeploymentBody {
   string deployment_id = 1;
   repeated int32 architecture = 2;
@@ -171,6 +201,9 @@ message DeploymentBody {
   repeated RankCommitment ranks = 9;
   // Preparation provenance and Ignition-owned options. Serving ignores this field.
   flare.runtime.PreparationManifest preparation = 10;
+  // Optional rank-group partition for heterogeneous multi-architecture or mixed-locality
+  // deployments. Empty preserves single-group semantics over `DeploymentBody.architecture`.
+  repeated RankGroup groups = 11;
 }
 
 // One native rank of one deployment: placement, initialization, and execution geometry.
@@ -196,6 +229,9 @@ message RankBody {
   repeated ExternalExtentTable external_extents = 18;
   // Fixed-stride records scattered from authenticated payloads into destination allocations.
   repeated StridedInitializer strided_initializers = 19;
+  // Index into `DeploymentBody.groups` owning this rank. Must be 0 when
+  // `DeploymentBody.groups` is empty.
+  uint32 group_id = 20;
 }
 
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.

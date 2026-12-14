@@ -102,7 +102,17 @@ impl LoadOptions {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        self.select_with_roles(cores, None, config)
+    }
+
+    pub(super) fn select_with_roles(
+        &self,
+        cores: &mut [Core],
+        rank_roles: Option<&[(u32, super::RankRole)]>,
+        config: &mut Value,
+    ) -> Result<usize> {
         self.prefix_cache
             .validate_compression()
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
@@ -153,9 +163,51 @@ impl LoadOptions {
                 "resident embedding scales require disk table storage; RAM storage already retains all planes",
             ));
         }
-        let execution = cores
-            .first()
-            .and_then(|p| p.execution.as_ref())
+        if let Some(roles) = rank_roles
+            && roles.len() != cores.len()
+        {
+            return Err(invalid("rank role count differs from rank core count"));
+        }
+        let role_of = |idx: usize| -> (u32, super::RankRole) {
+            rank_roles.map_or((0, super::RankRole::Primary), |roles| roles[idx])
+        };
+        let first_primary = (0..cores.len()).find(|&idx| role_of(idx).1 == super::RankRole::Primary);
+        let has_auxiliary = (0..cores.len()).any(|idx| role_of(idx).1 == super::RankRole::Auxiliary);
+        let Some(primary0) = first_primary else {
+            if cores.is_empty() {
+                return Err(invalid("model core has no serving contract"));
+            }
+            if self.cluster_rank.is_none() {
+                return Err(invalid("deployment has no primary rank"));
+            }
+            let mut aux_group_catalogs = std::collections::BTreeMap::new();
+            let mut aux_graph_names = Vec::new();
+            for (rank, core) in cores.iter_mut().enumerate() {
+                let (group_id, _) = role_of(rank);
+                validate_auxiliary_rank(
+                    rank,
+                    group_id,
+                    core,
+                    &mut aux_group_catalogs,
+                    &mut aux_graph_names,
+                )?;
+            }
+            let prepared = config
+                .get("max_active")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(1);
+            let active = self.max_concurrency.unwrap_or(prepared);
+            if !(1..=64).contains(&prepared) || active == 0 || active > prepared {
+                return Err(invalid(format!(
+                    "runtime concurrency must be 1 through the captured maximum {prepared}"
+                )));
+            }
+            return Ok(active);
+        };
+        let execution = cores[primary0]
+            .execution
+            .as_ref()
             .ok_or_else(|| invalid("model core has no serving contract"))?;
         let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
         let has_text = execution.graphs.iter().any(|g| {
@@ -288,7 +340,21 @@ impl LoadOptions {
         let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
+        let mut primary_aux_bindings: Option<Vec<(Option<u32>, Option<String>)>> = None;
+        let mut aux_group_catalogs = std::collections::BTreeMap::new();
+        let mut aux_graph_names: Vec<(usize, Vec<String>)> = Vec::new();
         for (rank, core) in cores.iter_mut().enumerate() {
+            let (group_id, role) = role_of(rank);
+            if role == super::RankRole::Auxiliary {
+                validate_auxiliary_rank(
+                    rank,
+                    group_id,
+                    core,
+                    &mut aux_group_catalogs,
+                    &mut aux_graph_names,
+                )?;
+                continue;
+            }
             let execution = core.execution.as_mut().ok_or_else(|| invalid("rank lacks serving contract"))?;
             if crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) != completion_token_capacity {
                 return Err(invalid("rank completion token capacities differ"));
@@ -367,6 +433,20 @@ impl LoadOptions {
                     .iter()
                     .map(|binding| (binding.buffer_name.clone(), binding.rank_zero_only))
                     .collect();
+                if graph.aux_graph_name.is_some() && graph.aux_graph_id.is_none() {
+                    return Err(invalid("execution graph aux_graph_name requires aux_graph_id"));
+                }
+                if graph.aux_graph_name.as_deref().is_some_and(str::is_empty) {
+                    return Err(invalid("execution graph aux_graph_name must be nonempty"));
+                }
+                if !has_auxiliary
+                    && self.cluster_rank.is_none()
+                    && (graph.aux_graph_id.is_some() || graph.aux_graph_name.is_some())
+                {
+                    return Err(invalid(
+                        "aux_graph_id and aux_graph_name require auxiliary ranks in the deployment",
+                    ));
+                }
                 if !valid
                     || !valid_outputs
                     || graph.batch_capacity > prepared.next_power_of_two() as u64
@@ -513,33 +593,7 @@ impl LoadOptions {
                     }
                 }
             }
-            let mut tuning_names = HashSet::new();
-            let mut outputs = HashSet::new();
-            for tuner in &execution.tuning_graphs {
-                if tuner.name.is_empty() || all_serving_names.contains(&tuner.name)
-                    || !tuning_names.insert(tuner.name.as_str()) || tuner.outputs.is_empty()
-                    || tuner.status_buffer.is_empty()
-                    || !core.graphs.iter().any(|graph| graph.name == tuner.name) {
-                    return Err(invalid("invalid startup tuning graph catalog"));
-                }
-                for output in tuner.outputs.iter().chain(std::iter::once(&tuner.status_buffer)) {
-                    if !outputs.insert(output.as_str())
-                        || !execution.buffers.iter().any(|buffer| buffer.name == *output) {
-                        return Err(invalid("startup tuning storage requires one registered producer"));
-                    }
-                }
-            }
-            let mut referenced = HashSet::new();
-            for graph in &execution.graphs {
-                for binding in &graph.tuned_bindings {
-                    if !execution.tuning_graphs.iter().any(|tuner|
-                        tuner.name == binding.tuning_graph && tuner.outputs.contains(&binding.buffer)) {
-                        return Err(invalid("tuned binding has no declared startup producer"));
-                    }
-                    referenced.insert(binding.tuning_graph.clone());
-                }
-            }
-            execution.tuning_graphs.retain(|graph| referenced.contains(&graph.name));
+            validate_startup_tuning_graphs(execution, &core.graphs, &all_serving_names)?;
             let tuning_catalog: Vec<_> = execution.tuning_graphs.iter().map(|graph| {
                 let storage: Vec<_> = graph.outputs.iter().chain(std::iter::once(&graph.status_buffer))
                     .map(|name| {
@@ -563,15 +617,28 @@ impl LoadOptions {
                         .iter()
                         .map(|binding| (binding.buffer_name.clone(), binding.rank_zero_only))
                         .collect::<Vec<_>>(),
-                    g.tuned_bindings
-                        .iter()
-                        .map(|binding| (binding.buffer.clone(), binding.tuning_graph.clone()))
-                        .collect::<Vec<_>>(),
+                    (
+                        g.tuned_bindings
+                            .iter()
+                            .map(|binding| (binding.buffer.clone(), binding.tuning_graph.clone()))
+                            .collect::<Vec<_>>(),
+                        g.aux_graph_id,
+                        g.aux_graph_name.clone(),
+                    ),
                 )).collect();
             if rank_catalog.as_ref().is_some_and(|expected| *expected != catalog) {
                 return Err(invalid("selected graph catalogs differ between ranks"));
             }
             rank_catalog = Some(catalog);
+            if primary_aux_bindings.is_none() {
+                primary_aux_bindings = Some(
+                    execution
+                        .graphs
+                        .iter()
+                        .map(|g| (g.aux_graph_id, g.aux_graph_name.clone()))
+                        .collect(),
+                );
+            }
             let selected: HashSet<_> = execution.graphs.iter().map(|g| g.name.as_str())
                 .chain(execution.tuning_graphs.iter().map(|g| g.name.as_str()))
                 .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
@@ -582,6 +649,30 @@ impl LoadOptions {
                 .then(|| codec_gpu_module(config))
                 .flatten();
             prune_kernels(core, keep_codec_module)?;
+        }
+        if let Some(bindings) = primary_aux_bindings
+            && !aux_graph_names.is_empty()
+        {
+            for (graph_idx, (aux_id, aux_name)) in bindings.iter().enumerate() {
+                let Some(aux_id) = *aux_id else {
+                    continue;
+                };
+                for (aux_rank, names) in &aux_graph_names {
+                    let Some(actual_name) = names.get(aux_id as usize) else {
+                        return Err(invalid(format!(
+                            "primary graph {graph_idx} references aux_graph_id {aux_id}, out of range for auxiliary rank {aux_rank} ({} graphs)",
+                            names.len()
+                        )));
+                    };
+                    if let Some(expected_name) = aux_name.as_deref()
+                        && actual_name != expected_name
+                    {
+                        return Err(invalid(format!(
+                            "primary graph {graph_idx} aux_graph_name {expected_name:?} does not match auxiliary rank {aux_rank} graph {aux_id} ({actual_name:?})"
+                        )));
+                    }
+                }
+            }
         }
         let object = config
             .as_object_mut()
@@ -599,6 +690,124 @@ impl LoadOptions {
         object.remove("speculative_proposal_source");
         Ok(active)
     }
+}
+
+fn validate_startup_tuning_graphs(
+    execution: &mut super::protobuf::wire::Execution,
+    core_graphs: &[super::format::Graph],
+    all_serving_names: &HashSet<String>,
+) -> Result<()> {
+    let mut tuning_names = HashSet::new();
+    let mut outputs = HashSet::new();
+    for tuner in &execution.tuning_graphs {
+        if tuner.name.is_empty()
+            || all_serving_names.contains(&tuner.name)
+            || !tuning_names.insert(tuner.name.as_str())
+            || tuner.outputs.is_empty()
+            || tuner.status_buffer.is_empty()
+            || !core_graphs.iter().any(|graph| graph.name == tuner.name)
+        {
+            return Err(invalid("invalid startup tuning graph catalog"));
+        }
+        for output in tuner
+            .outputs
+            .iter()
+            .chain(std::iter::once(&tuner.status_buffer))
+        {
+            if !outputs.insert(output.as_str())
+                || !execution.buffers.iter().any(|buffer| buffer.name == *output)
+            {
+                return Err(invalid(
+                    "startup tuning storage requires one registered producer",
+                ));
+            }
+        }
+    }
+    let mut referenced = HashSet::new();
+    for graph in &execution.graphs {
+        for binding in &graph.tuned_bindings {
+            if !execution.tuning_graphs.iter().any(|tuner| {
+                tuner.name == binding.tuning_graph && tuner.outputs.contains(&binding.buffer)
+            }) {
+                return Err(invalid("tuned binding has no declared startup producer"));
+            }
+            referenced.insert(binding.tuning_graph.clone());
+        }
+    }
+    execution
+        .tuning_graphs
+        .retain(|graph| referenced.contains(&graph.name));
+    Ok(())
+}
+
+type AuxGraphCatalogEntry = (String, String, u64, u64, Vec<(String, String)>);
+
+fn validate_auxiliary_rank(
+    rank: usize,
+    group_id: u32,
+    core: &mut Core,
+    aux_group_catalogs: &mut std::collections::BTreeMap<u32, Vec<AuxGraphCatalogEntry>>,
+    aux_graph_names: &mut Vec<(usize, Vec<String>)>,
+) -> Result<()> {
+    let execution = core
+        .execution
+        .as_mut()
+        .ok_or_else(|| invalid(format!("auxiliary rank {rank} lacks execution catalog")))?;
+    let mut names = HashSet::new();
+    for graph in &execution.graphs {
+        if graph.name.is_empty()
+            || !names.insert(graph.name.as_str())
+            || !core.graphs.iter().any(|g| g.name == graph.name)
+        {
+            return Err(invalid(format!(
+                "auxiliary rank {rank} declares invalid or duplicate graph {:?}",
+                graph.name
+            )));
+        }
+        if graph.aux_graph_id.is_some() || graph.aux_graph_name.is_some() {
+            return Err(invalid(format!(
+                "auxiliary rank {rank} execution graphs cannot declare aux_graph_id or aux_graph_name"
+            )));
+        }
+    }
+    let all_names: HashSet<String> = execution.graphs.iter().map(|g| g.name.clone()).collect();
+    validate_startup_tuning_graphs(execution, &core.graphs, &all_names)?;
+    let catalog: Vec<AuxGraphCatalogEntry> = execution
+        .graphs
+        .iter()
+        .map(|g| {
+            (
+                g.name.clone(),
+                g.kind.clone(),
+                g.batch_capacity,
+                g.token_capacity,
+                g.tuned_bindings
+                    .iter()
+                    .map(|b| (b.buffer.clone(), b.tuning_graph.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+    if let Some(expected) = aux_group_catalogs.get(&group_id) {
+        if expected != &catalog {
+            return Err(invalid(format!(
+                "auxiliary rank {rank} graph catalog differs from peers in group {group_id}"
+            )));
+        }
+    } else {
+        aux_group_catalogs.insert(group_id, catalog);
+    }
+    aux_graph_names.push((rank, execution.graphs.iter().map(|g| g.name.clone()).collect()));
+    let selected: HashSet<_> = execution
+        .graphs
+        .iter()
+        .map(|g| g.name.as_str())
+        .chain(execution.tuning_graphs.iter().map(|g| g.name.as_str()))
+        .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
+        .collect();
+    core.graphs.retain(|g| selected.contains(g.name.as_str()));
+    prune_kernels(core, None)?;
+    Ok(())
 }
 
 pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
@@ -3369,6 +3578,201 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn heterogeneous_rank_catalog_selection_validates_primary_and_auxiliary_groups() {
+        let make_primary_core = |aux_id: Option<u32>, aux_name: Option<&str>| -> Core {
+            let mut c = core();
+            if let Some(exec) = c.execution.as_mut() {
+                for g in &mut exec.graphs {
+                    if g.kind == "decode" || g.kind == "speculative" {
+                        g.aux_graph_id = aux_id;
+                        g.aux_graph_name = aux_name.map(str::to_string);
+                    }
+                }
+            }
+            c
+        };
+        let make_aux_core = |graph_names: &[&str], bad_aux_id: Option<u32>| -> Core {
+            let graphs: Vec<crate::runtime_core::format::Graph> = graph_names
+                .iter()
+                .map(|name| crate::runtime_core::format::Graph {
+                    name: (*name).into(),
+                    flags: 0,
+                    resource: format!("{name}.bin"),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                })
+                .collect();
+            let exec_graphs: Vec<crate::runtime_core::protobuf::wire::ExecutionGraph> = graph_names
+                .iter()
+                .map(|name| crate::runtime_core::protobuf::wire::ExecutionGraph {
+                    name: (*name).into(),
+                    kind: "decode".into(),
+                    batch_capacity: 1,
+                    token_capacity: 1,
+                    aux_graph_id: bad_aux_id,
+                    ..Default::default()
+                })
+                .collect();
+            Core {
+                resources: Default::default(),
+                architecture: [12, 1],
+                allocations: vec![],
+                modules: vec![],
+                functions: vec![],
+                graphs,
+                reservations: vec![],
+                execution: Some(crate::runtime_core::protobuf::wire::Execution {
+                    max_active: 1,
+                    graphs: exec_graphs,
+                    ..Default::default()
+                }),
+                context: crate::runtime_core::format::Context {
+                    flags: 0,
+                    cache: 0,
+                    limits: vec![],
+                },
+                events: vec![],
+                external_extents: vec![],
+                strided_initializers: vec![],
+            }
+        };
+        let roles_2p_2a = [
+            (0, crate::runtime_core::RankRole::Primary),
+            (0, crate::runtime_core::RankRole::Primary),
+            (1, crate::runtime_core::RankRole::Auxiliary),
+            (1, crate::runtime_core::RankRole::Auxiliary),
+        ];
+
+        // 1. Valid heterogeneous 2 primary + 2 auxiliary ranks succeeds and retains aux graph order.
+        let mut cores = vec![
+            make_primary_core(Some(1), Some("aux_decode")),
+            make_primary_core(Some(1), Some("aux_decode")),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+        ];
+        let mut cfg = config();
+        let active = LoadOptions::default()
+            .select_with_roles(&mut cores, Some(&roles_2p_2a), &mut cfg)
+            .unwrap();
+        assert_eq!(active, 4);
+        assert_eq!(
+            cores[2].execution.as_ref().unwrap().graphs.len(),
+            2,
+            "auxiliary graphs must preserve positional aux_graph_id indices"
+        );
+
+        // 2. Mismatched aux_graph_id across primary ranks is rejected.
+        let mut mismatch_primary = vec![
+            make_primary_core(Some(1), Some("aux_decode")),
+            make_primary_core(Some(0), Some("aux_prefill")),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+        ];
+        let err = LoadOptions::default()
+            .select_with_roles(
+                &mut mismatch_primary,
+                Some(&roles_2p_2a),
+                &mut config(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differ between ranks"), "{err}");
+
+        // 3. Differing catalogs among auxiliary peers in the same group is rejected.
+        let mut mismatch_aux = vec![
+            make_primary_core(Some(0), Some("aux_prefill")),
+            make_primary_core(Some(0), Some("aux_prefill")),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+            make_aux_core(&["aux_prefill", "aux_other"], None),
+        ];
+        let err = LoadOptions::default()
+            .select_with_roles(
+                &mut mismatch_aux,
+                Some(&roles_2p_2a),
+                &mut config(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differs from peers in group 1"), "{err}");
+
+        // 4. Auxiliary rank declaring aux_graph_id is rejected.
+        let mut bad_aux_decl = vec![
+            make_primary_core(Some(0), Some("aux_prefill")),
+            make_primary_core(Some(0), Some("aux_prefill")),
+            make_aux_core(&["aux_prefill"], Some(0)),
+            make_aux_core(&["aux_prefill"], None),
+        ];
+        assert!(
+            LoadOptions::default()
+                .select_with_roles(
+                    &mut bad_aux_decl,
+                    Some(&roles_2p_2a),
+                    &mut config(),
+                )
+                .is_err()
+        );
+
+        // 5. Out-of-range aux_graph_id and mismatched aux_graph_name are rejected.
+        let mut oob = vec![
+            make_primary_core(Some(2), None),
+            make_primary_core(Some(2), None),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+        ];
+        assert!(
+            LoadOptions::default()
+                .select_with_roles(
+                    &mut oob,
+                    Some(&roles_2p_2a),
+                    &mut config(),
+                )
+                .is_err()
+        );
+        let mut bad_name = vec![
+            make_primary_core(Some(0), Some("aux_decode")),
+            make_primary_core(Some(0), Some("aux_decode")),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+            make_aux_core(&["aux_prefill", "aux_decode"], None),
+        ];
+        assert!(
+            LoadOptions::default()
+                .select_with_roles(
+                    &mut bad_name,
+                    Some(&roles_2p_2a),
+                    &mut config(),
+                )
+                .is_err()
+        );
+
+        // 6. Single-group / homogeneous deployment rejects aux_graph_id on primary ranks.
+        let mut homo_bad = vec![make_primary_core(Some(0), Some("aux_decode"))];
+        assert!(
+            LoadOptions::default()
+                .select(&mut homo_bad, &mut config())
+                .is_err()
+        );
+
+        // 7. Remote cluster auxiliary-only host succeeds cleanly.
+        let mut remote_aux = vec![make_aux_core(&["aux_prefill", "aux_decode"], None)];
+        let opts = LoadOptions {
+            cluster_rank: Some(2),
+            ..LoadOptions::default()
+        };
+        let active_aux = opts
+            .select_with_roles(
+                &mut remote_aux,
+                Some(&[(1, crate::runtime_core::RankRole::Auxiliary)]),
+                &mut serde_json::json!({ "max_active": 4 }),
+            )
+            .unwrap();
+        assert_eq!(active_aux, 4);
+    }
+
 }
 
 
@@ -3389,4 +3793,5 @@ mod codec_configuration_tests {
             );
         }
     }
+
 }

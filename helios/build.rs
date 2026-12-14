@@ -40,6 +40,14 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(
+                ".flare.runtime.ExecutionGraph.aux_graph_id",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.ExecutionGraph.aux_graph_name",
+                "#[serde(default)]",
+            )
+            .field_attribute(
                 ".flare.runtime.Execution.persistent_workers",
                 "#[serde(default)]",
             )
@@ -86,7 +94,9 @@ fn main() {
             .protoc_arg("--experimental_allow_proto3_optional")
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
+            .field_attribute(".flare.core.DeploymentBody.groups", "#[serde(default)]")
             .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
+            .field_attribute(".flare.core.RankBody.group_id", "#[serde(default)]")
             .field_attribute(".flare.core.PayloadLocation.external_repository_id", "#[serde(default)]")
             .field_attribute(".flare.core.LocationSet.external_repositories", "#[serde(default)]")
             .field_attribute(".flare.core.StridedField.inner_count", "#[serde(default)]")

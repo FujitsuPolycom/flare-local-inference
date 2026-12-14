@@ -576,6 +576,16 @@ pub(super) fn validate_async_transfers(core: &Core, execution: &wire::Execution)
 }
 
 pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
+    if let Some(execution) = value.execution.as_ref()
+        && execution
+            .graphs
+            .iter()
+            .any(|g| g.aux_graph_id.is_some() || g.aux_graph_name.is_some())
+    {
+        return Err(invalid(
+            "legacy logical-resource cores do not support aux_graph_id or aux_graph_name",
+        ));
+    }
     normalize_execution(&mut value.execution)?;
     let context = required(value.context, "CUDA context")?;
     let core = Core {
@@ -1458,9 +1468,19 @@ mod tests {
 /// only translates validated payload-relative records into the resource keys and data spans the
 /// shared loader consumes. Every resource key it creates names an open container and a byte range
 /// the caller resolved, so reads never depend on a persisted logical-file layout.
+#[cfg(test)]
 pub(super) fn payload_rank(
     rank: &payload::RankBody,
     architecture: [i32; 2],
+    placements: &Placements,
+) -> Result<Core> {
+    payload_rank_with_group(rank, architecture, 0, placements)
+}
+
+pub(super) fn payload_rank_with_group(
+    rank: &payload::RankBody,
+    architecture: [i32; 2],
+    group_min_compute_sms: u32,
     placements: &Placements,
 ) -> Result<Core> {
     let mut resources: HashMap<String, wire::Span> = HashMap::new();
@@ -1620,7 +1640,7 @@ pub(super) fn payload_rank(
                 node_count: size(graph.node_count)?,
                 edge_count: size(graph.edge_count)?,
                 functions: convert(graph.functions.clone(), size)?,
-                min_compute_sms: graph.min_compute_sms,
+                min_compute_sms: graph.min_compute_sms.max(group_min_compute_sms),
                 max_cluster_size: graph.max_cluster_size,
             })
         })
@@ -1831,6 +1851,7 @@ mod payload_tests {
             compressed_prepared_weights: None,
             external_extents: vec![],
             strided_initializers: vec![],
+            group_id: 0,
         }
     }
 
@@ -2596,5 +2617,30 @@ mod payload_tests {
             contract.inputs[2].source,
             crate::model::contract::ValueSource::ImageFeatureSlot
         );
+    }
+
+    #[test]
+    fn legacy_bundle_decode_rejects_aux_graph_fields_and_payload_group_propagates_min_sms() {
+        let mut legacy = wire::BundleIndex {
+            architecture: vec![12, 0],
+            context: Some(wire::Context::default()),
+            execution: Some(wire::Execution {
+                graphs: vec![wire::ExecutionGraph {
+                    name: "decode".into(),
+                    kind: "decode".into(),
+                    aux_graph_id: Some(0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = decode(legacy.clone()).unwrap_err().to_string();
+        assert!(err.contains("aux_graph_id"), "{err}");
+
+        legacy.execution.as_mut().unwrap().graphs[0].aux_graph_id = None;
+        legacy.execution.as_mut().unwrap().graphs[0].aux_graph_name = Some("aux_0".into());
+        let err = decode(legacy).unwrap_err().to_string();
+        assert!(err.contains("aux_graph_name"), "{err}");
     }
 }

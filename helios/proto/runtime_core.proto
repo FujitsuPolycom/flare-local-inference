@@ -1002,6 +1002,11 @@ message ExecutionGraph {
   repeated TunedBinding tuned_bindings = 15;
   // Registered device buffers copied back to the host after this graph completes.
   repeated OutputReadback output_bindings = 16;
+  // Auxiliary-group graph index launched in lockstep on heterogeneous deployments.
+  // Absent denotes a primary-only graph that sends no packets to auxiliary ranks.
+  optional uint32 aux_graph_id = 17;
+  // Optional auxiliary graph name verified against auxiliary ranks' execution catalogs.
+  optional string aux_graph_name = 18;
 }
 message OutputReadback {
   string buffer_name = 1;

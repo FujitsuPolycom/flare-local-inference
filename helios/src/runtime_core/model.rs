@@ -531,6 +531,10 @@ impl NativeModel {
                 }
                 let selected_roce = descriptor.rank_roce.swap_remove(position);
                 descriptor.rank_roce = vec![selected_roce];
+                if position < descriptor.rank_roles.len() {
+                    let selected_role = descriptor.rank_roles.swap_remove(position);
+                    descriptor.rank_roles = vec![selected_role];
+                }
                 if let Some(bundles) = legacy_bundles.as_mut()
                     && position < bundles.len()
                 {
@@ -638,7 +642,8 @@ impl NativeModel {
             }
         }
         server_config["assets"] = assets.into();
-        let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let rank_roles = (!descriptor.rank_roles.is_empty()).then_some(descriptor.rank_roles.as_slice());
+        let prepared_active = options.select_with_roles(&mut cores, rank_roles, &mut server_config)?;
         let mut catalog = LoadCatalog {
             cores,
             files,

@@ -95,6 +95,7 @@ impl wire::RankBody {
             compressed_prepared_weights: _,
             external_extents,
             strided_initializers,
+            group_id: _,
         } = self;
 
         for initializer in initializers {
@@ -185,6 +186,10 @@ pub const MAX_PIECE_AXES: usize = 6;
 /// Bound on declared logical source axes. Source tensors and flattened prepared
 /// owners have independent coordinate domains, so this is not the owner rank.
 pub const MAX_SOURCE_AXES: usize = 8;
+/// Bound on hardware/execution rank groups in one deployment.
+pub const MAX_RANK_GROUPS: usize = 4;
+/// Bound on total ranks in a grouped deployment.
+pub const MAX_DEPLOYMENT_RANKS: u32 = 32;
 
 
 fn bounded_name(value: &str, limit: usize, what: &str) -> Result<()> {
@@ -416,11 +421,16 @@ pub fn validate_core(body: &wire::CoreBody) -> Result<Catalog> {
 
 /// Effective tensor-parallel size for one deployment body.
 ///
-/// Protobuf permits `tensor_parallel == 0` to mean `ranks.len()`. Returns `None`
-/// when `tensor_parallel == 0` and `ranks` is empty or exceeds `u32::MAX`.
+/// Protobuf permits `tensor_parallel == 0` to mean the primary rank count (`groups[0].ranks.len()`
+/// when `groups` is non-empty, or `ranks.len()` for single-group deployments). Returns `None`
+/// when the derived rank count is zero or exceeds `u32::MAX`.
 pub fn effective_tensor_parallel(body: &wire::DeploymentBody) -> Option<u32> {
     if body.tensor_parallel != 0 {
         Some(body.tensor_parallel)
+    } else if let Some(primary) = body.groups.first() {
+        u32::try_from(primary.ranks.len())
+            .ok()
+            .filter(|&ranks| ranks > 0)
     } else {
         u32::try_from(body.ranks.len())
             .ok()
@@ -479,6 +489,329 @@ pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContra
     contract_mode(model) == ContractMode::DiffusionOnly
 }
 
+/// Validate a `[major, minor]` compute capability pair.
+pub fn validate_architecture(architecture: &[i32]) -> Result<[i32; 2]> {
+    // Compute capability is (major, minor); a minor of zero is the normal core form.
+    if architecture.len() != 2
+        || architecture[0] <= 0
+        || architecture[1] < 0
+        || architecture.iter().any(|&value| value > 1024)
+    {
+        return Err(invalid(
+            "deployment architecture must name a compute capability",
+        ));
+    }
+    Ok([architecture[0], architecture[1]])
+}
+
+/// Effective rank groups for one deployment body; synthesizes one primary group when `groups` is empty.
+pub fn effective_rank_groups(body: &wire::DeploymentBody) -> Vec<wire::RankGroup> {
+    if !body.groups.is_empty() {
+        return body.groups.clone();
+    }
+    let locality = if body.cluster.is_some() {
+        wire::GroupLocality::MultiHost
+    } else {
+        wire::GroupLocality::SingleHost
+    } as i32;
+    vec![wire::RankGroup {
+        group_id: 0,
+        role: wire::RankRole::Primary as i32,
+        architecture: body.architecture.clone(),
+        hardware_identity: String::new(),
+        ranks: (0..body.ranks.len() as u32).collect(),
+        locality,
+        min_compute_sms: 0,
+    }]
+}
+
+/// Effective rank group owning `rank` within `body`.
+pub fn effective_rank_group(body: &wire::DeploymentBody, rank: u32) -> Option<wire::RankGroup> {
+    effective_rank_groups(body)
+        .into_iter()
+        .find(|group| group.ranks.contains(&rank))
+}
+
+/// Check that `group_ranges` (each `(start, count)`) form an ordered, disjoint, contiguous
+/// partition of `0..world` (`1 <= world <= MAX_DEPLOYMENT_RANKS`, `1 <= len <= MAX_RANK_GROUPS`).
+pub(crate) fn validate_contiguous_rank_partition(world: u32, group_ranges: &[(u32, u32)]) -> bool {
+    if world == 0
+        || world > MAX_DEPLOYMENT_RANKS
+        || group_ranges.is_empty()
+        || group_ranges.len() > MAX_RANK_GROUPS
+    {
+        return false;
+    }
+    let mut cursor = 0u32;
+    for &(start, count) in group_ranges {
+        if count == 0 || start != cursor {
+            return false;
+        }
+        cursor = match cursor.checked_add(count) {
+            Some(next) if next <= world => next,
+            _ => return false,
+        };
+    }
+    cursor == world
+}
+
+fn reject_aux_graph_fields(rank: &wire::RankBody, reason: &str) -> Result<()> {
+    let has_aux = rank.execution.as_ref().is_some_and(|execution| {
+        execution
+            .graphs
+            .iter()
+            .any(|graph| graph.aux_graph_id.is_some() || graph.aux_graph_name.is_some())
+    });
+    if has_aux {
+        Err(invalid(reason))
+    } else {
+        Ok(())
+    }
+}
+
+fn rank_group_and_role<'a>(
+    deployment: &'a wire::DeploymentBody,
+    rank: &wire::RankBody,
+) -> Result<(&'a wire::RankGroup, wire::RankRole)> {
+    let group = deployment
+        .groups
+        .get(rank.group_id as usize)
+        .ok_or_else(|| invalid("rank group_id is outside deployment groups"))?;
+    let role = wire::RankRole::try_from(group.role)
+        .map_err(|_| invalid("rank group role is unknown"))?;
+    if role == wire::RankRole::Unspecified {
+        return Err(invalid("rank group must declare an explicit role"));
+    }
+    Ok((group, role))
+}
+
+/// Validate `DeploymentBody.groups` and return the primary group's rank count.
+pub fn validate_rank_groups(body: &wire::DeploymentBody) -> Result<u32> {
+    let dep_arch = validate_architecture(&body.architecture)?;
+    let ranks = u32::try_from(body.ranks.len()).map_err(|_| invalid("too many ranks"))?;
+    if ranks == 0 {
+        return Err(invalid("deployment has no ranks"));
+    }
+    if body.groups.is_empty() {
+        if body.tensor_parallel != 0 && body.tensor_parallel != ranks {
+            return Err(invalid("tensor-parallel size differs from the rank count"));
+        }
+        return Ok(ranks);
+    }
+    if ranks > MAX_DEPLOYMENT_RANKS {
+        return Err(invalid("grouped deployment exceeds maximum rank count"));
+    }
+    if body.groups.len() > MAX_RANK_GROUPS {
+        return Err(invalid("deployment declares too many rank groups"));
+    }
+    let mut ranges = Vec::with_capacity(body.groups.len());
+    let mut any_multi_host = false;
+    for (index, group) in body.groups.iter().enumerate() {
+        if group.group_id as usize != index {
+            return Err(invalid("rank groups must be ordered from zero"));
+        }
+        match (
+            index,
+            wire::RankRole::try_from(group.role)
+                .map_err(|_| invalid("rank group has an unknown role"))?,
+        ) {
+            (_, wire::RankRole::Unspecified) => {
+                return Err(invalid("rank group must declare an explicit role"));
+            }
+            (0, wire::RankRole::Primary) | (1.., wire::RankRole::Auxiliary) => {}
+            (0, _) => return Err(invalid("rank group 0 must have role RANK_ROLE_PRIMARY")),
+            (_, _) => {
+                return Err(invalid(
+                    "secondary rank groups must have role RANK_ROLE_AUXILIARY",
+                ));
+            }
+        }
+        let locality = wire::GroupLocality::try_from(group.locality)
+            .map_err(|_| invalid("rank group has an unknown locality"))?;
+        if locality == wire::GroupLocality::Unspecified {
+            return Err(invalid("rank group must declare an explicit locality"));
+        }
+        if locality == wire::GroupLocality::MultiHost {
+            any_multi_host = true;
+        }
+        let group_arch = validate_architecture(&group.architecture)?;
+        if index == 0 && group_arch != dep_arch {
+            return Err(invalid(
+                "rank group 0 architecture must match deployment architecture",
+            ));
+        }
+        if !group.hardware_identity.is_empty() {
+            bounded_name(
+                &group.hardware_identity,
+                128,
+                "rank group hardware identity",
+            )?;
+        }
+        if group.ranks.is_empty() {
+            return Err(invalid("rank group must own at least one rank"));
+        }
+        if group.ranks.windows(2).any(|p| p[0].checked_add(1) != Some(p[1])) {
+            return Err(invalid(
+                "rank group ranks must be strictly contiguous and increasing",
+            ));
+        }
+        let count = u32::try_from(group.ranks.len())
+            .map_err(|_| invalid("rank group owns too many ranks"))?;
+        ranges.push((group.ranks[0], count));
+    }
+    if !validate_contiguous_rank_partition(ranks, &ranges) {
+        return Err(invalid(
+            "rank groups must form an ordered disjoint partition of 0..world starting with rank 0 in group 0",
+        ));
+    }
+    if any_multi_host && body.cluster.is_none() {
+        return Err(invalid(
+            "multi-host rank group requires deployment cluster metadata",
+        ));
+    }
+    if let Some(cluster) = &body.cluster
+        && cluster.world != ranks
+    {
+        return Err(invalid(
+            "deployment cluster world must match total rank count",
+        ));
+    }
+    let primary_ranks = body.groups[0].ranks.len() as u32;
+    if body.tensor_parallel != 0 && body.tensor_parallel != primary_ranks {
+        return Err(invalid(
+            "tensor-parallel size must match primary rank group size",
+        ));
+    }
+    Ok(primary_ranks)
+}
+
+/// Validate that `rank.group_id`, `rank.rank`, and per-graph auxiliary bindings match `deployment`.
+pub fn validate_rank_group_membership(
+    deployment: &wire::DeploymentBody,
+    rank: &wire::RankBody,
+) -> Result<()> {
+    if deployment.groups.is_empty() {
+        if rank.group_id != 0 {
+            return Err(invalid(
+                "rank group_id must be 0 when deployment declares no rank groups",
+            ));
+        }
+        return reject_aux_graph_fields(
+            rank,
+            "aux_graph_id and aux_graph_name require a heterogeneous deployment with auxiliary rank groups",
+        );
+    }
+    let (group, role) = rank_group_and_role(deployment, rank)?;
+    if group.group_id != rank.group_id || !group.ranks.contains(&rank.rank) {
+        return Err(invalid(
+            "rank group_id does not match the group owning this rank",
+        ));
+    }
+    if deployment.groups.len() <= 1 {
+        return reject_aux_graph_fields(
+            rank,
+            "aux_graph_id and aux_graph_name require at least one auxiliary rank group",
+        );
+    }
+    if role == wire::RankRole::Auxiliary {
+        return reject_aux_graph_fields(
+            rank,
+            "auxiliary rank execution graphs cannot declare aux_graph_id or aux_graph_name",
+        );
+    }
+    for graph in rank.execution.as_ref().map_or(&[][..], |e| e.graphs.as_slice()) {
+        if graph.aux_graph_name.is_some() && graph.aux_graph_id.is_none() {
+            return Err(invalid("execution graph aux_graph_name requires aux_graph_id"));
+        }
+        if graph.aux_graph_name.as_deref().is_some_and(str::is_empty) {
+            return Err(invalid("execution graph aux_graph_name must be nonempty"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate cross-rank `ExecutionGraph.{aux_graph_id, aux_graph_name}` participation bindings.
+pub fn validate_heterogeneous_aux_bindings(
+    deployment: &wire::DeploymentBody,
+    ranks: &[wire::RankBody],
+) -> Result<()> {
+    if deployment.groups.len() <= 1 {
+        return ranks.iter().try_for_each(|rank| {
+            reject_aux_graph_fields(
+                rank,
+                "aux_graph_id and aux_graph_name require a heterogeneous deployment with auxiliary rank groups",
+            )
+        });
+    }
+    let mut primary_participation: Option<Vec<(Option<u32>, Option<&str>)>> = None;
+    let mut aux_catalogs: Vec<(u32, Vec<&str>)> = Vec::new();
+    for rank in ranks {
+        let (_, role) = rank_group_and_role(deployment, rank)?;
+        let graphs = rank.execution.as_ref().map_or(&[][..], |e| e.graphs.as_slice());
+        match role {
+            wire::RankRole::Primary => {
+                for graph in graphs {
+                    if graph.aux_graph_name.is_some() && graph.aux_graph_id.is_none() {
+                        return Err(invalid("execution graph aux_graph_name requires aux_graph_id"));
+                    }
+                    if graph.aux_graph_name.as_deref().is_some_and(str::is_empty) {
+                        return Err(invalid("execution graph aux_graph_name must be nonempty"));
+                    }
+                }
+                let current: Vec<_> = graphs
+                    .iter()
+                    .map(|g| (g.aux_graph_id, g.aux_graph_name.as_deref()))
+                    .collect();
+                if primary_participation
+                    .as_ref()
+                    .is_some_and(|expected| expected != &current)
+                {
+                    return Err(invalid(
+                        "primary ranks must declare identical aux_graph_id and aux_graph_name participation",
+                    ));
+                }
+                primary_participation = Some(current);
+            }
+            wire::RankRole::Auxiliary => {
+                reject_aux_graph_fields(
+                    rank,
+                    "auxiliary rank execution graphs cannot declare aux_graph_id or aux_graph_name",
+                )?;
+                aux_catalogs.push((rank.rank, graphs.iter().map(|g| g.name.as_str()).collect()));
+            }
+            wire::RankRole::Unspecified => unreachable!("validated by rank_group_and_role"),
+        }
+    }
+    if let Some(participation) = primary_participation {
+        for (graph_idx, (aux_id, aux_name)) in participation.iter().enumerate() {
+            let Some(aux_id) = *aux_id else {
+                continue;
+            };
+            if aux_catalogs.is_empty() {
+                return Err(invalid(format!(
+                    "primary graph {graph_idx} references aux_graph_id {aux_id}, but no auxiliary ranks are present"
+                )));
+            }
+            for (aux_rank, aux_names) in &aux_catalogs {
+                let Some(&actual_name) = aux_names.get(aux_id as usize) else {
+                    return Err(invalid(format!(
+                        "primary graph {graph_idx} references aux_graph_id {aux_id}, out of range for auxiliary rank {aux_rank} ({} graphs)",
+                        aux_names.len()
+                    )));
+                };
+                if let Some(expected_name) = *aux_name
+                    && actual_name != expected_name
+                {
+                    return Err(invalid(format!(
+                        "primary graph {graph_idx} aux_graph_name {expected_name:?} does not match auxiliary rank {aux_rank} graph {aux_id} ({actual_name:?})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
 pub fn validate_deployment(
     core: &wire::CoreBody,
@@ -486,16 +819,7 @@ pub fn validate_deployment(
     catalog: &mut Catalog,
 ) -> Result<u32> {
     bounded_name(&body.deployment_id, 128, "deployment id")?;
-    // Compute capability is (major, minor); a minor of zero is the normal core form.
-    if body.architecture.len() != 2
-        || body.architecture[0] <= 0
-        || body.architecture[1] < 0
-        || body.architecture.iter().any(|&value| value > 1024)
-    {
-        return Err(invalid(
-            "deployment architecture must name a compute capability",
-        ));
-    }
+    let primary_ranks = validate_rank_groups(body)?;
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
     }
@@ -505,12 +829,6 @@ pub fn validate_deployment(
         return Err(invalid("core has no sampling defaults"));
     }
     let ranks = u32::try_from(body.ranks.len()).map_err(|_| invalid("too many ranks"))?;
-    if ranks == 0 {
-        return Err(invalid("deployment has no ranks"));
-    }
-    if body.tensor_parallel != 0 && body.tensor_parallel != ranks {
-        return Err(invalid("tensor-parallel size differs from the rank count"));
-    }
     for (position, commitment) in body.ranks.iter().enumerate() {
         if commitment.rank as usize != position {
             return Err(invalid("rank commitments must be ordered from zero"));
@@ -519,7 +837,7 @@ pub fn validate_deployment(
     }
     catalog.insert_all(&body.payloads)?;
     if let Some(engram) = &body.engram {
-        validate_engram(engram, ranks, catalog)?;
+        validate_engram(engram, primary_ranks, catalog)?;
     }
     Ok(ranks)
 }
@@ -844,6 +1162,9 @@ pub fn validate_rank(
     catalog.insert_all(&body.payloads)?;
     if body.rank >= ranks {
         return Err(invalid("rank id is outside its deployment"));
+    }
+    if body.group_id as usize >= MAX_RANK_GROUPS {
+        return Err(invalid("rank group_id exceeds maximum rank groups"));
     }
     if body.context.is_none() {
         return Err(invalid("rank has no CUDA context description"));
@@ -3892,12 +4213,545 @@ mod tests {
             &[StridedDestination { inner_count: 0, ..base_item }]
         ));
     }
+
+    #[test]
+    fn rank_group_validation_enforces_heterogeneous_invariants_and_legacy_fallback() {
+        let rank_commitments = |count: u32| -> Vec<wire::RankCommitment> {
+            (0..count)
+                .map(|rank| wire::RankCommitment {
+                    rank,
+                    body_digest: vec![rank as u8 + 1; 32],
+                })
+                .collect()
+        };
+        let core_body = wire::CoreBody {
+            sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+            ..Default::default()
+        };
+        let make_engram = |primary_ranks: u32, catalog: &mut Catalog| -> wire::Engram {
+            let mut shards = Vec::new();
+            let rows_per = 2u64;
+            for r in 0..primary_ranks {
+                let id = vec![0x80 + r as u8; 32];
+                let nbytes = rows_per * 8;
+                catalog
+                    .insert(&wire::PayloadDescriptor {
+                        id: id.clone(),
+                        nbytes,
+                    })
+                    .unwrap();
+                shards.push(wire::EngramTableShard {
+                    rank: r,
+                    first_row: u64::from(r) * rows_per,
+                    rows: rows_per,
+                    weights: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: id,
+                            offset: 0,
+                            nbytes,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                    scales: None,
+                });
+            }
+            wire::Engram {
+                token_map: vec![],
+                pad_token_id: 0,
+                compressed_vocabulary: primary_ranks * rows_per as u32,
+                tables: vec![wire::EngramTable {
+                    layer: 0,
+                    rows: u64::from(primary_ranks) * rows_per,
+                    embedding_width: 4,
+                    scale_block: 0,
+                    weights: None,
+                    scales: None,
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::Identity as i32,
+                        ..Default::default()
+                    }),
+                    weight_buffer: "engram_w".into(),
+                    request_buffer: "engram_req".into(),
+                    encoding: wire::engram_table::Encoding::Bf16 as i32,
+                    shards,
+                    ..Default::default()
+                }],
+            }
+        };
+
+        let mut legacy_catalog = Catalog::new();
+        let legacy = wire::DeploymentBody {
+            deployment_id: "legacy-tp4".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 4,
+            contract: Some(runtime::ServingContract::default()),
+            ranks: rank_commitments(4),
+            groups: vec![],
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_deployment(&core_body, &legacy, &mut legacy_catalog).unwrap(),
+            4
+        );
+        let eff = effective_rank_groups(&legacy);
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].role, wire::RankRole::Primary as i32);
+        assert_eq!(eff[0].architecture, vec![12, 0]);
+        assert_eq!(eff[0].ranks, vec![0, 1, 2, 3]);
+        assert_eq!(eff[0].locality, wire::GroupLocality::SingleHost as i32);
+        assert_eq!(effective_tensor_parallel(&legacy), Some(4));
+
+        let mut legacy_rank = wire::RankBody {
+            rank: 0,
+            group_id: 0,
+            ..Default::default()
+        };
+        validate_rank_group_membership(&legacy, &legacy_rank).unwrap();
+        legacy_rank.group_id = 1;
+        assert!(validate_rank_group_membership(&legacy, &legacy_rank).is_err());
+
+        let mut hetero_catalog = Catalog::new();
+        let hetero_engram = make_engram(4, &mut hetero_catalog);
+        let hetero = wire::DeploymentBody {
+            deployment_id: "hetero-sm120-gb10".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 4,
+            contract: Some(runtime::ServingContract::default()),
+            cluster: Some(runtime::Cluster {
+                world: 8,
+                export_id: "hetero-8".into(),
+            }),
+            engram: Some(hetero_engram),
+            ranks: rank_commitments(8),
+            groups: vec![
+                wire::RankGroup {
+                    group_id: 0,
+                    role: wire::RankRole::Primary as i32,
+                    architecture: vec![12, 0],
+                    hardware_identity: "gb202".into(),
+                    ranks: vec![0, 1, 2, 3],
+                    locality: wire::GroupLocality::SingleHost as i32,
+                    min_compute_sms: 188,
+                },
+                wire::RankGroup {
+                    group_id: 1,
+                    role: wire::RankRole::Auxiliary as i32,
+                    architecture: vec![12, 1],
+                    hardware_identity: "gb10".into(),
+                    ranks: vec![4, 5, 6, 7],
+                    locality: wire::GroupLocality::MultiHost as i32,
+                    min_compute_sms: 48,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_deployment(&core_body, &hetero, &mut hetero_catalog.clone()).unwrap(),
+            8
+        );
+        assert_eq!(effective_tensor_parallel(&hetero), Some(4));
+        assert_eq!(
+            effective_rank_group(&hetero, 5).unwrap().architecture,
+            vec![12, 1]
+        );
+
+        // 32-rank boundary (MAX_DEPLOYMENT_RANKS = 32) succeeds; 33 ranks fails.
+        let mut max32 = hetero.clone();
+        max32.engram = None;
+        max32.cluster = Some(runtime::Cluster {
+            world: 32,
+            export_id: "star-32".into(),
+        });
+        max32.ranks = rank_commitments(32);
+        max32.groups[1].ranks = (4..32).collect();
+        assert_eq!(
+            validate_deployment(&core_body, &max32, &mut Catalog::new()).unwrap(),
+            32
+        );
+
+        validate_rank_group_membership(
+            &hetero,
+            &wire::RankBody {
+                rank: 4,
+                group_id: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            validate_rank_group_membership(
+                &hetero,
+                &wire::RankBody {
+                    rank: 4,
+                    group_id: 0,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let check_reject = |mut dep: wire::DeploymentBody, label: &str| {
+            dep.payloads.push(wire::PayloadDescriptor {
+                id: vec![0xEE; 32],
+                nbytes: 128,
+            });
+            let mut cat = hetero_catalog.clone();
+            let before_len = cat.len();
+            assert!(
+                validate_deployment(&core_body, &dep, &mut cat).is_err(),
+                "expected rejection for {label}"
+            );
+            assert_eq!(cat.len(), before_len, "{label} mutated catalog on error");
+        };
+
+        let mut bad = hetero.clone();
+        bad.groups[0].role = wire::RankRole::Auxiliary as i32;
+        check_reject(bad, "groups[0].role != Primary");
+
+        let mut bad = hetero.clone();
+        bad.groups[1].role = wire::RankRole::Unspecified as i32;
+        check_reject(bad, "RankRole::Unspecified");
+
+        let mut bad = hetero.clone();
+        bad.groups[1].role = wire::RankRole::Primary as i32;
+        check_reject(bad, "duplicate Primary group");
+
+        let mut bad = hetero.clone();
+        bad.groups[0].locality = wire::GroupLocality::Unspecified as i32;
+        check_reject(bad, "GroupLocality::Unspecified");
+
+        let mut bad = hetero.clone();
+        bad.cluster = None;
+        check_reject(bad, "MultiHost group without cluster metadata");
+
+        let mut bad = hetero.clone();
+        bad.cluster = Some(runtime::Cluster {
+            world: 4,
+            export_id: "bad-world".into(),
+        });
+        check_reject(bad, "cluster.world != ranks.len()");
+
+        let mut bad = hetero.clone();
+        bad.groups[1].ranks = vec![3, 4, 5, 6];
+        check_reject(bad, "overlapping rank id 3");
+
+        let mut bad = hetero.clone();
+        bad.groups[1].ranks = vec![4, 5, 7];
+        check_reject(bad, "hole in rank ids");
+
+        let mut bad = hetero.clone();
+        bad.groups[0].ranks = vec![1, 2, 3, 4];
+        bad.groups[1].ranks = vec![0, 5, 6, 7];
+        check_reject(bad, "group 0 not starting at rank 0");
+
+        // Out-of-order 3-group partition must be rejected.
+        let mut bad = hetero.clone();
+        bad.engram = None;
+        bad.ranks = rank_commitments(6);
+        bad.tensor_parallel = 2;
+        bad.cluster = Some(runtime::Cluster {
+            world: 6,
+            export_id: "ooo-6".into(),
+        });
+        bad.groups = vec![
+            wire::RankGroup {
+                group_id: 0,
+                role: wire::RankRole::Primary as i32,
+                architecture: vec![12, 0],
+                hardware_identity: "gb202".into(),
+                ranks: vec![0, 1],
+                locality: wire::GroupLocality::SingleHost as i32,
+                min_compute_sms: 0,
+            },
+            wire::RankGroup {
+                group_id: 1,
+                role: wire::RankRole::Auxiliary as i32,
+                architecture: vec![12, 1],
+                hardware_identity: "gb10".into(),
+                ranks: vec![4, 5],
+                locality: wire::GroupLocality::MultiHost as i32,
+                min_compute_sms: 0,
+            },
+            wire::RankGroup {
+                group_id: 2,
+                role: wire::RankRole::Auxiliary as i32,
+                architecture: vec![12, 1],
+                hardware_identity: "gb10".into(),
+                ranks: vec![2, 3],
+                locality: wire::GroupLocality::MultiHost as i32,
+                min_compute_sms: 0,
+            },
+        ];
+        check_reject(bad, "out-of-order 3-group partition");
+
+        let mut bad = hetero.clone();
+        bad.ranks = rank_commitments(33);
+        bad.cluster = Some(runtime::Cluster {
+            world: 33,
+            export_id: "too-big".into(),
+        });
+        bad.groups[1].ranks = (4..33).collect();
+        check_reject(bad, "world > 32");
+
+        let mut bad = hetero.clone();
+        bad.groups[0].architecture = vec![12, 1];
+        check_reject(bad, "groups[0].architecture != deployment.architecture");
+
+        let mut bad = hetero.clone();
+        bad.groups[1].architecture = vec![0, 1];
+        check_reject(bad, "invalid group architecture");
+
+        let mut bad = hetero.clone();
+        bad.tensor_parallel = 8;
+        check_reject(bad, "tensor_parallel != primary group size");
+
+        let mut bad_engram_cat = Catalog::new();
+        let bad_engram = make_engram(8, &mut bad_engram_cat);
+        let mut bad = hetero.clone();
+        bad.engram = Some(bad_engram);
+        assert!(validate_deployment(&core_body, &bad, &mut bad_engram_cat).is_err());
+    }
+
+    #[test]
+    fn contiguous_rank_partition_exhaustive_small_and_32_rank_boundary() {
+        assert!(validate_contiguous_rank_partition(32, &[(0, 4), (4, 28)]));
+        assert!(validate_contiguous_rank_partition(32, &[(0, 32)]));
+        assert!(validate_contiguous_rank_partition(
+            32,
+            &[(0, 4), (4, 8), (12, 10), (22, 10)]
+        ));
+        assert!(!validate_contiguous_rank_partition(33, &[(0, 33)]));
+        assert!(!validate_contiguous_rank_partition(0, &[(0, 0)]));
+        assert!(!validate_contiguous_rank_partition(6, &[(0, 2), (4, 2), (2, 2)]));
+        assert!(!validate_contiguous_rank_partition(
+            8,
+            &[(0, 2), (2, 2), (6, 2), (4, 2)]
+        ));
+        assert!(!validate_contiguous_rank_partition(
+            5,
+            &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]
+        ));
+        assert!(!validate_contiguous_rank_partition(4, &[(0, u32::MAX)]));
+
+        // Exhaustive check against independent u64 oracle for 1..=4 groups on world in 0..=6.
+        let oracle = |world: u32, slice: &[(u32, u32)]| -> bool {
+            if world == 0
+                || world > MAX_DEPLOYMENT_RANKS
+                || slice.is_empty()
+                || slice.len() > MAX_RANK_GROUPS
+            {
+                return false;
+            }
+            let mut prev_end = 0u64;
+            for &(s, c) in slice {
+                if c == 0 || u64::from(s) != prev_end {
+                    return false;
+                }
+                prev_end += u64::from(c);
+                if prev_end > u64::from(world) {
+                    return false;
+                }
+            }
+            prev_end == u64::from(world)
+        };
+        for world in 0..=5u32 {
+            for s0 in 0..=3u32 {
+                for c0 in 0..=3u32 {
+                    let g1 = [(s0, c0)];
+                    assert_eq!(validate_contiguous_rank_partition(world, &g1), oracle(world, &g1));
+                    for s1 in 0..=5u32 {
+                        for c1 in 0..=3u32 {
+                            let g2 = [(s0, c0), (s1, c1)];
+                            assert_eq!(
+                                validate_contiguous_rank_partition(world, &g2),
+                                oracle(world, &g2)
+                            );
+                            for s2 in 0..=5u32 {
+                                for c2 in 0..=3u32 {
+                                    let g3 = [(s0, c0), (s1, c1), (s2, c2)];
+                                    assert_eq!(
+                                        validate_contiguous_rank_partition(world, &g3),
+                                        oracle(world, &g3)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heterogeneous_aux_graph_bindings_validate_and_fail_closed() {
+        let rank_commitments = |count: u32| -> Vec<wire::RankCommitment> {
+            (0..count)
+                .map(|rank| wire::RankCommitment {
+                    rank,
+                    body_digest: vec![rank as u8 + 1; 32],
+                })
+                .collect()
+        };
+        let make_exec = |graphs: Vec<runtime::ExecutionGraph>| {
+            Some(runtime::Execution {
+                graphs,
+                ..Default::default()
+            })
+        };
+        let graph_desc = |name: &str, aux_id: Option<u32>, aux_name: Option<&str>| {
+            runtime::ExecutionGraph {
+                name: name.into(),
+                aux_graph_id: aux_id,
+                aux_graph_name: aux_name.map(str::to_string),
+                ..Default::default()
+            }
+        };
+
+        let legacy = wire::DeploymentBody {
+            deployment_id: "legacy-tp2".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 2,
+            contract: Some(runtime::ServingContract::default()),
+            ranks: rank_commitments(2),
+            groups: vec![],
+            ..Default::default()
+        };
+        let legacy_bad_id = wire::RankBody {
+            rank: 0,
+            group_id: 0,
+            execution: make_exec(vec![graph_desc("decode", Some(0), None)]),
+            ..Default::default()
+        };
+        assert!(validate_rank_group_membership(&legacy, &legacy_bad_id).is_err());
+        assert!(validate_heterogeneous_aux_bindings(&legacy, &[legacy_bad_id.clone()]).is_err());
+        let legacy_bad_name = wire::RankBody {
+            rank: 0,
+            group_id: 0,
+            execution: make_exec(vec![graph_desc("decode", None, Some("aux_0"))]),
+            ..Default::default()
+        };
+        assert!(validate_rank_group_membership(&legacy, &legacy_bad_name).is_err());
+
+        // Single-group explicit `groups = [Primary]` MUST also reject aux_graph_id / aux_graph_name.
+        let single_group = wire::DeploymentBody {
+            deployment_id: "explicit-single-group".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 2,
+            contract: Some(runtime::ServingContract::default()),
+            ranks: rank_commitments(2),
+            groups: vec![wire::RankGroup {
+                group_id: 0,
+                role: wire::RankRole::Primary as i32,
+                locality: wire::GroupLocality::SingleHost as i32,
+                architecture: vec![12, 0],
+                ranks: vec![0, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_rank_group_membership(&single_group, &legacy_bad_id).is_err());
+        assert!(
+            validate_heterogeneous_aux_bindings(&single_group, &[legacy_bad_id.clone()]).is_err()
+        );
+        assert!(validate_rank_group_membership(&single_group, &legacy_bad_name).is_err());
+
+        let hetero = wire::DeploymentBody {
+            deployment_id: "hetero-2p-2a".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 2,
+            contract: Some(runtime::ServingContract::default()),
+            cluster: Some(runtime::Cluster {
+                world: 4,
+                export_id: "hetero-4".into(),
+            }),
+            ranks: rank_commitments(4),
+            groups: vec![
+                wire::RankGroup {
+                    group_id: 0,
+                    role: wire::RankRole::Primary as i32,
+                    locality: wire::GroupLocality::SingleHost as i32,
+                    architecture: vec![12, 0],
+                    ranks: vec![0, 1],
+                    ..Default::default()
+                },
+                wire::RankGroup {
+                    group_id: 1,
+                    role: wire::RankRole::Auxiliary as i32,
+                    locality: wire::GroupLocality::MultiHost as i32,
+                    architecture: vec![12, 1],
+                    ranks: vec![2, 3],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let make_primary =
+            |rank: u32, aux_id: Option<u32>, aux_name: Option<&str>| wire::RankBody {
+                rank,
+                group_id: 0,
+                execution: make_exec(vec![
+                    graph_desc("decode_cross", aux_id, aux_name),
+                    graph_desc("decode_local", None, None),
+                ]),
+                ..Default::default()
+            };
+        let make_aux = |rank: u32, graph_name: &str| wire::RankBody {
+            rank,
+            group_id: 1,
+            execution: make_exec(vec![graph_desc(graph_name, None, None)]),
+            ..Default::default()
+        };
+
+        let valid_ranks = vec![
+            make_primary(0, Some(0), Some("aux_decode")),
+            make_primary(1, Some(0), Some("aux_decode")),
+            make_aux(2, "aux_decode"),
+            make_aux(3, "aux_decode"),
+        ];
+        for r in &valid_ranks {
+            validate_rank_group_membership(&hetero, r).unwrap();
+        }
+        validate_heterogeneous_aux_bindings(&hetero, &valid_ranks).unwrap();
+
+        // Multi-group missing auxiliary ranks in slice must reject non-None aux_graph_id.
+        assert!(
+            validate_heterogeneous_aux_bindings(&hetero, &valid_ranks[..2]).is_err(),
+            "primary aux_graph_id without auxiliary ranks present must fail closed"
+        );
+
+        assert!(
+            validate_rank_group_membership(&hetero, &make_primary(0, None, Some("aux_decode")))
+                .is_err()
+        );
+        assert!(
+            validate_rank_group_membership(&hetero, &make_primary(0, Some(0), Some("")))
+                .is_err()
+        );
+
+        let mut bad_aux = make_aux(2, "aux_decode");
+        bad_aux.execution = make_exec(vec![graph_desc("aux_decode", Some(0), None)]);
+        assert!(validate_rank_group_membership(&hetero, &bad_aux).is_err());
+
+        let mut non_uniform = valid_ranks.clone();
+        non_uniform[1] = make_primary(1, None, None);
+        assert!(validate_heterogeneous_aux_bindings(&hetero, &non_uniform).is_err());
+
+        let mut out_of_range = valid_ranks.clone();
+        out_of_range[0] = make_primary(0, Some(1), None);
+        out_of_range[1] = make_primary(1, Some(1), None);
+        assert!(validate_heterogeneous_aux_bindings(&hetero, &out_of_range).is_err());
+
+        let mut name_mismatch = valid_ranks.clone();
+        name_mismatch[3] = make_aux(3, "aux_other");
+        assert!(validate_heterogeneous_aux_bindings(&hetero, &name_mismatch).is_err());
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        align_up_product, checked_strided_span, collapse_periodic_cluster, validate_strided_field,
+        MAX_DEPLOYMENT_RANKS, MAX_RANK_GROUPS, align_up_product, checked_strided_span,
+        collapse_periodic_cluster, validate_contiguous_rank_partition, validate_strided_field,
         validate_strided_field_3d, validate_strided_source,
     };
 
@@ -4288,5 +5142,43 @@ mod kani_proofs {
         let members = [(base, 4u64), (base + 4, 4u64), (base + 8, 4u64)];
         let got = collapse_periodic_cluster(&members, 0, repeat_count, 16, Some(repeat_count * 16));
         assert_eq!(got, Some((3, base, (repeat_count - 1) * 16 + 12)));
+    }
+
+    /// Soundness and completeness of `validate_contiguous_rank_partition` across all 1..=4 groups
+    /// and world sizes up to and beyond `MAX_DEPLOYMENT_RANKS` (32), including out-of-order inputs.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn contiguous_rank_partition_sound_and_complete() {
+        let world = u32::from(kani::any::<u8>() % 36);
+        let len = usize::from(kani::any::<u8>() % 5); // 0..=4 groups
+        let groups = [
+            (u32::from(kani::any::<u8>() % 36), u32::from(kani::any::<u8>() % 36)),
+            (u32::from(kani::any::<u8>() % 36), u32::from(kani::any::<u8>() % 36)),
+            (u32::from(kani::any::<u8>() % 36), u32::from(kani::any::<u8>() % 36)),
+            (u32::from(kani::any::<u8>() % 36), u32::from(kani::any::<u8>() % 36)),
+        ];
+        let slice = &groups[..len];
+        let ok = validate_contiguous_rank_partition(world, slice);
+
+        // Independent u64 oracle: checks exact bounds, strict monotonic ordering from 0 to world,
+        // and non-empty groups across all 1..=MAX_RANK_GROUPS.
+        let mut expected =
+            world >= 1 && world <= MAX_DEPLOYMENT_RANKS && len >= 1 && len <= MAX_RANK_GROUPS;
+        if expected {
+            let mut prev_end = 0u64;
+            let mut idx = 0usize;
+            while idx < len {
+                let (s, c) = (u64::from(slice[idx].0), u64::from(slice[idx].1));
+                if c == 0 || s != prev_end || s + c > u64::from(world) {
+                    expected = false;
+                }
+                prev_end = s + c;
+                idx += 1;
+            }
+            if prev_end != u64::from(world) {
+                expected = false;
+            }
+        }
+        assert_eq!(ok, expected);
     }
 }

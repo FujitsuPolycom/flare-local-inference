@@ -501,12 +501,14 @@ pub(super) fn describe_payload(
             })
         })
         .collect();
+    let has_groups = !deployment.groups.is_empty();
     let ranks = selected_ranks
         .iter()
         .zip(cores)
         .map(|(body, rank_core)| {
             payload_rank_json(
-                &deployment.architecture,
+                &rank_core.architecture,
+                has_groups,
                 body,
                 rank_core,
                 locations,
@@ -540,7 +542,65 @@ pub(super) fn describe_payload(
         options,
     )?;
     document["external_repositories"] = json!(external_repositories_json(locations));
+    if !deployment.groups.is_empty() {
+        document["groups"] = rank_groups_json(&deployment.groups);
+    }
     Ok(document)
+}
+
+pub(super) fn rank_groups_json(groups: &[pwire::RankGroup]) -> Value {
+    json!(
+        groups
+            .iter()
+            .map(|g| json!({
+                "group_id": g.group_id,
+                "role": pwire::RankRole::try_from(g.role).map_or("UNKNOWN", |r| r.as_str_name()),
+                "architecture": g.architecture,
+                "hardware_identity": g.hardware_identity,
+                "ranks": g.ranks,
+                "locality": pwire::GroupLocality::try_from(g.locality).map_or("UNKNOWN", |l| l.as_str_name()),
+                "min_compute_sms": g.min_compute_sms,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn execution_graphs_json(
+    execution: Option<&wire::Execution>,
+    graph_stats: impl Fn(&str) -> Option<(u64, u64, u32, u32)>,
+) -> Vec<Value> {
+    execution
+        .map_or(&[][..], |e| e.graphs.as_slice())
+        .iter()
+        .map(|g| {
+            let stats = graph_stats(&g.name);
+            let mut entry = json!({
+                "name": g.name,
+                "kind": g.kind,
+                "sampling_mode": g.sampling_mode,
+                "batch_capacity": g.batch_capacity,
+                "token_capacity": g.token_capacity,
+                "packed_tokens": g.packed_tokens(),
+                "prefill_capacity": g.prefill_capacity,
+                "draft_tokens": g.draft_tokens,
+                "verify_tokens": g.verify_tokens,
+                "draft_source": wire::DraftSource::try_from(g.draft_source).map_or("UNKNOWN", |d| d.as_str_name()),
+                "speculation_enabled": g.speculation_enabled,
+                "estimated_duration_ns": g.estimated_duration_ns,
+                "node_count": stats.map(|s| s.0),
+                "edge_count": stats.map(|s| s.1),
+                "min_compute_sms": stats.map(|s| s.2),
+                "max_cluster_size": stats.map(|s| s.3),
+            });
+            if let Some(aux_id) = g.aux_graph_id {
+                entry["aux_graph_id"] = json!(aux_id);
+            }
+            if let Some(aux_name) = g.aux_graph_name.as_deref() {
+                entry["aux_graph_name"] = json!(aux_name);
+            }
+            entry
+        })
+        .collect()
 }
 
 pub(super) fn frontend_json(
@@ -702,24 +762,13 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
         "events": bundle.events.len(),
         "abi_version": execution.map_or(0, |e| e.abi_version),
         "max_active": execution.map_or(0, |e| e.max_active),
-        "execution_graphs": execution.map(|e| e.graphs.iter().map(|g| json!({
-            "name": g.name,
-            "kind": g.kind,
-            "sampling_mode": g.sampling_mode,
-            "batch_capacity": g.batch_capacity,
-            "token_capacity": g.token_capacity,
-            "packed_tokens": g.packed_tokens(),
-            "prefill_capacity": g.prefill_capacity,
-            "draft_tokens": g.draft_tokens,
-            "verify_tokens": g.verify_tokens,
-            "draft_source": wire::DraftSource::try_from(g.draft_source).map_or("UNKNOWN", |d| d.as_str_name()),
-            "speculation_enabled": g.speculation_enabled,
-            "estimated_duration_ns": g.estimated_duration_ns,
-            "node_count": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.node_count),
-            "edge_count": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.edge_count),
-            "min_compute_sms": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.min_compute_sms),
-            "max_cluster_size": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.max_cluster_size),
-        })).collect::<Vec<_>>()).unwrap_or_default(),
+        "execution_graphs": execution_graphs_json(execution, |name| {
+            bundle
+                .graphs
+                .iter()
+                .find(|g| g.name == name)
+                .map(|g| (g.node_count, g.edge_count, g.min_compute_sms, g.max_cluster_size))
+        }),
         "roce": bundle.roce.as_ref().map(|r| json!({
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
@@ -998,6 +1047,7 @@ fn core_memory_wire(memory: CoreMemory) -> Memory {
 
 fn payload_rank_json(
     architecture: &[i32],
+    has_groups: bool,
     body: &pwire::RankBody,
     core: &Core,
     locations: &pwire::LocationSet,
@@ -1045,30 +1095,25 @@ fn payload_rank_json(
         "events": core.events.len(),
         "abi_version": execution.map_or(0, |e| e.abi_version),
         "max_active": execution.map_or(0, |e| e.max_active),
-        "execution_graphs": execution.map(|e| e.graphs.iter().map(|g| json!({
-            "name": g.name,
-            "kind": g.kind,
-            "sampling_mode": g.sampling_mode,
-            "batch_capacity": g.batch_capacity,
-            "token_capacity": g.token_capacity,
-            "packed_tokens": g.packed_tokens(),
-            "prefill_capacity": g.prefill_capacity,
-            "draft_tokens": g.draft_tokens,
-            "verify_tokens": g.verify_tokens,
-            "draft_source": wire::DraftSource::try_from(g.draft_source).map_or("UNKNOWN", |d| d.as_str_name()),
-            "speculation_enabled": g.speculation_enabled,
-            "estimated_duration_ns": g.estimated_duration_ns,
-            "node_count": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.node_count as u64),
-            "edge_count": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.edge_count as u64),
-            "min_compute_sms": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.min_compute_sms),
-            "max_cluster_size": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.max_cluster_size),
-        })).collect::<Vec<_>>()).unwrap_or_default(),
+        "execution_graphs": execution_graphs_json(execution, |name| {
+            core.graphs.iter().find(|g| g.name == name).map(|g| {
+                (
+                    g.node_count as u64,
+                    g.edge_count as u64,
+                    g.min_compute_sms,
+                    g.max_cluster_size,
+                )
+            })
+        }),
         "roce": body.roce.as_ref().map(|r| json!({
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
         "rebuild_weights": rebuild_weights,
     });
+    if has_groups {
+        value["group_id"] = json!(body.group_id);
+    }
     insert_rank_dynamic_metadata(
         &mut value,
         core.allocations.iter().map(|a| {
@@ -1412,6 +1457,8 @@ mod tests {
                     prefill_capacity: 0,
                     packed_token_capacity: 0,
                     output_bindings: vec![],
+                    aux_graph_id: None,
+                    aux_graph_name: None,
                 }],
             }),
             context: None,

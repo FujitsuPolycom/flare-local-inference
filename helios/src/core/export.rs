@@ -567,6 +567,7 @@ fn publish_inner(
         let mut body = deployment.body.clone();
         body.ranks.clear();
         body.payloads.clear();
+        let mut validated_rank_bodies = Vec::with_capacity(deployment.ranks.len());
         let mut metadata_budget = metadata::RankBudget::default();
         for rank in &deployment.ranks {
             let mut rank_body = rank.body.clone();
@@ -738,6 +739,7 @@ fn publish_inner(
             data_phase.finish(data_result(payload_bytes, reused_bytes));
             let ranks_count =
                 u32::try_from(deployment.ranks.len()).map_err(|_| invalid("too many ranks"))?;
+            schema::validate_rank_group_membership(&body, &rank_body)?;
             schema::validate_rank(&rank_body, ranks_count, &mut catalog, &mut resource_ids)?;
             coalesce_initializers(&mut rank_body.initializers)?;
             if rank_body.compressed_prepared_weights.is_some()
@@ -752,8 +754,11 @@ fn publish_inner(
                 rank: rank_body.rank,
                 body_digest: crate::core::protection::sha256(&encoded).to_vec(),
             });
-            ranks.push((index as u32, rank_body.rank, encoded));
+            let rank_num = rank_body.rank;
+            validated_rank_bodies.push(rank_body);
+            ranks.push((index as u32, rank_num, encoded));
         }
+        schema::validate_heterogeneous_aux_bindings(&body, &validated_rank_bodies)?;
         let payload_bytes = deployment.payloads.iter().map(|payload| payload.nbytes()).sum();
         let data_phase = progress.phase(if weights.is_some() { "Publish shared data" } else { "Verify and publish shared data" }, Some(payload_bytes));
         let reused_bytes = install_phase_payloads(
@@ -3124,6 +3129,7 @@ mod tests {
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],
+            group_id: 0,
         };
         let request = PublishRequest {
             core,
