@@ -350,6 +350,25 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
         canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        for group in deployment["groups"].as_array().into_iter().flatten() {
+            let sms = u64_of(&group["min_compute_sms"]);
+            let sms_suffix = if sms > 0 {
+                format!(" · >= {sms} SMs")
+            } else {
+                String::new()
+            };
+            canvas.row(
+                "Rank group",
+                &format!(
+                    "#{} · {} · {} · {} · ranks [{}]{sms_suffix}",
+                    u64_of(&group["group_id"]),
+                    text(&group["role"]),
+                    format_group_arch(&group["architecture"]),
+                    text(&group["locality"]),
+                    list(&group["ranks"]),
+                ),
+            );
+        }
         let has_pool = deployment["has_device_pool"].as_bool() == Some(true);
         let has_async = deployment["has_async_transfers"].as_bool() == Some(true);
         let has_extents = deployment["has_external_extents"].as_bool() == Some(true);
@@ -453,6 +472,9 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
                             .as_u64()
                             .map_or_else(|| "—".into(), duration),
                     );
+                    if let Some(aux_label) = format_aux_graph(execution) {
+                        canvas.row("Aux graph", &aux_label);
+                    }
                 }
             }
         }
@@ -1490,29 +1512,69 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         }
     }
 
+    if let Some(groups) = value["groups"].as_array().filter(|g| !g.is_empty()) {
+        canvas.open("Rank groups");
+        canvas.table(
+            &["Group", "Role", "Arch", "Locality", "Ranks", "Min SMs"],
+            &groups
+                .iter()
+                .map(|g| {
+                    let sms = u64_of(&g["min_compute_sms"]);
+                    vec![
+                        format!("#{}", u64_of(&g["group_id"])),
+                        text(&g["role"]),
+                        format_group_arch(&g["architecture"]),
+                        text(&g["locality"]),
+                        format!("[{}]", list(&g["ranks"])),
+                        if sms > 0 { sms.to_string() } else { "—".into() },
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+        canvas.close();
+    }
+
     for rank in &ranks {
         if let Some(memory) = rank.get("memory_map") {
             memory_map(&mut canvas, rank, memory);
         }
         if let Some(graphs) = rank["execution_graphs"].as_array() {
-            canvas.open(&format!("Graphs · rank {}", rank["rank"]));
-            canvas.table(
+            let title = rank["group_id"].as_u64().map_or_else(
+                || format!("Graphs · rank {}", rank["rank"]),
+                |gid| format!("Graphs · rank {} (group #{gid})", rank["rank"]),
+            );
+            canvas.open(&title);
+            let has_aux = graphs.iter().any(|g| g["aux_graph_id"].as_u64().is_some());
+            let headers: &[&str] = if has_aux {
+                &[
+                    "Graph", "Kind", "Batch", "Tokens", "Packed", "Aux", "Nodes", "Edges", "Time",
+                ]
+            } else {
                 &[
                     "Graph", "Kind", "Batch", "Tokens", "Packed", "Nodes", "Edges", "Time",
-                ],
+                ]
+            };
+            canvas.table(
+                headers,
                 &graphs
                     .iter()
                     .map(|g| {
-                        vec![
+                        let mut row = vec![
                             text(&g["name"]),
                             text(&g["kind"]),
                             text(&g["batch_capacity"]),
                             text(&g["token_capacity"]),
                             text(&g["packed_tokens"]),
+                        ];
+                        if has_aux {
+                            row.push(format_aux_graph(g).unwrap_or_else(|| "—".into()));
+                        }
+                        row.extend([
                             text(&g["node_count"]),
                             text(&g["edge_count"]),
                             duration(u64_of(&g["estimated_duration_ns"])),
-                        ]
+                        ]);
+                        row
                     })
                     .collect::<Vec<_>>(),
             );
@@ -1520,6 +1582,21 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
     }
     canvas.close();
     canvas.out.trim_end().to_string() + "\n"
+}
+
+fn format_group_arch(value: &Value) -> String {
+    value
+        .as_array()
+        .and_then(|a| Some(format!("SM{}.{}", a.first()?.as_i64()?, a.get(1)?.as_i64()?)))
+        .unwrap_or_else(|| "SM?.?".into())
+}
+
+fn format_aux_graph(graph: &Value) -> Option<String> {
+    let id = graph["aux_graph_id"].as_u64()?;
+    Some(match graph["aux_graph_name"].as_str() {
+        Some(name) if !name.is_empty() => format!("#{id} ({name})"),
+        _ => format!("#{id}"),
+    })
 }
 
 fn sampling(canvas: &mut Canvas, sampling: &Value) {
@@ -2079,5 +2156,71 @@ mod tests {
                 assert!(visible(line) <= width, "{width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn render_payload_and_summary_display_rank_groups_and_aux_graph_bindings() {
+        let payload = json!({
+            "core": {"format": "payload", "version": 1, "verified": true, "signed": true, "development": false},
+            "deployments": [{
+                "id": "hetero-4p-4a",
+                "tensor_parallel": 4,
+                "groups": [
+                    {"group_id": 0, "role": "RANK_ROLE_PRIMARY", "architecture": [12, 0], "locality": "GROUP_LOCALITY_SINGLE_HOST", "ranks": [0, 1, 2, 3], "min_compute_sms": 188},
+                    {"group_id": 1, "role": "RANK_ROLE_AUXILIARY", "architecture": [12, 1], "locality": "GROUP_LOCALITY_MULTI_HOST", "ranks": [4, 5, 6, 7], "min_compute_sms": 48}
+                ],
+                "has_device_pool": false, "has_async_transfers": false, "has_external_extents": false,
+                "vocabulary": 1000, "max_sequence_tokens": 4096, "prefill_chunk_size": 512, "max_active": 8, "ranks": [0, 1, 2, 3, 4, 5, 6, 7]
+            }],
+            "ranks": [{
+                "deployment": "hetero-4p-4a", "rank": 0, "group_id": 0,
+                "graphs": [{"name": "decode_b1", "node_count": 10, "edge_count": 9}],
+                "execution_graphs": [{"name": "decode_b1", "kind": "decode", "sampling_mode": "general", "batch_capacity": 1, "token_capacity": 1, "packed_token_capacity": 1, "prefill_capacity": 0, "estimated_duration_ns": 1_000_000, "aux_graph_id": 0, "aux_graph_name": "aux_step"}]
+            }],
+            "assets": []
+        });
+        let rendered = render_payload(&payload, Canvas::sized(100, false));
+        assert!(
+            rendered.contains("RANK_ROLE_PRIMARY") && rendered.contains("RANK_ROLE_AUXILIARY"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("SM12.0") && rendered.contains("SM12.1") && rendered.contains(">= 48 SMs"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Aux graph") && rendered.contains("#0 (aux_step)"),
+            "{rendered}"
+        );
+
+        let mut summary = json!({
+            "core": {"path": "/cores/hetero.safetensors", "format": "payload", "version": 1, "signed": true, "verified": true, "development": false},
+            "contract": {"model_id": "m", "vocabulary": 1000, "max_sequence_tokens": 4096, "prefill_chunk_size": 512, "page_tokens": 64},
+            "groups": payload["deployments"][0]["groups"],
+            "ranks": [{
+                "rank": 0, "group_id": 0, "architecture": [12, 0], "device_bytes": 1024, "mapped_host_bytes": 0, "peer_bytes": 0,
+                "allocations": 1, "modules": 1, "functions": 1, "graphs": 1, "events": 0, "abi_version": 6, "max_active": 8,
+                "execution_graphs": [
+                    {"name": "decode_b1", "kind": "decode", "batch_capacity": 1, "token_capacity": 1, "packed_tokens": 1, "node_count": 10, "edge_count": 9, "estimated_duration_ns": 1_000_000, "aux_graph_id": 0, "aux_graph_name": "aux_step"},
+                    {"name": "init_b1", "kind": "init", "batch_capacity": 1, "token_capacity": 1, "packed_tokens": 1, "node_count": 2, "edge_count": 1, "estimated_duration_ns": 100_000}
+                ]
+            }]
+        });
+        let out = render(&summary, 110, false);
+        assert!(
+            out.contains("Rank groups")
+                && out.contains("RANK_ROLE_AUXILIARY")
+                && out.contains("#0 (aux_step)"),
+            "{out}"
+        );
+        assert!(out.contains("Graphs · rank 0 (group #0)"), "{out}");
+        summary.as_object_mut().unwrap().remove("groups");
+        summary["ranks"][0].as_object_mut().unwrap().remove("group_id");
+        summary["ranks"][0]["execution_graphs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("aux_graph_id");
+        let legacy = render(&summary, 110, false);
+        assert!(!legacy.contains("Rank groups") && !legacy.contains("Aux"), "{legacy}");
     }
 }

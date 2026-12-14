@@ -2451,6 +2451,7 @@ fn push_peer(
 pub(super) struct LoadedModelDescriptor {
     pub cluster: Option<wire::Cluster>,
     pub rank_roce: Vec<Option<wire::RoceTransport>>,
+    pub rank_roles: Vec<(u32, super::RankRole)>,
     pub peer_memory: Vec<wire::PeerMemory>,
     pub contract: Option<wire::ServingContract>,
     pub sampling_defaults: Option<wire::DefaultSamplingParameters>,
@@ -2468,6 +2469,7 @@ impl LoadedModelDescriptor {
         let descriptor = Self {
             cluster: index.cluster,
             rank_roce,
+            rank_roles: Vec::new(),
             peer_memory: index.peer_memory,
             contract: index.contract,
             sampling_defaults: index.sampling_defaults,
@@ -2573,15 +2575,26 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
     let mut peers = Vec::new();
     let mut peer_indices = BTreeMap::new();
     let mut rank_roce = Vec::new();
+    let mut rank_roles = Vec::new();
     for body in verified.ranks() {
         for peer in &body.peers {
             push_peer(&mut peers, &mut peer_indices, peer)?;
         }
         rank_roce.push(body.roce.clone());
+        if !deployment.groups.is_empty() {
+            let role = crate::core::schema::effective_rank_group(deployment, body.rank)
+                .and_then(|g| crate::core::schema::wire::RankRole::try_from(g.role).ok())
+                .map_or(super::RankRole::Primary, |r| match r {
+                    crate::core::schema::wire::RankRole::Auxiliary => super::RankRole::Auxiliary,
+                    _ => super::RankRole::Primary,
+                });
+            rank_roles.push((body.group_id, role));
+        }
     }
     Ok(LoadedModelDescriptor {
         cluster: deployment.cluster.clone(),
         rank_roce,
+        rank_roles,
         peer_memory: peers,
         contract: deployment.contract.clone(),
         sampling_defaults: core.sampling_defaults.clone(),
@@ -2689,16 +2702,27 @@ impl PayloadVerifiedCore {
                 },
             );
         }
-        let architecture: [i32; 2] = deployment
+        let deployment_architecture: [i32; 2] = deployment
             .architecture
             .as_slice()
             .try_into()
             .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
         let mut cores = Vec::with_capacity(verified.ranks().len());
         for rank in verified.ranks() {
-            cores.push(super::protobuf::payload_rank(
+            let group = crate::core::schema::effective_rank_group(deployment, rank.rank);
+            let architecture: [i32; 2] = match &group {
+                Some(g) => g
+                    .architecture
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| invalid("rank group architecture must name a compute capability"))?,
+                None => deployment_architecture,
+            };
+            let group_min_compute_sms = group.as_ref().map_or(0, |g| g.min_compute_sms);
+            cores.push(super::protobuf::payload_rank_with_group(
                 rank,
                 architecture,
+                group_min_compute_sms,
                 &placements,
             )?);
         }
@@ -4040,6 +4064,7 @@ mod payload_core_tests {
                 payloads: vec![],
                 ranks: vec![],
                 preparation: None,
+                groups: vec![],
             },
             payloads: vec![],
             ranks,

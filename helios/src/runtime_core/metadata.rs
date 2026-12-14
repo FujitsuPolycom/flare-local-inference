@@ -353,7 +353,7 @@ fn unverified_payload(
             .iter()
             .map(|r| r.strided_initializers.len())
             .sum();
-        deployment_values.push(json!({
+        let mut dep_json = json!({
             "id": body.deployment_id,
             "preparation": body.preparation.as_ref().map(super::preparation::preparation_json),
             "rebuild": rebuild,
@@ -372,7 +372,11 @@ fn unverified_payload(
             "max_active": max_active.map(Value::from).unwrap_or(Value::Null),
             "vocabulary": vocabulary,
             "ranks": body.ranks.iter().map(|rank| rank.rank).collect::<Vec<_>>(),
-        }));
+        });
+        if !body.groups.is_empty() {
+            dep_json["groups"] = super::describe::rank_groups_json(&body.groups);
+        }
+        deployment_values.push(dep_json);
     }
     let common_vocabulary = match vocabularies.split_first() {
         None => Value::Null,

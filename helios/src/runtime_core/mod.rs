@@ -20,8 +20,9 @@ mod deployment_select;
 mod wddm;
 pub use deployment_select::{
     CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
-    EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
-    SelectedDeployment, select_cluster_deployment,
+    EngramRankBytes, Feasibility, GroupLocality, InfeasibilityScope, NodeCapability,
+    RankCapability, RankGroupCapability, RankMemoryProfile, RankRole, SelectedDeployment,
+    select_cluster_deployment, select_cluster_deployment_nodes,
 };
 mod device_memory;
 pub use device_memory::DeviceCapability;

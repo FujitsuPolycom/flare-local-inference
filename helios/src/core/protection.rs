@@ -1100,6 +1100,7 @@ fn verify_deployment_bodies(
     // catalog can never authorize a later rank's slices.
     let frozen = catalog.clone();
     let validate_one = |decoded_rank: &wire::RankBody| -> Result<BTreeSet<u64>> {
+        schema::validate_rank_group_membership(&decoded, decoded_rank)?;
         let mut local = frozen.clone();
         let mut local_resource_ids = BTreeSet::new();
         schema::validate_rank(decoded_rank, count, &mut local, &mut local_resource_ids)?;
@@ -1152,6 +1153,7 @@ fn verify_deployment_bodies(
         }
         catalog.insert_all(&decoded_rank.payloads)?;
     }
+    schema::validate_heterogeneous_aux_bindings(&decoded, &ranks)?;
 
     Ok((decoded, ranks))
 }
@@ -2024,6 +2026,7 @@ mod tests {
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],
+            group_id: 0,
         }
     }
 
@@ -2084,6 +2087,7 @@ mod tests {
             payloads: vec![payload(1, fixture_executable_nbytes())],
             ranks: deployment_ranks,
             preparation: None,
+            groups: vec![],
         };
         body.deployments[0].body_digest =
             sha256(&wire::DeploymentBody::encode_to_vec(&deployment)).to_vec();

@@ -2051,6 +2051,7 @@ pub fn assemble_deployments_with(
         let mut dep_catalog = core_catalog.clone();
         dep_catalog.insert_all(&dep_body.payloads)?;
 
+        schema::validate_heterogeneous_aux_bindings(&dep_body, &deployment.ranks)?;
         for rank in &deployment.ranks {
             let mut rank_body = rank.clone();
             // Assign core-wide unique executable resource ids without recompressing frames.
@@ -2061,6 +2062,7 @@ pub fn assemble_deployments_with(
                     .ok_or_else(|| invalid("executable resource id overflow"))?;
             }
             let mut rank_catalog = dep_catalog.clone();
+            schema::validate_rank_group_membership(&dep_body, &rank_body)?;
             schema::validate_rank(&rank_body, ranks_count, &mut rank_catalog, &mut resource_ids)?;
             rank_body.try_visit_payload_uses(|use_| -> Result<()> {
                 match use_ {

@@ -945,6 +945,7 @@ fn publish_payload_with_fd_limits(
             payloads: vec![],
             ranks: vec![],
             preparation: root_rank.preparation.clone(),
+            groups: vec![],
         };
         let staged_payloads =
             core_payloads.len() + rank_plans.iter().map(|r| r.payloads.len()).sum::<usize>();
@@ -2804,6 +2805,7 @@ fn rank_plan_with_atoms(
             prepared_weights: prepared,
             compressed_prepared_weights: None,
             external_extents,
+            group_id: 0,
     };
     helios_core::core::prepared_weights::compact(&mut body)?;
     Ok(payload_export::PublishRank {
