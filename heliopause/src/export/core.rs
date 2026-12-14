@@ -7939,6 +7939,7 @@ mod lcm_pipeline_tests {
                 events: BTreeMap::new(),
                 numeric: vec![],
                 inactive: vec![],
+                unmapped_ranges: vec![],
                 roots: vec![],
                 parameter_layouts: BTreeMap::new(),
                 zero_ranges,

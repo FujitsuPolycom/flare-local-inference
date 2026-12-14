@@ -4041,6 +4041,7 @@ pub(crate) fn capture_rank(
         }
     }
     let mut reach = Reachability::new(&allocations, &request.numeric, &request.inactive, &roots)?;
+    reach.set_guard_ranges(&request.unmapped_ranges, &request.reservations)?;
     if let Some(execution) = &request.execution {
         let execution = super::binding::execution(execution, &allocations)?;
         reach.execution(&execution)?;
@@ -4113,6 +4114,7 @@ pub(crate) fn capture_rank(
     for line in reach.unresolved_report(&output.index.ranks[0].functions) {
         eprintln!("export: rank {}: {line}", request.rank);
     }
+    reach.check_dangling_pointers(&output.index.ranks[0].functions)?;
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;

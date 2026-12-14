@@ -199,6 +199,7 @@ struct Arena {
     host_extent: u64,
     free: Vec<(u64, usize)>,
     mappings: BTreeMap<u64, usize>,
+    unmapped: Vec<(u64, u64)>,
     retained: RetainedBacking,
     retained_mappings: RetainedMappingPool,
 }
@@ -611,6 +612,7 @@ extern "C" fn flare_core_initialize_window(
             host_extent,
             free: vec![(base + u64::from(rank) * extent, extent_bytes / 2)],
             mappings: BTreeMap::new(),
+            unmapped: Vec::new(),
             retained: RetainedBacking::default(),
             retained_mappings: RetainedMappingPool::default(),
         });
@@ -662,6 +664,7 @@ fn core_allocate(size: usize, device: i32, transient: bool) -> *mut c_void {
             * a.granularity;
         if transient && a.retained.may_reuse()? {
             if let Some(mapping) = a.retained_mappings.take(size) {
+                clear_unmapped_range(&mut a.unmapped, mapping.address, mapping.size);
                 a.mappings.insert(mapping.address, mapping.size);
                 return Ok(mapping.address);
             }
@@ -701,6 +704,7 @@ fn core_allocate(size: usize, device: i32, transient: bool) -> *mut c_void {
         } else {
             a.free[index] = (address + size as u64, available - size);
         }
+        clear_unmapped_range(&mut a.unmapped, address, size);
         a.mappings.insert(address, size);
         Ok(address)
     };
@@ -779,6 +783,7 @@ fn core_free(pointer: *mut c_void, transient: bool) {
         }
         a.mappings.remove(&address);
         release_free_range(&mut a.free, address, size);
+        record_unmapped_range(&mut a.unmapped, address, size);
         Ok(())
     };
     if let Err(error) = release() {
@@ -828,6 +833,43 @@ fn release_free_range(free: &mut Vec<(u64, usize)>, address: u64, size: usize) {
     *free = merged;
 }
 
+fn record_unmapped_range(unmapped: &mut Vec<(u64, u64)>, address: u64, size: usize) {
+    let Some(end) = address.checked_add(size as u64).filter(|&end| end > address) else {
+        return;
+    };
+    unmapped.push((address, end));
+    unmapped.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(unmapped.len());
+    for (start, stop) in unmapped.drain(..) {
+        if let Some(previous) = merged.last_mut().filter(|p| start <= p.1) {
+            previous.1 = previous.1.max(stop);
+        } else {
+            merged.push((start, stop));
+        }
+    }
+    *unmapped = merged;
+}
+
+fn clear_unmapped_range(unmapped: &mut Vec<(u64, u64)>, address: u64, size: usize) {
+    let Some(end) = address.checked_add(size as u64).filter(|&end| end > address) else {
+        return;
+    };
+    let mut remaining = Vec::with_capacity(unmapped.len());
+    for (start, stop) in unmapped.drain(..) {
+        if stop <= address || start >= end {
+            remaining.push((start, stop));
+        } else {
+            if start < address {
+                remaining.push((start, address));
+            }
+            if end < stop {
+                remaining.push((end, stop));
+            }
+        }
+    }
+    *unmapped = remaining;
+}
+
 fn finish_retention(
     retained: &mut RetainedBacking,
     retained_mappings: &mut RetainedMappingPool,
@@ -856,11 +898,16 @@ extern "C" fn flare_core_retention_begin() -> i32 {
 extern "C" fn flare_core_retention_finish() -> i32 {
     retention_operation(|a| {
         let driver = &a.driver;
+        let unmapped = &mut a.unmapped;
         finish_retention(
             &mut a.retained,
             &mut a.retained_mappings,
             &mut a.free,
-            |address, size| unsafe { driver.check("cuMemUnmap", (driver.unmap)(address, size)) },
+            |address, size| {
+                unsafe { driver.check("cuMemUnmap", (driver.unmap)(address, size)) }?;
+                record_unmapped_range(unmapped, address, size);
+                Ok(())
+            },
             |handle| unsafe { driver.check("cuMemRelease", (driver.physical_release)(handle)) },
         )
     })
@@ -881,7 +928,7 @@ extern "C" fn flare_core_snapshot() -> *mut c_char {
         return null_mut();
     };
     let value = serde_json::json!({
-        "granularity": a.granularity, "mappings": a.mappings,
+        "granularity": a.granularity, "mappings": a.mappings, "unmapped": a.unmapped,
         "host_vmm": a.host_vmm,
         "host_reserved": a.host_reserved,
         "host_error": a.host_error,
@@ -1381,6 +1428,7 @@ mod tests {
         {
             let mut arena = ARENA.lock().unwrap_or_else(|error| error.into_inner());
             *arena = Some(Arena {
+                unmapped: Vec::new(),
                 driver,
                 device: 0,
                 granularity: 4096,
@@ -1463,6 +1511,7 @@ mod tests {
         {
             let mut arena = ARENA.lock().unwrap_or_else(|error| error.into_inner());
             *arena = Some(Arena {
+                unmapped: Vec::new(),
                 driver,
                 device: 0,
                 granularity: 4096,
@@ -1510,6 +1559,7 @@ mod tests {
         {
             let mut arena = ARENA.lock().unwrap_or_else(|error| error.into_inner());
             *arena = Some(Arena {
+                unmapped: Vec::new(),
                 driver,
                 device: 0,
                 granularity: 4096,
@@ -1744,5 +1794,26 @@ mod tests {
                 "{bits:?}"
             );
         }
+    }
+
+    #[test]
+    fn unmapped_ranges_merge_and_clear_on_remap() {
+        let mut unmapped = Vec::new();
+        record_unmapped_range(&mut unmapped, 0x2000, 0x2000);
+        record_unmapped_range(&mut unmapped, 0x4000, 0x2000);
+        record_unmapped_range(&mut unmapped, 0x8000, 0x2000);
+        assert_eq!(unmapped, vec![(0x2000, 0x6000), (0x8000, 0xa000)]);
+
+        // Interior remap splits the unmapped span cleanly.
+        clear_unmapped_range(&mut unmapped, 0x3000, 0x1000);
+        assert_eq!(
+            unmapped,
+            vec![(0x2000, 0x3000), (0x4000, 0x6000), (0x8000, 0xa000)]
+        );
+
+        // Prefix, suffix, and full remap remove only the remapped portions.
+        clear_unmapped_range(&mut unmapped, 0x2000, 0x1000);
+        clear_unmapped_range(&mut unmapped, 0x5000, 0x4000);
+        assert_eq!(unmapped, vec![(0x4000, 0x5000), (0x9000, 0xa000)]);
     }
 }

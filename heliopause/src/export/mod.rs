@@ -285,6 +285,9 @@ pub(crate) struct CaptureRequest {
     pub numeric: Vec<(u64, u64)>,
     #[serde(default)]
     pub inactive: Vec<(u64, u64)>,
+    /// Half-open `(start, end)` virtual ranges unmapped by the core allocator and not remapped.
+    #[serde(default)]
+    pub unmapped_ranges: Vec<(u64, u64)>,
     #[serde(default)]
     pub roots: Vec<String>,
     #[serde(default)]
