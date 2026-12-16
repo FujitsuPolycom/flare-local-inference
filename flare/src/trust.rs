@@ -448,6 +448,7 @@ pub struct ReviewOptions {
     pub tensor_parallel: Option<u32>,
     pub deployment_id: Option<String>,
     pub capability_selection: Option<flare_helios::runtime_core::CapabilitySelection>,
+    pub engram_requirement: flare_helios::runtime_core::EngramPayloadRequirement,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -551,8 +552,13 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         if !is_payload {
             return Err("--deployment applies only to payload-format cores".into());
         }
-        let verified =
-            VerifiedCore::open_deployment_id(root, &resolved.profiles, deployment_id, rank_u32)?;
+        let verified = VerifiedCore::open_deployment_id_with_engram_requirement(
+            root,
+            &resolved.profiles,
+            deployment_id,
+            rank_u32,
+            options.engram_requirement,
+        )?;
         if let Some(expected_tp) = options.tensor_parallel {
             let actual_tp = verified
                 .identity()
@@ -567,22 +573,37 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         }
         (verified, None)
     } else if let Some(selection) = &options.capability_selection {
-        VerifiedCore::open_for_capabilities(
+        VerifiedCore::open_for_capabilities_with_engram_requirement(
             root,
             &resolved.profiles,
             selection,
             options.tensor_parallel,
             options.rank,
+            options.engram_requirement,
         )?
     } else if let Some(size) = options.tensor_parallel
         && is_payload
     {
         (
-            VerifiedCore::open_tensor_parallel(root, &resolved.profiles, size, rank_u32)?,
+            VerifiedCore::open_tensor_parallel_with_engram_requirement(
+                root,
+                &resolved.profiles,
+                size,
+                rank_u32,
+                options.engram_requirement,
+            )?,
             None,
         )
     } else {
-        (VerifiedCore::open(root, &resolved.profiles, options.rank)?, None)
+        (
+            VerifiedCore::open_with_engram_requirement(
+                root,
+                &resolved.profiles,
+                options.rank,
+                options.engram_requirement,
+            )?,
+            None,
+        )
     };
     let disclosure = Disclosure {
         fingerprint: resolved.claim.signer.clone(),

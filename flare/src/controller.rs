@@ -1323,6 +1323,7 @@ impl Worker {
                                             rank: None,
                                             deployment_id: None,
                                             capability_selection: None,
+                                            engram_requirement: Default::default(),
                                         })
                                         .map_err(|error| error.to_string())?;
                                     let (reply, response) = mpsc::sync_channel(1);
@@ -2755,6 +2756,7 @@ impl Worker {
             rank: None,
             deployment_id: None,
             capability_selection: None,
+            engram_requirement: Default::default(),
         };
         let model_names = store
             .resolve(&source)

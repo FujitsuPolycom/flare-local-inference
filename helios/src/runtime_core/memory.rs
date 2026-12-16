@@ -102,22 +102,51 @@ pub(super) enum CacheSizing {
 /// pools after reserving `host_future` bytes for prefix-cache offload and vision input windows.
 /// When `apply_reserve` is false (explicit `--pool-ram`), Selene's implicit service and
 /// system reserves are omitted so the caller's reserve or byte ceiling is not double-subtracted.
-pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> (u64, u64) {
-    let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
-    match flare_selene::offload::host_pool_budget_and_total_with_reserve(
-        host_future,
-        apply_reserve,
-    ) {
-        Ok((available, total)) => {
+/// Compute discrete-GPU `AsyncTransfer` `(available, total)` host RAM from unadjusted inputs,
+/// deducting `host_future + discrete_engram_deferred` once while omitting Selene's implicit
+/// service/system reserves when an explicit `--pool-ram` limit is configured.
+fn discrete_async_host_ram_from_snapshot(
+    snapshot: Option<(u64, u64)>,
+    total_host_ram: u64,
+    host_future: u64,
+    discrete_engram_deferred: u64,
+    pool_ram_limit: Option<super::PoolMemoryLimit>,
+) -> (u64, u64) {
+    let future = host_future.saturating_add(discrete_engram_deferred);
+    let apply_reserve = pool_ram_limit.is_none();
+    match snapshot {
+        Some((available, total)) => {
             let effective_total = if total_host_ram > 0 {
                 total.min(total_host_ram)
             } else {
                 total
             };
-            (available.min(effective_total), effective_total)
+            let budget = flare_selene::offload::host_pool_budget_from(
+                available,
+                total,
+                future,
+                apply_reserve,
+            );
+            (budget.min(effective_total), effective_total)
         }
-        Err(_) => (0, total_host_ram),
+        None => (0, total_host_ram),
     }
+}
+
+pub(super) fn async_transfer_host_ram(
+    host_future: u64,
+    discrete_engram_deferred: u64,
+    pool_ram_limit: Option<super::PoolMemoryLimit>,
+) -> (u64, u64) {
+    let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
+    let snapshot = host_ram_bytes().map(|s| (s.free, s.total));
+    discrete_async_host_ram_from_snapshot(
+        snapshot,
+        total_host_ram,
+        host_future,
+        discrete_engram_deferred,
+        pool_ram_limit,
+    )
 }
 
 /// CUDA registrations are portable across contexts. Bound their shared host budget before
@@ -130,12 +159,86 @@ fn wddm_host_budget(planned: u64, future: u64, non_local: Option<(u64, u64)>) ->
     }
 }
 
-/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v1 and v2 memory limits when present
-/// and excluding Selene's implicit service/system reserves.
+/// Fail-closed host RAM snapshot in bytes, clamped to Linux cgroup v1 and v2 memory limits when
+/// present and excluding Selene's implicit service/system reserves. Returns an error when the host
+/// or cgroup query fails or reports zero total RAM.
+pub fn host_ram_snapshot_checked() -> Result<MemorySnapshot> {
+    let (free, total) = flare_selene::offload::host_pool_budget_and_total_strict(0, false)
+        .map_err(|err| invalid(format!("query host/cgroup memory snapshot: {err}")))?;
+    if total == 0 {
+        return Err(invalid(
+            "host/cgroup memory snapshot reported zero total RAM",
+        ));
+    }
+    Ok(MemorySnapshot {
+        free: free.min(total),
+        total,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn host_ram_snapshot_checked_from_cgroup_at(
+    host_free: u64,
+    host_total: u64,
+    proc_self_cgroup_path: &std::path::Path,
+    cgroup_root: &std::path::Path,
+) -> Result<MemorySnapshot> {
+    let (free, total) = flare_selene::offload::host_pool_budget_and_total_strict_at(
+        host_free,
+        host_total,
+        proc_self_cgroup_path,
+        cgroup_root,
+        0,
+        false,
+    )
+    .map_err(|err| invalid(format!("query host/cgroup memory snapshot: {err}")))?;
+    if total == 0 {
+        return Err(invalid(
+            "host/cgroup memory snapshot reported zero total RAM",
+        ));
+    }
+    Ok(MemorySnapshot {
+        free: free.min(total),
+        total,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn host_ram_bytes_from_cgroup_at(
+    host_free: u64,
+    host_total: u64,
+    proc_self_cgroup_path: &std::path::Path,
+    cgroup_root: &std::path::Path,
+) -> Option<MemorySnapshot> {
+    let (free, total) = flare_selene::offload::host_pool_budget_and_total_with_reserve_at(
+        host_free,
+        host_total,
+        proc_self_cgroup_path,
+        cgroup_root,
+        0,
+        false,
+    );
+    (total > 0).then_some(MemorySnapshot {
+        free: free.min(total),
+        total,
+    })
+}
+
+/// Raw host RAM snapshot in bytes, clamped to readable Linux cgroup v1 and v2 memory limits
+/// (bounded best-effort policy for local callers) and excluding Selene's implicit reserves.
+/// Strict fail-closed callers such as `engram-serve` use [`host_ram_snapshot_checked`].
+/// Active host OS base page size in bytes (`4096`, `16384`, `65536`).
+pub fn host_page_size() -> usize {
+    crate::os::page_size()
+}
+
 pub fn host_ram_bytes() -> Option<MemorySnapshot> {
-    flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
-        .ok()
-        .map(|(free, total)| MemorySnapshot { free, total })
+    let (free, total) =
+        flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false).ok()?;
+    (total > 0).then_some(MemorySnapshot {
+        free: free.min(total),
+        total,
+    })
 }
 
 /// Implicit host service and system reserve subtracted from an integrated GPU's unified DRAM when
@@ -1874,6 +1977,7 @@ pub(super) struct EngramHostPlan {
     pub(super) cache_bytes: u64,
     pub(super) prefetch_enabled: bool,
     pub(super) prefetch_queue_bytes: u64,
+    pub(super) remote_scratch_bytes: u64,
     pub(super) total_bytes: u64,
 }
 
@@ -1929,20 +2033,26 @@ pub(super) fn integrated_cache_accounting(
 impl EngramHostPlan {
     pub(super) fn host_memory(&self, defer_row_cache: bool) -> EmbeddingHostMemory {
         if defer_row_cache {
+            // Only touched resident planes are loaded before KV sizing; deferred row cache,
+            // staging, prefetch queues, and untouched reserved remote network scratch remain future.
             EmbeddingHostMemory {
                 loaded: self.resident_bytes,
                 deferred: self.total_bytes.saturating_sub(self.resident_bytes),
             }
         } else {
+            // Untouched reserved remote scratch is still charged as future allocation so unified
+            // memory KV sizing subtracts it from observed MemFree.
+            let loaded = self.total_bytes.saturating_sub(self.remote_scratch_bytes);
             EmbeddingHostMemory {
-                loaded: self.total_bytes,
-                deferred: 0,
+                loaded,
+                deferred: self.remote_scratch_bytes,
             }
         }
     }
 }
 
 /// Compute total host memory required by Engram embedding tables on one host under `options`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engram_host_memory(
     has_tables: bool,
@@ -1951,6 +2061,34 @@ pub(super) fn plan_engram_host_memory(
     scale_bytes: u64,
     staging_bytes: u64,
     prefetch_queue_bytes: u64,
+    remote_scratch_bytes: u64,
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<EngramHostPlan> {
+    plan_engram_host_memory_with_private_scales(
+        has_tables,
+        has_scale_planes,
+        weight_bytes,
+        scale_bytes,
+        scale_bytes,
+        staging_bytes,
+        prefetch_queue_bytes,
+        remote_scratch_bytes,
+        integrated,
+        options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_engram_host_memory_with_private_scales(
+    has_tables: bool,
+    has_scale_planes: bool,
+    weight_bytes: u64,
+    scale_bytes: u64,
+    private_scale_bytes: u64,
+    staging_bytes: u64,
+    prefetch_queue_bytes: u64,
+    remote_scratch_bytes: u64,
     integrated: bool,
     options: &LoadOptions,
 ) -> Result<EngramHostPlan> {
@@ -1958,6 +2096,11 @@ pub(super) fn plan_engram_host_memory(
         return Ok(EngramHostPlan::default());
     }
     let storage = options.embedding_table_storage.unwrap_or_default();
+    if options.embedding_table_remote.is_some() && storage != crate::engram::Storage::Disk {
+        return Err(invalid(
+            "remote embedding tables cannot be combined with RAM or hybrid storage",
+        ));
+    }
     let ram = storage == crate::engram::Storage::Ram;
     let resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
     let mut cache_bytes = options.embedding_cache_bytes(true, integrated);
@@ -1975,7 +2118,7 @@ pub(super) fn plan_engram_host_memory(
             .checked_add(scale_bytes)
             .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?
     } else if resident_scales {
-        scale_bytes
+        private_scale_bytes
     } else {
         0
     };
@@ -1988,10 +2131,16 @@ pub(super) fn plan_engram_host_memory(
     } else {
         0
     };
+    let remote_scratch_bytes = if options.embedding_table_remote.is_some() {
+        remote_scratch_bytes
+    } else {
+        0
+    };
     let total_bytes = resident_bytes
         .checked_add(staging_bytes)
         .and_then(|bytes| bytes.checked_add(cache_bytes))
         .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
+        .and_then(|bytes| bytes.checked_add(remote_scratch_bytes))
         .ok_or_else(|| {
             invalid("embedding tables, staging, and row cache exceed the memory budget")
         })?;
@@ -2002,6 +2151,7 @@ pub(super) fn plan_engram_host_memory(
         cache_bytes,
         prefetch_enabled,
         prefetch_queue_bytes,
+        remote_scratch_bytes,
         total_bytes,
     })
 }
@@ -2010,24 +2160,156 @@ pub(super) fn plan_engram_host_memory(
 /// `Storage::Hybrid` using the concrete table catalog so RAM-promoted tables are counted in
 /// `resident_bytes` (loaded before KV sizing) while only leftover disk row-cache bytes and their
 /// prefetch queues remain in `cache_bytes` / `prefetch_queue_bytes`.
+/// Aggregate checked embedding weight, scale, prefetch-queue, and remote-scratch bytes across
+/// local rank groups, then plan host memory and refine Hybrid promotion and row-cache budgets.
+/// Callers pass `integrated` explicitly (`false` in `--plan-memory`, `any_integrated` during load).
+pub(super) fn plan_engram_groups(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    engram_tokens: &[usize],
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<(
+    EngramHostPlan,
+    usize,
+    usize,
+    Vec<Vec<crate::engram::TableStoragePlan>>,
+)> {
+    plan_engram_groups_for_page_size(
+        engram,
+        engram_tokens,
+        has_scale_planes,
+        staging_bytes,
+        integrated,
+        options,
+        crate::os::page_size(),
+    )
+}
+
+pub(super) fn plan_engram_groups_for_page_size(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    engram_tokens: &[usize],
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    integrated: bool,
+    options: &LoadOptions,
+    page_size: usize,
+) -> Result<(
+    EngramHostPlan,
+    usize,
+    usize,
+    Vec<Vec<crate::engram::TableStoragePlan>>,
+)> {
+    let engram_weight_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .try_fold(0u64, |bytes, table| {
+            bytes
+                .checked_add(table.planes.weights.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("embedding table weight size overflow"))
+        })?;
+    let engram_scale_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter_map(|table| table.planes.scales.as_ref())
+        .try_fold(0u64, |bytes, plane| {
+            bytes
+                .checked_add(plane.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("embedding table scale size overflow"))
+        })?;
+    let engram_private_scale_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter_map(|table| table.planes.scales.as_ref())
+        .try_fold(0u64, |bytes, plane| {
+            bytes
+                .checked_add(plane.private_resident_bytes_for_page_size(page_size)? as u64)
+                .ok_or_else(|| invalid("embedding table private scale size overflow"))
+        })?;
+    let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, ranks)| {
+        total
+            .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
+            .ok_or_else(|| invalid("Engram prefetch queue size overflow"))
+    })?;
+    let planned_resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
+    let engram_remote_scratch_bytes = if options.embedding_table_remote.is_some() {
+        engram
+            .iter()
+            .zip(engram_tokens.iter().copied())
+            .try_fold(0u64, |total, ((index, _), tokens)| {
+                total
+                    .checked_add(crate::engram::remote_scratch_bytes(
+                        index,
+                        tokens,
+                        options.embedding_workers(),
+                        planned_resident_scales,
+                    )?)
+                    .ok_or_else(|| invalid("remote embedding scratch size overflow"))
+            })?
+    } else {
+        0
+    };
+    let base_engram_plan = plan_engram_host_memory_with_private_scales(
+        !engram.is_empty(),
+        has_scale_planes,
+        engram_weight_bytes,
+        engram_scale_bytes,
+        engram_private_scale_bytes,
+        staging_bytes,
+        engram_prefetch_queue_bytes,
+        engram_remote_scratch_bytes,
+        integrated,
+        options,
+    )?;
+    refine_hybrid_engram_plan_for_page_size(
+        base_engram_plan,
+        engram,
+        engram_tokens,
+        integrated,
+        options,
+        page_size,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn refine_hybrid_engram_plan(
+    plan: EngramHostPlan,
+    engram_groups: &[(crate::engram::Index, Vec<usize>)],
+    engram_tokens: &[usize],
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<(EngramHostPlan, usize, usize, Vec<Vec<crate::engram::TableStoragePlan>>)> {
+    refine_hybrid_engram_plan_for_page_size(
+        plan,
+        engram_groups,
+        engram_tokens,
+        integrated,
+        options,
+        crate::os::page_size(),
+    )
+}
+
+pub(super) fn refine_hybrid_engram_plan_for_page_size(
     mut plan: EngramHostPlan,
     engram_groups: &[(crate::engram::Index, Vec<usize>)],
     engram_tokens: &[usize],
     integrated: bool,
     options: &LoadOptions,
+    page_size: usize,
 ) -> Result<(EngramHostPlan, usize, usize, Vec<Vec<crate::engram::TableStoragePlan>>)> {
     if engram_groups.is_empty() {
         return Ok((plan, 0, 0, Vec::new()));
     }
     let storage = options.embedding_table_storage.unwrap_or_default();
     let loader_cache_budget = options.embedding_cache_bytes(true, integrated);
-    let planned = crate::engram::plan_groups_storage(
+    let planned = crate::engram::plan_groups_storage_for_page_size(
         engram_groups,
         engram_tokens,
         storage,
         loader_cache_budget,
         plan.resident_scales,
+        page_size,
     )?;
     if storage != crate::engram::Storage::Hybrid {
         return Ok((
@@ -3042,6 +3324,15 @@ impl NativeModel {
                 Ok((MemorySnapshot { free, total }, loaded, deferred))
             })
             .transpose()?;
+        // On discrete hosts, untouched deferred Engram buffers (such as reserved remote network
+        // scratch) are not yet reflected in MemFree; deduct them once from discrete host budgets
+        // (prefix-cache offload and async-transfer host pools) without double-counting host-VMM
+        // accounting that already sums `embedding_memory.total()`.
+        let discrete_engram_deferred = if integrated_state.is_none() {
+            embedding_memory.deferred
+        } else {
+            0
+        };
         let host_budget_for = |future: u64| -> Result<u64> {
             match integrated_state {
                 Some((memory, loaded, deferred)) => Ok(integrated_offload_host_budget(
@@ -3050,7 +3341,9 @@ impl NativeModel {
                     options.memory_limit,
                     future.saturating_add(deferred),
                 )),
-                None => Ok(flare_selene::offload::host_pool_budget(future)?),
+                None => Ok(flare_selene::offload::host_pool_budget(
+                    future.saturating_add(discrete_engram_deferred),
+                )?),
             }
         };
         let input_window = crate::offload::input_staging_bytes(&contract, |name| {
@@ -3410,9 +3703,16 @@ impl NativeModel {
                     })
                     .all(|a| (a.alignment as u64) != 0 && (a.alignment as u64).is_multiple_of(gran))
             });
+        // `host_budget_for` already deducts `discrete_engram_deferred` on discrete hosts, so
+        // subtract it here to keep `host_budget_for(used_host_before_async)` charging exactly
+        // `host_future + pool_host_charge + embedding_memory.total()` once.
         let used_host_before_async = host_future
             .saturating_add(pool_host_charge)
-            .saturating_add(embedding_memory.total());
+            .saturating_add(
+                embedding_memory
+                    .total()
+                    .saturating_sub(discrete_engram_deferred),
+            );
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
         } else {
@@ -3444,7 +3744,11 @@ impl NativeModel {
             let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
             let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
+                async_transfer_host_ram(
+                    host_future,
+                    discrete_engram_deferred,
+                    options.pool_ram_limit,
+                )
             } else {
                 (0, total_host_ram)
             };
@@ -5678,7 +5982,11 @@ mod tests {
 
         // Live OS/cgroup host RAM queried by memory.rs and worker.rs must be identical.
         let worker_total = crate::async_transfer::worker::total_host_ram_bytes();
-        let (_, memory_total) = async_transfer_host_ram(0, false);
+        let (_, memory_total) = async_transfer_host_ram(
+            0,
+            0,
+            Some(crate::runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(0))),
+        );
         assert_eq!(
             memory_total, worker_total,
             "memory.rs and worker.rs must observe the exact same host RAM total"
@@ -5979,6 +6287,7 @@ SwapTotal:              0 kB
             2 << 30,
             128 << 20,
             16 << 20,
+            0,
             true,
             &options,
         )
@@ -6086,6 +6395,7 @@ SwapTotal:              0 kB
             1 << 30,
             64 << 20,
             8 << 20,
+            0,
             true,
             &fit_opts,
         )
@@ -6099,6 +6409,7 @@ SwapTotal:              0 kB
         // 3. refine_hybrid_engram_plan: partial promotion, resident_scales=true/false,
         //    all-promoted zeroing, prefetch queue exclusion for promoted tables, and multi-group split.
         let make_table = |layer: u32, w_bytes: usize, s_bytes: usize| Table {
+            remote: crate::engram::remote::RemoteTableIdentity::default(),
             layer,
             planes: Planes::two(Plane::single(0, 0, w_bytes, 64), Plane::single(0, 0, s_bytes, 8)),
             partition: None,
@@ -6133,6 +6444,7 @@ SwapTotal:              0 kB
             15 << 20,
             4 << 20,
             2 * 64 * 8,
+            0,
             true,
             &p_opts,
         )
@@ -6158,6 +6470,7 @@ SwapTotal:              0 kB
             15 << 20,
             4 << 20,
             2 * 64 * 8,
+            0,
             true,
             &p_opts,
         )
@@ -6189,6 +6502,7 @@ SwapTotal:              0 kB
             15 << 20,
             4 << 20,
             2 * 64 * 8,
+            0,
             true,
             &p_opts,
         )
@@ -6216,6 +6530,7 @@ SwapTotal:              0 kB
             30 << 20,
             8 << 20,
             4 * 64 * 8,
+            0,
             true,
             &p_opts,
         )
@@ -6242,6 +6557,7 @@ SwapTotal:              0 kB
             30 << 20,
             8 << 20,
             4 * 64 * 8,
+            0,
             true,
             &p_opts,
         )
@@ -6278,6 +6594,7 @@ SwapTotal:              0 kB
             20 << 20,
             8 << 20,
             2 * 64 * 8,
+            0,
             true,
             &p_opts,
         )
@@ -7962,4 +8279,342 @@ Threads:\t48
             (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES
         );
     }
+
+    #[test]
+    fn remote_engram_scratch_is_charged_as_deferred_future_memory() {
+        let mut options = LoadOptions::default();
+        options.embedding_table_remote = Some("127.0.0.1:29700".into());
+        options.embedding_table_cache_bytes = Some(64 << 20);
+        let plan = plan_engram_host_memory(
+            true,
+            true,
+            10 << 30,
+            512 << 20,
+            32 << 20,
+            8 << 20,
+            12 << 20,
+            true,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(plan.remote_scratch_bytes, 12 << 20);
+        assert_eq!(plan.resident_bytes, 0);
+        let deferred_mem = plan.host_memory(true);
+        assert_eq!(deferred_mem.loaded, 0);
+        assert_eq!(deferred_mem.deferred, plan.total_bytes);
+        let eager_mem = plan.host_memory(false);
+        assert_eq!(eager_mem.deferred, 12 << 20);
+        assert_eq!(eager_mem.loaded + eager_mem.deferred, plan.total_bytes);
+    }
+
+    #[test]
+    fn sf4_discrete_host_reserves_deferred_remote_scratch_once_including_pool_ram() {
+        let mut options = LoadOptions::default();
+        options.embedding_table_remote = Some("127.0.0.1:29700".into());
+        options.embedding_table_cache_bytes = Some(0);
+        let plan_zero = plan_engram_host_memory(
+            true,
+            true,
+            10 << 30,
+            512 << 20,
+            32 << 20,
+            8 << 20,
+            0,
+            false,
+            &options,
+        )
+        .unwrap();
+        let plan_16m = plan_engram_host_memory(
+            true,
+            true,
+            10 << 30,
+            512 << 20,
+            32 << 20,
+            8 << 20,
+            16 << 20,
+            false,
+            &options,
+        )
+        .unwrap();
+        let mem_zero = plan_zero.host_memory(false);
+        let mem_16m = plan_16m.host_memory(false);
+        assert_eq!(mem_zero.deferred, 0);
+        assert_eq!(mem_16m.deferred, 16 << 20);
+
+        // Fixed host RAM snapshot with explicit `--pool-ram` (apply_reserve = false).
+        // Varying ONLY remote scratch from 0 to 16 MiB must reduce the computed discrete async
+        // pool capacity by EXACTLY 16 MiB wherever the explicit cap does not already bind.
+        let fixed_avail = 16u64 << 30;
+        let fixed_total = 64u64 << 30;
+        let host_future = 64u64 << 20;
+        let channels = [(65536u32, 32u64 << 30)];
+
+        for pool_limit in [
+            crate::runtime_core::PoolMemoryLimit(MemoryLimit::Reserve(1 << 30)),
+            crate::runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(32 << 30)),
+        ] {
+            let (avail_0, total_0) = discrete_async_host_ram_from_snapshot(
+                Some((fixed_avail, fixed_total)),
+                fixed_total,
+                host_future,
+                mem_zero.deferred,
+                Some(pool_limit),
+            );
+            let (avail_16, total_16) = discrete_async_host_ram_from_snapshot(
+                Some((fixed_avail, fixed_total)),
+                fixed_total,
+                host_future,
+                mem_16m.deferred,
+                Some(pool_limit),
+            );
+            assert_eq!(avail_0 - avail_16, 16 << 20);
+            let cap_0 = async_transfer_device_reserve_from_specs(
+                &channels,
+                avail_0,
+                total_0,
+                1,
+                Some(pool_limit),
+                false,
+            )
+            .host_cap;
+            let cap_16 = async_transfer_device_reserve_from_specs(
+                &channels,
+                avail_16,
+                total_16,
+                1,
+                Some(pool_limit),
+                false,
+            )
+            .host_cap;
+            assert_eq!(
+                cap_0 - cap_16,
+                16 << 20,
+                "explicit pool-ram limit {pool_limit:?} must drop capacity by exact 16 MiB (cap_0={cap_0}, cap_16={cap_16})"
+            );
+        }
+
+        // When an explicit byte ceiling already binds below available host RAM, capacity stays at
+        // the binding ceiling instead of over-deducting.
+        let binding_limit = crate::runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(2 << 30));
+        let (avail_0, total_0) = discrete_async_host_ram_from_snapshot(
+            Some((fixed_avail, fixed_total)),
+            fixed_total,
+            host_future,
+            0,
+            Some(binding_limit),
+        );
+        let (avail_16, total_16) = discrete_async_host_ram_from_snapshot(
+            Some((fixed_avail, fixed_total)),
+            fixed_total,
+            host_future,
+            16 << 20,
+            Some(binding_limit),
+        );
+        let cap_bind_0 = async_transfer_device_reserve_from_specs(
+            &channels,
+            avail_0,
+            total_0,
+            1,
+            Some(binding_limit),
+            false,
+        )
+        .host_cap;
+        let cap_bind_16 = async_transfer_device_reserve_from_specs(
+            &channels,
+            avail_16,
+            total_16,
+            1,
+            Some(binding_limit),
+            false,
+        )
+        .host_cap;
+        assert_eq!(cap_bind_0, 2 << 30);
+        assert_eq!(cap_bind_16, 2 << 30);
+    }
+
+    #[test]
+    fn r6_b3_client_resident_scales_budget_uses_physical_page_extents_across_4k_16k_64k() {
+        use crate::engram::{Index, Plane, PlaneSegment, Planes, Table, remote::RemoteTableIdentity};
+
+        // 64 separate tables, each with a 4 KiB scale plane (and a partial-page case).
+        let tables: Vec<Table> = (0..64u32)
+            .map(|layer| Table {
+                layer,
+                remote: RemoteTableIdentity::default(),
+                planes: Planes {
+                    weights: Plane::from_segments(
+                        vec![PlaneSegment {
+                            file: 0,
+                            offset: 0,
+                            nbytes: 128 << 10,
+                        }],
+                        256,
+                    )
+                    .unwrap(),
+                    scales: Some(
+                        Plane::from_segments(
+                            vec![PlaneSegment {
+                                file: 0,
+                                offset: 0,
+                                nbytes: 4096,
+                            }],
+                            8,
+                        )
+                        .unwrap(),
+                    ),
+                },
+                partition: None,
+                heads: 1,
+                per_rank: false,
+                weights: format!("w{layer}"),
+                scales: Some(format!("s{layer}")),
+                hashes: format!("h{layer}"),
+                event: format!("e{layer}"),
+                request: None,
+                prefetch: None,
+            })
+            .collect();
+        let groups = vec![(Index { tables }, vec![0usize])];
+        let tokens = vec![16usize];
+
+        let mut opts_on = LoadOptions::default();
+        opts_on.embedding_table_remote = Some("127.0.0.1:29700".into());
+        opts_on.embedding_table_cache_bytes = Some(0);
+        opts_on.embedding_table_resident_scales = Some(true);
+
+        let mut opts_off = opts_on.clone();
+        opts_off.embedding_table_resident_scales = Some(false);
+
+        for (page_size, expected_scale_resident) in [
+            (4096usize, 64 * 4096u64),
+            (16384usize, 64 * 16384u64),
+            (65536usize, 64 * 65536u64),
+        ] {
+            let (plan_on, _, _, _) = plan_engram_groups_for_page_size(
+                &groups,
+                &tokens,
+                true,
+                0,
+                false,
+                &opts_on,
+                page_size,
+            )
+            .unwrap();
+            assert!(plan_on.resident_scales);
+            assert_eq!(
+                plan_on.resident_bytes, expected_scale_resident,
+                "resident scales ON at page_size={page_size} must charge physical extents"
+            );
+
+            let (plan_off, _, _, _) = plan_engram_groups_for_page_size(
+                &groups,
+                &tokens,
+                true,
+                0,
+                false,
+                &opts_off,
+                page_size,
+            )
+            .unwrap();
+            assert!(!plan_off.resident_scales);
+            assert_eq!(plan_off.resident_bytes, 0);
+        }
+
+        // Local Hybrid promotion threshold stays in 4 KiB file-block units while unpromoted
+        // tables with resident scales charge physical page extents.
+        let mut opts_hybrid = LoadOptions::default();
+        opts_hybrid.embedding_table_storage = Some(crate::engram::Storage::Hybrid);
+        opts_hybrid.embedding_table_resident_scales = Some(true);
+        opts_hybrid.embedding_table_cache_bytes = Some(128 << 10); // promotes exactly 1 table (128 KiB weight)
+        let (hybrid_64k, resident_tables, total_tables, _) = plan_engram_groups_for_page_size(
+            &groups,
+            &tokens,
+            true,
+            0,
+            false,
+            &opts_hybrid,
+            65536,
+        )
+        .unwrap();
+        assert_eq!(total_tables, 64);
+        assert_eq!(resident_tables, 1);
+        // 1 promoted table (128 KiB weights + 4 KiB scales in file-block units) + 63 unpromoted
+        // tables with private resident scales (63 * 64 KiB physical pages).
+        assert_eq!(
+            hybrid_64k.resident_bytes,
+            (128 << 10) + 4096 + 63 * 65536
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b2_local_consumers_keep_bounded_best_effort_policy_while_server_fails_closed() {
+        let base = std::env::temp_dir().join(format!("helios-b2-local-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("cgroup");
+        let leaf = root.join("app");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+
+        std::fs::write(root.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(leaf.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), format!("{}\n", 8 * gib)).unwrap();
+        std::fs::write(leaf.join("memory.current"), format!("{}\n", 7 * gib)).unwrap();
+        // Unreadable memory.stat (directory -> EISDIR on read_to_string).
+        std::fs::create_dir(leaf.join("memory.stat")).unwrap();
+        let proc_file = base.join("proc_cgroup");
+        std::fs::write(&proc_file, "0::/app\n").unwrap();
+
+        // 1. Strict server admission fails closed through Selene.
+        assert!(
+            host_ram_snapshot_checked_from_cgroup_at(32 * gib, 64 * gib, &proc_file, &root).is_err()
+        );
+
+        // 2. Local best-effort snapshot retains the finite 1 GiB free / 8 GiB total bound
+        //    (zero reclaimable) instead of collapsing to None.
+        let local_snap =
+            host_ram_bytes_from_cgroup_at(32 * gib, 64 * gib, &proc_file, &root)
+                .expect("best-effort local snapshot must retain finite cgroup bound");
+        assert_eq!(local_snap, MemorySnapshot { free: gib, total: 8 * gib });
+
+        // 3. Discrete transfer sizing receives finite nonzero budget instead of 0.
+        let (xfer_avail, xfer_total) = discrete_async_host_ram_from_snapshot(
+            Some((local_snap.free, local_snap.total)),
+            64 * gib,
+            0,
+            0,
+            Some(super::super::PoolMemoryLimit(super::super::MemoryLimit::Bytes(512 * mib))),
+        );
+        assert_eq!(xfer_avail, gib);
+        assert_eq!(xfer_total, 8 * gib);
+
+        // 4. Level-1 sleep backup accepts a bounded backup fitting within 1 GiB - headroom,
+        //    and rejects an oversized backup rather than failing with "cannot verify".
+        assert!(
+            super::super::sleep::validate_level1_host_headroom(64 * mib, Some(local_snap)).is_ok()
+        );
+        let sleep_err =
+            super::super::sleep::validate_level1_host_headroom(2 * gib, Some(local_snap))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            sleep_err.contains("insufficient available host RAM"),
+            "bounded snapshot must enforce finite cap, got: {sleep_err}"
+        );
+
+        // 5. Missing memory.current under a finite 8 GiB cap: strict fails closed while local
+        //    best-effort still bounds total and free to 8 GiB.
+        std::fs::remove_file(leaf.join("memory.current")).unwrap();
+        let _ = std::fs::remove_dir(leaf.join("memory.stat"));
+        assert!(
+            host_ram_snapshot_checked_from_cgroup_at(32 * gib, 64 * gib, &proc_file, &root).is_err()
+        );
+        let bounded = host_ram_bytes_from_cgroup_at(32 * gib, 64 * gib, &proc_file, &root)
+            .expect("missing memory.current must still clamp total to finite cgroup limit");
+        assert_eq!(bounded, MemorySnapshot { free: 8 * gib, total: 8 * gib });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

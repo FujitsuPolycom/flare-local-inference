@@ -193,6 +193,7 @@ pub(crate) struct RuntimeIdentity {
     adaptive_verification: Option<bool>,
     embedding_table_storage: Option<Storage>,
     embedding_table_cache_bytes: Option<u64>,
+    embedding_table_remote: Option<String>,
     prefix_cache: flare_helios::offload::PrefixCacheOffload,
     prefix_cache_background_batch_bytes: usize,
 }
@@ -212,6 +213,7 @@ impl RuntimeIdentity {
             adaptive_verification: options.adaptive_verification,
             embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
+            embedding_table_remote: options.embedding_table_remote.clone(),
             prefix_cache: options.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: options
                 .prefix_cache_background_batch_bytes
@@ -232,6 +234,12 @@ mod tests {
         runtime.gpu = 1;
         runtime.validate().unwrap();
         assert_ne!(initial, RuntimeIdentity::new(&runtime, &options).unwrap());
+        let mut remote_opts = LoadOptions::default();
+        remote_opts.embedding_table_remote = Some("127.0.0.1:29700".into());
+        assert_ne!(
+            RuntimeIdentity::new(&runtime, &options).unwrap(),
+            RuntimeIdentity::new(&runtime, &remote_opts).unwrap()
+        );
         runtime.gpu = -1;
         assert!(runtime.validate().is_err());
     }

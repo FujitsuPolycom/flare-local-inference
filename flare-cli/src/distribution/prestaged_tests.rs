@@ -539,6 +539,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
             free: 200 * GIB,
             total: 256 * GIB,
         }),
+        page_size: None,
     };
 
     // Case 1: Rank 0 initially opens resident (96 GiB), peer 1 joins with 32 GiB -> cluster

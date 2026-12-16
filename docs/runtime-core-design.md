@@ -417,6 +417,18 @@ is finalized. Flare sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and
 JIT-compiling PTX), and defaults `CUDA_DEVICE_MAX_CONNECTIONS=32` when
 selecting more than one local GPU unless already set to a non-empty value.
 
+**Standalone remote Engram server (`flare engram-serve`).** `flare engram-serve`
+verifies selected signed local Engram companions from a payload core into
+read-only private host DRAM before binding its TCP listener (`FLENG\x01`).
+For multi-deployment payload cores, callers select a deployment by authenticated
+`--deployment ID` or unique `--tensor-parallel N` (conflicting values are
+rejected) using a single opened metadata handle so concurrent replacement on
+disk cannot switch deployments between catalog inspection and companion loading.
+Trust verification is explicitly offline-only: signatures are checked against
+explicit `--publisher-keys`, development, embedded, or locally remembered
+`--trust-store` profiles without performing online publisher key-list
+revocation lookups.
+
 **Deployment selection and async pool sizing.** When a payload core offers
 multiple deployments for one TP size, callers may pin one directly with
 `--deployment ID` (bypassing automatic selection and multi-host cluster

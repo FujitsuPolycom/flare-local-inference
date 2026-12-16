@@ -235,6 +235,11 @@ pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
     (available.min(total), total)
 }
 
+/// Strict cgroup memory clamp; Windows has no Linux cgroup hierarchy.
+pub fn clamp_cgroup_memory_strict(available: u64, total: u64) -> io::Result<(u64, u64)> {
+    Ok((available.min(total), total))
+}
+
 /// Total physical host memory in bytes, when reportable by the operating system.
 pub fn total_host_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

@@ -18,7 +18,10 @@ use flare_helios::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
-    runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{
+        KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit,
+        parse_embedding_table_remote,
+    },
 };
 
 /// The serving option that routes every peer over subnets every rank holds.
@@ -79,6 +82,68 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+    /// Serve one signed core's auxiliary embedding tables from private RAM over TCP (`FLENG\x01`).
+    /// Requires trusted local storage, servers, and networking. Uses offline-only trust
+    /// verification against explicit, development, embedded, or locally remembered profiles
+    /// without online publisher key-list revocation lookups.
+    EngramServe(EngramServe),
+}
+
+fn parse_engram_serve_storage(value: &str) -> Result<String, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "ram" => Ok("ram".to_owned()),
+        other => Err(format!("invalid --storage value {other:?} (expected 'ram')")),
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct EngramServe {
+    /// Local core path or MODEL[@VERSION] reference to host.
+    #[arg(value_name = "CORE|MODEL[@VERSION]")]
+    pub core: PathBuf,
+
+    /// TCP address to listen on for remote embedding-table clients on a trusted network.
+    #[arg(long, value_name = "IP:PORT", default_value = "127.0.0.1:29700")]
+    pub listen: SocketAddr,
+
+    /// Backing storage mode: `ram` (single-pass SHA-256 verified read-only private host DRAM).
+    #[arg(long, value_name = "ram", default_value = "ram", value_parser = parse_engram_serve_storage)]
+    pub storage: String,
+
+    /// Serve only these zero-based table indices (comma-separated, e.g. `0` or `0,1`).
+    #[arg(long, value_name = "IDX,...", value_delimiter = ',')]
+    pub tables: Option<Vec<usize>>,
+
+    /// Serve only these partition shard ranks (comma-separated, e.g. `0,1`).
+    #[arg(long, value_name = "RANK,...", value_delimiter = ',')]
+    pub shards: Option<Vec<usize>>,
+
+    /// Select a specific deployment by authenticated deployment ID for a multi-deployment core.
+    #[arg(long, value_name = "ID")]
+    pub deployment: Option<String>,
+
+    /// Select a deployment by tensor-parallel size for a multi-deployment payload core.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub tensor_parallel: Option<u32>,
+
+    /// Maximum simultaneous client TCP connections [default: 256, clamped to host/cgroup RAM and process FD headroom].
+    #[arg(long, value_name = "N")]
+    pub max_connections: Option<NonZeroUsize>,
+
+    /// Additional publisher verification profiles (JSON). Offline-only verification: no online
+    /// publisher revocation list lookup is performed.
+    /// Development cores default to ~/.config/flare/development-publisher.json.
+    #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+    pub publisher_keys: Vec<PathBuf>,
+
+    /// Persistent trust file whose locally remembered publisher keys apply offline
+    /// [default: ~/.config/flare/trust.toml]. No online publisher revocation lookup is performed.
+    #[arg(long, value_name = "PATH")]
+    pub trust_store: Option<PathBuf>,
+
+    /// Model storage directory [default: paths.core_cache, else ~/.cache/flare/cores].
+    #[arg(aliases = ["model-cache", "package-cache"], long, value_name = "PATH", help_heading = "Model storage")]
+    pub core_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1471,7 +1536,7 @@ pub struct ServingOptions {
     pub embedding_table_cache_size: Option<u64>,
 
     /// Retain embedding scales in host RAM while weights remain on disk; adds to the row-cache budget.
-    /// Enabled by default on discrete GPUs; disabled on unified-memory GPUs.
+    /// Enabled by default on discrete GPUs with local disk storage; disabled on unified-memory GPUs and when --embedding-table-remote is set.
     #[arg(
         long,
         overrides_with = "no_embedding_table_resident_scales",
@@ -1479,7 +1544,7 @@ pub struct ServingOptions {
     )]
     pub embedding_table_resident_scales: bool,
 
-    /// Read embedding scales from disk instead of retaining them in host RAM.
+    /// Fetch embedding scales from disk (or over TCP when --embedding-table-remote is set) instead of retaining them in host RAM.
     #[arg(
         long,
         overrides_with = "embedding_table_resident_scales",
@@ -1492,10 +1557,20 @@ pub struct ServingOptions {
     #[arg(long, help_heading = "Serving options")]
     pub no_embedding_table_prefetch: bool,
 
-    /// Disk workers per embedding table; shares a fixed I/O budget [default: 4 on Windows, 1 elsewhere].
+    /// Workers per embedding table: disk I/O workers (sharing a fixed I/O budget) or persistent TCP lanes when --embedding-table-remote is set [default: 4 on Windows, 1 elsewhere].
     #[arg(long, value_name = "N", help_heading = "Advanced serving options",
         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
     pub embedding_table_workers: Option<usize>,
+
+    /// Standalone remote Engram TCP server endpoint(s) (`HOST:PORT[,HOST:PORT,...]` or `[IPV6]:PORT`) on a trusted network.
+    /// Individual returned rows and the TCP peer are unauthenticated; requires trusted servers and networking.
+    #[arg(
+        long,
+        value_name = "HOST:PORT[,HOST:PORT,...]",
+        value_parser = parse_embedding_table_remote,
+        help_heading = "Serving options"
+    )]
+    pub embedding_table_remote: Option<String>,
 
     /// Maximum drafts per round; 0 disables speculation [default: core setting].
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
@@ -1746,6 +1821,7 @@ impl Run {
                 no_embedding_table_resident_scales: false,
                 no_embedding_table_prefetch: false,
                 embedding_table_workers: None,
+                embedding_table_remote: None,
                 mtp_draft_tokens: None,
                 mtp_verification_token_budget: None,
                 mtp_max_verification_token_budget: None,
@@ -1786,6 +1862,18 @@ impl Run {
 }
 
 impl ServingOptions {
+    pub fn engram_requirement(&self) -> flare_helios::runtime_core::EngramPayloadRequirement {
+        if self.embedding_table_remote.is_some() {
+            if self.embedding_table_resident_scales {
+                flare_helios::runtime_core::EngramPayloadRequirement::ScalesOnly
+            } else {
+                flare_helios::runtime_core::EngramPayloadRequirement::None
+            }
+        } else {
+            flare_helios::runtime_core::EngramPayloadRequirement::All
+        }
+    }
+
     pub fn select_gpus(&mut self, local_ranks: usize) {
         if self.gpus.is_empty() {
             self.gpus = (0..local_ranks as i32).collect();
@@ -1872,6 +1960,9 @@ impl ServingOptions {
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
         }
+        if let Some(remote) = &self.embedding_table_remote {
+            options.extend(["--embedding-table-remote".into(), remote.clone()]);
+        }
         if let Some(bytes) = self.embedding_table_cache_size {
             options.extend(["--embedding-table-cache-size".into(), bytes.to_string()]);
         }
@@ -1946,6 +2037,7 @@ impl ServingOptions {
             },
             no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
+            embedding_table_remote: self.embedding_table_remote.clone(),
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
             mtp_verification_token_budget: self
@@ -4159,5 +4251,157 @@ mod cache_cli_tests {
         };
         assert!(orbit_run.dry_run);
         assert!(!orbit_run.run_args().plan_memory);
+    }
+
+    #[test]
+    fn embedding_table_remote_parses_validates_and_forwards_to_ranks() {
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-remote",
+            "10.0.0.5:29700",
+            "--embedding-table-workers",
+            "4",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            run.load_options().embedding_table_remote.as_deref(),
+            Some("10.0.0.5:29700")
+        );
+        let forwarded = run.rank_options();
+        assert!(forwarded
+            .windows(2)
+            .any(|w| w == ["--embedding-table-remote", "10.0.0.5:29700"]));
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-remote",
+            "bad-address",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn engram_serve_subcommand_parses_and_validates() {
+        let cli = Cli::try_parse_from([
+            "flare",
+            "engram-serve",
+            "model-a.flare",
+            "--listen",
+            "0.0.0.0:29700",
+            "--storage",
+            "ram",
+            "--tables",
+            "0,1",
+            "--shards",
+            "0,1",
+            "--tensor-parallel",
+            "4",
+            "--max-connections",
+            "32",
+            "--publisher-keys",
+            "/tmp/pub.json",
+            "--trust-store",
+            "/tmp/trust.toml",
+            "--core-cache",
+            "/tmp/cores",
+        ])
+        .unwrap();
+        let Command::EngramServe(args) = cli.command else {
+            panic!("expected engram-serve");
+        };
+        assert_eq!(args.core, PathBuf::from("model-a.flare"));
+        assert_eq!(args.listen, "0.0.0.0:29700".parse::<SocketAddr>().unwrap());
+        assert_eq!(args.storage, "ram");
+        assert_eq!(args.tables, Some(vec![0, 1]));
+        assert_eq!(args.shards, Some(vec![0, 1]));
+        assert_eq!(args.tensor_parallel, Some(4));
+        assert_eq!(args.max_connections.map(NonZeroUsize::get), Some(32));
+        assert_eq!(args.publisher_keys, vec![PathBuf::from("/tmp/pub.json")]);
+        assert_eq!(args.trust_store, Some(PathBuf::from("/tmp/trust.toml")));
+        assert_eq!(args.core_cache, Some(PathBuf::from("/tmp/cores")));
+
+        assert!(Cli::try_parse_from([
+            "flare",
+            "engram-serve",
+            "model-a.flare",
+            "model-b.flare",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "engram-serve",
+            "model.flare",
+            "--storage",
+            "mmap",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "engram-serve",
+            "model.flare",
+            "--storage",
+            "nvme",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "engram-serve",
+            "model.flare",
+            "--max-connections",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "engram-serve",
+            "model.flare",
+            "--tensor-parallel",
+            "0",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn serving_options_engram_requirement_tracks_remote_and_resident_scales() {
+        use flare_helios::runtime_core::EngramPayloadRequirement;
+        let parse_req = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Run(run) = cli.command else { panic!("expected run") };
+            run.serving.engram_requirement()
+        };
+        assert_eq!(parse_req(&["flare", "run", "model"]), EngramPayloadRequirement::All);
+        assert_eq!(
+            parse_req(&["flare", "run", "model", "--embedding-table-remote", "127.0.0.1:29700"]),
+            EngramPayloadRequirement::None
+        );
+        assert_eq!(
+            parse_req(&[
+                "flare",
+                "run",
+                "model",
+                "--embedding-table-remote",
+                "127.0.0.1:29700",
+                "--embedding-table-resident-scales",
+            ]),
+            EngramPayloadRequirement::ScalesOnly
+        );
+        assert_eq!(
+            parse_req(&[
+                "flare",
+                "run",
+                "model",
+                "--embedding-table-remote",
+                "127.0.0.1:29700",
+                "--embedding-table-resident-scales",
+                "--no-embedding-table-resident-scales",
+            ]),
+            EngramPayloadRequirement::None
+        );
     }
 }

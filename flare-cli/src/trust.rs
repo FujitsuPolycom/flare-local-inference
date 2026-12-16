@@ -60,6 +60,7 @@ fn build_capability_selection(
     let rank0 = flare_helios::runtime_core::RankCapability {
         device: devices.first().copied(),
         host_ram,
+        page_size: Some(flare_helios::runtime_core::host_page_size()),
     };
     (
         flare_helios::runtime_core::CapabilitySelection {
@@ -196,6 +197,7 @@ fn load_with(
         (None, flare_helios::runtime_core::RankCapability::default())
     };
     phase.detail("checking signatures");
+    let engram_requirement = args.serving.engram_requirement();
     let review = flare::trust::review(
         root,
         &ReviewOptions {
@@ -207,6 +209,7 @@ fn load_with(
             tensor_parallel,
             deployment_id: deployment_id.map(str::to_owned),
             capability_selection,
+            engram_requirement,
         },
     )?;
     let signatures = review.core().signature_count();

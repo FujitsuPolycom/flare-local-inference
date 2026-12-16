@@ -345,3 +345,22 @@
     prefix-cache hits ending inside an atomic image envelope remain unverified.
     Close when the remaining hardware targets, model variants, and partial-span
     prefix-cache behavior are qualified or explicitly rejected.
+
+[ ] Qualify remote Engram serving (`flare engram-serve` + `flare run --embedding-table-remote`)
+    on 4-Spark GB10 (SM121 unified DRAM, including deferred row-cache and explicit `--pool-ram`)
+    and 4x RTX PRO 6000 (SM120 discrete host RAM) against matched local Disk, RAM, and Hybrid
+    controls on signed cores. Close when exact row and output parity, 8,192- and 16,384-token
+    chunks, repeat traffic, cancellation, reconnect, coordinated shutdown, per-rank and server
+    RSS/VmSwap, latency spread, throughput, Prometheus counters, and drain logs pass on both
+    clusters.
+
+[ ] Qualify remote Engram server and client physical-extent admission on live 64 KiB page
+    SM103/Grace and aarch64 Linux hosts, and qualify native Windows GPU/TCP remote Engram
+    serving beyond CPU loopback and Winsock unit tests. Close each target when native builds
+    and live signed-core serving pass on that platform.
+
+[ ] Qualify silent peer network partition recovery (link loss without TCP FIN or RST) at
+    `flare engram-serve --max-connections` capacity so OS TCP keepalive reclaims dead-peer
+    permits under real network blackholing, and implement cold partial Hugging Face Hub closure
+    downloads that omit unrequired Engram weights when `--embedding-table-remote` is set
+    (cold Hub fetches currently download full closures).

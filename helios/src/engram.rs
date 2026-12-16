@@ -10,6 +10,9 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(test)]
+pub(crate) use reader::private_mapping_extent_for_page_size;
+pub mod remote;
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -19,7 +22,14 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes};
+#[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
+pub(crate) use reader::{
+    LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes, Resident, UnsealedResident,
+    private_resident_plane_bytes_for_page_size, resident_plane_file_bytes,
+};
+#[cfg(test)]
+pub(crate) use reader::{Reader, RowCacheInit};
+pub(crate) use remote::remote_scratch_bytes;
 pub use reader::default_gather_threads;
 #[cfg(feature = "server")]
 use std::fmt::Write;
@@ -38,6 +48,7 @@ enum GatherOutcome {
     Ram,
     Cache,
     Disk,
+    Remote,
     Mixed,
 }
 
@@ -46,10 +57,12 @@ pub(crate) struct Stats {
     gathers_ram: AtomicU64,
     gathers_cache: AtomicU64,
     gathers_disk: AtomicU64,
+    gathers_remote: AtomicU64,
     gathers_mixed: AtomicU64,
     gather_ram_ns: AtomicU64,
     gather_cache_ns: AtomicU64,
     gather_disk_ns: AtomicU64,
+    gather_remote_ns: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -65,6 +78,10 @@ pub(crate) struct Stats {
     disk_complete_ns: AtomicU64,
     prefetch_rows_loaded: AtomicU64,
     prefetch_errors: AtomicU64,
+    pub(crate) remote_requests: AtomicU64,
+    pub(crate) remote_rows: AtomicU64,
+    pub(crate) remote_bytes: AtomicU64,
+    pub(crate) remote_wait_ns: AtomicU64,
 }
 
 impl Stats {
@@ -75,11 +92,13 @@ impl Stats {
         ram_ns: u64,
         cache_ns: u64,
         disk_ns: u64,
+        remote_ns: u64,
     ) {
         let outcome_counter = match outcome {
             GatherOutcome::Ram => &self.gathers_ram,
             GatherOutcome::Cache => &self.gathers_cache,
             GatherOutcome::Disk => &self.gathers_disk,
+            GatherOutcome::Remote => &self.gathers_remote,
             GatherOutcome::Mixed => &self.gathers_mixed,
         };
         outcome_counter.fetch_add(count, Ordering::Relaxed);
@@ -92,6 +111,9 @@ impl Stats {
         if disk_ns != 0 {
             self.gather_disk_ns.fetch_add(disk_ns, Ordering::Relaxed);
         }
+        if remote_ns != 0 {
+            self.gather_remote_ns.fetch_add(remote_ns, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -100,6 +122,7 @@ impl Stats {
             .load(Ordering::Relaxed)
             .saturating_add(self.gathers_cache.load(Ordering::Relaxed))
             .saturating_add(self.gathers_disk.load(Ordering::Relaxed))
+            .saturating_add(self.gathers_remote.load(Ordering::Relaxed))
             .saturating_add(self.gathers_mixed.load(Ordering::Relaxed))
     }
 
@@ -109,6 +132,7 @@ impl Stats {
             .load(Ordering::Relaxed)
             .saturating_add(self.gather_cache_ns.load(Ordering::Relaxed))
             .saturating_add(self.gather_disk_ns.load(Ordering::Relaxed))
+            .saturating_add(self.gather_remote_ns.load(Ordering::Relaxed))
     }
 
     #[cfg(all(test, feature = "server"))]
@@ -122,6 +146,7 @@ impl Stats {
         self.gathers_ram.store(gathers, Ordering::Relaxed);
         self.gathers_cache.store(0, Ordering::Relaxed);
         self.gathers_disk.store(0, Ordering::Relaxed);
+        self.gathers_remote.store(0, Ordering::Relaxed);
         self.gathers_mixed.store(0, Ordering::Relaxed);
         self.cache_bytes.store(cache_bytes, Ordering::Relaxed);
         self.prefetch_rows_loaded
@@ -136,10 +161,10 @@ impl Stats {
         [ram, cache, disk, mixed]: [u64; 4],
         [ram_ns, cache_ns, disk_ns]: [u64; 3],
     ) {
-        self.record_gather(ram, GatherOutcome::Ram, ram_ns, 0, 0);
-        self.record_gather(cache, GatherOutcome::Cache, 0, cache_ns, 0);
-        self.record_gather(disk, GatherOutcome::Disk, 0, 0, disk_ns);
-        self.record_gather(mixed, GatherOutcome::Mixed, 0, 0, 0);
+        self.record_gather(ram, GatherOutcome::Ram, ram_ns, 0, 0, 0);
+        self.record_gather(cache, GatherOutcome::Cache, 0, cache_ns, 0, 0);
+        self.record_gather(disk, GatherOutcome::Disk, 0, 0, disk_ns, 0);
+        self.record_gather(mixed, GatherOutcome::Mixed, 0, 0, 0, 0);
     }
 
     #[cfg(all(test, feature = "server"))]
@@ -158,25 +183,37 @@ impl Stats {
     #[cfg(feature = "server")]
     fn render_iter<'a>(stores: impl Iterator<Item = &'a Self> + Clone, text: &mut String) {
         type Field = fn(&Stats) -> &AtomicU64;
-        let (mut ram_gathers, mut cache_gathers, mut disk_gathers, mut mixed_gathers) =
-            (0u64, 0u64, 0u64, 0u64);
-        let (mut ram_ns, mut cache_ns, mut disk_ns) = (0u64, 0u64, 0u64);
+        let (
+            mut ram_gathers,
+            mut cache_gathers,
+            mut disk_gathers,
+            mut remote_gathers,
+            mut mixed_gathers,
+        ) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut ram_ns, mut cache_ns, mut disk_ns, mut remote_ns) = (0u64, 0u64, 0u64, 0u64);
         for stats in stores.clone() {
             ram_gathers = ram_gathers.saturating_add(stats.gathers_ram.load(Ordering::Relaxed));
             cache_gathers =
                 cache_gathers.saturating_add(stats.gathers_cache.load(Ordering::Relaxed));
             disk_gathers = disk_gathers.saturating_add(stats.gathers_disk.load(Ordering::Relaxed));
+            remote_gathers =
+                remote_gathers.saturating_add(stats.gathers_remote.load(Ordering::Relaxed));
             mixed_gathers =
                 mixed_gathers.saturating_add(stats.gathers_mixed.load(Ordering::Relaxed));
             ram_ns = ram_ns.saturating_add(stats.gather_ram_ns.load(Ordering::Relaxed));
             cache_ns = cache_ns.saturating_add(stats.gather_cache_ns.load(Ordering::Relaxed));
             disk_ns = disk_ns.saturating_add(stats.gather_disk_ns.load(Ordering::Relaxed));
+            remote_ns = remote_ns.saturating_add(stats.gather_remote_ns.load(Ordering::Relaxed));
         }
         let total_gathers = ram_gathers
             .saturating_add(cache_gathers)
             .saturating_add(disk_gathers)
+            .saturating_add(remote_gathers)
             .saturating_add(mixed_gathers);
-        let total_gather_ns = ram_ns.saturating_add(cache_ns).saturating_add(disk_ns);
+        let total_gather_ns = ram_ns
+            .saturating_add(cache_ns)
+            .saturating_add(disk_ns)
+            .saturating_add(remote_ns);
         let _ = writeln!(
             text,
             "# HELP flare_engram_gathers_total Embedding row gathers, excluding the wait for GPU-produced IDs.
@@ -268,14 +305,38 @@ flare_engram_gather_nanoseconds_total {total_gather_ns}"
             (
                 "prefetch_rows_loaded_total",
                 "counter",
-                "Row-cache misses loaded from disk by advisory warming before a real gather requested them.",
+                "Row-cache misses loaded from storage (local disk or remote TCP) by advisory warming before a real gather requested them.",
                 (|s: &Self| &s.prefetch_rows_loaded) as Field,
             ),
             (
                 "prefetch_errors_total",
                 "counter",
-                "Disk errors ignored by advisory warming; real gathers still report storage failures.",
+                "Storage errors ignored by advisory warming; real gathers still report storage failures.",
                 (|s: &Self| &s.prefetch_errors) as Field,
+            ),
+            (
+                "remote_requests_total",
+                "counter",
+                "Completed remote TCP embedding gather requests, including startup samples and advisory warming misses.",
+                (|s: &Self| &s.remote_requests) as Field,
+            ),
+            (
+                "remote_rows_total",
+                "counter",
+                "Non-padding embedding rows requested over remote TCP.",
+                (|s: &Self| &s.remote_rows) as Field,
+            ),
+            (
+                "remote_bytes_total",
+                "counter",
+                "Payload bytes received from remote TCP embedding servers.",
+                (|s: &Self| &s.remote_bytes) as Field,
+            ),
+            (
+                "remote_wait_nanoseconds_total",
+                "counter",
+                "Cumulative worker wall time waiting on remote TCP embedding gathers.",
+                (|s: &Self| &s.remote_wait_ns) as Field,
             ),
         ] {
             let total = stores.clone().fold(0u64, |acc, stats| {
@@ -288,9 +349,14 @@ flare_engram_gather_nanoseconds_total {total_gather_ns}"
         }
         let _ = writeln!(
             text,
-            "# HELP flare_engram_gather_source_nanoseconds_total Wall time staging foreground embedding row gathers before signaling readiness by delivery phase: ram (resident tables and uncached padding-only gathers), cache (row-cache lookup and hit staging), and disk (foreground disk fetches and miss staging, including resident scale copies for disk-fetched rows). Excludes advisory warming and deferred row-cache insertion; sums to flare_engram_gather_nanoseconds_total for tables owned by this process.\n# TYPE flare_engram_gather_source_nanoseconds_total counter"
+            "# HELP flare_engram_gather_source_nanoseconds_total Wall time staging foreground embedding row gathers before signaling readiness by delivery phase: ram (resident tables and uncached padding-only gathers), cache (row-cache lookup and hit staging), disk (foreground local disk fetches and miss staging), and remote (foreground remote TCP fetches and miss staging). Excludes advisory warming and deferred row-cache insertion; sums to flare_engram_gather_nanoseconds_total for tables owned by this process.\n# TYPE flare_engram_gather_source_nanoseconds_total counter"
         );
-        for (source, total) in [("ram", ram_ns), ("cache", cache_ns), ("disk", disk_ns)] {
+        for (source, total) in [
+            ("ram", ram_ns),
+            ("cache", cache_ns),
+            ("disk", disk_ns),
+            ("remote", remote_ns),
+        ] {
             let _ = writeln!(
                 text,
                 "flare_engram_gather_source_nanoseconds_total{{source=\"{source}\"}} {total}"
@@ -298,12 +364,13 @@ flare_engram_gather_nanoseconds_total {total_gather_ns}"
         }
         let _ = writeln!(
             text,
-            "# HELP flare_engram_gather_outcomes_total Foreground embedding row gathers by delivery outcome: ram (resident tables or uncached padding-only gathers), cache (row-cache hits without disk reads, or cached padding-only gathers), disk (disk reads without row-cache hits), and mixed (row-cache hits and disk reads in the same gather or coalesced multi-lane batch). Sums to flare_engram_gathers_total for tables owned by this process.\n# TYPE flare_engram_gather_outcomes_total counter"
+            "# HELP flare_engram_gather_outcomes_total Foreground embedding row gathers by delivery outcome: ram (resident tables or uncached padding-only gathers), cache (row-cache hits without misses, or cached padding-only gathers), disk (local disk reads without row-cache hits), remote (remote TCP fetches without row-cache hits), and mixed (row-cache hits and local disk or remote misses in the same gather or coalesced multi-lane batch). Sums to flare_engram_gathers_total for tables owned by this process.\n# TYPE flare_engram_gather_outcomes_total counter"
         );
         for (outcome, total) in [
             ("ram", ram_gathers),
             ("cache", cache_gathers),
             ("disk", disk_gathers),
+            ("remote", remote_gathers),
             ("mixed", mixed_gathers),
         ] {
             let _ = writeln!(
@@ -346,12 +413,31 @@ pub(crate) struct GroupsStoragePlan {
     pub(crate) cache_bytes: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn plan_groups_storage(
     groups: &[(Index, Vec<usize>)],
     group_tokens: &[usize],
     storage: Storage,
     cache_bytes: u64,
     resident_scales: bool,
+) -> Result<GroupsStoragePlan> {
+    plan_groups_storage_for_page_size(
+        groups,
+        group_tokens,
+        storage,
+        cache_bytes,
+        resident_scales,
+        crate::os::page_size(),
+    )
+}
+
+pub(crate) fn plan_groups_storage_for_page_size(
+    groups: &[(Index, Vec<usize>)],
+    group_tokens: &[usize],
+    storage: Storage,
+    cache_bytes: u64,
+    resident_scales: bool,
+    page_size: usize,
 ) -> Result<GroupsStoragePlan> {
     if groups.len() != group_tokens.len() {
         return Err("embedding group token capacity count mismatch".into());
@@ -426,7 +512,7 @@ pub(crate) fn plan_groups_storage(
                     && let Some(scale_plane) = &table.planes.scales
                 {
                     resident_bytes = resident_bytes
-                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .checked_add(scale_plane.private_resident_bytes_for_page_size(page_size)? as u64)
                         .ok_or("resident embedding tables exceed the memory budget")?;
                 }
                 let share = usize::try_from(
@@ -567,7 +653,7 @@ pub(crate) fn plan_groups_storage(
                     && let Some(scale_plane) = &table.planes.scales
                 {
                     resident_bytes = resident_bytes
-                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .checked_add(scale_plane.private_resident_bytes_for_page_size(page_size)? as u64)
                         .ok_or("resident embedding tables exceed the memory budget")?;
                 }
                 total_cache_bytes = total_cache_bytes
@@ -608,6 +694,7 @@ pub(crate) fn plan_table_storage(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
     pub(crate) layer: u32,
+    pub(crate) remote: remote::RemoteTableIdentity,
     pub(crate) planes: Planes,
     /// Owning partition rank (`None` for shared tables); keeps partitioned delivery groups distinct.
     pub(crate) partition: Option<usize>,
@@ -2361,7 +2448,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                     }
                     Ok(Err(error)) => {
                         eprintln!(
-                            "Engram advisory warm poisoned disk reader; failing the table: {error}"
+                            "Engram advisory warm poisoned reader; failing the table: {error}"
                         );
                         poison_layer(all_buffers, stop, error);
                         warm.clear();
@@ -2404,51 +2491,125 @@ pub(crate) struct PreparedReaders {
     deferred_caches: Vec<Option<DeferredRowCache>>,
 }
 
-/// Run indexed tasks in parallel scoped threads, returning outputs in index order and
-/// propagating the first error (cancelling siblings when `cancel` is provided) or panic.
+/// Shared cancellation flag and first-causal-error slot across nested `run_scoped_indexed`
+/// invocations (rank groups and tables). The first failing leaf worker records its causal error
+/// before signalling cancellation so a faster sibling group unwinding from cancellation cannot
+/// overwrite the originating error.
+pub(crate) struct ScopedCancel<'a> {
+    flag: &'a AtomicBool,
+    first_error: Mutex<Option<Error>>,
+}
+
+impl<'a> ScopedCancel<'a> {
+    pub(crate) fn new(flag: &'a AtomicBool) -> Self {
+        Self {
+            flag,
+            first_error: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn flag(&self) -> &'a AtomicBool {
+        self.flag
+    }
+
+    pub(crate) fn record_failure(&self, err: Error) {
+        let mut slot = self.first_error.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+        drop(slot);
+        self.flag.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn error_message(&self) -> Option<String> {
+        self.first_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(ToString::to_string)
+    }
+
+    pub(crate) fn take_error(&self) -> Option<Error> {
+        self.first_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+}
+
+/// Run indexed tasks in parallel scoped threads using a shared [`ScopedCancel`] coordinator.
+/// Does not clear `shared.first_error` on inner exits so outer coordinators always observe the
+/// earliest originating causal error after all levels join.
+pub(crate) fn run_scoped_indexed_shared<T: Send>(
+    prefix: &str,
+    label: &str,
+    shared: &ScopedCancel<'_>,
+    tasks: Vec<(usize, Box<dyn FnOnce() -> Result<T> + Send + '_>)>,
+) -> Result<Vec<(usize, T)>> {
+    let failed = AtomicBool::new(false);
+    let record_failure = |err: Error| {
+        shared.record_failure(err);
+        failed.store(true, Ordering::Release);
+    };
+    std::thread::scope(|scope| -> Result<Vec<(usize, T)>> {
+        let mut handles = Vec::with_capacity(tasks.len());
+        for (idx, work) in tasks {
+            let record_ref = &record_failure;
+            match std::thread::Builder::new()
+                .name(format!("{prefix}-{idx}"))
+                .spawn_scoped(scope, move || {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                        Ok(Ok(value)) => Some(value),
+                        Ok(Err(err)) => {
+                            record_ref(err);
+                            None
+                        }
+                        Err(_) => {
+                            record_ref(format!("{label} panicked").into());
+                            None
+                        }
+                    }
+                }) {
+                Ok(handle) => handles.push((idx, handle)),
+                Err(e) => {
+                    record_failure(format!("start {label}: {e}").into());
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for (idx, handle) in handles {
+            match handle.join() {
+                Ok(Some(value)) => out.push((idx, value)),
+                Ok(None) => {}
+                Err(_) => record_failure(format!("{label} panicked").into()),
+            }
+        }
+        if failed.load(Ordering::Acquire) {
+            let msg = shared
+                .error_message()
+                .unwrap_or_else(|| format!("{label} failed"));
+            return Err(msg.into());
+        }
+        Ok(out)
+    })
+}
+
+/// Run indexed tasks in parallel scoped threads, returning outputs in index order. Any failing
+/// or panicking worker immediately records the first causal error and signals `cancel` so
+/// siblings abort promptly, while every spawned thread is still joined cleanly.
 pub(crate) fn run_scoped_indexed<T: Send>(
     prefix: &str,
     label: &str,
     cancel: Option<&AtomicBool>,
     tasks: Vec<(usize, Box<dyn FnOnce() -> Result<T> + Send + '_>)>,
 ) -> Result<Vec<(usize, T)>> {
-    std::thread::scope(|scope| -> Result<Vec<(usize, T)>> {
-        let mut handles = Vec::with_capacity(tasks.len());
-        for (idx, work) in tasks {
-            let handle = std::thread::Builder::new()
-                .name(format!("{prefix}-{idx}"))
-                .spawn_scoped(scope, work)
-                .map_err(|e| format!("start {label}: {e}"))?;
-            handles.push((idx, handle));
-        }
-        let mut out = Vec::with_capacity(handles.len());
-        let mut first_err: Option<Error> = None;
-        for (idx, handle) in handles {
-            match handle.join() {
-                Ok(Ok(value)) => out.push((idx, value)),
-                Ok(Err(err)) => {
-                    if let Some(flag) = cancel {
-                        flag.store(true, Ordering::Release);
-                    }
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(_) => {
-                    if let Some(flag) = cancel {
-                        flag.store(true, Ordering::Release);
-                    }
-                    if first_err.is_none() {
-                        first_err = Some(format!("{label} panicked").into());
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(out)
-    })
+    let local_flag = AtomicBool::new(false);
+    let shared = ScopedCancel::new(cancel.unwrap_or(&local_flag));
+    match run_scoped_indexed_shared(prefix, label, &shared, tasks) {
+        Ok(out) => Ok(out),
+        Err(fallback) => Err(shared.take_error().unwrap_or(fallback)),
+    }
 }
 
 impl PreparedReaders {
@@ -2551,9 +2712,14 @@ impl Shared {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
+        remote_discovered: Option<&[remote::DiscoveredServer]>,
     ) -> Result<PreparedReaders> {
+        if remote_discovered.is_some() && storage != Storage::Disk {
+            return Err("remote embedding tables cannot be combined with RAM or hybrid storage".into());
+        }
         let table_storage =
             plan_table_storage(&index.tables, max_tokens, storage, cache_bytes, resident_scales)?;
+        let shared = cancel.map(ScopedCancel::new);
         Self::load_readers_with_plans(
             index,
             files,
@@ -2568,7 +2734,8 @@ impl Shared {
             budget,
             progress_phase,
             progress_bytes,
-            cancel,
+            shared.as_ref(),
+            remote_discovered,
         )
     }
 
@@ -2587,10 +2754,15 @@ impl Shared {
         budget: Option<&reader::LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
-        cancel: Option<&AtomicBool>,
+        scoped_cancel: Option<&ScopedCancel<'_>>,
+        remote_discovered: Option<&[remote::DiscoveredServer]>,
     ) -> Result<PreparedReaders> {
+        let cancel = scoped_cancel;
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
+        }
+        if remote_discovered.is_some() && table_storage.iter().any(|plan| plan.resident) {
+            return Err("remote embedding tables cannot be combined with RAM or hybrid storage".into());
         }
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
@@ -2618,7 +2790,52 @@ impl Shared {
             table_plans.push((storage_plan.resident, row_cache, rows));
             deferred_caches.push(deferred);
         }
+        let load_one = |table: &Table,
+                        table_ram: bool,
+                        row_cache: reader::RowCacheInit,
+                        rows: usize,
+                        stats: Arc<Stats>|
+         -> Result<reader::Reader> {
+            let reader = if let Some(discovered) = remote_discovered {
+                reader::Reader::from_remote_scoped(
+                    discovered,
+                    table.remote,
+                    files,
+                    &table.planes,
+                    row_cache,
+                    rows,
+                    stats,
+                    workers,
+                    resident_scales,
+                    thp,
+                    table_readers,
+                    budget,
+                    progress_phase,
+                    progress_bytes,
+                    cancel,
+                )?
+            } else {
+                reader::Reader::from_files_with_progress_cancel(
+                    files,
+                    &table.planes,
+                    table_ram,
+                    row_cache,
+                    rows,
+                    stats,
+                    workers,
+                    resident_scales && !table_ram,
+                    thp,
+                    table_readers,
+                    budget,
+                    progress_phase,
+                    progress_bytes,
+                    cancel,
+                )?
+            };
+            Ok(reader.with_gather_threads(gather_threads))
+        };
         let readers = if index.tables.len() > 1 {
+            let load_one = &load_one;
             let tasks = index
                 .tables
                 .iter()
@@ -2627,55 +2844,37 @@ impl Shared {
                 .map(|(table_idx, (table, &(table_ram, row_cache, rows)))| {
                     let stats = stats.clone();
                     let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
-                        Box::new(move || {
-                            reader::Reader::from_files_with_progress_cancel(
-                                files,
-                                &table.planes,
-                                table_ram,
-                                row_cache,
-                                rows,
-                                stats,
-                                workers,
-                                resident_scales && !table_ram,
-                                thp,
-                                table_readers,
-                                budget,
-                                progress_phase,
-                                progress_bytes,
-                                cancel,
-                            )
-                            .map(|reader| reader.with_gather_threads(gather_threads))
-                        });
+                        Box::new(move || load_one(table, table_ram, row_cache, rows, stats));
                     (table_idx, work)
                 })
                 .collect();
-            run_scoped_indexed("flare-engram-table", "Engram table loader", cancel, tasks)?
-                .into_iter()
-                .map(|(_, reader)| reader)
-                .collect()
+            match scoped_cancel {
+                Some(shared) => {
+                    run_scoped_indexed_shared("flare-engram-table", "Engram table loader", shared, tasks)?
+                }
+                None => run_scoped_indexed("flare-engram-table", "Engram table loader", None, tasks)?,
+            }
+            .into_iter()
+            .map(|(_, reader)| reader)
+            .collect()
         } else {
             index
                 .tables
                 .iter()
                 .zip(&table_plans)
                 .map(|(table, &(table_ram, row_cache, rows))| {
-                    reader::Reader::from_files_with_progress_cancel(
-                        files,
-                        &table.planes,
-                        table_ram,
-                        row_cache,
-                        rows,
-                        stats.clone(),
-                        workers,
-                        resident_scales && !table_ram,
-                        thp,
-                        table_readers,
-                        budget,
-                        progress_phase,
-                        progress_bytes,
-                        cancel,
-                    )
-                    .map(|reader| reader.with_gather_threads(gather_threads))
+                    let res = load_one(table, table_ram, row_cache, rows, stats.clone());
+                    if let Err(err) = res {
+                        if let Some(shared) = scoped_cancel {
+                            shared.record_failure(err);
+                            return Err(shared
+                                .error_message()
+                                .unwrap_or_else(|| "Engram table loader failed".into())
+                                .into());
+                        }
+                        return Err(err);
+                    }
+                    res
                 })
                 .collect::<Result<Vec<_>>>()?
         };
@@ -2742,6 +2941,7 @@ impl Shared {
             reader::MAX_LOAD_READERS,
             None,
             progress,
+            None,
             None,
             None,
         )?;
@@ -2850,6 +3050,7 @@ impl Shared {
                 let all_buffers = staging.clone();
                 let targets = host_targets.clone();
                 let stop = cancelled.clone();
+                reader.set_stop(stop.clone());
                 let pin_cpu = next_pin_cpu.map(|cpu| {
                     next_pin_cpu = Some(cpu + 1);
                     cpu
@@ -3373,6 +3574,7 @@ mod tests {
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {
         let table = Table {
             layer: 1,
+            remote: remote::RemoteTableIdentity { stored_rows: 16, total_rows: 16, ..Default::default() },
             planes: Planes::two(
                 Plane::single(0, 0, 1024, 64),
                 Plane::single(0, 1024, 128, 8),
@@ -3389,6 +3591,7 @@ mod tests {
         // Per-rank compact staging multiplies staging frames by the rank count in the group.
         let compact = Table {
             layer: 1,
+            remote: remote::RemoteTableIdentity { stored_rows: 4, total_rows: 4, ..Default::default() },
             planes: Planes::two(
                 Plane::single(0, 0, 1024, 256),
                 Plane::single(0, 1024, 32, 8),
@@ -4159,6 +4362,10 @@ mod tests {
                 s.disk_complete_ns.store(rank * 31, Ordering::Relaxed);
                 s.prefetch_rows_loaded.store(rank * 37, Ordering::Relaxed);
                 s.prefetch_errors.store(rank * 2, Ordering::Relaxed);
+                s.remote_requests.store(rank * 41, Ordering::Relaxed);
+                s.remote_rows.store(rank * 43, Ordering::Relaxed);
+                s.remote_bytes.store(rank * 47, Ordering::Relaxed);
+                s.remote_wait_ns.store(rank * 53, Ordering::Relaxed);
                 s
             })
             .collect();
@@ -4193,9 +4400,24 @@ mod tests {
             ),
             ("flare_engram_prefetch_rows_loaded_total", "counter", 370),
             ("flare_engram_prefetch_errors_total", "counter", 20),
+            ("flare_engram_remote_requests_total", "counter", 410),
+            ("flare_engram_remote_rows_total", "counter", 430),
+            ("flare_engram_remote_bytes_total", "counter", 470),
+            ("flare_engram_remote_wait_nanoseconds_total", "counter", 530),
         ];
-        let expected_source_ns = [("ram", 100u64), ("cache", 300), ("disk", 600)];
-        let expected_outcomes = [("ram", 10u64), ("cache", 20), ("disk", 30), ("mixed", 40)];
+        let expected_source_ns = [
+            ("ram", 100u64),
+            ("cache", 300),
+            ("disk", 600),
+            ("remote", 0),
+        ];
+        let expected_outcomes = [
+            ("ram", 10u64),
+            ("cache", 20),
+            ("disk", 30),
+            ("remote", 0),
+            ("mixed", 40),
+        ];
         assert_eq!(
             aggregated.lines().count(),
             expected_metrics.len() * 3
@@ -5415,6 +5637,7 @@ mod tests {
             tables: (0..2)
                 .map(|i| Table {
                     layer: i as u32,
+                    remote: remote::RemoteTableIdentity { stored_rows: rows as u64, total_rows: rows as u64, ..Default::default() },
                     planes: planes.clone(),
                     partition: None,
                     heads: 4,
@@ -5452,6 +5675,7 @@ mod tests {
                         ThpAdvice::Default,
                         2,
                         Some(&budget),
+                        None,
                         None,
                         None,
                         None,
@@ -5965,6 +6189,7 @@ mod tests {
             tables: (0..2)
                 .map(|i| Table {
                     layer: i as u32,
+                    remote: remote::RemoteTableIdentity::default(),
                     planes: planes.clone(),
                     partition: None,
                     heads: 2,
@@ -5995,6 +6220,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         let expected_capacity = immediate.stats.capacity_rows.load(Ordering::Relaxed);
@@ -6018,14 +6244,19 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         // Resident scales are loaded before cache sizing, while RowCache allocation is deferred.
-        let expected_resident_scales =
-            (2 * planes.scales.as_ref().unwrap().resident_bytes().unwrap()) as u64;
+        let scale_plane = planes.scales.as_ref().unwrap();
+        let expected_resident_scales = (2 * scale_plane.private_resident_bytes().unwrap()) as u64;
         assert_eq!(
             deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
             expected_resident_scales
+        );
+        assert_eq!(
+            deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
+            (2 * scale_plane.private_resident_bytes().unwrap()) as u64
         );
         assert_eq!(
             deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
@@ -6176,6 +6407,7 @@ mod tests {
             tables: vec![
                 Table {
                     layer: 14,
+                    remote: remote::RemoteTableIdentity::default(),
                     planes: planes_large.clone(),
                     partition: None,
                     heads: 2,
@@ -6189,6 +6421,7 @@ mod tests {
                 },
                 Table {
                     layer: 1,
+                    remote: remote::RemoteTableIdentity::default(),
                     planes: planes_small.clone(),
                     partition: None,
                     heads: 2,
@@ -6236,6 +6469,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(!prepared_clamped.has_deferred_caches());
@@ -6261,6 +6495,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(tiny_unpromoted.is_err());
 
@@ -6276,6 +6511,7 @@ mod tests {
             true,
             ThpAdvice::Default,
             2,
+            None,
             None,
             None,
             None,
@@ -6337,4 +6573,252 @@ mod tests {
         assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 1);
         assert_eq!(prepared.stats.gathers_cache.load(Ordering::Relaxed), 1);
     }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn f5_remote_gathers_report_remote_metrics_never_disk() {
+        use std::{collections::HashMap, net::TcpListener, sync::atomic::AtomicBool, thread};
+
+        let rows = 16usize;
+        let w_bytes = 64usize;
+        let w_raw: Vec<u8> = (0..rows * w_bytes).map(|i| (i % 251) as u8).collect();
+        let lid = remote::compute_logical_table_id(
+            "owner/f5-metrics",
+            0,
+            rows as u64,
+            0,
+            1.0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let digest = remote::compute_slice_payload_digest(
+            0,
+            rows as u64,
+            &[remote::SignedSliceRange {
+                payload_id: [0xA5; 32],
+                offset: 0,
+                nbytes: w_raw.len() as u64,
+            }],
+            &[],
+        );
+        let weight_plane = Plane::single(usize::MAX, 0, rows * w_bytes, w_bytes);
+        let mut unsealed =
+            UnsealedResident::allocate_private(&weight_plane, ThpAdvice::Default, None).unwrap();
+        unsealed.bytes_mut().copy_from_slice(&w_raw);
+        let slice = remote::ServedSlice::new(
+            0,
+            rows as u64,
+            w_bytes,
+            0,
+            Arc::new(unsealed.seal().unwrap()),
+            None,
+            digest,
+        )
+        .unwrap();
+        let table = remote::ServedTable::new(lid, rows as u64, w_bytes, 0, vec![slice]).unwrap();
+        let mut map = HashMap::new();
+        map.insert(lid, table);
+        let server = remote::RemoteEngramServer::new(map);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let srv = thread::spawn(move || server.serve(listener, 8, &stop_bg));
+
+        let discovered = remote::discover_remote_catalogs(
+            std::slice::from_ref(&addr),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let planes = Planes {
+            weights: Plane::single(usize::MAX, 0, rows * w_bytes, w_bytes),
+            scales: None,
+        };
+        let identity = remote::RemoteTableIdentity {
+            logical_table_id: lid,
+            first_row: 0,
+            stored_rows: rows as u64,
+            total_rows: rows as u64,
+            payload_digest: digest,
+        };
+
+        // 1. Cached remote reader: cold (remote), mixed (hit+remote), hit-only (cache), padding-only (cache).
+        let cached_stats = Arc::new(Stats::default());
+        let mut cached = Reader::from_remote_scoped(
+            &discovered,
+            identity,
+            &[],
+            &planes,
+            reader::RowCacheInit::Immediate(64 * 1024),
+            8,
+            cached_stats.clone(),
+            1,
+            false,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut out = vec![0u8; 4 * w_bytes];
+        // Cold miss -> outcome="remote", source="remote" > 0, source="disk" == 0
+        cached.gather(&planes, &[0, 1, 2, 3], &mut out).unwrap();
+        // Mixed (0,1 hit; 4,5 miss) -> outcome="mixed"
+        cached.gather(&planes, &[0, 1, 4, 5], &mut out).unwrap();
+        // Hit-only -> outcome="cache"
+        cached.gather(&planes, &[0, 1, 2, 3], &mut out).unwrap();
+        // Padding-only -> outcome="cache"
+        cached.gather(&planes, &[-1, -1, -1, -1], &mut out).unwrap();
+
+        let mut rendered = String::new();
+        cached_stats.render(&mut rendered);
+        assert!(rendered.contains("flare_engram_gather_source_nanoseconds_total{source=\"disk\"} 0\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"disk\"} 0\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"remote\"} 1\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"mixed\"} 1\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"cache\"} 2\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"ram\"} 0\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_gathers_total 4\n"), "{rendered}");
+        assert_eq!(cached_stats.total_gathers(), 4);
+        assert_eq!(cached_stats.gather_disk_ns.load(Ordering::Relaxed), 0);
+
+        // 2. Uncached remote reader: cold (remote) and padding-only (ram), zero disk attribution.
+        let raw_stats = Arc::new(Stats::default());
+        let mut raw = Reader::from_remote_scoped(
+            &discovered,
+            identity,
+            &[],
+            &planes,
+            reader::RowCacheInit::Disabled,
+            8,
+            raw_stats.clone(),
+            1,
+            false,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        raw.gather(&planes, &[0, 1], &mut out[..2 * w_bytes]).unwrap();
+        raw.gather(&planes, &[-1, -1], &mut out[..2 * w_bytes]).unwrap();
+        let mut raw_rendered = String::new();
+        raw_stats.render(&mut raw_rendered);
+        assert!(raw_rendered.contains("flare_engram_gather_source_nanoseconds_total{source=\"disk\"} 0\n"), "{raw_rendered}");
+        assert!(raw_rendered.contains("flare_engram_gather_outcomes_total{outcome=\"disk\"} 0\n"), "{raw_rendered}");
+        assert!(raw_rendered.contains("flare_engram_gather_outcomes_total{outcome=\"remote\"} 1\n"), "{raw_rendered}");
+        assert!(raw_rendered.contains("flare_engram_gather_outcomes_total{outcome=\"ram\"} 1\n"), "{raw_rendered}");
+        assert!(raw_rendered.contains("flare_engram_gathers_total 2\n"), "{raw_rendered}");
+
+        for text in [&rendered, &raw_rendered] {
+            let sum_prefixed = |prefix: &str| {
+                text.lines()
+                    .filter(|s| s.starts_with(prefix))
+                    .map(|s| s.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+                    .sum::<u64>()
+            };
+            let source_sum = sum_prefixed("flare_engram_gather_source_nanoseconds_total{");
+            let remote_ns =
+                sum_prefixed("flare_engram_gather_source_nanoseconds_total{source=\"remote\"}");
+            let outcome_sum = sum_prefixed("flare_engram_gather_outcomes_total{");
+            assert!(remote_ns > 0, "expected positive remote gather time in:\n{text}");
+            assert_eq!(source_sum, sum_prefixed("flare_engram_gather_nanoseconds_total "));
+            assert_eq!(outcome_sum, sum_prefixed("flare_engram_gathers_total "));
+        }
+
+        drop(cached);
+        drop(raw);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn r3_unsealed_resident_is_zero_initialized_and_seals_cleanly() {
+        let plane = Plane::single(0, 0, 1024, 64);
+        let mut unsealed = UnsealedResident::allocate_private(&plane, ThpAdvice::Default, None).unwrap();
+        assert!(unsealed.bytes_mut().iter().all(|&b| b == 0));
+        for (i, b) in unsealed.bytes_mut().iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let sealed = unsealed.seal().unwrap();
+        assert_eq!(sealed.bytes().len(), 1024);
+        assert_eq!(sealed.bytes()[0], 0);
+        assert_eq!(sealed.bytes()[250], 250);
+
+        // Dropping partially populated UnsealedResident (e.g. on cancelled load) leaves no UB.
+        let mut cancelled = UnsealedResident::allocate_private(&plane, ThpAdvice::Default, None).unwrap();
+        cancelled.bytes_mut()[..16].fill(0xAB);
+        drop(cancelled);
+    }
+
+    #[test]
+    fn s1_nested_rank_and_table_groups_preserve_first_causal_error_over_sibling_cancel() {
+        let flag = AtomicBool::new(false);
+        let shared = ScopedCancel::new(&flag);
+        let shared_ref = &shared;
+
+        let outer_tasks: Vec<(usize, Box<dyn FnOnce() -> Result<()> + Send + '_>)> = vec![
+            (
+                0,
+                Box::new(move || {
+                    let inner_tasks: Vec<(usize, Box<dyn FnOnce() -> Result<()> + Send + '_>)> = vec![
+                        (0, Box::new(move || Err("causal HELLO rejection".into()))),
+                        (
+                            1,
+                            Box::new(move || {
+                                while !shared_ref.flag().load(Ordering::Acquire) {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                // Slow sibling table unwind (80 ms) while outer sibling group
+                                // cancels immediately.
+                                std::thread::sleep(std::time::Duration::from_millis(80));
+                                Err("slow inner table unwind".into())
+                            }),
+                        ),
+                    ];
+                    run_scoped_indexed_shared("s1-inner", "inner", shared_ref, inner_tasks)?;
+                    Ok(())
+                }),
+            ),
+            (
+                1,
+                Box::new(move || {
+                    while !shared_ref.flag().load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err("sibling cancellation".into())
+                }),
+            ),
+        ];
+
+        let err = match run_scoped_indexed_shared("s1-outer", "outer", shared_ref, outer_tasks) {
+            Ok(_) => panic!("nested failure must return Err"),
+            Err(fallback) => shared.take_error().unwrap_or(fallback).to_string(),
+        };
+        assert!(
+            err.contains("causal HELLO rejection"),
+            "outer error must preserve originating causal error, got: {err}"
+        );
+    }
+    #[test]
+    fn b5_scale_plane_physical_telemetry_scales_with_page_size() {
+        let scale_plane = Plane::single(0, 4096, 1024, 16);
+        assert_eq!(2 * scale_plane.private_resident_bytes_for_page_size(4096).unwrap(), 8192);
+        assert_eq!(2 * scale_plane.private_resident_bytes_for_page_size(16384).unwrap(), 32768);
+        assert_eq!(2 * scale_plane.private_resident_bytes_for_page_size(65536).unwrap(), 131072);
+        // Nonzero 8-byte offset on a 65,536-byte single-segment scale plane includes skip before page rounding.
+        let offset_plane = Plane::single(0, 4096 + 8, 65536, 8);
+        assert_eq!(offset_plane.private_resident_bytes_for_page_size(4096).unwrap(), 69632);
+        assert_eq!(offset_plane.private_resident_bytes_for_page_size(16384).unwrap(), 81920);
+        assert_eq!(offset_plane.private_resident_bytes_for_page_size(65536).unwrap(), 131072);
+    }
+
 }

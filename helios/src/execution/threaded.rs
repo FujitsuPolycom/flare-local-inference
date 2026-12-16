@@ -2193,6 +2193,7 @@ mod tests {
                         Index {
                             tables: vec![Table {
                                 layer: 1,
+                                remote: crate::engram::remote::RemoteTableIdentity { stored_rows: (100 + rank) as u64, total_rows: (100 + rank) as u64, ..Default::default() },
                                 planes: crate::engram::Planes::two(
                                     Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
                                     Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
@@ -2327,6 +2328,7 @@ mod tests {
                             Index {
                                 tables: vec![Table {
                                     layer: 1,
+                                    remote: crate::engram::remote::RemoteTableIdentity { stored_rows: (100 + rank) as u64, total_rows: (100 + rank) as u64, ..Default::default() },
                                     planes: crate::engram::Planes::two(
                                         Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
                                         Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
