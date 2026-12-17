@@ -203,25 +203,52 @@ impl Metadata {
     }
 }
 
+/// Which local Engram payload planes must be present and opened on disk for a core.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EngramPayloadRequirement {
+    /// Local Engram weights and scale planes must exist on disk (default).
+    #[default]
+    All,
+    /// Engram weights are served remotely; only local scale planes are required on disk.
+    ScalesOnly,
+    /// Both Engram weights and scale planes are served remotely; zero local Engram files required.
+    None,
+}
+
 /// Payloads consumed by the authenticated deployment and ranks, excluding acquisition hints.
 pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
+    required_payloads_with(core, EngramPayloadRequirement::All)
+}
+
+/// Payloads consumed by the authenticated deployment and ranks, optionally omitting local
+/// Engram planes that will be served over remote storage while always requiring signed
+/// metadata validity, frontend assets, GPU weights, executables, and initializers.
+pub fn required_payloads_with(
+    core: &VerifiedCore,
+    engram_requirement: EngramPayloadRequirement,
+) -> Result<BTreeSet<Vec<u8>>> {
     if !core.is_executable() {
         return Err(invalid(
             "select a prepared deployment before resolving its payloads",
         ));
     }
     let mut ids = BTreeSet::new();
-    let mut add = |source: Option<&wire::PayloadUse>| -> Result<()> {
-        let slice = source
-            .and_then(|source| source.slice.as_ref())
-            .ok_or_else(|| invalid("payload consumer has no source slice"))?;
-        core.catalog().check_slice(slice)?;
-        ids.insert(slice.payload_id.clone());
-        Ok(())
-    };
+    let mut check_and_maybe_add =
+        |source: Option<&wire::PayloadUse>, include: bool| -> Result<()> {
+            let slice = source
+                .and_then(|source| source.slice.as_ref())
+                .ok_or_else(|| invalid("payload consumer has no source slice"))?;
+            core.catalog().check_slice(slice)?;
+            if include {
+                ids.insert(slice.payload_id.clone());
+            }
+            Ok(())
+        };
     for asset in &core.core().assets {
-        add(asset.payload.as_ref())?;
+        check_and_maybe_add(asset.payload.as_ref(), true)?;
     }
+    let require_engram_weights = engram_requirement == EngramPayloadRequirement::All;
+    let require_engram_scales = engram_requirement != EngramPayloadRequirement::None;
     if let Some(engram) = core
         .deployment()
         .and_then(|deployment| deployment.engram.as_ref())
@@ -229,16 +256,16 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
         for table in &engram.tables {
             let has_scales = super::schema::engram_encoding_has_scales(table.encoding)?;
             if table.shards.is_empty() {
-                add(table.weights.as_ref())?;
+                check_and_maybe_add(table.weights.as_ref(), require_engram_weights)?;
                 if has_scales {
-                    add(table.scales.as_ref())?;
+                    check_and_maybe_add(table.scales.as_ref(), require_engram_scales)?;
                 }
             } else {
                 for shard in &table.shards {
                     if core.rank(shard.rank).is_some() {
-                        add(shard.weights.as_ref())?;
+                        check_and_maybe_add(shard.weights.as_ref(), require_engram_weights)?;
                         if has_scales {
-                            add(shard.scales.as_ref())?;
+                            check_and_maybe_add(shard.scales.as_ref(), require_engram_scales)?;
                         }
                     }
                 }

@@ -133,6 +133,8 @@ pub struct HostPlan {
     pub engram_staging_bytes: u64,
     /// Row cache for disk-backed embedding tables.
     pub embedding_cache_bytes: u64,
+    /// Bounded client network scratch reserved for remote Engram gathers.
+    pub engram_remote_scratch_bytes: u64,
     /// Configured warm retention memory for prefix checkpoints and prepared inputs.
     pub prefix_cache_memory_bytes: u64,
     /// Host memory the prefix cache occupies in total: retention memory, intake slots, input
@@ -173,6 +175,7 @@ pub(super) struct EmbeddingAccounting {
     pub resident_bytes: u64,
     pub staging_bytes: u64,
     pub cache_bytes: u64,
+    pub remote_scratch_bytes: u64,
 }
 
 fn refuse_unmodelled_options(options: &LoadOptions) -> Result<()> {
@@ -239,45 +242,19 @@ fn plan_engram_accounting(
     staging_bytes: u64,
     options: &LoadOptions,
 ) -> Result<EmbeddingAccounting> {
-    let engram_weight_bytes = engram
-        .iter()
-        .flat_map(|(index, _)| &index.tables)
-        .try_fold(0u64, |bytes, table| {
-            bytes
-                .checked_add(table.planes.weights.resident_bytes()? as u64)
-                .ok_or_else(|| invalid("embedding table weight size overflow"))
-        })?;
-    let engram_scale_bytes = engram
-        .iter()
-        .flat_map(|(index, _)| &index.tables)
-        .filter_map(|table| table.planes.scales.as_ref())
-        .try_fold(0u64, |bytes, plane| {
-            bytes
-                .checked_add(plane.resident_bytes()? as u64)
-                .ok_or_else(|| invalid("embedding table scale size overflow"))
-        })?;
-    let engram_prefetch_queue_bytes =
-        engram.iter().try_fold(0u64, |total, (index, ranks)| {
-            total
-                .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
-                .ok_or_else(|| invalid("Engram prefetch queue size overflow"))
-        })?;
-    let base_engram_plan = memory::plan_engram_host_memory(
-        !engram.is_empty(),
+    let (engram_plan, _, _, _) = memory::plan_engram_groups(
+        engram,
+        engram_tokens,
         has_scale_planes,
-        engram_weight_bytes,
-        engram_scale_bytes,
         staging_bytes,
-        engram_prefetch_queue_bytes,
         false,
         options,
     )?;
-    let (engram_plan, _, _, _) =
-        memory::refine_hybrid_engram_plan(base_engram_plan, engram, engram_tokens, false, options)?;
     Ok(EmbeddingAccounting {
         resident_bytes: engram_plan.resident_bytes,
         staging_bytes,
         cache_bytes: engram_plan.cache_bytes,
+        remote_scratch_bytes: engram_plan.remote_scratch_bytes,
     })
 }
 
@@ -346,6 +323,7 @@ pub(super) fn plan_ranks(
         engram_resident_bytes: embedding.resident_bytes,
         engram_staging_bytes: embedding.staging_bytes,
         embedding_cache_bytes: embedding.cache_bytes,
+        engram_remote_scratch_bytes: embedding.remote_scratch_bytes,
         prefix_cache_memory_bytes: options.prefix_cache.memory_bytes.unwrap_or(0),
         prefix_cache_host_bytes: offload_host,
         input_window_bytes: input_window,
@@ -640,6 +618,7 @@ mod tests {
             resident_bytes: 7,
             staging_bytes: 8,
             cache_bytes: 9,
+            remote_scratch_bytes: 0,
         };
         let plan = plan_ranks(
             &cores,
@@ -1272,6 +1251,7 @@ mod tests {
         use crate::engram::{Index, Plane, Planes, Storage, Table};
 
         let make_table = |layer: u32, w_bytes: usize, s_bytes: usize| Table {
+            remote: crate::engram::remote::RemoteTableIdentity::default(),
             layer,
             planes: Planes::two(Plane::single(0, 0, w_bytes, 64), Plane::single(0, 0, s_bytes, 8)),
             partition: None,

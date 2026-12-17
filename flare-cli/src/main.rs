@@ -19,6 +19,7 @@ mod core_cache;
 #[cfg(unix)]
 mod distribution;
 mod doctor;
+mod engram_serve;
 mod environment;
 #[cfg(unix)]
 mod fabric;
@@ -53,6 +54,23 @@ static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+}
+fn install_stop_handler() -> std::io::Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    unsafe {
+        // Regular `flare run` installs this handler after loading so model loading keeps default
+        // Ctrl-C termination; `flare engram-serve` installs it before loading because its RAM
+        // verification loop polls `STOP`.
+        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "roce", not(target_os = "linux")))]
@@ -115,6 +133,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::Parallax(args) => {
             parallax::run(args)?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
+        cli::Command::EngramServe(args) => {
+            install_stop_handler()?;
+            engram_serve::run(args, &STOP)?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::HardwareRevision { gpu_count } => {
@@ -231,6 +254,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let key = configuration
         .api_key(args.api_key_file.as_deref())
         .map_err(|error| error.to_string())?;
+    args.load_options()
+        .validate_engram_options(args.serving.verify_weights)
+        .map_err(|e| e.to_string())?;
     let mut progress = StartupProgress::stderr();
     #[cfg(unix)]
     let mut launched = None;
@@ -486,7 +512,7 @@ fn configure_core_devices(
     Ok(())
 }
 
-fn local_core_lease(
+pub(crate) fn local_core_lease(
     path: &std::path::Path,
     core_cache: Option<&std::path::Path>,
 ) -> Result<Option<flare_helios::core::cache::Entry>, String> {
@@ -497,7 +523,9 @@ fn local_core_lease(
     let canonical_root = cache_root
         .canonicalize()
         .unwrap_or_else(|_| cache_root.clone());
-    let canonical_path = path.canonicalize().map_err(|error| error.to_string())?;
+    let canonical_path = path
+        .canonicalize()
+        .map_err(|error| format!("cannot access core {}: {error}", path.display()))?;
     // Do not create or open the cache for unmanaged local paths.
     if !canonical_path.starts_with(&canonical_root) {
         return Ok(None);
@@ -604,6 +632,7 @@ fn load_core_with_config(
         tensor_parallel: None,
         deployment_id: args.deployment.clone(),
         capability_selection: None,
+        engram_requirement: Default::default(),
     };
     if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -882,11 +911,7 @@ fn serve(
         server.address()
     ));
     progress.complete();
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-    }
+    install_stop_handler()?;
     progress.finish_animation();
     let advertisement = advertised(&server, advertise);
     if let Err(error) = server.start_dashboard() {
@@ -958,18 +983,7 @@ fn serve_local(
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
     progress.complete();
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-    }
-    #[cfg(windows)]
-    unsafe {
-        // Loading keeps the default Ctrl-C termination; nothing reads STOP before serving.
-        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+    install_stop_handler()?;
     progress.finish_animation();
     let advertisement = advertised(server, advertise);
     if let Err(error) = server.start_dashboard() {

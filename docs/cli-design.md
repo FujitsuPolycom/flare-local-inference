@@ -296,19 +296,21 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   allocations; any remaining cache budget is split proportionally across
   disk-backed tables (dropping any post-promotion leftover below `CachedReader`'s
   minimum to uncached disk), and advisory lookahead prefetch runs only for
-  cached disk tables. `--embedding-table-workers 1|2|4|8` (disk and
-  hybrid disk-backed tables;
-  default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging
-  per table (overlapping worker counters must not be subtracted from elapsed
-  gather time). `--embedding-table-cache-size` defaults to `4 GiB` discrete /
+  cached disk tables. `--embedding-table-workers 1|2|4|8` (default `4` Windows, `1` elsewhere) sets
+  disk I/O workers per table for disk and hybrid disk-backed tables (sharing 128
+  I/O slots and 8 MiB staging per table; overlapping worker counters must not be
+  subtracted from elapsed gather time) or persistent TCP lanes per table when
+  `--embedding-table-remote` is configured. `--embedding-table-cache-size` defaults to `4 GiB` discrete /
   `1 GiB` unified memory (`0` disables; shared across tables and local ranks;
   in `hybrid` mode it also bounds promoted resident tables, which commit before
   KV sizing on all GPUs, while disk row-cache bytes are budgeted before KV
   sizing and committed before KV sizing on discrete GPUs or after KV,
   prefix-cache offload, and async-transfer allocations on integrated GPUs). `--embedding-table-resident-scales` /
   `--no-embedding-table-resident-scales` defaults on discrete / off unified for
-  tables with a scale plane (explicit enable fails without scale planes;
-  additive to row cache; `flare_engram_resident_scale_bytes`). Advisory
+  local disk tables with a scale plane and off when `--embedding-table-remote`
+  is set (nonresident scales are fetched from disk or over TCP for remote
+  tables; explicit enable fails without scale planes; additive to row cache;
+  `flare_engram_resident_scale_bytes`). Advisory
   lookahead warming defaults on for disk tables with a row cache and
   `prefetch_buffer` mailboxes (`--no-embedding-table-prefetch` disables;
   `flare_engram_prefetch_rows_loaded_total`, `errors_total`).

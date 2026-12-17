@@ -62,6 +62,7 @@ struct LoadCatalog {
     core_envelope_digest: [u8; 32],
     cores: Vec<Core>,
     files: FilesRef,
+    model_identity: String,
     config: serde_json::Value,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
@@ -540,6 +541,7 @@ impl LoadCatalog {
             return Err(invalid("GPU label count must match selected devices"));
         }
         let phase = progress.phase("Prepare model", None);
+        let model_identity = authorized.identity()?.model;
         let (mut descriptor, mut legacy_bundles, mut ready_cores, files) = match authorized.kind {
             AuthorizedKind::Legacy { archive, index } => {
                 let (descriptor, bundles) = super::protection::LoadedModelDescriptor::from_legacy(index);
@@ -684,6 +686,7 @@ impl LoadCatalog {
             core_envelope_digest,
             cores,
             files,
+            model_identity,
             config: server_config,
             cluster,
             roce,
@@ -699,6 +702,7 @@ impl LoadCatalog {
         let Self {
             cores,
             files,
+            model_identity,
             config: server_config,
             cluster,
             peer_memory,
@@ -714,7 +718,8 @@ impl LoadCatalog {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                let index = super::engram::decode(
+                let index = super::engram::decode_for_model(
+                    model_identity,
                     catalog.clone(),
                     files,
                     std::slice::from_ref(core),
@@ -738,6 +743,11 @@ impl LoadCatalog {
         {
             return Err(invalid(
                 "embedding row cache requires an embedding table catalog",
+            ));
+        }
+        if options.embedding_table_remote.is_some() && engram.is_empty() {
+            return Err(invalid(
+                "remote embedding tables require an embedding table catalog",
             ));
         }
         let has_scale_planes = engram
@@ -1307,45 +1317,13 @@ impl NativeModel {
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
             let has_engram = !engram.is_empty();
-            let engram_weight_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .try_fold(0u64, |bytes, table| {
-                    bytes
-                        .checked_add(table.planes.weights.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_scale_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.scales.as_ref())
-                .try_fold(0u64, |bytes, plane| {
-                    bytes
-                        .checked_add(plane.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_prefetch_queue_bytes =
-                engram.iter().try_fold(0u64, |total, (index, ranks)| {
-                    total
-                        .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
-                        .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
-                })?;
             let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
-            let base_engram_plan = super::memory::plan_engram_host_memory(
-                has_engram,
-                has_scale_planes,
-                engram_weight_bytes,
-                engram_scale_bytes,
-                staging_bytes,
-                engram_prefetch_queue_bytes,
-                any_integrated,
-                options,
-            )?;
             let (engram_plan, hybrid_resident_tables, hybrid_total_tables, engram_group_plans) =
-                super::memory::refine_hybrid_engram_plan(
-                    base_engram_plan,
+                super::memory::plan_engram_groups(
                     &engram,
                     &engram_tokens,
+                    has_scale_planes,
+                    staging_bytes,
                     any_integrated,
                     options,
                 )?;
@@ -1408,29 +1386,68 @@ impl NativeModel {
             }
             let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut engram_group_plans = engram_group_plans;
+            let engram_diskless_weights = engram.iter().any(|(index, _)| {
+                index.tables.iter().any(|table| {
+                    table
+                        .planes
+                        .weights
+                        .segments
+                        .iter()
+                        .any(|segment| segment.file == usize::MAX)
+                })
+            });
             let spawn_engram_loader = |engram_groups: &mut Vec<(crate::engram::Index, Vec<usize>)>,
                                        group_plans: &mut Vec<Vec<crate::engram::TableStoragePlan>>,
                                        tokens_vec: &[usize]|
              -> Result<EngramBgGuard> {
                 let workers = options.embedding_workers();
                 let gather_threads = crate::engram::default_gather_threads();
+                let remote_addresses = options
+                    .embedding_table_remote
+                    .as_deref()
+                    .map(|raw| {
+                        super::selection::split_embedding_table_remote(raw).map_err(invalid)
+                    })
+                    .transpose()?;
+                let open_weights = remote_addresses.is_none();
+                let open_scales = remote_addresses.is_none() || embedding_table_resident_scales;
                 let mut mapped_files = std::collections::BTreeMap::new();
                 let mut direct_files = Vec::new();
+                let mut map_segments = |plane: &mut crate::engram::Plane| -> Result<()> {
+                    for segment in &mut plane.segments {
+                        if segment.file == usize::MAX {
+                            return Err(invalid(
+                                "Engram payload plane was omitted for remote serving; pass --embedding-table-remote without requiring local plane files",
+                            ));
+                        }
+                        let target = match mapped_files.entry(segment.file) {
+                            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                let next = direct_files.len();
+                                direct_files.push(files.direct_file(segment.file)?);
+                                *slot.insert(next)
+                            }
+                        };
+                        segment.file = target;
+                    }
+                    Ok(())
+                };
                 for (index, _) in engram_groups.iter_mut() {
                     for table in &mut index.tables {
-                        for plane in table.planes.iter_mut() {
-                            for segment in &mut plane.segments {
-                                let target = match mapped_files.entry(segment.file) {
-                                    std::collections::btree_map::Entry::Occupied(entry) => {
-                                        *entry.get()
-                                    }
-                                    std::collections::btree_map::Entry::Vacant(slot) => {
-                                        let next = direct_files.len();
-                                        direct_files.push(files.direct_file(segment.file)?);
-                                        *slot.insert(next)
-                                    }
-                                };
-                                segment.file = target;
+                        if open_weights {
+                            map_segments(&mut table.planes.weights)?;
+                        } else {
+                            for segment in &mut table.planes.weights.segments {
+                                segment.file = usize::MAX;
+                            }
+                        }
+                        if let Some(scales) = table.planes.scales.as_mut() {
+                            if open_scales {
+                                map_segments(scales)?;
+                            } else {
+                                for segment in &mut scales.segments {
+                                    segment.file = usize::MAX;
+                                }
                             }
                         }
                     }
@@ -1455,65 +1472,76 @@ impl NativeModel {
                         let loaded_bytes = bg_loaded_bytes.as_ref();
                         let cancel_ref = bg_cancel.as_ref();
                         let budget_ref = loader_budget.as_ref();
-                        thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(groups.len());
-                            for (position, (((index, ranks), table_plans), tokens)) in
-                                groups.into_iter().enumerate()
-                            {
-                                handles.push(
-                                    thread::Builder::new()
-                                        .name(format!("flare-engram-rank-{position}"))
-                                        .spawn_scoped(scope, move || {
-                                            crate::engram::Shared::load_readers_with_plans(
-                                                index,
-                                                direct_files,
-                                                tokens,
-                                                &table_plans,
-                                                defer_engram_row_cache,
-                                                workers,
-                                                gather_threads,
-                                                embedding_table_resident_scales,
-                                                embedding_thp,
-                                                group_readers,
-                                                Some(budget_ref),
-                                                None,
-                                                Some(loaded_bytes),
-                                                Some(cancel_ref),
-                                            )
-                                            .map(|prepared| (ranks, tokens, prepared))
-                                        })
-                                        .map_err(|e| {
-                                            invalid(format!("start Engram rank loader: {e}"))
-                                        })?,
-                                );
+                        let remote_discovered = match remote_addresses {
+                            Some(addresses) => {
+                                let discovered = crate::engram::remote::discover_remote_catalogs(
+                                    &addresses,
+                                    std::time::Duration::from_secs(30),
+                                    Some(cancel_ref),
+                                )?;
+                                let reqs: Vec<_> = groups
+                                    .iter()
+                                    .flat_map(|(((index, _), _), _)| index.tables.iter())
+                                    .map(|table| {
+                                        (
+                                            &table.remote,
+                                            table.planes.weights.row_bytes,
+                                            table.planes.scale_row_bytes(),
+                                            workers,
+                                        )
+                                    })
+                                    .collect();
+                                crate::engram::remote::validate_discovered_capacity(
+                                    &discovered,
+                                    &reqs,
+                                )?;
+                                Some(discovered)
                             }
-                            let mut loaded = Vec::with_capacity(handles.len());
-                            let mut first_err = None;
-                            for handle in handles {
-                                match handle.join() {
-                                    Ok(Ok(item)) => loaded.push(item),
-                                    Ok(Err(err)) => {
-                                        cancel_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                        if first_err.is_none() {
-                                            first_err = Some(err);
-                                        }
-                                    }
-                                    Err(_) => {
-                                        cancel_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                        if first_err.is_none() {
-                                            first_err =
-                                                Some(invalid("Engram rank loader panicked"));
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(err) = first_err {
-                                return Err(err);
-                            }
-                            Ok(loaded)
-                        })
+                            None => None,
+                        };
+                        let remote_ref = remote_discovered.as_deref();
+                        let scoped_cancel = crate::engram::ScopedCancel::new(cancel_ref);
+                        let scoped_cancel_ref = &scoped_cancel;
+                        let tasks = groups
+                            .into_iter()
+                            .enumerate()
+                            .map(|(position, (((index, ranks), table_plans), tokens))| {
+                                let work: Box<
+                                    dyn FnOnce() -> Result<(Vec<usize>, usize, crate::engram::PreparedReaders)>
+                                        + Send
+                                        + '_,
+                                > = Box::new(move || {
+                                    crate::engram::Shared::load_readers_with_plans(
+                                        index,
+                                        direct_files,
+                                        tokens,
+                                        &table_plans,
+                                        defer_engram_row_cache,
+                                        workers,
+                                        gather_threads,
+                                        embedding_table_resident_scales,
+                                        embedding_thp,
+                                        group_readers,
+                                        Some(budget_ref),
+                                        None,
+                                        Some(loaded_bytes),
+                                        Some(scoped_cancel_ref),
+                                        remote_ref,
+                                    )
+                                    .map(|prepared| (ranks, tokens, prepared))
+                                });
+                                (position, work)
+                            })
+                            .collect();
+                        match crate::engram::run_scoped_indexed_shared(
+                            "flare-engram-rank",
+                            "Engram rank loader",
+                            scoped_cancel_ref,
+                            tasks,
+                        ) {
+                            Ok(items) => Ok(items.into_iter().map(|(_, item)| item).collect::<Vec<_>>()),
+                            Err(fallback) => Err(scoped_cancel.take_error().unwrap_or(fallback)),
+                        }
                     })
                     .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
                 Ok(EngramBgGuard {
@@ -1773,22 +1801,36 @@ impl NativeModel {
                     .into_iter()
                     .map(|(_, shared, rank)| (shared, rank))
                     .collect();
-                let label = match embedding_table_storage {
-                    crate::engram::Storage::Disk if embedding_table_resident_scales => {
-                        "disk weights, RAM scales".to_string()
+                let label = if let Some(addr) = &options.embedding_table_remote {
+                    if engram_diskless_weights {
+                        if embedding_table_resident_scales {
+                            format!("remote ({addr}) · diskless weights, RAM scales")
+                        } else {
+                            format!("remote ({addr}) · diskless weights, remote scales")
+                        }
+                    } else if embedding_table_resident_scales {
+                        format!("remote ({addr}), RAM scales")
+                    } else {
+                        format!("remote ({addr}), remote scales")
                     }
-                    crate::engram::Storage::Disk => "disk".to_string(),
-                    crate::engram::Storage::Ram => "RAM".to_string(),
-                    crate::engram::Storage::Hybrid
-                        if embedding_table_resident_scales
-                            && hybrid_resident_tables < hybrid_total_tables =>
-                    {
-                        format!(
-                            "hybrid ({hybrid_resident_tables}/{hybrid_total_tables} tables RAM, disk+RAM scales)"
-                        )
-                    }
-                    crate::engram::Storage::Hybrid => {
-                        format!("hybrid ({hybrid_resident_tables}/{hybrid_total_tables} tables RAM)")
+                } else {
+                    match embedding_table_storage {
+                        crate::engram::Storage::Disk if embedding_table_resident_scales => {
+                            "disk weights, RAM scales".to_string()
+                        }
+                        crate::engram::Storage::Disk => "disk".to_string(),
+                        crate::engram::Storage::Ram => "RAM".to_string(),
+                        crate::engram::Storage::Hybrid
+                            if embedding_table_resident_scales
+                                && hybrid_resident_tables < hybrid_total_tables =>
+                        {
+                            format!(
+                                "hybrid ({hybrid_resident_tables}/{hybrid_total_tables} tables RAM, disk+RAM scales)"
+                            )
+                        }
+                        crate::engram::Storage::Hybrid => {
+                            format!("hybrid ({hybrid_resident_tables}/{hybrid_total_tables} tables RAM)")
+                        }
                     }
                 };
                 let cache_bytes: u64 = model

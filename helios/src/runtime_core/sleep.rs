@@ -995,7 +995,7 @@ fn planned_level1_backup_bytes(
 /// Preflight discrete-GPU level-1 host-RAM headroom before draining requests, evicting caches,
 /// or faulting large backup vectors under Linux overcommit. Fails closed when host RAM cannot be
 /// queried and nonzero backup bytes are required.
-fn validate_level1_host_headroom(
+pub(super) fn validate_level1_host_headroom(
     required_backup_bytes: u64,
     host_ram: Option<MemorySnapshot>,
 ) -> Result<()> {

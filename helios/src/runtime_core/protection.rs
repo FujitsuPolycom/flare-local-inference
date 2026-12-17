@@ -355,6 +355,7 @@ fn preflight_open_files(
     metadata: &payload_reader::Metadata,
     verified: &payload_auth::VerifiedCore,
     ids: &std::collections::BTreeSet<Vec<u8>>,
+    engram_only: bool,
 ) -> Result<()> {
     let mut files = std::collections::BTreeSet::new();
     files.insert(String::new());
@@ -363,40 +364,49 @@ fn preflight_open_files(
             files.insert(location.file.clone());
         }
     }
-    let mut engram_ids = std::collections::BTreeSet::new();
-    if let Some(engram) = verified.deployment().and_then(|deployment| deployment.engram.as_ref()) {
-        for table in &engram.tables {
-            for plane in [&table.weights, &table.scales] {
-                if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
-                    engram_ids.insert(slice.payload_id.as_slice());
-                }
-            }
-            for shard in &table.shards {
-                if verified.rank(shard.rank).is_some() {
-                    for plane in [&shard.weights, &shard.scales] {
-                        if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
+    // Pure-CPU `engram-serve` streams only the pinned selected Engram files into RAM and never
+    // runs GPU weight loaders or opens direct-I/O Engram handles. GPU serving additionally needs
+    // temporary weight-loader handles per rank plus direct-I/O handles for selected Engram files.
+    let (loader_direct, engram_direct) = if engram_only {
+        (0u64, 0u64)
+    } else {
+        let mut engram_ids = std::collections::BTreeSet::new();
+        if let Some(engram) = verified.deployment().and_then(|deployment| deployment.engram.as_ref()) {
+            for table in &engram.tables {
+                for plane in [&table.weights, &table.scales] {
+                    if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
+                        if ids.contains(&slice.payload_id) {
                             engram_ids.insert(slice.payload_id.as_slice());
+                        }
+                    }
+                }
+                for shard in &table.shards {
+                    if verified.rank(shard.rank).is_some() {
+                        for plane in [&shard.weights, &shard.scales] {
+                            if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
+                                if ids.contains(&slice.payload_id) {
+                                    engram_ids.insert(slice.payload_id.as_slice());
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    let engram_files: std::collections::BTreeSet<&str> = metadata
-        .locations
-        .locations
-        .iter()
-        .filter(|location| engram_ids.contains(location.payload_id.as_slice()))
-        .map(|location| location.file.as_str())
-        .collect();
-    // Each selected companion needs one pinned descriptor; weight loading holds at most
-    // `READERS` temporary direct-I/O handles per rank, and Engram opens one direct handle per
-    // distinct table-plane file.
-    let loader_direct =
-        (verified.ranks().len().max(1) as u64).saturating_mul(super::payload::READERS as u64);
+        let engram_files: std::collections::BTreeSet<&str> = metadata
+            .locations
+            .locations
+            .iter()
+            .filter(|location| engram_ids.contains(location.payload_id.as_slice()))
+            .map(|location| location.file.as_str())
+            .collect();
+        let loaders =
+            (verified.ranks().len().max(1) as u64).saturating_mul(super::payload::READERS as u64);
+        (loaders, engram_files.len() as u64)
+    };
     let required = (files.len() as u64)
         .saturating_add(loader_direct)
-        .saturating_add(engram_files.len() as u64);
+        .saturating_add(engram_direct);
     #[cfg(unix)]
     {
         // Count what the process already holds rather than assuming fixed headroom, and raise the
@@ -440,7 +450,7 @@ fn select_deployment_index(available: &[u32], requested: Option<u32>) -> Result<
             "core has no tensor-parallel size {size} deployment (available: {available:?})"
         ))),
         (Some(size), _) => Err(invalid(format!(
-            "core holds more than one tensor-parallel size {size} deployment"
+            "core holds more than one tensor-parallel size {size} deployment; select one with --deployment ID"
         ))),
     }
 }
@@ -506,6 +516,14 @@ impl PayloadSource {
                 .ok_or_else(|| invalid("payload span overflow"))?,
             nbytes: slice.nbytes,
         })
+    }
+
+    fn engram_token_span(
+        &self,
+        use_: &crate::core::schema::wire::PayloadUse,
+        is_scale: bool,
+    ) -> Result<wire::Span> {
+        engram_token_span(&self.placements, self.engram_requirement, use_, is_scale)
     }
 }
 
@@ -771,6 +789,25 @@ impl LegacyVerified {
     /// Authenticate the core's index and publisher binding, for every rank or only `rank` of
     /// a multi-host core, which a copy holding that rank's bytes alone verifies completely.
     pub fn open(path: &Path, publishers: &[Publisher], rank: Option<usize>) -> Result<Self> {
+        Self::open_with_engram_requirement(
+            path,
+            publishers,
+            rank,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    pub fn open_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        rank: Option<usize>,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+    ) -> Result<Self> {
+        if engram_requirement != payload_reader::EngramPayloadRequirement::All {
+            return Err(invalid(
+                "omitted Engram payloads require a payload-format core",
+            ));
+        }
         let profiles = publisher_profiles(publishers)?;
         let (archive, index) = Archive::open(path, &profiles, rank)?;
         let publisher = archive.protection.publisher.clone();
@@ -866,10 +903,31 @@ impl VerifiedCore {
     /// Open a core for one rank. Payload cores must be unambiguous: exactly one deployment,
     /// and either an explicit rank or a core holding a single rank.
     pub fn open(path: &Path, publishers: &[Publisher], rank: Option<usize>) -> Result<Self> {
+        Self::open_with_engram_requirement(
+            path,
+            publishers,
+            rank,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    /// Open a core for one rank, optionally skipping local Engram payload files when
+    /// Engram tables will be served remotely.
+    pub fn open_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        rank: Option<usize>,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+    ) -> Result<Self> {
         match crate::runtime_core::NativeResources::core_format(path)? {
-            crate::runtime_core::CoreFormat::Legacy => {
-                Ok(Self::Legacy(LegacyVerified::open(path, publishers, rank)?))
-            }
+            crate::runtime_core::CoreFormat::Legacy => Ok(Self::Legacy(
+                LegacyVerified::open_with_engram_requirement(
+                    path,
+                    publishers,
+                    rank,
+                    engram_requirement,
+                )?,
+            )),
             crate::runtime_core::CoreFormat::Payload => {
                 let rank = rank
                     .map(|rank| {
@@ -885,14 +943,16 @@ impl VerifiedCore {
                     payload_auth::Selection::Catalog,
                 )?;
                 let deployment = select_deployment(&verified, None)?;
-                Self::open_selected(
+                Self::open_selected_with_engram_requirement(
                     path,
                     &profiles,
                     payload_auth::Selection::Deployment { deployment, rank },
+                    engram_requirement,
                 )
             }
         }
     }
+
     /// Open one deployment selected by its tensor-parallel size. Ambiguous or absent sizes are
     /// rejected rather than resolved by position.
     pub fn open_tensor_parallel(
@@ -900,6 +960,23 @@ impl VerifiedCore {
         publishers: &[Publisher],
         tensor_parallel: u32,
         rank: Option<u32>,
+    ) -> Result<Self> {
+        Self::open_tensor_parallel_with_engram_requirement(
+            path,
+            publishers,
+            tensor_parallel,
+            rank,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    /// Open one deployment selected by tensor-parallel size with an explicit Engram payload requirement.
+    pub fn open_tensor_parallel_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        tensor_parallel: u32,
+        rank: Option<u32>,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
     ) -> Result<Self> {
         if tensor_parallel == 0 {
             return Err(invalid("tensor-parallel size must be positive"));
@@ -912,12 +989,148 @@ impl VerifiedCore {
             payload_auth::Selection::Catalog,
         )?;
         let deployment = select_deployment(&verified, Some(tensor_parallel))?;
-        Self::open_selected(
+        Self::open_selected_with_engram_requirement(
             path,
             &profiles,
             payload_auth::Selection::Deployment { deployment, rank },
+            engram_requirement,
         )
     }
+    /// Open a core loading only its signed metadata and Engram table payloads, without requiring
+    /// GPU weight, executable, or frontend-asset companion files on disk.
+    pub fn open_engram_only(
+        path: &Path,
+        publishers: &[Publisher],
+        tensor_parallel: Option<u32>,
+        rank: Option<usize>,
+    ) -> Result<Self> {
+        Self::open_engram_only_filtered(path, publishers, tensor_parallel, rank, None, None)
+    }
+
+    /// Open a core loading only its signed metadata and the Engram payloads selected by optional
+    /// `--tables` and `--shards` filters, avoiding opening unselected companion files on disk.
+    pub fn open_engram_only_filtered(
+        path: &Path,
+        publishers: &[Publisher],
+        tensor_parallel: Option<u32>,
+        rank: Option<usize>,
+        tables: Option<&[usize]>,
+        shards: Option<&[usize]>,
+    ) -> Result<Self> {
+        Self::open_engram_only_selected(
+            path,
+            publishers,
+            None,
+            tensor_parallel,
+            rank,
+            tables,
+            shards,
+        )
+    }
+
+    /// Open a core loading only its signed metadata and selected Engram payloads using one
+    /// opened metadata handle (no reopen TOC/TOU), supporting authenticated `--deployment ID`
+    /// selection and rejecting conflicting `--deployment` / `--tensor-parallel` combinations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_engram_only_selected(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: Option<&str>,
+        tensor_parallel: Option<u32>,
+        rank: Option<usize>,
+        tables: Option<&[usize]>,
+        shards: Option<&[usize]>,
+    ) -> Result<Self> {
+        if tensor_parallel == Some(0) {
+            return Err(invalid("tensor-parallel size must be positive"));
+        }
+        match crate::runtime_core::NativeResources::core_format(path)? {
+            crate::runtime_core::CoreFormat::Legacy => Err(invalid(
+                "remote Engram server requires payload-format cores with signed payload identities",
+            )),
+            crate::runtime_core::CoreFormat::Payload => {
+                let rank = rank
+                    .map(|rank| {
+                        u32::try_from(rank)
+                            .map_err(|_| invalid("rank id exceeds the core rank domain"))
+                    })
+                    .transpose()?;
+                let profiles = payload_publisher_profiles(publishers)?;
+                let metadata = payload_reader::Metadata::open(path)?;
+                Self::open_engram_only_from_metadata(
+                    metadata,
+                    &profiles,
+                    deployment_id,
+                    tensor_parallel,
+                    rank,
+                    tables,
+                    shards,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_engram_only_from_metadata(
+        metadata: payload_reader::Metadata,
+        profiles: &[Publisher],
+        deployment_id: Option<&str>,
+        tensor_parallel: Option<u32>,
+        rank: Option<u32>,
+        tables: Option<&[usize]>,
+        shards: Option<&[usize]>,
+    ) -> Result<Self> {
+        let catalog = payload_auth::verify_metadata(
+            &metadata,
+            profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        let deployment = if let Some(requested_id) = deployment_id {
+            let mut available = Vec::with_capacity(catalog.deployment_count());
+            let mut found = None;
+            for index in 0..catalog.deployment_count() {
+                let body = catalog.deployment_body(index)?;
+                if body.deployment_id == requested_id {
+                    if let Some(tp) = tensor_parallel
+                        && body.tensor_parallel != tp
+                    {
+                        return Err(invalid(format!(
+                            "deployment {requested_id:?} has tensor-parallel size {}, conflicting with --tensor-parallel {tp}",
+                            body.tensor_parallel
+                        )));
+                    }
+                    found = Some(index);
+                    break;
+                }
+                available.push(body.deployment_id);
+            }
+            found.ok_or_else(|| {
+                invalid(format!(
+                    "core has no deployment named {requested_id:?} (available: {available:?})"
+                ))
+            })?
+        } else {
+            select_deployment(&catalog, tensor_parallel)?
+        };
+        let verified = catalog.verify_deployment(deployment, rank)?;
+        Ok(Self::Payload(PayloadVerifiedCore::open_from_verified(
+            metadata,
+            verified,
+            payload_reader::EngramPayloadRequirement::All,
+            Some((tables, shards)),
+        )?))
+    }
+
+    /// Exact relative filenames (`""` for primary) and merged `(offset, nbytes)` byte ranges
+    /// authenticated by `verify_stored_data` under this core's `EngramPayloadRequirement`.
+    /// Returns `Ok(None)` for legacy cores (which always verify every plane).
+    pub fn verified_file_ranges(&self) -> Result<Option<Vec<(String, Vec<(u64, u64)>)>>> {
+        match self {
+            Self::Legacy(_) => Ok(None),
+            Self::Payload(core) => core.verified_file_ranges().map(Some),
+        }
+    }
+
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
     pub fn deployment_id(&self) -> Option<&str> {
         match self {
@@ -935,6 +1148,24 @@ impl VerifiedCore {
         publishers: &[Publisher],
         deployment_id: &str,
         rank: Option<u32>,
+    ) -> Result<Self> {
+        Self::open_deployment_id_with_engram_requirement(
+            path,
+            publishers,
+            deployment_id,
+            rank,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    /// Open one specific payload deployment by its exact authenticated `deployment_id`
+    /// with an explicit Engram payload requirement.
+    pub fn open_deployment_id_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: &str,
+        rank: Option<u32>,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
     ) -> Result<Self> {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
@@ -958,10 +1189,11 @@ impl VerifiedCore {
                 "core has no deployment named {deployment_id:?} (available: {available:?})"
             ))
         })?;
-        Self::open_selected(
+        Self::open_selected_with_engram_requirement(
             path,
             &profiles,
             payload_auth::Selection::Deployment { deployment, rank },
+            engram_requirement,
         )
     }
 
@@ -1010,10 +1242,34 @@ impl VerifiedCore {
         tensor_parallel: Option<u32>,
         rank: Option<usize>,
     ) -> Result<(Self, Option<super::SelectedDeployment>)> {
+        Self::open_for_capabilities_with_engram_requirement(
+            path,
+            publishers,
+            selection,
+            tensor_parallel,
+            rank,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    pub fn open_for_capabilities_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        selection: &super::CapabilitySelection,
+        tensor_parallel: Option<u32>,
+        rank: Option<usize>,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+    ) -> Result<(Self, Option<super::SelectedDeployment>)> {
         match crate::runtime_core::NativeResources::core_format(path)? {
-            crate::runtime_core::CoreFormat::Legacy => {
-                Ok((Self::Legacy(LegacyVerified::open(path, publishers, rank)?), None))
-            }
+            crate::runtime_core::CoreFormat::Legacy => Ok((
+                Self::Legacy(LegacyVerified::open_with_engram_requirement(
+                    path,
+                    publishers,
+                    rank,
+                    engram_requirement,
+                )?),
+                None,
+            )),
             crate::runtime_core::CoreFormat::Payload => {
                 let rank_u32 = rank
                     .map(|r| {
@@ -1060,13 +1316,14 @@ impl VerifiedCore {
                     rank_u32,
                     selection,
                 )?;
-                let opened = Self::open_selected(
+                let opened = Self::open_selected_with_engram_requirement(
                     path,
                     &profiles,
                     payload_auth::Selection::Deployment {
                         deployment: chosen.index,
                         rank: rank_u32,
                     },
+                    engram_requirement,
                 )?;
                 Ok((opened, Some(chosen)))
             }
@@ -1130,9 +1387,28 @@ impl VerifiedCore {
         publishers: &[Publisher],
         selection: payload_auth::Selection,
     ) -> Result<Self> {
-        Ok(Self::Payload(PayloadVerifiedCore::open(
-            path, publishers, selection,
-        )?))
+        Self::open_selected_with_engram_requirement(
+            path,
+            publishers,
+            selection,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    pub fn open_selected_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        selection: payload_auth::Selection,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+    ) -> Result<Self> {
+        Ok(Self::Payload(
+            PayloadVerifiedCore::open_with_engram_requirement(
+                path,
+                publishers,
+                selection,
+                engram_requirement,
+            )?,
+        ))
     }
     pub fn publisher(&self) -> &Publisher {
         match self {
@@ -1993,6 +2269,7 @@ pub struct PayloadSource {
     executables: BTreeMap<String, payload_wire::ExecutableResource>,
     authorized: Arc<payload_auth::AuthorizedCore>,
     supporting_verified: bool,
+    engram_requirement: payload_reader::EngramPayloadRequirement,
     /// Precomputed header and non-payload metadata spans for packed/hybrid primaries; `None`
     /// for directory-layout cores whose primary carries metadata only.
     primary_metadata_ranges: Option<Vec<(u64, u64)>>,
@@ -2155,27 +2432,12 @@ impl PayloadSource {
                 .deployment()
                 .and_then(|deployment| deployment.engram.as_ref())
             {
-                for table in &engram.tables {
-                    for plane in [&table.weights, &table.scales] {
-                        if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
-                            ids.insert(slice.payload_id.clone());
-                        }
-                    }
-                    // Only planes the verified ranks own are part of this host's closure; a
-                    // rank-selective copy does not hold its siblings' partitions.
-                    let verified_ranks = self.authorized.verified().ranks();
-                    for shard in table
-                        .shards
-                        .iter()
-                        .filter(|shard| verified_ranks.iter().any(|rank| rank.rank == shard.rank))
-                    {
-                        for plane in [&shard.weights, &shard.scales] {
-                            if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
-                                ids.insert(slice.payload_id.clone());
-                            }
-                        }
-                    }
-                }
+                collect_engram_payload_ids(
+                    engram,
+                    self.engram_requirement,
+                    |r| self.authorized.verified().ranks().iter().any(|rank| rank.rank == r),
+                    &mut ids,
+                )?;
             }
         }
         let mut slices = BTreeMap::new();
@@ -2411,6 +2673,8 @@ pub struct PayloadVerifiedCore {
     #[cfg_attr(unix, allow(dead_code))]
     relative: BTreeMap<String, String>,
     license: Option<CoreLicense>,
+    engram_requirement: payload_reader::EngramPayloadRequirement,
+    engram_only_ids: Option<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 fn same_peer_readers(left: &[u32], right: &[u32]) -> bool {
@@ -2479,46 +2743,32 @@ impl LoadedModelDescriptor {
     }
 }
 
-fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Result<wire::Span>>(
+fn build_engram_catalog(
     verified: &payload_auth::VerifiedCore,
-    token_span: F,
-) -> Result<LoadedModelDescriptor> {
-    let core = verified.core();
+    engram_span: &impl Fn(&crate::core::schema::wire::PayloadUse, bool) -> Result<wire::Span>,
+) -> Result<Option<wire::Engram>> {
     let deployment = verified
         .deployment()
-        .ok_or_else(|| invalid("payload core authenticates no deployment"))?;
-    let mut assets = Vec::new();
-    for asset in &core.assets {
-        let use_ = asset
-            .payload
-            .as_ref()
-            .ok_or_else(|| invalid("frontend asset has no payload"))?;
-        assets.push(wire::Asset {
-            name: asset.name.clone(),
-            payload: Some(token_span(use_)?),
-            sha256: asset
-                .sha256
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        });
-    }
-    let engram = deployment
+        .ok_or_else(|| invalid("verified payload core has no deployment"))?;
+    deployment
         .engram
         .as_ref()
         .map(|engram| -> Result<wire::Engram> {
             let mut tables = Vec::new();
             for table in &engram.tables {
-                let plane = |value: &Option<crate::core::schema::wire::PayloadUse>| {
-                    value.as_ref().map(|use_| token_span(use_)).transpose()
+                let plane = |value: &Option<crate::core::schema::wire::PayloadUse>, is_scale: bool| {
+                    value
+                        .as_ref()
+                        .map(|use_| engram_span(use_, is_scale))
+                        .transpose()
                 };
                 tables.push(wire::EngramTable {
                     layer: table.layer,
                     rows: table.rows,
                     embedding_width: table.embedding_width,
                     scale_block: table.scale_block,
-                    weights: plane(&table.weights)?,
-                    scales: plane(&table.scales)?,
+                    weights: plane(&table.weights, false)?,
+                    scales: plane(&table.scales, true)?,
                     hash: table.hash.as_ref().map(|hash| wire::EngramHash {
                         method: hash.method,
                         orders: hash.orders.clone(),
@@ -2544,19 +2794,20 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
                                 .ranks()
                                 .iter()
                                 .any(|rank| rank.rank == shard.rank);
-                            let plane = |value: &Option<crate::core::schema::wire::PayloadUse>| {
+                            let plane = |value: &Option<crate::core::schema::wire::PayloadUse>,
+                                         is_scale: bool| {
                                 value
                                     .as_ref()
                                     .filter(|_| owned)
-                                    .map(|use_| token_span(use_))
+                                    .map(|use_| engram_span(use_, is_scale))
                                     .transpose()
                             };
                             Ok(wire::EngramTableShard {
                                 rank: shard.rank,
                                 first_row: shard.first_row,
                                 rows: shard.rows,
-                                weights: plane(&shard.weights)?,
-                                scales: plane(&shard.scales)?,
+                                weights: plane(&shard.weights, false)?,
+                                scales: plane(&shard.scales, true)?,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?,
@@ -2569,7 +2820,168 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
                 tables,
             })
         })
-        .transpose()?;
+        .transpose()
+}
+
+fn engram_token_span(
+    placements: &BTreeMap<Vec<u8>, super::format::Placement>,
+    engram_requirement: payload_reader::EngramPayloadRequirement,
+    use_: &crate::core::schema::wire::PayloadUse,
+    is_scale: bool,
+) -> Result<wire::Span> {
+    let slice = use_
+        .slice
+        .as_ref()
+        .ok_or_else(|| invalid("payload use has no slice"))?;
+    if let Some(placement) = placements.get(&slice.payload_id) {
+        return Ok(wire::Span {
+            filename: placement.token.clone(),
+            offset: placement
+                .offset
+                .checked_add(slice.offset)
+                .ok_or_else(|| invalid("payload span overflow"))?,
+            nbytes: slice.nbytes,
+        });
+    }
+    let omitted = (!is_scale
+        && engram_requirement != payload_reader::EngramPayloadRequirement::All)
+        || (is_scale && engram_requirement == payload_reader::EngramPayloadRequirement::None);
+    if omitted {
+        return Ok(wire::Span {
+            filename: format!(
+                "{}{}",
+                super::engram::REMOTE_SPAN_PREFIX,
+                hex(&slice.payload_id)
+            ),
+            offset: slice.offset,
+            nbytes: slice.nbytes,
+        });
+    }
+    Err(invalid("payload has no physical placement"))
+}
+
+fn collect_engram_payload_ids(
+    engram: &crate::core::schema::wire::Engram,
+    requirement: payload_reader::EngramPayloadRequirement,
+    owns_rank: impl Fn(u32) -> bool,
+    ids: &mut std::collections::BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let include_weights = requirement == payload_reader::EngramPayloadRequirement::All;
+    let include_scales = requirement != payload_reader::EngramPayloadRequirement::None;
+    let mut push_use = |use_: &Option<crate::core::schema::wire::PayloadUse>, include: bool| -> Result<()> {
+        if include && let Some(use_) = use_ {
+            let slice = use_
+                .slice
+                .as_ref()
+                .ok_or_else(|| invalid("Engram payload use has no slice"))?;
+            ids.insert(slice.payload_id.clone());
+        }
+        Ok(())
+    };
+    for table in &engram.tables {
+        push_use(&table.weights, include_weights)?;
+        push_use(&table.scales, include_scales)?;
+        for shard in &table.shards {
+            if owns_rank(shard.rank) {
+                push_use(&shard.weights, include_weights)?;
+                push_use(&shard.scales, include_scales)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn engram_payload_ids_filtered(
+    verified: &payload_auth::VerifiedCore,
+    tables: Option<&[usize]>,
+    shards: Option<&[usize]>,
+) -> Result<std::collections::BTreeSet<Vec<u8>>> {
+    let deployment = verified
+        .deployment()
+        .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
+    let engram = deployment
+        .engram
+        .as_ref()
+        .ok_or_else(|| invalid("model core has no embedding table catalog"))?;
+    let table_filter: Option<std::collections::HashSet<usize>> = tables
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().copied().collect());
+    let shard_filter: Option<std::collections::HashSet<usize>> = shards
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().copied().collect());
+    let mut ids = std::collections::BTreeSet::new();
+    let mut push_use = |use_: &Option<crate::core::schema::wire::PayloadUse>| -> Result<()> {
+        if let Some(use_) = use_ {
+            let slice = use_
+                .slice
+                .as_ref()
+                .ok_or_else(|| invalid("Engram payload use has no slice"))?;
+            ids.insert(slice.payload_id.clone());
+        }
+        Ok(())
+    };
+    for (idx, table) in engram.tables.iter().enumerate() {
+        if let Some(filter) = &table_filter
+            && !filter.contains(&idx)
+        {
+            continue;
+        }
+        if table.shards.is_empty() {
+            if shard_filter.is_some() {
+                continue;
+            }
+            push_use(&table.weights)?;
+            push_use(&table.scales)?;
+        } else {
+            for shard in &table.shards {
+                if !verified.ranks().iter().any(|rank| rank.rank == shard.rank) {
+                    continue;
+                }
+                if let Some(filter) = &shard_filter
+                    && !filter.contains(&(shard.rank as usize))
+                {
+                    continue;
+                }
+                push_use(&shard.weights)?;
+                push_use(&shard.scales)?;
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err(invalid("selected cores and filters contain no local Engram planes to serve"));
+    }
+    Ok(ids)
+}
+
+fn build_loaded_descriptor<
+    F: Fn(&crate::core::schema::wire::PayloadUse) -> Result<wire::Span>,
+    E: Fn(&crate::core::schema::wire::PayloadUse, bool) -> Result<wire::Span>,
+>(
+    verified: &payload_auth::VerifiedCore,
+    token_span: F,
+    engram_span: E,
+) -> Result<LoadedModelDescriptor> {
+    let core = verified.core();
+    let deployment = verified
+        .deployment()
+        .ok_or_else(|| invalid("payload core authenticates no deployment"))?;
+    let mut assets = Vec::new();
+    for asset in &core.assets {
+        let use_ = asset
+            .payload
+            .as_ref()
+            .ok_or_else(|| invalid("frontend asset has no payload"))?;
+        assets.push(wire::Asset {
+            name: asset.name.clone(),
+            payload: Some(token_span(use_)?),
+            sha256: asset
+                .sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        });
+    }
+    let engram = build_engram_catalog(verified, &engram_span)?;
     let mut peers = Vec::new();
     let mut peer_indices = BTreeMap::new();
     let mut rank_roce = Vec::new();
@@ -2640,9 +3052,66 @@ impl PayloadVerifiedCore {
         })
     }
 
+    fn engram_token_span(
+        &self,
+        use_: &crate::core::schema::wire::PayloadUse,
+        is_scale: bool,
+    ) -> Result<wire::Span> {
+        let requirement = if let Some(ids) = &self.engram_only_ids
+            && use_
+                .slice
+                .as_ref()
+                .is_some_and(|slice| !ids.contains(&slice.payload_id))
+        {
+            payload_reader::EngramPayloadRequirement::None
+        } else {
+            self.engram_requirement
+        };
+        engram_token_span(&self.placements, requirement, use_, is_scale)
+    }
+
     #[cfg(test)]
     fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
-        build_loaded_descriptor(&self.verified, |use_| self.token_span(use_))
+        build_loaded_descriptor(
+            &self.verified,
+            |use_| self.token_span(use_),
+            |use_, is_scale| self.engram_token_span(use_, is_scale),
+        )
+    }
+
+    pub(super) fn engram_catalog(&self) -> Result<wire::Engram> {
+        build_engram_catalog(&self.verified, &|use_, is_scale| {
+            self.engram_token_span(use_, is_scale)
+        })?
+        .ok_or_else(|| invalid("model core has no embedding table catalog"))
+    }
+
+    pub(super) fn release_page_cache(&self) {
+        let mut seen = std::collections::BTreeSet::new();
+        for file in self.files.values() {
+            if seen.insert(Arc::as_ptr(&file.file) as usize) {
+                crate::os::release_page_cache(&file.file);
+            }
+        }
+    }
+
+    pub(super) fn open_file_count(&self) -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        for file in self.files.values() {
+            seen.insert(Arc::as_ptr(&file.file) as usize);
+        }
+        seen.len()
+    }
+
+    pub(super) fn engram_world(&self) -> usize {
+        self.verified
+            .deployment()
+            .map_or(self.verified.ranks().len(), |d| {
+                d.cluster
+                    .as_ref()
+                    .map_or(d.tensor_parallel as usize, |c| c.world as usize)
+            })
+            .max(self.verified.ranks().len())
     }
 
     pub fn open(
@@ -2650,18 +3119,55 @@ impl PayloadVerifiedCore {
         publishers: &[Publisher],
         selection: payload_auth::Selection,
     ) -> Result<Self> {
+        Self::open_with_engram_requirement(
+            path,
+            publishers,
+            selection,
+            payload_reader::EngramPayloadRequirement::All,
+        )
+    }
+
+    pub fn open_with_engram_requirement(
+        path: &Path,
+        publishers: &[Publisher],
+        selection: payload_auth::Selection,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+    ) -> Result<Self> {
         let profiles = payload_publisher_profiles(publishers)?;
+        Self::open_with_profiles(path, &profiles, selection, engram_requirement, None)
+    }
+
+    fn open_with_profiles(
+        path: &Path,
+        profiles: &[Publisher],
+        selection: payload_auth::Selection,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+        engram_only_filter: Option<(Option<&[usize]>, Option<&[usize]>)>,
+    ) -> Result<Self> {
         let metadata = payload_reader::Metadata::open(path)?;
-        let verified = payload_auth::verify_metadata(&metadata, &profiles, selection)?;
-        let deployment = verified
-            .deployment()
-            .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
-        let ids = payload_reader::required_payloads(&verified)?;
-        preflight_open_files(&metadata, &verified, &ids)?;
+        let verified = payload_auth::verify_metadata(&metadata, profiles, selection)?;
+        Self::open_from_verified(metadata, verified, engram_requirement, engram_only_filter)
+    }
+
+    fn open_from_verified(
+        metadata: payload_reader::Metadata,
+        verified: payload_auth::VerifiedCore,
+        engram_requirement: payload_reader::EngramPayloadRequirement,
+        engram_only_filter: Option<(Option<&[usize]>, Option<&[usize]>)>,
+    ) -> Result<Self> {
+        let engram_only_ids = match engram_only_filter {
+            Some((tables, shards)) => Some(engram_payload_ids_filtered(&verified, tables, shards)?),
+            None => None,
+        };
+        let ids = match &engram_only_ids {
+            Some(ids) => ids.clone(),
+            None => payload_reader::required_payloads_with(&verified, engram_requirement)?,
+        };
+        let engram_only = engram_only_ids.is_some();
+        preflight_open_files(&metadata, &verified, &ids, engram_only)?;
         let payloads = metadata.payloads(verified.catalog(), ids.iter().map(|id| id.as_slice()))?;
         let mut files = BTreeMap::new();
         let mut placements = BTreeMap::new();
-        // Payloads in one packed container share a single cached direct-I/O handle.
         let mut direct: BTreeMap<usize, std::sync::Arc<std::sync::Mutex<Option<Arc<File>>>>> =
             BTreeMap::new();
         for (id, slice) in payloads.iter() {
@@ -2689,25 +3195,35 @@ impl PayloadVerifiedCore {
                 },
             );
         }
-        let architecture: [i32; 2] = deployment
-            .architecture
-            .as_slice()
-            .try_into()
-            .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
-        let mut cores = Vec::with_capacity(verified.ranks().len());
-        for rank in verified.ranks() {
-            cores.push(super::protobuf::payload_rank(
-                rank,
-                architecture,
-                &placements,
-            )?);
-        }
-        if cores.is_empty() {
-            return Err(invalid("payload core authenticates no rank"));
-        }
+        let cores = if engram_only {
+            Vec::new()
+        } else {
+            let deployment = verified
+                .deployment()
+                .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
+            let architecture: [i32; 2] = deployment
+                .architecture
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
+            let mut cores = Vec::with_capacity(verified.ranks().len());
+            for rank in verified.ranks() {
+                cores.push(super::protobuf::payload_rank(
+                    rank,
+                    architecture,
+                    &placements,
+                )?);
+            }
+            if cores.is_empty() {
+                return Err(invalid("payload core authenticates no rank"));
+            }
+            cores
+        };
         let mut relative = BTreeMap::new();
         for location in &metadata.locations.locations {
-            relative.insert(hex(&location.payload_id), location.file.clone());
+            if !engram_only || placements.contains_key(&location.payload_id) {
+                relative.insert(hex(&location.payload_id), location.file.clone());
+            }
         }
         let license = verified
             .core()
@@ -2726,6 +3242,8 @@ impl PayloadVerifiedCore {
             files,
             relative,
             license,
+            engram_requirement,
+            engram_only_ids,
         })
     }
     pub fn claim(&self) -> payload_auth::Claim {
@@ -2765,8 +3283,17 @@ impl PayloadVerifiedCore {
             link: publisher.license_link.clone(),
         })
     }
-    /// Hash one payload by streaming it in bounded chunks, comparing with its signed descriptor.
-    pub(super) fn hash_payload(&self, id: &[u8]) -> Result<()> {
+
+    /// Stream one signed payload in bounded chunks in a single disk pass: hash every byte
+    /// against `id` (SHA-256), copy overlapping `(src_offset, dst_slice)` ranges directly from
+    /// each verified chunk into private RAM buffers, poll `cancel` between chunks, release page
+    /// cache, and fail closed on any digest mismatch or cancellation.
+    pub(super) fn load_and_verify_payload_slices_cancel(
+        &self,
+        id: &[u8],
+        targets: &mut [(u64, &mut [u8])],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let placement = self
             .placements
             .get(id)
@@ -2775,16 +3302,41 @@ impl PayloadVerifiedCore {
             .files
             .get(&placement.token)
             .ok_or_else(|| invalid("payload container is not open"))?;
-        const CHUNK: usize = 4 << 20;
+        for (src_offset, dst) in targets.iter() {
+            let end = src_offset
+                .checked_add(dst.len() as u64)
+                .ok_or_else(|| invalid("Engram payload slice offset overflow"))?;
+            if end > placement.nbytes {
+                return Err(invalid("Engram payload slice exceeds signed payload length"));
+            }
+        }
         let mut context = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buffer = vec![0u8; CHUNK];
         let mut offset = 0u64;
         while offset < placement.nbytes {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                crate::os::release_page_cache_range(&file.file, file.start, placement.nbytes);
+                return Err(invalid("remote Engram load cancelled"));
+            }
             let count = super::protobuf::size((placement.nbytes - offset).min(CHUNK as u64))?;
             FileReadAt::read_exact_at(&*file.file, &mut buffer[..count], file.start + offset)
                 .map_err(|error| invalid(format!("read payload: {error}")))?;
             context.update(&buffer[..count]);
-            offset += count as u64;
+            let chunk_start = offset;
+            let chunk_end = offset + count as u64;
+            for (src_offset, dst) in targets.iter_mut() {
+                let t_start = *src_offset;
+                let t_end = t_start + dst.len() as u64;
+                let ov_start = chunk_start.max(t_start);
+                let ov_end = chunk_end.min(t_end);
+                if ov_start < ov_end {
+                    let src_off = (ov_start - chunk_start) as usize;
+                    let dst_off = (ov_start - t_start) as usize;
+                    let len = (ov_end - ov_start) as usize;
+                    dst[dst_off..dst_off + len].copy_from_slice(&buffer[src_off..src_off + len]);
+                }
+            }
+            offset = chunk_end;
         }
         let digest = context.finish();
         crate::os::release_page_cache_range(&file.file, file.start, placement.nbytes);
@@ -2792,6 +3344,38 @@ impl PayloadVerifiedCore {
             return Err(invalid("payload content verification failed"));
         }
         Ok(())
+    }
+
+    /// Exact relative filenames (`""` for primary) and merged `(offset, nbytes)` byte ranges
+    /// covered by this verified core under its `EngramPayloadRequirement`.
+    pub fn verified_file_ranges(&self) -> Result<Vec<(String, Vec<(u64, u64)>)>> {
+        let ids = match &self.engram_only_ids {
+            Some(ids) => ids.clone(),
+            None => payload_reader::required_payloads_with(&self.verified, self.engram_requirement)?,
+        };
+        let primary = self.metadata.primary().file().clone();
+        let primary_meta = primary_non_payload_ranges(self.metadata.primary(), &self.metadata.locations)?;
+        let companion_meta = companion_non_payload_ranges(
+            &self.metadata.locations,
+            &self.files,
+            &self.relative,
+            Some(&primary),
+        )?;
+        let files = collect_payload_file_ranges(
+            primary,
+            &self.placements,
+            &self.files,
+            &self.relative,
+            ids.iter().map(Vec::as_slice),
+            primary_meta.as_deref(),
+            &companion_meta,
+        )?;
+        Ok(files.into_iter().map(|f| (f.filename, f.ranges)).collect())
+    }
+
+    /// Hash one payload by streaming it in bounded chunks, comparing with its signed descriptor.
+    pub(super) fn hash_payload(&self, id: &[u8]) -> Result<()> {
+        self.load_and_verify_payload_slices_cancel(id, &mut [], None)
     }
     /// Hash every stored payload the selected deployment references against its signed
     /// descriptor. This includes initializers plus selected frontend assets, module globals,
@@ -2807,8 +3391,12 @@ impl PayloadVerifiedCore {
         &self,
         phase: Option<&crate::startup::Phase>,
     ) -> Result<()> {
+        let ids = match &self.engram_only_ids {
+            Some(ids) => ids.clone(),
+            None => payload_reader::required_payloads_with(&self.verified, self.engram_requirement)?,
+        };
         verify_payload_ids(
-            payload_reader::required_payloads(&self.verified)?,
+            ids,
             |id| {
                 let placement = self
                     .placements
@@ -2833,7 +3421,10 @@ impl PayloadVerifiedCore {
         phase: Option<&crate::startup::Phase>,
         preverified: &crate::core::cache::VerifiedStagedPayloads,
     ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
-        let ids = payload_reader::required_payloads(&self.verified)?;
+        let ids = match &self.engram_only_ids {
+            Some(ids) => ids.clone(),
+            None => payload_reader::required_payloads_with(&self.verified, self.engram_requirement)?,
+        };
         #[cfg(unix)]
         let mut carried_over: std::collections::BTreeSet<Vec<u8>> =
             std::collections::BTreeSet::new();
@@ -3148,6 +3739,23 @@ impl PayloadVerifiedCore {
         verify_payloads: bool,
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<PayloadAuthorizedCore> {
+        if self.engram_only_ids.is_some() {
+            return Err(invalid(
+                "Engram-only verified core cannot be authorized for model serving",
+            ));
+        }
+        if verify_weights
+            && self.engram_requirement != payload_reader::EngramPayloadRequirement::All
+            && self
+                .verified
+                .deployment()
+                .and_then(|deployment| deployment.engram.as_ref())
+                .is_some_and(|engram| !engram.tables.is_empty())
+        {
+            return Err(invalid(
+                "--verify-weights cannot be combined with omitted remote Engram planes",
+            ));
+        }
         let Self {
             metadata,
             verified,
@@ -3156,6 +3764,8 @@ impl PayloadVerifiedCore {
             files,
             relative,
             license: _,
+            engram_requirement,
+            engram_only_ids: _,
         } = self;
         let mut executables = BTreeMap::new();
         for rank in verified.ranks() {
@@ -3174,62 +3784,11 @@ impl PayloadVerifiedCore {
         // Precompute packed primary and multi-tensor companion metadata spans once from the
         // already-opened catalog so per-rank `rank_ranges` planning never rereads or re-decodes
         // `LOCATIONS`.
-        let primary_payload_tensors: std::collections::BTreeSet<&str> = metadata
-            .locations
-            .locations
-            .iter()
-            .filter(|loc| loc.file.is_empty())
-            .map(|loc| loc.tensor.as_str())
-            .collect();
-        let primary_metadata_ranges = if primary_payload_tensors.is_empty() {
-            None
-        } else {
-            let primary_container = metadata.primary();
-            let mut ranges = vec![(0, primary_container.data_start())];
-            for name in primary_container.payload_names() {
-                if !primary_payload_tensors.contains(name) {
-                    let slice = primary_container.tensor(name)?;
-                    ranges.push((slice.offset(), slice.len()));
-                }
-            }
-            Some(super::archive::merge_ranges(ranges))
-        };
-        let mut companion_tensors: BTreeMap<&str, std::collections::BTreeSet<&str>> =
-            BTreeMap::new();
-        for loc in &metadata.locations.locations {
-            if !loc.file.is_empty() {
-                companion_tensors
-                    .entry(loc.file.as_str())
-                    .or_default()
-                    .insert(loc.tensor.as_str());
-            }
-        }
-        let mut companion_metadata_ranges = BTreeMap::new();
-        for (token, payload_file) in &files {
-            let Some(rel) = relative.get(token) else {
-                continue;
-            };
-            let Some(located_tensors) = companion_tensors.get(rel.as_str()) else {
-                continue;
-            };
-            if located_tensors.len() <= 1 {
-                continue;
-            }
-            let file_key = Arc::as_ptr(&payload_file.file) as usize;
-            if companion_metadata_ranges.contains_key(&file_key) {
-                continue;
-            }
-            let container =
-                crate::core::container::Container::open_pinned(payload_file.file.clone())?;
-            let mut ranges = vec![(0, container.data_start())];
-            for name in container.payload_names() {
-                if !located_tensors.contains(name) {
-                    let slice = container.tensor(name)?;
-                    ranges.push((slice.offset(), slice.len()));
-                }
-            }
-            companion_metadata_ranges.insert(file_key, super::archive::merge_ranges(ranges));
-        }
+        let primary_metadata_ranges =
+            primary_non_payload_ranges(metadata.primary(), &metadata.locations)?
+                .map(super::archive::merge_ranges);
+        let companion_metadata_ranges =
+            companion_non_payload_ranges(&metadata.locations, &files, &relative, None)?;
         let source = PayloadSource {
             path: metadata.path.clone(),
             primary: metadata.primary().file().clone(),
@@ -3240,6 +3799,7 @@ impl PayloadVerifiedCore {
             executables,
             authorized,
             supporting_verified: verify_payloads,
+            engram_requirement,
             primary_metadata_ranges,
             companion_metadata_ranges,
         };
@@ -3368,7 +3928,7 @@ impl PayloadAuthorizedCore {
     /// offloaded table planes, and executable resources.
     pub fn verify_stored_data(&self) -> Result<()> {
         verify_payload_ids(
-            payload_reader::required_payloads(self.source.authorized.verified())?,
+            payload_reader::required_payloads_with(self.source.authorized.verified(), self.source.engram_requirement)?,
             |id| {
                 let (_, nbytes) = self.source.payload_file(id)?;
                 self.source.hash_payload(id)?;
@@ -3378,9 +3938,11 @@ impl PayloadAuthorizedCore {
         )
     }
     pub(super) fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
-        build_loaded_descriptor(self.source.authorized.verified(), |use_| {
-            self.source.token_span(use_)
-        })
+        build_loaded_descriptor(
+            self.source.authorized.verified(),
+            |use_| self.source.token_span(use_),
+            |use_, is_scale| self.source.engram_token_span(use_, is_scale),
+        )
     }
     #[cfg_attr(not(any(test, feature = "test-tools")), allow(dead_code))]
     pub(super) fn rank_cores(&self) -> &[super::format::Core] {
@@ -3419,98 +3981,25 @@ impl PayloadAuthorizedCore {
             .deployment()
             .and_then(|deployment| deployment.engram.as_ref())
         {
-            for table in &engram.tables {
-                for plane in [&table.weights, &table.scales] {
-                    if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
-                        ids.insert(slice.payload_id.clone());
-                    }
-                }
-                // Only the requested rank's partition belongs to this host's closure; a
-                // rank-selective copy does not hold its siblings' partitions.
-                for shard in table.shards.iter().filter(|shard| shard.rank == body.rank) {
-                    for plane in [&shard.weights, &shard.scales] {
-                        if let Some(slice) = plane.as_ref().and_then(|use_| use_.slice.as_ref()) {
-                            ids.insert(slice.payload_id.clone());
-                        }
-                    }
-                }
-            }
+            collect_engram_payload_ids(
+                engram,
+                self.source.engram_requirement,
+                |r| r == body.rank,
+                &mut ids,
+            )
+            .map_err(|e| e.to_string())?;
         }
         // Transfer uses the handles the reader opened; paths are never reopened and catalog
         // metadata spans are reused from `PayloadSource` without re-decoding `LOCATIONS`.
-        let primary = self.source.primary.clone();
-        let primary_len = primary.metadata().map_err(|error| error.to_string())?.len();
-        let mut primary_payload_spans: Vec<(u64, u64)> = Vec::new();
-        let mut companion_order: Vec<usize> = Vec::new();
-        type CompanionSpans = (String, Arc<File>, Vec<(u64, u64)>);
-        let mut companions: BTreeMap<usize, CompanionSpans> = BTreeMap::new();
-        for id in ids {
-            let placement = self
-                .source
-                .placements
-                .get(&id)
-                .ok_or_else(|| invalid("payload has no physical placement"))?;
-            let file = self
-                .source
-                .files
-                .get(&placement.token)
-                .ok_or_else(|| invalid("payload container is not open"))?;
-            if Arc::ptr_eq(&file.file, &primary) {
-                primary_payload_spans.push((file.start, file.length));
-                continue;
-            }
-            let key = Arc::as_ptr(&file.file) as usize;
-            if let Some((_, _, spans)) = companions.get_mut(&key) {
-                spans.push((file.start, file.length));
-            } else {
-                let filename = self
-                    .source
-                    .relative
-                    .get(&placement.token)
-                    .cloned()
-                    .ok_or_else(|| invalid("payload container has no signed relative name"))?;
-                companion_order.push(key);
-                companions.insert(
-                    key,
-                    (filename, file.file.clone(), vec![(file.start, file.length)]),
-                );
-            }
-        }
-        let primary_ranges = match &self.source.primary_metadata_ranges {
-            None => vec![(0, primary_len)],
-            Some(meta_ranges) => {
-                let mut ranges = meta_ranges.clone();
-                ranges.extend(primary_payload_spans);
-                super::archive::merge_ranges(ranges)
-            }
-        };
-        let mut files: Vec<super::archive::CoreFile> =
-            Vec::with_capacity(1 + companion_order.len());
-        files.push(super::archive::CoreFile {
-            filename: String::new(),
-            file: primary,
-            ranges: primary_ranges,
-        });
-        for key in companion_order {
-            let (filename, file, payload_spans) = companions.remove(&key).unwrap();
-            let ranges = match self.source.companion_metadata_ranges.get(&key) {
-                Some(meta_ranges) => {
-                    let mut ranges = meta_ranges.clone();
-                    ranges.extend(payload_spans);
-                    super::archive::merge_ranges(ranges)
-                }
-                None => {
-                    let length = file.metadata().map_err(|error| error.to_string())?.len();
-                    vec![(0, length)]
-                }
-            };
-            files.push(super::archive::CoreFile {
-                filename,
-                file,
-                ranges,
-            });
-        }
-        Ok(files)
+        collect_payload_file_ranges(
+            self.source.primary.clone(),
+            &self.source.placements,
+            &self.source.files,
+            &self.source.relative,
+            ids.iter().map(Vec::as_slice),
+            self.source.primary_metadata_ranges.as_deref(),
+            &self.source.companion_metadata_ranges,
+        )
     }
     /// Load one rank into a live CUDA context.
     ///
@@ -3529,6 +4018,151 @@ impl PayloadAuthorizedCore {
         let core = cores.swap_remove(rank);
         unsafe { super::NativeResources::load_prepared(&self.source, core, ordinal) }
     }
+}
+
+fn primary_non_payload_ranges(
+    primary: &crate::core::container::Container,
+    locations: &crate::core::schema::wire::LocationSet,
+) -> Result<Option<Vec<(u64, u64)>>> {
+    let located: std::collections::BTreeSet<&str> = locations
+        .locations
+        .iter()
+        .filter(|loc| loc.file.is_empty())
+        .map(|loc| loc.tensor.as_str())
+        .collect();
+    if located.is_empty() {
+        return Ok(None);
+    }
+    let mut ranges = vec![(0, primary.data_start())];
+    for name in primary.payload_names() {
+        if !located.contains(name) {
+            let slice = primary.tensor(name)?;
+            ranges.push((slice.offset(), slice.len()));
+        }
+    }
+    Ok(Some(ranges))
+}
+
+fn companion_non_payload_ranges(
+    locations: &crate::core::schema::wire::LocationSet,
+    files: &BTreeMap<String, super::archive::PayloadFile>,
+    relative: &BTreeMap<String, String>,
+    skip_primary: Option<&Arc<File>>,
+) -> Result<BTreeMap<usize, Vec<(u64, u64)>>> {
+    let mut companion_tensors: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
+    for loc in &locations.locations {
+        if !loc.file.is_empty() {
+            companion_tensors
+                .entry(loc.file.as_str())
+                .or_default()
+                .insert(loc.tensor.as_str());
+        }
+    }
+    let mut companion_metadata_ranges = BTreeMap::new();
+    for (token, payload_file) in files {
+        if skip_primary.is_some_and(|primary| Arc::ptr_eq(&payload_file.file, primary)) {
+            continue;
+        }
+        let Some(rel) = relative.get(token) else {
+            continue;
+        };
+        let Some(located_tensors) = companion_tensors.get(rel.as_str()) else {
+            continue;
+        };
+        if located_tensors.len() <= 1 {
+            continue;
+        }
+        let file_key = Arc::as_ptr(&payload_file.file) as usize;
+        if companion_metadata_ranges.contains_key(&file_key) {
+            continue;
+        }
+        let container = crate::core::container::Container::open_pinned(payload_file.file.clone())?;
+        let mut ranges = vec![(0, container.data_start())];
+        for name in container.payload_names() {
+            if !located_tensors.contains(name) {
+                let slice = container.tensor(name)?;
+                ranges.push((slice.offset(), slice.len()));
+            }
+        }
+        companion_metadata_ranges.insert(file_key, super::archive::merge_ranges(ranges));
+    }
+    Ok(companion_metadata_ranges)
+}
+
+fn collect_payload_file_ranges<'a>(
+    primary: Arc<File>,
+    placements: &BTreeMap<Vec<u8>, super::format::Placement>,
+    files_map: &BTreeMap<String, super::archive::PayloadFile>,
+    relative: &BTreeMap<String, String>,
+    ids: impl IntoIterator<Item = &'a [u8]>,
+    primary_metadata_ranges: Option<&[(u64, u64)]>,
+    companion_metadata_ranges: &BTreeMap<usize, Vec<(u64, u64)>>,
+) -> Result<Vec<super::archive::CoreFile>> {
+    let primary_len = primary.metadata().map_err(|error| error.to_string())?.len();
+    let mut primary_payload_spans: Vec<(u64, u64)> = Vec::new();
+    let mut companion_order: Vec<usize> = Vec::new();
+    type CompanionSpans = (String, Arc<File>, Vec<(u64, u64)>);
+    let mut companions: BTreeMap<usize, CompanionSpans> = BTreeMap::new();
+    for id in ids {
+        let placement = placements
+            .get(id)
+            .ok_or_else(|| invalid("payload has no physical placement"))?;
+        let file = files_map
+            .get(&placement.token)
+            .ok_or_else(|| invalid("payload container is not open"))?;
+        if Arc::ptr_eq(&file.file, &primary) {
+            primary_payload_spans.push((file.start, file.length));
+            continue;
+        }
+        let key = Arc::as_ptr(&file.file) as usize;
+        if let Some((_, _, spans)) = companions.get_mut(&key) {
+            spans.push((file.start, file.length));
+        } else {
+            let filename = relative
+                .get(&placement.token)
+                .cloned()
+                .ok_or_else(|| invalid("payload container has no signed relative name"))?;
+            companion_order.push(key);
+            companions.insert(
+                key,
+                (filename, file.file.clone(), vec![(file.start, file.length)]),
+            );
+        }
+    }
+    let primary_ranges = match primary_metadata_ranges {
+        None => vec![(0, primary_len)],
+        Some(meta_ranges) => {
+            let mut ranges = meta_ranges.to_vec();
+            ranges.extend(primary_payload_spans);
+            super::archive::merge_ranges(ranges)
+        }
+    };
+    let mut files = Vec::with_capacity(1 + companion_order.len());
+    files.push(super::archive::CoreFile {
+        filename: String::new(),
+        file: primary,
+        ranges: primary_ranges,
+    });
+    for key in companion_order {
+        let (filename, file, payload_spans) = companions.remove(&key).unwrap();
+        let ranges = match companion_metadata_ranges.get(&key) {
+            Some(meta_ranges) => {
+                let mut ranges = meta_ranges.clone();
+                ranges.extend(payload_spans);
+                super::archive::merge_ranges(ranges)
+            }
+            None => {
+                let length = file.metadata().map_err(|error| error.to_string())?.len();
+                vec![(0, length)]
+            }
+        };
+        files.push(super::archive::CoreFile {
+            filename,
+            file,
+            ranges,
+        });
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -4129,6 +4763,10 @@ mod payload_core_tests {
     /// Publish a real TP2 core with one shared Engram table and one partitioned table.
     /// Each rank also has an initializer, module global, and graph executable.
     fn engram_core() -> (std::path::PathBuf, Vec<Publisher>) {
+        engram_core_sized(false)
+    }
+
+    fn engram_core_sized(real_planes: bool) -> (std::path::PathBuf, Vec<Publisher>) {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
@@ -4235,29 +4873,53 @@ mod payload_core_tests {
         }
 
         let mut deployment_payloads = Vec::new();
+        let shared_w_bytes = if real_planes {
+            (0..2 * 256).map(|i| ((i * 7 + 3) & 0xff) as u8).collect::<Vec<_>>()
+        } else {
+            b"shared-weights".to_vec()
+        };
+        let shared_s_bytes = if real_planes {
+            (0..2 * 8).map(|i| ((i * 11 + 5) & 0xff) as u8).collect::<Vec<_>>()
+        } else {
+            b"shared-scales".to_vec()
+        };
         let (shared_w_id, shared_w_len, shared_w) = payload(
             "engram/shared-weights.safetensors",
-            b"shared-weights",
+            &shared_w_bytes,
             pw::PayloadRole::Weights,
         );
         deployment_payloads.push(shared_w);
         let (shared_s_id, shared_s_len, shared_s) = payload(
             "engram/shared-scales.safetensors",
-            b"shared-scales",
+            &shared_s_bytes,
             pw::PayloadRole::TunedWeights,
         );
         deployment_payloads.push(shared_s);
         let mut shards = Vec::new();
         for rank in 0..2u32 {
+            let w_bytes = if real_planes {
+                (0..2 * 256)
+                    .map(|i| ((i * 13 + (rank as usize + 1) * 41) & 0xff) as u8)
+                    .collect::<Vec<_>>()
+            } else {
+                format!("shard weights {rank}").into_bytes()
+            };
+            let s_bytes = if real_planes {
+                (0..2 * 8)
+                    .map(|i| ((i * 17 + (rank as usize + 1) * 53) & 0xff) as u8)
+                    .collect::<Vec<_>>()
+            } else {
+                format!("shard scales {rank}").into_bytes()
+            };
             let (weight_id, weight_len, weight) = payload(
                 &format!("engram/shard-{rank}-weights.safetensors"),
-                format!("shard weights {rank}").as_bytes(),
+                &w_bytes,
                 pw::PayloadRole::Weights,
             );
             deployment_payloads.push(weight);
             let (scale_id, scale_len, scale) = payload(
                 &format!("engram/shard-{rank}-scales.safetensors"),
-                format!("shard scales {rank}").as_bytes(),
+                &s_bytes,
                 pw::PayloadRole::TunedWeights,
             );
             deployment_payloads.push(scale);
@@ -4276,9 +4938,9 @@ mod payload_core_tests {
             tables: vec![
                 pw::EngramTable {
                     layer: 1,
-                    rows: 1,
-                    embedding_width: 2,
-                    scale_block: 16,
+                    rows: if real_planes { 2 } else { 1 },
+                    embedding_width: if real_planes { 256 } else { 2 },
+                    scale_block: if real_planes { 32 } else { 16 },
                     weights: Some(use_of(shared_w_id, shared_w_len, pw::PayloadRole::Weights)),
                     scales: Some(use_of(
                         shared_s_id,
@@ -4767,6 +5429,1040 @@ mod payload_core_tests {
         assert_eq!(shards(Some(0)), vec![(0, 0, 2, true, true), (1, 2, 2, false, false)]);
         assert_eq!(shards(Some(1)), vec![(0, 0, 2, false, false), (1, 2, 2, true, true)]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn engram_core_with_table(
+        model_identity: &str,
+        tp_world: u32,
+        total_rows: u64,
+        full_w: &[u8],
+        full_s: &[u8],
+    ) -> (std::path::PathBuf, Vec<Publisher>) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "helios-engram-v2-core-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [29u8; 32];
+        let use_of = |id: PayloadId, nbytes: u64, role: pw::PayloadRole| pw::PayloadUse {
+            slice: Some(pw::PayloadSlice {
+                payload_id: id.as_bytes().to_vec(),
+                offset: 0,
+                nbytes,
+            }),
+            role: role as i32,
+        };
+        let payload = |name: &str, bytes: &[u8], role: pw::PayloadRole| {
+            let path = write(&root, &name.replace('/', "-"), bytes);
+            let id = PayloadId::of(bytes);
+            (
+                id,
+                bytes.len() as u64,
+                PublishPayload {
+                    role,
+                    relative: name.into(),
+                    source: crate::core::export::pin_file(&path, bytes.len() as u64)
+                        .unwrap()
+                        .into(),
+                    id,
+                    tensor: None,
+                },
+            )
+        };
+        let cubin = write(&root, "k.plain", b"fake cubin");
+        let graph = write(&root, "g.plain", b"fake graph");
+        let resources = || {
+            vec![
+                PublishResource {
+                    kind: pw::ExecutableKind::Cubin,
+                    path: cubin.clone(),
+                    nbytes: 10,
+                },
+                PublishResource {
+                    kind: pw::ExecutableKind::Graph,
+                    path: graph.clone(),
+                    nbytes: 10,
+                },
+            ]
+        };
+
+        let (asset_id, asset_len, mut asset_payload) = payload(
+            "assets/tokenizer.safetensors",
+            b"tokenizer payload",
+            pw::PayloadRole::Frontend,
+        );
+        asset_payload.relative.clear();
+        asset_payload.tensor = Some("frontend.tokenizer".into());
+
+        let dep_id = format!("sm120-tp{tp_world}");
+        let mut ranks = Vec::new();
+        for rank in 0..tp_world {
+            let (weight_id, weight_len, weight) = payload(
+                &format!("weights/rank-{rank}.safetensors"),
+                format!("gpu-weights-{model_identity}-{rank}").as_bytes(),
+                pw::PayloadRole::Weights,
+            );
+            let body = rank_body(&dep_id, rank, weight_id.as_bytes(), weight_len);
+            ranks.push(PublishRank {
+                body,
+                payloads: vec![weight],
+                resources: resources(),
+            });
+        }
+
+        let mut deployment_payloads = Vec::new();
+        let table = if tp_world == 1 {
+            let (w_id, w_len, w_p) = payload(
+                "engram/table-0-weights.safetensors",
+                full_w,
+                pw::PayloadRole::Weights,
+            );
+            let (s_id, s_len, s_p) = payload(
+                "engram/table-0-scales.safetensors",
+                full_s,
+                pw::PayloadRole::TunedWeights,
+            );
+            deployment_payloads.push(w_p);
+            deployment_payloads.push(s_p);
+            pw::EngramTable {
+                layer: 1,
+                rows: total_rows,
+                embedding_width: 256,
+                scale_block: 32,
+                weights: Some(use_of(w_id, w_len, pw::PayloadRole::Weights)),
+                scales: Some(use_of(s_id, s_len, pw::PayloadRole::TunedWeights)),
+                hash: Some(pw::EngramHash {
+                    method: pw::engram_hash::Method::XorModulo as i32,
+                    orders: (2..=4u32).flat_map(|n| [n; 8]).collect(),
+                    multipliers: vec![1, 3, 5, 7],
+                    primes: vec![2; 24],
+                    offsets: vec![0; 24],
+                }),
+                weight_buffer: "w0".into(),
+                scale_buffer: "s0".into(),
+                hash_buffer: "h0".into(),
+                ready_event: "e0".into(),
+                encoding: pw::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                global_scale: 1.0,
+                shards: vec![],
+                ..Default::default()
+            }
+        } else {
+            let rows_per = total_rows / u64::from(tp_world);
+            assert_eq!(rows_per * u64::from(tp_world), total_rows);
+            let mut shards = Vec::new();
+            for rank in 0..tp_world {
+                let first_row = u64::from(rank) * rows_per;
+                let w_slice = &full_w[(first_row as usize * 256)..((first_row + rows_per) as usize * 256)];
+                let s_slice = &full_s[(first_row as usize * 8)..((first_row + rows_per) as usize * 8)];
+                let (w_id, w_len, w_p) = payload(
+                    &format!("engram/shard-{rank}-weights.safetensors"),
+                    w_slice,
+                    pw::PayloadRole::Weights,
+                );
+                let (s_id, s_len, s_p) = payload(
+                    &format!("engram/shard-{rank}-scales.safetensors"),
+                    s_slice,
+                    pw::PayloadRole::TunedWeights,
+                );
+                deployment_payloads.push(w_p);
+                deployment_payloads.push(s_p);
+                shards.push(pw::EngramTableShard {
+                    rank,
+                    first_row,
+                    rows: rows_per,
+                    weights: Some(use_of(w_id, w_len, pw::PayloadRole::Weights)),
+                    scales: Some(use_of(s_id, s_len, pw::PayloadRole::TunedWeights)),
+                });
+            }
+            pw::EngramTable {
+                layer: 1,
+                rows: total_rows,
+                embedding_width: 256,
+                scale_block: 32,
+                hash: Some(pw::EngramHash {
+                    method: pw::engram_hash::Method::XorModulo as i32,
+                    orders: (2..=4u32).flat_map(|n| [n; 8]).collect(),
+                    multipliers: vec![1, 3, 5, 7],
+                    primes: vec![2; 24],
+                    offsets: vec![0; 24],
+                }),
+                weight_buffer: "w0".into(),
+                scale_buffer: "s0".into(),
+                hash_buffer: "h0".into(),
+                ready_event: "e0".into(),
+                request_buffer: "req0".into(),
+                encoding: pw::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                global_scale: 1.0,
+                shards,
+                ..Default::default()
+            }
+        };
+
+        let deployment = PublishDeployment {
+            body: pw::DeploymentBody {
+                deployment_id: dep_id,
+                architecture: vec![12, 0],
+                tensor_parallel: tp_world,
+                contract: Some(crate::runtime_core::wire::ServingContract {
+                    model_contract: Some(crate::runtime_core::wire::ModelContract::default()),
+                    ..Default::default()
+                }),
+                engram: Some(pw::Engram {
+                    token_map: vec![1, 2],
+                    pad_token_id: 0,
+                    compressed_vocabulary: 8,
+                    tables: vec![table],
+                }),
+                ..Default::default()
+            },
+            payloads: deployment_payloads,
+            ranks,
+        };
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                format_version: 1,
+                core_id: core_id.to_vec(),
+                model_identity: model_identity.to_owned(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/model".into(),
+                    development: false,
+                    license_name: "Example".into(),
+                    license_link: String::new(),
+                    ranks: 0,
+                }),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                assets: vec![pw::FrontendAsset {
+                    name: "tokenizer".into(),
+                    payload: Some(use_of(asset_id, asset_len, pw::PayloadRole::Frontend)),
+                    sha256: asset_id.as_bytes().to_vec(),
+                }],
+                ..Default::default()
+            },
+            payloads: vec![asset_payload],
+            deployments: vec![deployment],
+            core_id,
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, Destination::Directory(&root)).unwrap();
+        let publishers = vec![Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        }];
+        (root, publishers)
+    }
+
+    struct TestRemoteServer {
+        addr: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestRemoteServer {
+        fn spawn(server: crate::engram::remote::RemoteEngramServer) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                server.serve(listener, 8, &stop_bg).unwrap();
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for TestRemoteServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    fn connect_remote_reader(
+        addresses: &[String],
+        identity: crate::engram::remote::RemoteTableIdentity,
+        planes: &crate::engram::Planes,
+        max_rows: usize,
+        workers: usize,
+    ) -> crate::Result<crate::engram::Reader> {
+        let discovered = crate::engram::remote::discover_remote_catalogs(
+            addresses,
+            std::time::Duration::from_secs(5),
+            None,
+        )?;
+        crate::engram::Reader::from_remote_scoped(
+            &discovered,
+            identity,
+            &[],
+            planes,
+            crate::engram::RowCacheInit::Disabled,
+            max_rows,
+            std::sync::Arc::default(),
+            workers,
+            false,
+            crate::os::ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn signed_slice_digest_for_table(
+        pvc: &PayloadVerifiedCore,
+        table_idx: usize,
+        rank_opt: Option<u32>,
+    ) -> [u8; 32] {
+        let cat = pvc.engram_catalog().unwrap();
+        let table = &cat.tables[table_idx];
+        let to_range = |span: &wire::Span| {
+            let raw = span
+                .filename
+                .strip_prefix("remote:")
+                .unwrap_or(span.filename.as_str());
+            let pid = *crate::core::PayloadId::parse(raw).unwrap().as_bytes();
+            crate::engram::remote::SignedSliceRange {
+                payload_id: pid,
+                offset: span.offset,
+                nbytes: span.nbytes,
+            }
+        };
+        if let Some(rank) = rank_opt {
+            let shards: Vec<_> = table.shards.iter().filter(|s| s.rank == rank).collect();
+            let row_start = shards[0].first_row;
+            let rows: u64 = shards.iter().map(|s| s.rows).sum();
+            let w_ranges: Vec<_> = shards
+                .iter()
+                .map(|s| to_range(s.weights.as_ref().unwrap()))
+                .collect();
+            let s_ranges: Vec<_> = shards
+                .iter()
+                .filter_map(|s| s.scales.as_ref().map(to_range))
+                .collect();
+            crate::engram::remote::compute_slice_payload_digest(
+                row_start,
+                row_start + rows,
+                &w_ranges,
+                &s_ranges,
+            )
+        } else {
+            let w_ranges = vec![to_range(table.weights.as_ref().unwrap())];
+            let s_ranges: Vec<_> = table.scales.as_ref().map(to_range).into_iter().collect();
+            crate::engram::remote::compute_slice_payload_digest(
+                0,
+                table.rows,
+                &w_ranges,
+                &s_ranges,
+            )
+        }
+    }
+
+    #[test]
+    fn remote_engram_server_loads_signed_payload_core_and_serves_tcp() {
+        let (root, publishers) = engram_core_sized(true);
+        let verified_all = VerifiedCore::open(&root, &publishers, None).unwrap();
+        let default_opts = super::super::engram::RemoteEngramLoadOptions::default();
+        let (server, summary) =
+            super::super::engram::load_remote_engram_server(&verified_all, &default_opts, None)
+                .unwrap();
+        assert_eq!((summary.tables, summary.shards), (2, 3));
+        assert_eq!((server.table_count(), server.slice_count()), (2, 3));
+        assert!(summary.total_bytes > 0);
+
+        let (_srv_t1, sum_t1) = super::super::engram::load_remote_engram_server(
+            &verified_all,
+            &super::super::engram::RemoteEngramLoadOptions {
+                tables: Some(vec![1]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!((sum_t1.tables, sum_t1.shards), (1, 2));
+        assert!(
+            super::super::engram::load_remote_engram_server(
+                &verified_all,
+                &super::super::engram::RemoteEngramLoadOptions {
+                    tables: Some(vec![99]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            super::super::engram::load_remote_engram_server(
+                &verified_all,
+                &super::super::engram::RemoteEngramLoadOptions {
+                    tables: Some(vec![0]),
+                    shards: Some(vec![0]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_err(),
+            "--shards on unsharded-only table selection must fail closed"
+        );
+
+        let VerifiedCore::Payload(ref pvc) = verified_all else {
+            panic!("expected payload");
+        };
+        let cat = pvc.engram_catalog().unwrap();
+        let id0 = super::super::engram::logical_table_id("engram-model", &cat.tables[0]).unwrap();
+        let id1 = super::super::engram::logical_table_id("engram-model", &cat.tables[1]).unwrap();
+        let pd0 = signed_slice_digest_for_table(pvc, 0, None);
+        let pd1_r1 = signed_slice_digest_for_table(pvc, 1, Some(1));
+        assert_ne!(pd0, [0u8; 32]);
+        assert_ne!(pd1_r1, [0u8; 32]);
+
+        let verified_r0 = VerifiedCore::open(&root, &publishers, Some(0)).unwrap();
+        let (_server_r0, summary_r0) =
+            super::super::engram::load_remote_engram_server(&verified_r0, &default_opts, None)
+                .unwrap();
+        assert_eq!((summary_r0.tables, summary_r0.shards), (2, 2));
+
+        let srv = TestRemoteServer::spawn(server);
+        let addrs = std::slice::from_ref(&srv.addr);
+        let t0_planes = crate::engram::Planes {
+            weights: crate::engram::Plane::single(0, 0, 2 * 256, 256),
+            scales: Some(crate::engram::Plane::single(1, 0, 2 * 8, 8)),
+        };
+        let mut r_shared = connect_remote_reader(
+            addrs,
+            crate::engram::remote::RemoteTableIdentity {
+                logical_table_id: id0,
+                first_row: 0,
+                stored_rows: 2,
+                total_rows: 2,
+                payload_digest: pd0,
+            },
+            &t0_planes,
+            4,
+            1,
+        )
+        .unwrap();
+        let mut out_shared = vec![0u8; 2 * (256 + 8)];
+        r_shared.gather(&t0_planes, &[0, 1], &mut out_shared).unwrap();
+        assert!(out_shared.iter().any(|&b| b != 0));
+
+        let mut r_shard1 = connect_remote_reader(
+            addrs,
+            crate::engram::remote::RemoteTableIdentity {
+                logical_table_id: id1,
+                first_row: 2,
+                stored_rows: 2,
+                total_rows: 4,
+                payload_digest: pd1_r1,
+            },
+            &t0_planes,
+            4,
+            1,
+        )
+        .unwrap();
+        let mut out_shard1 = vec![0u8; 2 * (256 + 8)];
+        r_shard1.gather(&t0_planes, &[0, 1], &mut out_shard1).unwrap();
+        assert!(out_shard1.iter().any(|&b| b != 0));
+
+        drop(r_shared);
+        drop(r_shard1);
+        drop(srv);
+        drop(_srv_t1);
+        drop(_server_r0);
+        drop(verified_r0);
+        drop(verified_all);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_engram_server_opens_engram_only_verifies_both_modes_and_filters_before_open() {
+        fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect_files(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+
+        let (root, publishers) = engram_core_sized(true);
+        let mut all_files = Vec::new();
+        collect_files(&root, &mut all_files);
+        let engram_dir = root.join("engram");
+        let mut engram_files = Vec::new();
+        let mut deleted_non_engram = 0usize;
+        for path in all_files {
+            let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
+            if rel == "model.safetensors" {
+                continue;
+            }
+            if path.strip_prefix(&engram_dir).is_ok() {
+                engram_files.push(path);
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                deleted_non_engram += 1;
+            }
+        }
+        engram_files.sort();
+        assert!(deleted_non_engram > 0 && !engram_files.is_empty());
+
+        assert!(VerifiedCore::open(&root, &publishers, None).is_err());
+
+        // B1/B6: Clean single-pass RAM load succeeds, honors cancellation, and preserves verify_stored_data.
+        let default_opts = super::super::engram::RemoteEngramLoadOptions::default();
+        let verified_tp = VerifiedCore::open_engram_only(&root, &publishers, Some(2), None).unwrap();
+        verified_tp.verify_stored_data().unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let cancel_err =
+            super::super::engram::load_remote_engram_server(&verified_tp, &default_opts, Some(&cancelled))
+                .err()
+                .expect("pre-cancelled RAM load must fail")
+                .to_string();
+        assert!(cancel_err.contains("cancelled"), "{cancel_err}");
+        let (_srv_ram, sum_ram) =
+            super::super::engram::load_remote_engram_server(&verified_tp, &default_opts, None)
+                .unwrap();
+        assert_eq!((sum_ram.tables, sum_ram.shards), (2, 3));
+        drop(_srv_ram);
+        drop(verified_tp);
+
+        let verified = VerifiedCore::open_engram_only(&root, &publishers, None, None).unwrap();
+        verified.verify_stored_data().unwrap();
+        let auth_check = VerifiedCore::open_engram_only(&root, &publishers, None, None).unwrap();
+        assert!(
+            auth_check.authorize("engram-test", true).is_err(),
+            "engram-only core must reject serving authorization"
+        );
+        let VerifiedCore::Payload(ref pvc) = verified else {
+            panic!("expected payload");
+        };
+        let cat = pvc.engram_catalog().unwrap();
+        let id0 = super::super::engram::logical_table_id("engram-model", &cat.tables[0]).unwrap();
+        let id1 = super::super::engram::logical_table_id("engram-model", &cat.tables[1]).unwrap();
+        let pd0 = signed_slice_digest_for_table(pvc, 0, None);
+        let pd1_r0 = signed_slice_digest_for_table(pvc, 1, Some(0));
+        let pd1_r1 = signed_slice_digest_for_table(pvc, 1, Some(1));
+        let (server, summary) =
+            super::super::engram::load_remote_engram_server(&verified, &default_opts, None)
+                .unwrap();
+        assert_eq!((summary.tables, summary.shards), (2, 3));
+        drop(verified);
+
+        let srv = TestRemoteServer::spawn(server);
+        let addrs = std::slice::from_ref(&srv.addr);
+        let planes = crate::engram::Planes {
+            weights: crate::engram::Plane::single(0, 0, 2 * 256, 256),
+            scales: Some(crate::engram::Plane::single(1, 0, 2 * 8, 8)),
+        };
+
+        let expected_shared: Vec<u8> = (0..2 * 256)
+            .map(|i| ((i * 7 + 3) & 0xff) as u8)
+            .chain((0..2 * 8).map(|i| ((i * 11 + 5) & 0xff) as u8))
+            .collect();
+        let mut r_shared = connect_remote_reader(
+            addrs,
+            crate::engram::remote::RemoteTableIdentity {
+                logical_table_id: id0,
+                first_row: 0,
+                stored_rows: 2,
+                total_rows: 2,
+                payload_digest: pd0,
+            },
+            &planes,
+            4,
+            1,
+        )
+        .unwrap();
+        let mut got_shared = vec![0u8; expected_shared.len()];
+        r_shared.gather(&planes, &[0, 1], &mut got_shared).unwrap();
+        assert_eq!(got_shared, expected_shared);
+
+        for (rank, pd_shard) in [(0u64, pd1_r0), (1u64, pd1_r1)] {
+            let expected_shard: Vec<u8> = (0..2 * 256)
+                .map(|i| ((i * 13 + (rank as usize + 1) * 41) & 0xff) as u8)
+                .chain((0..2 * 8).map(|i| ((i * 17 + (rank as usize + 1) * 53) & 0xff) as u8))
+                .collect();
+            let mut r_shard = connect_remote_reader(
+                addrs,
+                crate::engram::remote::RemoteTableIdentity {
+                    logical_table_id: id1,
+                    first_row: rank * 2,
+                    stored_rows: 2,
+                    total_rows: 4,
+                    payload_digest: pd_shard,
+                },
+                &planes,
+                4,
+                1,
+            )
+            .unwrap();
+            let mut got_shard = vec![0u8; expected_shard.len()];
+            r_shard.gather(&planes, &[0, 1], &mut got_shard).unwrap();
+            assert_eq!(got_shard, expected_shard);
+        }
+
+        drop(r_shared);
+        drop(srv);
+
+        // B1: 1-byte tamper inside the signed payload of the published Engram companion must fail
+        // specifically with content mismatch in single-pass RAM load while leaving caller file
+        // permissions untouched.
+        let target_companion = root.join("engram/shard-0-weights.safetensors");
+        assert!(
+            target_companion.is_file(),
+            "expected published signed companion {}",
+            target_companion.display()
+        );
+        #[cfg(unix)]
+        let before_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&target_companion).unwrap().permissions().mode() & 0o777
+        };
+        let original = std::fs::read(&target_companion).unwrap();
+        assert!(!original.is_empty());
+        let mut tampered = original.clone();
+        let tamper_offset = tampered.len() - 1;
+        tampered[tamper_offset] ^= 0xff;
+        assert_ne!(
+            tampered[tamper_offset], original[tamper_offset],
+            "tamper mutation must alter the selected signed payload byte"
+        );
+        std::fs::write(&target_companion, &tampered).unwrap();
+        assert_eq!(std::fs::read(&target_companion).unwrap(), tampered);
+        let v_bad = VerifiedCore::open_engram_only(&root, &publishers, None, None).unwrap();
+        let err = super::super::engram::load_remote_engram_server(
+            &v_bad,
+            &super::super::engram::RemoteEngramLoadOptions::default(),
+            None,
+        )
+        .err()
+        .expect("1-byte tampered Engram file must fail load_remote_engram_server")
+        .to_string();
+        assert!(
+            err.contains("payload content verification failed"),
+            "expected content mismatch, got: {err}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let after_mode = std::fs::metadata(&target_companion).unwrap().permissions().mode() & 0o777;
+            assert_eq!(after_mode, before_mode, "loader must never alter caller file permissions");
+        }
+        drop(v_bad);
+        let _ = std::fs::remove_dir_all(root);
+
+        // S1: Deleting unselected shard files still allows filtered open + serve on selected shard.
+        let total_rows = 16u64;
+        let full_w: Vec<u8> = (0..(total_rows as usize * 256))
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(i / 257).wrapping_add(9)) & 0xff) as u8)
+            .collect();
+        let full_s: Vec<u8> = (0..(total_rows as usize * 8))
+            .map(|i| ((i.wrapping_mul(41).wrapping_add(i / 17).wrapping_add(5)) & 0xff) as u8)
+            .collect();
+        let (s1_root, s1_pubs) = engram_core_with_table("s1-model", 2, total_rows, &full_w, &full_s);
+        std::fs::remove_file(s1_root.join("engram/shard-1-weights.safetensors")).unwrap();
+        std::fs::remove_file(s1_root.join("engram/shard-1-scales.safetensors")).unwrap();
+        assert!(
+            VerifiedCore::open_engram_only(&s1_root, &s1_pubs, None, None).is_err(),
+            "unfiltered open must fail when shard-1 files are absent"
+        );
+        let v_s0 = VerifiedCore::open_engram_only_filtered(
+            &s1_root,
+            &s1_pubs,
+            None,
+            None,
+            Some(&[0]),
+            Some(&[0]),
+        )
+        .unwrap();
+        let (_srv_s0, sum_s0) = super::super::engram::load_remote_engram_server(
+            &v_s0,
+            &super::super::engram::RemoteEngramLoadOptions {
+                tables: Some(vec![0]),
+                shards: Some(vec![0]),
+                max_connections: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!((sum_s0.tables, sum_s0.shards), (1, 1));
+        drop(_srv_s0);
+        drop(v_s0);
+        let _ = std::fs::remove_dir_all(s1_root);
+    }
+
+    #[test]
+    fn remote_engram_multi_server_shards_and_cross_tp_revision_rejection() {
+        let total_rows = 24u64;
+        let full_w_a: Vec<u8> = (0..(total_rows as usize * 256))
+            .map(|i| ((i.wrapping_mul(19).wrapping_add(i / 257).wrapping_add(3)) & 0xff) as u8)
+            .collect();
+        let full_s_a: Vec<u8> = (0..(total_rows as usize * 8))
+            .map(|i| ((i.wrapping_mul(29).wrapping_add(i / 17).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let (root_a_tp4, pub_a_tp4) =
+            engram_core_with_table("model-alpha", 4, total_rows, &full_w_a, &full_s_a);
+        let mut full_w_rev2 = full_w_a.clone();
+        full_w_rev2[0] ^= 0x5a;
+        let (root_a_tp2_rev2, pub_a_tp2_rev2) =
+            engram_core_with_table("model-alpha", 2, total_rows, &full_w_rev2, &full_s_a);
+
+        let v_a_tp4 = VerifiedCore::open_engram_only(&root_a_tp4, &pub_a_tp4, None, None).unwrap();
+        let v_a_tp2_rev2 =
+            VerifiedCore::open_engram_only(&root_a_tp2_rev2, &pub_a_tp2_rev2, None, None).unwrap();
+
+        let VerifiedCore::Payload(ref pvc_a) = v_a_tp4 else {
+            panic!("payload");
+        };
+        let VerifiedCore::Payload(ref pvc_rev2) = v_a_tp2_rev2 else {
+            panic!("payload");
+        };
+        let cat_a = pvc_a.engram_catalog().unwrap();
+        let id_a = super::super::engram::logical_table_id("model-alpha", &cat_a.tables[0]).unwrap();
+        let pds_a: Vec<[u8; 32]> = (0..4u32)
+            .map(|r| signed_slice_digest_for_table(pvc_a, 0, Some(r)))
+            .collect();
+        let pd_rev2_r0 = signed_slice_digest_for_table(pvc_rev2, 0, Some(0));
+
+        // 1. Multi-server shard split (--shards 0,1 on Box A, --shards 2,3 on Box B) in RAM mode.
+        let (srv_a, sum_a) = super::super::engram::load_remote_engram_server(
+            &v_a_tp4,
+            &super::super::engram::RemoteEngramLoadOptions {
+                tables: None,
+                shards: Some(vec![0, 1]),
+                max_connections: None,
+            },
+            None,
+        )
+        .unwrap();
+        let (srv_b, sum_b) = super::super::engram::load_remote_engram_server(
+            &v_a_tp4,
+            &super::super::engram::RemoteEngramLoadOptions {
+                tables: None,
+                shards: Some(vec![2, 3]),
+                max_connections: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!((sum_a.shards, sum_b.shards), (2, 2));
+        let box_a = TestRemoteServer::spawn(srv_a);
+        let box_b = TestRemoteServer::spawn(srv_b);
+        let tp4_planes = crate::engram::Planes {
+            weights: crate::engram::Plane::single(0, 0, 6 * 256, 256),
+            scales: Some(crate::engram::Plane::single(1, 0, 6 * 8, 8)),
+        };
+        for rank in 0..4usize {
+            let mut r = connect_remote_reader(
+                &[box_a.addr.clone(), box_b.addr.clone()],
+                crate::engram::remote::RemoteTableIdentity {
+                    logical_table_id: id_a,
+                    first_row: (rank * 6) as u64,
+                    stored_rows: 6,
+                    total_rows,
+                    payload_digest: pds_a[rank],
+                },
+                &tp4_planes,
+                6,
+                2,
+            )
+            .unwrap();
+            let mut got = vec![0u8; 6 * (256 + 8)];
+            r.gather(&tp4_planes, &[0, 1, 2, 3, 4, 5], &mut got).unwrap();
+            let s0 = rank * 6;
+            let s1 = s0 + 6;
+            assert_eq!(&got[..6 * 256], &full_w_a[s0 * 256..s1 * 256]);
+            assert_eq!(&got[6 * 256..], &full_s_a[s0 * 8..s1 * 8]);
+        }
+
+        // 2. Cross-TP / mixed-revision client (TP2 rev2) must be rejected fail-closed against TP4 rev1 server.
+        let tp2_planes = crate::engram::Planes {
+            weights: crate::engram::Plane::single(0, 0, 12 * 256, 256),
+            scales: Some(crate::engram::Plane::single(1, 0, 12 * 8, 8)),
+        };
+        assert!(
+            connect_remote_reader(
+                &[box_a.addr.clone(), box_b.addr.clone()],
+                crate::engram::remote::RemoteTableIdentity {
+                    logical_table_id: id_a,
+                    first_row: 0,
+                    stored_rows: 12,
+                    total_rows,
+                    payload_digest: pd_rev2_r0,
+                },
+                &tp2_planes,
+                12,
+                2,
+            )
+            .is_err()
+        );
+
+        drop(box_a);
+        drop(box_b);
+        drop(v_a_tp4);
+        drop(v_a_tp2_rev2);
+        let _ = std::fs::remove_dir_all(root_a_tp4);
+        let _ = std::fs::remove_dir_all(root_a_tp2_rev2);
+    }
+
+    #[test]
+    fn remote_engram_diskless_payload_core_verifies_and_serves_over_tcp() {
+        let total_rows = 16u64;
+        let full_w: Vec<u8> = (0..(total_rows as usize * 256))
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(i / 257).wrapping_add(9)) & 0xff) as u8)
+            .collect();
+        let full_s: Vec<u8> = (0..(total_rows as usize * 8))
+            .map(|i| ((i.wrapping_mul(41).wrapping_add(i / 17).wrapping_add(5)) & 0xff) as u8)
+            .collect();
+
+        let (srv_root, publishers) =
+            engram_core_with_table("diskless-model", 2, total_rows, &full_w, &full_s);
+        let (cli_root, cli_publishers) =
+            engram_core_with_table("diskless-model", 2, total_rows, &full_w, &full_s);
+
+        std::fs::remove_file(cli_root.join("engram/shard-0-weights.safetensors")).unwrap();
+        std::fs::remove_file(cli_root.join("engram/shard-1-weights.safetensors")).unwrap();
+        assert!(VerifiedCore::open(&cli_root, &cli_publishers, None).is_err());
+
+        // B4: explicit verify_weights=true must fail closed when ScalesOnly omits remote weights.
+        let v_scales_vw = VerifiedCore::open_with_engram_requirement(
+            &cli_root,
+            &cli_publishers,
+            Some(1),
+            payload_reader::EngramPayloadRequirement::ScalesOnly,
+        )
+        .unwrap();
+        let err_vw_scales = v_scales_vw
+            .authorize("example", true)
+            .err()
+            .expect("--verify-weights with ScalesOnly must fail closed")
+            .to_string();
+        assert!(err_vw_scales.contains("--verify-weights"), "{err_vw_scales}");
+
+        let verified_scales = VerifiedCore::open_with_engram_requirement(
+            &cli_root,
+            &cli_publishers,
+            Some(1),
+            payload_reader::EngramPayloadRequirement::ScalesOnly,
+        )
+        .unwrap();
+        verified_scales.verify_stored_data().unwrap();
+        let auth_scales = verified_scales.authorize("example", false).unwrap();
+        let AuthorizedKind::Payload(ref pa_scales) = auth_scales.kind else {
+            panic!("expected payload");
+        };
+        let rr_scales: Vec<String> = pa_scales
+            .rank_ranges(1)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert!(rr_scales.iter().any(|n| n.contains("shard-1-scales")), "{rr_scales:?}");
+        assert!(rr_scales.iter().all(|n| !n.contains("shard-1-weights")), "{rr_scales:?}");
+        drop(auth_scales);
+
+        std::fs::remove_file(cli_root.join("engram/shard-0-scales.safetensors")).unwrap();
+        std::fs::remove_file(cli_root.join("engram/shard-1-scales.safetensors")).unwrap();
+        assert!(
+            VerifiedCore::open_with_engram_requirement(
+                &cli_root,
+                &cli_publishers,
+                Some(1),
+                payload_reader::EngramPayloadRequirement::ScalesOnly,
+            )
+            .is_err()
+        );
+
+        // B4: explicit verify_weights=true must fail closed when None omits both remote planes.
+        let v_none_vw = VerifiedCore::open_with_engram_requirement(
+            &cli_root,
+            &cli_publishers,
+            Some(1),
+            payload_reader::EngramPayloadRequirement::None,
+        )
+        .unwrap();
+        let err_vw_none = v_none_vw
+            .authorize("example", true)
+            .err()
+            .expect("--verify-weights with None must fail closed")
+            .to_string();
+        assert!(err_vw_none.contains("--verify-weights"), "{err_vw_none}");
+
+        let verified_cli = VerifiedCore::open_with_engram_requirement(
+            &cli_root,
+            &cli_publishers,
+            Some(1),
+            payload_reader::EngramPayloadRequirement::None,
+        )
+        .unwrap();
+        verified_cli.verify_stored_data().unwrap();
+        let authorized = verified_cli.authorize("example", false).unwrap();
+        let AuthorizedKind::Payload(ref payload_auth) = authorized.kind else {
+            panic!("expected payload");
+        };
+        let rr_names: Vec<String> = payload_auth
+            .rank_ranges(1)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert!(rr_names.iter().any(|n| n.contains("weights/rank-1")), "{rr_names:?}");
+        assert!(rr_names.iter().all(|n| !n.contains("engram")), "{rr_names:?}");
+
+        let desc = payload_auth.loaded_descriptor().unwrap();
+        let engram_wire = desc.engram.unwrap();
+        let decoded = super::super::engram::decode_for_model(
+            "diskless-model",
+            engram_wire,
+            payload_auth.source(),
+            &[],
+            1,
+            2,
+        )
+        .unwrap();
+        let table = &decoded.tables[0];
+        assert_eq!(table.remote.first_row, 8);
+        assert_eq!(table.remote.stored_rows, 8);
+        assert_eq!(table.remote.total_rows, total_rows);
+        assert_ne!(table.remote.payload_digest, [0u8; 32]);
+        assert_eq!(table.planes.weights.segments[0].file, usize::MAX);
+        assert_eq!(table.planes.scales.as_ref().unwrap().segments[0].file, usize::MAX);
+
+        // B1 live open-writer-fd isolation repro: hold a writer open on rank-1 weights before
+        // loading; mutate the final weight byte through that open handle after startup and verify
+        // that the served RAM bytes remain immutable and caller file permissions stay intact.
+        let shard1_w_path = srv_root.join("engram/shard-1-weights.safetensors");
+        #[cfg(unix)]
+        let orig_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&shard1_w_path).unwrap().permissions().mode() & 0o777
+        };
+        let mut open_writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&shard1_w_path)
+            .unwrap();
+        let verified_srv = VerifiedCore::open_engram_only(&srv_root, &publishers, None, None).unwrap();
+        let (server, _sum) = super::super::engram::load_remote_engram_server(
+            &verified_srv,
+            &super::super::engram::RemoteEngramLoadOptions::default(),
+            None,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let after_mode = std::fs::metadata(&shard1_w_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(after_mode, orig_mode, "RAM load must preserve backing file permissions");
+        }
+        let srv = TestRemoteServer::spawn(server);
+        let mut reader = connect_remote_reader(
+            std::slice::from_ref(&srv.addr),
+            table.remote,
+            &table.planes,
+            8,
+            2,
+        )
+        .unwrap();
+        let local_ids: Vec<i64> = (0..8).collect();
+        let mut got = vec![0u8; 8 * (256 + 8)];
+        reader.gather(&table.planes, &local_ids, &mut got).unwrap();
+        assert_eq!(&got[..8 * 256], &full_w[8 * 256..16 * 256]);
+        assert_eq!(&got[8 * 256..], &full_s[8 * 8..16 * 8]);
+
+        // Mutate the final byte of shard-1 weights via the pre-existing open writer fd.
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let len = open_writer.metadata().unwrap().len();
+            open_writer.seek(SeekFrom::Start(len - 1)).unwrap();
+            let mut b = [0u8; 1];
+            open_writer.read_exact(&mut b).unwrap();
+            b[0] ^= 1;
+            open_writer.seek(SeekFrom::Start(len - 1)).unwrap();
+            open_writer.write_all(&b).unwrap();
+            open_writer.sync_all().unwrap();
+        }
+        let mut got_after_mutation = vec![0u8; 8 * (256 + 8)];
+        reader
+            .gather(&table.planes, &local_ids, &mut got_after_mutation)
+            .unwrap();
+        assert_eq!(
+            &got_after_mutation[..8 * 256],
+            &full_w[8 * 256..16 * 256],
+            "sealed RAM server must never reflect post-load backing file mutation"
+        );
+        // Fresh load on the now-mutated file must fail closed with content mismatch.
+        let v_mut = VerifiedCore::open_engram_only(&srv_root, &publishers, None, None).unwrap();
+        let err_mut = super::super::engram::load_remote_engram_server(
+            &v_mut,
+            &super::super::engram::RemoteEngramLoadOptions::default(),
+            None,
+        )
+        .err()
+        .expect("fresh load after backing mutation must fail")
+        .to_string();
+        assert!(err_mut.contains("payload content verification failed"), "{err_mut}");
+        drop(v_mut);
+        drop(open_writer);
+
+        drop(reader);
+        drop(srv);
+        drop(verified_srv);
+        drop(authorized);
+
+        std::fs::remove_file(cli_root.join("weights/rank-1.safetensors")).unwrap();
+        assert!(
+            VerifiedCore::open_with_engram_requirement(
+                &cli_root,
+                &cli_publishers,
+                Some(1),
+                payload_reader::EngramPayloadRequirement::None,
+            )
+            .is_err()
+        );
+
+        for req in [
+            payload_reader::EngramPayloadRequirement::None,
+            payload_reader::EngramPayloadRequirement::ScalesOnly,
+        ] {
+            let err = match LegacyVerified::open_with_engram_requirement(
+                &cli_root,
+                &cli_publishers,
+                None,
+                req,
+            ) {
+                Ok(_) => panic!("legacy core must reject {req:?}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("payload-format core"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(srv_root);
+        let _ = std::fs::remove_dir_all(cli_root);
     }
 
     #[test]
@@ -6642,5 +8338,372 @@ mod payload_core_tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r4_shared_payload_loads_disjoint_slices_directly_and_respects_cancel() {
+        use crate::core::{container, export as publish, schema::wire as pwire};
+        let root = std::env::temp_dir().join(format!(
+            "helios-r4-shared-payload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let raw_dir = root.join("raw");
+        let core_dir = root.join("core");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(&core_dir).unwrap();
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "R4SharedTest".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let use_slice = |id: PayloadId, offset: u64, nbytes: u64, role: pwire::PayloadRole| {
+            pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: id.as_bytes().to_vec(),
+                    offset,
+                    nbytes,
+                }),
+                role: role as i32,
+            }
+        };
+        let make_payload = |name: &str, bytes: &[u8], role: pwire::PayloadRole| {
+            let path = raw_dir.join(name.replace('/', "-"));
+            std::fs::write(&path, bytes).unwrap();
+            let id = PayloadId::of(bytes);
+            let nbytes = bytes.len() as u64;
+            let file = Arc::new(File::open(&path).unwrap());
+            (
+                id,
+                nbytes,
+                publish::PublishPayload {
+                    role,
+                    relative: name.into(),
+                    source: container::Slice::new(file, 0, nbytes).unwrap().into(),
+                    id,
+                    tensor: None,
+                },
+            )
+        };
+        let graph = raw_dir.join("graph.bin");
+        std::fs::write(&graph, b"graph-bytes").unwrap();
+        let ranks: Vec<_> = (0..2u32)
+            .map(|rank| {
+                let bytes = format!("shared-rank{rank}-gpu-weights").repeat(4).into_bytes();
+                let (w_id, w_len, w_payload) = make_payload(
+                    &format!("weights/rank{rank}.safetensors"),
+                    &bytes,
+                    pwire::PayloadRole::Weights,
+                );
+                publish::PublishRank {
+                    body: pwire::RankBody {
+                        rank,
+                        deployment_id: "sm120-tp2".into(),
+                        context: Some(Default::default()),
+                        allocations: vec![pwire::Allocation {
+                            name: "device-0".into(),
+                            nbytes: w_len,
+                            alignment: 4096,
+                            ..Default::default()
+                        }],
+                        initializers: vec![pwire::Initializer {
+                            allocation: "device-0".into(),
+                            destination_offset: 0,
+                            source: Some(use_slice(w_id, 0, w_len, pwire::PayloadRole::Weights)),
+                        }],
+                        graphs: vec![pwire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![w_payload],
+                    resources: vec![publish::PublishResource {
+                        kind: pwire::ExecutableKind::Graph,
+                        path: graph.clone(),
+                        nbytes: 11,
+                    }],
+                }
+            })
+            .collect();
+
+        // One shared weight payload and one shared scale payload split across 2 TP shards!
+        let total_rows = 16u64;
+        let half = 8u64;
+        let w_bytes: Vec<u8> = (0..(total_rows as usize * 256))
+            .map(|i| ((i * 7 + 13) & 0xff) as u8)
+            .collect();
+        let s_bytes: Vec<u8> = (0..(total_rows as usize * 8))
+            .map(|i| ((i * 11 + 5) & 0xff) as u8)
+            .collect();
+        let (ew_id, _, ew_payload) = make_payload(
+            "engram/shared_weights.safetensors",
+            &w_bytes,
+            pwire::PayloadRole::Weights,
+        );
+        let (es_id, _, es_payload) = make_payload(
+            "engram/shared_scales.safetensors",
+            &s_bytes,
+            pwire::PayloadRole::TunedWeights,
+        );
+        let engram = pwire::Engram {
+            token_map: vec![1, 2],
+            pad_token_id: 0,
+            compressed_vocabulary: 8,
+            tables: vec![pwire::EngramTable {
+                layer: 0,
+                rows: total_rows,
+                embedding_width: 256,
+                scale_block: 32,
+                hash: Some(pwire::EngramHash {
+                    method: pwire::engram_hash::Method::XorModulo as i32,
+                    ..Default::default()
+                }),
+                weight_buffer: "engram_w".into(),
+                scale_buffer: "engram_s".into(),
+                hash_buffer: "engram_h".into(),
+                ready_event: "engram_ready".into(),
+                request_buffer: "engram_req".into(),
+                encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                global_scale: 1.0,
+                shards: vec![
+                    pwire::EngramTableShard {
+                        rank: 0,
+                        first_row: 0,
+                        rows: half,
+                        weights: Some(use_slice(ew_id, 0, half * 256, pwire::PayloadRole::Weights)),
+                        scales: Some(use_slice(es_id, 0, half * 8, pwire::PayloadRole::TunedWeights)),
+                    },
+                    pwire::EngramTableShard {
+                        rank: 1,
+                        first_row: half,
+                        rows: half,
+                        weights: Some(use_slice(
+                            ew_id,
+                            half * 256,
+                            half * 256,
+                            pwire::PayloadRole::Weights,
+                        )),
+                        scales: Some(use_slice(
+                            es_id,
+                            half * 8,
+                            half * 8,
+                            pwire::PayloadRole::TunedWeights,
+                        )),
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let request = publish::PublishRequest {
+            core: pwire::CoreBody {
+                model_identity: "owner/r4-shared".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(wire::FrontendSettings::default()),
+                sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+                publisher: Some(pwire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![publish::PublishDeployment {
+                body: pwire::DeploymentBody {
+                    deployment_id: "sm120-tp2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    contract: Some(wire::ServingContract {
+                        model_id: "owner/r4-shared".into(),
+                        identity: "r4-shared-sm120".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    engram: Some(engram),
+                    ..Default::default()
+                },
+                ranks,
+                payloads: vec![ew_payload, es_payload],
+            }],
+            core_id: [0x77; 32],
+            public_key: publisher.public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        publish::publish(&request, &key, publish::Destination::Directory(&core_dir)).unwrap();
+
+        let verified = VerifiedCore::open_engram_only(
+            &core_dir.join("model.safetensors"),
+            std::slice::from_ref(&publisher),
+            None,
+            None,
+        )
+        .unwrap();
+        let VerifiedCore::Payload(ref pvc) = verified else {
+            panic!("expected payload core");
+        };
+        let cat = pvc.engram_catalog().unwrap();
+        let lid = super::super::engram::logical_table_id("owner/r4-shared", &cat.tables[0]).unwrap();
+        let pd0 = signed_slice_digest_for_table(pvc, 0, Some(0));
+        let pd1 = signed_slice_digest_for_table(pvc, 0, Some(1));
+
+        // 1. Pre-cancelled load fails cleanly before copying.
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let err = super::super::engram::load_remote_engram_server(
+            &verified,
+            &super::super::engram::RemoteEngramLoadOptions::default(),
+            Some(&cancelled),
+        )
+        .err()
+        .expect("cancelled load must fail")
+        .to_string();
+        assert!(err.contains("cancelled"), "{err}");
+
+        // 2. Normal single-pass load serves exact bytes for both disjoint shards from the shared payload.
+        let (server, summary) = super::super::engram::load_remote_engram_server(
+            &verified,
+            &super::super::engram::RemoteEngramLoadOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((summary.tables, summary.shards), (1, 2));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let srv = std::thread::spawn(move || server.serve(listener, 8, &stop_bg));
+
+        let planes = crate::engram::Planes {
+            weights: crate::engram::Plane::single(usize::MAX, 0, (half as usize) * 256, 256),
+            scales: Some(crate::engram::Plane::single(usize::MAX, 0, (half as usize) * 8, 8)),
+        };
+        for (shard_idx, (first_row, pd)) in [(0u64, pd0), (half, pd1)].into_iter().enumerate() {
+            let mut reader = connect_remote_reader(
+                std::slice::from_ref(&addr),
+                crate::engram::remote::RemoteTableIdentity {
+                    logical_table_id: lid,
+                    first_row,
+                    stored_rows: half,
+                    total_rows,
+                    payload_digest: pd,
+                },
+                &planes,
+                half as usize,
+                1,
+            )
+            .unwrap();
+            let ids: Vec<i64> = (0..half as i64).collect();
+            let mut out = vec![0u8; (half as usize) * (256 + 8)];
+            reader.gather(&planes, &ids, &mut out).unwrap();
+            let w_off = shard_idx * (half as usize) * 256;
+            let s_off = shard_idx * (half as usize) * 8;
+            assert_eq!(&out[..(half as usize) * 256], &w_bytes[w_off..w_off + (half as usize) * 256]);
+            assert_eq!(&out[(half as usize) * 256..], &s_bytes[s_off..s_off + (half as usize) * 8]);
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        srv.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f4_engram_only_fd_preflight_omits_gpu_loaders_and_direct_handles() {
+        // Under a tight open-file budget (32), a TP2 core opened for CPU engram-serve only needs
+        // pinned descriptors for primary + selected Engram companions (not 2*8 GPU loaders).
+        let (root, pubs) = engram_core_with_table(
+            "owner/f4-fd",
+            2,
+            16,
+            &vec![0x22u8; 16 * 256],
+            &vec![0x11u8; 16 * 8],
+        );
+        let metadata = payload_reader::Metadata::open(&root).unwrap();
+        let verified = payload_auth::verify_metadata(
+            &metadata,
+            &pubs,
+            payload_auth::Selection::Deployment { deployment: 0, rank: None },
+        )
+        .unwrap();
+        let ids = engram_payload_ids_filtered(&verified, None, None).unwrap();
+        // engram_only=true must pass cleanly even under tight fd limits.
+        preflight_open_files(&metadata, &verified, &ids, true).unwrap();
+        // Verify open_engram_only_filtered also succeeds cleanly end-to-end.
+        let v = VerifiedCore::open_engram_only_filtered(&root, &pubs, None, None, None, None).unwrap();
+        drop(v);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s1_open_engram_only_from_metadata_closes_reopen_toctou_when_primary_is_replaced() {
+        let (root_a, pubs_a) = engram_core_with_table(
+            "owner/s1-toctou-a",
+            1,
+            8,
+            &vec![0xAAu8; 8 * 256],
+            &vec![0x11u8; 8 * 8],
+        );
+        let (root_b, _pubs_b) = engram_core_with_table(
+            "owner/s1-toctou-b",
+            1,
+            8,
+            &vec![0xBBu8; 8 * 256],
+            &vec![0x22u8; 8 * 8],
+        );
+
+        // Open metadata handle for core A, then replace primary on disk with core B's primary
+        // before completing catalog verification and deployment selection. Because
+        // `open_engram_only_from_metadata` never reopens the primary path, it stays pinned to
+        // core A's authenticated catalog and envelope digest.
+        let primary_a = root_a.join("model.safetensors");
+        let primary_b = root_b.join("model.safetensors");
+        let expected_env =
+            VerifiedCore::open_engram_only_selected(&primary_a, &pubs_a, None, Some(1), None, None, None)
+                .unwrap()
+                .envelope_digest();
+        let metadata_a = payload_reader::Metadata::open(&primary_a).unwrap();
+        let profiles = payload_publisher_profiles(&pubs_a).unwrap();
+        std::fs::copy(&primary_b, &primary_a).unwrap();
+
+        let verified = VerifiedCore::open_engram_only_from_metadata(
+            metadata_a,
+            &profiles,
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(verified.envelope_digest(), expected_env);
+        // Reopening the replaced path with publisher A now fails signature verification cleanly.
+        assert!(
+            VerifiedCore::open_engram_only_selected(&primary_a, &pubs_a, None, Some(1), None, None, None)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
     }
 }

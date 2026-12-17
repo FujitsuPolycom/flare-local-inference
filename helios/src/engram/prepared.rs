@@ -116,8 +116,10 @@ impl PreparedTables {
                 .as_ref()
                 .map(|(plane, _)| validate_plane(plane))
                 .transpose()?;
+            let stored_rows = (weights_plane.nbytes / weights_plane.row_bytes) as u64;
             tables.push(Table {
                 layer: table_idx as u32,
+                remote: super::remote::RemoteTableIdentity { stored_rows: stored_rows, total_rows: stored_rows, ..Default::default() },
                 planes: Planes {
                     weights: weights_plane,
                     scales: scales_plane,

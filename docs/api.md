@@ -248,17 +248,21 @@ offload, and async-transfer series. Key invariants:
   last rank to become ready can differ, so this delay has no storage-tier label.
   `flare_engram_gather_source_nanoseconds_total` instead measures host time before
   signaling readiness. Its `source` label separates resident copies (`ram`),
-  cache lookup and hit staging (`cache`), and foreground fetch and miss staging
-  (`disk`). Padding-only gathers use `ram` without a row cache and `cache` with one.
+  cache lookup and hit staging (`cache`), foreground local disk fetches and miss
+  staging (`disk`), and foreground remote TCP fetches and miss staging (`remote`).
+  Padding-only gathers use `ram` without a row cache and `cache` with one.
   `flare_engram_gather_outcomes_total` counts lanes by `outcome`: `ram`, `cache`,
-  `disk`, or `mixed`. A coalesced batch with both hits and misses counts each lane
-  as `mixed` but records the shared elapsed time once. Within each scrape, the
-  breakdowns sum exactly to `flare_engram_gather_nanoseconds_total` and
+  `disk`, `remote`, or `mixed`. A coalesced batch with both hits and misses counts
+  each lane as `mixed` but records the shared elapsed time once. Within each scrape,
+  the breakdowns sum exactly to `flare_engram_gather_nanoseconds_total` and
   `flare_engram_gathers_total` (derived from the same counter snapshot). All
   `flare_engram_*` series are Prometheus-text only (omitted from `?format=json`
-  snapshots). Counts cover local tables only, counting shared stores once. They exclude
-  advisory warming and deferred insertion. Do not subtract disk worker times
-  from graph or gather times: workers run concurrently and also serve warming.
+  snapshots). Counts cover local tables only, counting shared stores once. The foreground
+  gather breakdowns (`flare_engram_gather_*`) exclude advisory warming and deferred
+  insertion, while completed remote TCP frame counters (`flare_engram_remote_requests_total`,
+  `remote_rows_total`, and `remote_bytes_total`) include startup samples and advisory
+  warming misses. Do not subtract worker times from graph or gather times: workers run
+  concurrently and also serve warming.
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
   (HTTP admission to first offered answer or reasoning text).

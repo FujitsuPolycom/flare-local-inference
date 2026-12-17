@@ -35,11 +35,34 @@ use super::{
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
         PrefixCachePlan, async_transfer_device_reserve_from_specs, integrated_offload_host_budget,
-        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory,
+        limited_budget, max_sequence_pages, min_cache_requirement,
+        plan_engram_host_memory_with_private_scales,
         plan_prefix_cache_overhead, pre_context_overhead_bytes, size_device_pool_step,
     },
     protobuf::wire as rwire,
 };
+
+/// Physical extent geometry for one resident Engram plane so each consuming host can price
+/// private anonymous mappings with its own OS base page size (`4 / 16 / 64 KiB`) and single-
+/// segment file-prefix skip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngramPlaneGeom {
+    pub nbytes: u64,
+    pub first_offset: u64,
+    pub segment_count: usize,
+}
+
+impl EngramPlaneGeom {
+    pub fn private_bytes_for_page_size(self, page_size: usize) -> Result<u64> {
+        crate::engram::private_resident_plane_bytes_for_page_size(
+            self.nbytes,
+            self.first_offset,
+            self.segment_count,
+            page_size,
+        )
+        .map_err(|e| invalid(e.to_string()))
+    }
+}
 
 /// Static host-memory geometry of a deployment's Engram embedding tables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,20 +73,46 @@ pub struct EngramMemoryProfile {
     pub shared_weight_bytes: u64,
     /// Resident scale-plane bytes shared once per host across all local ranks (unpartitioned tables).
     pub shared_scale_bytes: u64,
+    /// Shared scale-plane geometries evaluated per consuming host's base page size.
+    pub shared_scale_planes: Vec<EngramPlaneGeom>,
     /// Pinned host staging bytes shared once per host when all tables are unpartitioned.
     pub shared_staging_bytes: u64,
     /// Prefetch queue bytes shared once per host when all tables are unpartitioned.
     pub shared_prefetch_queue_bytes: u64,
+    /// Per-table geometry for shared remote Engram readers (unpartitioned tables).
+    pub shared_remote_tables: Vec<crate::engram::remote::RemoteTableScratchSpec>,
+    /// Per-rank table geometry for partitioned remote Engram readers keyed by rank id.
+    pub per_rank_remote_tables:
+        std::collections::BTreeMap<u32, Vec<crate::engram::remote::RemoteTableScratchSpec>>,
+}
+
+impl EngramMemoryProfile {
+    pub fn shared_private_scale_bytes_for_page_size(&self, page_size: usize) -> Result<u64> {
+        self.shared_scale_planes.iter().try_fold(0u64, |acc, geom| {
+            acc.checked_add(geom.private_bytes_for_page_size(page_size)?)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })
+    }
 }
 
 /// Per-rank host-memory bytes owned by one rank's delivery group when Engram tables are
 /// partitioned across ranks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngramRankBytes {
     pub weight_bytes: u64,
     pub scale_bytes: u64,
+    pub scale_planes: Vec<EngramPlaneGeom>,
     pub staging_bytes: u64,
     pub prefetch_queue_bytes: u64,
+}
+
+impl EngramRankBytes {
+    pub fn private_scale_bytes_for_page_size(&self, page_size: usize) -> Result<u64> {
+        self.scale_planes.iter().try_fold(0u64, |acc, geom| {
+            acc.checked_add(geom.private_bytes_for_page_size(page_size)?)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })
+    }
 }
 
 /// Per-rank static and runtime-sized memory profile extracted from one authenticated `RankBody`.
@@ -153,6 +202,23 @@ pub struct RankCapability {
     /// Raw host RAM snapshot on this rank's host, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ram: Option<MemorySnapshot>,
+    /// Host OS base page size in bytes (`4096`, `16384`, `65536`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<usize>,
+}
+
+impl RankCapability {
+    /// Resolve and validate this rank host's OS base page size (defaulting to the local host's
+    /// page size when an older peer omitted the field).
+    pub fn validated_page_size(&self) -> Result<usize> {
+        match self.page_size {
+            None => Ok(crate::os::page_size()),
+            Some(ps) if ps >= 4096 && ps.is_power_of_two() => Ok(ps),
+            Some(ps) => Err(invalid(format!(
+                "invalid rank host page_size {ps} (must be a power of two >= 4096)"
+            ))),
+        }
+    }
 }
 
 /// Outcome of capability-based deployment selection.
@@ -668,6 +734,12 @@ impl DeploymentCapabilities {
                 self.deployment_id
             ));
         }
+        if options.embedding_table_remote.is_some() && !self.engram.has_tables {
+            return Err(format!(
+                "{}: no embedding table catalog for --embedding-table-remote",
+                self.deployment_id
+            ));
+        }
         if options.embedding_table_resident_scales == Some(true) {
             if !self.engram.has_tables {
                 return Err(format!(
@@ -752,7 +824,7 @@ impl DeploymentCapabilities {
             Err(reason) => return Err(invalid(reason)),
         };
         Ok(self
-            .plan_engram_for_ranks(&selected_ranks, integrated, options)?
+            .plan_engram_for_ranks(&selected_ranks, integrated, options, crate::os::page_size())?
             .total_bytes)
     }
 
@@ -784,6 +856,7 @@ impl DeploymentCapabilities {
         selected_ranks: &[&RankMemoryProfile],
         integrated: bool,
         options: &LoadOptions,
+        page_size: usize,
     ) -> Result<EngramHostPlan> {
         let weight_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_weight_bytes,
@@ -796,6 +869,14 @@ impl DeploymentCapabilities {
             self.engram.shared_scale_bytes,
             |acc, rank| {
                 acc.checked_add(rank.engram.scale_bytes)
+                    .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+            },
+        )?;
+        let shared_private = self.engram.shared_private_scale_bytes_for_page_size(page_size)?;
+        let private_scale_bytes = selected_ranks.iter().try_fold(
+            shared_private,
+            |acc, rank| {
+                acc.checked_add(rank.engram.private_scale_bytes_for_page_size(page_size)?)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
             },
         )?;
@@ -813,13 +894,39 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        plan_engram_host_memory(
+        let remote_scratch_bytes = if options.embedding_table_remote.is_some() && self.engram.has_tables {
+            let resident_scales =
+                options.embedding_resident_scales(self.engram.has_scale_planes, integrated);
+            let workers = options.embedding_workers();
+            let shared = crate::engram::remote::remote_scratch_bytes_from_specs(
+                &self.engram.shared_remote_tables,
+                workers,
+                resident_scales,
+            )?;
+            selected_ranks.iter().try_fold(shared, |acc, rank| {
+                let Some(tables) = self.engram.per_rank_remote_tables.get(&rank.rank) else {
+                    return Ok(acc);
+                };
+                let rank_bytes = crate::engram::remote::remote_scratch_bytes_from_specs(
+                    tables,
+                    workers,
+                    resident_scales,
+                )?;
+                acc.checked_add(rank_bytes)
+                    .ok_or_else(|| invalid("remote embedding network scratch exceeds the memory budget"))
+            })?
+        } else {
+            0
+        };
+        plan_engram_host_memory_with_private_scales(
             self.engram.has_tables,
             self.engram.has_scale_planes,
             weight_bytes,
             scale_bytes,
+            private_scale_bytes,
             staging_bytes,
             prefetch_queue_bytes,
+            remote_scratch_bytes,
             integrated,
             options,
         )
@@ -1088,14 +1195,9 @@ impl DeploymentCapabilities {
     }
 }
 
-fn aligned_engram_plane_bytes(nbytes: u64) -> Result<u64> {
-    if nbytes == 0 {
-        return Ok(0);
-    }
-    nbytes
-        .checked_next_multiple_of(4096)
-        .map(|n| n.max(4096))
-        .ok_or_else(|| invalid("resident embedding plane exceeds host range"))
+fn aligned_engram_plane_bytes(nbytes: u64, first_offset: u64, segment_count: usize) -> Result<u64> {
+    crate::engram::resident_plane_file_bytes(nbytes, first_offset, segment_count)
+        .map_err(|e| invalid(e.to_string()))
 }
 
 fn rank_engram_max_tokens(rank: &pwire::RankBody) -> u64 {
@@ -1203,24 +1305,30 @@ fn extract_engram_profile(
         if scale_row_bytes.is_some() {
             profile.has_scale_planes = true;
         }
-        let unpartitioned_weight_raw = table
-            .weights
-            .as_ref()
-            .and_then(|u| u.slice.as_ref())
+        let unpartitioned_weight_slice = table.weights.as_ref().and_then(|u| u.slice.as_ref());
+        let unpartitioned_weight_raw = unpartitioned_weight_slice
             .map(|s| s.nbytes)
             .unwrap_or_else(|| table.rows.saturating_mul(weight_row_bytes));
-        let unpartitioned_weight = aligned_engram_plane_bytes(unpartitioned_weight_raw)?;
-        let unpartitioned_scale = match scale_row_bytes {
+        let unpartitioned_weight_off = unpartitioned_weight_slice.map_or(0, |s| s.offset);
+        let unpartitioned_weight =
+            aligned_engram_plane_bytes(unpartitioned_weight_raw, unpartitioned_weight_off, 1)?;
+        let (unpartitioned_scale, unpartitioned_scale_geom) = match scale_row_bytes {
             Some(sr) => {
-                let raw = table
-                    .scales
-                    .as_ref()
-                    .and_then(|u| u.slice.as_ref())
+                let slice = table.scales.as_ref().and_then(|u| u.slice.as_ref());
+                let raw = slice
                     .map(|s| s.nbytes)
                     .unwrap_or_else(|| table.rows.saturating_mul(sr));
-                aligned_engram_plane_bytes(raw)?
+                let off = slice.map_or(0, |s| s.offset);
+                (
+                    aligned_engram_plane_bytes(raw, off, 1)?,
+                    (raw > 0).then_some(EngramPlaneGeom {
+                        nbytes: raw,
+                        first_offset: off,
+                        segment_count: 1,
+                    }),
+                )
             }
-            None => 0,
+            None => (0, None),
         };
 
         if !partitioned {
@@ -1232,10 +1340,46 @@ fn extract_engram_profile(
                 .shared_scale_bytes
                 .checked_add(unpartitioned_scale)
                 .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
+            if let Some(geom) = unpartitioned_scale_geom {
+                profile.shared_scale_planes.push(geom);
+            }
             if let Some(first_rank) = ranks.first() {
                 let heads = rank_engram_heads(first_rank, table);
                 let full_heads = table_full_heads(table);
                 let per_rank = full_heads > 0 && heads < full_heads;
+                let first_prefetch = table_prefetch_queue_bytes(first_rank, table)?;
+                let first_has_request = first_rank
+                    .execution
+                    .as_ref()
+                    .is_some_and(|exec| exec.buffers.iter().any(|b| b.name == table.request_buffer));
+                for rank in &ranks[1..] {
+                    let rank_heads = rank_engram_heads(rank, table);
+                    let rank_prefetch = table_prefetch_queue_bytes(rank, table)?;
+                    let rank_has_request = rank
+                        .execution
+                        .as_ref()
+                        .is_some_and(|exec| exec.buffers.iter().any(|b| b.name == table.request_buffer));
+                    if rank_heads != heads
+                        || rank_prefetch != first_prefetch
+                        || rank_has_request != first_has_request
+                    {
+                        return Err(invalid(
+                            "unpartitioned Engram table has inconsistent delivery geometry across ranks",
+                        ));
+                    }
+                }
+                let shared_spec = crate::engram::remote::RemoteTableScratchSpec {
+                    weight_row_bytes: usize::try_from(weight_row_bytes)
+                        .map_err(|_| invalid("embedding row width overflow"))?,
+                    scale_row_bytes: scale_row_bytes
+                        .map(usize::try_from)
+                        .transpose()
+                        .map_err(|_| invalid("embedding scale width overflow"))?
+                        .unwrap_or(0),
+                    max_rows: usize::try_from(max_tokens_all_ranks.saturating_mul(heads as u64))
+                        .unwrap_or(usize::MAX),
+                };
+                profile.shared_remote_tables.push(shared_spec);
                 if per_rank {
                     // Unpartitioned compact tables (`per_rank = true`, `table_heads < full_heads`)
                     // share resident weight/scale storage across local ranks but allocate one
@@ -1286,36 +1430,57 @@ fn extract_engram_profile(
             }
         } else {
             for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
-                let (rank_weight, rank_scale) = if table.shards.is_empty() {
-                    (unpartitioned_weight, unpartitioned_scale)
+                let (rank_weight, rank_scale, rank_scale_geom) = if table.shards.is_empty() {
+                    (
+                        unpartitioned_weight,
+                        unpartitioned_scale,
+                        unpartitioned_scale_geom,
+                    )
                 } else {
                     let mut raw_weight = 0u64;
+                    let mut first_weight_offset = 0u64;
+                    let mut weight_segments = 0usize;
                     let mut raw_scale = 0u64;
+                    let mut first_scale_offset = 0u64;
+                    let mut scale_segments = 0usize;
                     for shard in table.shards.iter().filter(|s| s.rank == rank.rank) {
-                        let w = shard
-                            .weights
-                            .as_ref()
-                            .and_then(|u| u.slice.as_ref())
+                        let w_slice = shard.weights.as_ref().and_then(|u| u.slice.as_ref());
+                        let w = w_slice
                             .map(|s| s.nbytes)
                             .unwrap_or_else(|| shard.rows.saturating_mul(weight_row_bytes));
+                        if weight_segments == 0 {
+                            first_weight_offset = w_slice.map_or(0, |s| s.offset);
+                        }
+                        weight_segments += 1;
                         raw_weight = raw_weight.checked_add(w).ok_or_else(|| {
                             invalid("resident embedding tables exceed the memory budget")
                         })?;
                         if let Some(sr) = scale_row_bytes {
-                            let s = shard
-                                .scales
-                                .as_ref()
-                                .and_then(|u| u.slice.as_ref())
+                            let s_slice = shard.scales.as_ref().and_then(|u| u.slice.as_ref());
+                            let s = s_slice
                                 .map(|s| s.nbytes)
                                 .unwrap_or_else(|| shard.rows.saturating_mul(sr));
+                            if scale_segments == 0 {
+                                first_scale_offset = s_slice.map_or(0, |s| s.offset);
+                            }
+                            scale_segments += 1;
                             raw_scale = raw_scale.checked_add(s).ok_or_else(|| {
                                 invalid("resident embedding tables exceed the memory budget")
                             })?;
                         }
                     }
                     (
-                        aligned_engram_plane_bytes(raw_weight)?,
-                        aligned_engram_plane_bytes(raw_scale)?,
+                        aligned_engram_plane_bytes(
+                            raw_weight,
+                            first_weight_offset,
+                            weight_segments,
+                        )?,
+                        aligned_engram_plane_bytes(raw_scale, first_scale_offset, scale_segments)?,
+                        (raw_scale > 0).then_some(EngramPlaneGeom {
+                            nbytes: raw_scale,
+                            first_offset: first_scale_offset,
+                            segment_count: scale_segments,
+                        }),
                     )
                 };
                 rank_profile.engram.weight_bytes = rank_profile
@@ -1328,8 +1493,26 @@ fn extract_engram_profile(
                     .scale_bytes
                     .checked_add(rank_scale)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
+                if let Some(geom) = rank_scale_geom {
+                    rank_profile.engram.scale_planes.push(geom);
+                }
                 let heads = rank_engram_heads(rank, table);
                 let tokens = rank_engram_max_tokens(rank);
+                profile
+                    .per_rank_remote_tables
+                    .entry(rank.rank)
+                    .or_default()
+                    .push(crate::engram::remote::RemoteTableScratchSpec {
+                        weight_row_bytes: usize::try_from(weight_row_bytes)
+                            .map_err(|_| invalid("embedding row width overflow"))?,
+                        scale_row_bytes: scale_row_bytes
+                            .map(usize::try_from)
+                            .transpose()
+                            .map_err(|_| invalid("embedding scale width overflow"))?
+                            .unwrap_or(0),
+                        max_rows: usize::try_from(tokens.saturating_mul(heads as u64))
+                            .unwrap_or(usize::MAX),
+                    });
                 let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
                 rank_profile.engram.staging_bytes = rank_profile
                     .engram
@@ -1531,6 +1714,26 @@ fn check_deployment_feasibility(
     options: &LoadOptions,
     preferred_tokens: Option<u64>,
 ) -> Result<Feasibility> {
+    check_deployment_feasibility_with_page_size(
+        cap,
+        devices,
+        host_ram,
+        requested_rank,
+        options,
+        preferred_tokens,
+        crate::os::page_size(),
+    )
+}
+
+fn check_deployment_feasibility_with_page_size(
+    cap: &DeploymentCapabilities,
+    devices: &[DeviceCapability],
+    host_ram: MemorySnapshot,
+    requested_rank: Option<u32>,
+    options: &LoadOptions,
+    preferred_tokens: Option<u64>,
+    page_size: usize,
+) -> Result<Feasibility> {
     options
         .prefix_cache
         .validate_compression()
@@ -1643,7 +1846,7 @@ fn check_deployment_feasibility(
             });
         }
     }
-    let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options) {
+    let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options, page_size) {
         Ok(plan) => plan,
         Err(err) => {
             return Ok(Feasibility::Infeasible {
@@ -2129,6 +2332,7 @@ fn select_from_matching<'a>(
     // return it directly so downstream loader diagnostics remain unchanged, except when the
     // caller explicitly disables speculation on an MTP-only core (where `--include-no-mtp` is
     // more actionable than the downstream init-graph error).
+    options.validate_engram_options(false)?;
     if matching.len() == 1 {
         let only = matching[0];
         if options.mtp_draft_tokens == Some(0) && !only.has_decode_graph {
@@ -2294,6 +2498,19 @@ pub fn select_cluster_deployment(
     ranks: &[RankCapability],
     options: &LoadOptions,
 ) -> Result<SelectedDeployment> {
+    let per_rank = vec![options.clone(); ranks.len()];
+    select_cluster_deployment_per_rank(candidates, requested_tp, ranks, &per_rank)
+}
+
+/// Select the best multi-host cluster deployment while evaluating each rank's host feasibility
+/// under its own effective `LoadOptions` (such as per-rank `--embedding-table-workers` and
+/// `--embedding-table-cache`).
+pub fn select_cluster_deployment_per_rank(
+    candidates: &[DeploymentCapabilities],
+    requested_tp: Option<u32>,
+    ranks: &[RankCapability],
+    per_rank_options: &[LoadOptions],
+) -> Result<SelectedDeployment> {
     if candidates.is_empty() {
         return Err(invalid("core holds no prepared deployment"));
     }
@@ -2301,6 +2518,11 @@ pub fn select_cluster_deployment(
         .ok()
         .filter(|&n| n > 0)
         .ok_or_else(|| invalid("cluster deployment selection requires at least one rank"))?;
+    if per_rank_options.len() != ranks.len() {
+        return Err(invalid(
+            "per-rank load options length must match cluster rank count",
+        ));
+    }
 
     let matching: Vec<&DeploymentCapabilities> = candidates
         .iter()
@@ -2319,22 +2541,33 @@ pub fn select_cluster_deployment(
     select_from_matching(
         matching,
         ranks.iter().find_map(|r| r.device.map(|d| d.architecture)),
-        options,
+        &per_rank_options[0],
         "cluster GPU memory",
         |cand, trial, preferred_tokens| {
-            for (rank_idx, rank_cap) in ranks.iter().enumerate() {
+            for (rank_idx, (rank_cap, rank_opts)) in
+                ranks.iter().zip(per_rank_options.iter()).enumerate()
+            {
                 let Some(dev) = rank_cap.device else {
                     continue;
                 };
                 let host_ram = rank_cap.host_ram.unwrap_or_default();
-                if let Feasibility::Infeasible { reason, .. } = check_deployment_feasibility(
-                    cand,
-                    std::slice::from_ref(&dev),
-                    host_ram,
-                    Some(rank_idx as u32),
-                    trial,
-                    preferred_tokens,
-                )? {
+                let mut rank_trial = trial.clone();
+                rank_trial.embedding_table_workers = rank_opts.embedding_table_workers;
+                rank_trial.embedding_table_cache_bytes = rank_opts.embedding_table_cache_bytes;
+                rank_trial.embedding_table_resident_scales = rank_opts.embedding_table_resident_scales;
+                rank_trial.embedding_table_remote = rank_opts.embedding_table_remote.clone();
+                let rank_page_size = rank_cap.validated_page_size()?;
+                if let Feasibility::Infeasible { reason, .. } =
+                    check_deployment_feasibility_with_page_size(
+                        cand,
+                        std::slice::from_ref(&dev),
+                        host_ram,
+                        Some(rank_idx as u32),
+                        &rank_trial,
+                        preferred_tokens,
+                        rank_page_size,
+                    )?
+                {
                     return Ok(Some(reason));
                 }
             }
@@ -3149,10 +3382,12 @@ mod tests {
                 RankCapability {
                     device: Some(discrete_gpu(94, 96)),
                     host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                    page_size: None,
                 },
                 RankCapability {
                     device: Some(discrete_gpu(31, 32)),
                     host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                    page_size: None,
                 },
             ],
             &LoadOptions::default(),
@@ -3174,10 +3409,12 @@ mod tests {
                 RankCapability {
                     device: Some(discrete_gpu(31, 32)),
                     host_ram: Some(ram(450 * GIB, 512 * GIB)),
+                    page_size: None,
                 },
                 RankCapability {
                     device: Some(discrete_gpu(31, 32)),
                     host_ram: Some(ram(56 * GIB, 64 * GIB)),
+                    page_size: None,
                 },
             ],
             &LoadOptions::default(),
@@ -3211,10 +3448,12 @@ mod tests {
                 RankCapability {
                     device: Some(spark(112)),
                     host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    page_size: None,
                 },
                 RankCapability {
                     device: Some(spark(112)),
                     host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    page_size: None,
                 },
             ],
             &LoadOptions::default(),
@@ -3230,10 +3469,12 @@ mod tests {
                 RankCapability {
                     device: Some(spark(112)),
                     host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    page_size: None,
                 },
                 RankCapability {
                     device: Some(spark(60)),
                     host_ram: Some(ram(60 * GIB, 128 * GIB)),
+                    page_size: None,
                 },
             ],
             &LoadOptions::default(),
@@ -3250,10 +3491,12 @@ mod tests {
                 RankCapability {
                     device: Some(discrete_gpu(94, 96)),
                     host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                    page_size: None,
                 },
                 RankCapability {
                     device: Some(discrete_gpu(4, 32)),
                     host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                    page_size: None,
                 },
             ],
             &LoadOptions::default(),
@@ -3793,9 +4036,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn engram_host_and_unified_memory_feasibility_matches_model_plan() {
-        let make_engram_deployment = |partitioned: bool, rows: u64| -> DeploymentCapabilities {
+    fn make_engram_deployment(partitioned: bool, rows: u64) -> DeploymentCapabilities {
             // NVFP4 embedding width 512 -> 256 B/row weights, 32 B/row scales.
             let table = if partitioned {
                 pwire::EngramTable {
@@ -3948,8 +4189,10 @@ mod tests {
                 &[make_rank(0), make_rank(1)],
             )
             .unwrap()
-        };
+    }
 
+    #[test]
+    fn engram_host_and_unified_memory_feasibility_matches_model_plan() {
         // 400M rows * 256 B = ~95.37 GiB weights, 400M * 32 B = ~11.92 GiB scales (~107.29 GiB total).
         let unpart = make_engram_deployment(false, 400_000_000);
         assert!(unpart.engram.has_tables && unpart.engram.has_scale_planes);
@@ -4091,6 +4334,14 @@ mod tests {
             no_engram
                 .check_requested_capabilities(&LoadOptions {
                     embedding_table_resident_scales: Some(true),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            no_engram
+                .check_requested_capabilities(&LoadOptions {
+                    embedding_table_remote: Some("127.0.0.1:29700".into()),
                     ..Default::default()
                 })
                 .is_err()
@@ -4692,80 +4943,93 @@ mod tests {
         assert_eq!(cap.plain_state_rows_per_request, 4);
     }
 
+    fn make_engram_mailbox_test_setup(
+        rank_geoms: &[(u32, u64, u64)],
+        hash_method: pwire::engram_hash::Method,
+    ) -> (pwire::Engram, Vec<pwire::RankBody>, Vec<RankMemoryProfile>) {
+        let ranks = rank_geoms
+            .iter()
+            .map(|&(rank, heads, prefetch_rows)| pwire::RankBody {
+                rank,
+                execution: Some(rwire::Execution {
+                    buffers: vec![
+                        rwire::Buffer {
+                            name: "engram_hashes".into(),
+                            dtype: "int64".into(),
+                            shape: vec![128, heads],
+                            strides: vec![heads, 1],
+                            nbytes: 128 * heads * 8,
+                            ..Default::default()
+                        },
+                        rwire::Buffer {
+                            name: "engram_prefetch".into(),
+                            dtype: "int64".into(),
+                            shape: vec![prefetch_rows],
+                            strides: vec![1],
+                            nbytes: prefetch_rows * 8,
+                            ..Default::default()
+                        },
+                    ],
+                    graphs: vec![rwire::ExecutionGraph {
+                        name: "prefill".into(),
+                        kind: "prefill".into(),
+                        batch_capacity: 1,
+                        token_capacity: 128,
+                        packed_token_capacity: 128,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let profiles = rank_geoms
+            .iter()
+            .map(|&(rank, _, _)| RankMemoryProfile {
+                rank,
+                fixed_device_bytes: 0,
+                fixed_mapped_host_bytes: 0,
+                uses_tma: false,
+                device_pools: vec![],
+                kv_planes: vec![],
+                state_row_name: String::new(),
+                state_row_unit_bytes: 0,
+                state_row_alignment: 0,
+                state_row_maximum: 0,
+                codec_fields: vec![],
+                async_channels: vec![],
+                has_external_extents: false,
+                engram: EngramRankBytes::default(),
+            })
+            .collect();
+        let catalog = pwire::Engram {
+            tables: vec![pwire::EngramTable {
+                layer: 1,
+                rows: 1024,
+                embedding_width: 256,
+                scale_block: 32,
+                encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                hash_buffer: "engram_hashes".into(),
+                prefetch_buffer: "engram_prefetch".into(),
+                hash: Some(pwire::EngramHash {
+                    method: hash_method as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        (catalog, ranks, profiles)
+    }
+
     #[test]
     fn extract_engram_profile_scales_staging_and_prefetch_for_unpartitioned_per_rank_tables() {
-        let make_rank = |rank: u32, heads: u64| pwire::RankBody {
-            rank,
-            execution: Some(rwire::Execution {
-                buffers: vec![
-                    rwire::Buffer {
-                        name: "engram_hashes".into(),
-                        dtype: "int64".into(),
-                        shape: vec![128, heads],
-                        strides: vec![heads, 1],
-                        nbytes: 128 * heads * 8,
-                        ..Default::default()
-                    },
-                    rwire::Buffer {
-                        name: "engram_prefetch".into(),
-                        dtype: "int64".into(),
-                        shape: vec![770],
-                        strides: vec![1],
-                        nbytes: 770 * 8,
-                        ..Default::default()
-                    },
-                ],
-                graphs: vec![rwire::ExecutionGraph {
-                    name: "prefill".into(),
-                    kind: "prefill".into(),
-                    batch_capacity: 1,
-                    token_capacity: 128,
-                    packed_token_capacity: 128,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let make_profile = |rank: u32| RankMemoryProfile {
-            rank,
-            fixed_device_bytes: 0,
-            fixed_mapped_host_bytes: 0,
-            uses_tma: false,
-            device_pools: vec![],
-            kv_planes: vec![],
-            state_row_name: String::new(),
-            state_row_unit_bytes: 0,
-            state_row_alignment: 0,
-            state_row_maximum: 0,
-            codec_fields: vec![],
-            async_channels: vec![],
-            has_external_extents: false,
-            engram: EngramRankBytes::default(),
-        };
-        let table = pwire::EngramTable {
-            layer: 1,
-            rows: 1024,
-            embedding_width: 256,
-            scale_block: 32,
-            encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
-            hash_buffer: "engram_hashes".into(),
-            prefetch_buffer: "engram_prefetch".into(),
-            hash: Some(pwire::EngramHash {
-                method: pwire::engram_hash::Method::EosXorModulo as i32,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let catalog = pwire::Engram {
-            tables: vec![table],
-            ..Default::default()
-        };
-
         // Unpartitioned compact TP4 table (staged heads 4 < full 16 -> per_rank = true):
         // staging and prefetch queue scale by all 4 local ranks, while resident planes stay shared.
-        let ranks: Vec<_> = (0..4).map(|r| make_rank(r, 4)).collect();
-        let mut profiles: Vec<_> = (0..4).map(make_profile).collect();
+        let (catalog, ranks, mut profiles) = make_engram_mailbox_test_setup(
+            &[(0, 4, 770), (1, 4, 770), (2, 4, 770), (3, 4, 770)],
+            pwire::engram_hash::Method::EosXorModulo,
+        );
         let engram = extract_engram_profile(Some(&catalog), &ranks, &mut profiles).unwrap();
         let expected_lane_staging = ((256 + 8) * 4 * 128 + 4) * 2;
         let expected_lane_prefetch = 768 * 8;
@@ -4781,8 +5045,10 @@ mod tests {
         assert_eq!(total_prefetch, expected_lane_prefetch * 4);
 
         // Full-head unpartitioned table (heads == 16 -> per_rank = false) counts staging once.
-        let full_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16)).collect();
-        let mut full_profiles: Vec<_> = (0..4).map(make_profile).collect();
+        let (_, full_ranks, mut full_profiles) = make_engram_mailbox_test_setup(
+            &[(0, 16, 770), (1, 16, 770), (2, 16, 770), (3, 16, 770)],
+            pwire::engram_hash::Method::EosXorModulo,
+        );
         let full_engram =
             extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles).unwrap();
         assert_eq!(
@@ -4924,4 +5190,365 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn f3_extract_engram_profile_rejects_inconsistent_shared_mailbox_geometry() {
+        let (catalog, ranks, mut profiles) = make_engram_mailbox_test_setup(
+            &[(0, 12, 100), (1, 12, 200)],
+            pwire::engram_hash::Method::XorModulo,
+        );
+        let err = extract_engram_profile(Some(&catalog), &ranks, &mut profiles)
+            .err()
+            .expect("mismatched shared prefetch mailbox geometry must fail closed")
+            .to_string();
+        assert!(err.contains("inconsistent delivery geometry"), "{err}");
+    }
+
+    #[test]
+    fn sf1_cluster_selection_respects_peer_remote_worker_and_cache_memory() {
+        let mut heavy = make_engram_deployment(true, 400_000_000);
+        heavy.architecture = [12, 0];
+        heavy.deployment_id = "sm120-tp2-heavy".into();
+        heavy.index = 0;
+
+        let mut one = LoadOptions::default();
+        one.embedding_table_remote = Some("127.0.0.1:29700".into());
+        one.embedding_table_workers = Some(1);
+        let mut eight = one.clone();
+        eight.embedding_table_workers = Some(8);
+
+        let low = heavy.engram_host_bytes(Some(1), false, &one).unwrap();
+        let high = heavy.engram_host_bytes(Some(1), false, &eight).unwrap();
+        assert!(high > low, "8 remote workers must reserve more scratch than 1 ({high} vs {low})");
+
+        let dev = discrete_gpu(94, 96);
+        let tight_mem = ram((low + high) / 2, 64 * GIB);
+        assert!(matches!(
+            heavy.check_feasibility(&[dev], tight_mem, Some(1), &one).unwrap(),
+            Feasibility::Feasible { .. }
+        ));
+        assert!(matches!(
+            heavy.check_feasibility(&[dev], tight_mem, Some(1), &eight).unwrap(),
+            Feasibility::Infeasible { .. }
+        ));
+
+        let r0 = RankCapability {
+            device: Some(dev),
+            host_ram: Some(ram(32 * GIB, 64 * GIB)),
+                    page_size: None,
+        };
+        let r1 = RankCapability {
+            device: Some(dev),
+            host_ram: Some(tight_mem),
+                    page_size: None,
+        };
+        let mut other = heavy.clone();
+        other.deployment_id = "sm120-tp2-heavy-alt".into();
+        other.index = 1;
+
+        // With homogeneous 1-worker options both ranks fit, so selection succeeds.
+        assert!(
+            select_cluster_deployment(&[heavy.clone(), other.clone()], Some(2), &[r0.clone(), r1.clone()], &one)
+                .is_ok()
+        );
+        // With rank 0 at 1 worker and tight-RAM rank 1 at 8 workers, per-rank selection must reject
+        // the deployment that rank 1 cannot fit locally.
+        assert!(
+            select_cluster_deployment_per_rank(
+                &[heavy, other],
+                Some(2),
+                &[r0, r1],
+                &[one, eight],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn r6_b3_deployment_select_prices_resident_scales_by_physical_page_extent() {
+        let mut engram = pwire::Engram {
+            token_map: vec![1, 2],
+            pad_token_id: 0,
+            compressed_vocabulary: 8,
+            tables: (0..64u32)
+                .map(|layer| pwire::EngramTable {
+                    layer,
+                    rows: 512,
+                    embedding_width: 256,
+                    scale_block: 32,
+                    encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                    global_scale: 1.0,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        engram.tables.push(pwire::EngramTable {
+            layer: 64,
+            rows: 513,
+            embedding_width: 256,
+            scale_block: 32,
+            encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+            global_scale: 1.0,
+            ..Default::default()
+        });
+        let ranks = vec![pwire::RankBody {
+            rank: 0,
+            ..Default::default()
+        }];
+
+        for (page_size, expected_private_scales) in [
+            (4096usize, 64 * 4096u64 + 8192u64),
+            (16384usize, 65 * 16384u64),
+            (65536usize, 65 * 65536u64),
+        ] {
+            let mut rank_profiles = vec![RankMemoryProfile {
+                rank: 0,
+                fixed_device_bytes: 0,
+                fixed_mapped_host_bytes: 0,
+                uses_tma: false,
+                device_pools: Vec::new(),
+                kv_planes: Vec::new(),
+                state_row_name: String::new(),
+                state_row_unit_bytes: 0,
+                state_row_alignment: 0,
+                state_row_maximum: 0,
+                codec_fields: Vec::new(),
+                async_channels: Vec::new(),
+                has_external_extents: false,
+                engram: EngramRankBytes::default(),
+            }];
+            let prof = extract_engram_profile(Some(&engram), &ranks, &mut rank_profiles).unwrap();
+            let private_scales = prof.shared_private_scale_bytes_for_page_size(page_size).unwrap();
+            assert_eq!(prof.shared_scale_bytes, 64 * 4096 + 8192);
+            assert_eq!(
+                private_scales, expected_private_scales,
+                "page_size={page_size} private scale extent mismatch"
+            );
+
+            let mut opts_on = LoadOptions::default();
+            opts_on.embedding_table_remote = Some("127.0.0.1:29700".into());
+            opts_on.embedding_table_cache_bytes = Some(0);
+            opts_on.embedding_table_resident_scales = Some(true);
+            let plan_on = plan_engram_host_memory_with_private_scales(
+                prof.has_tables,
+                prof.has_scale_planes,
+                prof.shared_weight_bytes,
+                prof.shared_scale_bytes,
+                private_scales,
+                0,
+                0,
+                0,
+                false,
+                &opts_on,
+            )
+            .unwrap();
+            assert_eq!(plan_on.resident_bytes, expected_private_scales);
+
+            let mut opts_off = opts_on.clone();
+            opts_off.embedding_table_resident_scales = Some(false);
+            let plan_off = plan_engram_host_memory_with_private_scales(
+                prof.has_tables,
+                prof.has_scale_planes,
+                prof.shared_weight_bytes,
+                prof.shared_scale_bytes,
+                private_scales,
+                0,
+                0,
+                0,
+                false,
+                &opts_off,
+            )
+            .unwrap();
+            assert_eq!(plan_off.resident_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn b5_shared_and_sharded_nonzero_offset_and_multi_segment_match_reader_across_page_sizes() {
+        use crate::engram::{Plane, PlaneSegment};
+        let mk_slice = |offset: u64, nbytes: u64| Some(pwire::PayloadUse {
+            slice: Some(pwire::PayloadSlice {
+                payload_id: vec![0xAA; 32],
+                offset,
+                nbytes,
+            }),
+            ..Default::default()
+        });
+
+        let shared_catalog = pwire::Engram {
+            tables: vec![pwire::EngramTable {
+                rows: 8192,
+                embedding_width: 256,
+                encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                weights: mk_slice(0, 8192 * 256),
+                scales: mk_slice(8, 65536),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rank0_body = pwire::RankBody { rank: 0, ..Default::default() };
+        let mut rps = vec![RankMemoryProfile {
+            rank: 0,
+            fixed_device_bytes: 0,
+            fixed_mapped_host_bytes: 0,
+            uses_tma: false,
+            device_pools: Vec::new(),
+            kv_planes: Vec::new(),
+            state_row_name: String::new(),
+            state_row_unit_bytes: 0,
+            state_row_alignment: 0,
+            state_row_maximum: 0,
+            codec_fields: Vec::new(),
+            async_channels: Vec::new(),
+            has_external_extents: false,
+            engram: EngramRankBytes::default(),
+        }];
+        let shared_prof =
+            extract_engram_profile(Some(&shared_catalog), std::slice::from_ref(&rank0_body), &mut rps)
+                .unwrap();
+        let reader_single = Plane::single(0, 4096 + 8, 65536, 8);
+        for (ps, expected) in [(4096usize, 69632u64), (16384, 81920), (65536, 131072)] {
+            assert_eq!(
+                shared_prof.shared_private_scale_bytes_for_page_size(ps).unwrap(),
+                expected,
+                "shared single-segment offset mismatch at page_size={ps}"
+            );
+            assert_eq!(
+                reader_single.private_resident_bytes_for_page_size(ps).unwrap() as u64,
+                expected,
+                "reader single-segment offset mismatch at page_size={ps}"
+            );
+        }
+
+        let sharded_catalog = pwire::Engram {
+            tables: vec![
+                pwire::EngramTable {
+                    rows: 8192,
+                    embedding_width: 256,
+                    encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                    shards: vec![pwire::EngramTableShard {
+                        rank: 0,
+                        first_row: 0,
+                        rows: 8192,
+                        weights: mk_slice(0, 8192 * 256),
+                        scales: mk_slice(8, 65536),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                pwire::EngramTable {
+                    rows: 8192,
+                    embedding_width: 256,
+                    encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                    shards: vec![
+                        pwire::EngramTableShard {
+                            rank: 0,
+                            first_row: 0,
+                            rows: 4096,
+                            weights: mk_slice(0, 4096 * 256),
+                            scales: mk_slice(8, 32768),
+                            ..Default::default()
+                        },
+                        pwire::EngramTableShard {
+                            rank: 0,
+                            first_row: 4096,
+                            rows: 4096,
+                            weights: mk_slice(0, 4096 * 256),
+                            scales: mk_slice(8, 32768),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        rps[0].engram = EngramRankBytes::default();
+        let _sharded_prof =
+            extract_engram_profile(Some(&sharded_catalog), std::slice::from_ref(&rank0_body), &mut rps)
+                .unwrap();
+        let reader_multi = Plane::from_segments(
+            vec![
+                PlaneSegment { file: 0, offset: 4096 + 8, nbytes: 32768 },
+                PlaneSegment { file: 0, offset: 4096 + 8, nbytes: 32768 },
+            ],
+            8,
+        )
+        .unwrap();
+        assert_eq!(rps[0].engram.scale_planes.len(), 2);
+        for ps in [4096usize, 16384, 65536] {
+            let t0 = rps[0].engram.scale_planes[0].private_bytes_for_page_size(ps).unwrap();
+            let t1 = rps[0].engram.scale_planes[1].private_bytes_for_page_size(ps).unwrap();
+            assert_eq!(t0, reader_single.private_resident_bytes_for_page_size(ps).unwrap() as u64);
+            assert_eq!(t1, reader_multi.private_resident_bytes_for_page_size(ps).unwrap() as u64);
+            assert_eq!(t1, 65536, "multi-segment 65536-byte plane has zero skip at page_size={ps}");
+        }
+    }
+
+    #[test]
+    fn b5_cluster_selection_evaluates_mixed_4k_root_and_64k_peer_page_sizes() {
+        let mut heavy = make_engram_deployment(false, 0);
+        heavy.index = 0;
+        heavy.deployment_id = "sm120-tp2-a-64scales".into();
+        heavy.architecture = [12, 0];
+        heavy.engram = EngramMemoryProfile {
+            has_tables: true,
+            has_scale_planes: true,
+            shared_weight_bytes: 64 * 4096,
+            shared_scale_bytes: 64 * 4096,
+            shared_scale_planes: (0..64)
+                .map(|_| EngramPlaneGeom {
+                    nbytes: 4096,
+                    first_offset: 0,
+                    segment_count: 1,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for rank in &mut heavy.ranks {
+            rank.engram = EngramRankBytes::default();
+            rank.fixed_mapped_host_bytes = 0;
+        }
+        let mut light = heavy.clone();
+        light.index = 1;
+        light.deployment_id = "sm120-tp2-z-1scale".into();
+        light.engram.shared_weight_bytes = 4096;
+        light.engram.shared_scale_bytes = 4096;
+        light.engram.shared_scale_planes = vec![EngramPlaneGeom {
+            nbytes: 4096,
+            first_offset: 0,
+            segment_count: 1,
+        }];
+
+        let dev = discrete_gpu(94, 96);
+        let r0 = RankCapability {
+            device: Some(dev),
+            host_ram: Some(ram(32 * GIB, 64 * GIB)),
+            page_size: Some(4096),
+        };
+        let r1_64k = RankCapability {
+            device: Some(dev),
+            host_ram: Some(MemorySnapshot { free: 2 << 20, total: 64 * GIB }),
+            page_size: Some(65536),
+        };
+        let r1_4k = RankCapability {
+            device: Some(dev),
+            host_ram: Some(MemorySnapshot { free: 2 << 20, total: 64 * GIB }),
+            page_size: Some(4096),
+        };
+        let mut opts = LoadOptions::default();
+        opts.embedding_table_remote = Some("127.0.0.1:29700".into());
+        opts.embedding_table_cache_bytes = Some(0);
+        opts.embedding_table_resident_scales = Some(true);
+
+        let sel_mixed = select_cluster_deployment(&[heavy.clone(), light.clone()], Some(2), &[r0.clone(), r1_64k], &opts).unwrap();
+        assert_eq!(sel_mixed.deployment_id, "sm120-tp2-z-1scale", "64 KiB peer must reject 4 MiB scale footprint in 2 MiB RAM");
+
+        let sel_4k = select_cluster_deployment(&[heavy.clone(), light.clone()], Some(2), &[r0.clone(), r1_4k], &opts).unwrap();
+        assert_eq!(sel_4k.deployment_id, "sm120-tp2-a-64scales", "4 KiB peer fits 256 KiB scale footprint in 2 MiB RAM");
+
+        let r1_bad = RankCapability { device: Some(dev), host_ram: Some(ram(32 * GIB, 64 * GIB)), page_size: Some(3000) };
+        assert!(select_cluster_deployment(&[heavy, light], Some(2), &[r0, r1_bad], &opts).is_err());
+    }
+
 }

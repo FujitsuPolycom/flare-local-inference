@@ -8533,6 +8533,7 @@ mod tests {
                 Index {
                     tables: vec![Table {
                         layer: 1,
+                        remote: crate::engram::remote::RemoteTableIdentity { stored_rows: 10, total_rows: 10, ..Default::default() },
                         planes: Planes::two(
                             Plane::single(partition.unwrap_or(0), 0, 2560, 256),
                             Plane::single(partition.unwrap_or(0), 2560, 80, 8),

@@ -34,6 +34,8 @@ pub struct LoadOptions {
     pub no_embedding_table_prefetch: bool,
     /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
     pub embedding_table_workers: Option<usize>,
+    /// Standalone remote Engram TCP server endpoint (`HOST:PORT` or `[IPV6]:PORT`).
+    pub embedding_table_remote: Option<String>,
     pub max_concurrency: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
     /// Select one exact packed verification capacity per batch before proposal sampling.
@@ -49,6 +51,71 @@ pub struct LoadOptions {
     pub prefix_cache_background_batch_bytes: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+}
+
+fn parse_one_embedding_table_remote(value: &str) -> std::result::Result<String, String> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.contains('\0')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err("remote embedding server address must be HOST:PORT with no whitespace".into());
+    }
+    let (_host, port_str) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((host, port_str)) = rest.split_once("]:") else {
+            return Err("IPv6 remote embedding server address must use [ADDR]:PORT".into());
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 address in remote embedding server endpoint".into());
+        }
+        (host, port_str)
+    } else {
+        let Some((host, port_str)) = value.rsplit_once(':') else {
+            return Err("remote embedding server address must be HOST:PORT".into());
+        };
+        if host.is_empty()
+            || host.contains(':')
+            || host.contains('[')
+            || host.contains(']')
+            || host.contains('/')
+        {
+            return Err("invalid host in remote embedding server endpoint".into());
+        }
+        (host, port_str)
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "remote embedding server port must be 1 through 65535".to_string())?;
+    if port == 0 {
+        return Err("remote embedding server port must be 1 through 65535".into());
+    }
+    Ok(value.to_string())
+}
+
+/// Split and validate one or more comma-separated remote Engram server endpoints
+/// (`HOST:PORT[,HOST:PORT,...]` or `[IPV6]:PORT`), rejecting empty items, whitespace inside
+/// endpoints, and duplicate endpoints.
+pub fn split_embedding_table_remote(value: &str) -> std::result::Result<Vec<String>, String> {
+    if value.is_empty() || value.len() > 4096 || value.contains('\0') || value.contains('\n') || value.contains('\r') {
+        return Err("remote embedding server address must be HOST:PORT[,HOST:PORT,...]".into());
+    }
+    let mut endpoints = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in value.split(',') {
+        let trimmed = part.trim_matches(|c| c == ' ' || c == '\t');
+        let endpoint = parse_one_embedding_table_remote(trimmed)?;
+        if !seen.insert(endpoint.clone()) {
+            return Err(format!("duplicate remote embedding server endpoint {endpoint:?}"));
+        }
+        endpoints.push(endpoint);
+    }
+    Ok(endpoints)
+}
+
+/// Validate and canonicalize one or more comma-separated remote Engram server endpoints
+/// (`HOST:PORT[,HOST:PORT,...]` or `[IPV6]:PORT`) with non-zero ports.
+pub fn parse_embedding_table_remote(value: &str) -> std::result::Result<String, String> {
+    Ok(split_embedding_table_remote(value)?.join(","))
 }
 
 impl LoadOptions {
@@ -81,7 +148,9 @@ impl LoadOptions {
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
             && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
-            && self.embedding_table_resident_scales.unwrap_or(!integrated)
+            && self
+                .embedding_table_resident_scales
+                .unwrap_or(!integrated && self.embedding_table_remote.is_none())
     }
 
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
@@ -98,6 +167,35 @@ impl LoadOptions {
                 0
             }
         })
+    }
+
+    /// Validate Engram storage, remote endpoint, and weight-verification flag compatibility
+    /// upfront before any core acquisition, peer readiness, or cache publication.
+    pub fn validate_engram_options(&self, verify_weights: bool) -> Result<()> {
+        if self.embedding_table_resident_scales == Some(true)
+            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+        {
+            return Err(invalid(
+                "resident embedding scales require disk table storage; RAM storage already retains all planes",
+            ));
+        }
+        if let Some(remote) = &self.embedding_table_remote {
+            parse_embedding_table_remote(remote).map_err(invalid)?;
+            if matches!(
+                self.embedding_table_storage,
+                Some(crate::engram::Storage::Ram | crate::engram::Storage::Hybrid)
+            ) {
+                return Err(invalid(
+                    "remote embedding tables cannot be combined with RAM or hybrid storage",
+                ));
+            }
+            if verify_weights {
+                return Err(invalid(
+                    "--verify-weights requires all Engram payload planes on disk and cannot be combined with --embedding-table-remote",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
@@ -144,13 +242,7 @@ impl LoadOptions {
         {
             return Err(invalid("embedding row cache requires disk table storage"));
         }
-        if self.embedding_table_resident_scales == Some(true)
-            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
-        {
-            return Err(invalid(
-                "resident embedding scales require disk table storage; RAM storage already retains all planes",
-            ));
-        }
+        self.validate_engram_options(false)?;
         let execution = cores
             .first()
             .and_then(|p| p.execution.as_ref())
@@ -3386,5 +3478,90 @@ mod codec_configuration_tests {
                 "{mode}: {error}"
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod embedding_table_remote_tests {
+    use super::*;
+
+    #[test]
+    fn parse_embedding_table_remote_accepts_valid_and_rejects_malformed() {
+        for valid in ["127.0.0.1:29700", "[::1]:29700", "engram.internal:8080"] {
+            assert_eq!(parse_embedding_table_remote(valid).unwrap(), valid);
+        }
+        assert_eq!(
+            parse_embedding_table_remote("10.0.0.1:29700, 10.0.0.2:29700").unwrap(),
+            "10.0.0.1:29700,10.0.0.2:29700"
+        );
+        assert_eq!(
+            split_embedding_table_remote("[::1]:29700, [::1]:29701").unwrap(),
+            vec!["[::1]:29700", "[::1]:29701"]
+        );
+        assert!(parse_embedding_table_remote("10.0.0.1:29700,10.0.0.1:29700").is_err());
+        assert!(parse_embedding_table_remote("10.0.0.1:29700,").is_err());
+        assert!(parse_embedding_table_remote(",10.0.0.1:29700").is_err());
+        for bad in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            ":29700",
+            "[::1]",
+            "[::1]:0",
+            "[not-ipv6]:29700",
+            "host:99999",
+            "host:29700\n",
+            "a b:29700",
+            "host:29700\0",
+            "http://host:29700",
+        ] {
+            assert!(
+                parse_embedding_table_remote(bad).is_err(),
+                "expected rejection for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn select_rejects_remote_with_ram_and_malformed_address() {
+        let mut bad = LoadOptions::default();
+        bad.embedding_table_remote = Some("127.0.0.1:0".into());
+        assert!(bad.select(&mut [], &mut Value::Null).is_err());
+
+        let mut conflict = LoadOptions::default();
+        conflict.embedding_table_remote = Some("127.0.0.1:29700".into());
+        conflict.embedding_table_storage = Some(crate::engram::Storage::Ram);
+        let err = conflict.select(&mut [], &mut Value::Null).unwrap_err();
+        assert!(err.to_string().contains("RAM or hybrid storage"), "{err}");
+        conflict.embedding_table_storage = Some(crate::engram::Storage::Hybrid);
+        let err = conflict.select(&mut [], &mut Value::Null).unwrap_err();
+        assert!(err.to_string().contains("RAM or hybrid storage"), "{err}");
+    }
+
+    #[test]
+    fn embedding_resident_scales_defaults_and_overrides_with_remote() {
+        let local_default = LoadOptions::default();
+        assert!(local_default.embedding_resident_scales(true, false));
+        assert!(!local_default.embedding_resident_scales(true, true));
+        assert!(!local_default.embedding_resident_scales(false, false));
+
+        // Remote defaults resident_scales to false on both discrete and integrated GPUs.
+        let mut remote_default = LoadOptions::default();
+        remote_default.embedding_table_remote = Some("127.0.0.1:29700".into());
+        assert!(!remote_default.embedding_resident_scales(true, false));
+        assert!(!remote_default.embedding_resident_scales(true, true));
+
+        // Explicit opt-in enables resident_scales on discrete and integrated GPUs.
+        let mut remote_opt_in = remote_default.clone();
+        remote_opt_in.embedding_table_resident_scales = Some(true);
+        assert!(remote_opt_in.embedding_resident_scales(true, false));
+        assert!(remote_opt_in.embedding_resident_scales(true, true));
+        assert!(!remote_opt_in.embedding_resident_scales(false, false));
+
+        // Explicit opt-out keeps resident_scales false.
+        let mut remote_opt_out = remote_default;
+        remote_opt_out.embedding_table_resident_scales = Some(false);
+        assert!(!remote_opt_out.embedding_resident_scales(true, false));
     }
 }

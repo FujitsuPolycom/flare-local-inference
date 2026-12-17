@@ -6,6 +6,7 @@
 
 //! Signed model metadata with a compact summary and selectable detail sections.
 
+use std::path::{Path, PathBuf};
 use std::{
     fmt::Write as _,
     io::{self, BufRead, IsTerminal, Write},
@@ -152,24 +153,32 @@ fn choose_deployment_from(
     }
 }
 
-fn resolve_core(args: &mut Inspect) -> Result<Option<flare_helios::core::cache::Entry>> {
-    if crate::cache_support::explicit_core_path(&args.core).map_err(|error| error.to_string())? {
-        return Ok(None);
+pub(crate) fn resolve_local_core(
+    core: &Path,
+    core_cache: Option<&Path>,
+) -> Result<(PathBuf, Option<flare_helios::core::cache::Entry>)> {
+    if crate::cache_support::explicit_core_path(core).map_err(|error| error.to_string())? {
+        let lease = crate::local_core_lease(core, core_cache)?;
+        return Ok((core.to_path_buf(), lease));
     }
     let root = flare_helios::core::cache::Root::open(
-        crate::cache_support::model_root(args.core_cache.as_deref())
-            .map_err(|error| error.to_string())?,
+        crate::cache_support::model_root(core_cache).map_err(|error| error.to_string())?,
     )?;
-    let (entry, _) = crate::cache_support::local_model(&root, &args.core)
+    let (entry, _) = crate::cache_support::local_model(&root, core)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| {
             format!(
                 "model {} is not available in local model storage",
-                args.core.display()
+                core.display()
             )
         })?;
-    args.core = root.primary(&entry)?;
-    Ok(Some(entry))
+    Ok((root.primary(&entry)?, Some(entry)))
+}
+
+fn resolve_core(args: &mut Inspect) -> Result<Option<flare_helios::core::cache::Entry>> {
+    let (path, entry) = resolve_local_core(&args.core, args.core_cache.as_deref())?;
+    args.core = path;
+    Ok(entry)
 }
 
 const MIN_WIDTH: usize = 64;

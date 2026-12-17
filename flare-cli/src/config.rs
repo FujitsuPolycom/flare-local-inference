@@ -178,6 +178,9 @@ impl Configuration {
             cli::Command::Inspect(args) => {
                 args.core_cache.get_or_insert(cache);
             }
+            cli::Command::EngramServe(args) => {
+                args.core_cache.get_or_insert(cache);
+            }
             cli::Command::Models(args) => {
                 let cache = args.core_cache.get_or_insert(cache).clone();
                 match &mut args.command {
@@ -1297,5 +1300,38 @@ namespace = "publisher"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn engram_serve_receives_configured_core_cache_and_cli_overrides() {
+        use clap::{CommandFactory, FromArgMatches};
+        let config = Configuration::parse("[paths]\ncore_cache = \"/configured/cores\"\n").unwrap();
+        let home = Path::new("/tmp/flare-test-home");
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "engram-serve", "model.flare"])
+            .unwrap();
+        let mut cli = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut cli, &matches, home).unwrap();
+        let cli::Command::EngramServe(args) = cli.command else {
+            panic!("expected engram-serve");
+        };
+        assert_eq!(args.core_cache, Some(PathBuf::from("/configured/cores")));
+
+        let matches_override = cli::Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "engram-serve",
+                "model.flare",
+                "--core-cache",
+                "/override/cores",
+            ])
+            .unwrap();
+        let mut cli_override = cli::Cli::from_arg_matches(&matches_override).unwrap();
+        config.apply(&mut cli_override, &matches_override, home).unwrap();
+        let cli::Command::EngramServe(args_override) = cli_override.command else {
+            panic!("expected engram-serve");
+        };
+        assert_eq!(args_override.core_cache, Some(PathBuf::from("/override/cores")));
     }
 }

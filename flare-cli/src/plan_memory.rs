@@ -222,6 +222,13 @@ pub fn render(plan: &MemoryPlan, default_free: bool) -> String {
         "embedding row cache",
         bytes(host.embedding_cache_bytes),
     );
+    if host.engram_remote_scratch_bytes != 0 {
+        row(
+            &mut out,
+            "remote embedding network scratch",
+            bytes(host.engram_remote_scratch_bytes),
+        );
+    }
     row(
         &mut out,
         &format!(
@@ -278,6 +285,7 @@ mod tests {
                 engram_resident_bytes: 97 << 30,
                 engram_staging_bytes: 51 << 20,
                 embedding_cache_bytes: 0,
+                engram_remote_scratch_bytes: 0,
                 prefix_cache_memory_bytes: 32 << 30,
                 prefix_cache_host_bytes: (32 << 30) + (200 << 20),
                 input_window_bytes: 20 << 20,
@@ -357,6 +365,78 @@ mod tests {
         assert!(
             mismatch_default.contains("driver reported 1 GPU totals for 2 selected GPUs"),
             "unexpected mismatch error: {mismatch_default}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sf8_signed_remote_engram_plan_memory_cli_accounts_nonzero_scratch() {
+        use clap::Parser as _;
+        use flare_helios::runtime_core::{EngramPayloadRequirement, VerifiedCore};
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let raw_dir = temp.path().join("raw");
+        let core_dir = temp.path().join("core");
+        let (_public_key, publisher) =
+            crate::engram_serve::test_support::write_signed_tp1_engram_core(
+                &raw_dir,
+                &core_dir,
+                None,
+                "local-development",
+                "local-development",
+                true,
+                [0x99; 32],
+                16,
+            );
+        let primary = core_dir.join("model.safetensors");
+        // Remove Engram companions to prove diskless `--plan-memory` works without local Engram files.
+        fs::remove_file(core_dir.join("engram/weights.safetensors")).unwrap();
+        fs::remove_file(core_dir.join("engram/scales.safetensors")).unwrap();
+
+        let parsed = crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            primary.to_str().unwrap(),
+            "--plan-memory",
+            "--plan-free-memory",
+            "96GiB",
+            "--embedding-table-remote",
+            "127.0.0.1:29700",
+            "--embedding-table-workers",
+            "4",
+        ])
+        .unwrap();
+        let crate::cli::Command::Run(run_args) = parsed.command else {
+            panic!("expected flare run");
+        };
+        assert_eq!(
+            run_args.serving.engram_requirement(),
+            EngramPayloadRequirement::None
+        );
+        let verified = VerifiedCore::open_with_engram_requirement(
+            &primary,
+            std::slice::from_ref(&publisher),
+            None,
+            EngramPayloadRequirement::None,
+        )
+        .unwrap();
+        let authorized = verified.authorize("local-development", false).unwrap();
+        let devices = vec![PlannedDevice {
+            label: 0,
+            total_bytes: 96 << 30,
+            free_bytes: 96 << 30,
+        }];
+        let plan = plan_memory(authorized, &devices, &run_args.load_options()).unwrap();
+        assert!(
+            plan.host.engram_remote_scratch_bytes > 0,
+            "signed remote --plan-memory must report non-zero remote scratch"
+        );
+        assert_eq!(plan.host.engram_resident_bytes, 0);
+        let rendered = render(&plan, false);
+        assert!(
+            rendered.contains("remote embedding network scratch"),
+            "rendered --plan-memory report must include remote scratch:\n{rendered}"
         );
     }
 }

@@ -1074,6 +1074,53 @@ pub fn host_pool_budget_and_total_with_reserve(future: u64, apply_reserve: bool)
     Ok((host_pool_budget_from(available, total, future, apply_reserve), total))
 }
 
+/// Fail-closed variant of [`host_pool_budget_and_total_with_reserve`] that enforces a strict
+/// Linux cgroup hierarchy check instead of best-effort fallback when membership, active limits,
+/// or usage counters cannot be verified.
+pub fn host_pool_budget_and_total_strict(future: u64, apply_reserve: bool) -> Result<(u64, u64)> {
+    let (available, total) = host_memory_bytes_strict()?;
+    Ok((host_pool_budget_from(available, total, future, apply_reserve), total))
+}
+
+/// Path-parameterized best-effort Linux cgroup host-pool sizing helper for deterministic tests.
+#[cfg(target_os = "linux")]
+pub fn host_pool_budget_and_total_with_reserve_at(
+    host_available: u64,
+    host_total: u64,
+    proc_self_cgroup_path: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    future: u64,
+    apply_reserve: bool,
+) -> (u64, u64) {
+    let (available, total) = flare_eos::clamp_linux_cgroup_memory_best_effort_at(
+        host_available,
+        host_total,
+        proc_self_cgroup_path,
+        cgroup_root,
+    );
+    (host_pool_budget_from(available, total, future, apply_reserve), total)
+}
+
+/// Path-parameterized strict Linux cgroup host-pool sizing helper for deterministic tests.
+#[cfg(target_os = "linux")]
+pub fn host_pool_budget_and_total_strict_at(
+    host_available: u64,
+    host_total: u64,
+    proc_self_cgroup_path: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    future: u64,
+    apply_reserve: bool,
+) -> Result<(u64, u64)> {
+    let (available, total) = flare_eos::clamp_linux_cgroup_memory_strict_at(
+        host_available,
+        host_total,
+        proc_self_cgroup_path,
+        cgroup_root,
+    )
+    .map_err(|e| crate::Error::new(e.to_string()))?;
+    Ok((host_pool_budget_from(available, total, future, apply_reserve), total))
+}
+
 /// Like [`host_pool_budget`], allowing callers with an explicit unified-memory limit
 /// to omit the implicit service and system reserves.
 pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result<u64> {
@@ -1081,7 +1128,7 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
     Ok(host_pool_budget_from(available, total, future, apply_reserve))
 }
 
-fn host_memory_bytes() -> Result<(u64, u64)> {
+fn host_memory_bytes_raw() -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
@@ -1097,7 +1144,7 @@ fn host_memory_bytes() -> Result<(u64, u64)> {
                 crate::Error::new("Linux MemTotal is required to budget local intake memory")
             })?;
         let available = available_memory(&info, usize::MAX)? as u64;
-        Ok(flare_eos::clamp_cgroup_memory(available, total))
+        Ok((available, total))
     }
     #[cfg(windows)]
     unsafe {
@@ -1109,6 +1156,18 @@ fn host_memory_bytes() -> Result<(u64, u64)> {
         }
         Ok((memory.ullAvailPhys, memory.ullTotalPhys))
     }
+}
+
+/// Best-effort host memory query clamped to readable cgroup limits (for non-critical callers).
+fn host_memory_bytes() -> Result<(u64, u64)> {
+    let (available, total) = host_memory_bytes_raw()?;
+    Ok(flare_eos::clamp_cgroup_memory(available, total))
+}
+
+/// Strict fail-closed host memory query clamped to active Linux cgroup v1/v2 hierarchies.
+fn host_memory_bytes_strict() -> Result<(u64, u64)> {
+    let (available, total) = host_memory_bytes_raw()?;
+    flare_eos::clamp_cgroup_memory_strict(available, total).map_err(|e| e.to_string().into())
 }
 
 /// Resources retained from pre-sizing registration through the worker's store attachment.
@@ -1171,5 +1230,84 @@ impl Startup {
     pub fn reset(&mut self) {
         self.shared.take();
         self.pool.take();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod b2_cgroup_policy_tests {
+    use super::*;
+
+    #[test]
+    fn b2_best_effort_retains_finite_cgroup_bound_while_strict_fails_closed() {
+        let base = std::env::temp_dir().join(format!("selene-b2-cgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("cgroup");
+        let leaf = root.join("app");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let gib = 1u64 << 30;
+
+        std::fs::write(root.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(leaf.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), format!("{}\n", 8 * gib)).unwrap();
+        std::fs::write(leaf.join("memory.current"), format!("{}\n", 7 * gib)).unwrap();
+        // Make memory.stat unreadable even with elevated caps (EISDIR is a non-NotFound I/O error).
+        std::fs::create_dir(leaf.join("memory.stat")).unwrap();
+
+        let proc_file = base.join("proc_cgroup");
+        std::fs::write(&proc_file, "0::/app\n").unwrap();
+
+        // Best-effort retains finite 1 GiB free of 8 GiB total (0 reclaimable).
+        assert_eq!(
+            host_pool_budget_and_total_with_reserve_at(
+                32 * gib,
+                64 * gib,
+                &proc_file,
+                &root,
+                0,
+                false,
+            ),
+            (gib, 8 * gib)
+        );
+        // Strict fails closed on unreadable memory.stat.
+        assert!(
+            host_pool_budget_and_total_strict_at(
+                32 * gib,
+                64 * gib,
+                &proc_file,
+                &root,
+                0,
+                false,
+            )
+            .is_err()
+        );
+
+        // Missing memory.current under a finite 8 GiB limit: best-effort clamps total to 8 GiB,
+        // while strict fails closed.
+        std::fs::remove_file(leaf.join("memory.current")).unwrap();
+        let _ = std::fs::remove_dir(leaf.join("memory.stat"));
+        assert_eq!(
+            host_pool_budget_and_total_with_reserve_at(
+                32 * gib,
+                64 * gib,
+                &proc_file,
+                &root,
+                0,
+                false,
+            ),
+            (8 * gib, 8 * gib)
+        );
+        assert!(
+            host_pool_budget_and_total_strict_at(
+                32 * gib,
+                64 * gib,
+                &proc_file,
+                &root,
+                0,
+                false,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

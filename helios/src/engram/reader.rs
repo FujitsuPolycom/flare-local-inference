@@ -40,6 +40,13 @@ const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
 /// Aggregate concurrency limiter shared across all Engram startup loader groups, tables, and
 /// planes so concurrent direct-I/O worker threads and multi-segment bounce buffers stay bounded
 /// at `<= max_active` (`MAX_LOAD_READERS`).
+/// Outcome of a resident-plane chunk worker distinguishing an originating substantive error
+/// from a sibling observing cancellation after another worker already failed.
+enum ChunkError {
+    Cancelled,
+    Cause(crate::Error),
+}
+
 pub(crate) struct LoaderBudget {
     state: std::sync::Mutex<usize>,
     ready: std::sync::Condvar,
@@ -177,9 +184,6 @@ impl Planes {
         std::iter::once(&self.weights).chain(self.scales.as_ref())
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Plane> {
-        std::iter::once(&mut self.weights).chain(self.scales.as_mut())
-    }
 }
 
 impl Plane {
@@ -244,12 +248,89 @@ impl Plane {
     }
 
     pub(crate) fn resident_bytes(&self) -> Result<usize> {
-        self.resident_skip()
-            .checked_add(self.nbytes)
-            .and_then(|n| n.checked_add(BLOCK - 1))
-            .map(|n| (n / BLOCK * BLOCK).max(BLOCK))
-            .ok_or_else(|| "resident embedding allocation exceeds host range".into())
+        let first_offset = self.segments.first().map_or(0, |s| s.offset);
+        let bytes = resident_plane_file_bytes(self.nbytes as u64, first_offset, self.segments.len())?;
+        usize::try_from(bytes)
+            .map_err(|_| "resident embedding allocation exceeds host range".into())
     }
+
+    /// Physical private-mapping extent for a host using `page_size`-byte base pages while keeping
+    /// `BLOCK` (4 KiB) alignment strictly for file I/O layout and local Hybrid promotion.
+    pub(crate) fn private_resident_bytes_for_page_size(&self, page_size: usize) -> Result<usize> {
+        let first_offset = self.segments.first().map_or(0, |s| s.offset);
+        let bytes = private_resident_plane_bytes_for_page_size(
+            self.nbytes as u64,
+            first_offset,
+            self.segments.len(),
+            page_size,
+        )?;
+        usize::try_from(bytes)
+            .map_err(|_| "map private embedding table: size overflows host range".into())
+    }
+
+    /// Physical private-mapping extent on the current host's base page size (`4 / 16 / 64 KiB`).
+    pub(crate) fn private_resident_bytes(&self) -> Result<usize> {
+        self.private_resident_bytes_for_page_size(crate::os::page_size())
+    }
+}
+
+/// Canonical 4 KiB (`BLOCK`) file-aligned resident extent for one Engram plane.
+/// Adds `first_offset % BLOCK` ONLY when `segment_count == 1`; multi-segment planes bounce-copy
+/// into an offset-zero buffer (`skip = 0`).
+pub(crate) fn resident_plane_file_bytes(
+    nbytes: u64,
+    first_offset: u64,
+    segment_count: usize,
+) -> Result<u64> {
+    if nbytes == 0 {
+        return Ok(0);
+    }
+    let skip = if segment_count == 1 {
+        first_offset % (BLOCK as u64)
+    } else {
+        0
+    };
+    skip.checked_add(nbytes)
+        .and_then(|n| n.checked_next_multiple_of(BLOCK as u64))
+        .map(|n| n.max(BLOCK as u64))
+        .ok_or_else(|| "resident embedding allocation exceeds host range".into())
+}
+
+/// Canonical physical private-mapping extent for one Engram plane on a host with `page_size`-byte
+/// base pages (`4 / 16 / 64 KiB`), sharing the exact single-segment skip rule with `Resident`.
+pub(crate) fn private_resident_plane_bytes_for_page_size(
+    nbytes: u64,
+    first_offset: u64,
+    segment_count: usize,
+    page_size: usize,
+) -> Result<u64> {
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err("map private embedding table: invalid host page size".into());
+    }
+    let file_extent = resident_plane_file_bytes(nbytes, first_offset, segment_count)?;
+    if file_extent == 0 {
+        return Ok(0);
+    }
+    file_extent
+        .checked_next_multiple_of(page_size as u64)
+        .ok_or_else(|| "map private embedding table: size overflows host range".into())
+}
+
+/// Checked physical extent for one process-private anonymous mapping rounded up to `page_size`.
+#[cfg(any(unix, test))]
+pub(crate) fn private_mapping_extent_for_page_size(
+    file_extent: usize,
+    page_size: usize,
+) -> Result<usize> {
+    if file_extent == 0 {
+        return Err("map private embedding table: mapping length must be non-zero".into());
+    }
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err("map private embedding table: invalid host page size".into());
+    }
+    file_extent
+        .checked_next_multiple_of(page_size)
+        .ok_or_else(|| "map private embedding table: size overflows host range".into())
 }
 
 #[derive(Clone, Copy)]
@@ -276,6 +357,29 @@ impl Aligned {
             nbytes,
         ))
     }
+    #[cfg(any(windows, test))]
+    fn zeroed(nbytes: usize, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Self> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("remote Engram load cancelled".into());
+        }
+        let aligned = Self::new(nbytes)?;
+        const ZERO_CHUNK: usize = 4 << 20;
+        let mut offset = 0usize;
+        while offset < nbytes {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("remote Engram load cancelled".into());
+            }
+            let count = (nbytes - offset).min(ZERO_CHUNK);
+            // SAFETY: `allocate_aligned(nbytes)` returned a valid, exclusively owned, aligned
+            // allocation of at least `nbytes` bytes; `offset + count <= nbytes`, so every byte is
+            // initialized before any `&mut [u8]` reference is formed.
+            unsafe {
+                std::ptr::write_bytes((aligned.0 + offset) as *mut u8, 0, count);
+            }
+            offset += count;
+        }
+        Ok(aligned)
+    }
     fn at(&self, slot: usize) -> *mut u8 {
         (self.0 + slot * CHUNK) as *mut u8
     }
@@ -296,6 +400,72 @@ pub(crate) struct Resident {
     file: Option<File>,
     skip: usize,
     nbytes: usize,
+}
+
+/// Writable private anonymous RAM buffer populated in a single verified pass before being
+/// sealed read-only into [`Resident`].
+pub(crate) struct UnsealedResident {
+    #[cfg(unix)]
+    storage: ResidentMapping,
+    #[cfg(windows)]
+    storage: Aligned,
+    skip: usize,
+    nbytes: usize,
+}
+
+impl UnsealedResident {
+    pub(crate) fn allocate_private(
+        plane: &Plane,
+        thp: ThpAdvice,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("remote Engram load cancelled".into());
+        }
+        #[cfg(windows)]
+        let _ = thp;
+        let skip = plane.resident_skip();
+        let extent = plane.private_resident_bytes()?;
+        #[cfg(unix)]
+        let storage = ResidentMapping::anonymous(extent, thp)?;
+        #[cfg(windows)]
+        let storage = Aligned::zeroed(extent, cancel)?;
+        Ok(Self {
+            storage,
+            skip,
+            nbytes: plane.nbytes,
+        })
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        #[cfg(unix)]
+        let address = self.storage.address;
+        #[cfg(windows)]
+        let address = self.storage.0;
+        // SAFETY: `self` exclusively owns the backing buffer (`MAP_PRIVATE | MAP_ANONYMOUS`
+        // zeroed by the kernel on Unix, or `Aligned::zeroed` on Windows), and `skip + nbytes`
+        // is guaranteed `<= extent` by `Plane::resident_bytes`.
+        unsafe { std::slice::from_raw_parts_mut((address + self.skip) as *mut u8, self.nbytes) }
+    }
+
+    pub(crate) fn seal(self) -> Result<Resident> {
+        #[cfg(unix)]
+        {
+            self.storage.make_read_only()?;
+            Ok(Resident {
+                storage: self.storage,
+                file: None,
+                skip: self.skip,
+                nbytes: self.nbytes,
+            })
+        }
+        #[cfg(windows)]
+        Ok(Resident {
+            storage: self.storage,
+            skip: self.skip,
+            nbytes: self.nbytes,
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -391,12 +561,7 @@ impl ResidentMapping {
     /// Avoids memfd shmem page-fault lock contention across parallel reader threads during
     /// single-process loading while preserving host-probed THP policy.
     fn anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
-        if nbytes == 0 {
-            return Err("map private embedding table: mapping length must be non-zero".into());
-        }
-        let nbytes = nbytes
-            .checked_next_multiple_of(crate::os::page_size())
-            .ok_or("map private embedding table: size overflows host range")?;
+        let nbytes = private_mapping_extent_for_page_size(nbytes, crate::os::page_size())?;
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -524,7 +689,7 @@ fn has_resident_seals(seals: i32) -> bool {
 
 impl Resident {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn load_plane_cancel(
+    pub(crate) fn load_plane_scoped(
         files: &[Arc<File>],
         plane: &Plane,
         thp: ThpAdvice,
@@ -532,7 +697,7 @@ impl Resident {
         budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&super::ScopedCancel<'_>>,
     ) -> Result<Self> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
@@ -565,6 +730,93 @@ impl Resident {
         Self::initialize_private(plane, thp, fill)
     }
 
+    /// Run resident-plane chunk workers and preserve the first substantive I/O or panic error
+    /// before exposing either the per-plane or shared cancellation flag. Workers that only
+    /// observed cancellation never claim the cause slot or overwrite a causal failure.
+    fn run_chunk_workers<F>(
+        worker_count: usize,
+        cancel: Option<&super::ScopedCancel<'_>>,
+        run_worker: F,
+    ) -> Result<()>
+    where
+        F: Fn(usize, &dyn Fn() -> bool) -> std::result::Result<(), ChunkError> + Sync,
+    {
+        let local_cancel = std::sync::atomic::AtomicBool::new(false);
+        let any_cancelled = std::sync::atomic::AtomicBool::new(false);
+        let first_cause: std::sync::Mutex<Option<crate::Error>> = std::sync::Mutex::new(None);
+
+        let is_cancelled = || -> bool {
+            local_cancel.load(Ordering::Acquire)
+                || cancel.is_some_and(|sc| sc.flag().load(Ordering::Acquire))
+        };
+        let record_cause = |err: crate::Error| {
+            let msg = err.to_string();
+            {
+                let mut slot = first_cause.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+            }
+            if let Some(sc) = cancel {
+                sc.record_failure(msg.into());
+            }
+            local_cancel.store(true, Ordering::Release);
+        };
+
+        let invoke = |reader: usize| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_worker(reader, &is_cancelled)
+            })) {
+                Ok(Ok(())) => {}
+                Ok(Err(ChunkError::Cancelled)) => {
+                    any_cancelled.store(true, Ordering::Release);
+                }
+                Ok(Err(ChunkError::Cause(err))) => {
+                    record_cause(err);
+                }
+                Err(_) => {
+                    record_cause("resident Engram loader panicked".into());
+                }
+            }
+        };
+
+        if worker_count == 1 {
+            invoke(0);
+        } else {
+            let invoke_ref = &invoke;
+            let record_ref = &record_cause;
+            std::thread::scope(|scope| -> Result<()> {
+                let mut workers = Vec::with_capacity(worker_count);
+                for reader in 0..worker_count {
+                    match std::thread::Builder::new()
+                        .name(format!("flare-table-loader-{reader}"))
+                        .spawn_scoped(scope, move || invoke_ref(reader))
+                    {
+                        Ok(handle) => workers.push(handle),
+                        Err(e) => {
+                            record_ref(format!("start resident Engram loader: {e}").into());
+                            break;
+                        }
+                    }
+                }
+                for worker in workers {
+                    if worker.join().is_err() {
+                        record_ref("resident Engram loader panicked".into());
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        if let Some(err) = first_cause.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        if any_cancelled.load(Ordering::Acquire) {
+            return Err("resident Engram load cancelled".into());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn read_multi_segment(
         files: &[Arc<File>],
@@ -574,58 +826,90 @@ impl Resident {
         budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&super::ScopedCancel<'_>>,
     ) -> Result<()> {
+        Self::read_multi_segment_with_io(
+            plane,
+            address,
+            readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            |file_idx, dst, nbytes, source| {
+                // SAFETY: Caller supplies a BLOCK-aligned bounce buffer of at least `nbytes`.
+                unsafe { crate::os::read_at_raw(&files[file_idx], dst, nbytes, source) }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_multi_segment_with_io<F>(
+        plane: &Plane,
+        address: usize,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&super::ScopedCancel<'_>>,
+        read_chunk: F,
+    ) -> Result<()>
+    where
+        F: Fn(usize, *mut u8, usize, u64) -> std::io::Result<usize> + Sync,
+    {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
+        let read_chunk_ref = &read_chunk;
         let mut destination = 0usize;
         for seg in &plane.segments {
             let end = destination
                 .checked_add(seg.nbytes)
                 .filter(|end| *end <= plane.nbytes)
                 .ok_or("embedding plane segments exceed plane length")?;
-            let file = &files[seg.file];
+            let seg_file = seg.file;
             let seg_offset = seg.offset;
             let seg_nbytes = seg.nbytes;
             let seg_dst = address + destination;
             let worker_count = readers.min(seg_nbytes.div_ceil(LOAD_CHUNK)).max(1);
-            let run_worker = |reader: usize| -> Result<()> {
+            Self::run_chunk_workers(worker_count, cancel, |reader, is_cancelled| {
                 let _permit = budget.map(LoaderBudget::acquire);
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("resident Engram load cancelled".into());
+                if is_cancelled() {
+                    return Err(ChunkError::Cancelled);
                 }
-                // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
-                let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
+                let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK).map_err(ChunkError::Cause)?;
                 for begin in
                     (reader * LOAD_CHUNK..seg_nbytes).step_by(worker_count * LOAD_CHUNK)
                 {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        return Err("resident Engram load cancelled".into());
+                    if is_cancelled() {
+                        return Err(ChunkError::Cancelled);
                     }
                     let needed = LOAD_CHUNK.min(seg_nbytes - begin);
                     let raw_start = seg_offset
                         .checked_add(begin as u64)
-                        .ok_or("resident Engram file offset exceeds range")?;
+                        .ok_or_else(|| {
+                            ChunkError::Cause("resident Engram file offset exceeds range".into())
+                        })?;
                     let lead = (raw_start % BLOCK as u64) as usize;
                     let aligned_start = raw_start - lead as u64;
                     let aligned_len = (lead + needed).div_ceil(BLOCK) * BLOCK;
-                    // SAFETY: `bounce` is BLOCK-aligned with length >= LOAD_CHUNK + 2 * BLOCK >= aligned_len.
-                    let count = unsafe {
-                        crate::os::read_at_raw(
-                            file,
-                            bounce.0 as *mut u8,
-                            aligned_len,
-                            aligned_start,
-                        )
-                    }
+                    let count = read_chunk_ref(
+                        seg_file,
+                        bounce.0 as *mut u8,
+                        aligned_len,
+                        aligned_start,
+                    )
                     .map_err(|e| {
-                        format!("resident Engram read at {aligned_start}: {e}")
+                        ChunkError::Cause(
+                            format!("resident Engram read at {aligned_start}: {e}").into(),
+                        )
                     })?;
                     let required_bytes = lead + needed;
                     if count < required_bytes {
-                        return Err(format!(
-                            "resident Engram read at {aligned_start} returned {count}, requires {required_bytes} bytes"
-                        )
-                        .into());
+                        return Err(ChunkError::Cause(
+                            format!(
+                                "resident Engram read at {aligned_start} returned {count}, requires {required_bytes} bytes"
+                            )
+                            .into(),
+                        ));
                     }
                     // SAFETY: Each worker writes a disjoint `[seg_dst + begin .. + needed]` range.
                     unsafe {
@@ -643,48 +927,7 @@ impl Resident {
                     }
                 }
                 Ok(())
-            };
-            if worker_count == 1 {
-                run_worker(0)?;
-            } else {
-                std::thread::scope(|scope| -> Result<()> {
-                    let mut workers = Vec::with_capacity(worker_count);
-                    for reader in 0..worker_count {
-                        workers.push(
-                            std::thread::Builder::new()
-                                .name(format!("flare-table-loader-{reader}"))
-                                .spawn_scoped(scope, move || run_worker(reader))
-                                .map_err(|e| format!("start resident Engram loader: {e}"))?,
-                        );
-                    }
-                    let mut first_err: Option<crate::Error> = None;
-                    for worker in workers {
-                        match worker.join() {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                if let Some(c) = cancel {
-                                    c.store(true, Ordering::Release);
-                                }
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
-                            }
-                            Err(_) => {
-                                if let Some(c) = cancel {
-                                    c.store(true, Ordering::Release);
-                                }
-                                if first_err.is_none() {
-                                    first_err = Some("resident Engram loader panicked".into());
-                                }
-                            }
-                        }
-                    }
-                    if let Some(err) = first_err {
-                        return Err(err);
-                    }
-                    Ok(())
-                })?;
-            }
+            })?;
             destination = end;
         }
         if destination != plane.nbytes {
@@ -725,35 +968,70 @@ impl Resident {
         budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&super::ScopedCancel<'_>>,
     ) -> Result<()> {
+        Self::read_single_segment_with_io(
+            seg_offset,
+            address,
+            extent,
+            required,
+            readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            |dst, nbytes, source| {
+                // SAFETY: Each reader initializes a disjoint aligned allocation range.
+                unsafe { crate::os::read_at_raw(file, dst, nbytes, source) }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_single_segment_with_io<F>(
+        seg_offset: u64,
+        address: usize,
+        extent: usize,
+        required: usize,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&super::ScopedCancel<'_>>,
+        read_chunk: F,
+    ) -> Result<()>
+    where
+        F: Fn(*mut u8, usize, u64) -> std::io::Result<usize> + Sync,
+    {
         let skip = (seg_offset % BLOCK as u64) as usize;
         let offset = seg_offset - skip as u64;
         let worker_count = readers
             .clamp(1, MAX_LOAD_READERS)
             .min(extent.div_ceil(LOAD_CHUNK))
             .max(1);
-        let run_worker = |reader: usize| -> Result<()> {
+        let read_chunk_ref = &read_chunk;
+        Self::run_chunk_workers(worker_count, cancel, |reader, is_cancelled| {
             let _permit = budget.map(LoaderBudget::acquire);
             for begin in (reader * LOAD_CHUNK..extent).step_by(worker_count * LOAD_CHUNK) {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("resident Engram load cancelled".into());
+                if is_cancelled() {
+                    return Err(ChunkError::Cancelled);
                 }
                 let nbytes = LOAD_CHUNK.min(extent - begin);
-                let source = offset
-                    .checked_add(begin as u64)
-                    .ok_or("resident Engram file offset exceeds range")?;
-                // SAFETY: Each reader initializes a disjoint aligned allocation range.
-                let count = unsafe {
-                    crate::os::read_at_raw(file, (address + begin) as *mut u8, nbytes, source)
-                }
-                .map_err(|e| format!("resident Engram read at {source}: {e}"))?;
+                let source = offset.checked_add(begin as u64).ok_or_else(|| {
+                    ChunkError::Cause("resident Engram file offset exceeds range".into())
+                })?;
+                let count = read_chunk_ref((address + begin) as *mut u8, nbytes, source)
+                    .map_err(|e| {
+                        ChunkError::Cause(format!("resident Engram read at {source}: {e}").into())
+                    })?;
                 let needed = nbytes.min(required - begin);
                 if count < needed {
-                    return Err(format!(
-                        "resident Engram read at {source} returned {count}, requires {needed} bytes"
-                    )
-                    .into());
+                    return Err(ChunkError::Cause(
+                        format!(
+                            "resident Engram read at {source} returned {count}, requires {needed} bytes"
+                        )
+                        .into(),
+                    ));
                 }
                 if let Some(phase) = progress_phase {
                     phase.advance_bytes(nbytes as u64);
@@ -763,49 +1041,8 @@ impl Resident {
                 }
             }
             Ok(())
-        };
-        if worker_count == 1 {
-            return run_worker(0);
-        }
-        std::thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::with_capacity(worker_count);
-            for reader in 0..worker_count {
-                workers.push(
-                    std::thread::Builder::new()
-                        .name(format!("flare-table-loader-{reader}"))
-                        .spawn_scoped(scope, move || run_worker(reader))
-                        .map_err(|e| format!("start resident Engram loader: {e}"))?,
-                );
-            }
-            let mut first_err: Option<crate::Error> = None;
-            for worker in workers {
-                match worker.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        if let Some(c) = cancel {
-                            c.store(true, Ordering::Release);
-                        }
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                    Err(_) => {
-                        if let Some(c) = cancel {
-                            c.store(true, Ordering::Release);
-                        }
-                        if first_err.is_none() {
-                            first_err = Some("resident Engram loader panicked".into());
-                        }
-                    }
-                }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-            Ok(())
         })
     }
-
     #[cfg(unix)]
     pub(super) fn load_segments(plane: &Plane, segments: &[(File, u64, usize)]) -> Result<Self> {
         if plane.resident_skip() != 0 {
@@ -984,7 +1221,7 @@ impl Resident {
         self.file.as_ref().map(AsRawFd::as_raw_fd)
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         #[cfg(unix)]
         let address = self.storage.address;
         #[cfg(windows)]
@@ -1565,16 +1802,16 @@ fn locate_lane_row(offsets: &[usize], flat_row: usize) -> (usize, usize) {
     unreachable!("flat_row out of lane offset bounds")
 }
 
-/// The first miss starts a serial disk phase after all cache hits are staged.
+/// The first miss starts a serial disk or remote fetch phase after all cache hits are staged.
 /// Keep one timestamp for the batch, not the sum of parallel reader durations.
 #[derive(Default)]
 struct CachedGatherTiming {
-    fetch: Option<(Instant, bool)>,
+    fetch: Option<(Instant, bool, bool)>,
 }
 
 impl CachedGatherTiming {
-    fn start_fetch(&mut self, mixed: bool) {
-        self.fetch = Some((Instant::now(), mixed));
+    fn start_fetch(&mut self, mixed: bool, remote: bool) {
+        self.fetch = Some((Instant::now(), mixed, remote));
     }
 
     fn record(self, stats: &Stats, count: u64, begin: Instant, succeeded: bool) {
@@ -1582,16 +1819,23 @@ impl CachedGatherTiming {
             return;
         }
         let elapsed = duration_ns_u64(begin.elapsed());
-        if let Some((start, mixed)) = self.fetch {
+        if let Some((start, mixed, remote)) = self.fetch {
             let outcome = if mixed {
                 GatherOutcome::Mixed
+            } else if remote {
+                GatherOutcome::Remote
             } else {
                 GatherOutcome::Disk
             };
             let cache = duration_ns_u64(start.saturating_duration_since(begin)).min(elapsed);
-            stats.record_gather(count, outcome, 0, cache, elapsed - cache);
+            let miss_ns = elapsed - cache;
+            if remote {
+                stats.record_gather(count, outcome, 0, cache, 0, miss_ns);
+            } else {
+                stats.record_gather(count, outcome, 0, cache, miss_ns, 0);
+            }
         } else {
-            stats.record_gather(count, GatherOutcome::Cache, 0, elapsed, 0);
+            stats.record_gather(count, GatherOutcome::Cache, 0, elapsed, 0, 0);
         }
     }
 }
@@ -1601,8 +1845,47 @@ fn duration_ns_u64(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
+enum MissReader {
+    Disk(DiskReader),
+    Remote(super::remote::RemoteTcpReader),
+}
+
+impl MissReader {
+    fn stats(&self) -> &Arc<Stats> {
+        match self {
+            Self::Disk(disk) => &disk.stats,
+            Self::Remote(remote) => remote.stats(),
+        }
+    }
+
+    fn gather(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        priority: GatherPriority,
+        preemptible: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Disk(disk) => disk.gather(planes, ids, output, priority, preemptible),
+            Self::Remote(remote) => remote.gather(planes, ids, output),
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Disk(disk) => disk.is_poisoned(),
+            Self::Remote(remote) => remote.is_poisoned(),
+        }
+    }
+}
+
 pub(super) struct CachedReader {
-    disk: DiskReader,
+    source: MissReader,
     cache: RowCache,
     requests: Vec<(i64, usize)>,
     miss_ids: Vec<i64>,
@@ -1709,7 +1992,7 @@ impl CachedReader {
         RowCache::check_budget(payload_budget, rows, planes.row_bytes()).is_ok()
     }
 
-    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
+    fn new(source: MissReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
         let row_bytes = planes.row_bytes();
         let workspace = Self::workspace_bytes(planes, max_rows)?;
         let payload_budget = budget
@@ -1742,14 +2025,16 @@ impl CachedReader {
             row_bytes,
         )?;
         let bytes = cache.bytes() + workspace;
-        disk.stats
+        source
+            .stats()
             .capacity_rows
             .fetch_add(cache.capacity() as u64, Ordering::Relaxed);
-        disk.stats
+        source
+            .stats()
             .cache_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
         Ok(Self {
-            disk,
+            source,
             cache,
             requests,
             miss_ids,
@@ -1822,17 +2107,17 @@ impl CachedReader {
             scales,
             ids.len(),
         );
-        self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
-        self.disk
-            .stats
+        self.source.stats().hits.fetch_add(hits, Ordering::Relaxed);
+        self.source
+            .stats()
             .misses
             .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
         if self.miss_ids.is_empty() {
             return Ok(false);
         }
-        timing.start_fetch(hits > 0);
+        timing.start_fetch(hits > 0, self.source.is_remote());
         let count = self.miss_ids.len();
-        if let Err(error) = self.disk.gather(
+        if let Err(error) = self.source.gather(
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
@@ -1965,17 +2250,17 @@ impl CachedReader {
                 }
             }
         }
-        self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
-        self.disk
-            .stats
+        self.source.stats().hits.fetch_add(hits, Ordering::Relaxed);
+        self.source
+            .stats()
             .misses
             .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
         if self.miss_ids.is_empty() {
             return Ok(false);
         }
-        timing.start_fetch(hits > 0);
+        timing.start_fetch(hits > 0, self.source.is_remote());
         let count = self.miss_ids.len();
-        if let Err(error) = self.disk.gather(
+        if let Err(error) = self.source.gather(
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
@@ -2026,12 +2311,12 @@ impl CachedReader {
             evicted += u64::from(inserted.evicted);
         }
         self.miss_ids.clear();
-        self.disk
-            .stats
+        self.source
+            .stats()
             .resident_rows
             .fetch_add(added, Ordering::Relaxed);
-        self.disk
-            .stats
+        self.source
+            .stats()
             .evictions
             .fetch_add(evicted, Ordering::Relaxed);
     }
@@ -2067,7 +2352,7 @@ impl CachedReader {
                 continue;
             }
             let count = self.miss_ids.len();
-            if let Err(error) = self.disk.gather(
+            if let Err(error) = self.source.gather(
                 planes,
                 &self.miss_ids,
                 &mut self.miss_output[..count * (weights + scales)],
@@ -2091,16 +2376,16 @@ impl CachedReader {
                 evicted += u64::from(inserted.evicted);
             }
             self.miss_ids.clear();
-            self.disk
-                .stats
+            self.source
+                .stats()
                 .resident_rows
                 .fetch_add(added, Ordering::Relaxed);
-            self.disk
-                .stats
+            self.source
+                .stats()
                 .evictions
                 .fetch_add(evicted, Ordering::Relaxed);
-            self.disk
-                .stats
+            self.source
+                .stats()
                 .prefetch_rows_loaded
                 .fetch_add(count as u64, Ordering::Relaxed);
             total_loaded += count;
@@ -2109,12 +2394,13 @@ impl CachedReader {
     }
 
     fn is_poisoned(&self) -> bool {
-        self.disk.is_poisoned()
+        self.source.is_poisoned()
     }
 }
 
 enum Data {
     Disk(DiskReader),
+    Remote(super::remote::RemoteTcpReader),
     Ram(Arc<Resident>, Option<Arc<Resident>>),
     Cached(Box<CachedReader>),
 }
@@ -2801,6 +3087,39 @@ fn gather_resident_pair(
     );
 }
 
+pub(super) fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    gather_resident_with_priority(
+        data,
+        row_bytes,
+        ids,
+        output,
+        default_gather_threads(),
+        GatherPriority::default(),
+        false,
+    );
+}
+
+pub(super) fn gather_resident_pair_default(
+    weights: &Resident,
+    weight_row_bytes: usize,
+    scales: &Resident,
+    scale_row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    gather_resident_pair(
+        weights,
+        weight_row_bytes,
+        scales,
+        scale_row_bytes,
+        ids,
+        output,
+        default_gather_threads(),
+        GatherPriority::default(),
+        false,
+    );
+}
+
 pub(super) fn validate_row_ids(planes: &Planes, ids: &[i64]) -> Result<()> {
     for plane in planes.iter() {
         if ids
@@ -2814,7 +3133,7 @@ pub(super) fn validate_row_ids(planes: &Planes, ids: &[i64]) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RowCacheInit {
+pub(crate) enum RowCacheInit {
     Disabled,
     Immediate(usize),
     Deferred,
@@ -2938,7 +3257,7 @@ impl Reader {
         budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&super::ScopedCancel<'_>>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -2975,7 +3294,7 @@ impl Reader {
         budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&super::ScopedCancel<'_>>,
     ) -> Result<Self> {
         if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
@@ -2998,7 +3317,7 @@ impl Reader {
                         let scale_handle = std::thread::Builder::new()
                             .name("flare-table-scales".into())
                             .spawn_scoped(scope, move || {
-                                Resident::load_plane_cancel(
+                                Resident::load_plane_scoped(
                                     files,
                                     scale_plane,
                                     thp,
@@ -3010,7 +3329,7 @@ impl Reader {
                                 )
                             })
                             .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
-                        let weights = Resident::load_plane_cancel(
+                        let weights = Resident::load_plane_scoped(
                             files,
                             &planes.weights,
                             thp,
@@ -3023,11 +3342,21 @@ impl Reader {
                         let scales = scale_handle
                             .join()
                             .map_err(|_| "resident Engram scales loader panicked")?;
-                        Ok((weights?, scales?))
+                        match (weights, scales) {
+                            (Ok(w), Ok(s)) => Ok((w, s)),
+                            (Err(w_err), Err(_)) => {
+                                if let Some(msg) = cancel.and_then(|sc| sc.error_message()) {
+                                    Err(msg.into())
+                                } else {
+                                    Err(w_err)
+                                }
+                            }
+                            (Err(err), _) | (_, Err(err)) => Err(err),
+                        }
                     })?;
                 Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
             } else {
-                let weights = Resident::load_plane_cancel(
+                let weights = Resident::load_plane_scoped(
                     files,
                     &planes.weights,
                     thp,
@@ -3042,45 +3371,138 @@ impl Reader {
         } else {
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
-            if resident_scales {
-                if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales = Some(Resident::load_plane_cancel(
-                        files,
-                        scale_plane,
-                        thp,
-                        load_readers,
-                        budget,
-                        progress_phase,
-                        progress_bytes,
-                        cancel,
-                    )?);
-                    stats.resident_scale_bytes.fetch_add(
-                        scale_plane.resident_bytes()? as u64,
-                        Ordering::Relaxed,
-                    );
-                }
-            }
-            match row_cache {
-                RowCacheInit::Immediate(cache_bytes) => Data::Cached(Box::new(CachedReader::new(
-                    disk,
-                    planes,
-                    cache_bytes,
-                    max_rows,
-                )?)),
-                RowCacheInit::Deferred => Data::Disk(disk),
-                RowCacheInit::Disabled => {
-                    disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
-                    Data::Disk(disk)
-                }
-            }
+            disk.resident_scales = Self::load_resident_scales(
+                files,
+                planes,
+                resident_scales,
+                &stats,
+                thp,
+                load_readers,
+                budget,
+                progress_phase,
+                progress_bytes,
+                cancel,
+            )?;
+            Self::wrap_miss_reader(MissReader::Disk(disk), planes, row_cache, max_rows)?
         };
-        Ok(Self {
+        Ok(Self::finish(data, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_resident_scales(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident_scales: bool,
+        stats: &Stats,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&super::ScopedCancel<'_>>,
+    ) -> Result<Option<Resident>> {
+        let Some(scale_plane) = resident_scales.then_some(planes.scales.as_ref()).flatten() else {
+            return Ok(None);
+        };
+        if scale_plane.segments.iter().any(|seg| seg.file >= files.len()) {
+            return Err("embedding scale plane references an unknown file".into());
+        }
+        let loaded = Resident::load_plane_scoped(
+            files,
+            scale_plane,
+            thp,
+            load_readers.clamp(1, MAX_LOAD_READERS),
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+        )?;
+        stats
+            .resident_scale_bytes
+            .fetch_add(scale_plane.private_resident_bytes()? as u64, Ordering::Relaxed);
+        Ok(Some(loaded))
+    }
+
+    fn wrap_miss_reader(
+        source: MissReader,
+        planes: &Planes,
+        row_cache: RowCacheInit,
+        max_rows: usize,
+    ) -> Result<Data> {
+        match row_cache {
+            RowCacheInit::Immediate(cache_bytes) => Ok(Data::Cached(Box::new(CachedReader::new(
+                source,
+                planes,
+                cache_bytes,
+                max_rows,
+            )?))),
+            RowCacheInit::Deferred => match source {
+                MissReader::Disk(disk) => Ok(Data::Disk(disk)),
+                MissReader::Remote(client) => Ok(Data::Remote(client)),
+            },
+            RowCacheInit::Disabled => match source {
+                MissReader::Disk(mut disk) => {
+                    disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
+                    Ok(Data::Disk(disk))
+                }
+                MissReader::Remote(client) => Ok(Data::Remote(client)),
+            },
+        }
+    }
+
+    fn finish(data: Data, stats: Arc<Stats>) -> Self {
+        Self {
             data,
             stats,
             gather_threads: default_gather_threads(),
             priority_layer: 0,
             preemptible: false,
-        })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_remote_scoped(
+        discovered: &[super::remote::DiscoveredServer],
+        identity: super::remote::RemoteTableIdentity,
+        files: &[Arc<File>],
+        planes: &Planes,
+        row_cache: RowCacheInit,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&super::ScopedCancel<'_>>,
+    ) -> Result<Self> {
+        let local_scales = Self::load_resident_scales(
+            files,
+            planes,
+            resident_scales,
+            &stats,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+        )?;
+        let client = super::remote::RemoteTcpReader::connect_discovered(
+            discovered,
+            identity,
+            planes,
+            workers,
+            max_rows,
+            local_scales,
+            stats.clone(),
+            std::time::Duration::from_secs(30),
+            cancel.map(super::ScopedCancel::flag),
+        )?;
+        let data = Self::wrap_miss_reader(MissReader::Remote(client), planes, row_cache, max_rows)?;
+        Ok(Self::finish(data, stats))
     }
 
     pub(super) fn into_cached(
@@ -3096,17 +3518,16 @@ impl Reader {
             priority_layer,
             preemptible,
         } = self;
-        let Data::Disk(disk) = data else {
-            return Err(match data {
-                Data::Ram(_, _) => "embedding row cache requires disk table storage".into(),
-                Data::Cached(_) => "embedding row cache is already installed".into(),
-                Data::Disk(_) => unreachable!(),
-            });
+        let source = match data {
+            Data::Disk(disk) => MissReader::Disk(disk),
+            Data::Remote(client) => MissReader::Remote(client),
+            Data::Ram(_, _) => return Err("embedding row cache requires disk or remote table storage".into()),
+            Data::Cached(_) => return Err("embedding row cache is already installed".into()),
         };
         if budget == 0 {
             return Err("embedding row cache requires a nonzero budget".into());
         }
-        let cached = CachedReader::new(disk, planes, budget, max_rows)?;
+        let cached = CachedReader::new(source, planes, budget, max_rows)?;
         Ok(Self {
             data: Data::Cached(Box::new(cached)),
             stats,
@@ -3134,7 +3555,7 @@ impl Reader {
     pub(super) fn ram_planes(&self) -> Option<(&Arc<Resident>, Option<&Arc<Resident>>)> {
         match &self.data {
             Data::Ram(weights, scales) => Some((weights, scales.as_ref())),
-            Data::Disk(_) | Data::Cached(_) => None,
+            Data::Disk(_) | Data::Remote(_) | Data::Cached(_) => None,
         }
     }
 
@@ -3156,9 +3577,22 @@ impl Reader {
         }
     }
 
+    pub(super) fn set_stop(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) {
+        match &mut self.data {
+            Data::Remote(reader) => reader.set_stop(stop),
+            Data::Cached(cached) => {
+                if let MissReader::Remote(reader) = &mut cached.source {
+                    reader.set_stop(stop);
+                }
+            }
+            Data::Disk(_) | Data::Ram(_, _) => {}
+        }
+    }
+
     pub(super) fn is_poisoned(&self) -> bool {
         match &self.data {
             Data::Disk(reader) => reader.is_poisoned(),
+            Data::Remote(reader) => reader.is_poisoned(),
             Data::Cached(reader) => reader.is_poisoned(),
             Data::Ram(_, _) => false,
         }
@@ -3167,7 +3601,7 @@ impl Reader {
     pub(super) fn max_warm_rows(&self) -> usize {
         match &self.data {
             Data::Cached(reader) => reader.max_rows,
-            Data::Disk(_) | Data::Ram(_, _) => usize::MAX,
+            Data::Disk(_) | Data::Remote(_) | Data::Ram(_, _) => usize::MAX,
         }
     }
 
@@ -3176,6 +3610,7 @@ impl Reader {
         match &self.data {
             Data::Cached(reader) => reader.max_rows,
             Data::Disk(reader) => reader.max_batch_rows,
+            Data::Remote(_) => 0,
             Data::Ram(_, _) => usize::MAX,
         }
     }
@@ -3229,10 +3664,23 @@ impl Reader {
                 let elapsed = duration_ns_u64(begin.elapsed());
                 if has_disk_rows {
                     self.stats
-                        .record_gather(1, GatherOutcome::Disk, 0, 0, elapsed);
+                        .record_gather(1, GatherOutcome::Disk, 0, 0, elapsed, 0);
                 } else {
                     self.stats
-                        .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
+                        .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0, 0);
+                }
+                result
+            }
+            Data::Remote(reader) => {
+                let result = reader.gather(planes, ids, output).map(|()| false);
+                let has_rows = ids.iter().any(|&id| id >= 0);
+                let elapsed = duration_ns_u64(begin.elapsed());
+                if has_rows {
+                    self.stats
+                        .record_gather(1, GatherOutcome::Remote, 0, 0, 0, elapsed);
+                } else {
+                    self.stats
+                        .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0, 0);
                 }
                 result
             }
@@ -3273,7 +3721,7 @@ impl Reader {
                 }
                 let elapsed = duration_ns_u64(begin.elapsed());
                 self.stats
-                    .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
+                    .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0, 0);
                 Ok(false)
             }
         }
@@ -3345,7 +3793,7 @@ impl Reader {
         }
         let elapsed = duration_ns_u64(begin.elapsed());
         self.stats
-            .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
+            .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0, 0);
         Ok(false)
     }
 
@@ -3491,13 +3939,16 @@ impl Reader {
                 let elapsed = duration_ns_u64(begin.elapsed());
                 if has_disk_rows {
                     self.stats
-                        .record_gather(lanes, GatherOutcome::Disk, 0, 0, elapsed);
+                        .record_gather(lanes, GatherOutcome::Disk, 0, 0, elapsed, 0);
                 } else {
                     self.stats
-                        .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0);
+                        .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0, 0);
                 }
                 result
             }
+            Data::Remote(_) => Err(
+                "uncached remote Engram reader does not admit coalesced multi-lane batches".into(),
+            ),
             Data::Ram(weights_data, scales_data) => {
                 if planes.scales.is_some() != scales_data.is_some() {
                     return Err("Engram scale plane differs from resident storage".into());
@@ -3551,7 +4002,7 @@ impl Reader {
                 }
                 let elapsed = duration_ns_u64(begin.elapsed());
                 self.stats
-                    .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0);
+                    .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0, 0);
                 Ok(false)
             }
         }
@@ -3626,7 +4077,7 @@ mod tests {
             }
             let stats = Arc::new(Stats::default());
             let mut reader = Reader::from_files(&files, &planes, false, cache, 8, stats.clone(), 1, true).unwrap();
-            assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), planes.scales.as_ref().unwrap().resident_bytes().unwrap() as u64);
+            assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), planes.scales.as_ref().unwrap().private_resident_bytes().unwrap() as u64);
             OpenOptions::new().write(true).open(root.join("1")).unwrap().set_len(0).unwrap();
             for ids in [vec![0, 4096, -1, 0], vec![4096, 0, -1, 0], vec![17, -1, 19]] {
                 let mut expected = Vec::new();
@@ -4863,7 +5314,7 @@ mod tests {
         let plane = Plane::single(0, 113, 8192, 128);
         let shared = Resident::load(&file, &plane).unwrap();
         assert!(shared.descriptor().is_some());
-        let private = Resident::load_plane_cancel(
+        let private = Resident::load_plane_scoped(
             std::slice::from_ref(&file),
             &plane,
             ThpAdvice::Default,
@@ -4926,7 +5377,7 @@ mod tests {
         expected.extend_from_slice(&bytes_b[128..128 + 4096]);
 
         for advice in [ThpAdvice::Default, ThpAdvice::Huge, ThpAdvice::NoHuge] {
-            let private = Resident::load_plane_cancel(
+            let private = Resident::load_plane_scoped(
                 &files,
                 &plane,
                 advice,
@@ -4994,4 +5445,239 @@ mod tests {
         assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
         assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
     }
+
+    #[test]
+    fn r3_aligned_zeroed_initializes_all_bytes() {
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(Aligned::zeroed(4096, Some(&cancelled)).is_err());
+        let buf = Aligned::zeroed(4096, None).unwrap();
+        // SAFETY: `Aligned::zeroed(4096)` initialized all 4096 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.0 as *const u8, buf.1) };
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn r6_s1_resident_scale_read_failure_recorded_before_sibling_cancellation() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+        let shared = super::super::ScopedCancel::new(&cancel_flag);
+        let barrier = Arc::new(Barrier::new(2));
+        let extent = LOAD_CHUNK * 2;
+        let mut backing = vec![0u8; extent];
+        let backing_addr = backing.as_mut_ptr() as usize;
+
+        let shared_ref = &shared;
+        let barrier_t0 = Arc::clone(&barrier);
+        let tasks: Vec<(usize, Box<dyn FnOnce() -> Result<()> + Send + '_>)> = vec![
+            (
+                0,
+                Box::new(move || {
+                    Resident::read_single_segment_with_io(
+                        0,
+                        backing_addr,
+                        extent,
+                        extent,
+                        2,
+                        None,
+                        None,
+                        None,
+                        Some(shared_ref),
+                        move |_dst, nbytes, source| {
+                            barrier_t0.wait();
+                            if source == 0 {
+                                Err(std::io::Error::other("injected read failure"))
+                            } else {
+                                std::thread::sleep(Duration::from_millis(80));
+                                Ok(nbytes)
+                            }
+                        },
+                    )
+                }),
+            ),
+            (
+                1,
+                Box::new(move || {
+                    while !shared_ref.flag().load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    Err("sibling cancellation".into())
+                }),
+            ),
+        ];
+
+        let err = super::super::run_scoped_indexed_shared("r6-s1-test", "table loader", &shared, tasks)
+            .err()
+            .expect("injected I/O read failure must fail coordinator")
+            .to_string();
+        let recorded = shared
+            .error_message()
+            .expect("shared ScopedCancel must retain causal error");
+        assert!(
+            err.contains("resident Engram read at 0: injected read failure"),
+            "coordinator result must retain original I/O error instead of sibling cancellation, got: {err}"
+        );
+        assert!(
+            recorded.contains("resident Engram read at 0: injected read failure"),
+            "retained ScopedCancel slot must hold original I/O error, got: {recorded}"
+        );
+    }
+
+    #[test]
+    fn b1_waiting_worker_and_subsequent_chunk_preserve_causal_error_single_and_multi_segment() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        for use_shared in [false, true] {
+            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+            let shared = super::super::ScopedCancel::new(&cancel_flag);
+            let cancel_opt = use_shared.then_some(&shared);
+            let extent = LOAD_CHUNK * 3;
+            let mut backing = vec![0u8; extent];
+            let backing_addr = backing.as_mut_ptr() as usize;
+            let barrier = Arc::new(Barrier::new(2));
+            let b_io = Arc::clone(&barrier);
+
+            let err = Resident::read_single_segment_with_io(
+                0,
+                backing_addr,
+                extent,
+                extent,
+                2,
+                None,
+                None,
+                None,
+                cancel_opt,
+                move |_dst, nbytes, source| {
+                    if source == 0 {
+                        b_io.wait();
+                        std::thread::sleep(Duration::from_millis(25));
+                        Ok(nbytes)
+                    } else if source == LOAD_CHUNK as u64 {
+                        b_io.wait();
+                        Ok(140)
+                    } else {
+                        Ok(nbytes)
+                    }
+                },
+            )
+            .err()
+            .expect("short read must fail")
+            .to_string();
+
+            assert!(
+                err.contains("returned 140, requires"),
+                "use_shared={use_shared}: must return short-read cause instead of cancel, got: {err}"
+            );
+            if use_shared {
+                let recorded = shared.error_message().expect("ScopedCancel must hold cause");
+                assert!(
+                    recorded.contains("returned 140, requires"),
+                    "ScopedCancel must hold short-read cause, got: {recorded}"
+                );
+            }
+        }
+
+        for use_shared in [false, true] {
+            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+            let shared = super::super::ScopedCancel::new(&cancel_flag);
+            let cancel_opt = use_shared.then_some(&shared);
+            let seg_len = LOAD_CHUNK * 3;
+            let plane = Plane::from_segments(
+                vec![
+                    PlaneSegment { file: 0, offset: 0, nbytes: seg_len },
+                    PlaneSegment { file: 1, offset: 0, nbytes: 4096 },
+                ],
+                64,
+            )
+            .unwrap();
+            let mut backing = vec![0u8; plane.nbytes];
+            let backing_addr = backing.as_mut_ptr() as usize;
+            let barrier = Arc::new(Barrier::new(2));
+            let b_io = Arc::clone(&barrier);
+
+            let err = Resident::read_multi_segment_with_io(
+                &plane,
+                backing_addr,
+                2,
+                None,
+                None,
+                None,
+                cancel_opt,
+                move |_file_idx, _dst, nbytes, source| {
+                    if source == 0 {
+                        b_io.wait();
+                        std::thread::sleep(Duration::from_millis(25));
+                        Ok(nbytes)
+                    } else if source == LOAD_CHUNK as u64 {
+                        b_io.wait();
+                        Err(std::io::Error::other("multi-seg disk failure"))
+                    } else {
+                        Ok(nbytes)
+                    }
+                },
+            )
+            .err()
+            .expect("multi-segment I/O failure must fail")
+            .to_string();
+
+            assert!(
+                err.contains("multi-seg disk failure"),
+                "multi-segment use_shared={use_shared}: got {err}"
+            );
+            if use_shared {
+                let recorded = shared.error_message().expect("ScopedCancel must hold cause");
+                assert!(recorded.contains("multi-seg disk failure"), "{recorded}");
+            }
+        }
+
+        for use_shared in [false, true] {
+            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+            let shared = super::super::ScopedCancel::new(&cancel_flag);
+            let cancel_opt = use_shared.then_some(&shared);
+            let extent = LOAD_CHUNK * 3;
+            let mut backing = vec![0u8; extent];
+            let backing_addr = backing.as_mut_ptr() as usize;
+            let barrier = Arc::new(Barrier::new(2));
+            let b_io = Arc::clone(&barrier);
+
+            let err = Resident::read_single_segment_with_io(
+                0,
+                backing_addr,
+                extent,
+                extent,
+                2,
+                None,
+                None,
+                None,
+                cancel_opt,
+                move |_dst, nbytes, source| {
+                    if source == 0 {
+                        b_io.wait();
+                        std::thread::sleep(Duration::from_millis(25));
+                        Ok(nbytes)
+                    } else if source == LOAD_CHUNK as u64 {
+                        b_io.wait();
+                        panic!("simulated chunk panic");
+                    } else {
+                        Ok(nbytes)
+                    }
+                },
+            )
+            .err()
+            .expect("worker panic must fail")
+            .to_string();
+
+            assert!(
+                err.contains("resident Engram loader panicked"),
+                "panic use_shared={use_shared}: must report panic instead of cancel, got: {err}"
+            );
+            if use_shared {
+                let recorded = shared.error_message().expect("ScopedCancel must hold panic");
+                assert!(recorded.contains("resident Engram loader panicked"), "{recorded}");
+            }
+        }
+    }
+
 }

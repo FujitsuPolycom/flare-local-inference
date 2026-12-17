@@ -862,9 +862,10 @@ impl Controller {
         // selection and placement planning while keeping `serving` free of config-derived limits
         // so `--persistent` never persists them into `GroupSpec.serving`.
         let launch_serving = apply_config_memory_limit(serving.clone(), options.config_memory_limit);
-        merge_launch_serving_into_run_args(&mut options.run_args, &launch_serving)?;
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
+        merge_launch_serving_into_run_args(&mut options.run_args, &launch_serving)?;
+        validate_orbit_launch_arguments(&launch_serving, &rank_zero, &options.run_args)?;
         let (roce_ring, roce_chain, roce_proxy) = group_shape(
             spec.as_ref(), options.roce_ring, options.roce_chain, options.roce_proxy,
             options.run_args.roce_hairpin,
@@ -1153,6 +1154,12 @@ impl Controller {
         run_args: &mut crate::cli::Run,
         transfer_streams: Option<u8>,
     ) -> Result<(), Failure> {
+        if run_args.serving.embedding_table_remote.is_some() {
+            return Err(
+                "--embedding-table-remote is not supported with `flare orbit push` yet; push the complete core without --embedding-table-remote or use `flare run --hosts`"
+                    .into(),
+            );
+        }
         core_streams(transfer_streams)?;
         let preferred_multi_host_tp = (run_args.deployment.is_none()
             && run_args.hub.tensor_parallel.is_empty()
@@ -3210,7 +3217,7 @@ impl Controller {
     ) -> Result<
         (
             super::phase2::ReconcilePlan,
-            Vec<(String, super::phase2::PlacementPreview)>,
+            Vec<(String, crate::orbit::phase2::PlacementPreview)>,
         ),
         Failure,
     > {
@@ -3275,16 +3282,47 @@ impl Controller {
 
         let mut simulated = post_stop_display.clone();
 
+        // Pre-validate launch arguments and executable settings across ALL planned starts BEFORE
+        // live `resolve_repository` / `frame::DOWNLOAD` or `resolve_core_with` runs on any group,
+        // so an invalid second group cannot trigger downloads for an earlier valid group.
+        if !dry_run {
+            let mut prevalidation_errors: Vec<String> = Vec::new();
+            for spec in &plan.start {
+                if let Err(error) = read_executable(spec.executable.as_deref()) {
+                    prevalidation_errors.push(format!("{}: {error}", spec.name));
+                    continue;
+                }
+                let mut preview_args = run_args.clone();
+                apply_spec_trust_options(&mut preview_args, spec);
+                let overrides = preview_args.serving.rank_options(crate::cluster::Shape::Mesh);
+                let serving = group_serving(Some(spec), &overrides);
+                if let Err(error) = merge_launch_serving_into_run_args(&mut preview_args, &serving)
+                    .and_then(|()| {
+                        validate_orbit_launch_arguments(&serving, &spec.rank_zero, &preview_args)
+                    })
+                {
+                    prevalidation_errors.push(format!("{}: {error}", spec.name));
+                }
+            }
+            if !prevalidation_errors.is_empty() {
+                return Err(format!(
+                    "reconciliation aborted before stopping running groups: {}",
+                    prevalidation_errors.join("; ")
+                )
+                .into());
+            }
+        }
+
         // Compute placement preview on post-stop simulated statuses for every planned start.
         // During `--dry-run`, repository-backed specs validate candidate nodes and revision
         // inference from status alone without dispatching `frame::DOWNLOAD` RPCs, and local/node
         // cores verify without persisting publisher trust or pushing `CONTROLLERS` updates.
-        let mut placements_preview: Vec<(String, super::phase2::PlacementPreview)> = Vec::new();
+        let mut placements_preview: Vec<(String, crate::orbit::phase2::PlacementPreview)> = Vec::new();
         for spec in &plan.start {
             if let Err(error) = read_executable(spec.executable.as_deref()) {
                 placements_preview.push((
                     spec.name.clone(),
-                    super::phase2::PlacementPreview::Failed(error.to_string()),
+                    crate::orbit::phase2::PlacementPreview::Failed(error.to_string()),
                 ));
                 continue;
             }
@@ -3292,10 +3330,12 @@ impl Controller {
             apply_spec_trust_options(&mut preview_args, spec);
             let overrides = preview_args.serving.rank_options(crate::cluster::Shape::Mesh);
             let serving = group_serving(Some(spec), &overrides);
-            if let Err(error) = merge_launch_serving_into_run_args(&mut preview_args, &serving) {
+            if let Err(error) = merge_launch_serving_into_run_args(&mut preview_args, &serving)
+                .and_then(|()| validate_orbit_launch_arguments(&serving, &spec.rank_zero, &preview_args))
+            {
                 placements_preview.push((
                     spec.name.clone(),
-                    super::phase2::PlacementPreview::Failed(error.to_string()),
+                    crate::orbit::phase2::PlacementPreview::Failed(error.to_string()),
                 ));
                 continue;
             }
@@ -3305,7 +3345,7 @@ impl Controller {
                     Err(error) => {
                         placements_preview.push((
                             spec.name.clone(),
-                            super::phase2::PlacementPreview::Failed(error.to_string()),
+                            crate::orbit::phase2::PlacementPreview::Failed(error.to_string()),
                         ));
                         continue;
                     }
@@ -3324,13 +3364,13 @@ impl Controller {
                         select_repository_node(&cand_nodes, &cand_statuses, &spec.gpus)?;
                     Ok((revision, target.name.clone()))
                 }) {
-                    Ok((revision, target_name)) => super::phase2::PlacementPreview::Deferred(
+                    Ok((revision, target_name)) => crate::orbit::phase2::PlacementPreview::Deferred(
                         format!(
                             "deferred during --dry-run (would resolve {} at revision {} via {}; no download performed)",
                             spec.core, revision, target_name
                         ),
                     ),
-                    Err(error) => super::phase2::PlacementPreview::Failed(error.to_string()),
+                    Err(error) => crate::orbit::phase2::PlacementPreview::Failed(error.to_string()),
                 };
                 placements_preview.push((spec.name.clone(), preview));
                 continue;
@@ -3371,7 +3411,7 @@ impl Controller {
                             false, core.needs.requires_closed_ring_proxy,
                         ))
                     {
-                        placements_preview.push((spec.name.clone(), super::phase2::PlacementPreview::Failed(error.to_string())));
+                        placements_preview.push((spec.name.clone(), crate::orbit::phase2::PlacementPreview::Failed(error.to_string())));
                         continue;
                     }
                     let length = core.files[0].size;
@@ -3415,13 +3455,13 @@ impl Controller {
                             );
                             placements_preview.push((
                                 spec.name.clone(),
-                                super::phase2::PlacementPreview::Planned(placed),
+                                crate::orbit::phase2::PlacementPreview::Planned(placed),
                             ));
                         }
                         Err(error) => {
                             placements_preview.push((
                                 spec.name.clone(),
-                                super::phase2::PlacementPreview::Failed(error.to_string()),
+                                crate::orbit::phase2::PlacementPreview::Failed(error.to_string()),
                             ));
                         }
                     }
@@ -3429,7 +3469,7 @@ impl Controller {
                 Err(error) => {
                     placements_preview.push((
                         spec.name.clone(),
-                        super::phase2::PlacementPreview::Failed(error.to_string()),
+                        crate::orbit::phase2::PlacementPreview::Failed(error.to_string()),
                     ));
                 }
             }
@@ -3451,7 +3491,7 @@ impl Controller {
         let placement_errors: Vec<String> = placements_preview
             .iter()
             .filter_map(|(name, res)| match res {
-                super::phase2::PlacementPreview::Failed(e) => Some(format!("{name}: {e}")),
+                crate::orbit::phase2::PlacementPreview::Failed(e) => Some(format!("{name}: {e}")),
                 _ => None,
             })
             .collect();
@@ -4007,6 +4047,28 @@ fn deduplicate_tensor_parallel(args: &mut Vec<String>) -> Option<String> {
 /// Parse merged launch-time serving argv (`spec.serving` + CLI overrides + `[memory] reserve`)
 /// into `run_args.serving` so deployment selection and placement planning evaluate the exact
 /// `LoadOptions`, `--tensor-parallel`, and `--deployment` values that ranks will launch with.
+fn validate_orbit_launch_arguments(
+    serving: &[String],
+    rank_zero: &[String],
+    run_args: &crate::cli::Run,
+) -> Result<(), Failure> {
+    let has_remote_flag = |args: &[String]| {
+        args.iter().any(|arg| {
+            arg == "--embedding-table-remote" || arg.starts_with("--embedding-table-remote=")
+        })
+    };
+    if run_args.serving.embedding_table_remote.is_some()
+        || has_remote_flag(serving)
+        || has_remote_flag(rank_zero)
+    {
+        return Err(
+            "--embedding-table-remote is not supported with `flare orbit` yet; stage or launch with `flare run` directly"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn merge_launch_serving_into_run_args(
     run_args: &mut crate::cli::Run,
     launch_serving: &[String],
@@ -13513,5 +13575,324 @@ mod tests {
         assert!(plan.conflicts.is_empty());
         assert!(plan.stop.is_empty());
         assert!(plan.start.is_empty());
+    }
+
+    #[test]
+    fn f1_orbit_push_rejects_remote_engram_before_transfer_and_preserves_unflagged_control() {
+        use clap::Parser as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, pub_file) =
+            crate::distribution::tests::build_signed_tp2_engram_core(
+                temp.path(),
+                "sm120-tp2",
+                [12, 0],
+                "sm120",
+                "orbit-engram-f1-export",
+                [0x67; 32],
+            );
+        let packed = temp.path().join("packed.safetensors");
+        flare_helios::core::conversion::pack(&core_dir, &packed).unwrap();
+
+        for (target, remote) in [
+            (
+                core_dir.join("model.safetensors"),
+                vec!["--embedding-table-remote", "127.0.0.1:29700"],
+            ),
+            (
+                packed.clone(),
+                vec!["--embedding-table-remote", "127.0.0.1:29700"],
+            ),
+            (
+                packed.clone(),
+                vec![
+                    "--embedding-table-remote",
+                    "127.0.0.1:29700",
+                    "--embedding-table-resident-scales",
+                ],
+            ),
+        ] {
+            let one = crate::orbit::agent::tests::real_agent_harness(57);
+            crate::orbit::agent::tests::pair_accept_first(&one);
+            let mut orbit = Orbit::default();
+            orbit.upsert(Node {
+                name: "one".into(),
+                address: one.address.clone(),
+                public_key: one.agent.key.public().to_hex(),
+                fingerprint: one.agent.key.public().fingerprint(),
+            });
+            let controller = Controller::new(
+                Key::from_seed(&[57; 32]).unwrap(),
+                orbit,
+                one.temp.path().join("orbit.toml"),
+            );
+            let fp = publisher.fingerprint();
+            let push = |extra: &[&str]| {
+                let mut argv = vec![
+                    "flare",
+                    "orbit",
+                    "push",
+                    target.to_str().unwrap(),
+                    "--to",
+                    "one",
+                    "--rank",
+                    "1",
+                    "--publisher-keys",
+                    pub_file.to_str().unwrap(),
+                    "--dangerously-approve-key",
+                    &fp,
+                    "--dangerously-accept-publisher",
+                    &publisher.namespace,
+                ];
+                argv.extend_from_slice(extra);
+                let crate::cli::Command::Orbit(crate::cli::OrbitArgs {
+                    command: crate::cli::OrbitCommand::Push(args),
+                    ..
+                }) = crate::cli::Cli::try_parse_from(argv).unwrap().command
+                else {
+                    panic!()
+                };
+                controller.push(
+                    target.to_str().unwrap(),
+                    &["one".into()],
+                    args.rank,
+                    &mut args.run_args(),
+                    None,
+                )
+            };
+            let err = push(&remote)
+                .err()
+                .expect("orbit push with --embedding-table-remote must fail before transfer")
+                .to_string();
+            assert!(err.contains("not supported with `flare orbit push`"), "{err}");
+            push(&[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn b1_orbit_apply_rejects_remote_in_serving_or_rank_zero_before_stopping_running_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, pub_file) =
+            crate::distribution::tests::build_signed_tp2_engram_core(
+                temp.path(),
+                "gb10-tp2",
+                [12, 1],
+                "gb10",
+                "orbit-engram-b1-export",
+                [0x68; 32],
+            );
+
+        let (node0, agent0) = spawn_phase2_agent(temp.path(), "aa0", |a| a);
+        let (node1, _agent1) = spawn_phase2_agent(temp.path(), "aa1", |a| a);
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        controller
+            .pair(&[node0.address.clone(), node1.address.clone()], None)
+            .unwrap();
+        let original = agent0.spawn_test_group(
+            "g-orig-1",
+            "svc",
+            0,
+            vec!["GPU-aa0-0".into()],
+            Some("old-digest".into()),
+            Some(controller.key.public().to_hex()),
+        );
+        assert!(original.running());
+
+        let mut defaults = crate::cli::Run::orbit_defaults();
+        defaults.serving.dangerously_approve_key = Some(publisher.fingerprint());
+        defaults.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+        let primary = core_dir.join("model.safetensors").display().to_string();
+
+        // 1. Both space-separated `serving` and `=`-form `rank_zero` must fail in preview AND
+        //    abort live apply BEFORE stopping the original running group.
+        for (serving_args, rank_zero_args) in [
+            (
+                vec!["--embedding-table-remote".into(), "127.0.0.1:29700".into()],
+                vec![],
+            ),
+            (
+                vec![],
+                vec!["--embedding-table-remote=127.0.0.1:29700".into()],
+            ),
+        ] {
+            let spec = GroupSpec {
+                name: "svc".into(),
+                core: primary.clone(),
+                serving: serving_args,
+                rank_zero: rank_zero_args,
+                nodes: vec!["aa0".into(), "aa1".into()],
+                publisher_keys: vec![pub_file.clone()],
+                trust_store: Some(temp.path().join("trust.toml")),
+                ..Default::default()
+            };
+            controller.orbit.save_group(spec);
+            controller.save().unwrap();
+
+            let (_plan, previews) = controller.apply_with_previews(true, &defaults).unwrap();
+            assert_eq!(previews.len(), 1);
+            assert!(
+                matches!(
+                    &previews[0].1,
+                    crate::orbit::phase2::PlacementPreview::Failed(msg) if msg.contains("not supported with `flare orbit`")
+                ),
+                "expected failed replacement preview, got: {:?}",
+                previews[0]
+            );
+
+            let err = controller
+                .apply(false, &defaults)
+                .err()
+                .expect("invalid remote replacement must fail before stop")
+                .to_string();
+            assert!(
+                err.contains("aborted before stopping running groups")
+                    && err.contains("not supported with `flare orbit`"),
+                "unexpected apply error: {err}"
+            );
+            assert!(
+                original.running(),
+                "original running group must remain alive when replacement fails validation"
+            );
+        }
+
+        // 2. Positive control: a valid replacement (without --embedding-table-remote) passes
+        //    dry-run placement preview cleanly.
+        let valid_spec = GroupSpec {
+            name: "svc".into(),
+            core: primary,
+            serving: vec![],
+            rank_zero: vec![],
+            nodes: vec!["aa0".into(), "aa1".into()],
+            publisher_keys: vec![pub_file],
+            trust_store: Some(temp.path().join("trust.toml")),
+            ..Default::default()
+        };
+        controller.orbit.save_group(valid_spec);
+        controller.save().unwrap();
+        let (_plan, valid_previews) = controller.apply_with_previews(true, &defaults).unwrap();
+        assert_eq!(valid_previews.len(), 1);
+        assert!(
+            !matches!(valid_previews[0].1, crate::orbit::phase2::PlacementPreview::Failed(_)),
+            "valid replacement preview must succeed, got: {:?}",
+            valid_previews[0]
+        );
+
+        controller.stop_group("g-orig-1", &[(0, node0)]).unwrap();
+    }
+
+    #[test]
+    fn s4_orbit_apply_prevalidates_all_groups_before_any_download_or_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, pub_file) =
+            crate::distribution::tests::build_signed_tp2_engram_core(
+                temp.path(),
+                "gb10-tp2",
+                [12, 1],
+                "gb10",
+                "orbit-engram-s4-export",
+                [0x69; 32],
+            );
+        let primary = core_dir.join("model.safetensors").display().to_string();
+
+        // Test BOTH saved insertion orderings (store.rs preserves insertion order):
+        // 1) valid repository group saved BEFORE invalid remote group
+        // 2) invalid remote group saved BEFORE valid repository group
+        for (save_repo_first, repo_name, remote_name) in [
+            (true, "a-repo", "z-remote"),
+            (false, "z-repo", "a-remote"),
+        ] {
+            let sub = temp.path().join(format!("{save_repo_first}-{repo_name}-{remote_name}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let (node0, agent0) = spawn_phase2_agent(&sub, "n0", |a| a);
+            let (node1, agent1) = spawn_phase2_agent(&sub, "n1", |a| a);
+            let mut controller = Controller::new(
+                Key::generate().unwrap(),
+                Orbit::default(),
+                sub.join("orbit.toml"),
+            );
+            controller
+                .pair(&[node0.address.clone(), node1.address.clone()], None)
+                .unwrap();
+            // Running group that would be stopped if reconciliation proceeded.
+            let original = agent0.spawn_test_group(
+                "g-live-1",
+                "keep-alive",
+                0,
+                vec!["GPU-n0-0".into()],
+                Some("old-digest".into()),
+                Some(controller.key.public().to_hex()),
+            );
+            assert!(original.running());
+
+            let valid_repo = GroupSpec {
+                name: repo_name.into(),
+                core: "nvidia/nonexistent-offline-model".into(),
+                nodes: vec!["n1".into()],
+                ..Default::default()
+            };
+            let invalid_remote = GroupSpec {
+                name: remote_name.into(),
+                core: primary.clone(),
+                serving: vec!["--embedding-table-remote".into(), "127.0.0.1:29700".into()],
+                nodes: vec!["n0".into(), "n1".into()],
+                publisher_keys: vec![pub_file.clone()],
+                trust_store: Some(sub.join("trust.toml")),
+                ..Default::default()
+            };
+            if save_repo_first {
+                controller.orbit.save_group(valid_repo);
+                controller.orbit.save_group(invalid_remote);
+                assert_eq!(
+                    controller.orbit.group.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+                    vec![repo_name, remote_name]
+                );
+            } else {
+                controller.orbit.save_group(invalid_remote);
+                controller.orbit.save_group(valid_repo);
+                assert_eq!(
+                    controller.orbit.group.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+                    vec![remote_name, repo_name]
+                );
+            }
+            controller.save().unwrap();
+
+            let mut defaults = crate::cli::Run::orbit_defaults();
+            defaults.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            defaults.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let err = controller
+                .apply(false, &defaults)
+                .err()
+                .expect("invalid group must abort multi-group live apply")
+                .to_string();
+            assert!(
+                err.contains("aborted before stopping running groups")
+                    && err.contains("not supported with `flare orbit`"),
+                "unexpected error for ({repo_name}, {remote_name}): {err}"
+            );
+            assert_eq!(
+                agent0.download_request_count(),
+                0,
+                "zero DOWNLOAD RPCs allowed on n0 for ({repo_name}, {remote_name})"
+            );
+            assert_eq!(
+                agent1.download_request_count(),
+                0,
+                "zero DOWNLOAD RPCs allowed on n1 for ({repo_name}, {remote_name})"
+            );
+            assert!(
+                original.running(),
+                "original running group must not be stopped for ({save_repo_first}, {repo_name}, {remote_name})"
+            );
+            // Clean up test group process after verifying survival.
+            // SAFETY: Sends SIGKILL to the test-spawned `sleep` process group owned by `original`.
+            unsafe {
+                libc::kill(-original.pid, libc::SIGKILL);
+            }
+        }
     }
 }

@@ -336,6 +336,7 @@ fn fixture_tps_signed(
         streams: 1,
         stage_only: true,
         prestaged: false,
+        engram_requirement: String::new(),
     };
     (files, specs, plan)
 }
@@ -362,6 +363,7 @@ fn plan_like(plan: &Plan, export: &str) -> Plan {
         streams: plan.streams,
         stage_only: plan.stage_only,
         prestaged: plan.prestaged,
+        engram_requirement: plan.engram_requirement.clone(),
     }
 }
 
@@ -379,7 +381,7 @@ fn run(
     with_topology(&mut plan, &transfer.topology);
     let progress = flare_helios::startup::StartupProgress::stderr_rows();
     let rank = plan.rank;
-    let result = receive_rank(model_root, &plan, &transfer.relays[1], &progress, rank);
+    let result = receive_rank(model_root, &plan, &transfer.relays[1], &progress, rank, runtime_core::EngramPayloadRequirement::All);
     let mut finish = Ok(());
     for relay in transfer.relays {
         finish = finish.and_then(|()| relay.finish());
@@ -829,7 +831,7 @@ fn selected_tp2_rank1_closure_excludes_other_deployments_and_ranks() {
     );
     plan.files = selected_specs;
     let progress = flare_helios::startup::StartupProgress::stderr_rows();
-    let entry = receive_rank(&model_root, &plan, &relays[1], &progress, 1).unwrap();
+    let entry = receive_rank(&model_root, &plan, &relays[1], &progress, 1, runtime_core::EngramPayloadRequirement::All).unwrap();
     for file in &plan.files {
         assert!(
             entry.directory().join(&file.name).is_file(),
@@ -930,6 +932,7 @@ fn signed_legacy_cluster_custom_primary_distributes_a_sparse_rank_and_warms() {
         streams: 1,
         stage_only: true,
         prestaged: false,
+        engram_requirement: String::new(),
     };
 
     let receive = |files: Vec<Vec<Arc<File>>>, specs: Vec<Vec<FileSpec>>| {
@@ -960,7 +963,7 @@ fn signed_legacy_cluster_custom_primary_distributes_a_sparse_rank_and_warms() {
         let mut plan = plan_like(&plan, "export-legacy");
         plan.topology = topology;
         let progress = flare_helios::startup::StartupProgress::stderr_rows();
-        let result = receive_rank(&model_root, &plan, &relays[1], &progress, 1);
+        let result = receive_rank(&model_root, &plan, &relays[1], &progress, 1, runtime_core::EngramPayloadRequirement::All);
         for relay in relays {
             let _ = relay.finish();
         }
@@ -1023,7 +1026,7 @@ fn cold_rejects_wrong_cluster_world_before_publication() {
     plan.topology = transfer.topology.clone();
     let progress = flare_helios::startup::StartupProgress::stderr_rows();
     let rank = plan.rank;
-    assert!(receive_rank(&model_root, &plan, &transfer.relays[1], &progress, rank).is_err());
+    assert!(receive_rank(&model_root, &plan, &transfer.relays[1], &progress, rank, runtime_core::EngramPayloadRequirement::All).is_err());
     for relay in transfer.relays {
         let _ = relay.finish();
     }
@@ -1330,7 +1333,7 @@ fn interrupted_receive_removes_its_staging_tree() {
     with_topology(&mut plan, &transfer.topology);
     let progress = flare_helios::startup::StartupProgress::stderr_rows();
     let rank = plan.rank;
-    assert!(receive_rank(&model_root, &plan, &transfer.relays[1], &progress, rank).is_err());
+    assert!(receive_rank(&model_root, &plan, &transfer.relays[1], &progress, rank, runtime_core::EngramPayloadRequirement::All).is_err());
     for relay in transfer.relays {
         let _ = relay.finish();
     }

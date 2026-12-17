@@ -1811,6 +1811,7 @@ fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
         let shared = Shared::layout_fixture(
             Index {
                 tables: vec![Table {
+                    remote: crate::engram::remote::RemoteTableIdentity::default(),
                     layer: 1,
                     planes: crate::engram::Planes::two(
                         Plane::single(0, 0, 25600, 256),

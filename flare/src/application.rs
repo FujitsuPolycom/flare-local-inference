@@ -611,6 +611,7 @@ mod tests {
             rank: None,
             deployment_id: None,
             capability_selection: None,
+            engram_requirement: Default::default(),
         };
         let review = store.review_trust(&source, &options).unwrap();
         assert_eq!(review.disclosure.fingerprint, publisher.fingerprint());

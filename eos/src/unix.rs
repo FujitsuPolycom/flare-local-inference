@@ -1100,7 +1100,7 @@ pub fn raise_open_file_limit(desired: u64) -> Option<u64> {
 fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
     proc_self_cgroup
         .lines()
-        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+        .find_map(|line| line.strip_prefix("0::").filter(|p| p.starts_with('/')))
 }
 
 #[cfg(target_os = "linux")]
@@ -1110,10 +1110,13 @@ fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<&str> {
         let hierarchy = parts.next()?;
         let controllers = parts.next()?;
         let path = parts.next()?;
-        if hierarchy == "0" || !controllers.split(',').any(|controller| controller == "memory") {
+        if hierarchy == "0"
+            || !controllers.split(',').any(|controller| controller == "memory")
+            || !path.starts_with('/')
+        {
             return None;
         }
-        Some(path.trim())
+        Some(path)
     })
 }
 
@@ -1129,6 +1132,9 @@ fn parse_cgroup_limit_bytes(text: &str) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn cgroup_descendant(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+    if relative.contains('\0') {
+        return None;
+    }
     let mut path = root.to_path_buf();
     for component in Path::new(relative.trim_start_matches('/')).components() {
         match component {
@@ -1220,6 +1226,19 @@ fn clamp_cgroup_hierarchy_memory(
 }
 
 #[cfg(target_os = "linux")]
+pub fn clamp_linux_cgroup_memory_best_effort_at(
+    available: u64,
+    total: u64,
+    proc_self_cgroup_path: &Path,
+    cgroup_root: &Path,
+) -> (u64, u64) {
+    if let Ok(proc_self_cgroup) = std::fs::read_to_string(proc_self_cgroup_path) {
+        return clamp_linux_cgroup_memory_at(available, total, &proc_self_cgroup, cgroup_root);
+    }
+    (available.min(total), total)
+}
+
+#[cfg(target_os = "linux")]
 fn clamp_linux_cgroup_memory_at(
     available: u64,
     total: u64,
@@ -1255,7 +1274,421 @@ fn clamp_linux_cgroup_memory_at(
     (available.min(total), total)
 }
 
-/// Clamp host `(available, total)` memory bytes to active Linux cgroup v1 and v2 memory limits.
+#[cfg(target_os = "linux")]
+const CGROUP_V1_UNBOUNDED_THRESHOLD: u64 = 1u64 << 62;
+
+#[cfg(target_os = "linux")]
+struct StrictCgroupMembership<'a> {
+    v2_path: Option<&'a str>,
+    v1_memory_path: Option<&'a str>,
+}
+
+/// Single-pass strict parser for `/proc/self/cgroup`.
+/// Strips only record delimiters (`\n` / `\r\n`) so filename bytes (including trailing spaces)
+/// remain intact, requires consistent hierarchy/controller fields, absolute NUL-free paths with
+/// no parent traversal, and unique active v2 (`0::/...`) and v1 `memory` memberships.
+#[cfg(target_os = "linux")]
+fn parse_proc_self_cgroup_strict(proc_self_cgroup: &str) -> io::Result<StrictCgroupMembership<'_>> {
+    let mut non_empty = false;
+    let mut v2_path: Option<&str> = None;
+    let mut v1_memory_path: Option<&str> = None;
+
+    for raw_line in proc_self_cgroup.lines() {
+        if raw_line.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty line in /proc/self/cgroup membership",
+            ));
+        }
+        non_empty = true;
+        let mut parts = raw_line.splitn(3, ':');
+        let (Some(hierarchy_str), Some(controllers), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed /proc/self/cgroup entry: {raw_line:?}"),
+            ));
+        };
+        if hierarchy_str.is_empty() || !hierarchy_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid cgroup hierarchy id in entry: {raw_line:?}"),
+            ));
+        }
+        let hierarchy_id = hierarchy_str.parse::<u32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid cgroup hierarchy id in entry: {raw_line:?}"),
+            )
+        })?;
+        if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid cgroup path in entry: {raw_line:?}"),
+            ));
+        }
+        if cgroup_descendant(Path::new("/"), path).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid cgroup path components in entry: {raw_line:?}"),
+            ));
+        }
+        if hierarchy_id == 0 {
+            if !controllers.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cgroup v2 entry must have empty controllers: {raw_line:?}"),
+                ));
+            }
+            if v2_path.replace(path).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate cgroup v2 membership in /proc/self/cgroup",
+                ));
+            }
+        } else {
+            if controllers.is_empty()
+                || controllers
+                    .split(',')
+                    .any(|c| c.is_empty() || c.bytes().any(|b| b.is_ascii_whitespace()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("malformed cgroup v1 controllers in entry: {raw_line:?}"),
+                ));
+            }
+            if controllers.split(',').any(|c| c == "memory")
+                && v1_memory_path.replace(path).is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate cgroup v1 memory membership in /proc/self/cgroup",
+                ));
+            }
+        }
+    }
+
+    if !non_empty {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty /proc/self/cgroup membership",
+        ));
+    }
+    Ok(StrictCgroupMembership {
+        v2_path,
+        v1_memory_path,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_limit_bytes_strict(text: &str, is_v1: bool, path: &Path) -> io::Result<Option<u64>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("empty cgroup memory limit in {}", path.display()),
+        ));
+    }
+    if !is_v1 && trimmed == "max" {
+        return Ok(None);
+    }
+    let limit = trimmed.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed cgroup memory limit {:?} in {}", trimmed, path.display()),
+        )
+    })?;
+    if limit == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zero cgroup memory limit in {}", path.display()),
+        ));
+    }
+    if is_v1 && limit >= CGROUP_V1_UNBOUNDED_THRESHOLD {
+        return Ok(None);
+    }
+    Ok(Some(limit))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_usage_bytes_strict(text: &str, path: &Path) -> io::Result<u64> {
+    let trimmed = text.trim();
+    trimmed.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed cgroup memory usage {:?} in {}", trimmed, path.display()),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_reclaimable_stat_strict(path: &Path, key: &str) -> io::Result<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            for line in text.lines() {
+                let mut fields = line.split_whitespace();
+                if fields.next() == Some(key) {
+                    let raw = fields.next().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("malformed cgroup stat field {key} in {}", path.display()),
+                        )
+                    })?;
+                    return raw.parse::<u64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("malformed cgroup stat value {raw:?} for {key} in {}", path.display()),
+                        )
+                    });
+                }
+            }
+            Ok(0)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("read {}: {e}", path.display()),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn clamp_cgroup_entry_strict(
+    available: u64,
+    total: u64,
+    dir: &Path,
+    limit_file: &str,
+    current_file: &str,
+    stat_file: &str,
+    inactive_file_key: &str,
+    is_v1: bool,
+) -> io::Result<(u64, u64)> {
+    let limit_path = dir.join(limit_file);
+    let limit_text = std::fs::read_to_string(&limit_path).map_err(|e| {
+        io::Error::new(e.kind(), format!("read {}: {e}", limit_path.display()))
+    })?;
+    let Some(limit) = parse_cgroup_limit_bytes_strict(&limit_text, is_v1, &limit_path)? else {
+        return Ok((available.min(total), total));
+    };
+    let current_path = dir.join(current_file);
+    let current_text = std::fs::read_to_string(&current_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "read {} under finite cgroup limit {limit}: {e}",
+                current_path.display()
+            ),
+        )
+    })?;
+    let current = parse_cgroup_usage_bytes_strict(&current_text, &current_path)?;
+    let reclaimable = read_reclaimable_stat_strict(&dir.join(stat_file), inactive_file_key)?;
+    let used = current.saturating_sub(reclaimable);
+    let next_total = total.min(limit);
+    let next_available = available.min(limit.saturating_sub(used)).min(next_total);
+    Ok((next_available, next_total))
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_cgroup_v2_hierarchy_strict(
+    mut available: u64,
+    mut total: u64,
+    root: &Path,
+    relative: &str,
+) -> io::Result<(u64, u64)> {
+    let mut current = cgroup_descendant(root, relative).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid cgroup v2 hierarchy path {relative:?}"),
+        )
+    })?;
+    if !current.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cgroup v2 directory {} does not exist", current.display()),
+        ));
+    }
+    let mut saw_v2_entry = false;
+    loop {
+        let is_root = current == root;
+        let controllers_path = current.join("cgroup.controllers");
+        let memory_enabled = match std::fs::read_to_string(&controllers_path) {
+            Ok(text) => Some(text.split_whitespace().any(|c| c == "memory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("read {}: {e}", controllers_path.display()),
+                ));
+            }
+        };
+        if memory_enabled != Some(false) {
+            let limit_path = current.join("memory.max");
+            match std::fs::metadata(&limit_path) {
+                Ok(_) => {
+                    (available, total) = clamp_cgroup_entry_strict(
+                        available,
+                        total,
+                        &current,
+                        "memory.max",
+                        "memory.current",
+                        "memory.stat",
+                        "inactive_file",
+                        false,
+                    )?;
+                    saw_v2_entry = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if is_root {
+                        if memory_enabled.is_none() && !saw_v2_entry {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!(
+                                    "cgroup v2 root {} missing both memory.max and cgroup.controllers",
+                                    current.display()
+                                ),
+                            ));
+                        }
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("missing cgroup v2 limit {}", limit_path.display()),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("stat {}: {e}", limit_path.display()),
+                    ));
+                }
+            }
+        }
+        if is_root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    Ok((available.min(total), total))
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_cgroup_v1_hierarchy_strict(
+    mut available: u64,
+    mut total: u64,
+    v1_root: &Path,
+    relative: &str,
+) -> io::Result<(u64, u64)> {
+    let mut current = cgroup_descendant(v1_root, relative).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid cgroup v1 memory hierarchy path {relative:?}"),
+        )
+    })?;
+    if !current.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cgroup v1 memory directory {} does not exist", current.display()),
+        ));
+    }
+    loop {
+        (available, total) = clamp_cgroup_entry_strict(
+            available,
+            total,
+            &current,
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "memory.stat",
+            "total_inactive_file",
+            true,
+        )?;
+        if current == v1_root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(v1_root) {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    Ok((available.min(total), total))
+}
+
+/// Strictly clamp host `(available, total)` memory bytes to active Linux cgroup v1 and v2 memory
+/// limits at explicit `proc_self_cgroup_path` and `cgroup_root` paths.
+///
+/// Preserves genuine unbounded hierarchies (`memory.max == "max"`, non-namespaced cgroup v2 root,
+/// or v1 `PAGE_COUNTER_MAX` sentinel) and genuinely absent memory controllers. Fails closed on
+/// unreadable or malformed `/proc/self/cgroup`, invalid paths, inaccessible active limit files,
+/// zero or malformed limits, or missing/unreadable/malformed usage under a finite limit.
+#[cfg(target_os = "linux")]
+pub fn clamp_linux_cgroup_memory_strict_at(
+    available: u64,
+    total: u64,
+    proc_self_cgroup_path: &Path,
+    cgroup_root: &Path,
+) -> io::Result<(u64, u64)> {
+    let proc_self_cgroup = std::fs::read_to_string(proc_self_cgroup_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("read {}: {e}", proc_self_cgroup_path.display()),
+        )
+    })?;
+    let parsed = parse_proc_self_cgroup_strict(&proc_self_cgroup)?;
+    let (mut available, mut total) = (available.min(total), total);
+    let v2_rel = parsed.v2_path;
+    let v1_rel = parsed.v1_memory_path;
+    let v1_present = v1_rel.is_some();
+    if let Some(rel) = v2_rel {
+        let hybrid_v2_unmounted = v1_present
+            && !cgroup_root.join("cgroup.controllers").exists()
+            && !cgroup_root.join("memory.max").exists();
+        if !hybrid_v2_unmounted {
+            (available, total) =
+                clamp_cgroup_v2_hierarchy_strict(available, total, cgroup_root, rel)?;
+        }
+    }
+    if let Some(rel) = v1_rel {
+        let v1_root = cgroup_root.join("memory");
+        (available, total) = clamp_cgroup_v1_hierarchy_strict(available, total, &v1_root, rel)?;
+    }
+    Ok((available.min(total), total))
+}
+
+/// Strictly clamp host `(available, total)` memory bytes to active Linux cgroup v1 and v2 memory
+/// limits, failing closed when membership, active limits, or usage counters cannot be verified.
+///
+/// Unlike best-effort [`clamp_cgroup_memory`], this rejects unreadable `/proc/self/cgroup`,
+/// inaccessible active limits, zero/malformed limits, and missing or malformed usage under a
+/// finite limit. On non-Linux Unix systems, returns `Ok((available.min(total), total))`.
+pub fn clamp_cgroup_memory_strict(available: u64, total: u64) -> io::Result<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        clamp_linux_cgroup_memory_strict_at(
+            available,
+            total,
+            Path::new("/proc/self/cgroup"),
+            Path::new("/sys/fs/cgroup"),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok((available.min(total), total))
+    }
+}
+
+/// Best-effort clamp of host `(available, total)` memory bytes to active Linux cgroup v1 and v2
+/// memory limits. Callers that enforce fail-closed memory admission must use
+/// [`clamp_cgroup_memory_strict`] instead.
 ///
 /// Accounts for reclaimable file cache (`inactive_file` on cgroup v2, `total_inactive_file` on
 /// cgroup v1) when usage counters are readable. On non-Linux Unix systems, returns
@@ -3006,6 +3439,153 @@ VmFlags: rd wr mr mw me ac hg sd
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r6_b2_strict_cgroup_memory_query_distinguishes_unbounded_from_missing_or_malformed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("eos-cgroup-strict-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let host_avail = 32 * gib;
+        let host_total = 64 * gib;
+
+        // 0. Live OS strict query succeeds on the running Linux host.
+        let (live_avail, live_total) = clamp_cgroup_memory_strict(host_avail, host_total)
+            .expect("live Linux cgroup strict query must succeed");
+        assert!(live_total > 0 && live_avail <= live_total);
+
+        // 1. Missing /proc/self/cgroup fails closed.
+        assert!(
+            clamp_linux_cgroup_memory_strict_at(
+                host_avail,
+                host_total,
+                &base.join("missing-cgroup"),
+                &base.join("root"),
+            )
+            .is_err()
+        );
+
+        // 2. Empty or malformed /proc/self/cgroup fails closed; genuinely absent memory controller passes.
+        std::fs::create_dir_all(&base).unwrap();
+        let proc_empty = base.join("proc_empty");
+        std::fs::write(&proc_empty, "\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_empty, &base).is_err());
+        let proc_bad = base.join("proc_bad");
+        std::fs::write(&proc_bad, "not-a-cgroup-line\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_bad, &base).is_err());
+        let proc_no_mem = base.join("proc_no_mem");
+        std::fs::write(&proc_no_mem, "1:cpu,cpuacct:/\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_no_mem, &base).unwrap(),
+            (host_avail, host_total)
+        );
+
+        // 3. cgroup v2 hierarchy: valid finite parent, missing/malformed usage, zero limit, genuine unbounded, absent controller.
+        let v2_root = base.join("v2");
+        let v2_parent = v2_root.join("slice");
+        let v2_leaf = v2_parent.join("leaf");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+        std::fs::write(v2_root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(v2_parent.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        std::fs::write(v2_leaf.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        let proc_v2 = base.join("proc_v2");
+        std::fs::write(&proc_v2, "0::/slice/leaf\n").unwrap();
+
+        // Valid finite parent (1 GiB limit, 960 MiB used -> 64 MiB free, 1 GiB total).
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", gib)).unwrap();
+        std::fs::write(v2_parent.join("memory.current"), format!("{}\n", 960 * mib)).unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).unwrap(),
+            (64 * mib, gib)
+        );
+
+        // Missing memory.current under finite parent limit fails closed.
+        std::fs::remove_file(v2_parent.join("memory.current")).unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).is_err());
+
+        // Malformed memory.current under finite parent limit fails closed.
+        std::fs::write(v2_parent.join("memory.current"), "corrupt\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).is_err());
+
+        // Zero memory.max fails closed.
+        std::fs::write(v2_parent.join("memory.current"), format!("{}\n", 960 * mib)).unwrap();
+        std::fs::write(v2_parent.join("memory.max"), "0\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).is_err());
+
+        // Malformed memory.max fails closed.
+        std::fs::write(v2_parent.join("memory.max"), "not-a-number\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).is_err());
+
+        // Unreadable memory.max (chmod 000) fails closed (skip only if running as root with CAP_DAC_OVERRIDE).
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", gib)).unwrap();
+        std::fs::set_permissions(v2_parent.join("memory.max"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let can_read_chmod0 = std::fs::read_to_string(v2_parent.join("memory.max")).is_ok();
+        if !can_read_chmod0 {
+            assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).is_err());
+        }
+        std::fs::set_permissions(v2_parent.join("memory.max"), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Genuine unbounded hierarchy ("max" on parent and leaf, root has cgroup.controllers without memory.max).
+        std::fs::write(v2_parent.join("memory.max"), "max\n").unwrap();
+        std::fs::remove_file(v2_parent.join("memory.current")).unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).unwrap(),
+            (host_avail, host_total)
+        );
+
+        // Genuine absent memory controller in cgroup.controllers (no memory.max needed).
+        std::fs::write(v2_leaf.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        std::fs::remove_file(v2_leaf.join("memory.max")).unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v2, &v2_root).unwrap(),
+            (host_avail, host_total)
+        );
+
+        // Path traversal fails closed in strict mode.
+        let proc_trav = base.join("proc_trav");
+        std::fs::write(&proc_trav, "0::/../../etc\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_trav, &v2_root).is_err());
+
+        // 4. cgroup v1 hierarchy: valid finite parent, missing/malformed usage, zero limit, genuine unbounded.
+        let v1_base = base.join("v1");
+        let v1_root = v1_base.join("memory");
+        let v1_parent = v1_root.join("grp");
+        let v1_leaf = v1_parent.join("leaf");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        let proc_v1 = base.join("proc_v1");
+        std::fs::write(&proc_v1, "4:memory:/grp/leaf\n").unwrap();
+        let v1_unbounded = "9223372036854771712\n";
+        std::fs::write(v1_root.join("memory.limit_in_bytes"), v1_unbounded).unwrap();
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), v1_unbounded).unwrap();
+        std::fs::write(v1_parent.join("memory.limit_in_bytes"), format!("{}\n", gib)).unwrap();
+        std::fs::write(v1_parent.join("memory.usage_in_bytes"), format!("{}\n", 960 * mib)).unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v1, &v1_base).unwrap(),
+            (64 * mib, gib)
+        );
+        // Missing usage under finite v1 parent fails closed.
+        std::fs::remove_file(v1_parent.join("memory.usage_in_bytes")).unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v1, &v1_base).is_err());
+        // Malformed usage under finite v1 parent fails closed.
+        std::fs::write(v1_parent.join("memory.usage_in_bytes"), "bad\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v1, &v1_base).is_err());
+        // Zero v1 limit fails closed.
+        std::fs::write(v1_parent.join("memory.usage_in_bytes"), format!("{}\n", 960 * mib)).unwrap();
+        std::fs::write(v1_parent.join("memory.limit_in_bytes"), "0\n").unwrap();
+        assert!(clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v1, &v1_base).is_err());
+        // Genuine unbounded v1 hierarchy passes.
+        std::fs::write(v1_parent.join("memory.limit_in_bytes"), v1_unbounded).unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_avail, host_total, &proc_v1, &v1_base).unwrap(),
+            (host_avail, host_total)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn dirfd_helpers_validate_names_and_round_trip() {
         use std::io::Write;
@@ -3059,6 +3639,75 @@ VmFlags: rd wr mr mw me ac hg sd
 
         dirfd_unlink_dir(&dir, "sub").unwrap();
         dirfd_unlink_file(&dir, "c.txt").unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b3_strict_cgroup_membership_single_pass_preserves_spaces_and_rejects_malformed() {
+        let base = std::env::temp_dir().join(format!("flare-eos-b3-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("cgroup");
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let host_free = 32 * gib;
+        let host_total = 64 * gib;
+
+        std::fs::create_dir_all(root.join("finite")).unwrap();
+        std::fs::create_dir_all(root.join("unbounded")).unwrap();
+        std::fs::create_dir_all(root.join("leaf")).unwrap();
+        std::fs::create_dir_all(root.join("leaf ")).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "memory\n").unwrap();
+
+        for name in ["finite", "leaf "] {
+            let d = root.join(name);
+            std::fs::write(d.join("cgroup.controllers"), "memory\n").unwrap();
+            std::fs::write(d.join("memory.max"), format!("{gib}\n")).unwrap();
+            std::fs::write(d.join("memory.current"), format!("{}\n", 960 * mib)).unwrap();
+        }
+        for name in ["unbounded", "leaf"] {
+            let d = root.join(name);
+            std::fs::write(d.join("cgroup.controllers"), "memory\n").unwrap();
+            std::fs::write(d.join("memory.max"), "max\n").unwrap();
+        }
+
+        let proc_file = base.join("proc_cgroup");
+
+        std::fs::write(&proc_file, "0::/finite\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_free, host_total, &proc_file, &root).unwrap(),
+            (64 * mib, gib)
+        );
+
+        std::fs::write(&proc_file, "0::/leaf \n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_free, host_total, &proc_file, &root).unwrap(),
+            (64 * mib, gib)
+        );
+
+        for bad in [
+            "0::\n",
+            "0:memory:/finite\n",
+            "0::/unbounded\n0::/finite\n",
+            "0::/../finite\n",
+            "0::relative\n",
+            "1:memory:/a\n2:memory:/b\n",
+            "0::/finite\n\n",
+            "",
+        ] {
+            std::fs::write(&proc_file, bad).unwrap();
+            let err = clamp_linux_cgroup_memory_strict_at(host_free, host_total, &proc_file, &root)
+                .err()
+                .unwrap_or_else(|| panic!("expected strict rejection for {bad:?}"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "input={bad:?} err={err}");
+        }
+
+        std::fs::write(&proc_file, "1:cpu:/\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_strict_at(host_free, host_total, &proc_file, &root).unwrap(),
+            (host_free, host_total)
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

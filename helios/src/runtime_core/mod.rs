@@ -21,7 +21,7 @@ mod wddm;
 pub use deployment_select::{
     CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
     EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
-    SelectedDeployment, select_cluster_deployment,
+    SelectedDeployment, select_cluster_deployment, select_cluster_deployment_per_rank,
 };
 mod device_memory;
 pub use device_memory::DeviceCapability;
@@ -49,7 +49,10 @@ pub use metadata::{
     unverified_metadata, unverified_metadata_for_deployment, unverified_metadata_selected,
 };
 mod memory;
-pub use memory::{DEFAULT_KV_TARGET, KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
+pub use memory::{
+    DEFAULT_KV_TARGET, KvPlaneBounds, MemorySnapshot, host_page_size, host_ram_bytes,
+    integrated_host_reserve_bytes,
+};
 mod model;
 mod payload;
 mod peer_access;
@@ -92,14 +95,21 @@ mod serving;
 mod shared_memory_tests;
 pub use archive::{
     CoreFile, LegacyHeader, LegacyLayout, MAX_LEGACY_HEADER, MAX_LEGACY_INDEX, MAX_LEGACY_PAYLOAD,
-    core_companions, is_snapshot_blob_name, read_legacy_header, validate_companion_filename,
+    core_companions, is_snapshot_blob_name,
+    read_legacy_header, validate_companion_filename,
 };
 pub use limits::{KvCacheExtend, KvCacheLimit, MemoryLimit, PoolMemoryLimit};
 pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
     core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
 };
-pub use selection::LoadOptions;
+pub use crate::core::reader::EngramPayloadRequirement;
+#[cfg(test)]
+pub(crate) use engram::plan_remote_server_memory_budget;
+pub use engram::{
+    RemoteEngramLoadOptions, RemoteEngramSummary, load_remote_engram_server, logical_table_id,
+};
+pub use selection::{LoadOptions, parse_embedding_table_remote, split_embedding_table_remote};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_uint};

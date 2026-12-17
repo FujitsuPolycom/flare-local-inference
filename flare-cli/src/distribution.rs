@@ -50,6 +50,21 @@ struct Join {
     /// version-4 peers.
     #[serde(flatten)]
     capability: runtime_core::RankCapability,
+    /// Engram payload requirement declared by this peer (`None` on older peers -> `All`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engram_requirement: Option<String>,
+    /// Effective Engram worker count (`1|2|4|8`) on this peer for per-rank memory selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engram_workers: Option<usize>,
+    /// Effective Engram row-cache budget on this peer (`"auto"` or explicit byte count string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engram_cache_budget: Option<String>,
+    /// Whether this peer requested `--verify-weights` (conflicts with omitted remote planes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_weights: Option<bool>,
+    /// Effective Engram storage mode requested on this peer (`"ram"`, `"disk"`, `"hybrid"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engram_storage: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct FileSpec {
@@ -84,6 +99,10 @@ struct Plan {
     stage_only: bool,
     #[serde(default)]
     prestaged: bool,
+    /// Engram payload requirement negotiated by rank zero (`"all"`, `"scales-only"`, or `"none"`).
+    /// Empty defaults to `"all"` for backwards compatibility with older plans.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    engram_requirement: String,
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -147,6 +166,7 @@ fn probe_local_rank_capability() -> runtime_core::RankCapability {
             runtime_core::RankCapability {
                 device: probed.devices.into_iter().next(),
                 host_ram: probed.host_ram.or_else(runtime_core::host_ram_bytes),
+                page_size: Some(runtime_core::host_page_size()),
             }
         }
         Err(err) => {
@@ -154,6 +174,7 @@ fn probe_local_rank_capability() -> runtime_core::RankCapability {
             runtime_core::RankCapability {
                 device: None,
                 host_ram: runtime_core::host_ram_bytes(),
+                page_size: Some(runtime_core::host_page_size()),
             }
         }
     }
@@ -162,6 +183,67 @@ fn probe_local_rank_capability() -> runtime_core::RankCapability {
 /// Negotiate one deployment across all participating ranks' reported capabilities for
 /// multi-deployment payload cores, reopening rank zero's authorized core when cluster-wide
 /// constraints select a different deployment than rank zero's local-only initial choice.
+fn encode_engram_cache_budget(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(n) => n.to_string(),
+        None => "auto".to_owned(),
+    }
+}
+
+fn encode_engram_storage(storage: Option<flare_helios::engram::Storage>) -> Option<String> {
+    storage.map(|s| match s {
+        flare_helios::engram::Storage::Ram => "ram".to_owned(),
+        flare_helios::engram::Storage::Disk => "disk".to_owned(),
+        flare_helios::engram::Storage::Hybrid => "hybrid".to_owned(),
+    })
+}
+
+fn decode_engram_storage(raw: &str) -> Result<flare_helios::engram::Storage, Failure> {
+    match raw {
+        "ram" => Ok(flare_helios::engram::Storage::Ram),
+        "disk" => Ok(flare_helios::engram::Storage::Disk),
+        "hybrid" => Ok(flare_helios::engram::Storage::Hybrid),
+        other => Err(format!("invalid peer engram_storage {other:?}").into()),
+    }
+}
+
+fn apply_join_engram_options(
+    base_load_options: &runtime_core::LoadOptions,
+    join: &Join,
+) -> Result<runtime_core::LoadOptions, Failure> {
+    let mut peer_opts = base_load_options.clone();
+    if let Some(workers) = join.engram_workers {
+        if !matches!(workers, 1 | 2 | 4 | 8) {
+            return Err(format!(
+                "rank {} sent invalid engram_workers {workers} (expected 1, 2, 4, or 8)",
+                join.rank
+            )
+            .into());
+        }
+        peer_opts.embedding_table_workers = Some(workers);
+    }
+    if let Some(raw_cache) = join.engram_cache_budget.as_deref() {
+        peer_opts.embedding_table_cache_bytes = decode_engram_cache_budget(raw_cache)?;
+    }
+    if let Some(raw_storage) = join.engram_storage.as_deref() {
+        peer_opts.embedding_table_storage = Some(decode_engram_storage(raw_storage)?);
+    }
+    peer_opts
+        .validate_engram_options(join.verify_weights.unwrap_or(false))
+        .map_err(|e| Failure::from(format!("rank {}: {e}", join.rank)))?;
+    Ok(peer_opts)
+}
+
+fn decode_engram_cache_budget(raw: &str) -> Result<Option<u64>, Failure> {
+    if raw == "auto" {
+        Ok(None)
+    } else {
+        raw.parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid peer engram_cache_budget {raw:?}").into())
+    }
+}
+
 fn negotiate_cluster_deployment(
     core: AuthorizedCore,
     publisher: &Publisher,
@@ -170,6 +252,7 @@ fn negotiate_cluster_deployment(
     progress: &StartupProgress,
     world: usize,
     rank_capabilities: &[runtime_core::RankCapability],
+    rank_options: &[runtime_core::LoadOptions],
 ) -> Result<(AuthorizedCore, Option<runtime_core::SelectedDeployment>), Failure> {
     if args.deployment.is_some()
         || !matches!(
@@ -200,22 +283,24 @@ fn negotiate_cluster_deployment(
     if matching_count <= 1 {
         return Ok((core, None));
     }
-    let chosen = runtime_core::select_cluster_deployment(
+    let chosen = runtime_core::select_cluster_deployment_per_rank(
         &candidates,
         Some(signed_tp),
         rank_capabilities,
-        &args.load_options(),
+        rank_options,
     )
     .map_err(|e| e.to_string())?;
     if core.deployment_id() == Some(chosen.deployment_id.as_str()) {
         return Ok((core, Some(chosen)));
     }
     let expected_envelope = core.envelope_digest();
-    let verified = runtime_core::VerifiedCore::open_deployment_id(
+    let engram_requirement = args.serving.engram_requirement();
+    let verified = runtime_core::VerifiedCore::open_deployment_id_with_engram_requirement(
         primary,
         std::slice::from_ref(publisher),
         &chosen.deployment_id,
         args.prestaged.then_some(0),
+        engram_requirement,
     )
     .map_err(|e| e.to_string())?;
     if verified.envelope_digest() != expected_envelope {
@@ -292,6 +377,9 @@ fn root_on(
     network: (TcpListener, Endpoint),
     local_capability: runtime_core::RankCapability,
 ) -> Result<(AuthorizedCore, Membership), Failure> {
+    args.load_options()
+        .validate_engram_options(args.serving.verify_weights)
+        .map_err(|e| e.to_string())?;
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -311,6 +399,8 @@ fn root_on(
     let mut endpoints = vec![local; world];
     let mut rank_capabilities = vec![runtime_core::RankCapability::default(); world];
     rank_capabilities[0] = local_capability;
+    let base_load_options = args.load_options();
+    let mut rank_options = vec![base_load_options.clone(); world];
     let deadline = Instant::now() + TIMEOUT;
     let mut joined = 1;
     while joined < world {
@@ -343,6 +433,37 @@ fn root_on(
                             .into(),
                     );
                 }
+                let local_req = args.serving.engram_requirement();
+                let peer_req = parse_engram_requirement_tag(join.engram_requirement.as_deref())
+                    .ok_or_else(|| {
+                        format!(
+                            "rank {} sent unknown engram_requirement {:?}",
+                            join.rank, join.engram_requirement
+                        )
+                    })?;
+                join.capability
+                    .validated_page_size()
+                    .map_err(|e| Failure::from(format!("rank {}: {e}", join.rank)))?;
+                if join.verify_weights == Some(true)
+                    && (peer_req != runtime_core::EngramPayloadRequirement::All
+                        || local_req != runtime_core::EngramPayloadRequirement::All)
+                {
+                    return Err(format!(
+                        "rank {}: --verify-weights requires all Engram payload planes on disk and cannot be combined with omitted remote Engram planes",
+                        join.rank
+                    )
+                    .into());
+                }
+                if peer_req != local_req {
+                    return Err(format!(
+                        "rank {} Engram storage requirement ({}) does not match rank 0 ({}); configure matching --embedding-table-remote and --embedding-table-resident-scales flags on every rank",
+                        join.rank,
+                        engram_requirement_tag(peer_req),
+                        engram_requirement_tag(local_req),
+                    )
+                    .into());
+                }
+                rank_options[join.rank] = apply_join_engram_options(&base_load_options, &join)?;
                 endpoints[join.rank] = join.endpoint;
                 rank_capabilities[join.rank] = join.capability;
                 configure(&socket, TIMEOUT)?;
@@ -363,6 +484,7 @@ fn root_on(
         progress,
         world,
         &rank_capabilities,
+        &rank_options,
     )?;
     let (negotiated_world, export) =
         runtime_core::core_cluster(&core).ok_or("negotiated deployment is not multi-host")?;
@@ -452,6 +574,8 @@ fn root_on(
                 streams,
                 stage_only: args.stage_only,
                 prestaged: args.prestaged,
+                engram_requirement: engram_requirement_tag(args.serving.engram_requirement())
+                    .to_owned(),
             },
         )?;
     }
@@ -521,6 +645,9 @@ fn root_on(
 }
 fn expect(socket: &mut TcpStream, expected: &str) -> Result<(), Failure> {
     let message: String = read(socket)?;
+    if let Some(err) = message.strip_prefix("error:") {
+        return Err(format!("peer rejected launch: {err}").into());
+    }
     if message != expected {
         return Err(format!("serving bootstrap expected {expected}, received {message}").into());
     }
@@ -589,8 +716,38 @@ fn peer_on(
         .rendezvous
         .as_deref()
         .ok_or("a peer requires --rendezvous HOST:PORT")?;
+    let local_opts = args.load_options();
+    let local_engram_err = local_opts
+        .validate_engram_options(args.serving.verify_weights)
+        .err()
+        .map(|e| e.to_string());
     let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
     let (network, endpoint) = network;
+    let join_msg = Join {
+        version: VERSION,
+        rank,
+        endpoint,
+        capability: local_capability,
+        engram_requirement: Some(
+            engram_requirement_tag(args.serving.engram_requirement()).to_owned(),
+        ),
+        engram_workers: Some(local_opts.embedding_workers()),
+        engram_cache_budget: Some(encode_engram_cache_budget(
+            local_opts.embedding_table_cache_bytes,
+        )),
+        verify_weights: Some(args.serving.verify_weights),
+        engram_storage: encode_engram_storage(local_opts.embedding_table_storage),
+    };
+    if let Some(err) = local_engram_err {
+        if let Some(mut control) = addresses
+            .iter()
+            .find_map(|a| TcpStream::connect_timeout(a, Duration::from_millis(200)).ok())
+        {
+            let _ = configure(&control, Duration::from_secs(2));
+            let _ = write(&mut control, &join_msg);
+        }
+        return Err(err.into());
+    }
     let deadline = Instant::now() + TIMEOUT;
     let mut control = loop {
         let socket = addresses
@@ -605,61 +762,73 @@ fn peer_on(
         thread::sleep(Duration::from_millis(100));
     };
     configure(&control, TIMEOUT)?;
-    write(
-        &mut control,
-        &Join {
-            version: VERSION,
-            rank,
-            endpoint,
-            capability: local_capability,
-        },
-    )?;
+    write(&mut control, &join_msg)?;
     let plan: Plan = read(&mut control)?;
-    plan.topology.validate()?;
-    plan.publisher.validate().map_err(|e| e.to_string())?;
-    if plan.version != VERSION
-        || plan.rank != rank
-        || rank >= plan.topology.links.len()
-        || !(1..=64).contains(&plan.streams)
-        || (!plan.prestaged && (plan.files.is_empty() || plan.primary != plan.files[0].name))
-    {
-        return Err("invalid serving distribution plan".into());
+    let validate_plan = |args: &mut Run, plan: &Plan| -> Result<(), Failure> {
+        plan.topology.validate()?;
+        plan.publisher.validate().map_err(|e| e.to_string())?;
+        if plan.version != VERSION
+            || plan.rank != rank
+            || rank >= plan.topology.links.len()
+            || !(1..=64).contains(&plan.streams)
+            || (!plan.prestaged && (plan.files.is_empty() || plan.primary != plan.files[0].name))
+        {
+            return Err("invalid serving distribution plan".into());
+        }
+        if plan.prestaged != args.prestaged {
+            return Err("rank zero and peers must agree on --prestaged".into());
+        }
+        if args.roce_ring && !plan.topology.ring {
+            return Err("rank zero did not select --roce-ring".into());
+        }
+        if args.roce_chain && !plan.topology.chain {
+            return Err("rank zero did not select --roce-chain".into());
+        }
+        let plan_proxy = crate::cluster::Shape::from_persisted(
+            plan.topology.ring,
+            plan.topology.chain,
+            plan.topology.hairpin,
+        )?
+        .relays();
+        if args.roce_proxy && !plan_proxy {
+            return Err("rank zero did not select --roce-proxy".into());
+        }
+        if args.roce_hairpin && !plan.topology.hairpin {
+            return Err("rank zero did not select --roce-hairpin".into());
+        }
+        if args.serving.roce_switch_only && !plan.topology.switch_only {
+            return Err("rank zero did not select --roce-switch-only".into());
+        }
+        if args.stage_only && !plan.stage_only {
+            return Err("rank zero did not select --stage-only".into());
+        }
+        args.roce_ring = plan.topology.ring;
+        args.roce_chain = plan.topology.chain;
+        args.roce_proxy = plan_proxy;
+        args.roce_hairpin = plan.topology.hairpin;
+        args.serving.roce_switch_only = plan.topology.switch_only;
+        args.stage_only = plan.stage_only;
+        select_plan_tensor_parallel(args, plan.tensor_parallel)?;
+        select_plan_deployment(args, &plan.deployment_id)?;
+        if args.core.as_ref().is_none_or(|path| !path.is_file()) {
+            validate_plan_engram_requirement(plan, args.serving.engram_requirement())?;
+            let plan_req = parse_engram_requirement_tag(Some(plan.engram_requirement.as_str()))
+                .ok_or("unknown plan engram_requirement")?;
+            if args.serving.verify_weights
+                && plan_req != runtime_core::EngramPayloadRequirement::All
+            {
+                return Err(
+                    "--verify-weights requires all Engram payload planes on disk and cannot be combined with omitted remote Engram planes"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    };
+    if let Err(err) = validate_plan(args, &plan) {
+        let _ = write(&mut control, &format!("error:{err}"));
+        return Err(err);
     }
-    if plan.prestaged != args.prestaged {
-        return Err("rank zero and peers must agree on --prestaged".into());
-    }
-    if args.roce_ring && !plan.topology.ring {
-        return Err("rank zero did not select --roce-ring".into());
-    }
-    if args.roce_chain && !plan.topology.chain {
-        return Err("rank zero did not select --roce-chain".into());
-    }
-    let plan_proxy = crate::cluster::Shape::from_persisted(
-        plan.topology.ring,
-        plan.topology.chain,
-        plan.topology.hairpin,
-    )?
-    .relays();
-    if args.roce_proxy && !plan_proxy {
-        return Err("rank zero did not select --roce-proxy".into());
-    }
-    if args.roce_hairpin && !plan.topology.hairpin {
-        return Err("rank zero did not select --roce-hairpin".into());
-    }
-    if args.serving.roce_switch_only && !plan.topology.switch_only {
-        return Err("rank zero did not select --roce-switch-only".into());
-    }
-    if args.stage_only && !plan.stage_only {
-        return Err("rank zero did not select --stage-only".into());
-    }
-    args.roce_ring = plan.topology.ring;
-    args.roce_chain = plan.topology.chain;
-    args.roce_proxy = plan_proxy;
-    args.roce_hairpin = plan.topology.hairpin;
-    args.serving.roce_switch_only = plan.topology.switch_only;
-    args.stage_only = plan.stage_only;
-    select_plan_tensor_parallel(args, plan.tensor_parallel)?;
-    select_plan_deployment(args, &plan.deployment_id)?;
     let relay = if plan.prestaged {
         None
     } else {
@@ -701,7 +870,15 @@ fn peer_on(
         return Err("prestaged rank requires its independently verified local core".into());
     };
     let model_root = cache::model_root(core_cache_root(args))?;
-    let entry = receive_rank(&model_root, &plan, &relay, progress, rank)?;
+    let engram_requirement = args.serving.engram_requirement();
+    let entry = receive_rank(
+        &model_root,
+        &plan,
+        &relay,
+        progress,
+        rank,
+        engram_requirement,
+    )?;
     let path = entry.directory().join("model.safetensors");
     let profiles = model_root.join("publishers");
     fs::create_dir_all(&profiles)?;
@@ -753,6 +930,7 @@ fn verify_plan_metadata(
     path: &Path,
     plan: &Plan,
     rank: usize,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
 ) -> Result<runtime_core::VerifiedCore, Failure> {
     // Open exactly the deployment the sender selected. Payload cores can hold several
     // deployments, so they are opened by topology; legacy cores are one prepared size and use
@@ -760,23 +938,28 @@ fn verify_plan_metadata(
     let rank_id = u32::try_from(rank).map_err(|_| "rank id exceeds the core rank domain")?;
     let core = match NativeResources::core_format(path).map_err(|e| e.to_string())? {
         CoreFormat::Payload if !plan.deployment_id.is_empty() => {
-            runtime_core::VerifiedCore::open_deployment_id(
+            runtime_core::VerifiedCore::open_deployment_id_with_engram_requirement(
                 path,
                 std::slice::from_ref(&plan.publisher),
                 &plan.deployment_id,
                 Some(rank_id),
+                engram_requirement,
             )
         }
-        CoreFormat::Payload => runtime_core::VerifiedCore::open_tensor_parallel(
-            path,
-            std::slice::from_ref(&plan.publisher),
-            plan.tensor_parallel,
-            Some(rank_id),
-        ),
-        CoreFormat::Legacy => runtime_core::VerifiedCore::open(
+        CoreFormat::Payload => {
+            runtime_core::VerifiedCore::open_tensor_parallel_with_engram_requirement(
+                path,
+                std::slice::from_ref(&plan.publisher),
+                plan.tensor_parallel,
+                Some(rank_id),
+                engram_requirement,
+            )
+        }
+        CoreFormat::Legacy => runtime_core::VerifiedCore::open_with_engram_requirement(
             path,
             std::slice::from_ref(&plan.publisher),
             Some(rank),
+            engram_requirement,
         ),
     }
     .map_err(|e| e.to_string())?;
@@ -805,6 +988,7 @@ fn verify_plan_with_evidence(
     rank: usize,
     phase: Option<&Phase>,
     preverified: &core_cache::VerifiedStagedPayloads,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
 ) -> Result<
     (
         runtime_core::VerifiedCore,
@@ -812,7 +996,7 @@ fn verify_plan_with_evidence(
     ),
     Failure,
 > {
-    let core = verify_plan_metadata(path, plan, rank)?;
+    let core = verify_plan_metadata(path, plan, rank, engram_requirement)?;
     let evidence = core
         .verify_stored_data_with_preverified(phase, preverified)
         .map_err(|e| e.to_string())?;
@@ -843,6 +1027,9 @@ pub(crate) struct VerifiedMarker {
     pub tensor_parallel: Option<u32>,
     #[serde(default)]
     pub complete: bool,
+    /// Engram payload requirement scope covered by this marker (`None` or `"all"` means full).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram_requirement: Option<String>,
     pub primary_sha256: String,
     pub files: Vec<VerifiedFile>,
 }
@@ -1043,6 +1230,46 @@ pub(crate) fn write_metadata_file_atomic(
     Ok(())
 }
 
+pub(crate) fn engram_requirement_tag(
+    req: runtime_core::EngramPayloadRequirement,
+) -> &'static str {
+    match req {
+        runtime_core::EngramPayloadRequirement::All => "all",
+        runtime_core::EngramPayloadRequirement::ScalesOnly => "scales-only",
+        runtime_core::EngramPayloadRequirement::None => "none",
+    }
+}
+
+pub(crate) fn parse_engram_requirement_tag(
+    tag: Option<&str>,
+) -> Option<runtime_core::EngramPayloadRequirement> {
+    match tag {
+        None | Some("") | Some("all") => Some(runtime_core::EngramPayloadRequirement::All),
+        Some("scales-only") => Some(runtime_core::EngramPayloadRequirement::ScalesOnly),
+        Some("none") => Some(runtime_core::EngramPayloadRequirement::None),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn engram_requirement_satisfies(
+    covered: runtime_core::EngramPayloadRequirement,
+    needed: runtime_core::EngramPayloadRequirement,
+) -> bool {
+    matches!(
+        (covered, needed),
+        (runtime_core::EngramPayloadRequirement::All, _)
+            | (
+                runtime_core::EngramPayloadRequirement::ScalesOnly,
+                runtime_core::EngramPayloadRequirement::ScalesOnly
+                    | runtime_core::EngramPayloadRequirement::None,
+            )
+            | (
+                runtime_core::EngramPayloadRequirement::None,
+                runtime_core::EngramPayloadRequirement::None,
+            )
+    )
+}
+
 /// Filename for an independent per-rank peer verification marker stored beside a complete
 /// installation. Isolating peer verification evidence per `(rank, deployment_id)` keeps entry
 /// completeness intact, avoids read-modify-write races between concurrent peers, and allows
@@ -1055,6 +1282,23 @@ pub(crate) fn peer_rank_marker_name(rank: usize, deployment_id: Option<&str>) ->
             format!(".flare-verified-rank-{rank}-{prefix}.json")
         }
         None => format!(".flare-verified-rank-{rank}.json"),
+    }
+}
+
+pub(crate) fn scoped_rank_marker_name(
+    rank: usize,
+    deployment_id: Option<&str>,
+    req: runtime_core::EngramPayloadRequirement,
+) -> String {
+    let base = peer_rank_marker_name(rank, deployment_id);
+    match req {
+        runtime_core::EngramPayloadRequirement::All => base,
+        runtime_core::EngramPayloadRequirement::ScalesOnly => {
+            base.replace(".json", "-engram-scales.json")
+        }
+        runtime_core::EngramPayloadRequirement::None => {
+            base.replace(".json", "-engram-none.json")
+        }
     }
 }
 
@@ -1116,7 +1360,7 @@ pub(crate) fn write_verified_marker_for(
     complete: bool,
     file_ranges: &[VerifiedFileRanges],
 ) -> Result<(), Failure> {
-    write_verified_marker_at(
+    write_verified_marker_at_with_requirement(
         root,
         VERIFIED_MARKER,
         envelope,
@@ -1125,6 +1369,7 @@ pub(crate) fn write_verified_marker_for(
         deployment_id,
         tensor_parallel,
         complete,
+        runtime_core::EngramPayloadRequirement::All,
         file_ranges,
     )
 }
@@ -1142,6 +1387,33 @@ pub(crate) fn write_verified_marker_at(
     deployment_id: Option<&str>,
     tensor_parallel: Option<u32>,
     complete: bool,
+    file_ranges: &[VerifiedFileRanges],
+) -> Result<(), Failure> {
+    write_verified_marker_at_with_requirement(
+        root,
+        file_name,
+        envelope,
+        export,
+        rank,
+        deployment_id,
+        tensor_parallel,
+        complete,
+        runtime_core::EngramPayloadRequirement::All,
+        file_ranges,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_verified_marker_at_with_requirement(
+    root: &Path,
+    file_name: &str,
+    envelope: [u8; 32],
+    export: &str,
+    rank: usize,
+    deployment_id: Option<&str>,
+    tensor_parallel: Option<u32>,
+    complete: bool,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
     file_ranges: &[VerifiedFileRanges],
 ) -> Result<(), Failure> {
     let primary_sha256 = hex_bytes(&sha256_file(&root.join("model.safetensors"))?);
@@ -1167,6 +1439,7 @@ pub(crate) fn write_verified_marker_at(
         });
     }
     files.sort_by(|a, b| a.name.cmp(&b.name));
+    let is_all = engram_requirement == runtime_core::EngramPayloadRequirement::All;
     let marker = VerifiedMarker {
         version: 2,
         envelope: hex_bytes(&envelope),
@@ -1174,7 +1447,8 @@ pub(crate) fn write_verified_marker_at(
         rank,
         deployment_id: deployment_id.map(str::to_owned),
         tensor_parallel,
-        complete,
+        complete: complete && is_all,
+        engram_requirement: (!is_all).then(|| engram_requirement_tag(engram_requirement).to_owned()),
         primary_sha256,
         files,
     };
@@ -1197,27 +1471,69 @@ fn persist_verified_marker_at(
     write_metadata_file_atomic(root, file_name, &payload).map_err(|e| e.to_string().into())
 }
 
+#[cfg(test)]
 fn write_verified_marker(
     root: &Path,
     plan: &Plan,
     rank: usize,
     deployment_id: Option<&str>,
 ) -> Result<(), Failure> {
+    write_verified_marker_scoped(
+        root,
+        plan,
+        rank,
+        deployment_id,
+        runtime_core::EngramPayloadRequirement::All,
+        None,
+    )
+}
+
+fn write_verified_marker_scoped(
+    root: &Path,
+    plan: &Plan,
+    rank: usize,
+    deployment_id: Option<&str>,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
+    verified_ranges: Option<&[(String, Vec<(u64, u64)>)]>,
+) -> Result<(), Failure> {
+    let effective_deployment = deployment_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
+    if engram_requirement != runtime_core::EngramPayloadRequirement::All {
+        let authenticated = verified_ranges.ok_or_else(|| {
+            Failure::from("partial Engram verification requires exact authenticated file ranges")
+        })?;
+        let file_ranges: Vec<VerifiedFileRanges> = authenticated
+            .iter()
+            .map(|(rel, ranges)| {
+                let name = if rel.is_empty() {
+                    "model.safetensors".to_owned()
+                } else {
+                    rel.clone()
+                };
+                (name, Some(ranges.clone()))
+            })
+            .collect();
+        let marker_name = scoped_rank_marker_name(rank, effective_deployment, engram_requirement);
+        return write_verified_marker_at_with_requirement(
+            root,
+            &marker_name,
+            plan.expected_envelope,
+            &plan.export,
+            rank,
+            effective_deployment,
+            (plan.tensor_parallel > 0).then_some(plan.tensor_parallel),
+            false,
+            engram_requirement,
+            &file_ranges,
+        );
+    }
     let file_ranges: Vec<VerifiedFileRanges> = plan
         .files
         .iter()
         .map(|file| (entry_file_name(plan, file), Some(file.ranges.clone())))
         .collect();
-    let effective_deployment = deployment_id
-        .filter(|id| !id.is_empty())
-        .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
     let complete = plan_is_complete(plan, rank);
-    // When verifying a peer rank against a complete installation (no `.flare-rank-slice` sentinel,
-    // whether installed via `install_core` without `.flare-verified.json` or published complete by
-    // Orbit), persist an independent per-rank verification record instead of writing or mutating
-    // the entry-wide `.flare-verified.json`. This preserves canonical discoverability for rank 0,
-    // eliminates concurrent peer read-modify-write races, and records fresh `ctime` evidence for
-    // the files/ranges actually reverified after sibling hardlinks.
     if !complete && !root.join(RANK_SLICE_MARKER).is_file() {
         let marker_name = peer_rank_marker_name(rank, effective_deployment);
         return write_verified_marker_at(
@@ -1295,33 +1611,73 @@ pub(crate) fn verified_marker_files_match_disk(root: &Path, marker: &VerifiedMar
 /// True when the entry still matches the exact deployment, rank, file identities, and byte
 /// ranges its last full verification covered (either via the entry-wide `.flare-verified.json` or,
 /// for peer ranks on a complete installation, via the independent per-rank verification record).
+#[cfg(test)]
 fn verified_marker_matches(
     root: &Path,
     plan: &Plan,
     rank: usize,
     verified_deployment_id: Option<&str>,
 ) -> bool {
-    if verified_marker_file_matches(root, VERIFIED_MARKER, plan, rank, verified_deployment_id) {
-        return true;
-    }
-    if rank > 0 {
-        let expected_deployment = verified_deployment_id
-            .filter(|id| !id.is_empty())
-            .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
-        let peer_marker = peer_rank_marker_name(rank, expected_deployment);
-        if verified_marker_file_matches(root, &peer_marker, plan, rank, verified_deployment_id) {
-            return true;
-        }
-    }
-    false
+    verified_marker_matches_with(
+        root,
+        plan,
+        rank,
+        verified_deployment_id,
+        runtime_core::EngramPayloadRequirement::All,
+        None,
+    )
 }
 
-fn verified_marker_file_matches(
+fn verified_marker_matches_with(
+    root: &Path,
+    plan: &Plan,
+    rank: usize,
+    verified_deployment_id: Option<&str>,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
+    required_ranges: Option<&[(String, Vec<(u64, u64)>)]>,
+) -> bool {
+    let expected_deployment = verified_deployment_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
+    let mut candidates = vec![VERIFIED_MARKER.to_owned()];
+    if rank > 0 {
+        candidates.push(peer_rank_marker_name(rank, expected_deployment));
+    }
+    if engram_requirement != runtime_core::EngramPayloadRequirement::All {
+        candidates.push(scoped_rank_marker_name(
+            rank,
+            expected_deployment,
+            runtime_core::EngramPayloadRequirement::ScalesOnly,
+        ));
+    }
+    if engram_requirement == runtime_core::EngramPayloadRequirement::None {
+        candidates.push(scoped_rank_marker_name(
+            rank,
+            expected_deployment,
+            runtime_core::EngramPayloadRequirement::None,
+        ));
+    }
+    candidates.iter().any(|marker| {
+        verified_marker_file_matches_with(
+            root,
+            marker,
+            plan,
+            rank,
+            verified_deployment_id,
+            engram_requirement,
+            required_ranges,
+        )
+    })
+}
+
+fn verified_marker_file_matches_with(
     root: &Path,
     marker_file: &str,
     plan: &Plan,
     rank: usize,
     verified_deployment_id: Option<&str>,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
+    required_ranges: Option<&[(String, Vec<(u64, u64)>)]>,
 ) -> bool {
     let Ok(bytes) = read_regular_file_bounded(&root.join(marker_file), MAX_VERIFIED_MARKER_BYTES)
     else {
@@ -1330,11 +1686,39 @@ fn verified_marker_file_matches(
     let Ok(marker) = serde_json::from_slice::<VerifiedMarker>(&bytes) else {
         return false;
     };
+    let Some(marker_req) = parse_engram_requirement_tag(marker.engram_requirement.as_deref()) else {
+        return false;
+    };
+    if !engram_requirement_satisfies(marker_req, engram_requirement) {
+        return false;
+    }
+    let required_files: Vec<(String, Vec<(u64, u64)>)> =
+        if engram_requirement == runtime_core::EngramPayloadRequirement::All {
+            plan.files
+                .iter()
+                .map(|file| (entry_file_name(plan, file), file.ranges.clone()))
+                .collect()
+        } else {
+            let Some(rr) = required_ranges else {
+                return false;
+            };
+            rr.iter()
+                .map(|(rel, ranges)| {
+                    let name = if rel.is_empty() {
+                        "model.safetensors".to_owned()
+                    } else {
+                        rel.clone()
+                    };
+                    (name, ranges.clone())
+                })
+                .collect()
+        };
     if marker.version != 2
         || marker.envelope != hex_bytes(&plan.expected_envelope)
         || marker.export != plan.export
         || (!marker.complete && marker.rank != rank)
-        || marker.files.len() < plan.files.len()
+        || required_files.is_empty()
+        || marker.files.len() < required_files.len()
     {
         return false;
     }
@@ -1393,15 +1777,14 @@ fn verified_marker_file_matches(
     if by_name.len() != marker.files.len() {
         return false;
     }
-    for file in &plan.files {
-        let name = entry_file_name(plan, file);
+    for (name, needed_ranges) in &required_files {
         let Some(expected) = by_name.get(name.as_str()) else {
             return false;
         };
         let Some(recorded_ranges) = expected.ranges.as_deref() else {
             return false;
         };
-        if !ranges_cover(recorded_ranges, &file.ranges) {
+        if !ranges_cover(recorded_ranges, needed_ranges) {
             return false;
         }
         let Ok(metadata) = fs::symlink_metadata(root.join(&expected.name)) else {
@@ -1479,12 +1862,36 @@ fn entry_rank_slice_allows(dir: &Path, rank: usize) -> bool {
 /// under `models/<model-key>/` in priority order. Every candidate retains a shared cache lease
 /// while inspected and re-authenticates signed metadata plus either a matching verification
 /// marker or full stored-data verification.
+fn validate_plan_engram_requirement(
+    plan: &Plan,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
+) -> Result<(), Failure> {
+    let plan_req = parse_engram_requirement_tag(Some(plan.engram_requirement.as_str()))
+        .ok_or_else(|| {
+            Failure::from(format!(
+                "rank zero transfer plan specifies unknown engram_requirement {:?}",
+                plan.engram_requirement
+            ))
+        })?;
+    if !engram_requirement_satisfies(plan_req, engram_requirement) {
+        return Err(format!(
+            "rank zero transfer plan engram requirement ({}) does not satisfy local requirement ({})",
+            engram_requirement_tag(plan_req),
+            engram_requirement_tag(engram_requirement),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn resolve_warm_rank_entry(
     root: &Root,
     plan: &Plan,
     rank: usize,
     progress: &StartupProgress,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
 ) -> Result<Option<(Entry, bool)>, Failure> {
+    validate_plan_engram_requirement(plan, engram_requirement)?;
     let mut seen = std::collections::HashSet::new();
     let mut verified = |entry: &Entry| {
         if !seen.insert((entry.model().to_owned(), entry.id().to_owned()))
@@ -1494,11 +1901,26 @@ fn resolve_warm_rank_entry(
             return false;
         }
         let dir = entry.directory();
-        let Ok(core) = verify_plan_metadata(&dir.join("model.safetensors"), plan, rank) else {
+        let Ok(core) = verify_plan_metadata(
+            &dir.join("model.safetensors"),
+            plan,
+            rank,
+            engram_requirement,
+        ) else {
             return false;
         };
         let deployment = core.deployment_id();
-        if verified_marker_matches(dir, plan, rank, deployment) {
+        let verified_ranges = (engram_requirement != runtime_core::EngramPayloadRequirement::All)
+            .then(|| core.verified_file_ranges().ok().flatten())
+            .flatten();
+        if verified_marker_matches_with(
+            dir,
+            plan,
+            rank,
+            deployment,
+            engram_requirement,
+            verified_ranges.as_deref(),
+        ) {
             return true;
         }
         let phase = progress.phase("Verify cached rank core", Some(plan_bytes(plan)));
@@ -1507,7 +1929,14 @@ fn resolve_warm_rank_entry(
             return false;
         }
         // A read-only cache can still serve verified bytes without a fast-path marker.
-        let _ = write_verified_marker(dir, plan, rank, deployment);
+        let _ = write_verified_marker_scoped(
+            dir,
+            plan,
+            rank,
+            deployment,
+            engram_requirement,
+            verified_ranges.as_deref(),
+        );
         phase.finish(format!("rank {rank}"));
         true
     };
@@ -1571,10 +2000,14 @@ fn receive_rank(
     relay: &Relay,
     progress: &StartupProgress,
     rank: usize,
+    engram_requirement: runtime_core::EngramPayloadRequirement,
 ) -> Result<Entry, Failure> {
+    validate_plan_engram_requirement(plan, engram_requirement)?;
     let root = Root::open(model_root).map_err(|e| e.to_string())?;
     let selector = format!("{}-rank{rank}", plan.export);
-    if let Some((entry, publish_rank_ref)) = resolve_warm_rank_entry(&root, plan, rank, progress)? {
+    if let Some((entry, publish_rank_ref)) =
+        resolve_warm_rank_entry(&root, plan, rank, progress, engram_requirement)?
+    {
         if publish_rank_ref {
             let _ = root.publish_source_ref(&selector, &plan.export, &entry, plan.expected_envelope);
         }
@@ -1598,7 +2031,7 @@ fn receive_rank(
         let staging = root
             .stage_named(&model, &candidate)
             .map_err(|e| e.to_string())?;
-        let (verified_payloads, verified_deployment) = {
+        let (verified_payloads, verified_deployment, verified_ranges) = {
             let phase = progress.phase("Receive rank core over CX7", None);
             let received = receive_rank_into_staging(&root, &staging, plan, relay, rank).and_then(
                 |prestaged_verified| {
@@ -1610,10 +2043,18 @@ fn receive_rank(
                         rank,
                         Some(&verify),
                         &prestaged_verified,
+                        engram_requirement,
                     )?;
                     let verified_deployment = core.deployment_id().map(str::to_owned);
+                    let verified_ranges =
+                        if engram_requirement != runtime_core::EngramPayloadRequirement::All {
+                            core.verified_file_ranges()
+                                .map_err(|e| Failure::from(e.to_string()))?
+                        } else {
+                            None
+                        };
                     verify.finish(format!("rank {rank} verified"));
-                    Ok((evidence, verified_deployment))
+                    Ok((evidence, verified_deployment, verified_ranges))
                 },
             );
             let result = match received {
@@ -1631,7 +2072,9 @@ fn receive_rank(
             staging.abort();
             return Err(error.to_string().into());
         }
-        if !plan_is_complete(plan, rank)
+        let complete = engram_requirement == runtime_core::EngramPayloadRequirement::All
+            && plan_is_complete(plan, rank);
+        if !complete
             && let Err(error) = write_rank_slice_marker(staging.directory(), rank)
         {
             staging.abort();
@@ -1641,11 +2084,13 @@ fn receive_rank(
         // Publication seals every file read-only, which changes its status time, so the marker
         // is recorded against the committed entry. It only enables the next launch's fast path;
         // never fail a verified rank because its cache cannot record one.
-        let _ = write_verified_marker(
+        let _ = write_verified_marker_scoped(
             entry.directory(),
             plan,
             rank,
             verified_deployment.as_deref(),
+            engram_requirement,
+            verified_ranges.as_deref(),
         );
         if let Err(error) =
             root.publish_source_ref(&selector, &plan.export, &entry, plan.expected_envelope)
@@ -2255,12 +2700,13 @@ pub(crate) fn test_write_peer_bootstrap_marker(
         streams: 1,
         stage_only: false,
         prestaged: false,
+        engram_requirement: String::new(),
     };
     write_verified_marker(entry_dir, &plan, rank, deployment_id)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2450,6 +2896,7 @@ mod tests {
             streams: 1,
             stage_only: true,
             prestaged: false,
+            engram_requirement: String::new(),
         };
         let model_root = tempfile::tempdir().unwrap();
         let entry = receive_rank(
@@ -2458,6 +2905,7 @@ mod tests {
             &relay1,
             &StartupProgress::silent(),
             rank,
+            runtime_core::EngramPayloadRequirement::All,
         )
         .unwrap();
         assert!(
@@ -2622,6 +3070,7 @@ mod tests {
                             streams: 8,
                             stage_only: true,
                             prestaged: false,
+                            engram_requirement: String::new(),
                         };
                         let root = Root::open(temporary.path().join("cache")).unwrap();
                         let staging = root
@@ -2746,6 +3195,7 @@ mod tests {
             streams: 1,
             stage_only: false,
             prestaged: false,
+            engram_requirement: String::new(),
         };
         assert!(verified_marker_matches(root, &plan, 1, Some("sm120-tp2-a")));
 
@@ -3172,6 +3622,7 @@ mod tests {
                 runtime_core::RankCapability::default(),
                 runtime_core::RankCapability::default(),
             ],
+            &[args.load_options(), args.load_options()],
         )
         .unwrap();
         assert_eq!(kept.deployment_id(), Some(dep_id.as_str()));
@@ -3330,6 +3781,7 @@ mod tests {
             streams: 1,
             stage_only: false,
             prestaged: false,
+            engram_requirement: String::new(),
         };
         let plan_r1 = make_plan(1, "weights/rank-1.safetensors");
         let plan_r2 = make_plan(2, "weights/rank-2.safetensors");
@@ -3422,6 +3874,7 @@ mod tests {
             deployment_id: None,
             tensor_parallel: Some(2),
             complete: false,
+            engram_requirement: None,
             primary_sha256: hex_bytes(&[0u8; 32]),
             files: Vec::new(),
         };
@@ -3472,6 +3925,7 @@ mod tests {
             streams: 1,
             stage_only: false,
             prestaged: false,
+            engram_requirement: String::new(),
         };
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
@@ -3547,6 +4001,7 @@ mod tests {
             &relays[1],
             &StartupProgress::silent(),
             rank,
+            runtime_core::EngramPayloadRequirement::All,
         );
         let mut finish = Ok(());
         for relay in relays {
@@ -4331,7 +4786,7 @@ mod tests {
         plan.expected_envelope = env;
         plan.files = specs;
         let progress = StartupProgress::silent();
-        let (resolved, safe_to_tag) = resolve_warm_rank_entry(&root, &plan, 1, &progress)
+        let (resolved, safe_to_tag) = resolve_warm_rank_entry(&root, &plan, 1, &progress, runtime_core::EngramPayloadRequirement::All)
             .unwrap()
             .expect("envelope-matching entry must resolve");
         assert_eq!(resolved.id(), entry.id());
@@ -4443,7 +4898,7 @@ mod tests {
         plan_r1.expected_envelope = env;
         plan_r1.files = specs_r1;
         let progress = StartupProgress::silent();
-        let resolved = resolve_warm_rank_entry(&root, &plan_r1, 1, &progress).unwrap();
+        let resolved = resolve_warm_rank_entry(&root, &plan_r1, 1, &progress, runtime_core::EngramPayloadRequirement::All).unwrap();
         assert!(
             resolved.is_none(),
             "foreign .flare-rank-slice entry must be skipped before verification"
@@ -4454,12 +4909,1415 @@ mod tests {
             "foreign rank lookup must not clobber rank 0's .flare-verified.json"
         );
         // Rank 0 itself still resolves its own slice cleanly.
-        let (resolved_r0, _) = resolve_warm_rank_entry(&root, &plan_r0, 0, &progress)
+        let (resolved_r0, _) = resolve_warm_rank_entry(&root, &plan_r0, 0, &progress, runtime_core::EngramPayloadRequirement::All)
             .unwrap()
             .expect("matching rank-0 slice must still resolve for rank 0");
         assert_eq!(resolved_r0.id(), entry.id());
     }
 
+    /// Shared signed TP2 payload-format Engram core builder supporting one or more deployments
+    /// while preserving the distinct companion filenames tested by single- and multi-deployment fixtures.
+    #[allow(clippy::too_many_arguments)]
+    fn build_signed_tp2_engram_core_with_deployments(
+        work_dir: &Path,
+        deployment_ids: &[&str],
+        architecture: [u32; 2],
+        hardware_identity: &str,
+        export_id: &str,
+        core_id: [u8; 32],
+        publisher_name: &str,
+        model_id: &str,
+        prefix_companions_by_deployment: bool,
+        prefill_tokens: Option<u64>,
+    ) -> (PathBuf, Publisher, PathBuf) {
+        use flare_helios::core::{PayloadId, container, export as publish, schema::wire};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let raw_dir = work_dir.join("raw");
+        let core_dir = work_dir.join("core");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&core_dir).unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: publisher_name.into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let pub_file = work_dir.join("pub.json");
+        fs::write(&pub_file, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+
+        let use_of = |id: PayloadId, nbytes: u64, role: wire::PayloadRole| wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: id.as_bytes().to_vec(),
+                offset: 0,
+                nbytes,
+            }),
+            role: role as i32,
+        };
+        let make_payload = |name: &str, bytes: &[u8], role: wire::PayloadRole| {
+            let path = raw_dir.join(name.replace('/', "-"));
+            fs::write(&path, bytes).unwrap();
+            let id = PayloadId::of(bytes);
+            let nbytes = bytes.len() as u64;
+            let file = Arc::new(File::open(&path).unwrap());
+            (
+                id,
+                nbytes,
+                publish::PublishPayload {
+                    role,
+                    relative: name.into(),
+                    source: container::Slice::new(file, 0, nbytes).unwrap().into(),
+                    id,
+                    tensor: None,
+                },
+            )
+        };
+        let graph = raw_dir.join("graph.bin");
+        fs::write(&graph, b"graph-bytes").unwrap();
+
+        let deployments: Vec<_> = deployment_ids
+            .iter()
+            .map(|&dep_id| {
+                let ranks: Vec<_> = (0..2u32)
+                    .map(|rank| {
+                        let (w_rel, bytes) = if prefix_companions_by_deployment {
+                            (
+                                format!("weights/{dep_id}-rank{rank}.safetensors"),
+                                format!("{dep_id}-rank{rank}-gpu-weights").repeat(4).into_bytes(),
+                            )
+                        } else {
+                            (
+                                format!("weights/rank{rank}.safetensors"),
+                                format!("peer-rank{rank}-gpu-weights").repeat(4).into_bytes(),
+                            )
+                        };
+                        let (w_id, w_len, w_payload) =
+                            make_payload(&w_rel, &bytes, wire::PayloadRole::Weights);
+                        let execution = prefill_tokens.map(|toks| {
+                            let heads = 8u64;
+                            flare_helios::runtime_core::wire::Execution {
+                                buffers: vec![flare_helios::runtime_core::wire::Buffer {
+                                    name: "engram_h".into(),
+                                    dtype: "int64".into(),
+                                    shape: vec![toks, heads],
+                                    strides: vec![heads, 1],
+                                    nbytes: toks * heads * 8,
+                                    ..Default::default()
+                                }],
+                                graphs: vec![flare_helios::runtime_core::wire::ExecutionGraph {
+                                    name: "prefill".into(),
+                                    kind: "prefill".into(),
+                                    batch_capacity: 1,
+                                    token_capacity: toks,
+                                    packed_token_capacity: toks,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }
+                        });
+                        publish::PublishRank {
+                            body: wire::RankBody {
+                                rank,
+                                deployment_id: dep_id.into(),
+                                context: Some(Default::default()),
+                                execution,
+                                allocations: vec![wire::Allocation {
+                                    name: "device-0".into(),
+                                    nbytes: w_len,
+                                    alignment: 4096,
+                                    ..Default::default()
+                                }],
+                                initializers: vec![wire::Initializer {
+                                    allocation: "device-0".into(),
+                                    destination_offset: 0,
+                                    source: Some(use_of(w_id, w_len, wire::PayloadRole::Weights)),
+                                }],
+                                graphs: vec![wire::Graph {
+                                    name: "decode".into(),
+                                    resource: 0,
+                                    node_count: 1,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            },
+                            payloads: vec![w_payload],
+                            resources: vec![publish::PublishResource {
+                                kind: wire::ExecutableKind::Graph,
+                                path: graph.clone(),
+                                nbytes: 11,
+                            }],
+                        }
+                    })
+                    .collect();
+                let (ew_rel, es_rel) = if prefix_companions_by_deployment {
+                    (
+                        format!("engram/{dep_id}-weights.safetensors"),
+                        format!("engram/{dep_id}-scales.safetensors"),
+                    )
+                } else {
+                    (
+                        "engram/weights.safetensors".into(),
+                        "engram/scales.safetensors".into(),
+                    )
+                };
+                let (ew_id, ew_len, ew_payload) = make_payload(
+                    &ew_rel,
+                    &vec![0x5Au8; 2 * 256],
+                    wire::PayloadRole::Weights,
+                );
+                let (es_id, es_len, es_payload) = make_payload(
+                    &es_rel,
+                    &vec![0x3Cu8; 2 * 8],
+                    wire::PayloadRole::TunedWeights,
+                );
+                let engram = wire::Engram {
+                    token_map: vec![1, 2],
+                    pad_token_id: 0,
+                    compressed_vocabulary: 8,
+                    tables: vec![wire::EngramTable {
+                        layer: 1,
+                        rows: 2,
+                        embedding_width: 256,
+                        scale_block: 32,
+                        hash: Some(wire::EngramHash {
+                            method: wire::engram_hash::Method::XorModulo as i32,
+                            ..Default::default()
+                        }),
+                        weight_buffer: "engram_w".into(),
+                        scale_buffer: "engram_s".into(),
+                        hash_buffer: "engram_h".into(),
+                        ready_event: "engram_ready".into(),
+                        encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                        global_scale: 1.0,
+                        weights: Some(use_of(ew_id, ew_len, wire::PayloadRole::Weights)),
+                        scales: Some(use_of(es_id, es_len, wire::PayloadRole::TunedWeights)),
+                        ..Default::default()
+                    }],
+                };
+                let contract_identity = if prefix_companions_by_deployment {
+                    format!("engram-peer-{dep_id}")
+                } else {
+                    format!("engram-peer-{hardware_identity}")
+                };
+                let contract = flare_helios::runtime_core::wire::ServingContract {
+                    model_id: model_id.into(),
+                    identity: contract_identity,
+                    max_sequence_tokens: prefill_tokens.unwrap_or(8).max(8),
+                    prefill_chunk_size: prefill_tokens.unwrap_or(1),
+                    pages: 1,
+                    state_rows: 1,
+                    page_tokens: 1,
+                    model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                        vocabulary: 8,
+                        graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                            graph: "decode".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                publish::PublishDeployment {
+                    body: wire::DeploymentBody {
+                        deployment_id: dep_id.into(),
+                        architecture: architecture.iter().map(|&v| v as i32).collect(),
+                        tensor_parallel: 2,
+                        cluster: Some(flare_helios::runtime_core::wire::Cluster {
+                            world: 2,
+                            export_id: export_id.into(),
+                        }),
+                        contract: Some(contract),
+                        engram: Some(engram),
+                        ..Default::default()
+                    },
+                    ranks,
+                    payloads: vec![ew_payload, es_payload],
+                }
+            })
+            .collect();
+
+        let request = publish::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: model_id.into(),
+                hardware_identity: hardware_identity.into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments,
+            core_id,
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        publish::publish(&request, &key, publish::Destination::Directory(&core_dir)).unwrap();
+        (core_dir, publisher, pub_file)
+    }
+
+    /// Shared signed TP2 payload-format Engram core fixture used by distribution and Orbit tests.
+    pub(crate) fn build_signed_tp2_engram_core(
+        work_dir: &Path,
+        deployment_id: &str,
+        architecture: [u32; 2],
+        hardware_identity: &str,
+        export_id: &str,
+        core_id: [u8; 32],
+    ) -> (PathBuf, Publisher, PathBuf) {
+        build_signed_tp2_engram_core_with_deployments(
+            work_dir,
+            &[deployment_id],
+            architecture,
+            hardware_identity,
+            export_id,
+            core_id,
+            "EngramPeer",
+            "owner/engram-peer",
+            false,
+            None,
+        )
+    }
+
+    pub(crate) fn build_signed_two_deployment_tp2_engram_core(
+        work_dir: &Path,
+        export_id: &str,
+        core_id: [u8; 32],
+    ) -> (PathBuf, Publisher, PathBuf) {
+        build_signed_tp2_engram_core_with_deployments(
+            work_dir,
+            &["sm120-tp2-a", "sm120-tp2-b"],
+            [12, 0],
+            "sm120",
+            export_id,
+            core_id,
+            "EngramPeerMulti",
+            "owner/engram-peer-multi",
+            true,
+            None,
+        )
+    }
+    #[test]
+    fn peer_verification_engram_requirement_none_and_scales_only() {
+        use flare_helios::runtime_core::EngramPayloadRequirement;
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, _pub_file) = build_signed_tp2_engram_core(
+            temp.path(),
+            "sm120-tp2",
+            [12, 0],
+            "sm120",
+            "engram-peer-export",
+            [0x77; 32],
+        );
+        let primary = core_dir.join("model.safetensors");
+        let envelope = runtime_core::VerifiedCore::open_deployment_id(
+            &primary,
+            std::slice::from_ref(&publisher),
+            "sm120-tp2",
+            Some(1),
+        )
+        .unwrap()
+        .envelope_digest();
+
+        let make_plan = |files: Vec<FileSpec>| Plan {
+            version: VERSION,
+            rank: 1,
+            export: "engram-peer-export".into(),
+            primary: "model.safetensors".into(),
+            directory: String::new(),
+            files,
+            model: "owner/engram-peer".into(),
+            platform: "gb202".into(),
+            deployment_id: "sm120-tp2".into(),
+            tensor_parallel: 2,
+            publisher: publisher.clone(),
+            expected_envelope: envelope,
+            topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[10000, 10001], false).unwrap(),
+            streams: 1,
+            stage_only: false,
+            prestaged: false,
+            engram_requirement: String::new(),
+        };
+        let metadata = flare_helios::core::reader::Metadata::open(&core_dir).unwrap();
+        let all_files: Vec<String> = std::iter::once("model.safetensors".to_owned())
+            .chain(
+                metadata
+                    .locations
+                    .locations
+                    .iter()
+                    .filter(|location| !location.file.is_empty())
+                    .map(|location| location.file.clone()),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let stage_subset = |cache_dir: &Path, omit_weights: bool, omit_scales: bool| {
+            let root = Root::open(cache_dir).unwrap();
+            let model_key = core_cache::model_key("owner/engram-peer").unwrap();
+            let staging = root.stage(&model_key, "subset").unwrap();
+            let mut specs = Vec::new();
+            for rel in &all_files {
+                if (omit_weights && rel == "engram/weights.safetensors")
+                    || (omit_scales && rel == "engram/scales.safetensors")
+                {
+                    continue;
+                }
+                let src = core_dir.join(rel);
+                let dst = staging.directory().join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::copy(&src, &dst).unwrap();
+                let size = fs::metadata(&dst).unwrap().len();
+                specs.push(FileSpec {
+                    name: rel.clone(),
+                    size,
+                    ranges: vec![(0, size)],
+                });
+            }
+            let plan = make_plan(specs);
+            write_verified_marker(staging.directory(), &plan, 1, Some("sm120-tp2")).unwrap();
+            let entry = staging.commit().unwrap();
+            (root, entry, plan)
+        };
+        let progress = StartupProgress::silent();
+
+        // Case 1: Engram weights omitted, scales present -> ScalesOnly & None succeed; All fails.
+        let (root_so, entry_so, plan_so) =
+            stage_subset(&temp.path().join("cache-scales-only"), true, false);
+        let primary_so = entry_so.directory().join("model.safetensors");
+        assert!(verify_plan_metadata(&primary_so, &plan_so, 1, EngramPayloadRequirement::All).is_err());
+        verify_plan_metadata(&primary_so, &plan_so, 1, EngramPayloadRequirement::ScalesOnly)
+            .expect("ScalesOnly must verify peer core when only Engram weights are omitted");
+        verify_plan_metadata(&primary_so, &plan_so, 1, EngramPayloadRequirement::None)
+            .expect("None must verify peer core when only Engram weights are omitted");
+        assert!(resolve_warm_rank_entry(&root_so, &plan_so, 1, &progress, EngramPayloadRequirement::All).unwrap().is_none());
+        assert_eq!(
+            resolve_warm_rank_entry(&root_so, &plan_so, 1, &progress, EngramPayloadRequirement::ScalesOnly)
+                .unwrap()
+                .expect("scales-only warm entry must resolve for ScalesOnly")
+                .0
+                .id(),
+            entry_so.id()
+        );
+        assert_eq!(
+            resolve_warm_rank_entry(&root_so, &plan_so, 1, &progress, EngramPayloadRequirement::None)
+                .unwrap()
+                .expect("scales-only warm entry must resolve for None")
+                .0
+                .id(),
+            entry_so.id()
+        );
+
+        // Case 2: Both Engram weights and scales omitted -> None succeeds; All & ScalesOnly fail.
+        let (root_none, entry_none, plan_none) =
+            stage_subset(&temp.path().join("cache-diskless"), true, true);
+        let primary_none = entry_none.directory().join("model.safetensors");
+        assert!(verify_plan_metadata(&primary_none, &plan_none, 1, EngramPayloadRequirement::All).is_err());
+        assert!(verify_plan_metadata(&primary_none, &plan_none, 1, EngramPayloadRequirement::ScalesOnly).is_err());
+        verify_plan_metadata(&primary_none, &plan_none, 1, EngramPayloadRequirement::None)
+            .expect("None must verify peer core when both Engram weights and scales are omitted");
+        assert!(resolve_warm_rank_entry(&root_none, &plan_none, 1, &progress, EngramPayloadRequirement::All).unwrap().is_none());
+        assert!(resolve_warm_rank_entry(&root_none, &plan_none, 1, &progress, EngramPayloadRequirement::ScalesOnly).unwrap().is_none());
+        assert_eq!(
+            resolve_warm_rank_entry(&root_none, &plan_none, 1, &progress, EngramPayloadRequirement::None)
+                .unwrap()
+                .expect("fully diskless warm entry must resolve for None")
+                .0
+                .id(),
+            entry_none.id()
+        );
+
+        // Case 3 (B3 warm-path poisoning regression, reproducing repro.patch):
+        // With a full transfer plan and stale marker, tampering Engram weights must still be
+        // rejected on All even after None or ScalesOnly succeeds and writes its scoped marker!
+        for subset_req in [
+            EngramPayloadRequirement::None,
+            EngramPayloadRequirement::ScalesOnly,
+        ] {
+            let (root_mix, entry_mix, plan_mix) = stage_subset(
+                &temp.path().join(format!("cache-mixed-{subset_req:?}")),
+                false,
+                false,
+            );
+            let weights_path = entry_mix.directory().join("engram/weights.safetensors");
+            let mut tampered = fs::read(&weights_path).unwrap();
+            *tampered.last_mut().unwrap() ^= 1;
+            let mut perms = fs::metadata(&weights_path).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&weights_path, perms).unwrap();
+            fs::write(&weights_path, tampered).unwrap();
+
+            assert!(
+                !verified_marker_matches(entry_mix.directory(), &plan_mix, 1, Some("sm120-tp2")),
+                "All marker must be stale after weight tamper"
+            );
+            assert!(
+                resolve_warm_rank_entry(&root_mix, &plan_mix, 1, &progress, subset_req)
+                    .unwrap()
+                    .is_some(),
+                "{subset_req:?} lookup must succeed when only omitted Engram weights are tampered"
+            );
+            assert!(
+                !verified_marker_matches(entry_mix.directory(), &plan_mix, 1, Some("sm120-tp2")),
+                "{subset_req:?} lookup must never poison the All marker"
+            );
+            assert!(
+                resolve_warm_rank_entry(
+                    &root_mix,
+                    &plan_mix,
+                    1,
+                    &progress,
+                    EngramPayloadRequirement::All,
+                )
+                .unwrap()
+                .is_none(),
+                "subsequent All warm lookup after {subset_req:?} must reject corrupted weights"
+            );
+        }
+
+        // Case 4 (B3 None -> ScalesOnly warm-path poisoning regression):
+        let (root_ns, entry_ns, plan_ns) =
+            stage_subset(&temp.path().join("cache-none-to-scales"), false, false);
+        let scales_path = entry_ns.directory().join("engram/scales.safetensors");
+        let mut bad_scales = fs::read(&scales_path).unwrap();
+        *bad_scales.last_mut().unwrap() ^= 1;
+        let mut perms = fs::metadata(&scales_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&scales_path, perms).unwrap();
+        fs::write(&scales_path, bad_scales).unwrap();
+        assert!(
+            resolve_warm_rank_entry(&root_ns, &plan_ns, 1, &progress, EngramPayloadRequirement::None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve_warm_rank_entry(
+                &root_ns,
+                &plan_ns,
+                1,
+                &progress,
+                EngramPayloadRequirement::ScalesOnly,
+            )
+            .unwrap()
+            .is_none(),
+            "ScalesOnly warm lookup after None must reject corrupted scales"
+        );
+
+        // Case 5 (B3 cold-path receive_rank + requirement negotiation):
+        for cold_req in [
+            EngramPayloadRequirement::None,
+            EngramPayloadRequirement::ScalesOnly,
+        ] {
+            let cold_cache = temp.path().join(format!("cold-cache-{cold_req:?}"));
+            let mut specs = Vec::new();
+            let mut src_files = Vec::new();
+            let mut ordered_files = vec!["model.safetensors".to_owned()];
+            for rel in &all_files {
+                if rel != "model.safetensors" {
+                    ordered_files.push(rel.clone());
+                }
+            }
+            for rel in &ordered_files {
+                let p = core_dir.join(rel);
+                let size = fs::metadata(&p).unwrap().len();
+                specs.push(FileSpec {
+                    name: rel.clone(),
+                    size,
+                    ranges: vec![(0, size)],
+                });
+                src_files.push(Arc::new(File::open(&p).unwrap()));
+            }
+            let network: Vec<TcpListener> = (0..2)
+                .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let ports: Vec<u16> = network.iter().map(|l| l.local_addr().unwrap().port()).collect();
+            let topology =
+                Topology::plan(&vec![b"a 127.0.0.1/8 -
+".to_vec(); 2], &ports, false).unwrap();
+            let source = Source::start(
+                vec![Vec::new(), src_files],
+                vec![Vec::new(), specs.clone()],
+                1,
+            )
+            .unwrap();
+            let mut relays = Vec::new();
+            for (r, listener) in network.into_iter().enumerate() {
+                relays.push(
+                    Relay::start(r, 1, topology.clone(), listener, if r == 0 { source.port } else { 0 }).unwrap(),
+                );
+            }
+            let mut cold_plan = make_plan(specs);
+            cold_plan.topology = topology;
+            cold_plan.engram_requirement = "all".into();
+
+            // Cold receive with None/ScalesOnly commits entry with scoped marker ONLY.
+            let cold_entry =
+                receive_rank(&cold_cache, &cold_plan, &relays[1], &progress, 1, cold_req).unwrap();
+            assert!(
+                !cold_entry.directory().join(VERIFIED_MARKER).exists(),
+                "cold {cold_req:?} must not stamp entry-wide .flare-verified.json"
+            );
+            assert!(
+                cold_entry
+                    .directory()
+                    .join(scoped_rank_marker_name(1, Some("sm120-tp2"), cold_req))
+                    .is_file(),
+                "cold {cold_req:?} must stamp requirement-scoped marker"
+            );
+
+            // Tamper the unverified Engram weights file -> subsequent All warm lookup must reject!
+            let w_path = cold_entry.directory().join("engram/weights.safetensors");
+            let mut w_bad = fs::read(&w_path).unwrap();
+            *w_bad.last_mut().unwrap() ^= 1;
+            let mut perms = fs::metadata(&w_path).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&w_path, perms).unwrap();
+            fs::write(&w_path, w_bad).unwrap();
+
+            let cold_root = Root::open(&cold_cache).unwrap();
+            assert!(
+                resolve_warm_rank_entry(
+                    &cold_root,
+                    &cold_plan,
+                    1,
+                    &progress,
+                    EngramPayloadRequirement::All,
+                )
+                .unwrap()
+                .is_none(),
+                "All warm lookup after cold {cold_req:?} must reject corrupted weights"
+            );
+            drop(cold_entry);
+            for relay in relays {
+                relay.finish().unwrap();
+            }
+            source.finish().unwrap();
+        }
+
+        // Case 6 (B3 plan requirement negotiation):
+        let mut none_plan = make_plan(Vec::new());
+        none_plan.engram_requirement = "none".into();
+        let err_neg = resolve_warm_rank_entry(
+            &root_none,
+            &none_plan,
+            1,
+            &progress,
+            EngramPayloadRequirement::All,
+        )
+        .err()
+        .expect("All peer must reject a None plan fail-closed")
+        .to_string();
+        assert!(err_neg.contains("does not satisfy"), "{err_neg}");
+        assert!(
+            resolve_warm_rank_entry(
+                &root_none,
+                &none_plan,
+                1,
+                &progress,
+                EngramPayloadRequirement::ScalesOnly,
+            )
+            .is_err(),
+            "ScalesOnly peer must reject a None plan fail-closed"
+        );
+    }
+
+    #[test]
+    fn b3_three_rank_barrier_rejects_incompatible_engram_requirement_before_ready() {
+        use clap::Parser;
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "BarrierTest".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let rendezvous = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rdv_addr = rendezvous.local_addr().unwrap().to_string();
+
+        let coord_pub = publisher.clone();
+        let coordinator = thread::spawn(move || -> (bool, bool) {
+            let net0 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peers: Vec<Option<TcpStream>> = vec![None, None, None];
+            let mut ports = [net0.local_addr().unwrap().port(), 0, 0];
+            let mut specs = vec![b"a 127.0.0.1/8 -\n".to_vec(); 3];
+            for _ in 0..2 {
+                let (mut sock, _) = rendezvous.accept().unwrap();
+                configure(&sock, Duration::from_secs(5)).unwrap();
+                let join: Join = read(&mut sock).unwrap();
+                ports[join.rank] = join.endpoint.port;
+                specs[join.rank] = join.endpoint.record.clone();
+                peers[join.rank] = Some(sock);
+            }
+            let topology = Topology::plan(&specs, &ports, false).unwrap();
+            for rank in 1..3usize {
+                let plan = Plan {
+                    version: VERSION,
+                    rank,
+                    export: "barrier-export".into(),
+                    model: "barrier-model".into(),
+                    platform: "sm120".into(),
+                    tensor_parallel: 3,
+                    deployment_id: "sm120-tp3".into(),
+                    expected_envelope: [0x11; 32],
+                    primary: "model.safetensors".into(),
+                    directory: String::new(),
+                    files: vec![FileSpec {
+                        name: "model.safetensors".into(),
+                        size: 64,
+                        ranges: vec![(0, 64)],
+                    }],
+                    publisher: coord_pub.clone(),
+                    topology: topology.clone(),
+                    streams: 1,
+                    stage_only: false,
+                    prestaged: false,
+                    engram_requirement: "none".into(),
+                };
+                write(peers[rank].as_mut().unwrap(), &plan).unwrap();
+            }
+            let r1_ready = expect(peers[1].as_mut().unwrap(), "ready").is_ok();
+            let r2_ready = expect(peers[2].as_mut().unwrap(), "ready").is_ok();
+            (r1_ready, r2_ready)
+        });
+
+        let spawn_peer = |rank: usize, remote: Option<&str>| {
+            let rdv = rdv_addr.clone();
+            let remote = remote.map(str::to_owned);
+            thread::spawn(move || -> Result<(), String> {
+                let mut argv = vec![
+                    "flare".to_owned(),
+                    "run".to_owned(),
+                    "--rank".to_owned(),
+                    rank.to_string(),
+                    "--rendezvous".to_owned(),
+                    rdv,
+                ];
+                if let Some(addr) = remote {
+                    argv.push("--embedding-table-remote".to_owned());
+                    argv.push(addr);
+                }
+                let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+                let crate::cli::Command::Run(mut run) = cli.command else {
+                    panic!("expected run");
+                };
+                let net = TcpListener::bind("127.0.0.1:0").unwrap();
+                let ep = Endpoint {
+                    port: net.local_addr().unwrap().port(),
+                    record: b"a 127.0.0.1/8 -\n".to_vec(),
+                };
+                let mut progress = StartupProgress::silent();
+                let cap = runtime_core::RankCapability::default();
+                peer_on(&mut run, &mut progress, (net, ep), cap)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        };
+
+        let p1 = spawn_peer(1, Some("127.0.0.1:29700"));
+        let p2 = spawn_peer(2, None);
+
+        let (r1_ready, r2_ready) = coordinator.join().unwrap();
+        assert!(r1_ready, "compatible rank 1 must reach ready");
+        assert!(
+            !r2_ready,
+            "incompatible rank 2 must reject plan BEFORE announcing ready"
+        );
+        let r2_err = p2.join().unwrap().unwrap_err();
+        assert!(
+            r2_err.contains("does not satisfy local requirement (all)"),
+            "expected pre-barrier requirement error on rank 2, got: {r2_err}"
+        );
+        assert!(p1.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn f3_join_engram_requirement_wire_compat() {
+        let older_json = r#"{"version":5,"rank":1,"endpoint":{"port":1234,"record":[97]}}"#;
+        let older: Join = serde_json::from_str(older_json).unwrap();
+        assert_eq!(
+            parse_engram_requirement_tag(older.engram_requirement.as_deref()),
+            Some(runtime_core::EngramPayloadRequirement::All)
+        );
+        let newer = Join {
+            version: VERSION,
+            rank: 1,
+            endpoint: Endpoint {
+                port: 1234,
+                record: vec![97],
+            },
+            capability: runtime_core::RankCapability::default(),
+            engram_requirement: Some("scales-only".into()),
+            engram_workers: Some(8),
+            engram_cache_budget: Some(encode_engram_cache_budget(Some(512 << 20))),
+            verify_weights: Some(false),
+            engram_storage: Some("disk".into()),
+        };
+        let encoded = serde_json::to_string(&newer).unwrap();
+        let decoded: Join = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            parse_engram_requirement_tag(decoded.engram_requirement.as_deref()),
+            Some(runtime_core::EngramPayloadRequirement::ScalesOnly)
+        );
+        assert_eq!(decoded.engram_workers, Some(8));
+        assert_eq!(
+            decode_engram_cache_budget(decoded.engram_cache_budget.as_deref().unwrap()).unwrap(),
+            Some(512 << 20)
+        );
+        assert_eq!(decode_engram_cache_budget("auto").unwrap(), None);
+        assert_eq!(older.engram_workers, None);
+        assert_eq!(older.engram_cache_budget, None);
+    }
+
+    #[test]
+    fn s5_join_cache_only_propagation_and_auto_override_in_cluster_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, _pub_file) = build_signed_tp2_engram_core(
+            temp.path(),
+            "sm120-tp2",
+            [12, 0],
+            "sm120",
+            "engram-s5-cache-export",
+            [0x72; 32],
+        );
+        let primary = core_dir.join("model.safetensors");
+        let base_cands = runtime_core::VerifiedCore::deployment_capabilities(
+            &primary,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        assert_eq!(base_cands.len(), 1);
+        let mut alt = base_cands[0].clone();
+        alt.deployment_id = "sm120-tp2-alt".into();
+        alt.index = 1;
+        let candidates = vec![base_cands[0].clone(), alt];
+
+        // Rank 0 configures explicit `--embedding-table-cache-size 0` and 1 worker.
+        let mut r0_opts = runtime_core::LoadOptions::default();
+        r0_opts.embedding_table_remote = Some("127.0.0.1:29700".into());
+        r0_opts.embedding_table_workers = Some(1);
+        r0_opts.embedding_table_cache_bytes = Some(0);
+
+        let dev = runtime_core::DeviceCapability {
+            architecture: [12, 0],
+            multi_processor_count: Some(188),
+            integrated: false,
+            memory: runtime_core::MemorySnapshot {
+                free: 94 << 30,
+                total: 96 << 30,
+            },
+        };
+        let r0_cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 32 << 30,
+                total: 64 << 30,
+            }),
+            page_size: None,
+        };
+        // Rank 1 has 1.5 GiB free host RAM: fits 0-byte cache, rejects 2 GiB explicit cache and
+        // rejects `auto` (which defaults to 4 GiB on discrete GPUs), while workers stay equal (1).
+        let r1_cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 1536 << 20,
+                total: 64 << 30,
+            }),
+            page_size: None,
+        };
+        let caps = [r0_cap, r1_cap.clone()];
+
+        let wire_join = |cache_budget: Option<u64>| -> Join {
+            let msg = Join {
+                version: VERSION,
+                rank: 1,
+                endpoint: Endpoint {
+                    port: 1234,
+                    record: vec![97],
+                },
+                capability: r1_cap.clone(),
+                engram_requirement: Some("none".into()),
+                engram_workers: Some(1),
+                engram_cache_budget: Some(encode_engram_cache_budget(cache_budget)),
+                verify_weights: Some(false),
+                engram_storage: None,
+            };
+            let json = serde_json::to_string(&msg).unwrap();
+            serde_json::from_str(&json).unwrap()
+        };
+
+        // 1. Control: equal workers (1) + explicit 0 cache on peer -> feasible.
+        let r1_zero = apply_join_engram_options(&r0_opts, &wire_join(Some(0))).unwrap();
+        assert_eq!(r1_zero.embedding_table_workers, Some(1));
+        assert_eq!(r1_zero.embedding_table_cache_bytes, Some(0));
+        assert!(
+            runtime_core::select_cluster_deployment_per_rank(
+                &candidates,
+                Some(2),
+                &caps,
+                &[r0_opts.clone(), r1_zero],
+            )
+            .is_ok()
+        );
+
+        // 2. Explicit large peer cache (2 GiB) with equal workers (1) -> infeasible on rank 1.
+        let r1_2g = apply_join_engram_options(&r0_opts, &wire_join(Some(2 << 30))).unwrap();
+        assert_eq!(r1_2g.embedding_table_workers, Some(1));
+        assert_eq!(r1_2g.embedding_table_cache_bytes, Some(2 << 30));
+        assert!(
+            runtime_core::select_cluster_deployment_per_rank(
+                &candidates,
+                Some(2),
+                &caps,
+                &[r0_opts.clone(), r1_2g],
+            )
+            .is_err()
+        );
+
+        // 3. Peer `auto` cache budget (`None`) overrides rank 0's explicit `0` budget -> defaults to
+        //    4 GiB discrete cache on rank 1 -> infeasible on 1.5 GiB free host RAM.
+        let r1_auto = apply_join_engram_options(&r0_opts, &wire_join(None)).unwrap();
+        assert_eq!(r1_auto.embedding_table_workers, Some(1));
+        assert_eq!(r1_auto.embedding_table_cache_bytes, None);
+        assert!(
+            runtime_core::select_cluster_deployment_per_rank(
+                &candidates,
+                Some(2),
+                &caps,
+                &[r0_opts, r1_auto],
+            )
+            .is_err()
+        );
+    }
+
+
+    #[test]
+    fn r6_s4_end_to_end_join_negotiation_and_cold_partial_relay_transfer() {
+        use flare_helios::runtime_core::EngramPayloadRequirement;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, pub_file) = build_signed_two_deployment_tp2_engram_core(
+            temp.path(),
+            "r6-s4-e2e-export",
+            [0x74; 32],
+        );
+        let primary = core_dir.join("model.safetensors");
+        let dev = runtime_core::DeviceCapability {
+            architecture: [12, 0],
+            multi_processor_count: Some(188),
+            integrated: false,
+            memory: runtime_core::MemorySnapshot {
+                free: 94 << 30,
+                total: 96 << 30,
+            },
+        };
+        let r0_cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 32 << 30,
+                total: 64 << 30,
+            }),
+            page_size: None,
+        };
+        let r1_cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 1536 << 20,
+                total: 64 << 30,
+            }),
+            page_size: None,
+        };
+
+        let make_endpoint = || -> (TcpListener, Endpoint) {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            (
+                l,
+                Endpoint {
+                    port,
+                    record: b"a 127.0.0.1/8 -\n".to_vec(),
+                },
+            )
+        };
+
+        let run_e2e = |case_name: &str,
+                       resident_scales: bool,
+                       peer_cache_bytes: Option<u64>|
+         -> Result<PathBuf, String> {
+            let case_dir = temp.path().join(case_name);
+            let peer_cache = case_dir.join("peer-cache");
+            fs::create_dir_all(&peer_cache).unwrap();
+
+            let rdv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let rdv_addr = rdv_listener.local_addr().unwrap().to_string();
+
+            let mut r0_args = Run::orbit_defaults();
+            r0_args.rank = Some(0);
+            r0_args.rendezvous = Some(rdv_addr.clone());
+            r0_args.transfer_streams = Some(1);
+            r0_args.serving.embedding_table_remote = Some("127.0.0.1:29700".into());
+            r0_args.serving.embedding_table_resident_scales = resident_scales;
+            r0_args.serving.embedding_table_workers = Some(1);
+            r0_args.serving.embedding_table_cache_size = Some(0);
+            r0_args.serving.publisher_keys = vec![pub_file.clone()];
+            r0_args.serving.trust_store = Some(case_dir.join("r0-trust.toml"));
+            r0_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            r0_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let mut r1_args = Run::orbit_defaults();
+            r1_args.rank = Some(1);
+            r1_args.rendezvous = Some(rdv_addr);
+            r1_args.serving.embedding_table_remote = Some("127.0.0.1:29700".into());
+            r1_args.serving.embedding_table_resident_scales = resident_scales;
+            r1_args.serving.embedding_table_workers = Some(1);
+            r1_args.serving.embedding_table_cache_size = peer_cache_bytes;
+            r1_args.serving.hub.core_cache = Some(peer_cache.clone());
+            r1_args.serving.publisher_keys = vec![pub_file.clone()];
+            r1_args.serving.trust_store = Some(case_dir.join("r1-trust.toml"));
+            r1_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            r1_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let req = if resident_scales {
+                EngramPayloadRequirement::ScalesOnly
+            } else {
+                EngramPayloadRequirement::None
+            };
+            let verified = runtime_core::VerifiedCore::open_deployment_id_with_engram_requirement(
+                &primary,
+                std::slice::from_ref(&publisher),
+                "sm120-tp2-a",
+                None,
+                req,
+            )
+            .unwrap();
+            let core = verified.authorize("local-development", false).unwrap();
+            let r0_net = make_endpoint();
+            let r1_net = make_endpoint();
+            let r1_cap_bg = r1_cap.clone();
+
+            let peer_handle = thread::spawn(move || {
+                let mut p_prog = StartupProgress::silent();
+                peer_on(&mut r1_args, &mut p_prog, r1_net, r1_cap_bg)
+            });
+            let r0_prog = StartupProgress::silent();
+            let r0_res = root_on(
+                core,
+                &publisher,
+                &primary,
+                &r0_args,
+                &r0_prog,
+                rdv_listener,
+                r0_net,
+                r0_cap.clone(),
+            );
+            let r1_res = peer_handle.join().unwrap();
+            match (r0_res, r1_res) {
+                (Ok(_), Ok(received)) => Ok(received.lease.as_ref().unwrap().directory().to_path_buf()),
+                (Err(e), _) => Err(e.to_string()),
+                (Ok(_), Err(e)) => Err(e.to_string()),
+            }
+        };
+
+        let peer_dir_none = run_e2e("e2e-none-0", false, Some(0))
+            .expect("explicit 0 cache must fit over real root_on + peer_on");
+        assert!(peer_dir_none.join("model.safetensors").is_file());
+        assert!(
+            !peer_dir_none.join("engram/sm120-tp2-a-weights.safetensors").exists()
+                && !peer_dir_none.join("engram/sm120-tp2-b-weights.safetensors").exists(),
+            "omitted Engram weights must not appear on disk in peer cache for None mode"
+        );
+        assert!(
+            !peer_dir_none.join("engram/sm120-tp2-a-scales.safetensors").exists()
+                && !peer_dir_none.join("engram/sm120-tp2-b-scales.safetensors").exists(),
+            "omitted Engram scales must not appear on disk in peer cache for None mode"
+        );
+
+        let peer_dir_scales = run_e2e("e2e-scales-0", true, Some(0))
+            .expect("explicit 0 cache with resident scales must fit over real root_on + peer_on");
+        assert!(peer_dir_scales.join("model.safetensors").is_file());
+        assert!(
+            !peer_dir_scales.join("engram/sm120-tp2-a-weights.safetensors").exists()
+                && !peer_dir_scales.join("engram/sm120-tp2-b-weights.safetensors").exists(),
+            "omitted Engram weights must not appear on disk in peer cache for ScalesOnly mode"
+        );
+        assert!(
+            peer_dir_scales.join("engram/sm120-tp2-a-scales.safetensors").is_file()
+                || peer_dir_scales.join("engram/sm120-tp2-b-scales.safetensors").is_file(),
+            "expected Engram scale file must be transferred and present on disk for ScalesOnly mode"
+        );
+
+        let err_2g = run_e2e("e2e-none-2g", false, Some(2 << 30))
+            .err()
+            .expect("2 GiB peer cache must fail real Join deployment negotiation");
+        assert!(
+            err_2g.contains("exceed") || err_2g.contains("memory") || err_2g.contains("fit") || err_2g.contains("deployment"),
+            "unexpected 2 GiB rejection error: {err_2g}"
+        );
+
+        let err_auto = run_e2e("e2e-none-auto", false, None)
+            .err()
+            .expect("peer auto cache must override rank 0 zero and fail real Join negotiation");
+        assert!(
+            err_auto.contains("exceed") || err_auto.contains("memory") || err_auto.contains("fit") || err_auto.contains("deployment"),
+            "unexpected auto rejection error: {err_auto}"
+        );
+    }
+
+    #[test]
+    fn b7_rejected_peer_options_do_not_transfer_or_publish_partial_core_in_cold_warm_or_stage_only() {
+        use flare_helios::runtime_core::EngramPayloadRequirement;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, pub_file) = build_signed_two_deployment_tp2_engram_core(
+            temp.path(),
+            "b7-peer-reject-export",
+            [0x75; 32],
+        );
+        let primary = core_dir.join("model.safetensors");
+        let dev = runtime_core::DeviceCapability {
+            architecture: [12, 0],
+            multi_processor_count: Some(188),
+            integrated: false,
+            memory: runtime_core::MemorySnapshot {
+                free: 94 << 30,
+                total: 96 << 30,
+            },
+        };
+        let cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 32 << 30,
+                total: 64 << 30,
+            }),
+            page_size: Some(4096),
+        };
+        let make_endpoint = || -> (TcpListener, Endpoint) {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            (
+                l,
+                Endpoint {
+                    port,
+                    record: b"a 127.0.0.1/8 -
+".to_vec(),
+                },
+            )
+        };
+
+        let run_pair = |case_dir: &Path,
+                        peer_cache: &Path,
+                        peer_verify: bool,
+                        peer_storage: Option<flare_helios::engram::Storage>,
+                        stage_only: bool|
+         -> (Result<(), String>, Result<(), String>) {
+            let rdv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let rdv_addr = rdv_listener.local_addr().unwrap().to_string();
+
+            let mut r0_args = Run::orbit_defaults();
+            r0_args.rank = Some(0);
+            r0_args.rendezvous = Some(rdv_addr.clone());
+            r0_args.transfer_streams = Some(1);
+            r0_args.stage_only = stage_only;
+            r0_args.serving.embedding_table_remote = Some("127.0.0.1:29700".into());
+            r0_args.serving.embedding_table_resident_scales = false;
+            r0_args.serving.embedding_table_workers = Some(1);
+            r0_args.serving.embedding_table_cache_size = Some(0);
+            r0_args.serving.publisher_keys = vec![pub_file.clone()];
+            r0_args.serving.trust_store = Some(case_dir.join("r0-trust.toml"));
+            r0_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            r0_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let mut r1_args = Run::orbit_defaults();
+            r1_args.rank = Some(1);
+            r1_args.rendezvous = Some(rdv_addr);
+            r1_args.stage_only = stage_only;
+            r1_args.serving.verify_weights = peer_verify;
+            r1_args.serving.embedding_table_remote = Some("127.0.0.1:29700".into());
+            r1_args.serving.embedding_table_resident_scales = false;
+            r1_args.serving.embedding_table_storage = peer_storage;
+            r1_args.serving.embedding_table_workers = Some(1);
+            r1_args.serving.embedding_table_cache_size = Some(0);
+            r1_args.serving.hub.core_cache = Some(peer_cache.to_path_buf());
+            r1_args.serving.publisher_keys = vec![pub_file.clone()];
+            r1_args.serving.trust_store = Some(case_dir.join("r1-trust.toml"));
+            r1_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            r1_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let verified = runtime_core::VerifiedCore::open_deployment_id_with_engram_requirement(
+                &primary,
+                std::slice::from_ref(&publisher),
+                "sm120-tp2-a",
+                None,
+                EngramPayloadRequirement::None,
+            )
+            .unwrap();
+            let core = verified.authorize("local-development", false).unwrap();
+            let r0_net = make_endpoint();
+            let r1_net = make_endpoint();
+            let cap_r1 = cap.clone();
+
+            let peer_handle = thread::spawn(move || {
+                let mut p_prog = StartupProgress::silent();
+                peer_on(&mut r1_args, &mut p_prog, r1_net, cap_r1).map(|_| ()).map_err(|e| e.to_string())
+            });
+            let r0_prog = StartupProgress::silent();
+            let r0_res = root_on(
+                core,
+                &publisher,
+                &primary,
+                &r0_args,
+                &r0_prog,
+                rdv_listener,
+                r0_net,
+                cap.clone(),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            let r1_res = peer_handle.join().unwrap();
+            (r0_res, r1_res)
+        };
+
+        // 1. Cold cache + peer --verify-weights + remote omitted planes (and --stage-only variant):
+        //    both ranks must fail with actionable errors and leave the peer cache completely empty.
+        for (name, stage_only, peer_verify, peer_storage) in [
+            ("cold-verify", false, true, None),
+            ("cold-stage-only-verify", true, true, None),
+            ("cold-ram-conflict", false, false, Some(flare_helios::engram::Storage::Ram)),
+            ("cold-hybrid-stage-only", true, false, Some(flare_helios::engram::Storage::Hybrid)),
+        ] {
+            let case_dir = temp.path().join(name);
+            let peer_cache = case_dir.join("peer-cache");
+            fs::create_dir_all(&peer_cache).unwrap();
+            let (r0_res, r1_res) = run_pair(&case_dir, &peer_cache, peer_verify, peer_storage, stage_only);
+            let r0_err = r0_res.expect_err(&format!("{name}: rank 0 must receive actionable error"));
+            let r1_err = r1_res.expect_err(&format!("{name}: rank 1 must reject conflicting options"));
+            assert!(
+                !r0_err.contains("failed to fill whole buffer"),
+                "{name}: rank 0 must get actionable error, not raw EOF: {r0_err}"
+            );
+            if peer_verify {
+                assert!(r0_err.contains("--verify-weights"), "{name} r0={r0_err}");
+                assert!(r1_err.contains("--verify-weights"), "{name} r1={r1_err}");
+            } else {
+                assert!(r0_err.contains("RAM or hybrid"), "{name} r0={r0_err}");
+                assert!(r1_err.contains("RAM or hybrid"), "{name} r1={r1_err}");
+            }
+            let entries: Vec<_> = fs::read_dir(&peer_cache).unwrap().collect();
+            assert!(
+                entries.is_empty(),
+                "{name}: rejected peer must not write partial model, markers, or refs into fresh cache: {entries:?}"
+            );
+        }
+
+        // 2. Warm cache: establish a valid prior default + source ref first, then run a rejected
+        //    peer launch and assert the prior default & source refs stay byte-for-byte intact.
+        let warm_dir = temp.path().join("warm-case");
+        let warm_cache = warm_dir.join("peer-cache");
+        fs::create_dir_all(&warm_cache).unwrap();
+        let (ok0, ok1) = run_pair(&warm_dir, &warm_cache, false, None, false);
+        assert!(ok0.is_ok() && ok1.is_ok(), "warm baseline failed: r0={ok0:?} r1={ok1:?}");
+        let refs_dir = warm_cache.join("refs");
+        let default_ref = refs_dir.join("owner_2Fengram-peer-multi");
+        let before_default = fs::read(&default_ref).expect("baseline must publish default ref");
+        let mut before_refs: Vec<(String, Vec<u8>)> = fs::read_dir(&refs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        before_refs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let (rej0, rej1) = run_pair(&warm_dir.join("rej"), &warm_cache, true, None, false);
+        let rej0_err = rej0.expect_err("warm rejected launch must fail rank 0");
+        let rej1_err = rej1.expect_err("warm rejected launch must fail rank 1");
+        assert!(rej0_err.contains("--verify-weights"), "{rej0_err}");
+        assert!(rej1_err.contains("--verify-weights"), "{rej1_err}");
+        assert_eq!(fs::read(&default_ref).unwrap(), before_default, "prior default ref must stay intact");
+        let mut after_refs: Vec<(String, Vec<u8>)> = fs::read_dir(&refs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        after_refs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(after_refs, before_refs, "prior source and default refs must remain unchanged");
+    }
+
+    #[test]
+    fn s3_asymmetric_peer_workers_enforced_over_real_tcp_join() {
+        use flare_helios::runtime_core::EngramPayloadRequirement;
+
+        // Build a two-deployment TP2 core with real prefill token capacity (4096 tokens * 8 heads
+        // * 264 row bytes => ~8.65 MiB remote scratch per worker: 1 worker ~8.7 MiB, 8 workers ~69 MiB).
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, publisher, pub_file) = build_signed_tp2_engram_core_with_deployments(
+            temp.path(),
+            &["sm120-tp2-a", "sm120-tp2-b"],
+            [12, 0],
+            "sm120",
+            "s3-workers-export",
+            [0x76; 32],
+            "EngramWorkers",
+            "owner/engram-workers",
+            true,
+            Some(4096),
+        );
+        let primary = core_dir.join("model.safetensors");
+        let dev = runtime_core::DeviceCapability {
+            architecture: [12, 0],
+            multi_processor_count: Some(188),
+            integrated: false,
+            memory: runtime_core::MemorySnapshot {
+                free: 94 << 30,
+                total: 96 << 30,
+            },
+        };
+        let r0_cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 32 << 30,
+                total: 64 << 30,
+            }),
+            page_size: Some(4096),
+        };
+        let cands = runtime_core::VerifiedCore::deployment_capabilities(
+            &primary,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        let mut opts_1w = runtime_core::LoadOptions::default();
+        opts_1w.embedding_table_remote = Some("127.0.0.1:29700".into());
+        opts_1w.embedding_table_resident_scales = Some(false);
+        opts_1w.embedding_table_cache_bytes = Some(0);
+        opts_1w.embedding_table_workers = Some(1);
+        let mut opts_8w = opts_1w.clone();
+        opts_8w.embedding_table_workers = Some(8);
+        let low = cands[0].engram_host_bytes(Some(1), false, &opts_1w).unwrap();
+        let high = cands[0].engram_host_bytes(Some(1), false, &opts_8w).unwrap();
+        assert!(high > low, "8 workers must require strictly more host RAM than 1 worker ({high} vs {low})");
+        let mid_peer_ram = (low + high) / 2;
+        let r1_cap = runtime_core::RankCapability {
+            device: Some(dev),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: mid_peer_ram,
+                total: 64 << 30,
+            }),
+            page_size: Some(4096),
+        };
+        let make_endpoint = || -> (TcpListener, Endpoint) {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            (
+                l,
+                Endpoint {
+                    port,
+                    record: b"a 127.0.0.1/8 -
+".to_vec(),
+                },
+            )
+        };
+
+        let run_workers = |case_name: &str, peer_workers: usize| -> Result<(), String> {
+            let case_dir = temp.path().join(case_name);
+            let peer_cache = case_dir.join("peer-cache");
+            fs::create_dir_all(&peer_cache).unwrap();
+            let rdv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let rdv_addr = rdv_listener.local_addr().unwrap().to_string();
+
+            let mut r0_args = Run::orbit_defaults();
+            r0_args.rank = Some(0);
+            r0_args.rendezvous = Some(rdv_addr.clone());
+            r0_args.transfer_streams = Some(1);
+            r0_args.serving.embedding_table_remote = Some("127.0.0.1:29700".into());
+            r0_args.serving.embedding_table_resident_scales = false;
+            r0_args.serving.embedding_table_workers = Some(1);
+            r0_args.serving.embedding_table_cache_size = Some(0);
+            r0_args.serving.publisher_keys = vec![pub_file.clone()];
+            r0_args.serving.trust_store = Some(case_dir.join("r0-trust.toml"));
+            r0_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            r0_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let mut r1_args = Run::orbit_defaults();
+            r1_args.rank = Some(1);
+            r1_args.rendezvous = Some(rdv_addr);
+            r1_args.serving.embedding_table_remote = Some("127.0.0.1:29700".into());
+            r1_args.serving.embedding_table_resident_scales = false;
+            r1_args.serving.embedding_table_workers = Some(peer_workers);
+            r1_args.serving.embedding_table_cache_size = Some(0);
+            r1_args.serving.hub.core_cache = Some(peer_cache);
+            r1_args.serving.publisher_keys = vec![pub_file.clone()];
+            r1_args.serving.trust_store = Some(case_dir.join("r1-trust.toml"));
+            r1_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+            r1_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+            let verified = runtime_core::VerifiedCore::open_deployment_id_with_engram_requirement(
+                &primary,
+                std::slice::from_ref(&publisher),
+                "sm120-tp2-a",
+                None,
+                EngramPayloadRequirement::None,
+            )
+            .unwrap();
+            let core = verified.authorize("local-development", false).unwrap();
+            let r0_net = make_endpoint();
+            let r1_net = make_endpoint();
+            let cap_r1 = r1_cap.clone();
+
+            let peer_handle = thread::spawn(move || {
+                let mut p_prog = StartupProgress::silent();
+                peer_on(&mut r1_args, &mut p_prog, r1_net, cap_r1).map(|_| ()).map_err(|e| e.to_string())
+            });
+            let r0_prog = StartupProgress::silent();
+            let r0_res = root_on(
+                core,
+                &publisher,
+                &primary,
+                &r0_args,
+                &r0_prog,
+                rdv_listener,
+                r0_net,
+                r0_cap.clone(),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            let r1_res = peer_handle.join().unwrap();
+            r0_res.and(r1_res)
+        };
+
+        // 1 worker on peer fits cleanly inside 48 MiB free RAM.
+        run_workers("peer-1w", 1)
+            .expect("1 worker on peer with 0 cache must fit inside 48 MiB peer RAM");
+
+        // 8 workers on peer exceeds 48 MiB free RAM and MUST be rejected during Join negotiation
+        // (dropping `engram_workers` from Join falls back to rank 0's 1 worker and spuriously passes).
+        let err_8w = run_workers("peer-8w", 8)
+            .err()
+            .expect("8 workers on peer must fail real Join negotiation in 48 MiB peer RAM");
+        assert!(
+            err_8w.contains("memory") || err_8w.contains("fit") || err_8w.contains("deployment"),
+            "unexpected 8-worker rejection: {err_8w}"
+        );
+    }
 }
 
 #[cfg(test)]

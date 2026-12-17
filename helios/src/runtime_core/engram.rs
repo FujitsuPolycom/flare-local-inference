@@ -67,6 +67,42 @@ pub(super) fn spans(
     Ok(result)
 }
 
+/// Sentinel prefix for Engram spans intentionally omitted from local disk in remote mode.
+pub(super) const REMOTE_SPAN_PREFIX: &str = "remote:";
+
+fn span_payload_id(span: &wire::Span) -> Option<[u8; 32]> {
+    let raw = span
+        .filename
+        .strip_prefix(REMOTE_SPAN_PREFIX)
+        .unwrap_or(span.filename.as_str());
+    crate::core::PayloadId::parse(raw).ok().map(|id| *id.as_bytes())
+}
+
+/// Compute the canonical `FLENG\x01` `logical_table_id` for a wire `EngramTable`.
+pub fn logical_table_id(model_identity: &str, table: &wire::EngramTable) -> Result<[u8; 32]> {
+    let encoding = if table.encoding == wire::engram_table::Encoding::Unspecified as i32 {
+        wire::engram_table::Encoding::Fp8E4m3E8m0 as i32
+    } else {
+        table.encoding
+    };
+    let hash = table
+        .hash
+        .as_ref()
+        .ok_or_else(|| invalid("Engram table lacks hash geometry"))?;
+    Ok(crate::engram::remote::compute_logical_table_id(
+        model_identity,
+        table.layer,
+        table.rows,
+        encoding,
+        table.global_scale,
+        hash.method,
+        &hash.orders,
+        &hash.multipliers,
+        &hash.primes,
+        &hash.offsets,
+    ))
+}
+
 fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) -> Result<()> {
     if table.shards.is_empty() {
         return Ok(());
@@ -179,7 +215,19 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn decode<F: super::payload::Files>(
+    value: wire::Engram,
+    archive: &F,
+    cores: &[Core],
+    rank: usize,
+    world: usize,
+) -> Result<Index> {
+    decode_for_model("", value, archive, cores, rank, world)
+}
+
+pub(super) fn decode_for_model<F: super::payload::Files>(
+    model_identity: &str,
     value: wire::Engram,
     archive: &F,
     cores: &[Core],
@@ -283,6 +331,7 @@ pub(super) fn decode<F: super::payload::Files>(
                 return Err(invalid("n-gram prefetch mailbox aliases another binding"));
             }
         }
+        let logical_id = logical_table_id(model_identity, &table)?;
         let geometry = table
             .hash
             .ok_or_else(|| invalid("Engram table lacks hash geometry"))?;
@@ -312,8 +361,11 @@ pub(super) fn decode<F: super::payload::Files>(
         {
             return Err(invalid("invalid identity Engram geometry"));
         }
-        let make_plane = |segments: &[(u64, Option<wire::Span>)], row_bytes: usize| -> Result<Plane> {
+        let make_plane = |segments: &[(u64, Option<wire::Span>)],
+                          row_bytes: usize|
+         -> Result<(Plane, Vec<crate::engram::remote::SignedSliceRange>)> {
             let mut built = Vec::with_capacity(segments.len());
+            let mut ranges = Vec::with_capacity(segments.len());
             for (stored_rows, span) in segments {
                 let span = span
                     .as_ref()
@@ -321,44 +373,85 @@ pub(super) fn decode<F: super::payload::Files>(
                 if stored_rows.checked_mul(row_bytes as u64) != Some(span.nbytes) {
                     return Err(invalid("Engram payload geometry mismatch"));
                 }
-                built.push(PlaneSegment {
-                    file: archive.source_index(span)?,
-                    offset: archive.source(span)?.1,
-                    nbytes: usize::try_from(span.nbytes)
-                        .map_err(|_| invalid("Engram plane exceeds host range"))?,
-                });
+                if let Some(pid) = span_payload_id(span) {
+                    ranges.push(crate::engram::remote::SignedSliceRange {
+                        payload_id: pid,
+                        offset: span.offset,
+                        nbytes: span.nbytes,
+                    });
+                }
+                let nbytes = usize::try_from(span.nbytes)
+                    .map_err(|_| invalid("Engram plane exceeds host range"))?;
+                if span.filename.starts_with(REMOTE_SPAN_PREFIX) {
+                    built.push(PlaneSegment {
+                        file: usize::MAX,
+                        offset: 0,
+                        nbytes,
+                    });
+                } else {
+                    built.push(PlaneSegment {
+                        file: archive.source_index(span)?,
+                        offset: archive.source(span)?.1,
+                        nbytes,
+                    });
+                }
             }
-            Plane::from_segments(built, row_bytes)
+            Ok((Plane::from_segments(built, row_bytes)?, ranges))
         };
-        let (weight_segments, scale_segments): (Vec<_>, Vec<_>) = if table.shards.is_empty() {
-            (
-                vec![(table.rows, table.weights.clone())],
-                vec![(table.rows, table.scales.clone())],
-            )
-        } else {
-            let rank_shards: Vec<_> = table
-                .shards
-                .iter()
-                .filter(|shard| shard.rank as usize == rank)
-                .collect();
-            if rank_shards.is_empty() {
-                return Err(invalid("embedding partition rank is absent"));
+        let (first_row, stored_rows, weight_segments, scale_segments): (u64, u64, Vec<_>, Vec<_>) =
+            if table.shards.is_empty() {
+                (
+                    0,
+                    table.rows,
+                    vec![(table.rows, table.weights.clone())],
+                    vec![(table.rows, table.scales.clone())],
+                )
+            } else {
+                let rank_shards: Vec<_> = table
+                    .shards
+                    .iter()
+                    .filter(|shard| shard.rank as usize == rank)
+                    .collect();
+                if rank_shards.is_empty() {
+                    return Err(invalid("embedding partition rank is absent"));
+                }
+                let first_row = rank_shards[0].first_row;
+                let mut stored_rows = 0u64;
+                for shard in &rank_shards {
+                    stored_rows = stored_rows
+                        .checked_add(shard.rows)
+                        .ok_or_else(|| invalid("embedding partition row count overflow"))?;
+                }
+                let weights = rank_shards
+                    .iter()
+                    .map(|shard| (shard.rows, shard.weights.clone()))
+                    .collect();
+                let scales = rank_shards
+                    .iter()
+                    .map(|shard| (shard.rows, shard.scales.clone()))
+                    .collect();
+                (first_row, stored_rows, weights, scales)
+            };
+        let (weights_plane, weight_ranges) = make_plane(&weight_segments, row_bytes)?;
+        let (scales_plane, scale_ranges) = match scale_bytes {
+            Some(bytes) => {
+                let (plane, ranges) = make_plane(&scale_segments, bytes)?;
+                (Some(plane), ranges)
             }
-            let weights = rank_shards
-                .iter()
-                .map(|shard| (shard.rows, shard.weights.clone()))
-                .collect();
-            let scales = rank_shards
-                .iter()
-                .map(|shard| (shard.rows, shard.scales.clone()))
-                .collect();
-            (weights, scales)
+            None => (None, Vec::new()),
         };
+        let row_end = first_row
+            .checked_add(stored_rows)
+            .ok_or_else(|| invalid("embedding partition row end overflow"))?;
+        let payload_digest = crate::engram::remote::compute_slice_payload_digest(
+            first_row,
+            row_end,
+            &weight_ranges,
+            &scale_ranges,
+        );
         let planes = Planes {
-            weights: make_plane(&weight_segments, row_bytes)?,
-            scales: scale_bytes
-                .map(|bytes| make_plane(&scale_segments, bytes))
-                .transpose()?,
+            weights: weights_plane,
+            scales: scales_plane,
         };
         let compact_heads = (gpu && world > 1 && heads % world == 0).then_some(heads / world);
         let mut staged_heads: Option<usize> = None;
@@ -511,6 +604,13 @@ pub(super) fn decode<F: super::payload::Files>(
         let table_heads = staged_heads.unwrap_or(heads);
         tables.push(Table {
             layer: table.layer,
+            remote: crate::engram::remote::RemoteTableIdentity {
+                logical_table_id: logical_id,
+                first_row,
+                stored_rows,
+                total_rows: table.rows,
+                payload_digest,
+            },
             planes,
             partition: (!table.shards.is_empty()).then_some(rank),
             heads: table_heads,
@@ -524,6 +624,639 @@ pub(super) fn decode<F: super::payload::Files>(
         });
     }
     Ok(Index { tables })
+}
+
+/// Options controlling how `flare engram-serve` loads verified cores into `RemoteEngramServer`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteEngramLoadOptions {
+    /// Optional table indices to include (`None` = all tables).
+    pub tables: Option<Vec<usize>>,
+    /// Optional shard ranks to include for partitioned tables (`None` = all shards).
+    pub shards: Option<Vec<usize>>,
+    /// Optional explicit data-connection limit (`None` = clamp default to FD and RAM headroom).
+    pub max_connections: Option<usize>,
+}
+
+/// Summary of Engram tables loaded into a standalone `RemoteEngramServer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteEngramSummary {
+    pub tables: usize,
+    pub shards: usize,
+    pub total_bytes: u64,
+    pub max_connections: usize,
+    pub max_frame_working_bytes: u64,
+}
+
+/// Load Engram tables from one verified payload-format core into a standalone `FLENG\x01`
+/// `RemoteEngramServer` keyed by canonical `logical_table_id` and global row ranges `[0..rows)`.
+///
+/// Each selected payload is streamed from disk in a single pass: hashed against its signed
+/// SHA-256 identity while copying directly into private anonymous RAM and sealed read-only
+/// before serving. Legacy cores, corrupt bytes, and conflicting or overlapping slices fail closed.
+pub fn load_remote_engram_server(
+    verified: &super::protection::VerifiedCore,
+    options: &RemoteEngramLoadOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(crate::engram::remote::RemoteEngramServer, RemoteEngramSummary)> {
+    use crate::engram::{
+        Resident, UnsealedResident,
+        remote::{
+            RemoteEngramServer, ServedSlice, ServedTable, SignedSliceRange,
+            compute_slice_payload_digest,
+        },
+    };
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::Arc,
+    };
+
+    let super::protection::VerifiedCore::Payload(payload) = verified else {
+        return Err(invalid(
+            "remote Engram server requires payload-format cores with signed payload identities",
+        ));
+    };
+    let table_filter: Option<HashSet<usize>> = options
+        .tables
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().copied().collect());
+    let shard_filter: Option<HashSet<usize>> = options
+        .shards
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().copied().collect());
+
+    let model_identity = verified.identity()?.model;
+    let catalog = payload.engram_catalog()?;
+    let world = payload.engram_world();
+    if catalog.tables.is_empty() {
+        return Err(invalid("model core has an empty embedding table catalog"));
+    }
+
+    struct PendingPlane {
+        plane: Plane,
+        ranges: Vec<SignedSliceRange>,
+    }
+    struct PendingSlice {
+        logical_id: [u8; 32],
+        total_rows: u64,
+        row_start: u64,
+        row_end: u64,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+        w_plane: PendingPlane,
+        s_plane: Option<PendingPlane>,
+        payload_digest: [u8; 32],
+    }
+
+    let build_plane = |segments: &[(u64, &wire::Span)], row_bytes: usize| -> Result<PendingPlane> {
+        let mut built = Vec::with_capacity(segments.len());
+        let mut ranges = Vec::with_capacity(segments.len());
+        for &(stored_rows, span) in segments {
+            if stored_rows.checked_mul(row_bytes as u64) != Some(span.nbytes) {
+                return Err(invalid("Engram payload geometry mismatch"));
+            }
+            if span.filename.starts_with(REMOTE_SPAN_PREFIX) {
+                return Err(invalid("Engram payload span is omitted from local disk"));
+            }
+            let pid = span_payload_id(span)
+                .ok_or_else(|| invalid("Engram payload span lacks a signed payload identity"))?;
+            let nbytes = usize::try_from(span.nbytes)
+                .map_err(|_| invalid("Engram plane exceeds host range"))?;
+            ranges.push(SignedSliceRange {
+                payload_id: pid,
+                offset: span.offset,
+                nbytes: span.nbytes,
+            });
+            built.push(PlaneSegment {
+                file: 0,
+                offset: 0,
+                nbytes,
+            });
+        }
+        Ok(PendingPlane {
+            plane: Plane::from_segments(built, row_bytes)?,
+            ranges,
+        })
+    };
+
+    let mut pending: Vec<PendingSlice> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for (idx, table) in catalog.tables.iter().enumerate() {
+        if let Some(filter) = &table_filter
+            && !filter.contains(&idx)
+        {
+            continue;
+        }
+        let (w_bytes_u64, s_bytes_opt) = table_row_bytes(table.encoding, table.embedding_width)?;
+        let weight_row_bytes = usize::try_from(w_bytes_u64)
+            .map_err(|_| invalid("embedding row width overflow"))?;
+        let scale_row_bytes = s_bytes_opt
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| invalid("embedding scale width overflow"))?;
+        validate_shards(table, world, scale_row_bytes.is_some())?;
+        let logical_id = logical_table_id(&model_identity, table)?;
+
+        let mut push_slice = |row_start: u64,
+                              row_end: u64,
+                              w_segs: &[(u64, &wire::Span)],
+                              s_segs: &[(u64, &wire::Span)]|
+         -> Result<()> {
+            let w_plane = build_plane(w_segs, weight_row_bytes)?;
+            let s_plane = match scale_row_bytes {
+                Some(sb) => Some(build_plane(s_segs, sb)?),
+                None => None,
+            };
+            let payload_digest = compute_slice_payload_digest(
+                row_start,
+                row_end,
+                &w_plane.ranges,
+                s_plane.as_ref().map_or(&[], |s| s.ranges.as_slice()),
+            );
+            total_bytes = total_bytes
+                .checked_add(w_plane.plane.nbytes as u64)
+                .and_then(|n| n.checked_add(s_plane.as_ref().map_or(0, |s| s.plane.nbytes as u64)))
+                .ok_or_else(|| invalid("remote Engram total bytes overflow"))?;
+            pending.push(PendingSlice {
+                logical_id,
+                total_rows: table.rows,
+                row_start,
+                row_end,
+                weight_row_bytes,
+                scale_row_bytes: scale_row_bytes.unwrap_or(0),
+                w_plane,
+                s_plane,
+                payload_digest,
+            });
+            Ok(())
+        };
+
+        if table.shards.is_empty() {
+            if shard_filter.is_some() {
+                continue;
+            }
+            let Some(w_span) = table.weights.as_ref() else {
+                continue;
+            };
+            let w_segs = [(table.rows, w_span)];
+            let s_segs: Vec<(u64, &wire::Span)> = match (scale_row_bytes, table.scales.as_ref()) {
+                (Some(_), Some(s_span)) => vec![(table.rows, s_span)],
+                (Some(_), None) => return Err(invalid("Engram table lacks scales plane")),
+                (None, _) => Vec::new(),
+            };
+            push_slice(0, table.rows, &w_segs, &s_segs)?;
+        } else {
+            let mut by_rank: BTreeMap<u32, Vec<&wire::EngramTableShard>> = BTreeMap::new();
+            for shard in &table.shards {
+                by_rank.entry(shard.rank).or_default().push(shard);
+            }
+            for (rank, shards) in by_rank {
+                if let Some(filter) = &shard_filter
+                    && !filter.contains(&(rank as usize))
+                {
+                    continue;
+                }
+                if shards.iter().all(|s| s.weights.is_none()) {
+                    continue;
+                }
+                let row_start = shards[0].first_row;
+                let mut rows = 0u64;
+                let mut w_segs = Vec::with_capacity(shards.len());
+                let mut s_segs = Vec::with_capacity(shards.len());
+                for shard in shards {
+                    rows = rows
+                        .checked_add(shard.rows)
+                        .ok_or_else(|| invalid("embedding partition row count overflow"))?;
+                    let w_span = shard
+                        .weights
+                        .as_ref()
+                        .ok_or_else(|| invalid("Engram partition lacks weights plane"))?;
+                    w_segs.push((shard.rows, w_span));
+                    if scale_row_bytes.is_some() {
+                        let s_span = shard
+                            .scales
+                            .as_ref()
+                            .ok_or_else(|| invalid("Engram partition lacks scales plane"))?;
+                        s_segs.push((shard.rows, s_span));
+                    }
+                }
+                let row_end = row_start
+                    .checked_add(rows)
+                    .ok_or_else(|| invalid("embedding partition row end overflow"))?;
+                push_slice(row_start, row_end, &w_segs, &s_segs)?;
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return Err(invalid(
+            "selected core and filters contain no local Engram planes to serve",
+        ));
+    }
+
+    // Fail closed on conflicting geometry or overlapping row slices before allocating RAM.
+    {
+        let mut by_table: HashMap<[u8; 32], (u64, usize, usize, Vec<(u64, u64)>)> = HashMap::new();
+        for item in &pending {
+            let entry = by_table.entry(item.logical_id).or_insert_with(|| {
+                (
+                    item.total_rows,
+                    item.weight_row_bytes,
+                    item.scale_row_bytes,
+                    Vec::new(),
+                )
+            });
+            if entry.0 != item.total_rows
+                || entry.1 != item.weight_row_bytes
+                || entry.2 != item.scale_row_bytes
+            {
+                return Err(invalid(
+                    "conflicting table geometry for the same logical_table_id",
+                ));
+            }
+            if item.row_start >= item.row_end || item.row_end > item.total_rows {
+                return Err(invalid("Engram slice row range exceeds table bounds"));
+            }
+            entry.3.push((item.row_start, item.row_end));
+        }
+        for (_, (_, _, _, mut ranges)) in by_table {
+            ranges.sort_unstable();
+            for pair in ranges.windows(2) {
+                if pair[0].1 > pair[1].0 {
+                    return Err(invalid(
+                        "overlapping Engram row slices configured for the same logical_table_id",
+                    ));
+                }
+            }
+        }
+    }
+
+    if pending.len() > crate::engram::remote::MAX_CATALOG_ENTRIES {
+        return Err(invalid(format!(
+            "selected Engram tables produce {} catalog slices (exceeds protocol maximum {})",
+            pending.len(),
+            crate::engram::remote::MAX_CATALOG_ENTRIES,
+        )));
+    }
+
+    // Check host-page-rounded private mapping extents plus peak verification/serving headroom
+    // against a required host/cgroup memory snapshot before allocating buffers or binding TCP.
+    let mut required_resident_bytes = 0u64;
+    let mut max_single_row_working_bytes = 0u64;
+    for item in &pending {
+        let w_ext = item.w_plane.plane.private_resident_bytes()? as u64;
+        required_resident_bytes = required_resident_bytes
+            .checked_add(w_ext)
+            .ok_or_else(|| invalid("remote Engram resident allocation overflow"))?;
+        if let Some(sp) = &item.s_plane {
+            let s_ext = sp.plane.private_resident_bytes()? as u64;
+            required_resident_bytes = required_resident_bytes
+                .checked_add(s_ext)
+                .ok_or_else(|| invalid("remote Engram resident allocation overflow"))?;
+        }
+        let wire_row = item
+            .weight_row_bytes
+            .checked_add(item.scale_row_bytes)
+            .ok_or_else(|| invalid("remote Engram wire row overflow"))?;
+        let one_row_work = crate::engram::remote::gather_working_bytes(1, wire_row)
+            .ok_or_else(|| invalid("remote Engram working buffer overflow"))?;
+        max_single_row_working_bytes = max_single_row_working_bytes.max(one_row_work);
+    }
+    let fd_sustainable = crate::engram::remote::resolve_socket_connection_budget(
+        options.max_connections,
+        payload.open_file_count(),
+    )?;
+    let server_budget = plan_remote_server_memory_budget(
+        required_resident_bytes,
+        pending.len(),
+        max_single_row_working_bytes,
+        options.max_connections,
+        fd_sustainable,
+        crate::os::page_size(),
+        super::memory::host_ram_snapshot_checked(),
+    )?;
+
+    #[cfg(target_os = "linux")]
+    let thp =
+        crate::os::anon_thp_advice(usize::try_from(required_resident_bytes).unwrap_or(usize::MAX));
+    #[cfg(not(target_os = "linux"))]
+    let thp = crate::os::ThpAdvice::Default;
+
+    // Allocate private anonymous RAM buffers and split each final plane once in checked segment
+    // order, grouping disjoint destination slices by signed payload_id (zero staging copies).
+    let mut unsealed: Vec<UnsealedResident> = Vec::with_capacity(pending.len() * 2);
+    let mut plane_ranges: Vec<&[SignedSliceRange]> = Vec::with_capacity(pending.len() * 2);
+    let mut slice_buf_indices: Vec<(usize, Option<usize>)> = Vec::with_capacity(pending.len());
+    for item in &pending {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(invalid("remote Engram load cancelled"));
+        }
+        let w_idx = unsealed.len();
+        unsealed.push(UnsealedResident::allocate_private(&item.w_plane.plane, thp, cancel)?);
+        plane_ranges.push(&item.w_plane.ranges);
+        let s_idx = match &item.s_plane {
+            Some(sp) => {
+                let idx = unsealed.len();
+                unsealed.push(UnsealedResident::allocate_private(&sp.plane, thp, cancel)?);
+                plane_ranges.push(&sp.ranges);
+                Some(idx)
+            }
+            None => None,
+        };
+        slice_buf_indices.push((w_idx, s_idx));
+    }
+
+    // Single-pass verified RAM load: read each selected payload ONCE, hash against its signed
+    // SHA-256 identity, and copy directly into the disjoint destination slices.
+    {
+        let mut by_payload: BTreeMap<[u8; 32], Vec<(u64, &mut [u8])>> = BTreeMap::new();
+        for (resident, ranges) in unsealed.iter_mut().zip(plane_ranges) {
+            let mut rest = resident.bytes_mut();
+            for range in ranges {
+                let nbytes = usize::try_from(range.nbytes)
+                    .map_err(|_| invalid("Engram destination range exceeds host range"))?;
+                if nbytes > rest.len() {
+                    return Err(invalid("Engram destination range exceeds resident buffer"));
+                }
+                let (slice, tail) = rest.split_at_mut(nbytes);
+                by_payload
+                    .entry(range.payload_id)
+                    .or_default()
+                    .push((range.offset, slice));
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                return Err(invalid("Engram segment total does not cover resident buffer"));
+            }
+        }
+        for (payload_id, mut targets) in by_payload {
+            payload.load_and_verify_payload_slices_cancel(&payload_id, &mut targets, cancel)?;
+        }
+    }
+
+    // Seal every populated private RAM buffer read-only before exposing to the TCP server.
+    let mut sealed: Vec<Option<Arc<Resident>>> = unsealed
+        .into_iter()
+        .map(|buf| buf.seal().map(|r| Some(Arc::new(r))))
+        .collect::<Result<Vec<_>>>()?;
+
+    struct TableAcc {
+        total_rows: u64,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+        slices: Vec<ServedSlice>,
+    }
+    let mut grouped: HashMap<[u8; 32], TableAcc> = HashMap::new();
+    let mut total_slices = 0usize;
+
+    for (item, (w_idx, s_idx)) in pending.into_iter().zip(slice_buf_indices) {
+        let weights = sealed[w_idx]
+            .take()
+            .ok_or_else(|| invalid("missing sealed remote Engram weights buffer"))?;
+        let scales = match s_idx {
+            Some(idx) => Some(
+                sealed[idx]
+                    .take()
+                    .ok_or_else(|| invalid("missing sealed remote Engram scales buffer"))?,
+            ),
+            None => None,
+        };
+        let slice = ServedSlice::new(
+            item.row_start,
+            item.row_end,
+            item.weight_row_bytes,
+            item.scale_row_bytes,
+            weights,
+            scales,
+            item.payload_digest,
+        )?;
+        let entry = grouped.entry(item.logical_id).or_insert_with(|| TableAcc {
+            total_rows: item.total_rows,
+            weight_row_bytes: item.weight_row_bytes,
+            scale_row_bytes: item.scale_row_bytes,
+            slices: Vec::new(),
+        });
+        entry.slices.push(slice);
+        total_slices += 1;
+    }
+
+    let mut served = HashMap::with_capacity(grouped.len());
+    for (logical_id, acc) in grouped {
+        served.insert(
+            logical_id,
+            ServedTable::new(
+                logical_id,
+                acc.total_rows,
+                acc.weight_row_bytes,
+                acc.scale_row_bytes,
+                acc.slices,
+            )?,
+        );
+    }
+
+    payload.release_page_cache();
+
+    let cap = usize::try_from(server_budget.working_response_allowance_bytes).unwrap_or(usize::MAX);
+    let summary = RemoteEngramSummary {
+        tables: served.len(),
+        shards: total_slices,
+        total_bytes,
+        max_connections: server_budget.effective_max_connections,
+        max_frame_working_bytes: server_budget.working_response_allowance_bytes,
+    };
+    Ok((
+        RemoteEngramServer::new(served)
+            .with_aggregate_response_cap(cap)
+            .with_budgeted_concurrency(
+                server_budget.effective_max_connections,
+                server_budget.effective_handshake_cap,
+            ),
+        summary,
+    ))
+}
+
+/// Minimum sustainable working response allowance required to bind a remote Engram server.
+const MIN_SERVER_WORKING_RESPONSE_BYTES: u64 = 4 << 20;
+/// Base handler, socket, and runtime overhead reserved alongside catalog storage.
+const SERVER_HANDLER_BASE_OVERHEAD_BYTES: u64 = 2 << 20;
+/// Per-catalog-entry metadata and pre-encoded `CATALOG` frame overhead bytes.
+const SERVER_CATALOG_ENTRY_OVERHEAD_BYTES: u64 =
+    (crate::engram::remote::CATALOG_ENTRY_LEN as u64) * 2 + 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteServerMemoryBudget {
+    pub(crate) resident_mapping_bytes: u64,
+    pub(crate) page_table_bytes: u64,
+    pub(crate) verify_buffer_bytes: u64,
+    pub(crate) catalog_and_handler_overhead_bytes: u64,
+    pub(crate) connection_overhead_bytes: u64,
+    pub(crate) effective_max_connections: usize,
+    pub(crate) effective_handshake_cap: usize,
+    pub(crate) working_response_allowance_bytes: u64,
+    pub(crate) required_peak_bytes: u64,
+}
+
+/// Budget page-aligned private resident mappings plus the larger of streaming verification and
+/// peak serving memory (base/catalog overhead + page-scaled data & handshake handler concurrency +
+/// working response allowance) against a strict host/cgroup memory snapshot.
+///
+/// Fails closed when the snapshot is unavailable or zero, clamps default concurrency to fit
+/// available FD and RAM headroom, rejects unsustainable explicit `--max-connections` before
+/// allocation or `TcpListener::bind`, and caps aggregate responses at remaining headroom.
+pub(crate) fn plan_remote_server_memory_budget(
+    resident_mapping_bytes: u64,
+    catalog_entries: usize,
+    max_single_row_working_bytes: u64,
+    explicit_max_connections: Option<usize>,
+    fd_sustainable_connections: Option<usize>,
+    page_size: usize,
+    ram: Result<super::memory::MemorySnapshot>,
+) -> Result<RemoteServerMemoryBudget> {
+    let ram = ram?;
+    if ram.total == 0 {
+        return Err(invalid(
+            "host/cgroup memory snapshot reported zero total RAM",
+        ));
+    }
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err(invalid("invalid host page size for remote Engram budget"));
+    }
+    if explicit_max_connections == Some(0) {
+        return Err(invalid("remote Engram server --max-connections must be positive"));
+    }
+    let verify_buffer_bytes = super::protection::CHUNK as u64;
+    let mapping_count = catalog_entries.saturating_mul(2).max(1);
+    let page_table_bytes = crate::engram::remote::mapping_page_table_bytes(
+        resident_mapping_bytes,
+        mapping_count,
+        page_size,
+    )
+    .ok_or_else(|| invalid("remote Engram page-table memory overflow"))?;
+    let resident_footprint_bytes = resident_mapping_bytes
+        .checked_add(page_table_bytes)
+        .ok_or_else(|| invalid("remote Engram resident memory overflow"))?;
+    let catalog_bytes = (crate::engram::remote::CATALOG_RESP_HDR as u64)
+        .checked_add(
+            (catalog_entries as u64)
+                .checked_mul(SERVER_CATALOG_ENTRY_OVERHEAD_BYTES)
+                .ok_or_else(|| invalid("remote Engram catalog overhead overflow"))?,
+        )
+        .ok_or_else(|| invalid("remote Engram catalog overhead overflow"))?;
+    let base_overhead_bytes = catalog_bytes
+        .checked_add(SERVER_HANDLER_BASE_OVERHEAD_BYTES)
+        .ok_or_else(|| invalid("remote Engram handler overhead overflow"))?;
+    let min_working = MIN_SERVER_WORKING_RESPONSE_BYTES.max(max_single_row_working_bytes);
+
+    let conn_overhead = |data: usize, handshake: usize| -> Result<u64> {
+        crate::engram::remote::server_connection_overhead_bytes(data, handshake, page_size)
+            .ok_or_else(|| invalid("remote Engram connection overhead overflow"))
+    };
+
+    let fd_cap = match fd_sustainable_connections {
+        Some(0) => {
+            return Err(invalid(
+                "insufficient open-file descriptor headroom to serve remote Engram connections",
+            ));
+        }
+        Some(cap) => cap,
+        None => usize::MAX,
+    };
+
+    let (effective_max_connections, effective_handshake_cap, connection_overhead_bytes) =
+        if let Some(req) = explicit_max_connections {
+            if req > fd_cap {
+                return Err(invalid(format!(
+                    "requested --max-connections {req} exceeds sustainable socket capacity ({fd_cap} data lanes)"
+                )));
+            }
+            let handshake = crate::engram::remote::handshake_cap_for_data_connections(req);
+            let c_ov = conn_overhead(req, handshake)?;
+            let min_serving = base_overhead_bytes
+                .checked_add(c_ov)
+                .and_then(|b| b.checked_add(min_working))
+                .ok_or_else(|| invalid("remote Engram serving memory overflow"))?;
+            let min_peak = resident_footprint_bytes
+                .checked_add(verify_buffer_bytes.max(min_serving))
+                .ok_or_else(|| invalid("remote Engram startup memory overflow"))?;
+            if min_peak > ram.free {
+                return Err(invalid(format!(
+                    "requested --max-connections {req} requires at least {min_peak} bytes of host RAM (resident {resident_mapping_bytes} + page tables {page_table_bytes} + handler concurrency {c_ov} for {req} data + {handshake} handshake threads at {page_size}-byte pages + base/min response allowance), exceeding available host/cgroup RAM ({} free of {} total)",
+                    ram.free, ram.total,
+                )));
+            }
+            (req, handshake, c_ov)
+        } else {
+            let max_default = crate::engram::remote::DEFAULT_MAX_CONNECTIONS.min(fd_cap);
+            let min_1_overhead = conn_overhead(1, 1)?;
+            let min_1_serving = base_overhead_bytes
+                .checked_add(min_1_overhead)
+                .and_then(|b| b.checked_add(min_working))
+                .ok_or_else(|| invalid("remote Engram serving memory overflow"))?;
+            let min_1_peak = resident_footprint_bytes
+                .checked_add(verify_buffer_bytes.max(min_1_serving))
+                .ok_or_else(|| invalid("remote Engram startup memory overflow"))?;
+            if min_1_peak > ram.free {
+                return Err(invalid(format!(
+                    "selected Engram tables require at least {min_1_peak} bytes of host RAM (page-aligned resident mappings {resident_mapping_bytes} + page tables {page_table_bytes} + peak verify/serving allowance), exceeding available host/cgroup RAM ({} free of {} total)",
+                    ram.free, ram.total,
+                )));
+            }
+            let avail_for_conns = ram
+                .free
+                .saturating_sub(resident_footprint_bytes)
+                .saturating_sub(base_overhead_bytes)
+                .saturating_sub(min_working);
+            let mut chosen = (1usize, 1usize, min_1_overhead);
+            for data in (1..=max_default).rev() {
+                let desired_hs = crate::engram::remote::handshake_cap_for_data_connections(data);
+                if let Ok(ov) = conn_overhead(data, desired_hs)
+                    && ov <= avail_for_conns
+                {
+                    chosen = (data, desired_hs, ov);
+                    break;
+                }
+                if data == 1 {
+                    for hs in (1..=desired_hs).rev() {
+                        if let Ok(ov) = conn_overhead(1, hs)
+                            && ov <= avail_for_conns
+                        {
+                            chosen = (1, hs, ov);
+                            break;
+                        }
+                    }
+                }
+            }
+            chosen
+        };
+
+    let catalog_and_handler_overhead_bytes = base_overhead_bytes
+        .checked_add(connection_overhead_bytes)
+        .ok_or_else(|| invalid("remote Engram handler overhead overflow"))?;
+    let remaining_for_responses = ram
+        .free
+        .saturating_sub(resident_footprint_bytes)
+        .saturating_sub(catalog_and_handler_overhead_bytes);
+    let working_response_allowance_bytes = remaining_for_responses
+        .min(crate::engram::remote::MAX_AGGREGATE_RESPONSE_BYTES as u64);
+    let serving_work = working_response_allowance_bytes
+        .checked_add(catalog_and_handler_overhead_bytes)
+        .ok_or_else(|| invalid("remote Engram serving memory overflow"))?;
+    let required_peak_bytes = resident_footprint_bytes
+        .checked_add(verify_buffer_bytes.max(serving_work))
+        .ok_or_else(|| invalid("remote Engram peak memory overflow"))?;
+    Ok(RemoteServerMemoryBudget {
+        resident_mapping_bytes,
+        page_table_bytes,
+        verify_buffer_bytes,
+        catalog_and_handler_overhead_bytes,
+        connection_overhead_bytes,
+        effective_max_connections,
+        effective_handshake_cap,
+        working_response_allowance_bytes,
+        required_peak_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1451,5 +2184,368 @@ mod tests {
         partial_missing.tables[0].shards[3].weights = None;
         partial_missing.tables[0].shards[3].scales = None;
         assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
+    }
+
+    #[test]
+    fn r5_b2_private_mapping_extent_accounts_for_4k_16k_64k_pages_and_preserves_file_layout() {
+        let weights = Plane::single(0, 0, 512, 256);
+        let scales = Plane::single(0, 0, 16, 8);
+
+        // File I/O layout and local Hybrid accounting stay 4 KiB block-aligned (8 KiB total).
+        assert_eq!(weights.resident_bytes().unwrap(), 4096);
+        assert_eq!(scales.resident_bytes().unwrap(), 4096);
+
+        // Private anonymous mappings round each plane to the host page size (4 / 16 / 64 KiB).
+        for (page_size, expected_pair) in [
+            (4096usize, 8 * 1024usize),
+            (16384usize, 32 * 1024usize),
+            (65536usize, 128 * 1024usize),
+        ] {
+            let pair = weights
+                .private_resident_bytes_for_page_size(page_size)
+                .unwrap()
+                + scales
+                    .private_resident_bytes_for_page_size(page_size)
+                    .unwrap();
+            assert_eq!(pair, expected_pair, "page_size={page_size}");
+        }
+
+        // At the 4,096-entry protocol ceiling, 4,096 short weight+scale slices cost 512 MiB in
+        // 64 KiB base pages vs 32 MiB under 4 KiB rounding.
+        let slices = crate::engram::remote::MAX_CATALOG_ENTRIES as u64;
+        let total_64k = slices
+            * (weights.private_resident_bytes_for_page_size(65536).unwrap() as u64
+                + scales.private_resident_bytes_for_page_size(65536).unwrap() as u64);
+        assert_eq!(total_64k, 512 << 20);
+        assert!(crate::engram::private_mapping_extent_for_page_size(0, 4096).is_err());
+        assert!(crate::engram::private_mapping_extent_for_page_size(4096, 0).is_err());
+        assert!(crate::engram::private_mapping_extent_for_page_size(4096, 6000).is_err());
+        assert!(
+            crate::engram::private_mapping_extent_for_page_size(usize::MAX, 65536).is_err()
+        );
+    }
+
+    #[test]
+    fn r5_b2_server_memory_admission_fails_closed_and_tightens_under_cgroup_headroom() {
+        assert!(
+            plan_remote_server_memory_budget(
+                64 << 10,
+                1,
+                1024,
+                None,
+                None,
+                4096,
+                Err(invalid("simulated /proc/meminfo error")),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_remote_server_memory_budget(
+                64 << 10,
+                1,
+                1024,
+                None,
+                None,
+                4096,
+                Ok(super::super::memory::MemorySnapshot { free: 0, total: 0 }),
+            )
+            .is_err()
+        );
+
+        let resident = 100 << 20;
+        let one_row = 4096;
+        let tight_ok = plan_remote_server_memory_budget(
+            resident,
+            4,
+            one_row,
+            None,
+            None,
+            4096,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + (8 << 20),
+                total: 256 << 20,
+            }),
+        )
+        .unwrap();
+        assert_eq!(tight_ok.verify_buffer_bytes, super::super::protection::CHUNK as u64);
+        assert!(tight_ok.effective_max_connections < crate::engram::remote::DEFAULT_MAX_CONNECTIONS);
+        assert!(tight_ok.effective_max_connections >= 1);
+        assert!(
+            tight_ok.working_response_allowance_bytes >= (4 << 20)
+                && tight_ok.working_response_allowance_bytes < (6 << 20),
+            "tight cgroup must clamp working allowance to remaining headroom: {tight_ok:?}"
+        );
+        assert!(tight_ok.required_peak_bytes <= resident + (8 << 20));
+
+        let explicit_err = plan_remote_server_memory_budget(
+            resident,
+            4,
+            one_row,
+            Some(256),
+            None,
+            4096,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + (8 << 20),
+                total: 256 << 20,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(explicit_err.contains("requested --max-connections 256"), "{explicit_err}");
+
+        let grace_err = plan_remote_server_memory_budget(
+            resident,
+            4,
+            one_row,
+            Some(256),
+            None,
+            65536,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + (30 << 20),
+                total: 256 << 20,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(grace_err.contains("65536-byte pages"), "{grace_err}");
+        let grace_clamped = plan_remote_server_memory_budget(
+            resident,
+            4,
+            one_row,
+            None,
+            None,
+            65536,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + (30 << 20),
+                total: 256 << 20,
+            }),
+        )
+        .unwrap();
+        assert!(
+            grace_clamped.effective_max_connections < 256
+                && grace_clamped.effective_max_connections > 1
+                && grace_clamped.required_peak_bytes <= resident + (30 << 20),
+            "64 KiB default must clamp within 30 MiB headroom: {grace_clamped:?}"
+        );
+
+        let err = plan_remote_server_memory_budget(
+            resident,
+            4,
+            one_row,
+            None,
+            None,
+            4096,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + (5 << 20),
+                total: 256 << 20,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exceeding available host/cgroup RAM"), "{err}");
+
+        let ample = plan_remote_server_memory_budget(
+            resident,
+            4,
+            one_row,
+            None,
+            None,
+            4096,
+            Ok(super::super::memory::MemorySnapshot {
+                free: 8 << 30,
+                total: 16 << 30,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ample.effective_max_connections, crate::engram::remote::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(
+            ample.working_response_allowance_bytes,
+            crate::engram::remote::MAX_AGGREGATE_RESPONSE_BYTES as u64
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r6_b2_helios_checked_snapshot_rejects_broken_v1_and_v2_cgroups_before_bind() {
+        let base = std::env::temp_dir().join(format!("helios-r6-b2-cgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let resident = 512 * mib;
+
+        let v2_root = base.join("v2");
+        let v2_parent = v2_root.join("slice");
+        let v2_leaf = v2_parent.join("leaf");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+        std::fs::write(v2_root.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(v2_parent.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(v2_leaf.join("cgroup.controllers"), "memory\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_parent.join("memory.max"), format!("{gib}\n")).unwrap();
+        std::fs::write(v2_parent.join("memory.current"), format!("{}\n", 960 * mib)).unwrap();
+        let proc_v2 = base.join("proc_v2");
+        std::fs::write(&proc_v2, "0::/slice/leaf\n").unwrap();
+
+        let snap = super::super::memory::host_ram_snapshot_checked_from_cgroup_at(
+            32 * gib,
+            64 * gib,
+            &proc_v2,
+            &v2_root,
+        )
+        .unwrap();
+        assert_eq!((snap.free, snap.total), (64 * mib, gib));
+        assert!(
+            plan_remote_server_memory_budget(resident, 1, 287, None, None, 4096, Ok(snap)).is_err()
+        );
+
+        std::fs::remove_file(v2_parent.join("memory.current")).unwrap();
+        let err_snap = super::super::memory::host_ram_snapshot_checked_from_cgroup_at(
+            32 * gib,
+            64 * gib,
+            &proc_v2,
+            &v2_root,
+        );
+        assert!(err_snap.is_err());
+        assert!(
+            plan_remote_server_memory_budget(resident, 1, 287, None, None, 4096, err_snap).is_err()
+        );
+
+        std::fs::write(v2_parent.join("memory.current"), "bogus\n").unwrap();
+        let bad_snap = super::super::memory::host_ram_snapshot_checked_from_cgroup_at(
+            32 * gib,
+            64 * gib,
+            &proc_v2,
+            &v2_root,
+        );
+        assert!(
+            plan_remote_server_memory_budget(resident, 1, 287, None, None, 4096, bad_snap).is_err()
+        );
+
+        std::fs::write(v2_parent.join("memory.max"), "0\n").unwrap();
+        let zero_snap = super::super::memory::host_ram_snapshot_checked_from_cgroup_at(
+            32 * gib,
+            64 * gib,
+            &proc_v2,
+            &v2_root,
+        );
+        assert!(
+            plan_remote_server_memory_budget(resident, 1, 287, None, None, 4096, zero_snap).is_err()
+        );
+
+        std::fs::write(v2_parent.join("memory.max"), "max\n").unwrap();
+        std::fs::remove_file(v2_parent.join("memory.current")).unwrap();
+        let unb_snap = super::super::memory::host_ram_snapshot_checked_from_cgroup_at(
+            32 * gib,
+            64 * gib,
+            &proc_v2,
+            &v2_root,
+        );
+        assert!(
+            plan_remote_server_memory_budget(resident, 1, 287, None, None, 4096, unb_snap).is_ok()
+        );
+
+        let v1_base = base.join("v1");
+        let v1_root = v1_base.join("memory");
+        let v1_parent = v1_root.join("grp");
+        let v1_leaf = v1_parent.join("leaf");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        let proc_v1 = base.join("proc_v1");
+        std::fs::write(&proc_v1, "4:memory:/grp/leaf\n").unwrap();
+        std::fs::write(v1_root.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        std::fs::write(v1_parent.join("memory.limit_in_bytes"), format!("{gib}\n")).unwrap();
+        let v1_missing = super::super::memory::host_ram_snapshot_checked_from_cgroup_at(
+            32 * gib,
+            64 * gib,
+            &proc_v1,
+            &v1_base,
+        );
+        assert!(
+            plan_remote_server_memory_budget(resident, 1, 287, None, None, 4096, v1_missing)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b4_page_table_and_handler_headroom_rejects_64g_8mib_tight_snapshot_and_fits_realistic_controls() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let resident = 64 * gib;
+
+        let tight_err = plan_remote_server_memory_budget(
+            resident,
+            4,
+            287,
+            None,
+            Some(256),
+            4096,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + 8 * mib,
+                total: 128 * gib,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            tight_err.contains("page tables") && tight_err.contains("exceeding available host/cgroup RAM"),
+            "64 GiB @ 4 KiB with 8 MiB headroom must reject for page tables, got: {tight_err}"
+        );
+
+        let fit_4k = plan_remote_server_memory_budget(
+            resident,
+            4,
+            287,
+            None,
+            Some(256),
+            4096,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + 160 * mib,
+                total: 128 * gib,
+            }),
+        )
+        .unwrap();
+        assert!(
+            fit_4k.page_table_bytes >= 128 * mib,
+            "64 GiB @ 4 KiB must reserve >= 128 MiB page tables, got {}",
+            fit_4k.page_table_bytes
+        );
+        assert!(fit_4k.required_peak_bytes <= resident + 160 * mib);
+
+        assert!(
+            plan_remote_server_memory_budget(
+                resident,
+                4,
+                287,
+                None,
+                Some(256),
+                4096,
+                Ok(super::super::memory::MemorySnapshot {
+                    free: resident + 32 * mib,
+                    total: 128 * gib,
+                }),
+            )
+            .is_err()
+        );
+        let fit_64k = plan_remote_server_memory_budget(
+            resident,
+            4,
+            287,
+            None,
+            Some(256),
+            65536,
+            Ok(super::super::memory::MemorySnapshot {
+                free: resident + 32 * mib,
+                total: 128 * gib,
+            }),
+        )
+        .unwrap();
+        assert!(
+            fit_64k.page_table_bytes >= 8 * mib && fit_64k.page_table_bytes < 16 * mib,
+            "64 GiB @ 64 KiB page tables unexpected: {}",
+            fit_64k.page_table_bytes
+        );
+        assert!(fit_64k.required_peak_bytes <= resident + 32 * mib);
     }
 }
