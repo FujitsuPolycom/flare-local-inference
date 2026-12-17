@@ -1453,9 +1453,16 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
             // agreement below, without requiring replicated arithmetic identity.
             for (row, (a, b)) in root_values.iter().zip(peer_values).enumerate() {
                 for (draft, (&a, &b)) in a.iter().zip(b).enumerate() {
-                    if !(0.0..=1.0).contains(&a) || !(0.0..=1.0).contains(&b) {
+                    let (a_cut, b_cut) = (a == -1.0, b == -1.0);
+                    if (!(0.0..=1.0).contains(&a) && !a_cut) || (!(0.0..=1.0).contains(&b) && !b_cut) {
                         return Err(invalid(format!(
                             "tensor-parallel proposal confidence is invalid at row {row}, draft {draft}: root {a:?}, peer {b:?}; graph {}, fence {}",
+                            root.graph_index, root.fence.0,
+                        )));
+                    }
+                    if a_cut != b_cut {
+                        return Err(invalid(format!(
+                            "tensor-parallel proposal confidence economic-cut sentinel differs at row {row}, draft {draft}: root {a:?}, peer {b:?}; graph {}, fence {}",
                             root.graph_index, root.fence.0,
                         )));
                     }

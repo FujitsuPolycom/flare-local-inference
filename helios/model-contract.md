@@ -283,7 +283,23 @@ allocation uses no RNG draws. Confidence-producing graphs set
 `confidence_width == D` and write contiguous FP32
 `proposal_confidence[2, request_capacity, draft_capacity]` (`request_capacity =
 Execution.max_active.next_power_of_two()`, `draft_capacity` in
-`1..=completion_token_capacity - 1`) by frame and submission row.
+`1..=completion_token_capacity - 1`) by frame and submission row. Entries lie in
+`[0.0, 1.0]`, except that a prepared graph may write exact `-1.0` at unoffered
+suffix depths (0-based draft index `depth >= offered_drafts`) to mark an
+economic prefix cut distinct from `[0.0, 1.0]` probabilities lost only to
+packed-token contention. Writing `-1.0` at any offered depth (0-based draft
+index `depth < offered_drafts`) on an active or terminal non-error lane is
+invalid and rejected atomically without mutating scheduler state in both Helios
+and direct execution. All tensor-parallel ranks must agree on which entries
+carry `-1.0`. Encountering `-1.0` at an unoffered depth latches the economic cut
+for all deeper suffix depths on that lane: on active non-terminal lanes, Helios
+records zero attainable yield into per-request prefix forecasts and global
+cross-lane surplus history while leaving the global population prior and depth
+calibration untouched, whereas raw `[0.0, 1.0]` values (including `0.0`) update
+per-request forecasts, the population prior, calibration, and surplus history
+normally; on terminal (EOS or max-token) lanes carrying `-1.0`, Helios ignores
+the sentinel suffix and skips that lane's surplus-history update, while error
+lanes skip all forecast and surplus-history updates.
 
 The terminal completion reports offers, accepted drafts, and emitted tokens,
 validated against lane ceilings and `P` before advancing state. Compatible

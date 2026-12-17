@@ -837,11 +837,33 @@ impl RequestScheduler {
             } else {
                 Vec::new()
             };
+            let offered = (vector.offered_drafts as usize).min(observe_limit);
+            let active_non_terminal = record.status == 1
+                && self.request(lane.request)
+                    .is_ok_and(|request| record.generated_tokens < request.max_new_tokens as i64);
             let mut step_confidences = Vec::with_capacity(realized_limit);
             let mut prefix = 1.0f32;
             let mut actual_bound = 1.0f64;
+            let mut prospective_cut = false;
             for depth in 0..observe_limit {
                 let step_c = confidence[row][depth];
+                // Active non-terminal lanes may publish exact -1.0 at unoffered depths
+                // (>= offered) to latch an economic cut for the remaining suffix, recording
+                // 0.0 attainable yield into per-request forecasts and SurplusHistory while
+                // leaving global population and DepthCalibration untouched.
+                if step_c == -1.0 && depth >= offered && active_non_terminal {
+                    prospective_cut = true;
+                } else if !(0.0..=1.0).contains(&step_c) {
+                    host_pred.clear();
+                    break;
+                }
+                if prospective_cut {
+                    if depth < realized_limit && !host_pred.is_empty() {
+                        actual_cal.push(0.0);
+                    }
+                    forecast.prefixes[depth].observe(0.0, generated);
+                    continue;
+                }
                 prefix *= step_c;
                 if depth < realized_limit {
                     step_confidences.push(step_c);

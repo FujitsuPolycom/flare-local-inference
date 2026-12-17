@@ -518,6 +518,125 @@ def test_invalid_packed_terminal_batch_changes_no_request_or_cost(damage):
     assert not scheduler.rounds and not scheduler.steps
 
 
+def test_packed_completion_economic_cut_sentinel_validation_and_latching():
+    from ignition.preparation.execution import PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL
+
+    assert PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL == -1.0
+    # 1. Valid -1.0 at depth >= offered (including offered == 0 and mixed suffix latching)
+    # latches 0.0 attainable yield on active lanes while leaving EOS and max_new_tokens
+    # terminal lanes' acceptance untouched.
+    scheduler, requests = ready_packed(capacity=8)
+    step = scheduler.plan()
+    rows = packed_records(scheduler, step, (1, 0, 2))
+    rows[requests[2].slot, 5] = 2  # terminal EOS with -1.0 at depth >= offered=2
+    eos_depths_before = [list(pair) for pair in requests[2].acceptance.depths]
+    confidence = np.array([
+        [0.8, -1.0, 0.7, -1.0, -1.0],
+        [-1.0, -1.0, -1.0, -1.0, -1.0],
+        [0.9, 0.8, -1.0, -1.0, -1.0],
+        [float("nan")] * 5,
+    ])
+    retired = scheduler.complete(step, rows, 2_000_000, confidence=confidence)
+    assert retired == [requests[2]]
+    assert [p for p, _ in requests[0].acceptance.depths[:5]] == [0.8, 0.0, 0.0, 0.0, 0.0]
+    assert [p for p, _ in requests[1].acceptance.depths[:5]] == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert requests[0].acceptance.expected(6) == pytest.approx(1.0 + 0.8)
+    assert requests[1].acceptance.expected(6) == pytest.approx(1.0)
+    assert requests[2].acceptance.native_confidence is False
+    assert requests[2].acceptance.depths[2:] == eos_depths_before[2:]
+    assert requests[2].acceptance.depths[0] != [0.9, 2.0]
+    follow_up = scheduler.plan()
+    assert follow_up.kind == 'speculative'
+    assert [lane.request for lane in follow_up.lanes] == [requests[0], requests[1]]
+    assert follow_up.sequence == 2 and follow_up.packed_tokens == 8
+    assert follow_up.participants.rows[0][1] > follow_up.participants.rows[1][1]
+
+    # 1a. Raw 0.0 and -0.0 at offered and unoffered depths are accepted without latching 0.0
+    # onto deeper positive entries, while status == 3 error lanes carrying -1.0 retire cleanly
+    # without modifying acceptance.
+    zero_sched, zero_reqs = ready_packed(capacity=8)
+    zero_step = zero_sched.plan()
+    zero_rows = packed_records(zero_sched, zero_step, (2, 1, 0))
+    err_req = zero_reqs[2]
+    err_depths_before = [list(pair) for pair in err_req.acceptance.depths]
+    err_row = zero_rows[err_req.slot]
+    err_row[:8] = (err_req.generation, zero_step.sequence, err_req.consumed, len(err_req.generated), -1, 3, 256, 0)
+    err_row[8:16] = (0, 0, 0, 0, -1, -1, 0, 1)
+    err_row[16:] = -1
+    zero_conf = np.array([
+        [0.0, 0.9, 0.0, 0.7, 0.6],
+        [-0.0, -0.0, 0.8, 0.5, 0.4],
+        [-1.0, -1.0, -1.0, -1.0, -1.0],
+        [0.5] * 5,
+    ])
+    assert zero_sched.complete(zero_step, zero_rows, 2_000_000, confidence=zero_conf) == [err_req]
+    assert [p for p, _ in zero_reqs[0].acceptance.depths[:5]] == [0.0, 0.9, 0.0, 0.7, 0.6]
+    assert [p for p, _ in zero_reqs[1].acceptance.depths[:5]] == [0.0, 0.0, 0.8, 0.5, 0.4]
+    assert zero_reqs[0].acceptance.expected(6) == pytest.approx(1.0)
+    assert zero_reqs[1].acceptance.expected(6) == pytest.approx(1.0)
+    assert err_req.error == 256 and zero_sched.device_errors[256] == 1
+    assert err_req.acceptance.native_confidence is False
+    assert err_req.acceptance.depths == err_depths_before
+    zero_next = zero_sched.plan()
+    assert zero_next.kind == 'speculative'
+    assert [lane.request for lane in zero_next.lanes] == [zero_reqs[0], zero_reqs[1]]
+
+    # 1b. max_new_tokens-terminal lanes (status == RUNNING reaching max_new_tokens) retire
+    # cleanly without applying the confidence sidecar (both fresh and prior-native requests).
+    max_sched, max_reqs = ready_packed(capacity=8, remaining=(20, 1, 2))
+    max_reqs[2].acceptance.confidence([0.7, 0.6, 0.5, 0.4, 0.3])
+    max_step = max_sched.plan()
+    max_rows = packed_records(max_sched, max_step, (1, 0, 1))
+    max1_depths_before = [list(pair) for pair in max_reqs[1].acceptance.depths]
+    max2_depths_before = [list(pair) for pair in max_reqs[2].acceptance.depths]
+    max_conf = np.array([
+        [0.8, -1.0, -1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0, -1.0, -1.0],
+        [0.9, -1.0, -1.0, -1.0, -1.0],
+        [0.5] * 5,
+    ])
+    assert max_sched.complete(max_step, max_rows, 2_000_000, confidence=max_conf) == [max_reqs[1], max_reqs[2]]
+    assert max_reqs[1].acceptance.depths == max1_depths_before
+    assert max_reqs[1].acceptance.native_confidence is False
+    assert max_reqs[2].acceptance.depths == max2_depths_before
+
+    # 2. -1.0 at depth < offered (for both RUNNING and FINISHED lanes) and invalid values
+    # (-0.5, -2.0, NaN, inf) are rejected atomically with zero request or cost mutation.
+    scheduler, requests = ready_packed(capacity=8)
+    step = scheduler.plan()
+    rows = packed_records(scheduler, step, (2, 1, 0))
+    before = [(r.consumed, list(r.generated), r.rounds, r.acceptance.expected(6)) for r in requests]
+    costs = scheduler.policy.costs.estimates()
+    for status, bad_row, bad_pos, bad_val in [
+        (1, 0, 0, -1.0),
+        (1, 0, 1, -1.0),
+        (1, 1, 0, -1.0),
+        (2, 0, 0, -1.0),
+        (2, 0, 1, -1.0),
+        (2, 1, 0, -1.0),
+        (1, 0, 2, -0.5),
+        (1, 0, 3, -2.0),
+        (1, 1, 1, float("nan")),
+        (1, 2, 0, float("inf")),
+        (1, 2, 4, float("-inf")),
+        (1, 2, 2, 1.0001),
+    ]:
+        bad_rows = rows.copy()
+        bad_rows[requests[bad_row].slot, 5] = status
+        bad_conf = np.array([
+            [0.8, 0.7, -1.0, -1.0, -1.0],
+            [0.6, -1.0, -1.0, -1.0, -1.0],
+            [-1.0, -1.0, -1.0, -1.0, -1.0],
+            [0.5] * 5,
+        ])
+        bad_conf[bad_row, bad_pos] = bad_val
+        with pytest.raises(CompletionError, match="invalid terminal confidence"):
+            scheduler.complete(step, bad_rows, 7_000_000, confidence=bad_conf)
+        assert before == [(r.consumed, r.generated, r.rounds, r.acceptance.expected(6)) for r in requests]
+        assert scheduler.policy.costs.estimates() == costs
+        assert not scheduler.rounds and not scheduler.steps
+
+
 def test_packed_ceilings_bound_output_context_and_device_errors_remain_visible():
     scheduler, requests = ready_packed(remaining=(1, 2, 20))
     requests[2].consumed = scheduler.layout.context - 2

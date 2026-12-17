@@ -28,6 +28,9 @@ _RESERVED_OUTPUT_BUFFERS = frozenset({
     "completion_speculative_survival",
     "readiness_timestamps",
 })
+# Exact sentinel value in `proposal_confidence` at unoffered suffix depths (`>= offered_drafts`)
+# marking a per-lane economic prefix cut distinct from `[0.0, 1.0]` probabilities.
+PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL = -1.0
 
 
 @dataclass(frozen=True)
