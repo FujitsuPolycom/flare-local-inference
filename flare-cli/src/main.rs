@@ -852,6 +852,7 @@ fn serve(
         bootstrap.model.contract.input_vocabulary
     };
     phase.finish(format!("{vocab} token vocabulary"));
+    flare_eos::trim_host_heap();
     let phase = progress.phase("Start server", None);
     let context_tokens = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {
@@ -881,6 +882,7 @@ fn serve(
         "http://{} · {context_tokens} tokens/request",
         server.address()
     ));
+    flare_eos::trim_host_heap();
     progress.complete();
     #[cfg(unix)]
     unsafe {
@@ -953,10 +955,12 @@ fn serve_local(
     let _ = cost_cache;
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
+    flare_eos::trim_host_heap();
     let phase = progress.phase("Start server", None);
     let session = loaded.start().map_err(|failure| failure.message)?;
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
+    flare_eos::trim_host_heap();
     progress.complete();
     #[cfg(unix)]
     unsafe {

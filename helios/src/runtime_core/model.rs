@@ -1955,6 +1955,7 @@ impl NativeModel {
                                           stage_progress: &StartupProgress|
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
                     Files::release_page_cache(files);
+                    flare_eos::trim_host_heap();
                     use super::memory::{CacheSizing, CacheSizingMode};
                     let mut slots = match selected.get() {
                         ControlFlow::Continue(upper) => return Ok(ControlFlow::Continue(upper)),
