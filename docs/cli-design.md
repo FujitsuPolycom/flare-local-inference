@@ -241,6 +241,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   verification token budget and alpha curves are calibrated in code and
   `scripts/scheduling_sim/`. Execution ABI labels do not gate loading, and
   `COPY_DRAFT` graphs are ignored.
+- **Remote weight storage.** For a deployment with external transfer tables,
+  `--expert-offload-remote HOST:PORT` selects a read-only TCP mirror for
+  this launch and implies weight verification. [Remote expert storage](remote-experts.md)
+  describes the matching `flare expert-serve` command and its trust boundary.
+  Omitting the address keeps local storage and deployment selection unchanged.
 - **Dynamic pools & online KV extension.** `--pool-vram` caps
   `Capacity::DEVICE_POOL` per GPU; `--pool-ram` caps pinned
   `Execution.async_transfers` per host (split evenly across local discrete

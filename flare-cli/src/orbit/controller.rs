@@ -853,7 +853,7 @@ impl Controller {
         });
         let mut serving = group_serving(spec.as_ref(), &options.serving);
         let verify_weights = options.verify_weights
-            || options.run_args.serving.verify_weights
+            || options.run_args.serving.verify_stored_weights()
             || serving.iter().any(|arg| arg == "--verify-weights");
         if verify_weights && !serving.iter().any(|a| a == "--verify-weights") {
             serving.push("--verify-weights".into());
@@ -3321,7 +3321,7 @@ impl Controller {
                         continue;
                     }
                 };
-            let verify_weights = preview_args.serving.verify_weights
+            let verify_weights = preview_args.serving.verify_stored_weights()
                 || serving.iter().any(|a| a == "--verify-weights");
             if crate::hub::is_repository(Path::new(&spec.core)) && dry_run {
                 let preview = match repository_revision(
@@ -3529,7 +3529,7 @@ impl Controller {
             }
             let mut launch_args = run_args.clone();
             apply_spec_trust_options(&mut launch_args, spec);
-            let verify_weights = launch_args.serving.verify_weights
+            let verify_weights = launch_args.serving.verify_stored_weights()
                 || spec.serving.iter().any(|a| a == "--verify-weights");
             if let Err(error) = self.run(
                 None,

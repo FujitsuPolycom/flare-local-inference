@@ -1,3 +1,9 @@
+[ ] Qualify remote external extent reads on signed pooled deployments. Compare
+    local and TCP-backed inference at equal device and host pool limits on
+    SM120, SM121 and SM103. Check TP1, single-host TP4, multi-host ranks,
+    sleep/wake where supported, stalled and disconnected readers, speculative
+    output, prefix reuse, peak RAM and tail latency. Check Windows separately.
+
 [ ] Establish CUDA's stack-accounting contract for driver-provided `vprintf`
     beyond caller ELF metadata, including printf followed by a trap and printf
     returning to computation. Qualify primary and Green Context execution on

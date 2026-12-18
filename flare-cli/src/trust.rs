@@ -219,6 +219,7 @@ fn load_with(
             capability_selection,
         },
     )?;
+    let verify_weights = args.verify_stored_weights();
     let signatures = review.core().signature_count();
     let mut summary = format!(
         "{signatures} {}",
@@ -256,7 +257,7 @@ fn load_with(
                 review.core(),
                 &disclosure.fingerprint,
                 &disclosure.identity,
-                args.verify_weights
+                verify_weights
             )
         );
     }
@@ -292,14 +293,14 @@ fn load_with(
     let (authorized, publisher) = if persist_trust {
         review.accept(
             &acceptance,
-            args.verify_weights,
+            verify_weights,
             verify_payloads,
             Some(progress),
         )?
     } else {
         review.authorize_without_persisting(
             &acceptance,
-            args.verify_weights,
+            verify_weights,
             verify_payloads,
             Some(progress),
         )?

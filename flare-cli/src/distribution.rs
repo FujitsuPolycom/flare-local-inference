@@ -224,7 +224,7 @@ fn negotiate_cluster_deployment(
     let reopened = verified
         .authorize_with_progress(
             &publisher.namespace,
-            args.verify_weights,
+            args.verify_stored_weights(),
             true,
             Some(progress),
         )

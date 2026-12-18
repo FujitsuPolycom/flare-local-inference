@@ -58,6 +58,8 @@ pub use persistent_worker::WorkerState;
 pub mod policy;
 pub mod preparation;
 mod protection;
+mod remote_extents;
+pub use remote_extents::ExtentStore;
 mod protobuf;
 pub use protobuf::wire;
 pub use preparation::{
@@ -2994,6 +2996,7 @@ impl NativeResources {
         planned_host_cap: u64,
         allow_host_pool_stepdown: bool,
         global_rank: usize,
+        remote: Option<std::net::SocketAddr>,
     ) -> Result<u64> {
         let Some(execution) = core.execution.as_ref() else {
             return Ok(0);
@@ -3040,49 +3043,40 @@ impl NativeResources {
                 Ok(local_idx)
             };
 
-            let extents = if let Some(table) = core
-                .external_extents
-                .iter()
-                .find(|t| t.channel == channel.name)
-            {
-                let dir_bytes = files.read(core, &table.directory)?;
-                let mut resolved_segments = Vec::with_capacity(table.segments.len());
-                for seg_key in &table.segments {
-                    let span = files.span(core, seg_key)?;
-                    let src_idx = files.source_index(span)?;
-                    let (_, abs_off) = files.source(span)?;
-                    let local_file = open_source(src_idx)?;
-                    resolved_segments.push((local_file, abs_off, span.nbytes));
-                }
-                crate::async_transfer::decode_extent_directory(
-                    &dir_bytes,
-                    &resolved_segments,
-                    channel.alignment,
-                )
-                .map_err(invalid)?
+            let table = core.external_extents.iter().find(|t| t.channel == channel.name);
+            let (extents, io_backend) = if let Some(address) = remote {
+                let table = table.ok_or_else(|| invalid("remote transfer requires an external extent table"))?;
+                remote_extents::connect(files, core, table, channel.alignment, address)?
             } else {
-                let align_mask = u64::from(channel.alignment) - 1;
-                let mut entries = Vec::with_capacity(channel.extents.len());
-                for (idx, span) in channel.extents.iter().enumerate() {
-                    let src_idx = files.source_index(span)?;
-                    let (_, abs_off) = files.source(span)?;
-                    if span.nbytes == 0
-                        || (abs_off & align_mask) != 0
-                        || (span.nbytes & align_mask) != 0
-                    {
-                        return Err(invalid(format!(
-                            "async transfer extent {idx} violates {}-byte direct-I/O alignment",
-                            channel.alignment
-                        )));
+                let extents = if let Some(table) = table {
+                    remote_extents::resolve(files, core, table, channel.alignment, |idx, _| open_source(idx))?
+                } else {
+                    let align_mask = u64::from(channel.alignment) - 1;
+                    let mut entries = Vec::with_capacity(channel.extents.len());
+                    for (idx, span) in channel.extents.iter().enumerate() {
+                        let src_idx = files.source_index(span)?;
+                        let (_, abs_off) = files.source(span)?;
+                        if span.nbytes == 0
+                            || (abs_off & align_mask) != 0
+                            || (span.nbytes & align_mask) != 0
+                        {
+                            return Err(invalid(format!(
+                                "async transfer extent {idx} violates {}-byte direct-I/O alignment",
+                                channel.alignment
+                            )));
+                        }
+                        let local_file = open_source(src_idx)?;
+                        entries.push(crate::async_transfer::ExtentEntry {
+                            file_index: local_file,
+                            offset: abs_off,
+                            nbytes: span.nbytes,
+                        });
                     }
-                    let local_file = open_source(src_idx)?;
-                    entries.push(crate::async_transfer::ExtentEntry {
-                        file_index: local_file,
-                        offset: abs_off,
-                        nbytes: span.nbytes,
-                    });
-                }
-                entries
+                    entries
+                };
+                let backend = crate::async_transfer::io_backend::from_direct_files(opened_files)
+                    .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
+                (extents, backend)
             };
             total_extent_bytes = extents
                 .iter()
@@ -3094,8 +3088,6 @@ impl NativeResources {
                 channel.max_host_pool_bytes,
                 2 << 20,
             );
-            let io_backend = crate::async_transfer::io_backend::from_direct_files(opened_files)
-                .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
             let cfg = crate::async_transfer::ChannelConfig {
                 name: channel.name.clone(),
                 rank: global_rank,

@@ -2524,7 +2524,7 @@ impl NativeModel {
                 files,
                 cores,
                 &prepared.async_transfer_host_caps,
-                options.pool_ram_limit.is_none(),
+                options,
                 progress,
             )?;
             if let Some(loaded_groups) = deferred_engram_groups.take() {
@@ -2762,7 +2762,7 @@ impl NativeModel {
         files: &F,
         cores: &[Core],
         planned_host_caps: &[u64],
-        allow_host_pool_stepdown: bool,
+        options: &LoadOptions,
         progress: &StartupProgress,
     ) -> Result<()> {
         let total_channels: usize = cores
@@ -2814,8 +2814,9 @@ impl NativeModel {
                     files,
                     core,
                     planned_cap,
-                    allow_host_pool_stepdown,
+                    options.pool_ram_limit.is_none(),
                     global_rank,
+                    options.remote_extent_store,
                 )?
             };
             total_extent_bytes = total_extent_bytes.saturating_add(rank_extents);

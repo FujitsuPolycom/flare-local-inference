@@ -2,6 +2,12 @@
   <img src="docs/images/hyperflare.png" alt="Flare — ASCII wordmark above a supermassive solar flare" width="912">
 </p>
 
+> **Experimental remote expert storage** · [Setup, requirements, and limitations](docs/remote-experts.md)
+>
+> A storage host can serve a signed core's external weight ranges from RAM over
+> TCP. The serving GPUs still execute the experts. Use a trusted private network.
+> GPU inference and network performance remain unqualified.
+
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
 Hyperflare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs, built for

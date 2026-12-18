@@ -5586,6 +5586,44 @@ mod payload_core_tests {
         assert!(ranges.contains(dir_rel), "{ranges:?}");
         assert!(ranges.contains(weight_seg_rel), "{ranges:?}");
         assert!(ranges.contains(state_seg_rel), "{ranges:?}");
+
+        // Both endpoints use the authenticated directory. Issue the reads in reverse
+        // order so a server returning sequential bytes cannot pass the parity check.
+        use crate::runtime_core::remote_extents::{ExtentStore, connect};
+        assert!(ExtentStore::load(&authorized, 8191).is_err());
+        let store = ExtentStore::load(&authorized, 8192).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            store.session(listener.accept().unwrap().0).unwrap();
+        });
+        let core = &payload.rank_cores()[0];
+        let (extents, mut reader) = connect(
+            payload.source(), core, &core.external_extents[0], 4096, address,
+        ).unwrap();
+        assert_eq!(extents.len(), 2);
+        let mut result = [[0u8; 4096]; 2];
+        for (i, dst) in result.iter_mut().enumerate() {
+            let e = extents[1 - i];
+            assert_eq!(e.nbytes, dst.len() as u64);
+            // SAFETY: each destination remains exclusive and live through completion.
+            unsafe {
+                reader.submit_read(i as u64, e.file_index, e.offset, dst.as_mut_ptr(), e.nbytes).unwrap();
+            }
+        }
+        let mut completed = Vec::new();
+        let start = std::time::Instant::now();
+        while reader.in_flight() != 0 {
+            assert!(start.elapsed().as_secs() < 5);
+            reader.flush().unwrap();
+            reader.poll_completions(&mut completed).unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(completed.iter().map(|c| (c.op_id, c.ok)).collect::<Vec<_>>(), [(0, true), (1, true)]);
+        assert_eq!(result[0].as_slice(), state_seg);
+        assert_eq!(result[1].as_slice(), weight_seg);
+        drop(reader);
+        server.join().unwrap();
         drop(authorized);
 
         let flip_last_byte = |relative: &str| {

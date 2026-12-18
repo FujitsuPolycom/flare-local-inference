@@ -23,6 +23,8 @@ pub struct LoadOptions {
     pub pool_vram_limit: Option<super::PoolMemoryLimit>,
     /// Optional per-host budget for `AsyncTransfer` pinned host RAM pools (`0` disables host pool).
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
+    /// Read the selected deployment's authenticated external extents from this TCP mirror.
+    pub remote_extent_store: Option<std::net::SocketAddr>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
     /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
@@ -130,6 +132,20 @@ impl LoadOptions {
         }
         if let Some(limit) = self.pool_ram_limit {
             limit.validate()?;
+        }
+        if self.remote_extent_store.is_some() {
+            let mut tables = 0;
+            for core in cores.iter() {
+                for channel in core.execution.iter().flat_map(|e| &e.async_transfers) {
+                    if !core.external_extents.iter().any(|t| t.channel == channel.name) {
+                        return Err(invalid("remote transfer requires an external extent table for every channel"));
+                    }
+                    tables += 1;
+                }
+            }
+            if tables == 0 {
+                return Err(invalid("remote transfer requires a deployment with external extents"));
+            }
         }
         if let Some(workers) = self.embedding_table_workers {
             if !matches!(workers, 1 | 2 | 4 | 8) {

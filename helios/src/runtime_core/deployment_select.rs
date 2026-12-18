@@ -652,6 +652,12 @@ impl DeploymentCapabilities {
                 self.deployment_id
             ));
         }
+        if options.remote_extent_store.is_some() && !(self.has_async_transfers && self.has_external_extents) {
+            return Err(format!(
+                "{}: no external transfer table for --expert-offload-remote",
+                self.deployment_id
+            ));
+        }
         if options.pool_ram_limit.is_some() && !self.has_async_transfers {
             return Err(format!(
                 "{}: no async transfer channel for --pool-ram",
@@ -2138,8 +2144,9 @@ fn select_from_matching<'a>(
     // Preserve single-deployment error semantics: when only one deployment matches topology,
     // return it directly so downstream loader diagnostics remain unchanged, except when the
     // caller explicitly disables speculation on an MTP-only core (where `--include-no-mtp` is
-    // more actionable than the downstream init-graph error).
-    if matching.len() == 1 {
+    // more actionable than the downstream init-graph error). An explicit remote
+    // storage request must pass capability selection even with a single candidate.
+    if matching.len() == 1 && options.remote_extent_store.is_none() {
         let only = matching[0];
         if options.mtp_draft_tokens == Some(0) && !only.has_decode_graph {
             return Err(invalid(format!(
@@ -2554,6 +2561,20 @@ mod tests {
                 .unwrap(),
             Feasibility::Infeasible { .. }
         ));
+    }
+
+    #[test]
+    fn remote_storage_selects_an_external_table_even_when_resident_fits() {
+        let candidates = [qwen38_resident(0), qwen38_pooled(1)];
+        let mut request = CapabilitySelection {
+            devices: vec![discrete_gpu(94, 96)],
+            host_ram: Some(ram(96 * GIB, 128 * GIB)),
+            options: LoadOptions::default(),
+        };
+        assert_eq!(select_deployment(&candidates, Some(1), None, &request).unwrap().index, 0);
+        request.options.remote_extent_store = Some("127.0.0.1:7222".parse().unwrap());
+        assert_eq!(select_deployment(&candidates, Some(1), None, &request).unwrap().index, 1);
+        assert!(select_deployment(&candidates[..1], Some(1), None, &request).is_err());
     }
 
     #[test]

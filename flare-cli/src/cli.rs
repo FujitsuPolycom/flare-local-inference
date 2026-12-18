@@ -43,6 +43,26 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
+    /// Mirror a signed deployment's external weight extents in RAM on a trusted network.
+    ExpertServe {
+        /// Local signed core directory or file.
+        core: PathBuf,
+        /// Exact deployment ID for a core with multiple deployments.
+        #[arg(long, value_parser = deployment_id)]
+        deployment: Option<String>,
+        /// Private TCP listener. The wire protocol has no authentication or encryption.
+        #[arg(long, value_name = "IP:PORT")]
+        listen: SocketAddr,
+        /// Maximum total stored extent bytes, excluding metadata and connection buffers.
+        #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+        memory_limit: u64,
+        /// Additional publisher verification profiles (JSON).
+        #[arg(long, value_name = "PATH")]
+        publisher_keys: Vec<PathBuf>,
+        /// Publisher trust store.
+        #[arg(long, value_name = "PATH")]
+        trust_store: Option<PathBuf>,
+    },
     /// Download a prepared core from the hardware's Hugging Face revision.
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
@@ -1352,6 +1372,10 @@ pub struct ServingOptions {
     )]
     pub pool_ram: Option<PoolMemoryLimit>,
 
+    /// Read offloaded weights from a trusted TCP mirror of this deployment. Implies weight verification.
+    #[arg(long, value_name = "HOST:PORT", value_parser = remote_address, help_heading = "Serving options")]
+    pub expert_offload_remote: Option<SocketAddr>,
+
     /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
     /// alone, leaving direct cables between ranks unused.
     #[arg(long, hide = true, help_heading = "Multi-host options")]
@@ -1487,6 +1511,13 @@ pub struct ServingOptions {
     pub prefix_cache_pool_ca: Option<PathBuf>,
 }
 
+fn remote_address(value: &str) -> Result<SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    value.to_socket_addrs().map_err(|e| format!("invalid remote extent address: {e}"))?
+        .find(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast())
+        .ok_or_else(|| "expected a remote host and nonzero port".to_owned())
+}
+
 fn served_model_name(value: &str) -> Result<String, String> {
     if value.trim().is_empty() {
         Err("served model name must not be empty".into())
@@ -1569,6 +1600,7 @@ impl Run {
                 memory_limit: None,
                 pool_vram: None,
                 pool_ram: None,
+                expert_offload_remote: None,
                 roce_switch_only: false,
                 roce: Selection::default(),
                 max_concurrency: None,
@@ -1619,6 +1651,11 @@ impl Run {
 }
 
 impl ServingOptions {
+    /// The remote catalog must be built from verified local weight bytes.
+    pub fn verify_stored_weights(&self) -> bool {
+        self.verify_weights || self.expert_offload_remote.is_some()
+    }
+
     pub fn select_gpus(&mut self, local_ranks: usize) {
         if self.gpus.is_empty() {
             self.gpus = (0..local_ranks as i32).collect();
@@ -1643,6 +1680,9 @@ impl ServingOptions {
         if let Some(limit) = self.pool_ram {
             options.push(format!("--pool-ram={limit}"));
         }
+        if let Some(address) = self.expert_offload_remote {
+            options.push(format!("--expert-offload-remote={address}"));
+        }
         options.extend(shape.flags().iter().map(|&flag| flag.into()));
         if self.roce_switch_only {
             options.push(ROCE_SWITCH_ONLY.into());
@@ -1650,7 +1690,7 @@ impl ServingOptions {
         if let Some(mode) = self.lossless_kv_compression {
             options.extend(["--lossless-kv-compression".into(), mode.to_string()]);
         }
-        if self.verify_weights {
+        if self.verify_stored_weights() {
             options.push("--verify-weights".into());
         }
         if !self.hub.tensor_parallel.is_empty() {
@@ -1751,6 +1791,7 @@ impl ServingOptions {
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
+            remote_extent_store: self.expert_offload_remote,
             embedding_table_storage: self
                 .embedding_table_storage
                 .and_then(EmbeddingStorageArg::to_storage),
@@ -3026,6 +3067,28 @@ mod tests {
                 Cli::try_parse_from(["flare", "run", "core", "--kv-cache-limit", bad]).is_err()
             );
         }
+    }
+
+    #[test]
+    fn remote_extent_endpoint_is_explicit_and_forwarded_with_verification() {
+        assert!(run(&["flare", "run", "core"]).load_options().remote_extent_store.is_none());
+        let args = run(&["flare", "run", "core", "--expert-offload-remote", "[::1]:7001"]);
+        assert!(args.verify_stored_weights());
+        let forwarded = args.rank_options();
+        assert!(forwarded.iter().any(|arg| arg == "--verify-weights"));
+        let mut peer = vec!["flare", "run", "core"];
+        peer.extend(forwarded.iter().map(String::as_str));
+        let endpoint = Some("[::1]:7001".parse().unwrap());
+        assert_eq!(args.load_options().remote_extent_store, endpoint);
+        assert_eq!(run(&peer).load_options().remote_extent_store, endpoint);
+        for bad in ["127.0.0.1:0", "0.0.0.0:7001", "127.0.0.1"] {
+            assert!(Cli::try_parse_from(["flare", "run", "core", "--expert-offload-remote", bad]).is_err());
+        }
+        let parsed = Cli::try_parse_from(["flare", "expert-serve", "core", "--listen",
+            "127.0.0.1:7001", "--memory-limit", "8G", "--deployment", "test-pool"]).unwrap();
+        let Command::ExpertServe { memory_limit, deployment, .. } = parsed.command else { panic!() };
+        assert_eq!(memory_limit, 8 << 30);
+        assert_eq!(deployment.as_deref(), Some("test-pool"));
     }
 
     #[test]

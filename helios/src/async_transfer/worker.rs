@@ -1359,6 +1359,15 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         return WorkerExit::StartupFailed(args.io_backend);
     };
 
+    // Reestablish storage access on wake before publishing readiness or allocating events.
+    if let Err(error) = args.io_backend.bind_worker_thread() {
+        let _ = args.ready_tx.send(Err(Error::execution(
+            ExecutionError::Worker,
+            format!("bind async transfer storage: {error}"),
+        )));
+        return WorkerExit::StartupFailed(args.io_backend);
+    }
+
     // Reserve enough events for every in-flight copy even if a batch falls back to singles.
     let event_pool_cap = DEFAULT_MAX_TOTAL_DMA + DEFAULT_MAX_D2H;
     let mut free_events: Vec<Handle> = Vec::with_capacity(event_pool_cap);
@@ -1377,9 +1386,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         free_events.push(ev);
     }
 
-    // Bind the I/O backend to this dedicated worker thread (enabling single-issuer deferred
-    // taskrun on Linux) and register pinned pools as fixed io_uring buffers before signaling ready.
-    let _ = args.io_backend.bind_worker_thread();
+    // Register pinned pools as fixed io_uring buffers before signaling ready.
     let mut reg_regions: Vec<(*mut u8, usize)> = Vec::with_capacity(2);
     if args.bounce_pool_ptr != 0 && args.bounce_pool_len > 0 {
         reg_regions.push((args.bounce_pool_ptr as *mut u8, args.bounce_pool_len));
@@ -4104,6 +4111,7 @@ mod unit_tests {
         }
 
         struct ScriptedIoBackend {
+            fail_bind: bool,
             fail_offsets: HashSet<u64>,
             hold_offsets: HashSet<u64>,
             fail_flush: bool,
@@ -4115,6 +4123,7 @@ mod unit_tests {
         impl ScriptedIoBackend {
             fn new() -> Self {
                 Self {
+                    fail_bind: false,
                     fail_offsets: HashSet::new(),
                     hold_offsets: HashSet::new(),
                     fail_flush: false,
@@ -4126,6 +4135,13 @@ mod unit_tests {
         }
 
         impl IoBackend for ScriptedIoBackend {
+            fn bind_worker_thread(&mut self) -> std::io::Result<()> {
+                if self.fail_bind {
+                    return Err(std::io::Error::other("storage unavailable"));
+                }
+                Ok(())
+            }
+
             unsafe fn submit_read(
                 &mut self,
                 op_id: OpId,
@@ -4582,6 +4598,16 @@ mod unit_tests {
         }
 
         #[test]
+        fn transfer_worker_rejects_unavailable_storage_before_signaling_ready() {
+            let rig = TestRig::new(4, 2);
+            let mut io = ScriptedIoBackend::new();
+            io.fail_bind = true;
+            let runtime = rig.runtime(Box::new(io), 2, true);
+            assert!(runtime.start().unwrap_err().to_string().contains("storage unavailable"));
+            assert_ne!(runtime.state(), ChannelState::Running);
+        }
+
+        #[test]
         fn async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch() {
             let rig = TestRig::new(4, 2);
             let runtime = rig.runtime(Box::new(ScriptedIoBackend::new()), 2, true);
@@ -4603,7 +4629,9 @@ mod unit_tests {
                 _reserved: 0,
             });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+            // The device signal precedes the event that publishes its host mirror.
+            // Wait for retirement before checking both copies of the cookie.
+            while runtime.snapshot().completed_cmds < 1 && Instant::now() < deadline {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 500);
@@ -4708,7 +4736,7 @@ mod unit_tests {
                 _reserved: 0,
             });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 600 && Instant::now() < deadline {
+            while runtime.snapshot().completed_cmds < 3 && Instant::now() < deadline {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 600);

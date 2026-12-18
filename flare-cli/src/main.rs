@@ -98,6 +98,25 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
+        cli::Command::ExpertServe {
+            core, deployment, listen, memory_limit, publisher_keys, trust_store,
+        } => {
+            let mut args = cli::Run::orbit_defaults();
+            args.serving.verify_weights = true;
+            args.serving.publisher_keys = publisher_keys;
+            args.serving.trust_store = trust_store;
+            let mut progress = StartupProgress::stderr();
+            let (authorized, _) = trust::load_deployment(
+                &core, &args, &mut progress, None, deployment.as_deref(),
+            )?;
+            let store = flare_helios::runtime_core::ExtentStore::load(&authorized, memory_limit)?;
+            drop(authorized);
+            progress.finish_animation();
+            let listener = std::net::TcpListener::bind(listen)?;
+            eprintln!("Serving read-only weight extents on {} (trusted network only)", listener.local_addr()?);
+            store.serve(listener)?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         cli::Command::Download(args) => {
             hub::run_download(args)?;
             return Ok(std::process::ExitCode::SUCCESS);
@@ -960,7 +979,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
                     roce_proxy: run.roce_proxy,
                     executable: run.executable.clone(),
                     detach: run.detach,
-                    verify_weights: run.serving.verify_weights,
+                    verify_weights: run.serving.verify_stored_weights(),
                     run_args: run.run_args(),
                     spec_digest_override: None,
                 },
