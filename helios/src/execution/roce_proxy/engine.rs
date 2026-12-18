@@ -249,6 +249,43 @@ impl<B: VerbsBackend> ProxyCore<B> {
         self.load_ctrl_word(self.seq_abi.ctrl_offsets().error)
     }
 
+    /// Check `CTRL_ERROR` (`Ordering::Acquire`) and, if latched, format GPU diagnostic
+    /// words `(peer, hca, kind)` synchronized with the kernels' `fence.sc.sys`.
+    #[inline]
+    fn ctrl_error_detail(&self) -> Option<(u64, String)> {
+        #[cold]
+        fn format_detail<B: VerbsBackend>(core: &ProxyCore<B>) -> String {
+            let offsets = core.seq_abi.ctrl_offsets();
+            let peer = core.ctrl_u32_at_byte(offsets.error_peer).load(Ordering::Relaxed);
+            let hca = core.ctrl_u32_at_byte(offsets.error_hca).load(Ordering::Relaxed);
+            let kind = core.ctrl_u32_at_byte(offsets.error_kind).load(Ordering::Relaxed);
+            if kind != 0 {
+                format!(" (peer={peer}, hca={hca}, kind={kind})")
+            } else {
+                format!(" (peer={peer}, hca={hca})")
+            }
+        }
+        let err_seq = self.load_ctrl_error();
+        (err_seq != 0).then(|| (err_seq, format_detail(self)))
+    }
+
+    #[inline]
+    fn check_abort(
+        &self,
+        on_err: std::fmt::Arguments<'_>,
+        on_stop: std::fmt::Arguments<'_>,
+    ) -> Result<(), ()> {
+        if let Some((err_seq, detail)) = self.ctrl_error_detail() {
+            self.status.set_error(format!("{on_err} at seq {err_seq}{detail}"));
+            return Err(());
+        }
+        if !self.status.running.load(Ordering::Relaxed) {
+            self.status.set_error(on_stop.to_string());
+            return Err(());
+        }
+        Ok(())
+    }
+
     #[inline]
     fn store_ctrl_pipe_done(&self, seq: u64) {
         let byte_off = self.seq_abi.ctrl_offsets().pipe_done;
@@ -829,14 +866,12 @@ impl<B: VerbsBackend> ProxyCore<B> {
             };
             while self.ring_ack_atomic(self.rank, rail, slot).load(Ordering::Acquire) != prior {
                 self.drain_all()?;
-                if !self.status.running.load(Ordering::Relaxed)
-                    || self.load_ctrl_error() != 0
-                {
-                    self.status.set_error(format!(
-                        "ring stopped waiting for rank {target} via rank {next}"
-                    ));
-                    return Err(());
-                }
+                self.check_abort(
+                    format_args!(
+                        "ring stopped waiting for rank {target} via rank {next}: kernel timed out"
+                    ),
+                    format_args!("ring stopped waiting for rank {target} via rank {next}"),
+                )?;
             }
             self.reserve(h, next, 0)?;
             let desc = RingDescriptor {
@@ -1104,18 +1139,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
             if !progressed {
                 self.drain_all()?;
-                if self.load_ctrl_error() != 0 {
-                    self.status.set_error(format!(
-                        "RoCE paced write to rank {p} abandoned: kernel timed out"
-                    ));
-                    return Err(());
-                }
-                if !self.status.running.load(Ordering::Relaxed) {
-                    self.status.set_error(format!(
-                        "RoCE proxy stopped during paced write to rank {p}"
-                    ));
-                    return Err(());
-                }
+                self.check_abort(
+                    format_args!("RoCE paced write to rank {p} abandoned: kernel timed out"),
+                    format_args!("RoCE proxy stopped during paced write to rank {p}"),
+                )?;
             }
         }
         Ok(())
@@ -1407,18 +1434,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             if pending == 0 {
                 break;
             }
-            let err_seq = self.load_ctrl_error();
-            if err_seq != 0 {
-                self.status.set_error(format!(
-                    "{what} op {seq} abandoned: kernel timed out at seq {err_seq}"
-                ));
-                return Err(());
-            }
-            if !self.status.running.load(Ordering::Relaxed) {
-                self.status
-                    .set_error(format!("RoCE proxy stopped releasing {what} op {seq}"));
-                return Err(());
-            }
+            self.check_abort(
+                format_args!("{what} op {seq} abandoned: kernel timed out"),
+                format_args!("RoCE proxy stopped releasing {what} op {seq}"),
+            )?;
         }
         self.store_ctrl_pipe_done(seq);
         Ok(())
@@ -1504,18 +1523,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
-                let err_seq = self.load_ctrl_error();
-                if err_seq != 0 {
-                    self.status.set_error(format!(
-                        "two-shot op {seq} abandoned: kernel timed out at seq {err_seq}"
-                    ));
-                    return Err(());
-                }
-                if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside two-shot op {seq}"));
-                    return Err(());
-                }
+                self.check_abort(
+                    format_args!("two-shot op {seq} abandoned: kernel timed out"),
+                    format_args!("RoCE proxy stopped inside two-shot op {seq}"),
+                )?;
             }
         }
         self.pipe_op_release(seq, "two-shot")
@@ -1744,18 +1755,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
-                let err_seq = self.load_ctrl_error();
-                if err_seq != 0 {
-                    self.status.set_error(format!(
-                        "ring_bidir op {seq} abandoned: kernel timed out at seq {err_seq}"
-                    ));
-                    return Err(());
-                }
-                if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside ring_bidir op {seq}"));
-                    return Err(());
-                }
+                self.check_abort(
+                    format_args!("ring_bidir op {seq} abandoned: kernel timed out"),
+                    format_args!("RoCE proxy stopped inside ring_bidir op {seq}"),
+                )?;
             }
         }
         self.pipe_op_release(seq, "ring_bidir")
@@ -1838,18 +1841,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
-                let err_seq = self.load_ctrl_error();
-                if err_seq != 0 {
-                    self.status.set_error(format!(
-                        "variable-length op {seq} abandoned: kernel stopped at seq {err_seq}"
-                    ));
-                    return Err(());
-                }
-                if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside variable-length op {seq}"));
-                    return Err(());
-                }
+                self.check_abort(
+                    format_args!("variable-length op {seq} abandoned: kernel stopped"),
+                    format_args!("RoCE proxy stopped inside variable-length op {seq}"),
+                )?;
             }
         }
         self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
@@ -2909,9 +2904,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
         if self.failed() {
             return Err(format!("RoCE proxy failed during drain: {}", self.error()));
         }
-        let err_seq = core.load_ctrl_error();
-        if err_seq != 0 {
-            let msg = format!("RoCE collective error latched at seq {err_seq} during pause");
+        if let Some((err_seq, detail)) = core.ctrl_error_detail() {
+            let msg = format!("RoCE collective error latched at seq {err_seq} during pause{detail}");
             self.status.set_error(msg.clone());
             self.status.failed.store(true, Ordering::Release);
             return Err(msg);
@@ -2998,6 +2992,11 @@ impl<B: VerbsBackend> RoceProxy<B> {
             self.status.failed.store(true, Ordering::Release);
             err
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_running(&self) -> bool {
+        self.status.running.load(Ordering::Acquire)
     }
 
     pub fn failed(&self) -> bool {

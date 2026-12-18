@@ -14,10 +14,6 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::roce_fabric::{Shape, Topology};
-use super::roce_proxy::abi::{
-    CTRL_ERROR, CTRL_ERROR_HCA, CTRL_ERROR_KIND, CTRL_ERROR_PEER, CTRL15_ERROR,
-    CTRL15_ERROR_HCA, CTRL15_ERROR_KIND, CTRL15_ERROR_PEER,
-};
 use super::roce_proxy::{
     LiveVerbs, ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy, RoceSeqAbi,
     ensure_libibverbs, roce_layout_for_abi,
@@ -343,43 +339,37 @@ fn counters_region_for(spec: &RoceSpec) -> Option<(u64, usize)> {
 /// # Safety
 /// `control` must be `seq_abi.flag_bytes()`-aligned and valid for reads across `seq_abi.ctrl_bytes()` bytes.
 unsafe fn check_control(seq_abi: RoceSeqAbi, rank: usize, control: *const u8) -> Result<()> {
-    let (sequence, error_peer, error_hca, error_kind) = match seq_abi {
+    let off = seq_abi.ctrl_offsets();
+    let sequence = match seq_abi {
         RoceSeqAbi::V14U32 => unsafe {
-            let seq = (&*(control.add(CTRL_ERROR * 4) as *const AtomicU32))
-                .load(Ordering::Acquire) as u64;
-            let peer = (&*(control.add(CTRL_ERROR_PEER * 4) as *const AtomicU32))
-                .load(Ordering::Relaxed);
-            let hca = (&*(control.add(CTRL_ERROR_HCA * 4) as *const AtomicU32))
-                .load(Ordering::Relaxed);
-            let kind = (&*(control.add(CTRL_ERROR_KIND * 4) as *const AtomicU32))
-                .load(Ordering::Relaxed);
-            (seq, peer, hca, kind)
+            (&*(control.add(off.error) as *const AtomicU32)).load(Ordering::Acquire) as u64
         },
         RoceSeqAbi::V15U64 => unsafe {
-            let seq = (&*(control.add(CTRL15_ERROR) as *const AtomicU64)).load(Ordering::Acquire);
-            let peer =
-                (&*(control.add(CTRL15_ERROR_PEER) as *const AtomicU32)).load(Ordering::Relaxed);
-            let hca =
-                (&*(control.add(CTRL15_ERROR_HCA) as *const AtomicU32)).load(Ordering::Relaxed);
-            let kind =
-                (&*(control.add(CTRL15_ERROR_KIND) as *const AtomicU32)).load(Ordering::Relaxed);
-            (seq, peer, hca, kind)
+            (&*(control.add(off.error) as *const AtomicU64)).load(Ordering::Acquire)
         },
     };
-    if sequence != 0 && error_kind == INVALID_VARLEN_COUNT {
-        return Err(failure(format!(
+    if sequence == 0 {
+        return Ok(());
+    }
+    let (error_peer, error_hca, error_kind) = unsafe {
+        (
+            (&*(control.add(off.error_peer) as *const AtomicU32)).load(Ordering::Relaxed),
+            (&*(control.add(off.error_hca) as *const AtomicU32)).load(Ordering::Relaxed),
+            (&*(control.add(off.error_kind) as *const AtomicU32)).load(Ordering::Relaxed),
+        )
+    };
+    if error_kind == INVALID_VARLEN_COUNT {
+        Err(failure(format!(
             "RoCE variable-length all-gather at sequence {sequence} received an unusable \
              byte count for rank {error_peer}; every rank stopped before sending, and the \
              transport is poisoned",
-        )));
-    }
-    if sequence != 0 {
-        return Err(failure(format!(
+        )))
+    } else {
+        Err(failure(format!(
             "RoCE collective on rank {rank} timed out waiting for rank {error_peer}, HCA \
              {error_hca}, at sequence {sequence}; the transport is poisoned",
-        )));
+        )))
     }
-    Ok(())
 }
 
 fn hairpin_transit_mask(topology: &Topology, rank: usize) -> Vec<u8> {
@@ -397,6 +387,10 @@ fn hairpin_transit_mask(topology: &Topology, rank: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::super::roce_proxy::ROCE_ABI_VERSION_V14;
+    use super::super::roce_proxy::abi::{
+        CTRL_ERROR, CTRL_ERROR_HCA, CTRL_ERROR_KIND, CTRL_ERROR_PEER, CTRL15_ERROR,
+        CTRL15_ERROR_HCA, CTRL15_ERROR_KIND, CTRL15_ERROR_PEER,
+    };
     use super::*;
 
     fn specification_for_abi(proxy_abi: u32) -> (Vec<u8>, RoceSpec, Topology) {

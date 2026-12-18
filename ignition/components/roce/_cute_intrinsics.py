@@ -150,48 +150,37 @@ def spin_until_eq_acquire_sys_u64(
 ) -> Uint32:
     """Spin until the word at ``addr`` equals ``expected`` (system scope).
 
-    Returns 0 on success and 1 after ``limit`` polls without a match, so a
-    dead peer or proxy surfaces as an error instead of a hung kernel.  When
+    Returns 0 on success and 1 once ``limit`` microseconds of wall-clock time
+    (``u64(limit) * 1000`` ns via PTX ``%globaltimer``) elapse without a match,
+    so a dead peer or proxy surfaces as an error instead of a hung kernel on
+    both discrete PCIe GPUs and unified-memory hosts.  The first load runs
+    before reading ``%globaltimer`` so already-ready flags incur no timer
+    overhead; ``limit == 0`` times out immediately on the first miss.  When
     ``sleep_ns > 0``, executes PTX ``nanosleep.u32`` only on poll misses to
     reduce coherent-memory fabric contention during concurrent GPU work.
     """
     sleep_ns_int = _validate_sleep_ns(sleep_ns)
-    if sleep_ns_int == 0:
-        ptx = """
-            {
-                .reg .pred pending, expired;
-                .reg .b64 seen;
-                .reg .b32 polls;
-                mov.u32 polls, 0;
-                mov.u32 $0, 0;
-            roce_wait:
-                ld.acquire.sys.global.u64 seen, [$1];
-                setp.ne.u64 pending, seen, $2;
-                @!pending bra roce_done;
-                add.u32 polls, polls, 1;
-                setp.ge.u32 expired, polls, $3;
-                @!expired bra roce_wait;
-                mov.u32 $0, 1;
-            roce_done:
-            }
-            """
-    else:
-        ptx = f"""
+    sleep_stmt = f"nanosleep.u32 {sleep_ns_int};\n                " if sleep_ns_int else ""
+    ptx = f"""
             {{
                 .reg .pred pending, expired;
-                .reg .b64 seen;
-                .reg .b32 polls;
-                mov.u32 polls, 0;
+                .reg .b64 seen, t0, now, elapsed, budget;
                 mov.u32 $0, 0;
-            roce_wait:
                 ld.acquire.sys.global.u64 seen, [$1];
                 setp.ne.u64 pending, seen, $2;
                 @!pending bra roce_done;
-                add.u32 polls, polls, 1;
-                setp.ge.u32 expired, polls, $3;
+                setp.eq.u32 expired, $3, 0;
                 @expired bra roce_timeout;
-                nanosleep.u32 {sleep_ns_int};
-                bra roce_wait;
+                mov.u64 t0, %globaltimer;
+                mul.wide.u32 budget, $3, 1000;
+            roce_wait:
+                {sleep_stmt}ld.acquire.sys.global.u64 seen, [$1];
+                setp.ne.u64 pending, seen, $2;
+                @!pending bra roce_done;
+                mov.u64 now, %globaltimer;
+                sub.u64 elapsed, now, t0;
+                setp.ge.u64 expired, elapsed, budget;
+                @!expired bra roce_wait;
             roce_timeout:
                 mov.u32 $0, 1;
             roce_done:

@@ -504,7 +504,7 @@ def get_launcher(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.scatter_gather", 4, cache_key
+            "comm.roce.scatter_gather", 5, cache_key
         ),
     )
 
