@@ -2489,6 +2489,7 @@ impl NativeModel {
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
                     stage_progress.check_cancelled()?;
                     Files::release_page_cache(files);
+                    flare_eos::trim_host_heap();
                     use super::memory::{CacheSizing, CacheSizingMode};
                     let mut slots = match selected.get() {
                         ControlFlow::Continue(upper) => return Ok(ControlFlow::Continue(upper)),

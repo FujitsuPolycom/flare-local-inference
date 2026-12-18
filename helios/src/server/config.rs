@@ -173,13 +173,15 @@ impl Bootstrap {
         manifest: &ExecutionManifest,
         preloaded: Option<PreloadedFrontend>,
     ) -> Result<Self> {
-        Self::load_inner(json, manifest, preloaded).map_err(|error| match error {
+        let bootstrap = Self::load_inner(json, manifest, preloaded).map_err(|error| match error {
             crate::Error::Execution(crate::ExecutionError::State(_)) => {
                 crate::ExecutionError::Manifest(crate::Failure::caused_by(error.to_string(), error))
                     .into()
             }
             _ => error,
-        })
+        })?;
+        flare_eos::trim_host_heap();
+        Ok(bootstrap)
     }
 
     fn load_inner(

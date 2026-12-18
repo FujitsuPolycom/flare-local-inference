@@ -766,6 +766,9 @@ impl Server {
                 grammar,
             }
         };
+        // Return temporary glibc heap arenas allocated during runtime and grammar
+        // startup before binding the HTTP listener and accepting traffic.
+        flare_eos::trim_host_heap();
         let (shutdown_watch_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
