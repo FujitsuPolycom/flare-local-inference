@@ -250,19 +250,32 @@ class _RecordedGraphMetadata:
 
 
 class RecordedExportGraph:
-    """Own immutable native graph metadata and its externally retained CUDA pools."""
+    """Own immutable native graph metadata and its externally retained CUDA pools.
 
-    def __init__(self, recorder, recorded, context, pools, owners=()):
+    When ``retained_graph`` is provided, the uninstantiated ``CUDAGraph`` stays
+    alive until ``reset()`` so its capture-stream cuBLAS workspace and graph
+    pool references remain pinned through export without calling
+    ``CUDAGraph.reset()`` mid-capture or allocating a ``CUgraphExec``.
+    """
+
+    def __init__(self, recorder, recorded, context, pools, owners=(), *, retained_graph=None):
         self.recorder, self.recorded, self.context = recorder, recorded, context
         self.pools = tuple(pools)
         self.owners = tuple(owners)
+        self._retained_graph = retained_graph
         self._release = weakref.finalize(self, recorder.release_template, recorded)
 
     def reset(self):
         self._release()
         self.recorded = 0
-        self.pools = ()
-        self.owners = ()
+        retained_graph = self._retained_graph
+        self._retained_graph = None
+        try:
+            if retained_graph is not None:
+                retained_graph.reset()
+        finally:
+            self.pools = ()
+            self.owners = ()
 
 
 CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH = 1
@@ -316,28 +329,54 @@ def validate_retained_template(graph) -> int:
     return template
 
 
+def _graph_has_executable(graph) -> bool:
+    has_exec = getattr(graph, "_has_graph_exec", None)
+    if isinstance(has_exec, bool):
+        return has_exec
+    raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
+    if not callable(raw_exec):
+        return False
+    try:
+        return bool(int(raw_exec()))
+    except RuntimeError:
+        return False
+
+
 def record_export_graph(
     graph,
     storage,
     *,
     owners=(),
     instantiation_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+    retain_executable=True,
 ):
-    """Retain a captured template, its executable and external export resources.
+    """Retain a captured template, external export resources, and optionally its executable.
 
     Owners must not reference the graph: Torch's destruction finalizer retains
     them independently. Native replay callers must drain before resetting graphs.
+    When ``retain_executable`` is ``True`` (the default), ``graph`` is
+    instantiated so diagnostic native replay can launch it in-process.
+    When ``retain_executable`` is ``False``, the captured template is copied
+    into the active ``ModuleImages`` native recorder without instantiating a
+    ``CUgraphExec`` or calling ``graph.reset()`` during capture; the returned
+    ``RecordedExportGraph`` keeps the uninstantiated ``CUDAGraph`` alive until
+    group teardown so ``storage.graph_pool`` and ``storage._cublas_workspace_pool``
+    stay pinned through export.
     When ``instantiation_flags`` is an integer bitmask, the graph must retain a
     live CUDA template without post-instantiation release metadata; export
     combines ``instantiation_flags`` with any permitted flags already present on
-    the instantiated executable so Helios instantiates the graph with matching
-    flags while honoring per-node stream priorities. Passing ``None`` clears any
+    the instantiated executable (or ``CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH``
+    when uninstantiated) so Helios instantiates the graph with matching flags
+    while honoring per-node stream priorities. Passing ``None`` clears any
     prior ``_flare_instantiation_flags`` override so export reads flags from the
     live executable or recorded metadata.
     """
     if instantiation_flags is not None:
         validate_instantiation_flags(instantiation_flags)
-        validate_retained_template(graph)
+    if instantiation_flags is not None or not retain_executable:
+        template = validate_retained_template(graph)
+    else:
+        template = 0
     pools = (storage.pool, storage.graph_pool)
     for attr in ("_cublas_workspace_pool", "_retained_pool"):
         extra_pool = getattr(storage, attr, None)
@@ -346,6 +385,36 @@ def record_export_graph(
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
         raise ValueError("export graph uses a CUDA pool without an external owner")
+    if not retain_executable:
+        import flare_heliopause
+        from .module_images import ModuleImages
+
+        images = ModuleImages.current()
+        if images is None:
+            raise RuntimeError(
+                "recording an export graph without retaining its executable requires an active native module recorder"
+            )
+        prior_flags = (
+            _validated_executable_instantiation_flags(graph)
+            if _graph_has_executable(graph)
+            else CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        )
+        flags = prior_flags if instantiation_flags is None else (prior_flags | instantiation_flags)
+        validate_instantiation_flags(flags)
+        # Retain external pools and kernel owners on the uninstantiated CUDAGraph
+        # without calling graph.reset() mid-capture (which clears the capture
+        # stream's cuBLAS workspace in PyTorch and releases graph_pool ownership).
+        graph.retain_object((pools, tuple(owners)), synchronize_before_release=True)
+        context, _ = flare_heliopause.current_context()
+        recorded = images.native.record_template(template, flags)
+        result = RecordedExportGraph(
+            images.native, recorded, context, pools, owners, retained_graph=graph,
+        )
+        for attr in ("_flare_min_compute_sms", "_flare_cooperative_grid_policies"):
+            val = getattr(graph, attr, None)
+            if val is not None:
+                setattr(result, attr, val)
+        return result
     # Device pointers in captured nodes do not retain their Python resource owners.
     # Release these references only when the graph is reset or collected.
     graph.retain_object((pools, tuple(owners)), synchronize_before_release=True)
@@ -581,6 +650,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         graphs=_graphs(prepared.graphs, recorder=images.native), allocations=[asdict(a) for a in allocations], discover_allocations=True,
         modules=extra_modules,
         events=prepared.export_events, numeric=numeric, inactive=inactive,
+        unmapped_ranges=list(getattr(storage, "unmapped_ranges", ())),
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
         execution=execution_manifest, server=server,

@@ -250,6 +250,11 @@ class CoreStorage:
         return result
 
     @property
+    def unmapped_ranges(self):
+        """Half-open ``(start, end)`` virtual ranges unmapped by the core allocator and not remapped."""
+        return [(int(start), int(end)) for start, end in self._snapshot().get("unmapped", ())]
+
+    @property
     def error(self):
         message = self.library.flare_core_error()
         return None if message is None else RuntimeError(message.decode())

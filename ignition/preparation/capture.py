@@ -1022,7 +1022,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      progress=None, label="Prepare serving graphs", cache_root=None, retain_graphs=False,
                      warmup_storage=None, capture_names=None, before_run=None,
                      report_catalog=True, retain_forwards=False, compile_options=None,
-                     compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
+                     compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision"),
+                     retain_executables=True):
     """Retain compiled resources and capture with an optional b12x IPC runtime.
 
     Persistent state and graph outputs must live in caller-owned storage.
@@ -1293,7 +1294,12 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                 function()
                         min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                         if exporting:
-                            graph = record_export_graph(graph, warmup_storage, owners=(function,))
+                            graph = record_export_graph(
+                                graph,
+                                warmup_storage,
+                                owners=(function,),
+                                retain_executable=retain_executables,
+                            )
                             if seal_low:
                                 warmup_storage.seal_low_window()
                         elif retain_graphs:

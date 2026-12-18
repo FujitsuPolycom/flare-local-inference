@@ -77,6 +77,7 @@ class Recorder:
         self.events = []
         self.fail = False
         self.templates = {}
+        self.template_flags = {}
         self.sequence = itertools.count(1)
 
     def record_graph(self, template, executable):
@@ -91,16 +92,18 @@ class Recorder:
         self.events.append("release")
 
     def record_template(self, template, flags):
-        assert template == 11 and flags == 1
+        assert template == 11 and flags in (0, 1, 8, 9)
         if self.fail:
             raise RuntimeError("native graph copy failed")
         recorded = next(self.sequence)
         self.templates[recorded] = template
+        self.template_flags[recorded] = flags
         self.events.append("record-template")
         return recorded
 
     def release_template(self, recorded):
         self.templates.pop(recorded, None)
+        self.template_flags.pop(recorded, None)
         self.events.append("release-template")
 
 
@@ -723,3 +726,141 @@ def test_capture_forwards_records_cooperative_grid_policies_and_validates(monkey
     graphs["plain"]._flare_cooperative_grid_policies = {123: ["fixed"]}
     with pytest.raises(ValueError, match="unsupported cooperative_grid_policy"):
         _graphs({"plain": graphs["plain"]})
+
+
+def test_record_export_graph_without_executable_retains_template_graph_and_pools(monkeypatch, recorder):
+    import flare_heliopause
+
+    class Owner:
+        pass
+
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
+    pool, graph_pool, ws_pool, retained_pool, kernel_owner = (
+        Owner(), Owner(), Owner(), Owner(), Owner(),
+    )
+    pool.id, graph_pool.id, ws_pool.id, retained_pool.id = (0, 1), (0, 2), (0, 3), (0, 4)
+    storage = SimpleNamespace(
+        pool=pool,
+        graph_pool=graph_pool,
+        _cublas_workspace_pool=ws_pool,
+        _retained_pool=retained_pool,
+    )
+    refs = tuple(weakref.ref(obj) for obj in (pool, graph_pool, ws_pool, retained_pool, kernel_owner))
+
+    graph = Graph(keep_graph=True)
+    graph.pools = lambda: [(0, 2), (0, 3)]
+    graph.capture_end()
+    resets = []
+    orig_reset = graph.reset
+    def tracked_reset():
+        resets.append("reset")
+        orig_reset()
+    graph.reset = tracked_reset
+
+    recorded = record_export_graph(
+        graph, storage, owners=(kernel_owner,), retain_executable=False,
+    )
+    assert isinstance(recorded, RecordedExportGraph)
+    assert recorded._retained_graph is graph
+    assert graph.instantiations == 0
+    assert graph.executable == 0
+    assert graph.template == 11
+    assert resets == []
+    assert recorder.templates == {1: 11}
+    assert recorder.template_flags == {
+        1: runtime_core.CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | runtime_core.CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    }
+    assert _graphs({"prefill": recorded}, recorder=recorder) == [dict(name="prefill", recorded=1)]
+
+    del pool, graph_pool, ws_pool, retained_pool, kernel_owner, storage
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+
+    recorded.reset()
+    assert resets == ["reset"]
+    assert graph.template == 0
+    assert not recorder.templates
+    del graph, recorded
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+def test_record_export_graph_without_executable_requires_recorder(monkeypatch, recorder):
+    monkeypatch.setattr(ModuleImages, "current", classmethod(lambda cls: None))
+    storage = SimpleNamespace(pool=SimpleNamespace(id=(0, 1)), graph_pool=SimpleNamespace(id=(0, 2)))
+    graph = Graph(keep_graph=True)
+    graph.pools = lambda: [(0, 2)]
+    graph.capture_end()
+    with pytest.raises(RuntimeError, match="active native module recorder"):
+        record_export_graph(graph, storage, retain_executable=False)
+    assert graph.template == 11
+    assert graph.instantiations == 0
+
+
+def test_capture_forwards_retain_executables_false_enforces_sibling_reset_guard(monkeypatch, recorder):
+    import flare_heliopause
+
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
+    stream = SimpleNamespace(
+        cuda_stream=0xBEEF,
+        wait_stream=lambda other: None,
+        synchronize=lambda: None,
+    )
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        integrated=False,
+        transient=nullcontext,
+    )
+
+    @contextmanager
+    def graph_scope(graph, **kwargs):
+        graph.pools = lambda: [(0, 2)]
+        yield
+        graph.capture_end()
+
+    for name, value in dict(
+        current_stream=lambda device: stream,
+        stream=lambda stream: nullcontext(),
+        synchronize=lambda device: None,
+        graph=graph_scope,
+        mem_get_info=lambda device: (1024, 2048),
+        memory_allocated=lambda device: 0,
+        memory_reserved=lambda device: 0,
+    ).items():
+        monkeypatch.setattr(torch.cuda, name, value)
+    monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture, "_track_capture_min_compute_sms", lambda: nullcontext({"min_compute_sms": 0}))
+    monkeypatch.setattr(capture, "_track_capture_cooperative_policies", lambda: nullcontext({}))
+
+    functions = {"first": lambda: None, "second": lambda: None}
+    graphs, _ = capture.capture_forwards(
+        functions,
+        {name: SimpleNamespace(kind="decode") for name in functions},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        warmup_storage=storage,
+        compile_decoder=False,
+        retain_graphs=True,
+        retain_executables=False,
+    )
+    assert all(isinstance(g, RecordedExportGraph) for g in graphs.values())
+    assert all(g._retained_graph.instantiations == 0 for g in graphs.values())
+    assert all(g._retained_graph.template == 11 for g in graphs.values())
+    assert len(recorder.templates) == 2
+
+    # Single-graph reset while a sibling shares the capture stream is rejected.
+    with pytest.raises(RuntimeError, match="sibling"):
+        graphs["first"].reset()
+    assert len(recorder.templates) == 2
+    assert graphs["first"]._retained_graph.template == 11
+
+    # Group reset releases both native templates and both underlying CUDAGraphs.
+    underlying = [g._retained_graph for g in graphs.values()]
+    capture.reset_captured_graphs(graphs)
+    assert not recorder.templates
+    assert all(g.template == 0 for g in underlying)

@@ -61,6 +61,35 @@ struct UnresolvedEntry {
     occurrences: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DanglingReason {
+    InactivePreparationBlock,
+    UnmappedCoreSegment,
+    UnmappedReservationGap,
+}
+
+impl DanglingReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InactivePreparationBlock => "inactive preparation-pool block",
+            Self::UnmappedCoreSegment => "unmapped core-storage segment",
+            Self::UnmappedReservationGap => "unmapped reservation gap",
+        }
+    }
+}
+
+struct DanglingEntry {
+    first: UnresolvedCandidate,
+    order: usize,
+    occurrences: usize,
+    reason: DanglingReason,
+}
+
+struct CachedBlobMisses {
+    unresolved: Vec<(usize, u64)>,
+    dangling: Vec<(usize, u64, DanglingReason)>,
+}
+
 /// The call site a kernel argument blob was scanned for. Every occurrence of
 /// the same argument bytes is recorded separately so a report can name the
 /// graph, node, kernel, and parameter that carried an unresolved candidate.
@@ -78,12 +107,16 @@ const UNRESOLVED_EXAMPLES: usize = 10;
 pub(crate) struct Reachability {
     allocations: HashMap<String, Allocation>,
     intervals: Vec<(u64, u64, String)>,
+    allocation_ends: HashSet<u64>,
     numeric: Vec<(u64, u64)>,
     inactive: Vec<(u64, u64)>,
+    unmapped: Vec<(u64, u64)>,
+    reservations: Vec<(u64, u64)>,
     pub(crate) reached: HashSet<String>,
     pending: VecDeque<String>,
-    blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
+    blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), CachedBlobMisses>,
     unresolved: HashMap<u64, UnresolvedEntry>,
+    dangling: HashMap<u64, DanglingEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
 }
 
@@ -94,6 +127,10 @@ impl Reachability {
         inactive: &[(u64, u64)],
         roots: &[String],
     ) -> ExportResult<Self> {
+        let allocation_ends = allocations
+            .iter()
+            .filter_map(|a| a.address.checked_add(a.nbytes))
+            .collect();
         let mut this = Self {
             allocations: allocations
                 .iter()
@@ -104,12 +141,16 @@ impl Reachability {
                 .iter()
                 .map(|a| (a.address, a.address + a.nbytes, a.name.clone()))
                 .collect(),
+            allocation_ends,
             numeric: merge_ranges(numeric.to_vec()),
             inactive: merge_ranges(inactive.to_vec()),
+            unmapped: Vec::new(),
+            reservations: Vec::new(),
             reached: HashSet::new(),
             pending: VecDeque::new(),
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
+            dangling: HashMap::new(),
             tail: None,
         };
         this.intervals.sort_unstable();
@@ -190,6 +231,63 @@ impl Reachability {
         Ok(false)
     }
 
+    /// Register unmapped core-allocator ranges (`(start, end)`) and explicit
+    /// reservations (`(address, nbytes)`) used to fail closed on dangling
+    /// kernel argument pointers.
+    pub(crate) fn set_guard_ranges(
+        &mut self,
+        unmapped: &[(u64, u64)],
+        reservations: &[(u64, u64)],
+    ) -> ExportResult<()> {
+        let live: Vec<(u64, u64)> = self
+            .intervals
+            .iter()
+            .map(|&(start, end, _)| (start, end))
+            .collect();
+        let mut filtered_unmapped = Vec::new();
+        for &(start, end) in unmapped {
+            if start < end {
+                filtered_unmapped.extend(subtract_ranges(start, end, &live));
+            }
+        }
+        self.unmapped = merge_ranges(filtered_unmapped);
+        let mut reservation_intervals = Vec::with_capacity(reservations.len());
+        for &(address, nbytes) in reservations {
+            if nbytes == 0 {
+                continue;
+            }
+            let end = address
+                .checked_add(nbytes)
+                .ok_or_else(|| invalid("reservation address overflow"))?;
+            reservation_intervals.push((address, end));
+        }
+        self.reservations = merge_ranges(reservation_intervals);
+        self.blobs.clear();
+        Ok(())
+    }
+
+    fn in_ranges(ranges: &[(u64, u64)], value: u64) -> bool {
+        let idx = ranges.partition_point(|&(start, _)| start <= value);
+        idx > 0 && value < ranges[idx - 1].1
+    }
+
+    fn classify_dangling(&self, pointer: u64, arg_len: usize) -> Option<DanglingReason> {
+        let pointer_shaped = arg_len == 8 || (pointer & 0xff) == 0;
+        if pointer_shaped && Self::in_ranges(&self.inactive, pointer) {
+            return Some(DanglingReason::InactivePreparationBlock);
+        }
+        if pointer_shaped && Self::in_ranges(&self.unmapped, pointer) {
+            return Some(DanglingReason::UnmappedCoreSegment);
+        }
+        if self.allocation_ends.contains(&pointer) {
+            return None;
+        }
+        if arg_len == 8 && (pointer & 0xf) == 0 && Self::in_ranges(&self.reservations, pointer) {
+            return Some(DanglingReason::UnmappedReservationGap);
+        }
+        None
+    }
+
     #[cfg(test)]
     pub(crate) fn pointer(&mut self, value: u64) -> ExportResult<()> {
         self.candidate(value).map(|_| ())
@@ -219,10 +317,36 @@ impl Reachability {
         }
     }
 
+    fn record_dangling(
+        dangling: &mut HashMap<u64, DanglingEntry>,
+        hits: &[(usize, u64, DanglingReason)],
+        site: &Site,
+    ) {
+        for &(offset, address, reason) in hits {
+            let order = dangling.len();
+            dangling
+                .entry(address)
+                .and_modify(|entry| entry.occurrences += 1)
+                .or_insert_with(|| DanglingEntry {
+                    first: UnresolvedCandidate {
+                        graph: site.graph.to_owned(),
+                        node: site.node,
+                        function: site.function,
+                        argument: site.argument,
+                        offset,
+                    },
+                    order,
+                    occurrences: 1,
+                    reason,
+                });
+        }
+    }
+
     fn blob(&mut self, data: &[u8], numeric: &[(usize, usize)], site: &Site) -> ExportResult<()> {
         let key = (data.to_vec(), numeric.to_vec());
-        if let Some(misses) = self.blobs.get(&key) {
-            Self::record_unresolved(&mut self.unresolved, misses, site);
+        if let Some(cached) = self.blobs.get(&key) {
+            Self::record_unresolved(&mut self.unresolved, &cached.unresolved, site);
+            Self::record_dangling(&mut self.dangling, &cached.dangling, site);
             return Ok(());
         }
         let excluded = merge_ranges(
@@ -231,17 +355,67 @@ impl Reachability {
                 .map(|&(start, end)| (start as u64, end as u64))
                 .collect(),
         );
-        let mut misses = Vec::new();
+        let mut misses = CachedBlobMisses {
+            unresolved: Vec::new(),
+            dangling: Vec::new(),
+        };
         for (start, end) in subtract_ranges(0, data.len() as u64, &excluded) {
             self.scan(
                 &data[start as usize..end as usize],
                 start as usize,
-                Some(&mut misses),
+                Some((data.len(), &mut misses)),
             )?;
         }
-        Self::record_unresolved(&mut self.unresolved, &misses, site);
+        Self::record_unresolved(&mut self.unresolved, &misses.unresolved, site);
+        Self::record_dangling(&mut self.dangling, &misses.dangling, site);
         self.blobs.insert(key, misses);
         Ok(())
+    }
+
+    /// Reject export when any captured kernel parameter references an inactive
+    /// preparation-pool block, an unmapped core-storage segment, or a standalone
+    /// pointer into an unmapped reservation gap.
+    pub(crate) fn check_dangling_pointers(&self, functions: &[wire::Function]) -> ExportResult<()> {
+        if self.dangling.is_empty() {
+            return Ok(());
+        }
+        let occurrences: usize = self.dangling.values().map(|e| e.occurrences).sum();
+        let mut entries: Vec<_> = self.dangling.iter().collect();
+        entries.sort_unstable_by_key(|(_, entry)| entry.order);
+        let mut message = format!(
+            "captured CUDA graph kernel arguments reference {} ({}) without mapped backing storage:",
+            with_count(occurrences, "dangling device pointer", "dangling device pointers"),
+            with_count(entries.len(), "distinct address", "distinct addresses"),
+        );
+        for (address, entry) in entries.iter().take(UNRESOLVED_EXAMPLES) {
+            let address = **address;
+            let candidate = &entry.first;
+            let function = functions.get(candidate.function);
+            message.push_str(&format!(
+                "
+  graph {:?} node {} kernel {} ({}), argument {}, offset {}: {address:#x} ({}, {})",
+                candidate.graph,
+                candidate.node,
+                function.map_or("unknown", |function| function.symbol.as_str()),
+                function.map_or("unknown", |function| function.module.as_str()),
+                candidate.argument,
+                candidate.offset,
+                entry.reason.label(),
+                with_count(entry.occurrences, "occurrence", "occurrences"),
+            ));
+        }
+        if entries.len() > UNRESOLVED_EXAMPLES {
+            message.push_str(&format!(
+                "
+  … {} not shown",
+                with_count(
+                    entries.len() - UNRESOLVED_EXAMPLES,
+                    "more distinct address",
+                    "more distinct addresses"
+                ),
+            ));
+        }
+        Err(invalid(message))
     }
 
     pub(crate) fn unresolved_count(&self) -> usize {
@@ -344,22 +518,46 @@ impl Reachability {
         &mut self,
         data: &[u8],
         base: usize,
-        mut misses: Option<&mut Vec<(usize, u64)>>,
+        mut misses: Option<(usize, &mut CachedBlobMisses)>,
     ) -> ExportResult<()> {
-        if self.intervals.is_empty() {
+        let env_bounds = self
+            .intervals
+            .first()
+            .zip(self.intervals.last())
+            .map(|(first, last)| (first.0, last.1));
+        let mut scan_floor = env_bounds.map_or(u64::MAX, |(lo, _)| lo);
+        let mut scan_ceiling = env_bounds.map_or(0, |(_, hi)| hi);
+        if misses.is_some() {
+            for ranges in [&self.inactive, &self.unmapped, &self.reservations] {
+                if let (Some(first), Some(last)) = (ranges.first(), ranges.last()) {
+                    scan_floor = scan_floor.min(first.0);
+                    scan_ceiling = scan_ceiling.max(last.1);
+                }
+            }
+        }
+        if scan_floor >= scan_ceiling {
             return Ok(());
         }
-        let floor = self.intervals[0].0;
-        let ceiling = self.intervals.last().unwrap().1;
         for (offset, bytes) in data.windows(8).enumerate() {
             let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
-            if pointer >= floor
-                && pointer < ceiling
-                && !self.candidate(pointer)?
-                && let Some(misses) = misses.as_deref_mut()
-                && (base + offset).is_multiple_of(8)
-            {
-                misses.push((base + offset, pointer));
+            if pointer < scan_floor || pointer >= scan_ceiling {
+                continue;
+            }
+            if self.candidate(pointer)? {
+                continue;
+            }
+            let Some((arg_len, ref mut tracked)) = misses else {
+                continue;
+            };
+            if !(base + offset).is_multiple_of(8) {
+                continue;
+            }
+            let in_envelope = env_bounds.is_some_and(|(lo, hi)| pointer >= lo && pointer < hi);
+            if in_envelope {
+                tracked.unresolved.push((base + offset, pointer));
+            }
+            if let Some(reason) = self.classify_dangling(pointer, arg_len) {
+                tracked.dangling.push((base + offset, pointer, reason));
             }
         }
         Ok(())
@@ -1705,5 +1903,207 @@ mod tests {
             };
             assert!(reach.graph("g", &[node], &[]).is_err());
         }
+    }
+
+    #[test]
+    fn check_dangling_pointers_rejects_inactive_unmapped_and_reservation_gaps() {
+        let mut low = allocation("low", 0x0801_2da0_0000);
+        low.nbytes = 0x20_0000;
+        let mut ws = allocation("device-232", 0x0801_32c0_0000);
+        ws.nbytes = 0x200_0000;
+        let mut high = allocation("device-233", 0x0801_34c0_0000);
+        high.nbytes = 0x200_0000;
+
+        let functions = [
+            wire::Function {
+                module: "cublas".into(),
+                symbol: "nvjet_sm120_splitK_TNNN".into(),
+                parameter_sizes: vec![384],
+                attributes: vec![],
+            },
+            wire::Function {
+                module: "cublas".into(),
+                symbol: "splitKreduce_kernel".into(),
+                parameter_sizes: vec![8],
+                attributes: vec![],
+            },
+        ];
+
+        // Case 1: Inactive preparation-pool block (standalone 8B + 256B-aligned struct field).
+        let mut struct_arg = vec![0u8; 384];
+        struct_arg[256..264].copy_from_slice(&ws.address.to_le_bytes());
+        let (struct_node, struct_kernel) = kernel_graph(&struct_arg, vec![]);
+        let (ptr_node, ptr_kernel) = kernel_graph(&ws.address.to_le_bytes(), vec![]);
+        let mut ptr_node_fn1 = ptr_node.clone();
+        if let Some(wire::node::Operation::Kernel(ref mut k)) = ptr_node_fn1.operation {
+            k.function = 1;
+        }
+        let mut reach = Reachability::new(
+            &[low.clone(), ws.clone(), high.clone()],
+            &[],
+            &[(ws.address, ws.address + ws.nbytes)],
+            &[],
+        )
+        .unwrap();
+        reach
+            .graph(
+                "prefill8192",
+                &[struct_node.clone(), struct_node, ptr_node_fn1],
+                &[struct_kernel, ptr_kernel],
+            )
+            .unwrap();
+        assert!(!reach.reached.contains("device-232"));
+        let err = reach
+            .check_dangling_pointers(&functions)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("prefill8192"), "{err}");
+        assert!(err.contains("0x80132c00000"), "{err}");
+        assert!(err.contains("inactive preparation-pool block"), "{err}");
+        assert!(err.contains("3 occurrences"), "{err}");
+
+        // Case 2: Unmapped core-storage segment ABOVE the highest live allocation ceiling.
+        let unmapped_above = 0x0802_4000_0000u64;
+        let mut struct_above = vec![0u8; 384];
+        struct_above[256..264].copy_from_slice(&unmapped_above.to_le_bytes());
+        let (above_node, above_kernel) = kernel_graph(&struct_above, vec![]);
+        let mut reach = Reachability::new(&[low.clone(), high.clone()], &[], &[], &[]).unwrap();
+        reach
+            .set_guard_ranges(&[(unmapped_above, unmapped_above + 0x200_0000)], &[])
+            .unwrap();
+        reach
+            .graph("prefill8192", &[above_node], &[above_kernel])
+            .unwrap();
+        let err = reach
+            .check_dangling_pointers(&functions)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0x80240000000"), "{err}");
+        assert!(err.contains("unmapped core-storage segment"), "{err}");
+
+        // Case 3: Standalone 8-byte 16B-aligned pointer into an unmapped reservation gap.
+        let gap_ptr = 0x0801_3000_0010u64;
+        let (gap_node, gap_kernel) = kernel_graph(&gap_ptr.to_le_bytes(), vec![]);
+        let mut reach = Reachability::new(&[low, high], &[], &[], &[]).unwrap();
+        reach
+            .set_guard_ranges(&[], &[(0x0800_0000_0000, 0x0200_0000_0000)])
+            .unwrap();
+        reach.graph("prefill8192", &[gap_node], &[gap_kernel]).unwrap();
+        let err = reach
+            .check_dangling_pointers(&functions)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0x80130000010"), "{err}");
+        assert!(err.contains("unmapped reservation gap"), "{err}");
+
+        // Case 4: Inactive/unmapped block immediately adjacent to a live allocation
+        // (prev.end == inactive.start) must still be caught rather than exempted as
+        // a one-past-the-end pointer.
+        let mut prev = allocation("prev", 0x0800_0000_0000);
+        prev.nbytes = 0x0020_0000;
+        let adjacent_ws = prev.address + prev.nbytes; // 0x0800_0020_0000
+        let mut adj_struct = vec![0u8; 384];
+        adj_struct[368..376].copy_from_slice(&adjacent_ws.to_le_bytes());
+        let (adj_node, adj_kernel) = kernel_graph(&adj_struct, vec![]);
+        let mut reach = Reachability::new(
+            &[prev.clone()],
+            &[],
+            &[(adjacent_ws, adjacent_ws + 0x0200_0000)],
+            &[],
+        )
+        .unwrap();
+        reach.graph("splitk", &[adj_node], &[adj_kernel]).unwrap();
+        let err = reach.check_dangling_pointers(&functions).unwrap_err().to_string();
+        assert!(err.contains("0x80000200000"), "{err}");
+        assert!(err.contains("inactive preparation-pool block"), "{err}");
+
+        let (adj_unmap_node, adj_unmap_kernel) = kernel_graph(&adjacent_ws.to_le_bytes(), vec![]);
+        let mut reach = Reachability::new(&[prev], &[], &[], &[]).unwrap();
+        reach
+            .set_guard_ranges(&[(adjacent_ws, adjacent_ws + 0x0040_0000)], &[])
+            .unwrap();
+        reach.graph("unmap", &[adj_unmap_node], &[adj_unmap_kernel]).unwrap();
+        let err = reach.check_dangling_pointers(&functions).unwrap_err().to_string();
+        assert!(err.contains("0x80000200000"), "{err}");
+        assert!(err.contains("unmapped core-storage segment"), "{err}");
+    }
+
+    #[test]
+    fn check_dangling_pointers_allows_allocation_ends_numeric_and_struct_noise() {
+        let mut low = allocation("low", 0x0800_0000_0000);
+        low.nbytes = 0x1000_0000;
+        let mut high = allocation("high", 0x0801_b6c0_0000);
+        high.nbytes = 0x2300_0000;
+        let high_end = high.address + high.nbytes; // 0x0801_d9c0_0000 (one-past-the-end)
+
+        let mut struct_noise = vec![0u8; 536];
+        // Uninitialized OffsetCalculator-style stack noise (not 256B-aligned, not in inactive/unmapped).
+        struct_noise[264..272].copy_from_slice(&0x0800_8f50_2740u64.to_le_bytes());
+        // Packed u32 pair (0x3e7, 0x801).
+        struct_noise[192..200].copy_from_slice(&0x0801_0000_03e7u64.to_le_bytes());
+        // One-past-the-end empty-tensor pointer.
+        struct_noise[128..136].copy_from_slice(&high_end.to_le_bytes());
+        let (noise_node, noise_kernel) = kernel_graph(&struct_noise, vec![]);
+
+        // Standalone 8B one-past-the-end pointer is allowed.
+        let (end_node, end_kernel) = kernel_graph(&high_end.to_le_bytes(), vec![]);
+        let mut end_node_fn1 = end_node;
+        if let Some(wire::node::Operation::Kernel(ref mut k)) = end_node_fn1.operation {
+            k.function = 1;
+        }
+
+        // Numeric-typed 8B parameter matching an inactive address is allowed.
+        let inactive_addr = 0x0801_32c0_0000u64;
+        let (num_node, num_kernel) = kernel_graph(&inactive_addr.to_le_bytes(), vec![(0, 8)]);
+        let mut num_node_fn2 = num_node;
+        if let Some(wire::node::Operation::Kernel(ref mut k)) = num_node_fn2.operation {
+            k.function = 2;
+        }
+
+        // Standalone 8B pointer into a range that was unmapped then remapped into `high` is allowed.
+        let remapped_ptr = high.address + 0x1000;
+        let (remapped_node, remapped_kernel) = kernel_graph(&remapped_ptr.to_le_bytes(), vec![]);
+        let mut remapped_node_fn3 = remapped_node;
+        if let Some(wire::node::Operation::Kernel(ref mut k)) = remapped_node_fn3.operation {
+            k.function = 3;
+        }
+
+        let mut reach = Reachability::new(
+            &[low, high.clone()],
+            &[],
+            &[(inactive_addr, inactive_addr + 0x200_0000)],
+            &[],
+        )
+        .unwrap();
+        // Passing an unmapped span overlapping `high` must be subtracted against live `high`.
+        reach
+            .set_guard_ranges(&[(high.address, high.address + high.nbytes)], &[])
+            .unwrap();
+        reach
+            .graph(
+                "clean",
+                &[noise_node, end_node_fn1, num_node_fn2, remapped_node_fn3],
+                &[noise_kernel, end_kernel, num_kernel, remapped_kernel],
+            )
+            .unwrap();
+        reach.check_dangling_pointers(&[]).unwrap();
+    }
+
+    #[test]
+    fn check_dangling_pointers_ignores_gap_between_device_and_mapped_host_spaces() {
+        let mut dev = allocation("dev", 0x0800_0000_0000);
+        dev.nbytes = 0x0020_0000;
+        let mut host = allocation("host", 0x7f00_0000_0000);
+        host.nbytes = 0x0020_0000;
+        let mut reach = Reachability::new(&[dev, host], &[], &[], &[]).unwrap();
+        reach
+            .set_guard_ranges(&[], &[(0x0800_0000_0000, 0x0400_0000)])
+            .unwrap();
+        // 16-byte-aligned 8-byte scalar falling in the void between device VAs
+        // (0x0800_...) and Linux mapped_host VAs (0x7f00_...), outside any CUDA
+        // reservation, must not trigger a false positive.
+        let (node, kernel) = kernel_graph(&0x4080_0000_0000u64.to_le_bytes(), vec![]);
+        reach.graph("prefill", &[node], &[kernel]).unwrap();
+        reach.check_dangling_pointers(&[]).unwrap();
     }
 }
