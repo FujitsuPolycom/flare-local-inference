@@ -1094,31 +1094,111 @@ impl NativeResources {
         Ok(data)
     }
 
+    fn device_allocation_properties(device: i32) -> AllocationProperties {
+        AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        }
+    }
+
+    fn trimmed_reservation_bytes(
+        reservation: &format::Reservation,
+        cores: &[Core],
+        granularity: usize,
+    ) -> Option<usize> {
+        let start = reservation.address;
+        let full_end = start.checked_add(reservation.nbytes as u64)?;
+        let mut required_end = start;
+        for allocation in cores.iter().flat_map(|core| &core.allocations) {
+            if matches!(allocation.memory, Memory::Device)
+                && let Some(addr) = allocation.address
+                && (start..full_end).contains(&addr)
+            {
+                required_end = required_end.max(addr.checked_add(allocation.extent() as u64)?);
+            }
+        }
+        let used = usize::try_from(required_end - start).ok()?;
+        let aligned = used.checked_next_multiple_of(granularity)?;
+        (aligned > 0 && aligned < reservation.nbytes).then_some(aligned)
+    }
+
+    fn reserve_reservation(
+        reservation: &format::Reservation,
+        cores: &[Core],
+        address_bits: Option<u32>,
+        recorded: &mut Vec<(u64, usize)>,
+        mut reserve_va: impl FnMut(u64, usize) -> (std::ffi::c_int, u64),
+        query_granularity: impl FnOnce() -> Option<usize>,
+        check_status: impl FnOnce(std::ffi::c_int) -> Result<()>,
+    ) -> Result<()> {
+        address_space::check_fits(
+            "core reservation",
+            reservation.address,
+            reservation.nbytes as u64,
+            address_bits,
+        )
+        .map_err(|error| invalid(format!("{error}; re-export the core for this GPU")))?;
+        let (mut status, mut address) = reserve_va(reservation.address, reservation.nbytes);
+        let mut reserved_bytes = reservation.nbytes;
+        // When GiB-rounded trailing slack overhangs a tighter GPU VMM ceiling,
+        // retry trimmed to the granule-aligned extent of all declared device allocations.
+        if status == driver::CUDA_ERROR_INVALID_VALUE
+            && let Some(granularity) = query_granularity()
+            && let Some(trimmed) = Self::trimmed_reservation_bytes(reservation, cores, granularity)
+        {
+            let (retry_status, retry_address) = reserve_va(reservation.address, trimmed);
+            if retry_status == 0 {
+                status = 0;
+                address = retry_address;
+                reserved_bytes = trimmed;
+            }
+        }
+        check_status(status)?;
+        recorded.push((address, reserved_bytes));
+        if address != reservation.address {
+            return Err(invalid(format!(
+                "CUDA address collision: requested {:#x}, reserved {address:#x}",
+                reservation.address
+            )));
+        }
+        Ok(())
+    }
+
     unsafe fn reserve(&mut self, core: &Core) -> Result<()> {
+        unsafe { self.reserve_for(std::slice::from_ref(core)) }
+    }
+
+    unsafe fn reserve_for(&mut self, cores: &[Core]) -> Result<()> {
+        let Some(first) = cores.first() else {
+            return Ok(());
+        };
         let driver = &self.driver;
+        let device = self.device;
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            let bits = address_space::virtual_address_bits(self.device);
-            for reservation in &core.reservations {
-                address_space::check_fits(
-                    "core reservation",
-                    reservation.address,
-                    reservation.nbytes as u64,
+            let bits = address_space::virtual_address_bits(device);
+            for reservation in &first.reservations {
+                Self::reserve_reservation(
+                    reservation,
+                    cores,
                     bits,
-                )
-                .map_err(|error| invalid(format!("{error}; re-export the core for this GPU")))?;
-                let mut address = 0;
-                driver.check(
-                    "cuMemAddressReserve",
-                    (driver.reserve)(&mut address, reservation.nbytes, 0, reservation.address, 0),
+                    &mut self.reservations,
+                    |requested, nbytes| {
+                        let mut address = 0;
+                        let status = (driver.reserve)(&mut address, nbytes, 0, requested, 0);
+                        (status, address)
+                    },
+                    || {
+                        let properties = Self::device_allocation_properties(device);
+                        let mut granularity = 0usize;
+                        ((driver.granularity)(&mut granularity, &properties, 0) == 0)
+                            .then_some(granularity)
+                    },
+                    |status| driver.check("cuMemAddressReserve", status),
                 )?;
-                self.reservations.push((address, reservation.nbytes));
-                if address != reservation.address {
-                    return Err(invalid(format!(
-                        "CUDA address collision: requested {:#x}, reserved {address:#x}",
-                        reservation.address
-                    )));
-                }
             }
         }
         Ok(())
@@ -1181,16 +1261,7 @@ impl NativeResources {
                 let address = if let Some(address) = allocation.address {
                     match allocation.memory {
                         Memory::Device => {
-                            let properties = AllocationProperties {
-                                kind: 1,
-                                handles: 0,
-                                location: Location {
-                                    kind: 1,
-                                    device: self.device,
-                                },
-                                windows: null_mut(),
-                                flags: [0; 8],
-                            };
+                            let properties = Self::device_allocation_properties(self.device);
                             let mut physical = 0;
                             driver.check(
                                 "cuMemCreate",
@@ -2953,16 +3024,7 @@ impl NativeResources {
         let driver = self.driver.clone();
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            let properties = AllocationProperties {
-                kind: 1,
-                handles: 0,
-                location: Location {
-                    kind: 1,
-                    device: self.device,
-                },
-                windows: null_mut(),
-                flags: [0; 8],
-            };
+            let properties = Self::device_allocation_properties(self.device);
             let mut physical = 0;
             driver.check(
                 "cuMemCreate(device_pool)",
@@ -8729,6 +8791,413 @@ mod persisting_l2_limit_tests {
             unsafe {
                 libc::munmap(addr as Handle, bytes);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod vmm_reservation_slack_tests {
+    use super::*;
+    use format::{Allocation, Context, Reservation};
+    use protobuf::wire::Sizing;
+
+    const BASE: u64 = 0x10_0000_0000;
+    const MIB: usize = 1 << 20;
+
+    fn allocation(
+        name: &str,
+        address: Option<u64>,
+        nbytes: usize,
+        memory: Memory,
+        sizing: Option<Sizing>,
+    ) -> Allocation {
+        Allocation {
+            name: name.into(),
+            nbytes,
+            alignment: 256,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address,
+            memory,
+            sizing,
+        }
+    }
+
+    fn reservation(nbytes: usize) -> Reservation {
+        Reservation { address: BASE, nbytes }
+    }
+
+    fn device_alloc(address: u64, nbytes: usize) -> Allocation {
+        allocation("weights", Some(address), nbytes, Memory::Device, None)
+    }
+
+    fn empty_core(architecture: [i32; 2]) -> Core {
+        Core {
+            resources: Default::default(),
+            events: vec![],
+            architecture,
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            allocations: vec![],
+            strided_initializers: vec![],
+            external_extents: vec![],
+        }
+    }
+
+    fn core_with_allocations(allocations: Vec<Allocation>) -> Core {
+        let mut core = empty_core([0, 0]);
+        core.allocations = allocations;
+        core
+    }
+
+    fn run_reserve(
+        res: &Reservation,
+        cores: &[Core],
+        address_bits: Option<u32>,
+        mut reserve_va: impl FnMut(u64, usize) -> (std::ffi::c_int, u64),
+        query_granularity: impl FnOnce() -> Option<usize>,
+    ) -> (Result<()>, Vec<(u64, usize)>, Vec<(u64, usize)>) {
+        let mut recorded = Vec::new();
+        let mut calls = Vec::new();
+        let result = NativeResources::reserve_reservation(
+            res,
+            cores,
+            address_bits,
+            &mut recorded,
+            |requested, nbytes| {
+                calls.push((requested, nbytes));
+                reserve_va(requested, nbytes)
+            },
+            query_granularity,
+            |status| {
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(invalid(format!("cuMemAddressReserve failed: {status}")))
+                }
+            },
+        );
+        (result, calls, recorded)
+    }
+
+    #[test]
+    fn trimmed_reservation_bytes_rounds_highest_device_and_runtime_extent_to_granularity() {
+        const KIB: usize = 1 << 10;
+        let res = reservation(1024 * MIB);
+        let cores = [core_with_allocations(vec![
+            device_alloc(BASE, 64 * MIB),
+            allocation(
+                "state_pool",
+                Some(BASE + (64 * MIB) as u64),
+                0,
+                Memory::Device,
+                Some(Sizing { capacity: 0, unit_bytes: 300, minimum: 0, maximum: 100, pin_in_device: false }),
+            ),
+            // MappedHost, Peer, unaddressed, and out-of-range allocations must be ignored.
+            allocation("mailbox", Some(BASE + (900 * MIB) as u64), 4096, Memory::MappedHost, None),
+            allocation("peer", Some(BASE + (950 * MIB) as u64), 4 * MIB, Memory::Peer, None),
+            allocation("floating", None, 4 * MIB, Memory::Device, None),
+            device_alloc(0x0f_f000_0000, 16 * MIB),
+            device_alloc(BASE + (1024 * MIB) as u64, 16 * MIB),
+            device_alloc(0x20_0000_0000, 16 * MIB),
+        ])];
+
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &cores, 64 * KIB), Some(64 * MIB + 64 * KIB));
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &cores, 2 * MIB), Some(66 * MIB));
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &cores, 64 * MIB), Some(128 * MIB));
+    }
+
+    #[test]
+    fn trimmed_reservation_bytes_preserves_allocations_across_all_ranks() {
+        let mut rank0 = empty_core([0, 0]);
+        rank0.reservations.push(reservation(1024 * MIB));
+        let rank1 = core_with_allocations(vec![device_alloc(BASE + (512 * MIB) as u64, 129 * MIB)]);
+        let cores = [rank0, rank1];
+
+        let (result, calls, recorded) = run_reserve(
+            &cores[0].reservations[0],
+            &cores,
+            None,
+            |req, n| if n == 1024 * MIB { (driver::CUDA_ERROR_INVALID_VALUE, 0) } else { (0, req) },
+            || Some(2 * MIB),
+        );
+        result.unwrap();
+        assert_eq!(calls, vec![(BASE, 1024 * MIB), (BASE, 642 * MIB)]);
+        assert_eq!(recorded, vec![(BASE, 642 * MIB)]);
+    }
+
+    #[test]
+    fn trimmed_reservation_bytes_rejects_zero_granularity_empty_full_and_overflow() {
+        let res = reservation(64 * MIB);
+        let partial = [core_with_allocations(vec![device_alloc(BASE, 32 * MIB)])];
+        let full = [core_with_allocations(vec![device_alloc(BASE, 63 * MIB)])];
+        let past_end = [core_with_allocations(vec![device_alloc(BASE + (32 * MIB) as u64, 64 * MIB)])];
+        let zero_extent = [core_with_allocations(vec![device_alloc(BASE, 0)])];
+
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &partial, 0), None);
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &[], 2 * MIB), None);
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &full, 2 * MIB), None);
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &past_end, 2 * MIB), None);
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&res, &zero_extent, 2 * MIB), None);
+
+        let overflowing_res = Reservation { address: u64::MAX - 4095, nbytes: 8192 };
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&overflowing_res, &partial, 2 * MIB), None);
+
+        let near_max = Reservation { address: u64::MAX - 4095, nbytes: 4095 };
+        let overflowing_extent = [core_with_allocations(vec![device_alloc(u64::MAX - 4095, 8192)])];
+        assert_eq!(NativeResources::trimmed_reservation_bytes(&near_max, &overflowing_extent, 2 * MIB), None);
+    }
+
+    #[test]
+    fn reserve_reservation_retries_trimmed_span_and_records_trimmed_length() {
+        let res = reservation(1024 * MIB);
+        let cores = [core_with_allocations(vec![device_alloc(BASE, 65 * MIB)])];
+        let mut granularity_queries = 0usize;
+
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &cores,
+            None,
+            |req, n| if n == res.nbytes { (driver::CUDA_ERROR_INVALID_VALUE, 0) } else { (0, req) },
+            || {
+                granularity_queries += 1;
+                Some(2 * MIB)
+            },
+        );
+        result.unwrap();
+        assert_eq!(granularity_queries, 1);
+        assert_eq!(calls, vec![(BASE, 1024 * MIB), (BASE, 66 * MIB)]);
+        assert_eq!(recorded, vec![(BASE, 66 * MIB)]);
+    }
+
+    #[test]
+    fn reserve_reservation_records_trimmed_span_before_reporting_address_collision() {
+        let res = reservation(1024 * MIB);
+        let cores = [core_with_allocations(vec![device_alloc(BASE, 65 * MIB)])];
+        let shifted = BASE + (2 * MIB) as u64;
+
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &cores,
+            None,
+            |_, n| if n == res.nbytes { (driver::CUDA_ERROR_INVALID_VALUE, 0) } else { (0, shifted) },
+            || Some(2 * MIB),
+        );
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("CUDA address collision"), "{err}");
+        assert_eq!(calls, vec![(BASE, 1024 * MIB), (BASE, 66 * MIB)]);
+        assert_eq!(recorded, vec![(shifted, 66 * MIB)]);
+    }
+
+    #[test]
+    fn reserve_reservation_handles_fallback_errors_no_slack_and_va_width_rejection() {
+        let res = reservation(64 * MIB);
+        let partial = [core_with_allocations(vec![device_alloc(BASE, 32 * MIB)])];
+        let full = [core_with_allocations(vec![device_alloc(BASE, 63 * MIB)])];
+
+        // Full reservation succeeds: granularity is never queried.
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &partial,
+            None,
+            |req, _| (0, req),
+            || panic!("granularity must not be queried on full reservation success"),
+        );
+        result.unwrap();
+        assert_eq!(calls, vec![(BASE, 64 * MIB)]);
+        assert_eq!(recorded, vec![(BASE, 64 * MIB)]);
+
+        // Non-CUDA_ERROR_INVALID_VALUE error: granularity is never queried and nothing is recorded.
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &partial,
+            None,
+            |_, _| (2, 0),
+            || panic!("granularity must not be queried on non-invalid-value errors"),
+        );
+        let err = result.unwrap_err();
+        assert_eq!(calls.len(), 1);
+        assert!(err.to_string().contains("cuMemAddressReserve failed: 2"), "{err}");
+        assert!(recorded.is_empty());
+
+        // CUDA_ERROR_INVALID_VALUE with no trimmable slack: no second reserve call.
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &full,
+            None,
+            |_, _| (driver::CUDA_ERROR_INVALID_VALUE, 0),
+            || Some(2 * MIB),
+        );
+        let err = result.unwrap_err();
+        assert_eq!(calls.len(), 1);
+        assert!(err.to_string().contains("cuMemAddressReserve failed: 1"), "{err}");
+        assert!(recorded.is_empty());
+
+        // Failing trimmed retry propagates the initial CUDA_ERROR_INVALID_VALUE without recording.
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &partial,
+            None,
+            |_, n| if n == res.nbytes { (driver::CUDA_ERROR_INVALID_VALUE, 0) } else { (2, 0) },
+            || Some(2 * MIB),
+        );
+        let err = result.unwrap_err();
+        assert_eq!(calls, vec![(BASE, 64 * MIB), (BASE, 32 * MIB)]);
+        assert!(err.to_string().contains("cuMemAddressReserve failed: 1"), "{err}");
+        assert!(recorded.is_empty());
+
+        // Failed granularity query skips retry and propagates CUDA_ERROR_INVALID_VALUE.
+        let (result, calls, recorded) = run_reserve(
+            &res,
+            &partial,
+            None,
+            |_, _| (driver::CUDA_ERROR_INVALID_VALUE, 0),
+            || None,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(calls.len(), 1);
+        assert!(err.to_string().contains("cuMemAddressReserve failed: 1"), "{err}");
+        assert!(recorded.is_empty());
+
+        // WDDM VA-width check rejects before cuMemAddressReserve or granularity query.
+        let oversized = Reservation { address: 1u64 << 40, nbytes: 64 * MIB };
+        let (result, calls, recorded) = run_reserve(
+            &oversized,
+            &partial,
+            Some(40),
+            |_, _| panic!("check_fits must reject before cuMemAddressReserve"),
+            || panic!("check_fits must reject before querying granularity"),
+        );
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("40-bit"), "{err}");
+        assert!(calls.is_empty());
+        assert!(recorded.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU"]
+    fn cuda_vmm_reserve_for_retries_trimmed_slack_and_frees_exact_span() {
+        let driver = Driver::load().unwrap();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            let mut architecture = [0; 2];
+            for (value, attribute) in architecture.iter_mut().zip([75, 76]) {
+                driver
+                    .check("cuDeviceGetAttribute", (driver.device_attribute)(value, attribute, device))
+                    .unwrap();
+            }
+            let base_core = empty_core(architecture);
+            let mut owner = NativeResources::initialize(&base_core, 0).unwrap();
+            let properties = NativeResources::device_allocation_properties(device);
+            let mut granularity = 0usize;
+            driver
+                .check("cuMemGetAllocationGranularity", (driver.granularity)(&mut granularity, &properties, 0))
+                .unwrap();
+            assert!(granularity > 0 && granularity.is_power_of_two());
+
+            // Probe an unused 5-granule virtual address span on the live GPU, then release it.
+            let mut probe_va = 0u64;
+            driver
+                .check("cuMemAddressReserve(probe)", (driver.reserve)(&mut probe_va, 5 * granularity, granularity, 0, 0))
+                .unwrap();
+            driver
+                .check("cuMemAddressFree(probe)", (driver.release_address)(probe_va, 5 * granularity))
+                .unwrap();
+
+            // Non-granule trailing slack causes cuMemAddressReserve to return
+            // CUDA_ERROR_INVALID_VALUE on any CUDA GPU, exercising the live
+            // cuMemGetAllocationGranularity + multi-rank trimmed retry + multi-reservation path.
+            let requested_bytes = 3 * granularity + 4096;
+            let expected_trimmed = 2 * granularity;
+            let second_va = probe_va + (4 * granularity) as u64;
+            let mut rank0_core = empty_core(architecture);
+            rank0_core.reservations.push(Reservation { address: probe_va, nbytes: requested_bytes });
+            rank0_core.reservations.push(Reservation { address: second_va, nbytes: granularity });
+            rank0_core.allocations.push(device_alloc(probe_va, granularity));
+            rank0_core.allocations.push(device_alloc(second_va, granularity));
+            let mut rank1_core = empty_core(architecture);
+            rank1_core.allocations.push(device_alloc(probe_va + granularity as u64, granularity / 2));
+
+            owner.reserve_for(&[rank0_core, rank1_core]).unwrap();
+            println!(
+                "live VMM granularity={granularity} requested_bytes={requested_bytes} trimmed_bytes={expected_trimmed} reservations={}",
+                owner.reservations.len()
+            );
+            assert_eq!(owner.reservations, vec![(probe_va, expected_trimmed), (second_va, granularity)]);
+
+            // Confirm the trimmed span backs real device mappings across both ranks' granules
+            // and the second aligned reservation, while the trimmed trailing slack does not.
+            let mut physical = 0u64;
+            driver
+                .check("cuMemCreate", (driver.physical_create)(&mut physical, granularity, &properties, 0))
+                .unwrap();
+            let mapped_spans = [0u64, granularity as u64, (4 * granularity) as u64].map(|offset| {
+                let mapped = (driver.map)(probe_va + offset, granularity, 0, physical, 0);
+                let unmapped = if mapped == 0 {
+                    (driver.unmap)(probe_va + offset, granularity)
+                } else {
+                    0
+                };
+                (mapped, unmapped)
+            });
+            let slack_mapped = (driver.map)(probe_va + expected_trimmed as u64, granularity, 0, physical, 0);
+            (driver.physical_release)(physical);
+            for (idx, (mapped, unmapped)) in mapped_spans.into_iter().enumerate() {
+                driver.check(&format!("cuMemMap(span{idx})"), mapped).unwrap();
+                driver.check(&format!("cuMemUnmap(span{idx})"), unmapped).unwrap();
+            }
+            assert_ne!(slack_mapped, 0, "trimmed-away trailing slack must not remain reserved");
+
+            // Retain the primary context while reservations are held so the UVM VA arena stays
+            // alive across teardown without claiming either reserved span.
+            let mut keepalive_ctx = null_mut();
+            driver
+                .check("cuDevicePrimaryCtxRetain", (driver.primary_ctx_retain)(&mut keepalive_ctx, device))
+                .unwrap();
+
+            owner.release_reservations_and_context();
+            assert!(owner.reservations.is_empty());
+
+            // Verify teardown released both reservations in the CUDA VMM driver.
+            for (expected_va, expected_bytes) in [(probe_va, expected_trimmed), (second_va, granularity)] {
+                let mut re_va = 0u64;
+                let re_status =
+                    (driver.reserve)(&mut re_va, expected_bytes, granularity, expected_va, 0);
+                if re_status == 0 {
+                    let _ = (driver.release_address)(re_va, expected_bytes);
+                }
+                assert_eq!(re_status, 0);
+                assert_eq!(re_va, expected_va);
+            }
+
+            // Exercise single-rank NativeResources::reserve delegation at the released probe_va
+            // and verify its teardown frees the trimmed span in the CUDA VMM driver as well.
+            let mut single_owner = NativeResources::initialize(&base_core, 0).unwrap();
+            let mut single_core = empty_core(architecture);
+            single_core.reservations.push(Reservation { address: probe_va, nbytes: 2 * granularity + 4096 });
+            single_core.allocations.push(device_alloc(probe_va, granularity / 2));
+            single_owner.reserve(&single_core).unwrap();
+            assert_eq!(single_owner.reservations, vec![(probe_va, granularity)]);
+            single_owner.release_reservations_and_context();
+            assert!(single_owner.reservations.is_empty());
+
+            let mut re_single = 0u64;
+            let re_single_status =
+                (driver.reserve)(&mut re_single, granularity, granularity, probe_va, 0);
+            if re_single_status == 0 {
+                let _ = (driver.release_address)(re_single, granularity);
+            }
+            let _ = (driver.primary_ctx_release)(device);
+            assert_eq!(re_single_status, 0);
+            assert_eq!(re_single, probe_va);
         }
     }
 }
