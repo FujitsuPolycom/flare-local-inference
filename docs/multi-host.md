@@ -296,8 +296,9 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   (`5..=16` requires `--roce-proxy`). Startup marks non-neighbor peers lacking direct/switched
   end-to-end rails via `roce_set_hairpin_peers` (`hairpin_transit[peer] == true`; switched
   end-to-end peers stay unpaced). Inline start-of-op credits (4-byte on ABIs 9–14, 8-byte on
-  ABI 15) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
-  stays within the `128 KiB` budget run unpaced. Over-budget `KIND_ONESHOT` (`post_op`),
+  ABI 15) and small `KIND_ONESHOT` writes run unpaced only when each hairpin peer's per-rail
+  stripe stays within `64 KiB` (`HAIRPIN_SEG_BYTES`) and the aggregate per-egress-HCA multi-hop
+  footprint stays within the `128 KiB` budget. Over-budget `KIND_ONESHOT` (`post_op`),
   pipelined (`run_pipe_op`), and variable-length (`run_varlen_op`) collectives post unpaced
   peers first, then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
   segments capped at `128 KiB` in flight per egress HCA across all multi-hop peers and lanes

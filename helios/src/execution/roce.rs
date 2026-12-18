@@ -20,7 +20,7 @@ use super::roce_proxy::abi::{
 };
 use super::roce_proxy::{
     LiveVerbs, ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy, RoceSeqAbi,
-    ensure_libibverbs, roce_layout_for_abi,
+    VerbsBackend, ensure_libibverbs, roce_layout_for_abi,
 };
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
@@ -38,6 +38,20 @@ const INVALID_VARLEN_COUNT: u32 = 1;
 
 fn failure(message: impl Into<String>) -> crate::Error {
     ExecutionError::Poisoned(Failure::new(message.into())).into()
+}
+
+fn proxy_failure(rank: usize, detail: &str) -> crate::Error {
+    failure(format!("RoCE proxy on rank {rank} failed: {detail}"))
+}
+
+pub(super) fn check_proxy_running<B: VerbsBackend>(
+    proxy: &RoceProxy<B>,
+    rank: usize,
+) -> Result<()> {
+    if proxy.failed() {
+        return Err(proxy_failure(rank, &proxy.error()));
+    }
+    Ok(())
 }
 
 fn peer_blobs(records: &[Vec<u8>], world: usize, wire_abi: u32) -> Result<Vec<u8>> {
@@ -270,13 +284,7 @@ impl super::manifest::CollectiveTransport for RoceTransport {
     /// Fast, data-race-free check safe while a GPU frame is still running: inspects only the CPU
     /// proxy failure flag without reading GPU-written control words.
     fn check_running(&self) -> Result<()> {
-        if self.proxy.failed() {
-            return Err(failure(format!(
-                "RoCE proxy failed: {}",
-                self.proxy.error()
-            )));
-        }
-        Ok(())
+        check_proxy_running(&self.proxy, self.spec.rank)
     }
 
     /// Fail when the proxy stopped or a kernel's peer wait timed out; a frame that completed after
@@ -310,16 +318,22 @@ impl super::manifest::CollectiveTransport for RoceTransport {
 
     /// Stop the proxy worker thread and drain all in-flight RDMA writes and relay mailboxes.
     fn pause_and_drain(&self) -> Result<()> {
-        self.proxy
-            .pause_and_drain()
-            .map_err(|err| failure(format!("RoCE proxy pause failed: {err}")))
+        self.proxy.pause_and_drain().map_err(|err| {
+            failure(format!(
+                "RoCE proxy on rank {} pause failed: {err}",
+                self.spec.rank
+            ))
+        })
     }
 
     /// Zero host control and flag regions, reset sequence tracking, and restart the proxy thread.
     fn reset_and_resume(&self) -> Result<()> {
-        self.proxy
-            .reset_and_resume()
-            .map_err(|err| failure(format!("RoCE proxy reset failed: {err}")))
+        self.proxy.reset_and_resume().map_err(|err| {
+            failure(format!(
+                "RoCE proxy on rank {} reset failed: {err}",
+                self.spec.rank
+            ))
+        })
     }
 }
 
@@ -790,6 +804,18 @@ mod tests {
         assert!(error.contains(&format!("sequence {big_seq}")), "{error}");
         assert!(error.contains("transport is poisoned"), "{error}");
         assert!(unsafe { check_control(RoceSeqAbi::V15U64, 3, ptr15) }.is_err());
+    }
+
+    #[test]
+    fn proxy_failure_includes_local_rank_and_detail() {
+        let err = proxy_failure(
+            3,
+            "RDMA write to rank 1 (HCA 0) failed: remote access error (vendor_err 0x88, seq 7)",
+        )
+        .to_string();
+        assert!(err.contains("RoCE proxy on rank 3 failed:"), "{err}");
+        assert!(err.contains("rank 1 (HCA 0)"), "{err}");
+        assert!(err.contains("vendor_err 0x88"), "{err}");
     }
 
     #[test]
