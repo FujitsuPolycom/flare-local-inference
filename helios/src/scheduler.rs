@@ -4341,7 +4341,7 @@ impl RequestScheduler {
         if step.kind != GraphKind::Speculative || step.packed_token_capacity == 0 || confidence.len() < step.batch_capacity
             || confidence.iter().any(|row| row.len() != self.capabilities.completion_token_capacity - 1)
             || step.lanes.iter().enumerate().any(|(row, _)| confidence[row][..step.draft_tokens]
-                .iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))) {
+                .iter().any(|p| !p.is_finite() || (!(0.0..=1.0).contains(p) && *p != -1.0))) {
             return Err("invalid speculative round confidence sidecar".into());
         }
         self.complete_inner(fence, records, timing, survival, Some(confidence))
@@ -4391,7 +4391,7 @@ impl RequestScheduler {
         // Validate every live lane before committing any completion state.
         if step.kind == GraphKind::Speculative && step.packed_token_capacity != 0 {
             let mut physical = 0usize;
-            for lane in &step.lanes {
+            for (row, lane) in step.lanes.iter().enumerate() {
                 let record = &records[lane.request.slot as usize];
                 record.validate_vector()?;
                 let vector = record.vector.as_ref().ok_or("speculative round completion requires a token vector")?;
@@ -4400,6 +4400,11 @@ impl RequestScheduler {
                         .map_err(|_| "negative speculative prefix offer")?;
                     if offered >= lane.tokens || !valid_spec_width(vector.verification_width) {
                         return Err("speculative round completion exceeds its frozen lane ceiling".into());
+                    }
+                    if matches!(record.status, 1 | 2)
+                        && confidence.is_some_and(|c| c[row][..offered.min(step.draft_tokens)].contains(&-1.0))
+                    {
+                        return Err("invalid speculative round confidence sidecar".into());
                     }
                     if record.status == 2 && vector.emitted_count == 0 {
                         if offered != 0 {
