@@ -1419,20 +1419,6 @@ impl NativeModel {
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
-        #[cfg(feature = "server")]
-        let frontend_preload = FrontendPreloadGuard::new(
-            model
-                .cluster
-                .is_none()
-                .then(|| {
-                    let snapshot = model.server_config.clone();
-                    thread::Builder::new()
-                        .name("flare-frontend-preload".into())
-                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
-                        .ok()
-                })
-                .flatten(),
-        );
         // Keep ownership outside the fallible load so cancellation can report
         // whether every rank drained after the scoped loaders joined.
         let mut share_downgraded = false;
@@ -2082,6 +2068,8 @@ impl NativeModel {
                     cancel,
                 })
             };
+            #[cfg(feature = "server")]
+            let mut frontend_preload = FrontendPreloadGuard::new(None);
             let mut engram_loader = EngramBgGuard::none();
             model.check_memory_limit(cores, &prepared, options, &initial, embedding_host_bytes)?;
             model.parallel(cores, files, |rank, core, path| {
@@ -2156,13 +2144,24 @@ impl NativeModel {
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
             }
-            // Spawn the background Engram loader only after all fixed `Memory::Device` and
-            // `Memory::MappedHost` VAs are claimed and unified-DRAM `allocate_device()`
-            // headroom checks have completed, while keeping full overlap with device/host
-            // payload loading, mapped-host pre-faulting, kernel loading, and graph preparation.
+            // Spawn background Engram and frontend loaders only after baseline memory
+            // sampling, `--memory-limit` preflight, fixed `Memory::Device` and
+            // `Memory::MappedHost` VA reservation, and `allocate_device()` headroom
+            // checks complete; integrated-GPU loads join `frontend_preload` before
+            // page-cache eviction, heap trimming, and cache sizing.
             if has_engram {
                 engram_loader =
                     spawn_engram_loader(&mut engram, &mut engram_group_plans, &engram_tokens)?;
+            }
+            #[cfg(feature = "server")]
+            if model.cluster.is_none() {
+                let snapshot = model.server_config.clone();
+                frontend_preload = FrontendPreloadGuard::new(
+                    thread::Builder::new()
+                        .name("flare-frontend-preload".into())
+                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                        .ok(),
+                );
             }
             if let Some(pool) = &options.prefix_cache.pool {
                 let phase = progress.phase("Reach prefix cache pool", None);
@@ -2488,6 +2487,10 @@ impl NativeModel {
                                           stage_progress: &StartupProgress|
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
                     stage_progress.check_cancelled()?;
+                    #[cfg(feature = "server")]
+                    if any_integrated && model.preloaded_frontend.is_none() {
+                        model.preloaded_frontend = frontend_preload.join_in_place();
+                    }
                     Files::release_page_cache(files);
                     flare_eos::trim_host_heap();
                     use super::memory::{CacheSizing, CacheSizingMode};
@@ -2825,7 +2828,7 @@ impl NativeModel {
                 &prepared.capacity_publication,
             )?;
             #[cfg(feature = "server")]
-            {
+            if model.preloaded_frontend.is_none() {
                 model.preloaded_frontend = frontend_preload.join();
             }
             progress.check_cancelled()?;
@@ -2885,8 +2888,14 @@ impl<T> FrontendPreloadGuard<T> {
         Self(handle)
     }
 
+    fn join_in_place(&mut self) -> Option<T> {
+        self.0
+            .take()
+            .and_then(|handle| handle.join().ok().flatten())
+    }
+
     fn join(mut self) -> Option<T> {
-        self.0.take().and_then(|handle| handle.join().ok().flatten())
+        self.join_in_place()
     }
 }
 
@@ -5975,5 +5984,35 @@ mod identity_tests {
             }),
             "47.0 GiB · disk (all tables RAM)"
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn frontend_preload_guard_joins_in_place_once_and_drops_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let worker_runs = Arc::clone(&runs);
+        let mut guard = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(42usize)
+        })));
+        assert_eq!(guard.join_in_place(), Some(42));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.join_in_place(), None);
+        assert_eq!(guard.join(), None);
+
+        let drop_runs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_runs = Arc::clone(&drop_runs);
+        let unjoined = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            rx.recv().unwrap();
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(7usize)
+        })));
+        tx.send(()).unwrap();
+        drop(unjoined);
+        assert_eq!(drop_runs.load(Ordering::SeqCst), 1);
     }
 }

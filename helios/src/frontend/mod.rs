@@ -21,6 +21,7 @@ mod vocabulary;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
@@ -1094,7 +1095,7 @@ struct JsonTemplateSupport {
 pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     /// Half-width in bytes of the longest added-vocabulary token, used to size split-boundary
     /// verification windows without rescanning the added vocabulary on each request.
     straddle_half: usize,
@@ -1433,6 +1434,10 @@ impl Frontend {
 
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
+    }
+    #[cfg(feature = "server")]
+    pub(crate) fn shared_tokenizer(&self) -> Arc<Tokenizer> {
+        self.tokenizer.clone()
     }
     pub fn template_default(&self, name: &str) -> Option<&Json> {
         self.defaults.get(name)
@@ -1884,7 +1889,7 @@ impl Frontend {
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
             generation_prompt_prefix_invariant_overrides: Default::default(),
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             straddle_half,
             ordinary_tokenizer,
             controls,
@@ -3220,10 +3225,8 @@ mod tests {
         require_send_sync::<Frontend>();
     }
 
-    fn role_frontend(guard: &str) -> Frontend {
-        let source = format!(
-            "{{% for message in messages %}}{guard}{{{{ message.role }}}}:{{{{ message.content }}}}\n{{% endfor %}}"
-        );
+    fn template_frontend(source: impl Into<String>) -> Frontend {
+        let source = source.into();
         let template = Some(jinja::CompiledTemplate::compile(&source).unwrap());
         Frontend {
             prompt_encoder: PromptEncoder::Jinja,
@@ -3232,7 +3235,7 @@ mod tests {
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
-            tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
             straddle_half: 0,
             template,
             template_source: source,
@@ -3247,6 +3250,12 @@ mod tests {
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
+    }
+
+    fn role_frontend(guard: &str) -> Frontend {
+        template_frontend(format!(
+            "{{% for message in messages %}}{guard}{{{{ message.role }}}}:{{{{ message.content }}}}\n{{% endfor %}}"
+        ))
     }
 
     #[test]
@@ -3343,7 +3352,7 @@ mod tests {
                 controls: Default::default(),
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
-                tokenizer: tok,
+                tokenizer: Arc::new(tok),
                 straddle_half: 4,
                 template: Some(jinja::CompiledTemplate::compile(source).unwrap()),
                 template_source: source.to_owned(),
@@ -3497,29 +3506,7 @@ mod tests {
             let source = format!(
                 "{{% if reasoning_effort not in {levels} %}}{{{{ raise_exception('unsupported effort') }}}}{{% endif %}}"
             );
-            let template = Some(jinja::CompiledTemplate::compile(&source).unwrap());
-            let frontend = Frontend {
-                prompt_encoder: PromptEncoder::Jinja,
-                image_placeholder_token_id: None,
-                ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-                controls: Default::default(),
-                spelled_image_placeholder: None,
-                template_encoding: TemplateEncoding::Text,
-                tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-                straddle_half: 0,
-                template,
-                template_source: source,
-                bos_token_id: None,
-                vocabulary_bytes: Default::default(),
-                reasoning_effort: None,
-                template_efforts: Default::default(),
-                inline_system_messages: Default::default(),
-                json_template_support: Default::default(),
-                generation_prompt_prefix_invariant: Default::default(),
-                generation_prompt_prefix_invariant_overrides: Default::default(),
-                defaults: Map::new(),
-                encode_threads: EncodeThreadBudget::new(1),
-            };
+            let frontend = template_frontend(source);
             for (candidates, expected) in [
                 (&["low"][..], expected[0]),
                 (&["high", "medium"][..], expected[1]),
@@ -3728,30 +3715,7 @@ mod tests {
     fn render_failure_retains_template_cause_and_detail() {
         use std::error::Error as _;
 
-        let source = "{{ raise_exception('fixture rejection') }}";
-        let template = Some(jinja::CompiledTemplate::compile(source).unwrap());
-        let frontend = Frontend {
-            prompt_encoder: PromptEncoder::Jinja,
-            image_placeholder_token_id: None,
-            bos_token_id: None,
-            vocabulary_bytes: Default::default(),
-            reasoning_effort: None,
-            template_efforts: Default::default(),
-            inline_system_messages: Default::default(),
-            json_template_support: Default::default(),
-            generation_prompt_prefix_invariant: Default::default(),
-            generation_prompt_prefix_invariant_overrides: Default::default(),
-            ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-            controls: Default::default(),
-            spelled_image_placeholder: None,
-            template_encoding: TemplateEncoding::Text,
-            tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-            straddle_half: 0,
-            template,
-            template_source: source.to_owned(),
-            defaults: Map::new(),
-            encode_threads: EncodeThreadBudget::new(1),
-        };
+        let frontend = template_frontend("{{ raise_exception('fixture rejection') }}");
         let error = frontend
             .render_chat(
                 &[serde_json::json!({"role":"user","content":"x"})],
