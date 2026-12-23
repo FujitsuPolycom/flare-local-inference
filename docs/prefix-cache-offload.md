@@ -3,7 +3,7 @@
 Helios keeps immutable prefix checkpoints in GPU memory and evicts them under
 pressure. Host retention stores complete model checkpoints (immutable page
 chains plus a complete endpoint row across all ranks) and reusable CPU input
-records in host memory, on local disk (bounded registered staging), or in a
+records in host memory, on local disk (bounded host staging), or in a
 shared pool; CPU input records use a separate bounded ordinary-memory window.
 Recipes define the bytes needed to resume without model-specific logic in
 storage, completed restores publish ordinary GPU checkpoints following
@@ -26,7 +26,7 @@ lossless checkpoint compression modes when at least one offload tier
 configured:
 
 - **`cpu` (`ZKV1/v1/64-pivots`):** copies raw pages and continuation rows from
-  VRAM into pinned staging, encodes each unit with a bit-exact 64-pivot matrix
+  VRAM into host staging, encodes each unit with a bit-exact 64-pivot matrix
   predictor and 64 KiB Zstandard frames on a bounded CPU worker pool (half of
   host CPUs, clamped to `[1, 24]`), and decodes both `ZKV1` and `GKV1` restores
   on that pool before host-to-device copy. Reserves **0 GPU VRAM** and never
@@ -143,7 +143,7 @@ intake.
 **Slot geometry and intake sizing.** Host checkpoint memory uses equal
 page-record-sized slots (rows span multiple slots across each rank's share; a
 row smaller than one slot occupies one slot; slot layout does not affect disk
-bytes or checksums). Automatic registered intake is added to the warm budget
+bytes or checksums). Automatic disk intake is added to the warm budget
 whenever local disk is enabled (warm-only or warm-plus-pool allocates zero
 intake slots and fails startup if the warm checkpoint share cannot hold one page
 record):
@@ -157,19 +157,23 @@ record):
   bytes needed for full intake.
 - **Integrated-memory devices (`CU_DEVICE_ATTRIBUTE_INTEGRATED`):** GPU and host
   share one physical pool, so disk-only retention avoids duplicating VRAM in
-  host RAM while providing CPU-mapped `O_DIRECT` staging. Disk intake targets
-  `2 × (WINDOW_PAGES + row_slots)` directly (never shrinks or warns); concurrent
-  disk restores and stores serialize through those two streaming windows
-  (`StoreOutcome::Retry(StoreReason::Queue)` for writes, and admission-side
-  inbound-slot waiting via `HostStore::can_fetch` for reads when
-  `RECORDS_IN_FLIGHT` fills).
+  host RAM. On unified-memory hosts with at most 16 GiB of total memory, a
+  private, single-rank disk cache with no warm tier and compression `off` or
+  `cpu` uses `max(WINDOW_PAGES, row_slots)` pageable slots when the two
+  continuation rows would occupy at least one full page window. Raw reads and
+  writes stage one window at a time, transferring the row separately. A partial
+  window holds the pool until disk I/O and all attached copies finish. Packed
+  records use independent codec buffers. Larger unified-memory hosts (such as
+  128 GiB SM121) and other integrated configurations retain two registered
+  windows of `WINDOW_PAGES + row_slots` slots each.
 - **CPU image inputs and device page-table budget:** when a core declares image
   inputs, one eighth of the warm budget (rounded down to 4 KiB) goes to ordinary
   CPU memory for prepared inputs and the rest holds checkpoint slots (text-only
   cores give all warm bytes to checkpoints), plus a separate bounded CPU input
   serialization window even at warm `0`. Cache sizing reserves **1/512 of host
   memory mapped into each GPU** (for CUDA VMM page tables: a rank's share of a
-  split pool, or the whole registered pool including intake) plus a per-owner
+  split pool, or the whole registered pool including intake; pageable disk
+  intake maps zero bytes into GPU page tables) plus a per-owner
   device margin for transfer streams and driver allocations: **6 MiB per owner**
   for uncompressed (`off`) and CPU-compressed (`cpu`) offload, and **16 MiB per
   owner** for GPU-compressed (`gpu`) offload—charged once for local tiers and
@@ -380,7 +384,9 @@ addresses off the worker thread, sorting and coalescing adjacent contiguous
 (codec jobs bypass descriptor coalescing), and submitting `cuMemcpyBatchAsync`
 batches capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
 per-entry `cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). Failures
-report only after stream synchronization.
+report only after stream synchronization. For pageable intake and its CPU codec
+buffer, each copy uses `cuMemcpyHtoDAsync_v2` or `cuMemcpyDtoHAsync_v2` with the
+host pointer. The same batch limits, stream events, and drain rules apply.
 
 Transfers use 64-page windows plus the multi-slot row from one startup-mapped
 anonymous slab pool (`eos::map_host`). On Linux, `eos::map_host` inspects
@@ -420,8 +426,9 @@ contiguous VMA before CUDA registration.
   on each device's nearest host NUMA node, restricting `cuMemSetAccess` to that
   rank's GPU and host (falling back to a registered anonymous mapping where
   `HOST_NUMA` VMM is unsupported, such as Windows WDDM and integrated Tegra
-  GPUs). Composite and disk stores use one registered mapping so CPU disk
-  threads read whole records.
+  GPUs). Composite and registered disk stores use one registered mapping so CPU
+  disk threads read whole records; compact single-rank disk intake on <= 16 GiB
+  integrated hosts keeps that contiguous mapping pageable.
 - **Record files and disk I/O.** Files live at
   `<directory>/<identity prefix>-<layout fingerprint>/<consumed:016x>-<digest:032x>.ckpt`.
   Header layouts (v1–v3 raw, v4 packed), replication/role flags, checksum
@@ -569,7 +576,7 @@ active transfers.
 When any tier is configured, `NativeModel::load`
 (`helios/src/runtime_core/model.rs`) runs `Prepare host prefix cache` after
 `allocate_caches`: deriving the namespace, resolving settings, locking the disk
-directory, mapping/registering the slab pool (or creating split rank pools), and
+directory, mapping the slab pool and registering it when required, and
 scanning disk records, then attaching one shared `Binding` to each rank's
 `ExecutionManifest` for the model worker to consume once.
 

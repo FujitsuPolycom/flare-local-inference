@@ -301,12 +301,8 @@ impl RawWindow {
 }
 
 fn allocate_raw(resources: &mut Resources, header: &Header, plan: WindowPlan) -> Option<Buffers> {
-    if !header.replicated() {
-        return resources.allocate(plan.count, plan.row);
-    }
-    let pool = resources.pool.as_ref()?;
     let raw = RawWindow::new(lock(&resources.transfers).layout(), header, plan);
-    let mut slots = pool.allocate(raw.slots())?;
+    let (pool, mut slots) = resources.allocate_slots(raw.slots())?;
     let row = plan.row.then(|| slots.split_off(raw.page_slots));
     let pages = (0..plan.count)
         .map(|i| pool.slot_address(slots[i / raw.per_slot]) + (i % raw.per_slot) * raw.page_bytes)
@@ -449,6 +445,7 @@ impl DeviceCoalescer {
         id: JobId,
         plan: Vec<FetchSegment>,
         ticket: &InboundTicket,
+        separate_row: bool,
     ) -> Result<()> {
         let pages: usize = plan.iter().map(|segment| segment.pages as usize).sum();
         if pages != ticket.pages.len() {
@@ -463,11 +460,24 @@ impl DeviceCoalescer {
                 "fetch plan must take the row from its last record only",
             ));
         }
-        let plans = plan_windows(
+        // A raw row occupies the same pool as its pages. Packed reads own their buffers.
+        let tail = &plan[plan.len() - 1];
+        let split_row = separate_row && tail.header.packed.is_none();
+        let mut plans = plan_windows(
             plan.iter()
-                .map(|segment| (segment.first_page, segment.pages as usize, segment.row)),
+                .map(|s| (s.first_page, s.pages as usize, s.row && !split_row)),
             true,
         );
+        if split_row {
+            plans.push(WindowPlan {
+                segment: plan.len() - 1,
+                index: plans.len() as u32,
+                first: tail.first_page + tail.pages,
+                count: 0,
+                offset: pages,
+                row: true,
+            });
+        }
         let mut segments = Vec::with_capacity(plan.len());
         for (index, segment) in plan.into_iter().enumerate() {
             let key = SegmentKey {
@@ -807,10 +817,14 @@ impl DeviceCoalescer {
         outbound_slots: usize,
     ) -> Option<usize> {
         let record = self.device_inbound.get(&id)?;
-        resources.pool.as_ref()?;
+        let pool = resources.pool.as_ref()?;
         let free = resources.free_slots();
-        let reachable_free =
-            free.saturating_add(self.staged_slots().saturating_add(outbound_slots));
+        // `resources.free_slots()` returns 0 while a partial pageable window holds
+        // the pool; raw `pool.free_slots()` plus in-flight slots gives the full
+        // post-drain capacity so shared raw ancestors still defer 0-slot packed tails.
+        let reachable_free = pool
+            .free_slots()
+            .saturating_add(self.staged_slots().saturating_add(outbound_slots));
         let transfers = lock(&resources.transfers);
         let layout = transfers.layout();
         let mut max_reachable_shared_demand = 0usize;

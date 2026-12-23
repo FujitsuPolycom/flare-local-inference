@@ -933,7 +933,7 @@ impl DeploymentCapabilities {
         active: u64,
         execution_rows: u64,
         minimum_pages: u64,
-        integrated: bool,
+        integrated: Option<u64>,
         options: &LoadOptions,
         initial_host_budget: impl FnOnce(u64) -> Result<u64>,
     ) -> Result<PrefixCachePlan> {
@@ -1903,7 +1903,7 @@ fn evaluate_memory(
             active,
             integrated_execution_rows,
             integrated_minimum_pages,
-            true,
+            Some(memory.total),
             options,
             |future| {
                 Ok(integrated_offload_host_budget(
@@ -2097,7 +2097,7 @@ fn evaluate_memory(
         active,
         discrete_execution_rows,
         discrete_minimum_pages,
-        false,
+        None,
         options,
         |future| {
             Ok(if host_ram.total > 0 {
@@ -5701,6 +5701,59 @@ mod tests {
         .unwrap();
         assert_eq!(sel_offload.deployment_id, "gb202-tp1-pooled");
         assert!(sel_offload.summary.contains("skipped gb202-tp1-fixed"), "{}", sel_offload.summary);
+
+        // Disk-only intake on large-row (`row_slots >= 32`) deployments selects compact pageable
+        // staging on `<= 16 GiB` integrated SoCs while retaining 2-window registered pinned
+        // staging on `128 GiB` SM121 DGX Spark.
+        let mut large_row = res.clone();
+        large_row.ranks[0].kv_planes = vec![KvPlaneBounds {
+            name: "kv".into(),
+            unit_bytes: 1 << 20,
+            alignment: 2 << 20,
+            maximum: 65536,
+            pin_in_device: false,
+            replicated: false,
+        }];
+        large_row.ranks[0].state_row_unit_bytes = 57 << 20;
+        let disk_only_opts = LoadOptions {
+            prefix_cache: crate::offload::PrefixCacheOffload {
+                memory_bytes: Some(0),
+                disk: Some("records".into()),
+                disk_limit: Some(10 * GIB),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rank_refs = [&large_row.ranks[0]];
+        let small_plan = large_row
+            .plan_prefix_cache_for_ranks(
+                &rank_refs,
+                1,
+                2,
+                16,
+                Some(16 * GIB),
+                &disk_only_opts,
+                |_| Ok(4 * GIB),
+            )
+            .unwrap();
+        let spark_plan = large_row
+            .plan_prefix_cache_for_ranks(
+                &rank_refs,
+                1,
+                2,
+                16,
+                Some(128 * GIB),
+                &disk_only_opts,
+                |_| Ok(80 * GIB),
+            )
+            .unwrap();
+        assert_eq!(small_plan.tier_host, 64 << 20);
+        assert_eq!(small_plan.device_bytes, 6 << 20);
+        assert_eq!(spark_plan.tier_host, 242 << 20);
+        assert_eq!(
+            spark_plan.device_bytes,
+            (242u64 << 20).div_ceil(512) + (6 << 20)
+        );
 
         // On a discrete GPU, --prefix-cache-memory 96G checks host RAM and GPU page-table overhead.
         let disc_res = qwen38_resident(0);

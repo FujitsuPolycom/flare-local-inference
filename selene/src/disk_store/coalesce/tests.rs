@@ -48,6 +48,7 @@ struct GatedCopier {
     released_jobs: Arc<Mutex<HashSet<JobId>>>,
     fail_job: Arc<Mutex<Option<JobId>>>,
     reply_error: Arc<Mutex<Option<(JobId, Error)>>>,
+    out_submitted: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct GatedCopierHandles {
@@ -57,6 +58,7 @@ struct GatedCopierHandles {
     released_jobs: Arc<Mutex<HashSet<JobId>>>,
     fail_job: Arc<Mutex<Option<JobId>>>,
     reply_error: Arc<Mutex<Option<(JobId, Error)>>>,
+    out_submitted: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl GatedCopier {
@@ -66,6 +68,7 @@ impl GatedCopier {
         let released = Arc::new(Mutex::new(HashSet::new()));
         let fail = Arc::new(Mutex::new(None));
         let reply_err = Arc::new(Mutex::new(None));
+        let out_submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let copier = Arc::new(Mutex::new(Self {
             inner,
             layout,
@@ -74,6 +77,7 @@ impl GatedCopier {
             released_jobs: released.clone(),
             fail_job: fail.clone(),
             reply_error: reply_err.clone(),
+            out_submitted: out_submitted.clone(),
         }));
         GatedCopierHandles {
             copier,
@@ -82,6 +86,7 @@ impl GatedCopier {
             released_jobs: released,
             fail_job: fail,
             reply_error: reply_err,
+            out_submitted,
         }
     }
 }
@@ -109,6 +114,10 @@ impl PageCopier for GatedCopier {
     }
 
     fn submit(&mut self, job: copier::Job) -> Result<()> {
+        if job.direction == Direction::Out {
+            self.out_submitted
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if job.direction == Direction::In && *self.fail_job.lock().unwrap() == Some(job.id) {
             return Err(invalid("injected private transfer failure"));
         }
@@ -4371,5 +4380,495 @@ fn reused_single_shot_segment_row_failure_preserves_completed_child_fetch_and_ro
     assert_eq!(pool.free_slots(), pool.slot_count());
     store.close().unwrap();
     drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn compact_pageable_pool_holds_partial_window_until_copy_drain() {
+    let Some(directory) = test_directory("disk-store", "compact-partial-hold") else {
+        return;
+    };
+    const PARTIAL_PAGES: usize = 10;
+    const ROW_SLOTS: u64 = 32;
+    let geom = vec![rank(PAGE_TOKENS, &[("kv", 4096)], ROW_SLOTS * 4096)];
+    let layout = Layout::new(&geom).unwrap();
+    let mut h_a = PrefixHistory::new(IDENTITY);
+    h_a.append(&vec![11u32; PARTIAL_PAGES * PAGE_TOKENS as usize], &[])
+        .unwrap();
+    let mut hdr_a = header(&geom, &h_a, h_a.token_count(), None);
+    let (pages_a, row_a) = write_record_for_layout(&directory, &mut hdr_a, 17);
+
+    let mut h_b = PrefixHistory::new(IDENTITY);
+    h_b.append(&vec![22u32; PARTIAL_PAGES * PAGE_TOKENS as usize], &[])
+        .unwrap();
+    let mut hdr_b = header(&geom, &h_b, h_b.token_count(), None);
+    let (pages_b, row_b) = write_record_for_layout(&directory, &mut hdr_b, 41);
+
+    let pool = SlabPool::compact(&layout).unwrap();
+    assert_eq!(pool.slot_count(), WINDOW_PAGES);
+    let (raw_copier, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let gated = GatedCopier::wrap(raw_copier, layout, true);
+    let mut staged = Staged::start(
+        Some(pool.clone()),
+        gated.copier.clone(),
+        "compact-partial-hold",
+    )
+    .unwrap();
+
+    staged
+        .fetch(
+            JobId(1),
+            vec![FetchSegment {
+                path: directory.join(record::file_name(&hdr_a.key)),
+                header: hdr_a.clone(),
+                first_page: 0,
+                pages: PARTIAL_PAGES as u32,
+                row: true,
+            }],
+            &InboundTicket {
+                key: hdr_a.key,
+                pages: pages(0..PARTIAL_PAGES as u32),
+                slot: StateSlotId(1),
+            },
+        )
+        .unwrap();
+    staged
+        .fetch(
+            JobId(2),
+            vec![FetchSegment {
+                path: directory.join(record::file_name(&hdr_b.key)),
+                header: hdr_b.clone(),
+                first_page: 0,
+                pages: PARTIAL_PAGES as u32,
+                row: true,
+            }],
+            &InboundTicket {
+                key: hdr_b.key,
+                pages: pages(100..100 + PARTIAL_PAGES as u32),
+                slot: StateSlotId(2),
+            },
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut events = Vec::new();
+    while gated.held_in.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        staged.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Even though 54 of 64 physical slots are unallocated (>= 32 row slots and >= 10 pages),
+    // partial occupancy on a pageable pool must block both Job 1's trailing 32-slot row
+    // and Job 2's 10-page window until the held copy drains.
+    for _ in 0..8 {
+        staged.poll(&mut events).unwrap();
+    }
+    assert!(events.is_empty());
+    assert_eq!(pool.free_slots(), WINDOW_PAGES - PARTIAL_PAGES);
+    assert_eq!(gated.held_in.lock().unwrap().len(), 1);
+    assert_eq!(staged.disk_window_reads(), 1);
+
+    let first_reply = gated.held_in.lock().unwrap().pop_front().unwrap();
+    staged.apply_device_transfer(first_reply);
+    while gated.held_in.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        staged.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..8 {
+        staged.poll(&mut events).unwrap();
+    }
+    assert_eq!(pool.free_slots(), WINDOW_PAGES - ROW_SLOTS as usize);
+    assert_eq!(gated.held_in.lock().unwrap().len(), 1);
+
+    *gated.hold_in.lock().unwrap() = false;
+    while events.len() < 2 {
+        assert!(Instant::now() < deadline);
+        staged.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for event in events {
+        let TransportEvent::Fetched { result, .. } = event else {
+            panic!("unexpected event: {event:?}");
+        };
+        result.unwrap();
+    }
+    let gpu_pages = gpu.pages.lock().unwrap();
+    let gpu_rows = gpu.rows.lock().unwrap();
+    for i in 0..PARTIAL_PAGES {
+        assert_eq!(&gpu_pages[&(i as u32)], &pages_a[i]);
+        assert_eq!(&gpu_pages[&(100 + i as u32)], &pages_b[i]);
+    }
+    assert_eq!(&gpu_rows[&1], &row_a);
+    assert_eq!(&gpu_rows[&2], &row_b);
+    drop((gpu_pages, gpu_rows));
+    assert!(settled(&staged));
+    assert_eq!(pool.free_slots(), WINDOW_PAGES);
+    staged.close().unwrap();
+    drop(staged);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "codec")]
+#[test]
+fn compact_pageable_pool_keeps_packed_single_shot_and_coalesces_reachable_shared_ancestor() {
+    use crate::shared::codec::Plan;
+    use crate::testing::{CodecCopier, GpuMemory};
+    use std::sync::atomic::Ordering;
+
+    let Some(directory) = test_directory("disk-store", "compact-packed-and-coalesce") else {
+        return;
+    };
+    const ROW_SLOTS: u64 = 32;
+    const PARTIAL_PAGES: usize = 10;
+    const CHILD_PAGES: usize = 4;
+    let geom = vec![rank(PAGE_TOKENS, &[("kv", 4096)], ROW_SLOTS * 4096)];
+    let layout = Layout::new(&geom).unwrap();
+    let profile = [0xC4; 32];
+    let page_plan = Arc::new(Plan::new(layout.page_record_bytes as usize, &[]).unwrap());
+    let row_plan = Arc::new(Plan::new(layout.row_record_bytes as usize, &[]).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    // 1. Packed 64-page checkpoint on SlabPool::compact must capture in 1 outbound job
+    //    (proving `&& !packed`) and restore in 1 single-shot disk read without touching slots
+    //    (proving `tail.header.packed.is_none()`).
+    let write_gpu = GpuMemory::default();
+    for p in 0..WINDOW_PAGES {
+        let bytes: Vec<u8> = (0..layout.page_record_bytes as usize)
+            .map(|j| ((j / 32 + p) % 7) as u8)
+            .collect();
+        write_gpu.pages.lock().unwrap().insert(p as u32, bytes);
+    }
+    write_gpu
+        .rows
+        .lock()
+        .unwrap()
+        .insert(0, vec![0x5A; layout.row_record_bytes as usize]);
+    let mut ids = Ids::new();
+    let packed_tokens = WINDOW_PAGES as u64 * PAGE_TOKENS;
+    let packed_hist = history(packed_tokens);
+    let packed_cp = checkpoint(
+        &mut ids,
+        &packed_hist,
+        packed_tokens,
+        None,
+        pages(0..WINDOW_PAGES as u32),
+        WINDOW_PAGES,
+        StateSlotId(0),
+    );
+    let pool = SlabPool::compact(&layout).unwrap();
+    let writer_inner = CodecCopier::new(
+        layout.clone(),
+        profile,
+        page_plan.clone(),
+        row_plan.clone(),
+        write_gpu.clone(),
+    )
+    .with_receive(vec![profile])
+    .shared();
+    let writer_gated = GatedCopier::wrap(writer_inner, layout.clone(), false);
+    let mut store = DiskStore::new(
+        crate::testing::directory_lock(&directory).unwrap(),
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geom.clone(),
+        Vec::new(),
+        Box::new(
+            Staged::start(
+                Some(pool.clone()),
+                writer_gated.copier.clone(),
+                "compact-packed-rw",
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(store.store(&packed_cp).unwrap(), StoreOutcome::Queued);
+    assert!(matches!(
+        &poll_until(&mut store, deadline, |e| matches!(
+            e,
+            StoreEvent::Stored { .. }
+        ))[..],
+        [StoreEvent::Stored { result: Ok(_), .. }]
+    ));
+    assert_eq!(writer_gated.out_submitted.load(Ordering::Relaxed), 1);
+    assert!(
+        store
+            .record(&packed_cp.key)
+            .unwrap()
+            .header
+            .packed
+            .is_some()
+    );
+
+    let hit = store.lookup(&packed_hist, 0, u64::MAX).unwrap();
+    store
+        .fetch(
+            hit,
+            InboundTicket {
+                key: packed_cp.key,
+                pages: pages(200..200 + WINDOW_PAGES as u32),
+                slot: StateSlotId(10),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        &poll_until(&mut store, deadline, |e| matches!(
+            e,
+            StoreEvent::Fetched { .. }
+        ))[..],
+        [StoreEvent::Fetched { result: Ok(_), .. }]
+    ));
+    assert_eq!(
+        store.transport_mut().staged().unwrap().disk_window_reads(),
+        1
+    );
+    {
+        let (pages, rows) = (
+            write_gpu.pages.lock().unwrap(),
+            write_gpu.rows.lock().unwrap(),
+        );
+        for p in 0..WINDOW_PAGES as u32 {
+            assert_eq!(pages[&(200 + p)], pages[&p]);
+        }
+        assert_eq!(rows[&10], rows[&0]);
+    }
+
+    // Also write one packed v4 child checkpoint beneath the 64-page parent history so we can
+    // pair a 64-page raw parent fetch (`row=true`, split into 64 pages + trailing row) with a
+    // sibling fetch that shares the 64-page raw parent (`row=false`) plus a packed v4 child.
+    let mut child_hist = packed_hist.clone();
+    let extra: Vec<u32> = (0..(CHILD_PAGES as u32 * PAGE_TOKENS as u32))
+        .map(|i| i.wrapping_mul(19) ^ 0x517c_c1b7)
+        .collect();
+    child_hist.append(&extra, &[]).unwrap();
+    let base_p = 400u32;
+    for p in 0..CHILD_PAGES {
+        write_gpu.pages.lock().unwrap().insert(
+            base_p + p as u32,
+            vec![(0x20 + p) as u8; layout.page_record_bytes as usize],
+        );
+    }
+    write_gpu
+        .rows
+        .lock()
+        .unwrap()
+        .insert(20, vec![0x81; layout.row_record_bytes as usize]);
+    let all_pages: Vec<PageId> = (0..WINDOW_PAGES as u32)
+        .chain(base_p..base_p + CHILD_PAGES as u32)
+        .map(PageId)
+        .collect();
+    let child_cp = checkpoint(
+        &mut ids,
+        &child_hist,
+        child_hist.token_count(),
+        Some(packed_tokens),
+        all_pages,
+        CHILD_PAGES,
+        StateSlotId(20),
+    );
+    assert_eq!(store.store(&child_cp).unwrap(), StoreOutcome::Queued);
+    assert!(matches!(
+        &poll_until(&mut store, deadline, |e| matches!(
+            e,
+            StoreEvent::Stored { .. }
+        ))[..],
+        [StoreEvent::Stored { result: Ok(_), .. }]
+    ));
+    let packed_child_hdr = store.record(&child_cp.key).unwrap().header.clone();
+    assert!(packed_child_hdr.packed.is_some());
+    store.close().unwrap();
+    drop(store);
+
+    // 2. Overwrite the 64-page parent on disk as a raw v3 record and add an unrelated
+    //    10-page raw record. While Job 1 holds 10 pageable slots in flight, submit Job 2
+    //    (raw 64-page parent, split into 64 pages + trailing row) and then Job 3 (sharing
+    //    the 64-page raw parent + private 0-slot packed v4 child). Job 3 must see
+    //    `reachable_free == 64 >= 64` (peer_demand == 1 on the 64-page parent) and defer
+    //    its 0-slot packed child until Job 1 drains so Jobs 2 and 3 coalesce the parent.
+    let mut raw_parent_hdr = header(&geom, &packed_hist, packed_tokens, None);
+    let (raw_parent_pages, raw_parent_row) =
+        write_record_for_layout(&directory, &mut raw_parent_hdr, 61);
+    let mut unrelated_hist = PrefixHistory::new(IDENTITY);
+    unrelated_hist
+        .append(&vec![77u32; PARTIAL_PAGES * PAGE_TOKENS as usize], &[])
+        .unwrap();
+    let mut unrelated_hdr = header(&geom, &unrelated_hist, unrelated_hist.token_count(), None);
+    let _ = write_record_for_layout(&directory, &mut unrelated_hdr, 93);
+
+    struct MixedInCopier {
+        layout: Layout,
+        raw: SharedCopier,
+        codec: SharedCopier,
+    }
+    impl PageCopier for MixedInCopier {
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+            lock(&self.codec).codec_receive_profiles()
+        }
+        fn submit(&mut self, job: copier::Job) -> Result<()> {
+            if job.codec.is_some() {
+                lock(&self.codec).submit(job)
+            } else {
+                lock(&self.raw).submit(job)
+            }
+        }
+        fn poll(&mut self, replies: &mut Vec<copier::Reply>) {
+            lock(&self.raw).poll(replies);
+            lock(&self.codec).poll(replies);
+        }
+        fn in_flight(&self) -> usize {
+            lock(&self.raw).in_flight() + lock(&self.codec).in_flight()
+        }
+        fn close(&mut self) -> Result<()> {
+            lock(&self.raw).close()?;
+            lock(&self.codec).close()
+        }
+    }
+
+    let (raw_reader, raw_gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let codec_gpu = GpuMemory::default();
+    let codec_reader = CodecCopier::new(
+        layout.clone(),
+        profile,
+        page_plan,
+        row_plan,
+        codec_gpu.clone(),
+    )
+    .with_receive(vec![profile])
+    .shared();
+    let mixed_reader: SharedCopier = Arc::new(Mutex::new(MixedInCopier {
+        layout: layout.clone(),
+        raw: raw_reader,
+        codec: codec_reader,
+    }));
+    let read_gated = GatedCopier::wrap(mixed_reader, layout, true);
+    let compact_pool = SlabPool::compact(&Layout::new(&geom).unwrap()).unwrap();
+    let mut staged = Staged::start(
+        Some(compact_pool.clone()),
+        read_gated.copier.clone(),
+        "compact-reachable-coalesce",
+    )
+    .unwrap();
+
+    staged
+        .fetch(
+            JobId(1),
+            vec![FetchSegment {
+                path: directory.join(record::file_name(&unrelated_hdr.key)),
+                header: unrelated_hdr.clone(),
+                first_page: 0,
+                pages: PARTIAL_PAGES as u32,
+                row: true,
+            }],
+            &InboundTicket {
+                key: unrelated_hdr.key,
+                pages: pages(0..PARTIAL_PAGES as u32),
+                slot: StateSlotId(1),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    while read_gated.held_in.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        staged.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(compact_pool.free_slots(), WINDOW_PAGES - PARTIAL_PAGES);
+    assert_eq!(staged.disk_window_reads(), 1);
+
+    staged
+        .fetch(
+            JobId(2),
+            vec![FetchSegment {
+                path: directory.join(record::file_name(&raw_parent_hdr.key)),
+                header: raw_parent_hdr.clone(),
+                first_page: 0,
+                pages: WINDOW_PAGES as u32,
+                row: true,
+            }],
+            &InboundTicket {
+                key: raw_parent_hdr.key,
+                pages: pages(1000..1000 + WINDOW_PAGES as u32),
+                slot: StateSlotId(30),
+            },
+        )
+        .unwrap();
+    staged
+        .fetch(
+            JobId(3),
+            vec![
+                FetchSegment {
+                    path: directory.join(record::file_name(&raw_parent_hdr.key)),
+                    header: raw_parent_hdr.clone(),
+                    first_page: 0,
+                    pages: WINDOW_PAGES as u32,
+                    row: false,
+                },
+                FetchSegment {
+                    path: directory.join(record::file_name(&packed_child_hdr.key)),
+                    header: packed_child_hdr.clone(),
+                    first_page: 0,
+                    pages: CHILD_PAGES as u32,
+                    row: true,
+                },
+            ],
+            &InboundTicket {
+                key: packed_child_hdr.key,
+                pages: pages(2000..2000 + (WINDOW_PAGES + CHILD_PAGES) as u32),
+                slot: StateSlotId(31),
+            },
+        )
+        .unwrap();
+
+    for _ in 0..8 {
+        staged.poll(&mut events).unwrap();
+    }
+    assert!(events.is_empty());
+    assert_eq!(
+        staged.disk_window_reads(),
+        1,
+        "reachable 64-slot shared ancestor must defer private 0-slot packed tail while partial window drains"
+    );
+    assert_eq!(read_gated.held_in.lock().unwrap().len(), 1);
+
+    *read_gated.hold_in.lock().unwrap() = false;
+    while events.len() < 3 {
+        assert!(Instant::now() < deadline);
+        staged.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for event in events {
+        let TransportEvent::Fetched { result, .. } = event else {
+            panic!("unexpected event: {event:?}");
+        };
+        result.unwrap();
+    }
+    assert_eq!(staged.coalesced_windows(), 1);
+    let raw_pages = raw_gpu.pages.lock().unwrap();
+    let raw_rows = raw_gpu.rows.lock().unwrap();
+    let codec_pages = codec_gpu.pages.lock().unwrap();
+    let codec_rows = codec_gpu.rows.lock().unwrap();
+    for p in 0..WINDOW_PAGES {
+        assert_eq!(&raw_pages[&(1000 + p as u32)], &raw_parent_pages[p]);
+        assert_eq!(&raw_pages[&(2000 + p as u32)], &raw_parent_pages[p]);
+    }
+    assert_eq!(&raw_rows[&30], &raw_parent_row);
+    for p in 0..CHILD_PAGES {
+        assert_eq!(
+            codec_pages[&(2000 + WINDOW_PAGES as u32 + p as u32)],
+            vec![(0x20 + p) as u8; 4096]
+        );
+    }
+    assert_eq!(codec_rows[&31], vec![0x81; (ROW_SLOTS * 4096) as usize]);
+    drop((raw_pages, raw_rows, codec_pages, codec_rows));
+    assert!(settled(&staged));
+    assert_eq!(compact_pool.free_slots(), WINDOW_PAGES);
+    staged.close().unwrap();
+    drop(staged);
     fs::remove_dir_all(directory).unwrap();
 }

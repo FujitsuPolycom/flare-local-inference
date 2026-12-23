@@ -30,13 +30,40 @@ fn cpu_pool() -> flare_selene::Result<&'static rayon::ThreadPool> {
         .map_err(|e| flare_selene::geometry::invalid(e.to_string()))
 }
 
+enum CpuStaging {
+    Pinned(PinnedHost, u64),
+    Pageable(Vec<u8>),
+}
+
+impl CpuStaging {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Pinned(buffer, _) => buffer.bytes(),
+            Self::Pageable(buffer) => buffer,
+        }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pinned(buffer, _) => buffer.bytes_mut(),
+            Self::Pageable(buffer) => buffer,
+        }
+    }
+
+    fn host_address(&mut self) -> (u64, bool) {
+        match self {
+            Self::Pinned(_, alias) => (*alias, false),
+            Self::Pageable(buffer) => (buffer.as_mut_ptr() as u64, true),
+        }
+    }
+}
+
 struct CpuCodec {
     page: Plan,
     row: Plan,
     gpu_page: GpuPlan,
     gpu_row: GpuPlan,
-    staging: PinnedHost,
-    staging_alias: u64,
+    staging: CpuStaging,
     encode_buf: Vec<u8>,
 }
 
@@ -70,6 +97,7 @@ impl RankCodec {
         stream: &Stream,
         event: &Event,
         geometry: &CacheGeometry,
+        pageable: bool,
         counters: DecodeCounters,
         gpu_cubin: Option<&[u8]>,
         shared_gpu: Option<&SharedGpuCodecs>,
@@ -85,11 +113,15 @@ impl RankCodec {
         )
         .map_err(|e| invalid(e.to_string()))?;
 
-        // Both Cpu and Gpu modes keep one CPU pinned staging buffer so Gpu mode can
-        // transparently decode existing ZKV1 checkpoints and Literal shares.
+        // CPU staging also decodes existing ZKV1 checkpoints and literal shares.
         let bytes = page.original_bytes().max(row.original_bytes());
-        let staging = stream.mapped_host_buffer(bytes)?;
-        let staging_alias = stream.mapped_address(&staging)? as u64;
+        let staging = if pageable {
+            CpuStaging::Pageable(vec![0; bytes])
+        } else {
+            let buffer = stream.mapped_host_buffer(bytes)?;
+            let alias = stream.mapped_address(&buffer)? as u64;
+            CpuStaging::Pinned(buffer, alias)
+        };
         let encode_buf = if geometry.placement == KvCompression::Cpu {
             vec![0; page.max_packet().max(row.max_packet())]
         } else {
@@ -150,7 +182,6 @@ impl RankCodec {
                 gpu_page,
                 gpu_row,
                 staging,
-                staging_alias,
                 encode_buf,
             },
             gpu,
@@ -459,7 +490,7 @@ impl RankCodec {
             }
             KvCompression::Cpu | KvCompression::Off => {
                 let pool = cpu_pool()?;
-                // Batch multiple pages into the existing pinned staging buffer (sized for
+                // Batch multiple pages into the staging buffer (sized for
                 // max(page, row)): one D2H burst + one sync, then parallel Rayon encode.
                 let page_bytes = self.cpu.page.original_bytes();
                 let batch_cap = (self.cpu.staging.bytes().len() / page_bytes.max(1)).max(1);
@@ -481,7 +512,7 @@ impl RankCodec {
                         copy_gate,
                         Direction::Out,
                         &batch_spans,
-                        self.cpu.staging_alias,
+                        &mut self.cpu.staging,
                     )?;
                     let start = Instant::now();
                     let staging = self.cpu.staging.bytes();
@@ -552,7 +583,7 @@ impl RankCodec {
                         copy_gate,
                         Direction::Out,
                         &[(0, spans)],
-                        self.cpu.staging_alias,
+                        &mut self.cpu.staging,
                     )?;
                     let base_unit = PackedUnit {
                         kind: Kind::Row as i32,
@@ -661,7 +692,7 @@ impl RankCodec {
             copy_gate,
             Direction::In,
             batch_spans,
-            self.cpu.staging_alias,
+            &mut self.cpu.staging,
         )
     }
 
@@ -740,7 +771,7 @@ impl RankCodec {
                 copy_gate,
                 Direction::In,
                 &[(0, spans)],
-                self.cpu.staging_alias,
+                &mut self.cpu.staging,
             )?;
         }
         Ok(n)
@@ -1260,10 +1291,11 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     copy_gate: Option<&TimedGate<'_>>,
     direction: Direction,
     batch: &[(usize, S)],
-    host: u64,
+    staging: &mut CpuStaging,
 ) -> Result<()> {
     let max_batch = copy_batch_limit_for_gate(direction, copy_gate.map(TimedGate::gate));
-    let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
+    let (host, pageable) = staging.host_address();
+    let mut copies = GatedCopies::new(stream, event, copy_gate, direction, pageable);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();
@@ -1274,7 +1306,7 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
                      queued: &mut usize|
      -> Result<()> {
         if !lens.is_empty() {
-            // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
+            // SAFETY: Each span is inside this rank's cache and staging lives through finish().
             unsafe {
                 copies.batch(dsts, srcs, lens)?;
             }
@@ -1326,6 +1358,7 @@ mod tests {
     fn run_roundtrip_mode(
         placement: KvCompression,
         copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+        pageable_pool: bool,
     ) {
         let driver = Driver::load().unwrap();
         let mut ctx = std::ptr::null_mut();
@@ -1407,16 +1440,20 @@ mod tests {
         page_mem.bytes_mut()[n_pages * page_bytes..].fill(0xa5);
         row_mem.bytes_mut()[row_bytes * 2..].fill(0xa5);
 
+        let compact = pageable_pool.then(|| {
+            let layout = flare_selene::Layout::new(std::slice::from_ref(&geometry)).unwrap();
+            flare_selene::slab::SlabPool::compact(&layout).unwrap()
+        });
         let mut transfers = if geometry.placement == KvCompression::Gpu {
             let path = std::env::var("FLARE_TEST_KV_CODEC_CUBIN")
                 .expect("set FLARE_TEST_KV_CODEC_CUBIN to a compiled kv_codec_gpu.cubin");
             let cubin = Arc::new(std::fs::read(path).unwrap());
             Copiers::with_gate(vec![cubin], copy_gate.clone())
-                .start(&[(context, 0)], vec![geometry.clone()], None)
+                .start(&[(context, 0)], vec![geometry.clone()], compact.as_ref())
                 .unwrap()
         } else {
             Copiers::with_gate(Vec::new(), copy_gate.clone())
-                .start(&[(context, 0)], vec![geometry.clone()], None)
+                .start(&[(context, 0)], vec![geometry.clone()], compact.as_ref())
                 .unwrap()
         };
 
@@ -1542,10 +1579,95 @@ mod tests {
         assert_eq!(stats.failed_windows, 1);
 
         geometry.placement = KvCompression::Off;
-        let mut off = Copiers::new(Vec::new())
-            .start(&[(context, 0)], vec![geometry], None)
+        let mut off = Copiers::with_gate(Vec::new(), copy_gate)
+            .start(&[(context, 0)], vec![geometry.clone()], compact.as_ref())
             .unwrap();
         assert!(off.codec_profile().is_none());
+        if let Some(pool) = &compact {
+            let layout = flare_selene::Layout::new(std::slice::from_ref(&geometry)).unwrap();
+            page_mem.bytes_mut()[n_pages * page_bytes..].fill(0x11);
+            row_mem.bytes_mut()[row_bytes * 2..].fill(0x22);
+            let p_slots = pool.allocate(n_pages).unwrap();
+            let p_addrs = pool.addresses(&p_slots);
+            let wait_one = |xfer: &mut Transfers, job: Job| {
+                xfer.submit(job).unwrap();
+                loop {
+                    let mut out = Vec::new();
+                    xfer.poll(&mut out);
+                    if let Some(reply) = out.pop() {
+                        reply.result.unwrap();
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            };
+            wait_one(
+                &mut off,
+                Job {
+                    id: flare_selene::JobId(10),
+                    window: 0,
+                    direction: Direction::Out,
+                    pages: (0..n_pages as u32)
+                        .zip(&p_addrs)
+                        .map(|(p, &a)| (PageId(p), a))
+                        .collect(),
+                    row: None,
+                    replication: Default::default(),
+                    codec: None,
+                },
+            );
+            wait_one(
+                &mut off,
+                Job {
+                    id: flare_selene::JobId(11),
+                    window: 0,
+                    direction: Direction::In,
+                    pages: (0..n_pages as u32)
+                        .zip(&p_addrs)
+                        .map(|(p, &a)| (PageId(n_pages as u32 + p), a))
+                        .collect(),
+                    row: None,
+                    replication: Default::default(),
+                    codec: None,
+                },
+            );
+            pool.release(p_slots);
+            let r_slots = pool.allocate(layout.row_slots()).unwrap();
+            let r_addrs = pool.addresses(&r_slots);
+            wait_one(
+                &mut off,
+                Job {
+                    id: flare_selene::JobId(12),
+                    window: 1,
+                    direction: Direction::Out,
+                    pages: Vec::new(),
+                    row: Some((StateSlotId(1), r_addrs.clone())),
+                    replication: Default::default(),
+                    codec: None,
+                },
+            );
+            wait_one(
+                &mut off,
+                Job {
+                    id: flare_selene::JobId(13),
+                    window: 1,
+                    direction: Direction::In,
+                    pages: Vec::new(),
+                    row: Some((StateSlotId(2), r_addrs)),
+                    replication: Default::default(),
+                    codec: None,
+                },
+            );
+            pool.release(r_slots);
+            for (p, data) in src_pages.iter().enumerate() {
+                let dst_off = (n_pages + p) * page_bytes;
+                assert_eq!(
+                    &page_mem.bytes()[dst_off..dst_off + page_bytes],
+                    data.as_slice()
+                );
+            }
+            assert_eq!(&row_mem.bytes()[row_bytes * 2..row_bytes * 3], &row1);
+        }
         transfers.close().unwrap();
         off.close().unwrap();
     }
@@ -1553,21 +1675,23 @@ mod tests {
     #[test]
     #[ignore = "exercises CPU VRAM <-> DRAM capture and restore onto a GPU"]
     fn cpu_vram_capture_and_restore_copies_exact_bytes_and_rejects_corruption() {
-        run_roundtrip_mode(KvCompression::Cpu, None);
+        run_roundtrip_mode(KvCompression::Cpu, None, false);
+        run_roundtrip_mode(KvCompression::Cpu, None, true);
     }
 
     #[test]
     #[ignore = "exercises GPU GKV1 VRAM <-> DRAM capture and restore onto a GPU"]
     fn gpu_vram_capture_and_restore_copies_exact_bytes_and_rejects_corruption() {
-        run_roundtrip_mode(KvCompression::Gpu, None);
+        run_roundtrip_mode(KvCompression::Gpu, None, false);
     }
 
     #[test]
     #[ignore = "exercises gated CPU and GPU codec capture and restore against CopyEngineGate"]
     fn gated_cpu_and_gpu_codec_capture_and_restore_defer_while_peer_graph_holds_gate() {
         let gate = Arc::new(crate::offload::CopyEngineGate::new());
-        run_roundtrip_mode(KvCompression::Cpu, Some(Arc::clone(&gate)));
-        run_roundtrip_mode(KvCompression::Gpu, Some(gate));
+        run_roundtrip_mode(KvCompression::Cpu, Some(Arc::clone(&gate)), false);
+        run_roundtrip_mode(KvCompression::Cpu, Some(Arc::clone(&gate)), true);
+        run_roundtrip_mode(KvCompression::Gpu, Some(gate), false);
     }
 
     #[test]

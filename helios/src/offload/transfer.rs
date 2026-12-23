@@ -443,6 +443,7 @@ pub(super) struct GatedCopies<'a, 'g> {
     copy_gate: Option<&'a TimedGate<'g>>,
     priority: super::OffloadPriority,
     lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    pageable: Option<Direction>,
     needs_drain: bool,
 }
 
@@ -452,8 +453,9 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
+        pageable: bool,
     ) -> Self {
-        Self::with_lease(stream, event, copy_gate, direction, None)
+        Self::with_lease(stream, event, copy_gate, direction, pageable, None)
     }
 
     pub(super) fn with_lease(
@@ -461,6 +463,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
+        pageable: bool,
         lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Self {
         Self {
@@ -469,6 +472,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             copy_gate,
             priority: offload_priority(direction),
             lease,
+            pageable: pageable.then_some(direction),
             needs_drain: false,
         }
     }
@@ -482,6 +486,30 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         sources: &[u64],
         sizes: &[usize],
     ) -> Result<()> {
+        let issue = || -> Result<()> {
+            // Pageable addresses have no CUDA alias. The same stream and completion
+            // event protect their lifetime through the final directional copy.
+            if let Some(direction) = self.pageable {
+                crate::cuda::check_batch(destinations, sources, sizes)?;
+                for ((&dst, &src), &size) in destinations.iter().zip(sources).zip(sizes) {
+                    unsafe {
+                        match direction {
+                            Direction::In => {
+                                self.stream.copy_htod_async(dst, src as *const _, size)?;
+                            }
+                            Direction::Out => {
+                                self.stream.copy_dtoh_async(dst as *mut _, src, size)?;
+                            }
+                        }
+                    }
+                }
+            } else {
+                unsafe {
+                    self.stream.copy_batch(destinations, sources, sizes)?;
+                }
+            }
+            Ok(())
+        };
         if let Some(gate) = self.copy_gate {
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(&mut self.lease, true);
             if let Some(lease) = &self.lease {
@@ -490,9 +518,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
                 self.lease = Some(gate.enter_offload_batch(self.priority)?);
             }
             let result = (|| -> Result<()> {
-                unsafe {
-                    self.stream.copy_batch(destinations, sources, sizes)?;
-                }
+                issue()?;
                 self.stream.record(self.event)?;
                 self.event.synchronize()?;
                 Ok(())
@@ -507,9 +533,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             result
         } else {
             self.needs_drain = true;
-            unsafe {
-                self.stream.copy_batch(destinations, sources, sizes)?;
-            }
+            issue()?;
             Ok(())
         }
     }
@@ -545,8 +569,9 @@ struct RankWorker {
     rank: usize,
     geometry: CacheGeometry,
     layout: RankLayout,
-    /// Resolves slab identities to GPU addresses; without it host addresses are
-    /// already GPU-addressable, as for memory registered with identical addresses.
+    /// Resolves slab identities to GPU addresses (or pageable CPU host
+    /// addresses when `RankPart::pageable()` is true); without it host
+    /// addresses are already GPU-addressable, as for identical registrations.
     part: Option<RankPart>,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
@@ -567,6 +592,7 @@ impl RankWorker {
         device: i32,
         geometry: CacheGeometry,
         layout: RankLayout,
+        part: Option<RankPart>,
         decode: Option<flare_selene::codec_copy::DecodeCounters>,
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
         shared_gpu: Option<codec::SharedGpuCodecs>,
@@ -582,6 +608,7 @@ impl RankWorker {
                     &stream,
                     &event,
                     &geometry,
+                    part.as_ref().is_some_and(RankPart::pageable),
                     counters,
                     gpu_cubin.as_deref().map(Vec::as_slice),
                     shared_gpu.as_ref(),
@@ -602,7 +629,7 @@ impl RankWorker {
             rank,
             geometry,
             layout,
-            part: None,
+            part,
             copy_gate,
             stream,
             event,
@@ -658,6 +685,7 @@ impl RankWorker {
             &self.event,
             copy_gate,
             job.direction,
+            self.part.as_ref().is_some_and(RankPart::pageable),
             initial_lease,
         );
         let mut start = 0;
@@ -678,7 +706,7 @@ impl RankWorker {
             }
             // SAFETY: Device ranges lie inside the rank's cache allocations by
             // the id checks in `expand`, and the submitting store keeps every
-            // slab mapped, registered, and unchanged until this job's reply.
+            // slab mapped and unchanged until this job's reply.
             unsafe {
                 copies.batch(&self.destinations, &self.sources, &self.sizes)?;
             }
@@ -860,20 +888,10 @@ impl Transfers {
                 .name(format!("flare-offload-{rank}"))
                 .spawn(move || {
                     let worker = match RankWorker::open(
-                        rank,
-                        context,
-                        device,
-                        geometry,
-                        layout,
-                        decode,
-                        gpu_cubin,
-                        shared_gpu,
-                        copy_gate,
+                        rank, context, device, geometry, layout, part, decode, gpu_cubin,
+                        shared_gpu, copy_gate,
                     ) {
-                        Ok(mut worker) => {
-                            worker.part = part;
-                            worker
-                        }
+                        Ok(worker) => worker,
                         Err(error) => {
                             let _ = ready_sender.send(Err(error));
                             return;
@@ -1343,6 +1361,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compact_pageable_parts_expand_separate_page_and_row_windows_from_host_addresses() {
+        let ranks = [geometry(64, &[("kv", 8192), ("selector", 100)], 40 * 12288)];
+        let layout = Layout::new(&ranks).unwrap();
+        let pool = SlabPool::compact(&layout).unwrap();
+        let [part] = pool.device_parts(&layout).unwrap().try_into().unwrap();
+        assert!(part.pageable());
+
+        let page_slots = pool.allocate(2).unwrap();
+        let page_addrs = pool.addresses(&page_slots);
+        let mut descriptors = Vec::new();
+        expand(
+            &ranks[0],
+            &layout.ranks[0],
+            Some(&part),
+            &Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(7),
+                window: 0,
+                direction: Direction::Out,
+                pages: vec![(PageId(2), page_addrs[0]), (PageId(4), page_addrs[1])],
+                row: None,
+            },
+            &mut descriptors,
+        )
+        .unwrap();
+        assert_eq!(
+            descriptors
+                .iter()
+                .map(|d| d.destination)
+                .collect::<Vec<_>>(),
+            vec![
+                page_addrs[0] as u64,
+                page_addrs[0] as u64 + ranks[0].planes[0].padded_bytes(),
+                page_addrs[1] as u64,
+                page_addrs[1] as u64 + ranks[0].planes[0].padded_bytes(),
+            ]
+        );
+        pool.release(page_slots);
+
+        let row_slots = pool.allocate(layout.row_slots()).unwrap();
+        let row_addrs = pool.addresses(&row_slots);
+        expand(
+            &ranks[0],
+            &layout.ranks[0],
+            Some(&part),
+            &Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(7),
+                window: 1,
+                direction: Direction::In,
+                pages: Vec::new(),
+                row: Some((StateSlotId(2), row_addrs.clone())),
+            },
+            &mut descriptors,
+        )
+        .unwrap();
+        assert_eq!(
+            descriptors.iter().map(|d| d.source).collect::<Vec<_>>(),
+            row_addrs
+                .iter()
+                .map(|&addr| addr as u64)
+                .collect::<Vec<_>>()
+        );
+        assert!(crate::cuda::check_batch(&[1], &[2, 3], &[4]).is_err());
+        assert!(crate::cuda::check_batch(&[1], &[2], &[0]).is_err());
+        assert!(crate::cuda::check_batch(&[1], &[2], &[BATCH_BYTES + 1]).is_err());
     }
 
     #[test]
