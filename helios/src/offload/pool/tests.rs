@@ -130,7 +130,7 @@ fn peer_registration_budget_fails_startup() {
                 max_active: 1,
                 input_staging: 0,
                 shard: Some((1, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
         )
