@@ -9,11 +9,19 @@
 mod monitor;
 pub use monitor::{HardwareMonitor, HardwareSnapshot};
 
+use std::cell::OnceCell;
 use std::ffi::{CString, c_int};
 use std::fmt::Write;
 
+use flare_helios::core::naming::PLATFORMS;
 use flare_helios::nvml::{NOT_SUPPORTED as NVML_ERROR_NOT_SUPPORTED, Nvml};
-use flare_helios::runtime_core::driver::Driver;
+use flare_helios::runtime_core::{
+    DeviceCapability, MemorySnapshot, NativeResources, NvmlDeviceIdentity,
+    driver::Driver,
+    has_tegra_igpu_device, host_ram_bytes, is_disabled_cuda_visible_devices,
+    policy::{GpuTopology, HubHardwarePlan, VisibleGpu, plan_hub_hardware},
+    probe_device_memory_class,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -22,8 +30,75 @@ fn platform(pci_id: u32) -> Option<&'static str> {
     flare_helios::core::naming::platform_from_pci(pci_id)
 }
 
-fn platform_from_capability(major: u32, minor: u32) -> Option<&'static str> {
-    flare_helios::core::naming::platform_from_capability(major, minor)
+fn platform_from_capability(major: i32, minor: i32) -> Option<&'static str> {
+    (major > 0 && minor >= 0)
+        .then(|| flare_helios::core::naming::platform_from_capability(major as u32, minor as u32))
+        .flatten()
+}
+
+fn visible_gpu_from_capability(ordinal: i32, cap: DeviceCapability) -> VisibleGpu {
+    VisibleGpu {
+        ordinal,
+        architecture: cap.architecture,
+        platform: platform_from_capability(cap.architecture[0], cap.architecture[1]),
+        memory_class: cap.memory_class,
+        total_bytes: cap.memory.total,
+        free_bytes: cap.memory.free,
+    }
+}
+
+fn fallback_visible_topology(nvml_ok: bool, caps: &[DeviceCapability]) -> Option<GpuTopology> {
+    let gpus: Vec<_> = (0..caps.len())
+        .map(|i| visible_gpu_from_capability(i as i32, caps[i]))
+        .collect();
+    if !gpus.is_empty()
+        && (gpus.iter().all(|g| g.platform.is_some())
+            || (nvml_ok && gpus.iter().all(|g| g.platform.is_none())))
+    {
+        return Some(GpuTopology {
+            gpus,
+            nvlink_pairs: Vec::new(),
+        });
+    }
+    nvml_ok.then(Default::default)
+}
+
+fn no_pci_cuda_ordinal(uuid: &str, single_nvml: bool, cuda: &[String]) -> Option<i32> {
+    let empty = single_nvml && strip_gpu_uuid_prefix(uuid).is_empty() && cuda.len() == 1;
+    unique_uuid(uuid, cuda)
+        .ok()
+        .map(|i| i as i32)
+        .or(empty.then_some(0))
+}
+
+fn cuda_uuid_platform(
+    uuid: &str,
+    single_nvml: bool,
+    cached: &OnceCell<Option<Vec<String>>>,
+) -> Option<&'static str> {
+    let cuda = cached.get_or_init(|| cuda_uuids().ok()).as_deref()?;
+    let ord = no_pci_cuda_ordinal(uuid, single_nvml, cuda)?;
+    let [a, b] = NativeResources::device_capability_before_context(ord)
+        .ok()?
+        .architecture;
+    platform_from_capability(a, b)
+}
+
+fn collect_uuid_candidates<T: Copy>(
+    total: u32,
+    mut handle: impl FnMut(u32) -> std::result::Result<T, c_int>,
+    mut uuid: impl FnMut(T) -> std::result::Result<String, c_int>,
+) -> Result<Vec<(String, T)>> {
+    (0..total)
+        .filter_map(|i| match handle(i) {
+            Err(e) => Some(Err(nvml_error("nvmlDeviceGetHandleByIndex_v2", e))),
+            Ok(d) => match uuid(d) {
+                Ok(id) => Some(Ok((id, d))),
+                Err(NVML_ERROR_NOT_SUPPORTED) => None,
+                Err(e) => Some(Err(nvml_error("nvmlDeviceGetUUID", e))),
+            },
+        })
+        .collect()
 }
 
 pub fn detect(count: usize) -> Result<&'static str> {
@@ -39,11 +114,12 @@ pub fn detect(count: usize) -> Result<&'static str> {
 fn nvml_topology_matches_cuda(
     nvml_total_count: u32,
     devices: &[GpuInfo],
-    identities: &[Option<flare_helios::runtime_core::NvmlDeviceIdentity>],
+    identities: &[Option<NvmlDeviceIdentity>],
     has_visibility_mask: bool,
     device_order: Option<&str>,
+    has_tegra_igpu: bool,
 ) -> bool {
-    if has_visibility_mask || devices.len() != nvml_total_count as usize {
+    if has_tegra_igpu || has_visibility_mask || devices.len() != nvml_total_count as usize {
         return false;
     }
     if identities.len() != devices.len() || identities.iter().any(Option::is_none) {
@@ -59,72 +135,84 @@ fn nvml_topology_matches_cuda(
     flare_helios::runtime_core::nvml_indices_match_cuda_order(&concrete, device_order)
 }
 
-/// Build a pure [`flare_helios::runtime_core::policy::GpuTopology`] from NVML device records,
-/// mapping each GPU to its exact CUDA visible ordinal when `cuda_order` is supplied.
+/// Build a pure [`GpuTopology`] from NVML device records, mapping each GPU to its exact CUDA
+/// visible ordinal when `cuda_order` is supplied and backfilling omitted devices or architectures.
 fn build_visible_gpu_topology(
     devices: &[GpuInfo],
+    single_nvml: bool,
     cuda_order: Option<&[String]>,
-    host_ram: flare_helios::runtime_core::MemorySnapshot,
+    host_ram: MemorySnapshot,
     mut is_nvlink_pair: impl FnMut(u32, u32) -> bool,
-) -> flare_helios::runtime_core::policy::GpuTopology {
-    use flare_helios::runtime_core::policy::{GpuTopology, VisibleGpu};
-
-    let mut visible: Vec<(u32, VisibleGpu)> = Vec::new();
+    mut fallback_capability: impl FnMut(i32) -> Option<DeviceCapability>,
+) -> GpuTopology {
+    let mut visible: Vec<(Option<u32>, VisibleGpu)> = Vec::new();
     for (index, gpu) in devices.iter().enumerate() {
-        let vis_ord = match cuda_order {
-            None => index as i32,
-            Some(cuda) => match cuda_ordinal(gpu, cuda) {
-                Some(ord) => ord,
-                None if devices.len() == 1 && cuda.len() == 1 && gpu.uuid.is_empty() => 0,
-                None => continue,
-            },
-        };
-        let Some([major, minor]) = gpu.architecture else {
+        let Some(vis_ord) = cuda_order.map_or(Some(index as i32), |cuda| {
+            no_pci_cuda_ordinal(&gpu.uuid, single_nvml, cuda)
+        }) else {
             continue;
         };
-        let platform_slug = gpu.platform.as_deref().and_then(|slug| {
-            flare_helios::core::naming::PLATFORMS
-                .iter()
-                .copied()
-                .find(|&p| p == slug)
-        });
+        let cap = gpu
+            .architecture
+            .is_none()
+            .then(|| fallback_capability(vis_ord))
+            .flatten();
+        let Some(architecture) = gpu
+            .architecture
+            .map(|[a, b]| [a as i32, b as i32])
+            .or(cap.map(|c| c.architecture))
+        else {
+            continue;
+        };
+        let platform_slug = gpu
+            .platform
+            .as_deref()
+            .and_then(|s| PLATFORMS.iter().copied().find(|&p| p == s))
+            .or_else(|| platform_from_capability(architecture[0], architecture[1]));
         // NVML exposes no integrated-device flag; unified-memory SoCs lack discrete NVML memory
         // totals (`total_memory_bytes.is_none()`), and isolated capability probes overlay CUDA's
         // authoritative `CU_DEVICE_ATTRIBUTE_INTEGRATED`.
-        let integrated =
-            gpu.total_memory_bytes.is_none() || platform_slug.is_some_and(|p| p == "gb10");
-        let (total_bytes, free_bytes) = if integrated {
-            (
-                gpu.total_memory_bytes.unwrap_or(host_ram.total),
-                gpu.free_memory_bytes.unwrap_or(host_ram.free),
-            )
-        } else {
-            (
-                gpu.total_memory_bytes.unwrap_or(0),
-                gpu.free_memory_bytes.unwrap_or(0),
-            )
-        };
+        let memory_class = cap.map_or_else(
+            || {
+                let integrated = gpu.total_memory_bytes.is_none()
+                    || matches!(platform_slug, Some("gb10" | "gb10b" | "ga10b"));
+                probe_device_memory_class(integrated, architecture)
+            },
+            |c| c.memory_class,
+        );
+        let def_mem = cap
+            .map(|c| c.memory)
+            .or_else(|| memory_class.is_unified().then_some(host_ram))
+            .unwrap_or_default();
         visible.push((
-            gpu.ordinal,
+            Some(gpu.ordinal),
             VisibleGpu {
                 ordinal: vis_ord,
-                architecture: [major as i32, minor as i32],
+                architecture,
                 platform: platform_slug,
-                memory_class: flare_helios::runtime_core::probe_device_memory_class(
-                    integrated,
-                    [major as i32, minor as i32],
-                ),
-                total_bytes,
-                free_bytes,
+                memory_class,
+                total_bytes: gpu.total_memory_bytes.unwrap_or(def_mem.total),
+                free_bytes: gpu.free_memory_bytes.unwrap_or(def_mem.free),
             },
         ));
+    }
+    if let Some(cuda) = cuda_order {
+        for ord in 0..cuda.len() as i32 {
+            if !visible.iter().any(|(_, g)| g.ordinal == ord)
+                && let Some(cap) = fallback_capability(ord)
+            {
+                visible.push((None, visible_gpu_from_capability(ord, cap)));
+            }
+        }
     }
     visible.sort_by_key(|(_, g)| g.ordinal);
 
     let mut nvlink_pairs = Vec::new();
     for i in 0..visible.len() {
         for j in (i + 1)..visible.len() {
-            if is_nvlink_pair(visible[i].0, visible[j].0) {
+            if let (Some(nvml_a), Some(nvml_b)) = (visible[i].0, visible[j].0)
+                && is_nvlink_pair(nvml_a, nvml_b)
+            {
                 nvlink_pairs.push((i, j));
             }
         }
@@ -136,10 +224,20 @@ fn build_visible_gpu_topology(
     }
 }
 
-/// Build a pure [`flare_helios::runtime_core::policy::GpuTopology`] for GPUs visible under
-/// `CUDA_VISIBLE_DEVICES` in CUDA visible ordinal order without creating a CUDA context.
-pub fn visible_gpu_topology() -> Result<flare_helios::runtime_core::policy::GpuTopology> {
-    let (nvml_total_count, devices, identities) = nvml_inventory_with_identities()?;
+/// Build a pure [`GpuTopology`] for GPUs visible under `CUDA_VISIBLE_DEVICES` in CUDA visible
+/// ordinal order without creating a CUDA context.
+pub fn visible_gpu_topology() -> Result<GpuTopology> {
+    if std::env::var("CUDA_VISIBLE_DEVICES").is_ok_and(|m| is_disabled_cuda_visible_devices(&m)) {
+        return Ok(GpuTopology::default());
+    }
+    let (nvml_total_count, devices, identities) = match nvml_inventory_with_identities() {
+        Ok((count, devices, identities)) if !devices.is_empty() => (count, devices, identities),
+        res => {
+            let caps = NativeResources::visible_device_capabilities(&[]).unwrap_or_default();
+            return fallback_visible_topology(res.is_ok(), &caps)
+                .map_or_else(|| res.map(|_| Default::default()), Ok);
+        }
+    };
     let device_order = std::env::var("CUDA_DEVICE_ORDER").ok();
     let cuda = if nvml_topology_matches_cuda(
         nvml_total_count,
@@ -147,6 +245,7 @@ pub fn visible_gpu_topology() -> Result<flare_helios::runtime_core::policy::GpuT
         &identities,
         has_visibility_mask(),
         device_order.as_deref(),
+        has_tegra_igpu_device(),
     ) {
         None
     } else {
@@ -166,11 +265,11 @@ pub fn visible_gpu_topology() -> Result<flare_helios::runtime_core::policy::GpuT
                 .collect()
         })
         .unwrap_or_default();
-    let host_ram = flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
     Ok(build_visible_gpu_topology(
         &devices,
+        nvml_total_count == 1,
         cuda.as_deref(),
-        host_ram,
+        host_ram_bytes().unwrap_or_default(),
         |nvml_a, nvml_b| {
             let (Some(nvml), Some(&a), Some(&b)) =
                 (nvml.as_ref(), handles.get(&nvml_a), handles.get(&nvml_b))
@@ -182,73 +281,106 @@ pub fn visible_gpu_topology() -> Result<flare_helios::runtime_core::policy::GpuT
             fwd == Some(Ok(flare_helios::nvml::P2P_STATUS_OK))
                 && rev == Some(Ok(flare_helios::nvml::P2P_STATUS_OK))
         },
+        |ordinal| NativeResources::device_capability_before_context(ordinal).ok(),
     ))
 }
 
 /// Derive the Hugging Face platform slug, compatible GPU count, and `<platform>-tp<K>` fallbacks
 /// through the pure serving policy engine (skipping incompatible display GPUs automatically).
-pub fn detect_hub_plan(
-    explicit_gpus: Option<&[i32]>,
-) -> Result<flare_helios::runtime_core::policy::HubHardwarePlan> {
+pub fn detect_hub_plan(explicit_gpus: Option<&[i32]>) -> Result<HubHardwarePlan> {
     let topology = visible_gpu_topology()?;
-    flare_helios::runtime_core::policy::plan_hub_hardware(&topology.gpus, explicit_gpus)
-        .map_err(Into::into)
+    plan_hub_hardware(&topology.gpus, explicit_gpus).map_err(Into::into)
 }
 
 pub fn detect_devices(indices: &[i32]) -> Result<&'static str> {
     let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let visible = crate::environment::visibility(indices, inherited.as_deref())?;
-    let nvml = Nvml::load().map_err(|error| {
-        format!("cannot detect hardware without NVIDIA NVML: {error}; specify --revision")
-    })?;
+    let nvml_res: Result<(&Nvml, u32)> = Nvml::load()
+        .map_err(|e| {
+            format!("cannot detect hardware without NVIDIA NVML: {e}; specify --revision").into()
+        })
+        .and_then(|n| match n.device_count() {
+            Ok(c) if c > 0 => Ok((n, c)),
+            Ok(_) => {
+                Err("hardware detection: NVML reported no NVIDIA GPUs; specify --revision".into())
+            }
+            Err(c) => Err(nvml_error("nvmlDeviceGetCount_v2", c)),
+        });
+    let (nvml, total) = match nvml_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let caps = NativeResources::visible_device_capabilities(indices).unwrap_or_default();
+            let t = fallback_visible_topology(false, &caps).ok_or(err)?;
+            return Ok(plan_hub_hardware(&t.gpus, None)?.platform);
+        }
+    };
+    let tegra_has_pcie_peer = has_tegra_igpu_device()
+        && (total > 1
+            || nvml.device_by_index(0).is_ok_and(|dev| {
+                !matches!(nvml.device_pci_info(dev), Err(NVML_ERROR_NOT_SUPPORTED))
+            }));
+    let (mut topo, mut cands, cuda) = (None, None, OnceCell::new());
     let mut selected = None;
-    for entry in visible.split(',') {
+    for (&cuda_ord, entry) in indices.iter().zip(visible.split(',')) {
         let device = if let Ok(index) = entry.parse::<u32>() {
-            nvml.device_by_index(index)
-                .map_err(|code| nvml_error("nvmlDeviceGetHandleByIndex_v2", code))?
-        } else if entry.len() == 40 {
-            let uuid = CString::new(entry)?;
-            nvml.device_by_uuid(&uuid)
-                .map_err(|code| nvml_error("nvmlDeviceGetHandleByUUID", code))?
-        } else {
-            let total = nvml
-                .device_count()
-                .map_err(|code| nvml_error("nvmlDeviceGetCount_v2", code))?;
-            let mut candidates = Vec::new();
-            for index in 0..total {
-                let candidate = nvml
+            if tegra_has_pcie_peer {
+                let t = match &topo {
+                    Some(t) => t,
+                    None => topo.insert(visible_gpu_topology()?),
+                };
+                Err(plan_hub_hardware(&t.gpus, Some(&[cuda_ord]))?.platform)
+            } else {
+                Ok(nvml
                     .device_by_index(index)
-                    .map_err(|code| nvml_error("nvmlDeviceGetHandleByIndex_v2", code))?;
-                let uuid = nvml
-                    .device_uuid(candidate)
-                    .map_err(|code| nvml_error("nvmlDeviceGetUUID", code))?;
-                candidates.push((uuid, candidate));
+                    .map_err(|e| nvml_error("nvmlDeviceGetHandleByIndex_v2", e))?)
             }
-            candidates[unique_uuid(entry, &candidates)?].1
+        } else if entry.len() == 40
+            && let Ok(uuid) = CString::new(entry)
+            && let Ok(dev) = nvml.device_by_uuid(&uuid)
+        {
+            Ok(dev)
+        } else {
+            let list = match &cands {
+                Some(c) => c,
+                None => cands.insert(collect_uuid_candidates(
+                    total,
+                    |i| nvml.device_by_index(i),
+                    |c| nvml.device_uuid(c),
+                )?),
+            };
+            match unique_uuid(entry, list.iter().map(|(u, _)| u)) {
+                Ok(idx) => Ok(list[idx].1),
+                Err(err) => Err(cuda_uuid_platform(entry, false, &cuda).ok_or(err)?),
+            }
         };
-        let detected = match nvml.device_pci_info(device) {
-            Err(NVML_ERROR_NOT_SUPPORTED) => {
-                let capability = nvml
+        let detected = match device {
+            Err(plat) => plat,
+            Ok(device) => match nvml.device_pci_info(device) {
+                Err(NVML_ERROR_NOT_SUPPORTED) => match nvml
                     .device_cuda_compute_capability(device)
-                    .and_then(|res| res.ok())
-                    .and_then(|(major, minor)| {
-                        (major > 0 && minor >= 0).then_some((major as u32, minor as u32))
-                    });
-                capability
-                    .and_then(|(major, minor)| platform_from_capability(major, minor))
-                    .ok_or_else(|| {
-                        format!(
-                            "GPU {entry} does not report a PCI ID and has unsupported compute capability; specify --revision"
-                        )
-                    })?
-            }
-            Err(code) => return Err(nvml_error("nvmlDeviceGetPciInfo_v3", code)),
-            Ok(pci) => platform(pci.device_id).ok_or_else(|| {
-                format!(
-                    "GPU {entry} has unsupported PCI ID {:#010x}; specify --revision",
-                    pci.device_id
-                )
-            })?,
+                    .and_then(std::result::Result::ok)
+                    .filter(|&(a, b)| a > 0 && b >= 0)
+                {
+                    Some((a, b)) => platform_from_capability(a, b),
+                    None => cuda_uuid_platform(
+                        &nvml.device_uuid(device).unwrap_or_default(),
+                        total == 1,
+                        &cuda,
+                    ),
+                }
+                .ok_or_else(|| {
+                    format!(
+                        "GPU {entry} does not report a PCI ID and has unsupported compute capability; specify --revision"
+                    )
+                })?,
+                Err(code) => return Err(nvml_error("nvmlDeviceGetPciInfo_v3", code)),
+                Ok(pci) => platform(pci.device_id).ok_or_else(|| {
+                    format!(
+                        "GPU {entry} has unsupported PCI ID {:#010x}; specify --revision",
+                        pci.device_id
+                    )
+                })?,
+            },
         };
         if selected.is_some_and(|value| value != detected) {
             return Err(
@@ -291,17 +423,28 @@ pub(crate) fn desktop_platform(index: i32) -> Result<String> {
     let devices = inventory()?;
     let gpu = selected_gpu(&devices, index)?;
     gpu.platform.clone().ok_or_else(|| {
-        format!("No published platform is known for GPU {index} ({})", gpu.name).into()
+        format!(
+            "No published platform is known for GPU {index} ({})",
+            gpu.name
+        )
+        .into()
     })
 }
 
 pub(crate) fn desktop_cuda_ordinal(index: i32) -> Result<i32> {
     let mut devices = nvml_inventory()?;
     let cuda = cuda_uuids()?;
-    assign_visibility(&mut devices, has_visibility_mask().then_some(cuda.as_slice()));
+    assign_visibility(
+        &mut devices,
+        has_visibility_mask().then_some(cuda.as_slice()),
+    );
     let gpu = selected_gpu(&devices, index)?;
     cuda_ordinal(gpu, &cuda).ok_or_else(|| {
-        format!("{} is unavailable to CUDA. Choose a visible GPU in Settings.", gpu.name).into()
+        format!(
+            "{} is unavailable to CUDA. Choose a visible GPU in Settings.",
+            gpu.name
+        )
+        .into()
     })
 }
 
@@ -318,10 +461,23 @@ fn selected_gpu(devices: &[GpuInfo], index: i32) -> Result<&GpuInfo> {
         })
 }
 
+fn strip_gpu_uuid_prefix(uuid: &str) -> &str {
+    uuid.get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("gpu-"))
+        .map_or(uuid, |_| &uuid[4..])
+}
+
+fn cuda_ordinal_for_uuid(uuid: &str, cuda: &[String]) -> Option<i32> {
+    let target = strip_gpu_uuid_prefix(uuid);
+    (!target.is_empty()).then(|| {
+        cuda.iter()
+            .position(|c| strip_gpu_uuid_prefix(c).eq_ignore_ascii_case(target))
+            .map(|i| i as i32)
+    })?
+}
+
 fn cuda_ordinal(gpu: &GpuInfo, cuda: &[String]) -> Option<i32> {
-    cuda.iter()
-        .position(|uuid| uuid.eq_ignore_ascii_case(&gpu.uuid))
-        .map(|ordinal| ordinal as i32)
+    cuda_ordinal_for_uuid(&gpu.uuid, cuda)
 }
 
 fn cuda_uuids() -> Result<Vec<String>> {
@@ -345,10 +501,10 @@ fn nvml_inventory() -> Result<Vec<GpuInfo>> {
     nvml_inventory_with_identities().map(|(_, devices, _)| devices)
 }
 
-fn nvml_inventory_with_identities()
--> Result<(u32, Vec<GpuInfo>, Vec<Option<flare_helios::runtime_core::NvmlDeviceIdentity>>)> {
-    let nvml =
-        Nvml::load().map_err(|error| format!("NVIDIA device information is unavailable: {error}"))?;
+fn nvml_inventory_with_identities() -> Result<(u32, Vec<GpuInfo>, Vec<Option<NvmlDeviceIdentity>>)>
+{
+    let nvml = Nvml::load()
+        .map_err(|error| format!("NVIDIA device information is unavailable: {error}"))?;
     let count = nvml
         .device_count()
         .map_err(|code| format!("NVIDIA device enumeration failed with NVML error {code}"))?;
@@ -363,8 +519,7 @@ fn nvml_inventory_with_identities()
             .unwrap_or_else(|_| format!("NVIDIA GPU {ordinal}"));
         let uuid = nvml.device_uuid(device).unwrap_or_default();
         let memory = nvml.device_memory_info(device).ok();
-        let memory_known =
-            memory.is_some_and(|info| info.total > 0 && info.total != u64::MAX);
+        let memory_known = memory.is_some_and(|info| info.total > 0 && info.total != u64::MAX);
         let architecture = nvml
             .device_cuda_compute_capability(device)
             .and_then(|res| res.ok())
@@ -376,7 +531,7 @@ fn nvml_inventory_with_identities()
             .as_ref()
             .and_then(|pci| platform(pci.device_id))
             .or_else(|| {
-                architecture.and_then(|[major, minor]| platform_from_capability(major, minor))
+                architecture.and_then(|[a, b]| platform_from_capability(a as i32, b as i32))
             })
             .map(str::to_owned);
         // NVML also enumerates accelerators without CUDA capability or a supported GPU identity.
@@ -384,15 +539,13 @@ fn nvml_inventory_with_identities()
             continue;
         }
         let identity = match (pci, architecture, memory.filter(|_| memory_known)) {
-            (Some(pci), Some([major, minor]), Some(mem)) => {
-                Some(flare_helios::runtime_core::NvmlDeviceIdentity {
-                    pci_location: pci.pci_location(),
-                    pci_device_id: pci.device_id,
-                    pci_subsystem_id: pci.subsystem_id(),
-                    architecture: [major as i32, minor as i32],
-                    total_memory: mem.total,
-                })
-            }
+            (Some(pci), Some([major, minor]), Some(mem)) => Some(NvmlDeviceIdentity {
+                pci_location: pci.pci_location(),
+                pci_device_id: pci.device_id,
+                pci_subsystem_id: pci.subsystem_id(),
+                architecture: [major as i32, minor as i32],
+                total_memory: mem.total,
+            }),
             _ => None,
         };
         devices.push(GpuInfo {
@@ -422,11 +575,14 @@ fn assign_visibility(devices: &mut [GpuInfo], cuda: Option<&[String]>) {
     }
 }
 
-fn unique_uuid<T>(prefix: &str, candidates: &[(String, T)]) -> Result<usize> {
-    let mut matches = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, (uuid, _))| uuid.starts_with(prefix));
+fn unique_uuid<S: AsRef<str>>(prefix: &str, uuids: impl IntoIterator<Item = S>) -> Result<usize> {
+    let needle = strip_gpu_uuid_prefix(prefix);
+    let mut matches = uuids.into_iter().enumerate().filter(|(_, uuid)| {
+        !needle.is_empty()
+            && strip_gpu_uuid_prefix(uuid.as_ref())
+                .get(..needle.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(needle))
+    });
     match (matches.next(), matches.next()) {
         (Some((index, _)), None) => Ok(index),
         _ => {
@@ -496,15 +652,11 @@ mod tests {
 
     #[test]
     fn uuid_selection_requires_an_unambiguous_prefix() {
-        let candidates = vec![
-            ("GPU-abcdef01".into(), 0usize),
-            ("GPU-abcdef02".into(), 1usize),
-            ("GPU-12345678".into(), 2usize),
-        ];
-        assert_eq!(unique_uuid("GPU-abcdef01", &candidates).unwrap(), 0);
-        assert_eq!(unique_uuid("GPU-123", &candidates).unwrap(), 2);
-        assert!(unique_uuid("GPU-abcdef0", &candidates).is_err());
-        assert!(unique_uuid("GPU-999", &candidates).is_err());
+        let candidates = ["GPU-abcdef01", "GPU-abcdef02", "GPU-12345678"];
+        assert_eq!(unique_uuid("GPU-abcdef01", candidates).unwrap(), 0);
+        assert_eq!(unique_uuid("GPU-123", candidates).unwrap(), 2);
+        assert!(unique_uuid("GPU-abcdef0", candidates).is_err());
+        assert!(unique_uuid("GPU-999", candidates).is_err());
     }
 
     #[test]
@@ -568,7 +720,14 @@ mod tests {
         ];
 
         // Under default FASTEST_FIRST, NVML order cannot be assumed to match CUDA ordinals.
-        assert!(!nvml_topology_matches_cuda(2, &devices, &identities, false, None));
+        assert!(!nvml_topology_matches_cuda(
+            2,
+            &devices,
+            &identities,
+            false,
+            None,
+            false
+        ));
         // Under explicit PCI_BUS_ID with modern GPUs in ascending PCI order, it matches.
         assert!(nvml_topology_matches_cuda(
             2,
@@ -576,6 +735,7 @@ mod tests {
             &identities,
             false,
             Some("PCI_BUS_ID"),
+            false,
         ));
         // An inherited CUDA_VISIBLE_DEVICES mask always requires CUDA UUID mapping.
         assert!(!nvml_topology_matches_cuda(
@@ -584,15 +744,30 @@ mod tests {
             &identities,
             true,
             Some("PCI_BUS_ID"),
+            false,
+        ));
+        // Presence of a Tegra nvgpu node requires CUDA UUID enumeration even for 1 PCIe GPU.
+        assert!(!nvml_topology_matches_cuda(
+            1,
+            &devices[1..],
+            &identities[1..],
+            false,
+            Some("PCI_BUS_ID"),
+            true,
         ));
 
         // CUDA FASTEST_FIRST puts SM12.0 at ordinal 0 and SM8.6 at ordinal 1.
-        let cuda_order = vec!["GPU-sm120-compute".to_owned(), "GPU-sm86-display".to_owned()];
+        let cuda_order = vec![
+            "GPU-sm120-compute".to_owned(),
+            "GPU-sm86-display".to_owned(),
+        ];
         let topo = build_visible_gpu_topology(
             &devices,
+            false,
             Some(&cuda_order),
             MemorySnapshot::default(),
             |_, _| false,
+            |_| None,
         );
         assert_eq!(topo.gpus.len(), 2);
         assert_eq!(topo.gpus[0].ordinal, 0);
@@ -609,7 +784,10 @@ mod tests {
         };
         let sel = select_deployment_and_gpus(&topo, &[cand], None, None, None, None).unwrap();
         assert_eq!(sel.gpus, vec![0]);
-        assert_eq!(crate::environment::visibility(&sel.gpus, None).unwrap(), "0");
+        assert_eq!(
+            crate::environment::visibility(&sel.gpus, None).unwrap(),
+            "0"
+        );
     }
 
     #[test]
@@ -653,14 +831,325 @@ mod tests {
         ];
         let topo = build_visible_gpu_topology(
             &devices,
+            false,
             Some(&cuda_order),
             MemorySnapshot::default(),
             |nvml_a, nvml_b| matches!((nvml_a, nvml_b), (1, 2) | (2, 1)),
+            |_| None,
         );
         assert_eq!(
-            topo.gpus.iter().map(|g| (g.ordinal, g.architecture)).collect::<Vec<_>>(),
+            topo.gpus
+                .iter()
+                .map(|g| (g.ordinal, g.architecture))
+                .collect::<Vec<_>>(),
             vec![(0, [12, 0]), (1, [12, 0]), (2, [8, 6])]
         );
         assert_eq!(topo.nvlink_pairs, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn tegra_uuid_normalization_soc_classification_and_cuda_fallbacks() {
+        use flare_helios::runtime_core::DeviceMemoryClass;
+
+        let host_ram = MemorySnapshot {
+            free: 6 << 30,
+            total: 8 << 30,
+        };
+        let cap = |architecture: [i32; 2], integrated: bool| DeviceCapability {
+            architecture,
+            memory_class: probe_device_memory_class(integrated, architecture),
+            memory: host_ram,
+            multi_processor_count: Some(8),
+        };
+        let gpu =
+            |uuid: &str, arch: Option<[u32; 2]>, slug: Option<&str>, mem: Option<u64>| GpuInfo {
+                uuid: uuid.into(),
+                total_memory_bytes: mem,
+                free_memory_bytes: mem,
+                architecture: arch,
+                platform: slug.map(Into::into),
+                ..Default::default()
+            };
+        let plan = |t: &GpuTopology, g: Option<&[i32]>| plan_hub_hardware(&t.gpus, g);
+        let tegra_bare = "d99a24e8-4e7d-576d-8865-d2ec524d015c";
+        let tegra_gpu = "GPU-d99a24e8-4e7d-576d-8865-d2ec524d015c";
+        let pcie_gpu = "GPU-50900000-0000-0000-0000-000000000000";
+        let cuda_tegra = [tegra_gpu.to_owned()];
+
+        // 1. Bare Tegra NVML UUID matches CUDA "GPU-..." UUID across topology, ordinal, and prefix lookup.
+        let topo = build_visible_gpu_topology(
+            &[gpu(tegra_bare, Some([8, 7]), Some("ga10b"), None)],
+            true,
+            Some(&cuda_tegra),
+            host_ram,
+            |_, _| false,
+            |_| None,
+        );
+        assert!(topo.gpus[0].is_unified());
+        assert_eq!(
+            topo.gpus[0].memory_class,
+            DeviceMemoryClass::UnifiedDedicated
+        );
+        assert_eq!(plan(&topo, None).unwrap().platform, "ga10b");
+
+        let candidates = [tegra_bare];
+        assert_eq!(unique_uuid(tegra_gpu, candidates).unwrap(), 0);
+        assert_eq!(unique_uuid("GPU-D99A", candidates).unwrap(), 0);
+        for bad in ["", "GPU-", "gpu-"] {
+            assert!(unique_uuid(bad, candidates).is_err(), "{bad:?}");
+            assert_eq!(cuda_ordinal_for_uuid(bad, &cuda_tegra), None, "{bad:?}");
+        }
+        assert_eq!(
+            cuda_ordinal_for_uuid("gpu-d99a24e8-4e7d-576d-8865-d2ec524d015c", &cuda_tegra),
+            Some(0),
+        );
+
+        // 2. Unified-memory SoCs remain unified even when NVML reports memory totals.
+        for (slug, arch, expect_unified) in [
+            ("ga10b", [8, 7], true),
+            ("gb10b", [11, 0], true),
+            ("gb10", [12, 1], true),
+            ("gb202", [12, 0], false),
+        ] {
+            let built = build_visible_gpu_topology(
+                &[gpu("GPU-1111", Some(arch), Some(slug), Some(8 << 30))],
+                true,
+                None,
+                host_ram,
+                |_, _| false,
+                |_| None,
+            );
+            assert_eq!(built.gpus[0].is_unified(), expect_unified, "{slug}");
+            assert_eq!(
+                built.gpus[0].memory_class,
+                probe_device_memory_class(expect_unified, [arch[0] as i32, arch[1] as i32]),
+                "{slug}",
+            );
+        }
+
+        // 3. Heterogeneous Tegra+PCIe backfill (unmasked mixed, masked Tegra, SM75 display+Tegra, missing arch).
+        let pcie = [gpu(pcie_gpu, Some([12, 0]), Some("gb202"), Some(32 << 30))];
+        let mixed = build_visible_gpu_topology(
+            &pcie,
+            true,
+            Some(&[pcie_gpu.to_owned(), tegra_gpu.to_owned()]),
+            host_ram,
+            |_, _| false,
+            |ord| (ord == 1).then_some(cap([8, 7], true)),
+        );
+        assert!(
+            plan(&mixed, None)
+                .unwrap_err()
+                .contains("multiple platforms")
+        );
+        assert_eq!(plan(&mixed, Some(&[0])).unwrap().platform, "gb202");
+        assert_eq!(plan(&mixed, Some(&[1])).unwrap().platform, "ga10b");
+
+        let masked = build_visible_gpu_topology(
+            &pcie,
+            true,
+            Some(&cuda_tegra),
+            host_ram,
+            |_, _| false,
+            |ord| (ord == 0).then_some(cap([8, 7], true)),
+        );
+        assert_eq!(plan(&masked, None).unwrap().platform, "ga10b");
+
+        let with_display = build_visible_gpu_topology(
+            &[gpu("GPU-sm75", Some([7, 5]), None, Some(8 << 30))],
+            true,
+            Some(&["GPU-sm75".to_owned(), tegra_gpu.to_owned()]),
+            host_ram,
+            |_, _| false,
+            |ord| (ord == 1).then_some(cap([8, 7], true)),
+        );
+        assert_eq!(plan(&with_display, None).unwrap().platform, "ga10b");
+
+        let backfilled = build_visible_gpu_topology(
+            &[gpu(pcie_gpu, None, Some("gb202"), Some(32 << 30))],
+            true,
+            None,
+            host_ram,
+            |_, _| false,
+            |_| Some(cap([12, 0], false)),
+        );
+        assert_eq!(backfilled.gpus[0].architecture, [12, 0]);
+        assert_eq!(backfilled.gpus[0].platform, Some("gb202"));
+        assert!(!backfilled.gpus[0].is_unified());
+        assert_eq!(backfilled.gpus[0].memory_class, DeviceMemoryClass::Discrete);
+
+        let shared_cap = DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            memory: host_ram,
+            multi_processor_count: Some(48),
+        };
+        let preserved = build_visible_gpu_topology(
+            &[gpu("GPU-spark", None, Some("gb10"), None)],
+            true,
+            None,
+            MemorySnapshot::default(),
+            |_, _| false,
+            |_| Some(shared_cap),
+        );
+        assert_eq!(
+            preserved.gpus[0].memory_class,
+            DeviceMemoryClass::UnifiedShared
+        );
+        assert_eq!(preserved.gpus[0].total_bytes, host_ram.total);
+
+        // 4. CUDA capability fallbacks and no-PCI ordinal matching preserve NVML error contracts.
+        for (arch, slug) in [([8, 7], "ga10b"), ([11, 0], "gb10b")] {
+            let t = fallback_visible_topology(false, &[cap(arch, true)]).unwrap();
+            assert_eq!(plan(&t, None).unwrap().platform, slug);
+        }
+        let two_tegra =
+            fallback_visible_topology(false, &[cap([8, 7], true), cap([11, 0], true)]).unwrap();
+        assert!(plan(&two_tegra, None).unwrap_err().contains("--revision"));
+        for rejected in [
+            vec![cap([12, 0], false)],
+            vec![cap([12, 1], true)],
+            vec![cap([0, 0], true)],
+            vec![cap([8, -1], true)],
+            vec![cap([8, 7], true), cap([12, 0], false)],
+            Vec::new(),
+        ] {
+            assert!(
+                fallback_visible_topology(false, &rejected).is_none(),
+                "{rejected:?}"
+            );
+        }
+        assert!(
+            fallback_visible_topology(true, &[cap([8, 7], true), cap([12, 0], false)])
+                .unwrap()
+                .gpus
+                .is_empty()
+        );
+        assert!(
+            fallback_visible_topology(true, &[])
+                .unwrap()
+                .gpus
+                .is_empty()
+        );
+        assert_eq!(
+            fallback_visible_topology(true, &[cap([11, 0], true)])
+                .unwrap()
+                .gpus[0]
+                .platform,
+            Some("gb10b"),
+        );
+
+        for (maj, min) in [(12, 1), (12, 0), (0, 0), (8, -1), (-1, 0)] {
+            assert_eq!(platform_from_capability(maj, min), None);
+        }
+        assert_eq!(
+            no_pci_cuda_ordinal(tegra_bare, false, &[pcie_gpu.into(), tegra_gpu.into()]),
+            Some(1),
+        );
+        assert_eq!(no_pci_cuda_ordinal("", true, &[tegra_gpu.into()]), Some(0));
+        assert_eq!(
+            no_pci_cuda_ordinal("GPU-", true, &[tegra_gpu.into()]),
+            Some(0)
+        );
+        assert_eq!(no_pci_cuda_ordinal("", false, &[tegra_gpu.into()]), None);
+        assert_eq!(
+            no_pci_cuda_ordinal("", true, &[pcie_gpu.into(), tegra_gpu.into()]),
+            None
+        );
+
+        // 5. Shortened UUID prefixes, ambiguous-prefix rejection, and unsupported NVML UUID tolerance.
+        let mixed_cuda = [pcie_gpu.to_owned(), tegra_gpu.to_owned()];
+        for prefix in ["GPU-d99a24e8", "gpu-D99A24E8", "d99a24e8"] {
+            assert_eq!(no_pci_cuda_ordinal(prefix, false, &mixed_cuda), Some(1));
+        }
+        assert_eq!(
+            no_pci_cuda_ordinal("GPU-50900000", false, &mixed_cuda),
+            Some(0)
+        );
+        assert_eq!(
+            no_pci_cuda_ordinal("GPU-deadbeef", false, &mixed_cuda),
+            None
+        );
+        let ambiguous_cuda = [
+            "GPU-d99a24e8-4e7d-576d-8865-d2ec524d015c".to_owned(),
+            "GPU-d99a9999-4e7d-576d-8865-d2ec524d015c".to_owned(),
+        ];
+        assert_eq!(
+            no_pci_cuda_ordinal("GPU-d99a", false, &ambiguous_cuda),
+            None
+        );
+        assert_eq!(no_pci_cuda_ordinal("GPU-d99a", true, &ambiguous_cuda), None);
+        assert_eq!(
+            no_pci_cuda_ordinal("GPU-d99a24e8", false, &ambiguous_cuda),
+            Some(0)
+        );
+        assert_eq!(
+            no_pci_cuda_ordinal("GPU-d99a9999", false, &ambiguous_cuda),
+            Some(1)
+        );
+
+        let partial = collect_uuid_candidates(2, Ok, |i| {
+            if i == 0 {
+                Err(NVML_ERROR_NOT_SUPPORTED)
+            } else {
+                Ok(pcie_gpu.to_owned())
+            }
+        })
+        .unwrap();
+        assert_eq!(partial, vec![(pcie_gpu.to_owned(), 1)]);
+        assert_eq!(
+            unique_uuid("GPU-50900000", partial.iter().map(|(u, _)| u)).unwrap(),
+            0
+        );
+        assert!(unique_uuid("GPU-d99a24e8", partial.iter().map(|(u, _)| u)).is_err());
+        assert!(
+            collect_uuid_candidates(1, Ok, |_| Err(NVML_ERROR_NOT_SUPPORTED))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            collect_uuid_candidates(2, Ok, |i| if i == 1 {
+                Err(999)
+            } else {
+                Ok(pcie_gpu.to_owned())
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("nvmlDeviceGetUUID failed with NVML error 999")
+        );
+        assert!(
+            collect_uuid_candidates(1, |_| Err(999), |()| unreachable!())
+                .unwrap_err()
+                .to_string()
+                .contains("nvmlDeviceGetHandleByIndex_v2 failed with NVML error 999")
+        );
+
+        // 6. Empty-UUID topology fallback uses unfiltered NVML total count (`single_nvml`).
+        let empty_uuid = [gpu("", Some([8, 7]), Some("ga10b"), None)];
+        assert_eq!(
+            build_visible_gpu_topology(
+                &empty_uuid,
+                true,
+                Some(&cuda_tegra),
+                host_ram,
+                |_, _| false,
+                |_| None
+            )
+            .gpus
+            .len(),
+            1
+        );
+        assert!(
+            build_visible_gpu_topology(
+                &empty_uuid,
+                false,
+                Some(&cuda_tegra),
+                host_ram,
+                |_, _| false,
+                |_| None
+            )
+            .gpus
+            .is_empty()
+        );
     }
 }
