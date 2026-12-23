@@ -123,8 +123,8 @@ MAX_HCAS = 4
 # Reliable queue pairs per rail. Two-shot and variable-length chunks rotate over them, so one peer
 # and rail keeps several QPs' writes in flight; one-shot uses the first.
 DEFAULT_LANES = 4
-# Polls of a peer flag before the kernel gives up (each poll is a system-scope
-# load of host memory, roughly a microsecond): about 20 s.
+# Wall-clock timeout in microseconds before a kernel gives up waiting on a peer
+# flag (20 s, enforced via PTX %globaltimer).
 DEFAULT_SPIN_LIMIT = 20_000_000
 _SLOT_ALIGNMENT = 4096
 _DTYPE_NAMES = {
@@ -556,9 +556,10 @@ class RoceOneshotAllReduce:
         on any other fabric it has no effect. Results are the same bit for bit either way. Every
         rank must select the same value.
 
-        ``spin_limit`` (default ``DEFAULT_SPIN_LIMIT``) bounds peer-flag polls
-        before a kernel faults. ``traffic_class`` (default ``0``) sets the IP
-        DSCP/ECN byte on every queue pair.
+        ``spin_limit`` (default ``DEFAULT_SPIN_LIMIT``) bounds peer-flag wait
+        time in microseconds before a kernel faults (20 s by default).
+        ``traffic_class`` (default ``0``) sets the IP DSCP/ECN byte on every
+        queue pair.
 
         ``ring=True`` connects only neighbors in rank order (2..16 ranks),
         forwarding other writes through bounded native RDMA mailboxes along

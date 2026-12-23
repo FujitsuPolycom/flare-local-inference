@@ -369,7 +369,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.allgather", 8, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.allgather", 9, cache_key),
     )
 
     def run(
