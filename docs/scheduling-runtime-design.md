@@ -747,7 +747,7 @@ Correctness relies on read-side KV masking:
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
-| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
 | `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
