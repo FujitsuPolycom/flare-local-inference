@@ -422,15 +422,24 @@ backoff and the failure counter. Once at least one pure-prefill peer (solo or
 packed) is measured, unmeasured solo capacities `<= natural_fit` and unmeasured
 packed prefill shapes compete by `ValueRate` via a positive GPU-derived
 estimate: first a measured equal-capacity peer (preferring same batch class,
-then same graph kind), else linear interpolation between the nearest smaller
-peer (or fastest measured decode) and nearest strictly larger peer, else upward
-secant extrapolation from two smaller measured anchors (two largest smaller
-peers, or decode floor and largest smaller peer) whenever the larger anchor is
-strictly slower. First execution drains the queue (`!is_fresh`), commits as
-`TimingOrigin::Discovery` without earning refresh credit, and records actual GPU
-duration. Indeterminate (`0`) outranks determinate by useful value, then shorter
-time, more requests, less recently used requests, and smaller padding; unknown
-and stale dispatches drain the queue and recheck freshness on commit.
+then same graph kind; when a solo sibling lacks a current near-full observation
+or a retained prior near-full baseline that still bounds its zero-context
+full-chunk base cost, its prediction is capped across all work by the
+full-anchored peer estimate and the nearest strictly larger full-anchored peer),
+else linear interpolation between the nearest smaller peer (or fastest measured
+decode) and nearest strictly larger peer, else upward secant extrapolation from
+two smaller measured anchors (two largest smaller peers, or decode floor and
+largest smaller peer) whenever the larger anchor is strictly slower. Peer
+interpolation prefers full-anchored peers (near-full observations
+`pos_u_max > 0.85`, retained prior near-full baselines that still bound
+zero-context full-chunk base cost, or packed peers) before falling back to
+partial-only peers (capped by the nearest strictly larger full-anchored peer
+when one exists). First execution drains the queue
+(`!is_fresh`), commits as `TimingOrigin::Discovery` without earning refresh
+credit, and records actual GPU duration. Indeterminate (`0`) outranks
+determinate by useful value, then shorter time, more requests, less recently
+used requests, and smaller padding; unknown and stale dispatches drain the queue
+and recheck freshness on commit.
 
 ## Funded timing refresh
 

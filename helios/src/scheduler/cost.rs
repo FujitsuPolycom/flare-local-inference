@@ -276,6 +276,16 @@ impl PrefillPredictor {
         self.pos_u_max > PREFILL_NEAR_FULL_MIN_FILL
     }
 
+    /// Returns whether full-chunk duration is anchored by either a current near-full
+    /// observation or a retained prior near-full baseline (`full_cap_nanos > 0`) that
+    /// still bounds the zero-context full-chunk base cost.
+    fn has_full_anchor(&self) -> bool {
+        self.has_near_full_observation()
+            || (self.has_positive_fill()
+                && self.full_cap_nanos > 0
+                && clamp_nanos(self.base_cost(1.0)) <= self.full_cap_nanos)
+    }
+
     fn lower_extrapolation_floor(&self, u: f64) -> f64 {
         // Without a zero-fill observation, the intercept is unidentifiable across narrow
         // positive-fill spans; slight timing jitter can drop `theta[0]` to zero and extrapolate
@@ -1772,14 +1782,19 @@ impl ActionCosts {
 
     /// Positive duration estimate for an unmeasured solo pure-prefill capacity
     /// derived strictly from already-measured GPU durations: first a measured
-    /// solo sibling (`Prefill` <-> `TerminalPrefill`) at the same capacity, else
-    /// a measured equal-capacity peer, else linear interpolation between the
-    /// nearest measured smaller peer (or the fastest measured decode step as a
-    /// forward-pass floor) and the nearest measured strictly larger peer, else
-    /// upward secant extrapolation from two smaller measured anchors (the two
+    /// solo sibling (`Prefill` <-> `TerminalPrefill`) at the same capacity (capped
+    /// across all `work` by full-anchored peer interpolation and the nearest
+    /// strictly larger full-anchored peer whenever the sibling lacks a current
+    /// near-full observation or a retained prior baseline that still bounds
+    /// zero-context full-chunk base cost), else a measured equal-capacity peer,
+    /// else linear interpolation between the nearest measured smaller peer (or
+    /// the fastest measured decode step as a forward-pass floor) and the nearest
+    /// measured strictly larger peer, else upward secant extrapolation from two
     /// largest smaller peers, or the decode floor and the largest smaller peer)
-    /// whenever the larger anchor is strictly slower. Returns `None` when no
-    /// valid measured match, bracket, or upward secant exists.
+    /// whenever the larger anchor is strictly slower. Peer interpolation prefers
+    /// full-anchored peers before falling back to partial-only peers (capped by
+    /// the nearest strictly larger full-anchored peer when one exists). Returns
+    /// `None` when no valid measured match, bracket, or upward secant exists.
     pub fn interpolated_prefill_duration(
         &self,
         kind: GraphKind,
@@ -1795,16 +1810,34 @@ impl ActionCosts {
         };
         if let Some(sib) = sibling
             && let Some(pred) = self.prefill_predictor(sib, capacity)
+            && pred.has_positive_fill()
         {
-            return Some(pred.predict(work, start_position).max(1));
+            let sib_ns = pred.predict(work, start_position).max(1);
+            if pred.has_full_anchor() {
+                return Some(sib_ns);
+            }
+            let (peer_ns, upper_ns) = self.interpolated_prefill_duration_impl(
+                kind,
+                sibling,
+                capacity,
+                start_position,
+                false,
+                true,
+            );
+            let clamped = [peer_ns, upper_ns]
+                .into_iter()
+                .flatten()
+                .fold(sib_ns, u64::min);
+            return Some(clamped);
         }
-        self.interpolated_prefill_duration_impl(kind, sibling, capacity, start_position, false)
+        self.interpolated_prefill_peer_duration(kind, sibling, capacity, start_position, false)
     }
 
     /// Positive duration estimate for an unmeasured packed multi-request
     /// prefill shape (`B >= 2`) with aggregate token capacity `packed`, derived
     /// from already-measured solo and packed pure-prefill peers (preferring
-    /// packed peers on equal capacity ties) and the measured decode floor.
+    /// full-anchored peers, then packed peers on equal capacity ties) and the
+    /// measured decode floor.
     pub fn interpolated_packed_prefill_duration(
         &self,
         kind: GraphKind,
@@ -1816,7 +1849,37 @@ impl ActionCosts {
             GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
             _ => return None,
         };
-        self.interpolated_prefill_duration_impl(kind, sibling, packed, start_position, true)
+        self.interpolated_prefill_peer_duration(kind, sibling, packed, start_position, true)
+    }
+
+    fn interpolated_prefill_peer_duration(
+        &self,
+        kind: GraphKind,
+        sibling: Option<GraphKind>,
+        capacity: usize,
+        start_position: u64,
+        target_packed: bool,
+    ) -> Option<u64> {
+        let (peer_ns, upper_ns) = self.interpolated_prefill_duration_impl(
+            kind,
+            sibling,
+            capacity,
+            start_position,
+            target_packed,
+            true,
+        );
+        peer_ns.or_else(|| {
+            self.interpolated_prefill_duration_impl(
+                kind,
+                sibling,
+                capacity,
+                start_position,
+                target_packed,
+                false,
+            )
+            .0
+            .map(|ns| upper_ns.map_or(ns, |hi| ns.min(hi)))
+        })
     }
 
     fn interpolated_prefill_duration_impl(
@@ -1826,7 +1889,8 @@ impl ActionCosts {
         capacity: usize,
         start_position: u64,
         target_packed: bool,
-    ) -> Option<u64> {
+        anchored_only: bool,
+    ) -> (Option<u64>, Option<u64>) {
         // Tie-break at equal token capacity prefers matching batch class (solo vs packed),
         // then matching GraphKind, then smaller full-capacity duration so results stay
         // independent of graph registration order.
@@ -1897,10 +1961,16 @@ impl ActionCosts {
                     .as_ref()
                     .and_then(|model| model.predictor)
                     .unwrap_or_else(|| PrefillPredictor::constant(key.tokens, estimate.nanos));
+                if anchored_only && !pred.has_near_full_observation() && pred.full_cap_nanos == 0 {
+                    continue;
+                }
                 if !pred.has_deep_context()
                     && let Some(theta2) = self.borrowed_prefill_context_slope(key.kind, key.tokens)
                 {
                     pred = pred.with_borrowed_context_slope(theta2);
+                }
+                if anchored_only && !pred.has_full_anchor() {
+                    continue;
                 }
                 pred.predict(key.tokens, start_position)
             };
@@ -1941,37 +2011,41 @@ impl ActionCosts {
                 }
             }
         }
-        if let Some((_, t_exact)) = exact {
-            return Some(t_exact.max(1));
-        }
-        if let Some((c_hi, _, t_hi)) = hi {
-            let (c_lo, t_lo) = match lo {
-                Some((c, _, t)) => (c, t),
-                None => (0, decode_floor?.min(t_hi)),
-            };
-            if t_hi <= t_lo {
-                return Some(t_hi.max(1));
+        let upper_peer = hi.map(|(_, _, t_hi)| t_hi.max(1));
+        let peer_ns = (|| {
+            if let Some((_, t_exact)) = exact {
+                return Some(t_exact.max(1));
             }
-            let span = (c_hi - c_lo) as u128;
-            let offset = (capacity - c_lo) as u128;
-            let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
-            return Some((interp.min(u128::from(u64::MAX)) as u64).max(1));
-        }
-        let (c_lo, _, t_lo) = lo?;
-        let (c_0, t_0) = match lo_prev {
-            Some((c_prev, _, t_prev)) if t_lo > t_prev => (c_prev, t_prev),
-            _ => {
-                let floor = decode_floor?;
-                if t_lo <= floor {
-                    return None;
+            if let Some((c_hi, _, t_hi)) = hi {
+                let (c_lo, t_lo) = match lo {
+                    Some((c, _, t)) => (c, t),
+                    None => (0, decode_floor?.min(t_hi)),
+                };
+                if t_hi <= t_lo {
+                    return Some(t_hi.max(1));
                 }
-                (0, floor)
+                let span = (c_hi - c_lo) as u128;
+                let offset = (capacity - c_lo) as u128;
+                let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
+                return Some((interp.min(u128::from(u64::MAX)) as u64).max(1));
             }
-        };
-        let span = (c_lo - c_0) as u128;
-        let offset = (capacity - c_lo) as u128;
-        let extrap = u128::from(t_lo) + (u128::from(t_lo - t_0) * offset) / span;
-        Some((extrap.min(u128::from(u64::MAX)) as u64).max(1))
+            let (c_lo, _, t_lo) = lo?;
+            let (c_0, t_0) = match lo_prev {
+                Some((c_prev, _, t_prev)) if t_lo > t_prev => (c_prev, t_prev),
+                _ => {
+                    let floor = decode_floor?;
+                    if t_lo <= floor {
+                        return None;
+                    }
+                    (0, floor)
+                }
+            };
+            let span = (c_lo - c_0) as u128;
+            let offset = (capacity - c_lo) as u128;
+            let extrap = u128::from(t_lo) + (u128::from(t_lo - t_0) * offset) / span;
+            Some((extrap.min(u128::from(u64::MAX)) as u64).max(1))
+        })();
+        (peer_ns, upper_peer)
     }
 
     fn borrowed_prefill_context_slope(&self, kind: GraphKind, capacity: usize) -> Option<f64> {
@@ -5356,6 +5430,266 @@ mod tests {
         assert!(
             at_8k_32k.abs_diff(60 * MS) < 2 * MS && at_8k_128k.abs_diff(200 * MS) < 5 * MS,
             "deep-context predictions must match observations: at_8k_32k={at_8k_32k}, at_8k_128k={at_8k_128k}"
+        );
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_clamps_unanchored_partial_sibling_extrapolation() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let mut packed_4k = make_test_graph("p-b2-w2048-p4096", GraphKind::Prefill, 2, 2048);
+        packed_4k.packed_token_capacity = 4096;
+        let graphs = vec![
+            make_test_graph("d1", GraphKind::Decode, 1, 1),
+            make_test_graph("p256", GraphKind::Prefill, 1, 256),
+            make_test_graph("p2048", GraphKind::Prefill, 1, 2048),
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("t4096", GraphKind::TerminalPrefill, 1, 4096),
+            make_test_graph("p6144", GraphKind::Prefill, 1, 6144),
+            make_test_graph("t8192", GraphKind::TerminalPrefill, 1, 8192),
+            packed_4k,
+        ];
+        let observe_at = |costs: &mut ActionCosts,
+                          kind: GraphKind,
+                          cap: usize,
+                          work: usize,
+                          pos: u64,
+                          ns: u64| {
+            let mut step = make_test_step(kind, 1, cap, work);
+            step.lanes[0].start_position = pos;
+            costs.observe(&step, make_test_timing(ns));
+        };
+        let seeded = |samples: &[(GraphKind, usize, usize, u64)]| {
+            let mut c = ActionCosts::prepared(&graphs, 1).unwrap();
+            c.advance_to(1_000_000_000, TTL);
+            for &(kind, cap, work, ns) in samples {
+                observe_at(&mut c, kind, cap, work, 0, ns);
+            }
+            c
+        };
+
+        // Case 1: Partial-only sibling (2176/4096 = 406.2 ms -> 764.6 ms uncapped) is clamped by
+        // the 2048..8192 bracket across all work (avoiding a 2176 -> 2177 non-monotonic cliff)
+        // and excluded as a peer for packed and neighboring queries.
+        let mut costs = seeded(&[
+            (GraphKind::Decode, 1, 1, 20 * MS),
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 2176, 406_200_000),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        let expected_4k = 195 * MS + (720_400_000 - 195 * MS) * 2048 / 6144;
+        let expected_6k = 195 * MS + (720_400_000 - 195 * MS) * 4096 / 6144;
+        let c1_1500 = costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 1500, 0).unwrap();
+        let c1_2176 = costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2176, 0).unwrap();
+        let c1_2177 = costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2177, 0).unwrap();
+        let c1_4096 = costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        assert_eq!((c1_1500, c1_2176, c1_2177, c1_4096), (expected_4k, expected_4k, expected_4k, expected_4k));
+        assert!(c1_1500 <= c1_2176 && c1_2176 <= c1_2177 && c1_2177 <= c1_4096);
+        assert_eq!(costs.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(expected_4k));
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 6144, 6144, 0), Some(expected_6k));
+
+        // Slow cold-spike partial sibling (800 ms > 8K 720.4 ms) is also capped across all work.
+        let slow_spike = seeded(&[
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 2176, 800 * MS),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        for work in [1500, 2176, 2177, 4096] {
+            assert_eq!(
+                slow_spike.interpolated_prefill_duration(GraphKind::Prefill, 4096, work, 0),
+                Some(expected_4k)
+            );
+        }
+
+        // Case 2: Near-full sibling (410 ms) and post-TTL retained prior baseline (full_cap_nanos)
+        // anchor both direct sibling borrow and peer/packed lookup while zero-context full-chunk
+        // base cost stays within full_cap_nanos; post-TTL partial observations that exceed
+        // full_cap_nanos (cold spikes or un-de-biased deep-context chunks) lose anchor status and
+        // are clamped across all work and excluded from anchored peer interpolation.
+        observe_at(&mut costs, GraphKind::TerminalPrefill, 4096, 4096, 0, 410 * MS);
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(410 * MS));
+        costs.advance_to(1_000_000_000 + TTL + 1, TTL);
+        observe_at(&mut costs, GraphKind::TerminalPrefill, 4096, 2176, 0, 406_200_000);
+        let expected_6k_post_ttl = 410 * MS + (720_400_000 - 410 * MS) * 2048 / 4096;
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(410 * MS));
+        assert_eq!(costs.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(410 * MS));
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 6144, 6144, 0),
+            Some(expected_6k_post_ttl)
+        );
+        // Post-TTL partial spike (2176/4096 @ 800 ms > full_cap_nanos 410 ms): clamped across
+        // all work and excluded from anchored_only packed/neighboring peer interpolation.
+        costs.advance_to(1_000_000_000 + 2 * TTL + 2, TTL);
+        observe_at(&mut costs, GraphKind::TerminalPrefill, 4096, 2176, 0, 800 * MS);
+        let spike_pred = costs.prefill_predictor(GraphKind::TerminalPrefill, 4096).unwrap();
+        assert_eq!(spike_pred.full_cap_nanos, 410 * MS);
+        assert!(!spike_pred.has_full_anchor());
+        for work in [1500, 2176, 2177, 4096] {
+            assert_eq!(
+                costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, work, 0),
+                Some(expected_4k)
+            );
+        }
+        assert_eq!(costs.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(expected_4k));
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 6144, 6144, 0), Some(expected_6k));
+        // Post-TTL un-de-biased deep-context partial chunk (1024/4096 @ 500 ms at pos=131_072 >
+        // full_cap_nanos 410 ms): loses anchor status and clamps across all work and peer lookup.
+        costs.advance_to(1_000_000_000 + 3 * TTL + 3, TTL);
+        observe_at(&mut costs, GraphKind::TerminalPrefill, 4096, 1024, 131_072, 500 * MS);
+        let deep_partial_pred = costs.prefill_predictor(GraphKind::TerminalPrefill, 4096).unwrap();
+        assert_eq!(deep_partial_pred.full_cap_nanos, 410 * MS);
+        assert!(!deep_partial_pred.has_full_anchor());
+        for work in [512, 1024, 1025, 4096] {
+            assert_eq!(
+                costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, work, 0),
+                Some(expected_4k)
+            );
+        }
+        assert_eq!(costs.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(expected_4k));
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 6144, 6144, 0), Some(expected_6k));
+        // Once a deep-context slope peer de-biases a post-TTL deep-context partial chunk back
+        // within full_cap_nanos (450 ms - 64 ms borrowed shift = 386 ms <= 410 ms), both sibling
+        // and peer lookups evaluate has_full_anchor() after borrowing and stay consistent.
+        let mut debiased = seeded(&[
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 4096, 410 * MS),
+        ]);
+        debiased.advance_to(1_000_000_000 + TTL + 1, TTL);
+        observe_at(&mut debiased, GraphKind::TerminalPrefill, 8192, 8192, 0, 720 * MS);
+        observe_at(&mut debiased, GraphKind::TerminalPrefill, 8192, 8192, 32_768, 848 * MS);
+        observe_at(&mut debiased, GraphKind::TerminalPrefill, 4096, 1024, 131_072, 450 * MS);
+        assert!(debiased.prefill_predictor(GraphKind::TerminalPrefill, 4096).unwrap().has_full_anchor());
+        assert_eq!(debiased.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(410 * MS));
+        assert_eq!(debiased.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(410 * MS));
+        assert_eq!(
+            debiased.interpolated_prefill_duration(GraphKind::Prefill, 6144, 6144, 0),
+            Some(410 * MS + (720 * MS - 410 * MS) * 2048 / 4096)
+        );
+
+        // Case 3: Tighter unanchored sibling scaling preserves in-range partial timing below the
+        // peer chord, stays monotone across 2176 -> 2177 -> 4096, and caps at the peer chord.
+        let tighter = seeded(&[
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 2176, 300 * MS),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        let expected_2177 = ((300.0 * MS as f64) * (2177.0 / 2176.0)).round() as u64;
+        let expected_2500 = ((300.0 * MS as f64) * (2500.0 / 2176.0)).round() as u64;
+        assert!(expected_2500 < expected_4k);
+        let c3_2176 = tighter.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2176, 0).unwrap();
+        let c3_2177 = tighter.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2177, 0).unwrap();
+        let c3_2500 = tighter.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2500, 0).unwrap();
+        let c3_4096 = tighter.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        assert_eq!((c3_2176, c3_2177, c3_2500, c3_4096), (300 * MS, expected_2177, expected_2500, expected_4k));
+        assert!(c3_2176 <= c3_2177 && c3_2177 <= c3_2500 && c3_2500 <= c3_4096);
+
+        // Case 4: Nearest strictly larger full-anchored peer alone upper-bounds unanchored solo
+        // sibling (including slow cold spikes at work <= observed fill), packed exact-capacity
+        // fallback, and non-sibling partial-bracket fallback.
+        let upper_only = seeded(&[
+            (GraphKind::TerminalPrefill, 4096, 2176, 406_200_000),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        assert_eq!(upper_only.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2176, 0), Some(406_200_000));
+        assert_eq!(upper_only.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(720_400_000));
+        assert_eq!(upper_only.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(720_400_000));
+        let upper_only_spike = seeded(&[
+            (GraphKind::TerminalPrefill, 4096, 2176, 800 * MS),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        for work in [1500, 2176, 2177, 4096] {
+            assert_eq!(
+                upper_only_spike.interpolated_prefill_duration(GraphKind::Prefill, 4096, work, 0),
+                Some(720_400_000)
+            );
+        }
+        let partial_bracket = seeded(&[
+            (GraphKind::Prefill, 2048, 512, 150 * MS),
+            (GraphKind::Prefill, 6144, 1536, 400 * MS),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        assert_eq!(
+            partial_bracket.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(720_400_000)
+        );
+
+        // Case 5: Without full-anchored peers, unanchored sibling and solo/packed peer fallbacks
+        // still return positive estimates rather than None.
+        let sib_only = seeded(&[(GraphKind::TerminalPrefill, 4096, 2176, 406_200_000)]);
+        let expected_uncapped = (406_200_000.0f64 * (4096.0 / 2176.0)).round() as u64;
+        assert_eq!(sib_only.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(expected_uncapped));
+        let partial_seed = seeded(&[
+            (GraphKind::Decode, 1, 1, 20 * MS),
+            (GraphKind::Prefill, 256, 128, 80 * MS),
+        ]);
+        assert_eq!(partial_seed.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(2_260 * MS));
+        assert_eq!(partial_seed.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(2_260 * MS));
+
+        // Case 6: Observed packed peer qualifies as a full anchor, clamping an unanchored partial
+        // solo sibling across all work and taking precedence over it for packed/neighboring queries.
+        let mut with_packed = seeded(&[
+            (GraphKind::TerminalPrefill, 4096, 2176, 406_200_000),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        let mut packed_step = make_test_step(GraphKind::Prefill, 2, 2048, 4096);
+        packed_step.packed_token_capacity = 4096;
+        with_packed.observe(&packed_step, make_test_timing(390 * MS));
+        let expected_6k_from_packed = 390 * MS + (720_400_000 - 390 * MS) * 2048 / 4096;
+        let c6_2176 = with_packed.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2176, 0).unwrap();
+        let c6_2177 = with_packed.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2177, 0).unwrap();
+        let c6_4096 = with_packed.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        assert_eq!((c6_2176, c6_2177, c6_4096), (390 * MS, 390 * MS, 390 * MS));
+        assert!(c6_2176 <= c6_2177 && c6_2177 <= c6_4096);
+        assert_eq!(with_packed.interpolated_packed_prefill_duration(GraphKind::Prefill, 4096, 0), Some(390 * MS));
+        assert_eq!(
+            with_packed.interpolated_prefill_duration(GraphKind::Prefill, 6144, 6144, 0),
+            Some(expected_6k_from_packed)
+        );
+
+        // Case 7: Deep-context clamping (`start_position > 0`) scales peers with context slope
+        // and stays monotone across 2176 -> 2177 -> 4096.
+        let mut deep = seeded(&[
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 2176, 406_200_000),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720 * MS),
+        ]);
+        observe_at(&mut deep, GraphKind::TerminalPrefill, 8192, 8192, 32_768, 848 * MS);
+        // TerminalPrefill(8192) grows from 720 ms (pos=0) to 848 ms (pos=32K), and TerminalPrefill(4096)
+        // borrows its slope while Prefill(2048) remains unscaled (Prefill does not borrow from
+        // TerminalPrefill). Bracket at 32K: 195 ms + (848 - 195) * 2048 / 6144 = 412_666_666 ns.
+        let expected_4k_deep = 195 * MS + (848 * MS - 195 * MS) * 2048 / 6144;
+        assert_eq!(deep.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(370 * MS));
+        let c7_2176 = deep.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2176, 32_768).unwrap();
+        let c7_2177 = deep.interpolated_prefill_duration(GraphKind::Prefill, 4096, 2177, 32_768).unwrap();
+        let c7_4096 = deep.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 32_768).unwrap();
+        assert_eq!((c7_2176, c7_2177, c7_4096), (expected_4k_deep, expected_4k_deep, expected_4k_deep));
+        assert!(c7_2176 <= c7_2177 && c7_2177 <= c7_4096);
+
+        // Case 8: Upward-secant clamping (hi == None), symmetric TerminalPrefill-from-Prefill
+        // sibling clamping, and zero-fill-only sibling fallthrough to peer interpolation.
+        let secant_only = seeded(&[
+            (GraphKind::Decode, 1, 1, 20 * MS),
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 2176, 406_200_000),
+        ]);
+        assert_eq!(secant_only.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(370 * MS));
+        let reverse = seeded(&[
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::Prefill, 4096, 2176, 406_200_000),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        assert_eq!(
+            reverse.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+            Some(expected_4k)
+        );
+        let zero_fill_sib = seeded(&[
+            (GraphKind::Prefill, 2048, 2048, 195 * MS),
+            (GraphKind::TerminalPrefill, 4096, 0, 20 * MS),
+            (GraphKind::TerminalPrefill, 8192, 8192, 720_400_000),
+        ]);
+        assert_eq!(
+            zero_fill_sib.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(expected_4k)
         );
     }
 }
