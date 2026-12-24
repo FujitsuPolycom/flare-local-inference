@@ -2118,6 +2118,11 @@ fn invalid_utility_configuration_is_rejected_before_admission() {
     ] {
         assert!(engine(1, false).configure_policy(policy).is_err());
     }
+    for gap in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(engine(1, false).configure_policy(PolicyConfig {
+            ttft_stream_gap_ms: gap, ..Default::default()
+        }).is_err());
+    }
 }
 
 fn mixed_engine(
@@ -14204,7 +14209,7 @@ fn bulk_slot_cover_reuses_shared_tail_dp_across_candidate_capacities() {
         let mut cache = super::policy::PrefillCoverCache::default();
         for work in [64, 128, 256, 512] {
             let (best_ns, rest_ns, has_terminal) = cache
-                .cover_pair(&s, 0, false, 0, segment, false, work, false, 0.0)
+                .cover_pair(&s, 0, false, 0, segment, false, work, false, false)
                 .expect("bulk cover should resolve");
             assert!(!has_terminal);
             assert_eq!(best_ns, exact_dp[0][0], "best_ns mismatch for segment={segment}");
@@ -14253,7 +14258,7 @@ fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
     let segment = 64 * 2500 + 32;
     let mut cache = super::policy::PrefillCoverCache::default();
     let (best_ns, rest_ns, has_terminal) = cache
-        .cover_pair(&s, 0, false, 0, segment, false, 64, false, 0.0)
+        .cover_pair(&s, 0, false, 0, segment, false, 64, false, false)
         .expect("affine bulk stride must resolve segments needing >2048 chunks");
     assert!(!has_terminal);
     assert!(rest_ns < best_ns && rest_ns > 0);
@@ -15955,4 +15960,1911 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
         "prefill_only Snapshot must never count as age-priced terminal cleanup"
     );
     s.cancel(po).unwrap();
+}
+
+const STREAM_GAP_PREFILL: &[(usize, u64)] = &[
+    (256, 60),
+    (512, 90),
+    (1024, 140),
+    (2048, 220),
+    (4096, 325),
+    (8192, 620),
+    (16384, 1200),
+];
+const STREAM_GAP_TERMINAL: &[(usize, u64)] = &[
+    (256, 70),
+    (512, 100),
+    (1024, 160),
+    (2048, 285),
+    (4096, 410),
+    (8192, 720),
+    (16384, 1350),
+];
+const STREAM_GAP_DECODES: &[(usize, u64)] = &[(1, 100), (2, 100), (4, 100)];
+
+fn build_stream_gap_engine(
+    decode_batches: &[(usize, u64)],
+    prefills: (&[(usize, u64)], &[(usize, u64)], &[(usize, u64)]),
+    mixed_ms: &[(usize, usize, usize, u64)],
+    spec_widths: &[(usize, u64)],
+    packed_ms: &[(GraphKind, usize, usize, usize, u64)],
+    policy: PolicyConfig,
+) -> RequestScheduler {
+    let (prefill_ms, terminal_ms, scored_ms) = prefills;
+    let prefill_caps: Vec<usize> = prefill_ms.iter().map(|&(c, _)| c).collect();
+    let terminal_caps: Vec<usize> = terminal_ms.iter().map(|&(c, _)| c).collect();
+    let max_spec = spec_widths.iter().map(|&(w, _)| w).max().unwrap_or(1);
+    let mut s = RequestScheduler::new(
+        [23; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 65_536,
+            prefill_chunk_size: *prefill_caps.last().unwrap(),
+            pages: 8_192,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: max_spec,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.configure_policy(policy).unwrap();
+    s.prefill_graphs(&prefill_caps).unwrap();
+    s.terminal_prefill_graphs(&terminal_caps).unwrap();
+    if !scored_ms.is_empty() {
+        let scored_caps: Vec<usize> = scored_ms.iter().map(|&(c, _)| c).collect();
+        s.scored_prefill_graphs(&scored_caps).unwrap();
+    }
+    if !spec_widths.is_empty() {
+        let widths: Vec<usize> = spec_widths.iter().map(|&(w, _)| w).collect();
+        s.enable_speculation(&widths).unwrap();
+    }
+    if !packed_ms.is_empty() {
+        let shapes: Vec<_> = packed_ms.iter().map(|&(k, b, w, p, _)| (k, b, w, p)).collect();
+        s.packed_prefill_graphs(&shapes).unwrap();
+    }
+    let base = super::tests::duration_graphs(4)
+        .into_iter()
+        .find(|g| g.kind == GraphKind::Init && g.batch_capacity == 1)
+        .unwrap();
+    let mk = |name: String, kind: GraphKind, batch: usize, cap: usize, packed: usize, prefill: usize, handle: usize, ns: u64| {
+        crate::execution::GraphDescriptor {
+            name,
+            kind,
+            draft_tokens: if kind == GraphKind::Speculative { cap - 1 } else { 0 },
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: if kind == GraphKind::Speculative { batch * cap } else { packed },
+            prefill_capacity: prefill,
+            estimated_duration_ns: ns,
+            ..base.clone()
+        }
+    };
+    let mut graphs = vec![
+        mk("init-1".into(), GraphKind::Init, 1, 1, 0, 0, 1, MS),
+        mk("snap-1".into(), GraphKind::Snapshot, 1, 1, 0, 0, 2, MS),
+    ];
+    for (i, &(b, ms)) in decode_batches.iter().enumerate() {
+        graphs.push(mk(format!("decode-{b}"), GraphKind::Decode, b, 1, 0, 0, 10 + i, ms * MS));
+        for (j, &(w, sms)) in spec_widths.iter().enumerate() {
+            graphs.push(mk(
+                format!("spec-{b}-{w}"),
+                GraphKind::Speculative,
+                b,
+                w,
+                0,
+                0,
+                50 + i * 8 + j,
+                sms * MS,
+            ));
+        }
+    }
+    for (i, &(c, ms)) in prefill_ms.iter().enumerate() {
+        graphs.push(mk(format!("p-{c}"), GraphKind::Prefill, 1, c, 0, 0, 100 + i, ms * MS));
+    }
+    for (i, &(c, ms)) in terminal_ms.iter().enumerate() {
+        graphs.push(mk(format!("t-{c}"), GraphKind::TerminalPrefill, 1, c, 0, 0, 200 + i, ms * MS));
+    }
+    if !mixed_ms.is_empty() {
+        let shapes: Vec<(usize, usize, usize)> = mixed_ms.iter().map(|&(b, w, p, _)| (b, w, p)).collect();
+        s.mixed_graphs(&shapes).unwrap();
+        for (i, &(b, w, p, ms)) in mixed_ms.iter().enumerate() {
+            graphs.push(mk(format!("m-{b}-{w}-{p}"), GraphKind::Mixed, b, w, 0, p, 300 + i, ms * MS));
+        }
+    }
+    for (i, &(k, b, w, p, ms)) in packed_ms.iter().enumerate() {
+        graphs.push(mk(format!("pk-{b}-{w}-{p}"), k, b, w, p, 0, 400 + i, ms * MS));
+    }
+    for (i, &(c, ms)) in scored_ms.iter().enumerate() {
+        graphs.push(mk(format!("sc-{c}"), GraphKind::ScoredPrefill, 1, c, 0, 0, 500 + i, ms * MS));
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s
+}
+
+fn stream_gap_engine(
+    decode_batches: &[(usize, u64)],
+    prefill_ms: &[(usize, u64)],
+    terminal_ms: &[(usize, u64)],
+    mixed_ms: &[(usize, usize, usize, u64)],
+    spec_widths: &[(usize, u64)],
+    packed_ms: &[(GraphKind, usize, usize, usize, u64)],
+    policy: PolicyConfig,
+) -> RequestScheduler {
+    build_stream_gap_engine(
+        decode_batches,
+        (prefill_ms, terminal_ms, &[]),
+        mixed_ms,
+        spec_widths,
+        packed_ms,
+        policy,
+    )
+}
+
+fn stream_gap_engine_with_scored(
+    decode_batches: &[(usize, u64)],
+    prefill_ms: &[(usize, u64)],
+    terminal_ms: &[(usize, u64)],
+    scored_ms: &[(usize, u64)],
+    policy: PolicyConfig,
+) -> RequestScheduler {
+    build_stream_gap_engine(
+        decode_batches,
+        (prefill_ms, terminal_ms, scored_ms),
+        &[],
+        &[],
+        &[],
+        policy,
+    )
+}
+
+fn standard_stream_gap_engine(policy: PolicyConfig) -> RequestScheduler {
+    stream_gap_engine(
+        STREAM_GAP_DECODES,
+        STREAM_GAP_PREFILL,
+        STREAM_GAP_TERMINAL,
+        &[],
+        &[],
+        &[],
+        policy,
+    )
+}
+
+fn ready_decoders(s: &mut RequestScheduler, count: u32) -> Vec<RequestHandle> {
+    let handles: Vec<_> = (1..=count).map(|id| add(s, id, 256, 256)).collect();
+    ready(s, &handles);
+    handles
+}
+
+fn add_stream_gap_prompt_with_cut(
+    s: &mut RequestScheduler,
+    decoders: &[RequestHandle],
+    id: u32,
+    len: usize,
+    cut: Option<usize>,
+    prompt_logprobs: bool,
+    overdue_ms: Option<u64>,
+) -> RequestHandle {
+    if let Some(ms) = overdue_ms {
+        s.advance_to(s.now_ns.max((ms + 40) * MS)).unwrap();
+    }
+    let h = if cut.is_some() || prompt_logprobs {
+        s.admit(RequestSpec {
+            prompt: vec![id; len],
+            message_boundaries: cut.map_or_else(|| vec![len], |c| vec![c, len]),
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap()
+    } else {
+        add(s, id, len, 64)
+    };
+    if let Some(ms) = overdue_ms {
+        s.set_arrival(h, s.now_ns - ms * MS, None).unwrap();
+    }
+    initialize(s, h);
+    let now = s.now_ns;
+    for &dec in decoders {
+        let r = s.request_mut(dec).unwrap();
+        r.accounting.last_output_ns = Some(now);
+        r.accounting.last_progress_ns = now;
+    }
+    h
+}
+
+fn add_stream_gap_prompt(
+    s: &mut RequestScheduler,
+    decoders: &[RequestHandle],
+    id: u32,
+    len: usize,
+    overdue_ms: Option<u64>,
+) -> RequestHandle {
+    add_stream_gap_prompt_with_cut(s, decoders, id, len, None, false, overdue_ms)
+}
+
+#[test]
+fn stream_gap_sizes_body_terminal_small_tails_solo_and_max_chunk() {
+    // Solo prompt (no active decoders) retains full 16K capacity.
+    let mut solo = standard_stream_gap_engine(PolicyConfig::interactive());
+    let p_solo = add(&mut solo, 1, 16_384, 64);
+    initialize(&mut solo, p_solo);
+    solo.advance_to(solo.now_ns + 100 * MS).unwrap();
+    let plan = solo.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::TerminalPrefill, 16_384));
+
+    // Active decoder whose output has not yet been published (publish = false) keeps full 16K.
+    let mut unpub = standard_stream_gap_engine(PolicyConfig::interactive());
+    let h_dec = add(&mut unpub, 1, 256, 256);
+    initialize(&mut unpub, h_dec);
+    let pref = unpub.plan().unwrap();
+    let f = Fence(unpub.submitted.0 + 1);
+    unpub.commit(&pref, f).unwrap();
+    unpub.advance_to(unpub.now_ns + 70 * MS).unwrap();
+    complete_timed(&mut unpub, &pref, f, 0, false, gpu_time(70 * MS));
+    if unpub.request(h_dec).unwrap().phase == RequestPhase::Snapshot {
+        let snap = unpub.plan().unwrap();
+        let sf = Fence(unpub.submitted.0 + 1);
+        unpub.commit(&snap, sf).unwrap();
+        complete_timed(&mut unpub, &snap, sf, 0, false, gpu_time(MS));
+    }
+    assert_eq!(unpub.request(h_dec).unwrap().phase, RequestPhase::Decode);
+    assert!(unpub.request(h_dec).unwrap().accounting.last_output_ns.is_none());
+    let _hidden = add_stream_gap_prompt(&mut unpub, &[], 2, 16_384, Some(60));
+    let plan = unpub.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::TerminalPrefill, 16_384));
+
+    // Active published decoder (100 ms -> 120 ms reserve, 380 ms room at age = 0): body 4K fits.
+    let mut s = standard_stream_gap_engine(PolicyConfig::interactive());
+    let dec = ready_decoders(&mut s, 1)[0];
+    let body = add_stream_gap_prompt(&mut s, &[dec], 2, 16_384, Some(60));
+    let plan = s.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 4096));
+
+    // A non-publishing decode step (held-back UTF-8 or stop-sequence prefix) advances
+    // last_progress_ns without updating last_output_ns; stream-gap age must remain anchored
+    // on last_output_ns so an aged decoder shrinks the follow-up prefill rather than resetting.
+    let published_at = s.now_ns;
+    s.advance_to(published_at + 200 * MS).unwrap();
+    let d_plan = s.phase_plan(GraphKind::Decode, Some(dec));
+    let df = Fence(s.submitted.0 + 1);
+    s.commit(&d_plan, df).unwrap();
+    s.advance_to(published_at + 300 * MS).unwrap();
+    complete_timed(&mut s, &d_plan, df, 0, false, gpu_time(100 * MS));
+    let dec_acct = &s.request(dec).unwrap().accounting;
+    assert_eq!(dec_acct.last_output_ns, Some(published_at));
+    assert_eq!(dec_acct.last_progress_ns, published_at + 300 * MS);
+    let non_pub_plan = s.plan().unwrap();
+    assert_eq!(
+        (non_pub_plan.kind, non_pub_plan.token_capacity),
+        (GraphKind::Prefill, 256),
+        "age = 300 ms leaves 80 ms room after 120 ms reserve; non-publishing progress must not reset age"
+    );
+    s.cancel(body).unwrap();
+
+    // TerminalPrefill(4K) (410 ms > 380 ms room) drops to 2K (220 ms body, then 285 ms terminal).
+    let term_prompt = add_stream_gap_prompt(&mut s, &[dec], 3, 4_096, Some(60));
+    let first = measured_step(&mut s, 220 * MS, 0);
+    assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 2048));
+    let interleave = measured_step(&mut s, 100 * MS, 0);
+    assert_eq!(interleave.kind, GraphKind::Decode);
+    let second = s.plan().unwrap();
+    assert_eq!((second.kind, second.token_capacity), (GraphKind::TerminalPrefill, 2048));
+    s.cancel(term_prompt).unwrap();
+
+    // Cold 1-token BOS and 2-token tail select 256 over larger graphs without any floor constant.
+    for (id, len) in [(4u32, 1usize), (5u32, 2usize)] {
+        let tiny = add_stream_gap_prompt(&mut s, &[dec], id, len, Some(60));
+        let plan = s.plan().unwrap();
+        assert_eq!(
+            (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
+            (GraphKind::TerminalPrefill, 256, len),
+            "len={len} must choose 256 over larger graphs"
+        );
+        s.cancel(tiny).unwrap();
+    }
+
+    // ttft_max_chunk = 2048 caps both pure prefill and Mixed winners alongside ttft_stream_gap_ms = 500.
+    let capped_policy = PolicyConfig { ttft_max_chunk: 2048, ..PolicyConfig::interactive() };
+    let mut cap_pure = standard_stream_gap_engine(capped_policy.clone());
+    let d_pure = ready_decoders(&mut cap_pure, 1)[0];
+    let _p = add_stream_gap_prompt(&mut cap_pure, &[d_pure], 2, 16_384, Some(60));
+    let plan = cap_pure.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 2048));
+
+    let mut cap_mixed = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 350), (4096, 360)],
+        &[(256, 70), (2048, 360), (4096, 370)],
+        &[(2, 1, 2048, 300), (2, 1, 4096, 400)],
+        &[],
+        &[],
+        capped_policy,
+    );
+    let d_mix = ready_decoders(&mut cap_mixed, 1)[0];
+    let _pm = add_stream_gap_prompt(&mut cap_mixed, &[d_mix], 2, 16_384, Some(60));
+    let plan = cap_mixed.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Mixed);
+    assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
+}
+
+#[test]
+fn stream_gap_auto_scales_to_full_chunk_on_fast_gpu() {
+    let mut s = stream_gap_engine(
+        &[(1, 24), (2, 24), (4, 24)],
+        &[(256, 15), (1024, 40), (4096, 110), (16384, 350)],
+        &[(256, 18), (1024, 45), (4096, 120), (16384, 360)],
+        &[],
+        &[],
+        &[],
+        PolicyConfig::interactive(),
+    );
+    let dec = ready_decoders(&mut s, 1)[0];
+    let _p = add_stream_gap_prompt(&mut s, &[dec], 2, 16_384, Some(60));
+    let plan = s.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::TerminalPrefill, 16_384));
+}
+
+#[test]
+fn stream_gap_flushes_once_resets_after_prefill_and_never_starves() {
+    let setup = |decs: &[(usize, u64)], pre: &[(usize, u64)], term: &[(usize, u64)],
+                 n_dec: u32, policy: PolicyConfig, advance_ms: u64| {
+        let mut s = stream_gap_engine(decs, pre, term, &[], &[], &[], policy);
+        let _ds = ready_decoders(&mut s, n_dec);
+        let prompt = add(&mut s, n_dec + 1, 16_384, 64);
+        initialize(&mut s, prompt);
+        s.advance_to(s.now_ns + advance_ms * MS).unwrap();
+        s
+    };
+
+    // 1. Infeasible budget (target = 100 ms, decode = 100 ms -> reserve = 120 ms) advances cheapest chunk.
+    let inf = setup(
+        STREAM_GAP_DECODES, STREAM_GAP_PREFILL, STREAM_GAP_TERMINAL, 1,
+        PolicyConfig { ttft_target_ms: 50.0, ttft_stream_gap_ms: 100.0, ..PolicyConfig::default() },
+        60,
+    );
+    let plan = inf.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 256));
+
+    // 2. Feasible full-cohort flush when age > 0 resets age to 0 and advances 4K on the next step.
+    let mut flush_s = setup(
+        STREAM_GAP_DECODES, STREAM_GAP_PREFILL, STREAM_GAP_TERMINAL, 1,
+        PolicyConfig::interactive(), 350,
+    );
+    assert_eq!(measured_step(&mut flush_s, 100 * MS, 0).kind, GraphKind::Decode);
+    let step2 = flush_s.plan().unwrap();
+    assert_eq!((step2.kind, step2.token_capacity), (GraphKind::Prefill, 4096));
+
+    // 3. Monotonic-clock drift after publication (+1 ms) with min_ns == target_ns - reserve (380 ms)
+    //    must not loop on decode flushes; committing the post-flush Prefill clears the one-shot
+    //    guard so a subsequent aged round flushes decode again, while a decode-only Mixed commit
+    //    must not clear the one-shot guard.
+    let mut mono = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 380), (4096, 800)],
+        &[(256, 390), (4096, 820)],
+        &[(2, 1, 4096, 900)],
+        &[],
+        &[],
+        PolicyConfig { ttft_decode_interleave: 0, ..PolicyConfig::interactive() },
+    );
+    let d_mono = ready_decoders(&mut mono, 1)[0];
+    let p_mono = add(&mut mono, 2, 16_384, 64);
+    initialize(&mut mono, p_mono);
+    mono.advance_to(mono.now_ns + 60 * MS).unwrap();
+    assert_eq!(measured_step(&mut mono, 100 * MS, 0).kind, GraphKind::Decode);
+    assert!(mono.stream_gap_flushed);
+    // Committing a decode-only Mixed step (prefill_row: None) must preserve stream_gap_flushed.
+    let mut dec_only_mixed = mono.phase_plan(GraphKind::Decode, Some(d_mono));
+    dec_only_mixed.step.kind = GraphKind::Mixed;
+    dec_only_mixed.step.batch_capacity = 2;
+    dec_only_mixed.step.mixed =
+        Some(MixedStep { prefill_capacity: 4096, prefill_row: None, speculative: false });
+    dec_only_mixed.step.requires_feedback = true;
+    let mf = Fence(mono.submitted.0 + 1);
+    mono.commit(&dec_only_mixed, mf).unwrap();
+    mono.advance_to(mono.now_ns + 100 * MS).unwrap();
+    complete_timed(&mut mono, &dec_only_mixed, mf, 0, true, gpu_time(100 * MS));
+    assert!(
+        mono.stream_gap_flushed,
+        "decode-only Mixed commit must not clear stream_gap_flushed"
+    );
+    mono.advance_to(mono.now_ns + MS).unwrap(); // +1 ms monotonic wall-clock drift after publication
+    let next = measured_step(&mut mono, 380 * MS, 0);
+    assert_eq!((next.kind, next.token_capacity), (GraphKind::Prefill, 256));
+    assert!(!mono.stream_gap_flushed, "Prefill commit must clear stream_gap_flushed");
+    // Now age > 0 again after Prefill(256) (380 ms); next step must flush Decode a second time.
+    let second_flush = mono.plan().unwrap();
+    assert_eq!(second_flush.kind, GraphKind::Decode);
+
+    // 3b. Scheduler-wide flush guard: switching to a different prompt p2 under TtftOrder::Shortest
+    //     cannot emit a second consecutive full-cohort decode flush, and cancelling all remaining
+    //     prefill-phase prompts clears stream_gap_flushed.
+    let mut sw = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 380), (4096, 800)],
+        &[(256, 390), (4096, 820)],
+        &[],
+        &[],
+        &[],
+        PolicyConfig {
+            ttft_decode_interleave: 0,
+            ttft_order: TtftOrder::Shortest,
+            ..PolicyConfig::interactive()
+        },
+    );
+    let _d_sw = ready_decoders(&mut sw, 1)[0];
+    let p1_sw = add(&mut sw, 2, 16_384, 64);
+    initialize(&mut sw, p1_sw);
+    sw.advance_to(sw.now_ns + 60 * MS).unwrap();
+    let fl1 = measured_step(&mut sw, 100 * MS, 0);
+    assert_eq!(fl1.kind, GraphKind::Decode);
+    assert!(sw.stream_gap_flushed);
+    let p2_sw = add(&mut sw, 3, 4_096, 64);
+    sw.set_arrival(p2_sw, sw.now_ns - 55 * MS, None).unwrap();
+    initialize(&mut sw, p2_sw);
+    sw.advance_to(sw.now_ns + MS).unwrap();
+    assert_eq!(sw.ttft_overdue().unwrap().handle, p2_sw);
+    let after_sw = sw.plan().unwrap();
+    assert_eq!(
+        (after_sw.kind, after_sw.token_capacity, after_sw.lanes[0].request),
+        (GraphKind::Prefill, 256, p2_sw),
+        "prompt switch after one-shot flush must advance p2 rather than emitting a second decode flush"
+    );
+    sw.cancel(p1_sw).unwrap();
+    assert!(sw.stream_gap_flushed, "guard stays latched while p2 remains in Prefill phase");
+    sw.cancel(p2_sw).unwrap();
+    assert!(!sw.stream_gap_flushed, "clearing the last Prefill-phase prompt must reset stream_gap_flushed");
+
+    // 4. Partial-batch non-starvation when active_decoders > max_decode_batch (!full_cohort),
+    //    even with decode_age_price == 0.0: advances cheapest chunk instead of looping on decode.
+    let partial = setup(
+        &[(1, 100), (2, 100)], STREAM_GAP_PREFILL, STREAM_GAP_TERMINAL, 3,
+        PolicyConfig { ttft_target_ms: 50.0, ttft_stream_gap_ms: 500.0, ..PolicyConfig::throughput() },
+        350,
+    );
+    let plan = partial.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 256));
+}
+
+#[test]
+fn stream_gap_bounds_ordinary_prefill_mixed_packed_and_mixed_flush() {
+    let ordinary_policy = PolicyConfig { ttft_target_ms: 0.0, ttft_stream_gap_ms: 500.0, ..PolicyConfig::throughput() };
+
+    // 1. Ordinary pure prefill caps 16K down to 4096 (325 ms <= 380 ms).
+    let mut s = standard_stream_gap_engine(ordinary_policy.clone());
+    let dec = ready_decoders(&mut s, 1)[0];
+    let _fresh = add_stream_gap_prompt(&mut s, &[dec], 2, 16_384, None);
+    let plan = s.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 4096));
+
+    // 2. Ordinary-path Mixed bounding: oversized Mixed(2, 1, 16384) (600 ms > 500 ms) is resized
+    //    down to fitting Mixed(2, 1, 4096) (430 ms <= 500 ms).
+    let mut ord_mix = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (4096, 450), (16384, 1200)],
+        &[(256, 70), (4096, 460), (16384, 1350)],
+        &[(2, 1, 4096, 430), (2, 1, 16384, 600)],
+        &[],
+        &[],
+        ordinary_policy.clone(),
+    );
+    let dec = ready_decoders(&mut ord_mix, 1)[0];
+    let _fresh = add_stream_gap_prompt(&mut ord_mix, &[dec], 2, 16_384, None);
+    let plan = ord_mix.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Mixed);
+    assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 4096);
+
+    // 3. Full-cohort Mixed flush feasibility and post-Mixed reset: at age = 200 ms, neither
+    //    Mixed(430 ms) nor Prefill(400 ms, gap = 520 ms) fits, yet Mixed post-reset gap 430 <= 500
+    //    triggers a one-shot Decode flush, after which Mixed(2, 1, 4096) wins and resets the guard.
+    let mut mix_flush = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 400), (4096, 450)],
+        &[(256, 410), (4096, 460)],
+        &[(2, 1, 4096, 430)],
+        &[],
+        &[],
+        PolicyConfig { ttft_decode_interleave: 0, ..PolicyConfig::interactive() },
+    );
+    let dec = ready_decoders(&mut mix_flush, 1)[0];
+    let _p = add_stream_gap_prompt(&mut mix_flush, &[dec], 2, 16_384, Some(60));
+    mix_flush.advance_to(mix_flush.now_ns + 200 * MS).unwrap();
+    assert_eq!(measured_step(&mut mix_flush, 100 * MS, 0).kind, GraphKind::Decode);
+    let after = measured_step(&mut mix_flush, 430 * MS, 0);
+    assert_eq!(after.kind, GraphKind::Mixed);
+    assert_eq!(after.step.mixed.as_ref().unwrap().prefill_capacity, 4096);
+    assert!(!mix_flush.stream_gap_flushed, "prefill-carrying Mixed commit must clear stream_gap_flushed");
+    mix_flush.advance_to(mix_flush.now_ns + 200 * MS).unwrap();
+    assert_eq!(mix_flush.plan().unwrap().kind, GraphKind::Decode);
+
+    // 4. Partial-cohort Mixed rejection: with 2 active decoders, Mixed(2, 1, 4096) only covers
+    //    1 decoder (batch 2 = 1 prompt + 1 decoder), so it is rejected in favor of Prefill(256).
+    let mut part_mix = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (4096, 450)],
+        &[(256, 70), (4096, 460)],
+        &[(2, 1, 4096, 430)],
+        &[],
+        &[],
+        PolicyConfig::interactive(),
+    );
+    let decs = ready_decoders(&mut part_mix, 2);
+    let _p = add_stream_gap_prompt(&mut part_mix, &decs, 3, 16_384, Some(60));
+    let plan = part_mix.plan().unwrap();
+    assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 256));
+
+    // 5. Ordinary packed-prefill narrowing: an oversized batch-2 packed prefill (900 ms > 380 ms)
+    //    narrowing to the earliest-arriving prompt lane and honoring ttft_max_chunk = 2048.
+    let mut pk = stream_gap_engine(
+        STREAM_GAP_DECODES,
+        STREAM_GAP_PREFILL,
+        STREAM_GAP_TERMINAL,
+        &[],
+        &[],
+        &[(GraphKind::Prefill, 2, 8192, 16_384, 900)],
+        PolicyConfig { ttft_max_chunk: 2048, ..ordinary_policy },
+    );
+    let dec = ready_decoders(&mut pk, 1)[0];
+    pk.advance_to(pk.now_ns.max(100 * MS)).unwrap();
+    let _late = add_stream_gap_prompt(&mut pk, &[], 2, 16_384, Some(10));
+    let early = add_stream_gap_prompt(&mut pk, &[dec], 3, 16_384, Some(40));
+    let plan = pk.plan().unwrap();
+    assert_eq!((plan.kind, plan.batch_capacity, plan.token_capacity), (GraphKind::Prefill, 1, 2048));
+    assert_eq!(plan.lanes[0].request, early);
+
+    // 6. TTFT-forced progress fallback rejects oversized partial-cohort Mixed (450 ms > 380 ms)
+    //    when stream_gap_choice returns None (backed-off cold-seed solo Prefill(256) is unmeasured
+    //    and Mixed(2, 1, 4096) only covers 1 of 2 active decoders), keeping unmeasured Prefill(256).
+    let mut ttft_fb = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 0), (4096, 0)],
+        &[(256, 0), (4096, 0)],
+        &[(2, 1, 4096, 450)],
+        &[],
+        &[],
+        PolicyConfig { ttft_decode_interleave: 0, ..PolicyConfig::interactive() },
+    );
+    let fb_decs: Vec<_> = (1..=2)
+        .map(|id| add_active_decoder(&mut ttft_fb, id, 256, 255))
+        .collect();
+    let _fb_p = add_stream_gap_prompt(&mut ttft_fb, &fb_decs, 3, 16_384, Some(60));
+    // Arm ordinary cold-seed backoff (1 miss, not yet exhausted) so `ordinary` is measured
+    // Decode(2) while `ttft_candidates` still emits unmeasured cold-seed Prefill(256) alongside
+    // oversized partial-cohort Mixed.
+    let cold_seed = ttft_fb.plan().unwrap();
+    assert_eq!(
+        (cold_seed.kind, cold_seed.token_capacity, cold_seed.origin, cold_seed.cold_seed_prefill),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery, true)
+    );
+    let cf = Fence(ttft_fb.submitted.0 + 1);
+    ttft_fb.commit(&cold_seed, cf).unwrap();
+    ttft_fb.advance_to(ttft_fb.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut ttft_fb, &cold_seed, cf, 0, true, ExecutionTiming::default());
+    let fb_avail = ttft_fb.costs.prefill_discovery_availability();
+    assert!(fb_avail.ordinary_cold_seed_backed_off && !fb_avail.ordinary_cold_seed_exhausted);
+    let now = ttft_fb.now_ns;
+    for &d in &fb_decs {
+        let r = ttft_fb.request_mut(d).unwrap();
+        r.accounting.last_output_ns = Some(now);
+        r.accounting.last_progress_ns = now;
+    }
+    let fb_plan = ttft_fb.plan().unwrap();
+    assert_eq!(
+        (fb_plan.kind, fb_plan.token_capacity, fb_plan.origin, fb_plan.cold_seed_prefill),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery, true),
+        "TTFT progress fallback must reject oversized partial-cohort Mixed(450 ms > 380 ms) and preserve Discovery origin on cold seed"
+    );
+    // Completing the TTFT-forced cold seed without GPU timing increments consecutive_misses.
+    let cf2 = Fence(ttft_fb.submitted.0 + 1);
+    ttft_fb.commit(&fb_plan, cf2).unwrap();
+    ttft_fb.advance_to(ttft_fb.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut ttft_fb, &fb_plan, cf2, 0, true, ExecutionTiming::default());
+    assert!(
+        ttft_fb.costs.prefill_discovery_availability().ordinary_cold_seed_exhausted,
+        "TTFT-forced cold seed must retain cold_seed_prefill so repeated missing timings exhaust cold seed"
+    );
+
+    // 6b. Ordinary-path fallback when stream_gap_choice returns None under armed cold-seed backoff:
+    //     with 2 active published decoders, unmeasured solo Prefill, and oversized partial-cohort
+    //     Mixed(2, 1, 4096) (450 ms > 380 ms room), the first ordinary step flushes full-cohort
+    //     Decode(2) with stream_gap_flush = true; while that decode is in-flight (so backoff is
+    //     still armed and stream_gap_flushed is set), the follow-up step advances unmeasured
+    //     Prefill(256) as Discovery instead of dispatching oversized partial-cohort Mixed.
+    let mut ord_fb = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 0), (4096, 0)],
+        &[(256, 0), (4096, 0)],
+        &[(2, 1, 4096, 450)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let ofb_decs = ready_decoders(&mut ord_fb, 2);
+    let ofb_seed_p = add_stream_gap_prompt(&mut ord_fb, &ofb_decs, 3, 16_384, None);
+    let cold_seed = ord_fb.plan().unwrap();
+    assert_eq!((cold_seed.kind, cold_seed.token_capacity), (GraphKind::Prefill, 256));
+    let cf = Fence(ord_fb.submitted.0 + 1);
+    ord_fb.commit(&cold_seed, cf).unwrap();
+    ord_fb.advance_to(ord_fb.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut ord_fb, &cold_seed, cf, 0, true, ExecutionTiming::default());
+    ord_fb.cancel(ofb_seed_p).unwrap();
+    let _ofb_p = add_stream_gap_prompt(&mut ord_fb, &ofb_decs, 4, 16_384, None);
+    assert!(ord_fb.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    let (ofb_vals, ofb_age, _) = ord_fb.lane_values(ord_fb.window_remaining().unwrap_or(0));
+    let mut ofb_cands = Vec::new();
+    ord_fb.candidates(&mut ofb_cands, &ofb_vals, ofb_age);
+    let ofb_kept = ord_fb.prune_padding(&mut ofb_cands);
+    let ofb_ord = *ofb_cands[..ofb_kept].iter().max_by(|a, b| a.rate.compare(b.rate)).unwrap();
+    assert_eq!(
+        ofb_ord.kind,
+        GraphKind::Mixed,
+        "precondition: oversized partial-cohort Mixed must beat Decode(2) as ordinary winner"
+    );
+    let ofb_flush = ord_fb.plan().unwrap();
+    assert_eq!(
+        (ofb_flush.kind, ofb_flush.batch_capacity, ofb_flush.stream_gap_flush),
+        (GraphKind::Decode, 2, true),
+        "ordinary path under armed cold-seed backoff must flush Decode(2) rather than oversized partial-cohort Mixed"
+    );
+    let df = Fence(ord_fb.submitted.0 + 1);
+    ord_fb.commit(&ofb_flush, df).unwrap();
+    assert!(ord_fb.stream_gap_flushed);
+    assert!(ord_fb.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    assert!(
+        ord_fb.plan().is_none(),
+        "while flush decode is in-flight, ordinary fallback must wait for Discovery rather than dispatching oversized Mixed"
+    );
+    ord_fb.advance_to(ord_fb.now_ns + 100 * MS).unwrap();
+    complete_timed(&mut ord_fb, &ofb_flush, df, 0, true, gpu_time(100 * MS));
+    assert!(!ord_fb.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    let ofb_after = ord_fb.plan().unwrap();
+    assert_eq!(
+        (ofb_after.kind, ofb_after.token_capacity, ofb_after.origin),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery),
+        "after flush decode completes and clears backoff, ordinary path discovers Prefill(256)"
+    );
+
+    // 6c. Partial-cohort ordinary fallback (!budget.full_cohort() with 3 active decoders and max
+    //     decode batch 2): under armed cold-seed backoff, cannot emit a full-cohort flush and
+    //     falls back to non-exceeding Prefill(256) Discovery rather than oversized Mixed.
+    let mut ord_fb_part = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 0), (4096, 0)],
+        &[(256, 0), (4096, 0)],
+        &[(2, 1, 4096, 450)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let part_decs: Vec<_> = (1..=3).map(|id| add_active_decoder(&mut ord_fb_part, id, 256, 255)).collect();
+    let part_seed_p = add_stream_gap_prompt(&mut ord_fb_part, &part_decs, 4, 16_384, None);
+    let part_seed = ord_fb_part.plan().unwrap();
+    assert_eq!((part_seed.kind, part_seed.token_capacity), (GraphKind::Prefill, 256));
+    let pcf = Fence(ord_fb_part.submitted.0 + 1);
+    ord_fb_part.commit(&part_seed, pcf).unwrap();
+    ord_fb_part.advance_to(ord_fb_part.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut ord_fb_part, &part_seed, pcf, 0, true, ExecutionTiming::default());
+    ord_fb_part.cancel(part_seed_p).unwrap();
+    let _part_p = add_stream_gap_prompt(&mut ord_fb_part, &part_decs, 5, 16_384, None);
+    assert!(ord_fb_part.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    let (p_vals, p_age, _) = ord_fb_part.lane_values(ord_fb_part.window_remaining().unwrap_or(0));
+    let mut p_cands = Vec::new();
+    ord_fb_part.candidates(&mut p_cands, &p_vals, p_age);
+    let p_kept = ord_fb_part.prune_padding(&mut p_cands);
+    let p_ord = *p_cands[..p_kept].iter().max_by(|a, b| a.rate.compare(b.rate)).unwrap();
+    assert_eq!(p_ord.kind, GraphKind::Mixed);
+    let part_plan = ord_fb_part.plan().unwrap();
+    assert_eq!(
+        (part_plan.kind, part_plan.token_capacity, part_plan.origin),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery),
+        "partial-cohort ordinary fallback under armed backoff must select Prefill(256) Discovery instead of oversized Mixed"
+    );
+
+    // 7. ScoredPrefill (prompt_logprobs = true) respects ttft_stream_gap_ms on both TTFT-forced
+    //    and ordinary paths (room = 380 ms -> ScoredPrefill(2048) at 240 ms, not 4096 at 420 ms).
+    for overdue in [Some(60), None] {
+        let mut sc = stream_gap_engine_with_scored(
+            &[(1, 100), (2, 100)],
+            &[(256, 60), (2048, 220), (4096, 325), (16384, 1200)],
+            &[(256, 70), (2048, 285), (4096, 410), (16384, 1350)],
+            &[(256, 60), (2048, 240), (4096, 420), (16384, 1300)],
+            PolicyConfig {
+                ttft_target_ms: if overdue.is_some() { 50.0 } else { 0.0 },
+                ttft_stream_gap_ms: 500.0,
+                ..PolicyConfig::throughput()
+            },
+        );
+        let d_sc = ready_decoders(&mut sc, 1)[0];
+        let _p_sc =
+            add_stream_gap_prompt_with_cut(&mut sc, &[d_sc], 9, 16_384, None, true, overdue);
+        let sc_plan = sc.plan().unwrap();
+        assert_eq!(
+            (sc_plan.kind, sc_plan.token_capacity),
+            (GraphKind::ScoredPrefill, 2048),
+            "ScoredPrefill must respect ttft_stream_gap_ms (overdue={overdue:?})"
+        );
+    }
+}
+
+#[test]
+fn stream_gap_guards_discovery_refresh_inflight_and_multi_decoder() {
+    // 1. Warm-up discovery guard: with only TerminalPrefill(16384) measured (1350 ms) and
+    //    Decode(1) (100 ms), unmeasured interpolated Prefill(16384)/TerminalPrefill(8192) must
+    //    not bypass ttft_stream_gap_ms via early Discovery; plan() discovers a fitting smaller bucket.
+    let mut disc = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 0), (2048, 0), (4096, 0), (8192, 0), (16384, 0)],
+        &[(256, 0), (2048, 0), (4096, 0), (8192, 0), (16384, 1350)],
+        &[],
+        &[],
+        &[],
+        PolicyConfig { ttft_target_ms: 0.0, ttft_stream_gap_ms: 500.0, ..PolicyConfig::throughput() },
+    );
+    let d = add(&mut disc, 1, 16_384, 256);
+    ready(&mut disc, &[d]); // measures only TerminalPrefill(16384), leaving Prefill(16384) and 256..8192 unmeasured
+    let _p = add_stream_gap_prompt(&mut disc, &[d], 2, 16_384, None);
+    let plan = disc.plan().unwrap();
+    assert_eq!(plan.origin, PlanOrigin::Discovery);
+    assert!(
+        plan.token_capacity <= 4096,
+        "interpolated unmeasured prefill must not bypass stream_gap via early Discovery, got {}",
+        plan.token_capacity
+    );
+
+    // 2. Funded refresh and acceptance probes must not launch oversized prefill or Mixed steps
+    //    across an active interactive decoder.
+    let make_ref = |gap_ms: f64| {
+        let mut s = standard_stream_gap_engine(PolicyConfig {
+            ttft_stream_gap_ms: gap_ms,
+            ..PolicyConfig::throughput()
+        });
+        let d = ready_decoders(&mut s, 1)[0];
+        let _p = add_stream_gap_prompt(&mut s, &[d], 2, 32_768, None);
+        s.advance_to(s.now_ns + 40_000 * MS).unwrap(); // expire estimate_ttl_ns (30 s)
+        let now = s.now_ns;
+        s.request_mut(d).unwrap().accounting.last_output_ns = Some(now);
+        s.request_mut(d).unwrap().accounting.last_progress_ns = now;
+        s.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+        s
+    };
+    let baseline = make_ref(0.0).plan().unwrap();
+    assert!(
+        matches!(baseline.origin, PlanOrigin::RefreshStart(_)) && baseline.token_capacity > 4096,
+        "precondition: unguarded throughput should emit oversized RefreshStart, got {:?} cap={}",
+        baseline.origin,
+        baseline.token_capacity
+    );
+    let plan = make_ref(500.0).plan().unwrap();
+    assert!(
+        !(plan.kind.is_prefill() && plan.token_capacity > 4096),
+        "RefreshStart must not launch stale oversized prefill ({:?}, cap={})",
+        plan.kind,
+        plan.token_capacity
+    );
+
+    // AcceptanceStart guard: optimistic Mixed(2, 4, 4096) at 520 ms > 500 ms must be filtered out
+    // before max_by, falling back to ordinary Mixed(2, 1, 4096) when Speculative(1, 4) is slower
+    // (500 ms) and letting fitting Speculative(1, 4) (400 ms) win when it beats ordinary.
+    let make_acc = |spec4_ms: u64| -> ScheduledPlan {
+        let mut s = stream_gap_engine(
+            &[(1, 120), (2, 120)],
+            &[(256, 60), (4096, 325), (16384, 1200)],
+            &[(256, 70), (4096, 410), (16384, 1350)],
+            &[(2, 1, 4096, 340), (2, 4, 4096, 520)],
+            &[(1, 120), (4, spec4_ms)],
+            &[],
+            PolicyConfig {
+                token_fairness: 0.0,
+                output_token_value: 2048.0,
+                coalescing_horizon_tokens: 0.0,
+                ttft_target_ms: 0.0,
+                ttft_stream_gap_ms: 500.0,
+                ..PolicyConfig::throughput()
+            },
+        );
+        let d = ready_decoders(&mut s, 1)[0];
+        let _p = add_stream_gap_prompt(&mut s, &[d], 2, 16_384, None);
+        s.refresh.acceptance_credit_ns = super::refresh::CREDIT_CAP_NS;
+        let (vals, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+        let mut cands = Vec::new();
+        s.candidates(&mut cands, &vals, age);
+        let kept = s.prune_padding(&mut cands);
+        let ord = *cands[..kept].iter().max_by(|a, b| a.rate.compare(b.rate)).unwrap();
+        let probe = s.acceptance_probe(ord, &vals, age);
+        assert!(
+            probe.is_some_and(|c| c.kind == GraphKind::Mixed && c.capacity == 4),
+            "precondition: unfiltered acceptance_probe should offer oversized Mixed(2, 4, 4096), got {:?}",
+            probe.map(|c| (c.kind, c.capacity, c.prefill_capacity))
+        );
+        s.plan().unwrap()
+    };
+    let acc_plan = make_acc(500);
+    assert!(
+        !matches!(acc_plan.origin, PlanOrigin::AcceptanceStart(_)),
+        "AcceptanceStart must not launch oversized Mixed probe, got {:?}",
+        acc_plan.origin
+    );
+    assert_eq!((acc_plan.kind, acc_plan.token_capacity), (GraphKind::Mixed, 1));
+
+    let as_plan = make_acc(400);
+    assert!(
+        matches!(as_plan.origin, PlanOrigin::AcceptanceStart(_)),
+        "oversized Mixed probe must not suppress fitting Speculative acceptance probe, got {:?}",
+        as_plan.origin
+    );
+    assert_eq!((as_plan.kind, as_plan.token_capacity), (GraphKind::Speculative, 4));
+
+    // Zero-age service_rates parity: with decode_age_price == 0.0 and an active stream-gap
+    // decoder, service_rates counts non-terminal Prefill shapes even when TerminalPrefill is unmeasured.
+    let mut sr_s = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 200), (4096, 400)],
+        &[(256, 0), (2048, 0), (4096, 0)],
+        &[],
+        &[],
+        &[],
+        PolicyConfig { ttft_target_ms: 0.0, ttft_stream_gap_ms: 500.0, ..PolicyConfig::throughput() },
+    );
+    let d_sr = ready_decoders(&mut sr_s, 1)[0];
+    let p_sr = add_stream_gap_prompt(&mut sr_s, &[d_sr], 2, 4_096, None);
+    let sr_rate = sr_s.service_rates(sr_s.request(p_sr).unwrap()).0.unwrap();
+    assert!((sr_rate - 2048.0 / 200.0).abs() < 1e-6, "expected 10.24 tok/ms, got {sr_rate}");
+
+    let cut_policy = PolicyConfig {
+        ttft_target_ms: 0.0,
+        ttft_stream_gap_ms: 500.0,
+        checkpoint_extra_work_fraction: 1.0,
+        ..PolicyConfig::throughput()
+    };
+    let plan_dropped_cut = |s: &mut RequestScheduler, id: u32, len: usize| -> ScheduledPlan {
+        let d = ready_decoders(s, 1)[0];
+        let p = add_stream_gap_prompt_with_cut(s, &[d], id, len, Some(3072), false, Some(10));
+        s.free_snapshots.clear();
+        assert_eq!(s.estimated_checkpoint_cut(s.request(p).unwrap()), Some(3072));
+        assert_eq!(s.checkpoint_cut(s.request(p).unwrap()), Some(len));
+        s.plan().unwrap()
+    };
+    let mut res_s = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 220), (4096, 200), (16384, 1200)],
+        &[(256, 70), (2048, 285), (4096, 250), (16384, 1350)],
+        &[],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    let exp_plan = plan_dropped_cut(&mut res_s, 2, 16_384);
+    assert_eq!((exp_plan.kind, exp_plan.token_capacity), (GraphKind::Prefill, 4096));
+
+    // When cut drop turns a fitting TerminalPrefill(4096) (250 ms) into an oversized
+    // Prefill(4096) (410 ms > 380 ms), post-resize stream-gap fallback drops to Prefill(2048).
+    let mut prom_s = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 220), (4096, 410), (16384, 1200)],
+        &[(256, 70), (2048, 285), (4096, 250), (16384, 1350)],
+        &[],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    let prom_plan = plan_dropped_cut(&mut prom_s, 3, 8_192);
+    assert_eq!((prom_plan.kind, prom_plan.token_capacity), (GraphKind::Prefill, 2048));
+
+    // Post-cut-resize one-shot decode flush persistence: at age = 20 ms (room = 360 ms),
+    // TerminalPrefill(4096) at cut 3072 fits, cut drop turns it into oversized Prefill(4096)
+    // (450 ms), and no solo prefill fits (Prefill(256) = 380 ms), so stream_gap_live_fallback
+    // returns a one-shot Decode flush with plan.stream_gap_flush == true, preventing a second
+    // flush under +1 ms monotonic clock drift.
+    let mut res_fl = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 380), (4096, 450)],
+        &[(256, 390), (4096, 250)],
+        &[],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    let d_rf = ready_decoders(&mut res_fl, 1)[0];
+    let p_rf =
+        add_stream_gap_prompt_with_cut(&mut res_fl, &[d_rf], 6, 8_192, Some(3072), false, Some(10));
+    res_fl.free_snapshots.clear();
+    res_fl.advance_to(res_fl.now_ns + 20 * MS).unwrap();
+    let rf_plan = measured_step(&mut res_fl, 100 * MS, 0);
+    assert_eq!(rf_plan.kind, GraphKind::Decode);
+    assert!(rf_plan.stream_gap_flush, "post-resize live fallback must persist stream_gap_flush");
+    assert!(res_fl.stream_gap_flushed);
+    res_fl.advance_to(res_fl.now_ns + MS).unwrap();
+    assert_eq!(res_fl.checkpoint_cut(res_fl.request(p_rf).unwrap()), Some(8_192));
+    let rf_next = res_fl.plan().unwrap();
+    assert_eq!(
+        (rf_next.kind, rf_next.token_capacity),
+        (GraphKind::Prefill, 256),
+        "persisted post-resize flush guard must prevent a second decode flush under +1 ms drift"
+    );
+
+    // When a cut drop switches a fitting partial-fill TerminalPrefill(4096) (360 ms at 3072)
+    // into an unmeasured Prefill(4096) sibling whose sibling-interpolated full-chunk duration
+    // (480 ms at 4096) exceeds the 380 ms room, post-resize stream-gap fallback selects fitting
+    // Prefill(2048) instead of dispatching oversized Prefill(4096) Discovery.
+    let mut unmeas_res = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 260), (4096, 0), (16384, 1200)],
+        &[(256, 70), (2048, 290), (4096, 0), (16384, 1350)],
+        &[],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    // Measure TerminalPrefill(4096) once at partial fill (2048/4096 = 240 ms) so its predictor
+    // estimates 360 ms at 3072 (fits 380 ms room) and 480 ms at 4096 (exceeds 380 ms room).
+    let obs_step = ScheduledStep {
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 1,
+        token_capacity: 4096,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 0 },
+            start_position: 0,
+            tokens: 2048,
+        }],
+        requires_feedback: true,
+    };
+    unmeas_res.costs.observe(&obs_step, gpu_time(240 * MS));
+    assert_eq!(unmeas_res.costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(0));
+    assert_eq!(
+        unmeas_res.costs.prefill_duration(GraphKind::TerminalPrefill, 4096, 3072, 0),
+        Some(360 * MS)
+    );
+    assert_eq!(
+        unmeas_res.costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+        Some(480 * MS)
+    );
+    let unm_plan = plan_dropped_cut(&mut unmeas_res, 4, 8_192);
+    assert_eq!(
+        (unm_plan.kind, unm_plan.token_capacity, unm_plan.origin),
+        (GraphKind::Prefill, 2048, PlanOrigin::Ordinary),
+        "oversized unmeasured Prefill(4096) after cut drop must fall back to fitting Prefill(2048)"
+    );
+
+    // Zero-age Mixed checkpoint-cut mismatch keeps resized prompt capacity capped at 4096
+    // rather than expanding to fitting Mixed(2, 1, 16384) (480 ms <= 500 ms).
+    let mut mix_cut = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 220), (4096, 350), (16384, 1200)],
+        &[(256, 70), (2048, 285), (4096, 410), (16384, 1350)],
+        &[(2, 1, 4096, 340), (2, 1, 16384, 480)],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    let mcut_plan = plan_dropped_cut(&mut mix_cut, 5, 16_384);
+    assert_eq!(mcut_plan.kind, GraphKind::Mixed);
+    assert_eq!(
+        mcut_plan.step.mixed.as_ref().unwrap().prefill_capacity,
+        4096,
+        "stream-gap-bounded Mixed resize must stay capped at winning 4096 capacity under decode_age_price == 0"
+    );
+
+    // When cut drop pushes Mixed(2, 1, 4096) from fitting partial fill (3072 -> 420 ms <= 500 ms)
+    // to oversized full fill (4096 -> 560 ms > 500 ms), resized Mixed routes to
+    // stream_gap_live_fallback and selects fitting solo Prefill(2048) (340 ms <= 380 ms).
+    let mut mix_over = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 340), (4096, 420), (16384, 1200)],
+        &[(256, 70), (2048, 350), (4096, 430), (16384, 1350)],
+        &[(2, 1, 4096, 0)],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    let mix_obs = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 4096, prefill_row: Some(0), speculative: false }),
+        lanes: vec![
+            ScheduledLane { request: RequestHandle { slot: 0, generation: 0 }, start_position: 0, tokens: 2048 },
+            ScheduledLane { request: RequestHandle { slot: 1, generation: 0 }, start_position: 256, tokens: 1 },
+        ],
+        requires_feedback: true,
+    };
+    mix_over.costs.observe(&mix_obs, gpu_time(280 * MS));
+    assert_eq!(mix_over.costs.mixed_duration(2, 1, 4096, 3072, 0), Some(420 * MS));
+    assert_eq!(mix_over.costs.mixed_duration(2, 1, 4096, 4096, 0), Some(560 * MS));
+    let d_mo = ready_decoders(&mut mix_over, 1)[0];
+    let p_mo = add_stream_gap_prompt_with_cut(
+        &mut mix_over,
+        &[d_mo],
+        7,
+        16_384,
+        Some(3072),
+        false,
+        Some(10),
+    );
+    assert_eq!(
+        mix_over.plan().unwrap().kind,
+        GraphKind::Mixed,
+        "precondition: partial-fill Mixed(2, 1, 4096) at cut 3072 (420 ms) must win before cut drop"
+    );
+    mix_over.free_snapshots.clear();
+    assert_eq!(mix_over.checkpoint_cut(mix_over.request(p_mo).unwrap()), Some(16_384));
+    let mo_plan = mix_over.plan().unwrap();
+    assert_eq!(
+        (mo_plan.kind, mo_plan.token_capacity),
+        (GraphKind::Prefill, 2048),
+        "oversized resized Mixed(2, 1, 4096) after cut drop must route to stream_gap_live_fallback"
+    );
+
+    let mut pk_cut = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 60), (2048, 220), (4096, 350), (8192, 620)],
+        &[(256, 70), (2048, 285), (4096, 410), (8192, 720)],
+        &[],
+        &[],
+        &[
+            (GraphKind::TerminalPrefill, 2, 4096, 6144, 240),
+            (GraphKind::TerminalPrefill, 2, 4096, 8192, 700),
+        ],
+        cut_policy.clone(),
+    );
+    let d_pk = ready_decoders(&mut pk_cut, 1)[0];
+    let _late_pk =
+        add_stream_gap_prompt_with_cut(&mut pk_cut, &[d_pk], 2, 4_096, Some(3072), false, Some(10));
+    let early_pk =
+        add_stream_gap_prompt_with_cut(&mut pk_cut, &[d_pk], 3, 4_096, Some(3072), false, Some(40));
+    pk_cut.free_snapshots.clear();
+    assert_eq!(pk_cut.estimated_checkpoint_cut(pk_cut.request(early_pk).unwrap()), Some(3072));
+    assert_eq!(pk_cut.checkpoint_cut(pk_cut.request(early_pk).unwrap()), Some(4_096));
+    let pk_plan = pk_cut.plan().unwrap();
+    assert_eq!((pk_plan.kind, pk_plan.batch_capacity, pk_plan.token_capacity), (GraphKind::Prefill, 1, 2048));
+    assert_eq!(pk_plan.lanes[0].request, early_pk);
+
+    // RefreshStart live-cut duration guard: when snapshot exhaustion drops an interior cut so a
+    // stale partial-fill solo TerminalPrefill(4096) (360 ms at 3072 -> 480 ms at 4096 > 380 ms
+    // room) or Mixed(2, 1, 4096) (420 ms at 3072 -> 560 ms at 4096 > 500 ms room) crosses the
+    // stream-gap bound at live work, RefreshStart rejects the oversized probe.
+    let observe_fresh_2k_and_decode = |s: &mut RequestScheduler, p: RequestHandle, d: RequestHandle| {
+        for (kind, cap, tokens, ms, fb) in [
+            (GraphKind::Prefill, 2048, 2048, 100, false),
+            (GraphKind::TerminalPrefill, 2048, 2048, 150, true),
+            (GraphKind::Decode, 1, 1, 100, false),
+        ] {
+            let req = if kind == GraphKind::Decode { d } else { p };
+            let start = if kind == GraphKind::Decode { 256 } else { 0 };
+            s.costs.observe(
+                &ScheduledStep {
+                    kind,
+                    batch_capacity: 1,
+                    token_capacity: cap,
+                    draft_tokens: 0,
+                    packed_token_capacity: 0,
+                    mixed: None,
+                    lanes: vec![ScheduledLane { request: req, start_position: start, tokens }],
+                    requires_feedback: fb,
+                },
+                gpu_time(ms * MS),
+            );
+        }
+    };
+    let mut ref_live_p = stream_gap_engine(
+        &[(1, 100)],
+        &[(2048, 100), (4096, 0)],
+        &[(2048, 150), (4096, 0)],
+        &[],
+        &[],
+        &[],
+        cut_policy.clone(),
+    );
+    let d_rlp = ready_decoders(&mut ref_live_p, 1)[0];
+    let p_rlp = add_stream_gap_prompt_with_cut(
+        &mut ref_live_p,
+        &[d_rlp],
+        8,
+        4_096,
+        Some(3072),
+        false,
+        None,
+    );
+    let rlp_obs = ScheduledStep {
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 1,
+        token_capacity: 4096,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane { request: p_rlp, start_position: 0, tokens: 2048 }],
+        requires_feedback: true,
+    };
+    ref_live_p.costs.observe(&rlp_obs, gpu_time(240 * MS));
+    ref_live_p.advance_to(ref_live_p.now_ns + 40_000 * MS).unwrap();
+    observe_fresh_2k_and_decode(&mut ref_live_p, p_rlp, d_rlp);
+    let now = ref_live_p.now_ns;
+    ref_live_p.request_mut(d_rlp).unwrap().accounting.last_output_ns = Some(now);
+    ref_live_p.request_mut(d_rlp).unwrap().accounting.last_progress_ns = now;
+    ref_live_p.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+    let rlp_before = ref_live_p.plan().unwrap();
+    assert!(
+        matches!(rlp_before.origin, PlanOrigin::RefreshStart(_))
+            && rlp_before.kind == GraphKind::TerminalPrefill
+            && rlp_before.token_capacity == 4096,
+        "precondition: fitting stale partial-fill TerminalPrefill(4096) at cut 3072 should emit RefreshStart, got {:?}",
+        (rlp_before.origin, rlp_before.kind, rlp_before.token_capacity)
+    );
+    ref_live_p.free_snapshots.clear();
+    let rlp_after = ref_live_p.plan().unwrap();
+    assert_eq!(
+        (rlp_after.origin, rlp_after.kind, rlp_after.token_capacity),
+        (PlanOrigin::Ordinary, GraphKind::Prefill, 2048),
+        "RefreshStart must reject solo TerminalPrefill(4096) whose live-cut duration exceeds stream_gap"
+    );
+
+    let mut ref_live_m = stream_gap_engine(
+        &[(1, 100)],
+        &[(2048, 100), (4096, 420)],
+        &[(2048, 150), (4096, 430)],
+        &[(2, 1, 4096, 0)],
+        &[],
+        &[],
+        cut_policy,
+    );
+    let d_rlm = ready_decoders(&mut ref_live_m, 1)[0];
+    let p_rlm = add_stream_gap_prompt_with_cut(
+        &mut ref_live_m,
+        &[d_rlm],
+        9,
+        16_384,
+        Some(3072),
+        false,
+        None,
+    );
+    let rlm_dec_obs = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 4096, prefill_row: None, speculative: false }),
+        lanes: vec![ScheduledLane { request: d_rlm, start_position: 256, tokens: 1 }],
+        requires_feedback: true,
+    };
+    ref_live_m.costs.observe(&rlm_dec_obs, gpu_time(100 * MS));
+    let rlm_obs = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 4096, prefill_row: Some(0), speculative: false }),
+        lanes: vec![
+            ScheduledLane { request: p_rlm, start_position: 0, tokens: 2048 },
+            ScheduledLane { request: d_rlm, start_position: 256, tokens: 1 },
+        ],
+        requires_feedback: true,
+    };
+    ref_live_m.costs.observe(&rlm_obs, gpu_time(320 * MS));
+    assert_eq!(ref_live_m.costs.mixed_duration(2, 1, 4096, 3072, 0), Some(480 * MS));
+    assert_eq!(ref_live_m.costs.mixed_duration(2, 1, 4096, 4096, 0), Some(640 * MS));
+    ref_live_m.advance_to(ref_live_m.now_ns + 40_000 * MS).unwrap();
+    observe_fresh_2k_and_decode(&mut ref_live_m, p_rlm, d_rlm);
+    let now = ref_live_m.now_ns;
+    ref_live_m.request_mut(d_rlm).unwrap().accounting.last_output_ns = Some(now);
+    ref_live_m.request_mut(d_rlm).unwrap().accounting.last_progress_ns = now;
+    ref_live_m.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+    let rlm_before = ref_live_m.plan().unwrap();
+    assert!(
+        matches!(rlm_before.origin, PlanOrigin::RefreshStart(_))
+            && rlm_before.kind == GraphKind::Mixed
+            && rlm_before.step.mixed.as_ref().and_then(|m| m.prefill_row).is_some(),
+        "precondition: fitting stale partial-fill Mixed(2, 1, 4096) at cut 3072 should emit prefill-carrying RefreshStart, got {:?}",
+        (rlm_before.origin, rlm_before.kind, rlm_before.step.mixed)
+    );
+    ref_live_m.free_snapshots.clear();
+    let rlm_after = ref_live_m.plan().unwrap();
+    assert!(
+        rlm_after.step.mixed.as_ref().and_then(|m| m.prefill_row).is_none(),
+        "RefreshStart must reject prefill-carrying Mixed(2, 1, 4096) whose live-cut duration exceeds stream_gap, got {:?}",
+        (rlm_after.origin, rlm_after.kind, rlm_after.step.mixed)
+    );
+
+    // Cut-dropped Mixed + unmeasured backed-off solo prefill escape: when snapshot exhaustion
+    // expands measured partial-fill Mixed(2, 1, 4096) (420 ms at 3072 -> 560 ms at 4096 > 500 ms)
+    // while solo prefills are unmeasured and cold-seed backoff is armed, resized_exceeds must
+    // flush Decode(1) once (or advance cold-seed Prefill(256) Discovery when already flushed)
+    // instead of dispatching oversized Mixed(560 ms).
+    let mut mix_bo = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 0), (4096, 0)],
+        &[(256, 0), (4096, 0)],
+        &[(2, 1, 4096, 0)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_mbo = add_active_decoder(&mut mix_bo, 1, 256, 255);
+    let mbo_obs = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 4096, prefill_row: Some(0), speculative: false }),
+        lanes: vec![
+            ScheduledLane { request: RequestHandle { slot: 0, generation: 0 }, start_position: 0, tokens: 2048 },
+            ScheduledLane { request: d_mbo, start_position: 256, tokens: 1 },
+        ],
+        requires_feedback: true,
+    };
+    mix_bo.costs.observe(&mbo_obs, gpu_time(280 * MS));
+    assert_eq!(mix_bo.costs.mixed_duration(2, 1, 4096, 3072, 0), Some(420 * MS));
+    assert_eq!(mix_bo.costs.mixed_duration(2, 1, 4096, 4096, 0), Some(560 * MS));
+    let mbo_seed_p = add_stream_gap_prompt(&mut mix_bo, &[d_mbo], 2, 16_384, None);
+    let mbo_seed = mix_bo.plan().unwrap();
+    assert_eq!((mbo_seed.kind, mbo_seed.token_capacity), (GraphKind::Prefill, 256));
+    let mbo_cf = Fence(mix_bo.submitted.0 + 1);
+    mix_bo.commit(&mbo_seed, mbo_cf).unwrap();
+    mix_bo.advance_to(mix_bo.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut mix_bo, &mbo_seed, mbo_cf, 0, true, ExecutionTiming::default());
+    mix_bo.cancel(mbo_seed_p).unwrap();
+    assert!(mix_bo.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    set_cost(&mut mix_bo, GraphKind::Snapshot, 1, 1, 0);
+    let p_mbo = add_stream_gap_prompt_with_cut(
+        &mut mix_bo,
+        &[d_mbo],
+        3,
+        16_384,
+        Some(3072),
+        false,
+        None,
+    );
+    assert_eq!(mix_bo.estimated_checkpoint_cut(mix_bo.request(p_mbo).unwrap()), Some(3072));
+    assert_eq!(
+        mix_bo.plan().unwrap().kind,
+        GraphKind::Mixed,
+        "precondition: fitting partial-fill Mixed(2, 1, 4096) at cut 3072 (420 ms) must win before cut drop"
+    );
+    mix_bo.free_snapshots.clear();
+    assert_eq!(mix_bo.estimated_checkpoint_cut(mix_bo.request(p_mbo).unwrap()), Some(3072));
+    assert_eq!(mix_bo.checkpoint_cut(mix_bo.request(p_mbo).unwrap()), Some(16_384));
+    // When stream_gap_flushed is already latched on an empty queue, fallback selects cold-seed
+    // Prefill(256) Discovery instead of dispatching oversized Mixed.
+    mix_bo.stream_gap_flushed = true;
+    let mbo_disc = mix_bo.plan().unwrap();
+    assert_eq!(
+        (mbo_disc.kind, mbo_disc.token_capacity, mbo_disc.origin),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery),
+        "already-flushed cut-dropped Mixed under armed backoff must fall back to Prefill(256) Discovery"
+    );
+    mix_bo.stream_gap_flushed = false;
+    let mbo_flush = mix_bo.plan().unwrap();
+    assert_eq!(
+        (mbo_flush.kind, mbo_flush.batch_capacity, mbo_flush.stream_gap_flush),
+        (GraphKind::Decode, 1, true),
+        "cut-dropped oversized Mixed under armed backoff must flush Decode(1) rather than dispatching 560 ms Mixed"
+    );
+    let mbo_df = Fence(mix_bo.submitted.0 + 1);
+    mix_bo.commit(&mbo_flush, mbo_df).unwrap();
+    assert!(mix_bo.stream_gap_flushed);
+    assert!(
+        mix_bo.plan().is_none(),
+        "while flush Decode is in-flight, cut-dropped Mixed fallback must wait for Discovery rather than launching 560 ms Mixed"
+    );
+    mix_bo.advance_to(mix_bo.now_ns + 100 * MS).unwrap();
+    complete_timed(&mut mix_bo, &mbo_flush, mbo_df, 0, true, gpu_time(100 * MS));
+    let mbo_after = mix_bo.plan().unwrap();
+    assert_eq!(
+        (mbo_after.kind, mbo_after.token_capacity, mbo_after.origin),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery),
+        "after flush Decode completes, cut-dropped Mixed fallback discovers Prefill(256)"
+    );
+
+    // Ordinary-path nonzero ttft_max_chunk resize escape: when ttft_max_chunk (1024) excludes
+    // every legal solo capacity (catalog starts at 2048), an ordinary-path cut-drop resize from
+    // fitting TerminalPrefill(4096) (250 ms at 3072) to oversized Prefill(4096) (410 ms > 380 ms)
+    // must retry solo fallback without ttft_cap and pick fitting Prefill(2048) (220 ms).
+    let mut cap_res = stream_gap_engine(
+        &[(1, 100)],
+        &[(2048, 220), (4096, 410)],
+        &[(2048, 285), (4096, 250)],
+        &[],
+        &[],
+        &[],
+        PolicyConfig {
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            ttft_max_chunk: 1024,
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_cr = add_active_decoder(&mut cap_res, 1, 256, 255);
+    let p_cr = add_stream_gap_prompt_with_cut(
+        &mut cap_res,
+        &[d_cr],
+        4,
+        8_192,
+        Some(3072),
+        false,
+        None,
+    );
+    let cr_before = cap_res.plan().unwrap();
+    assert_eq!(
+        (cr_before.kind, cr_before.token_capacity),
+        (GraphKind::TerminalPrefill, 4096),
+        "precondition: ordinary path selects fitting TerminalPrefill(4096) at cut 3072"
+    );
+    cap_res.free_snapshots.clear();
+    assert_eq!(cap_res.checkpoint_cut(cap_res.request(p_cr).unwrap()), Some(8_192));
+    let cr_after = cap_res.plan().unwrap();
+    assert_eq!(
+        (cr_after.kind, cr_after.token_capacity),
+        (GraphKind::Prefill, 2048),
+        "ordinary-path cut-drop resize must retry without ttft_max_chunk when ttft_cap empties solo candidates"
+    );
+
+    // AcceptanceStart live-cut Mixed guard: partial-fill Mixed(2, 4, 4096) fits at estimated cut
+    // 3072 (495 ms <= 500 ms) but exceeds stream_gap at live full fill 4096 (510 ms > 500 ms)
+    // after snapshot exhaustion; acceptance_probe_with_stream_gap must reject it before max_by,
+    // falling back to ordinary Mixed(2, 1, 4096) when Speculative(1, 4) is slower (500 ms) and
+    // selecting fitting Speculative(1, 4) (400 ms) when it beats ordinary.
+    let run_acc_live_cut = |spec4_ms: u64| -> ScheduledPlan {
+        let mut s = stream_gap_engine(
+            &[(1, 120), (2, 120)],
+            &[(256, 60), (4096, 325), (16384, 1200)],
+            &[(256, 70), (4096, 410), (16384, 1350)],
+            &[(2, 1, 4096, 280), (2, 4, 4096, 0)],
+            &[(1, 120), (4, spec4_ms)],
+            &[],
+            PolicyConfig {
+                token_fairness: 0.0,
+                output_token_value: 2048.0,
+                coalescing_horizon_tokens: 0.0,
+                ttft_target_ms: 0.0,
+                ttft_stream_gap_ms: 500.0,
+                checkpoint_extra_work_fraction: 1.0,
+                ..PolicyConfig::throughput()
+            },
+        );
+        let d = ready_decoders(&mut s, 1)[0];
+        let p = add_stream_gap_prompt_with_cut(&mut s, &[d], 10, 16_384, Some(3072), false, None);
+        let dec_obs = ScheduledStep {
+            kind: GraphKind::Mixed,
+            batch_capacity: 2,
+            token_capacity: 4,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep { prefill_capacity: 4096, prefill_row: None, speculative: true }),
+            lanes: vec![ScheduledLane { request: d, start_position: 256, tokens: 4 }],
+            requires_feedback: true,
+        };
+        s.costs.observe(&dec_obs, gpu_time(450 * MS));
+        for (tokens, ms) in [(1024usize, 465u64), (2048, 480)] {
+            let partial_obs = ScheduledStep {
+                kind: GraphKind::Mixed,
+                batch_capacity: 2,
+                token_capacity: 4,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                mixed: Some(MixedStep { prefill_capacity: 4096, prefill_row: Some(0), speculative: true }),
+                lanes: vec![
+                    ScheduledLane { request: p, start_position: 0, tokens },
+                    ScheduledLane { request: d, start_position: 256, tokens: 4 },
+                ],
+                requires_feedback: true,
+            };
+            s.costs.observe(&partial_obs, gpu_time(ms * MS));
+        }
+        assert_eq!(s.costs.mixed_duration(2, 4, 4096, 3072, 0), Some(495 * MS));
+        assert_eq!(s.costs.mixed_duration(2, 4, 4096, 4096, 0), Some(510 * MS));
+        s.refresh.acceptance_credit_ns = super::refresh::CREDIT_CAP_NS;
+        let before = s.plan().unwrap();
+        assert!(
+            matches!(before.origin, PlanOrigin::AcceptanceStart(_))
+                && before.kind == GraphKind::Mixed
+                && before.token_capacity == 4,
+            "precondition: fitting partial-fill Mixed(2, 4, 4096) at cut 3072 should emit AcceptanceStart, got {:?}",
+            (before.origin, before.kind, before.token_capacity)
+        );
+        s.free_snapshots.clear();
+        assert_eq!(s.checkpoint_cut(s.request(p).unwrap()), Some(16_384));
+        s.plan().unwrap()
+    };
+    let acc_live_ord = run_acc_live_cut(500);
+    assert!(
+        !matches!(acc_live_ord.origin, PlanOrigin::AcceptanceStart(_)),
+        "AcceptanceStart must reject Mixed(2, 4, 4096) whose live-cut duration (510 ms) exceeds stream_gap, got {:?}",
+        acc_live_ord.origin
+    );
+    assert_eq!((acc_live_ord.kind, acc_live_ord.token_capacity), (GraphKind::Mixed, 1));
+    let acc_live_spec = run_acc_live_cut(400);
+    assert!(
+        matches!(acc_live_spec.origin, PlanOrigin::AcceptanceStart(_)),
+        "live-cut rejection of Mixed(2, 4, 4096) must allow fitting Speculative(1, 4) acceptance probe, got {:?}",
+        acc_live_spec.origin
+    );
+    assert_eq!((acc_live_spec.kind, acc_live_spec.token_capacity), (GraphKind::Speculative, 4));
+
+    // 3. Speculative 1.2x reserve (100 ms -> 120 ms reserve, 380 ms room), flush, and end-to-end
+    //    plan() in-flight projection under decode_age_price == 0.0 (both full-cohort and partial).
+    let mut spec = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        STREAM_GAP_PREFILL,
+        STREAM_GAP_TERMINAL,
+        &[],
+        &[(1, 60), (4, 100)],
+        &[],
+        PolicyConfig { ttft_target_ms: 0.0, ttft_stream_gap_ms: 500.0, ..PolicyConfig::throughput() },
+    );
+    let d1 = ready_decoders(&mut spec, 1)[0];
+    let _p = add_stream_gap_prompt(&mut spec, &[d1], 2, 16_384, None);
+    assert_eq!((spec.plan().unwrap().kind, spec.plan().unwrap().token_capacity), (GraphKind::Prefill, 4096));
+    spec.advance_to(spec.now_ns + 350 * MS).unwrap();
+    let flush = spec.plan().unwrap();
+    assert_eq!(flush.kind, GraphKind::Speculative);
+    // Commit Speculative flush without completing: end-to-end plan() projects d1 finish to
+    // start_ns (age = 0 -> room = 380 ms) and selects Prefill(4096) while Speculative is in-flight.
+    let sf = Fence(spec.submitted.0 + 1);
+    spec.commit(&flush, sf).unwrap();
+    let inflight_plan = spec.plan().unwrap();
+    assert_eq!((inflight_plan.kind, inflight_plan.token_capacity), (GraphKind::Prefill, 4096));
+
+    // Partial-cohort in-flight Decode projection + heterogeneous 2-decoder ages & decode-2 duration:
+    // decode-1 = 50 ms, decode-2 = 100 ms (reserve = 120 ms).
+    let mut het = stream_gap_engine(
+        &[(1, 50), (2, 100)],
+        STREAM_GAP_PREFILL,
+        STREAM_GAP_TERMINAL,
+        &[],
+        &[],
+        &[],
+        PolicyConfig { ttft_target_ms: 0.0, ttft_stream_gap_ms: 500.0, ..PolicyConfig::throughput() },
+    );
+    let decs = ready_decoders(&mut het, 2);
+    let _p = add_stream_gap_prompt(&mut het, &decs, 3, 16_384, None);
+    let older = het.now_ns - 100 * MS;
+    het.request_mut(decs[1]).unwrap().accounting.last_output_ns = Some(older);
+    het.request_mut(decs[1]).unwrap().accounting.last_progress_ns = older;
+    // Without in-flight work: oldest age = 100 ms, room = 500 - 100 - 120 = 280 ms -> Prefill(2048).
+    assert_eq!((het.plan().unwrap().kind, het.plan().unwrap().token_capacity), (GraphKind::Prefill, 2048));
+    // Commit a 1-lane Decode serving only decs[0] (50 ms): start_ns advances +50 ms while decs[1]
+    // stays at `older` -> age becomes 150 ms, room = 500 - 150 - 120 = 230 ms -> still fits 2048 (220 ms);
+    // advancing `older` by another 20 ms makes room = 210 ms < 220 ms -> shrinks to Prefill(1024).
+    let older2 = het.now_ns - 120 * MS;
+    het.request_mut(decs[1]).unwrap().accounting.last_output_ns = Some(older2);
+    het.request_mut(decs[1]).unwrap().accounting.last_progress_ns = older2;
+    let dec1 = het.phase_plan(GraphKind::Decode, Some(decs[0]));
+    let df = Fence(het.submitted.0 + 1);
+    het.commit(&dec1, df).unwrap();
+    let partial_inflight = het.plan().unwrap();
+    assert_eq!((partial_inflight.kind, partial_inflight.token_capacity), (GraphKind::Prefill, 1024));
+}
+
+#[test]
+fn stream_gap_zero_age_cover_splits_packed_cold_seed_backoff_and_interpolation() {
+    let zero_age = PolicyConfig {
+        ttft_target_ms: 0.0,
+        ttft_stream_gap_ms: 500.0,
+        ..PolicyConfig::throughput()
+    };
+
+    // 1. PrefillCoverCache::cover_pair allows non-terminal splits under decode_age_price == 0
+    //    when an active published stream-gap decoder exists. On a 3072-token prompt where all
+    //    shapes fit the 380 ms room, Prefill(1024) + TerminalPrefill(2048) (80 + 220 = 300 ms)
+    //    is the cheapest cover, so Prefill(2048) (140 + 220 = 360 ms > 300 ms) is sequence-capped
+    //    and Prefill(1024) wins instead of raw-rate-higher Prefill(2048).
+    let mut cov = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(256, 90), (1024, 80), (2048, 140), (4096, 360)],
+        &[(256, 220), (1024, 220), (2048, 220), (4096, 370)],
+        &[],
+        &[],
+        &[],
+        zero_age.clone(),
+    );
+    let d_cov = ready_decoders(&mut cov, 1)[0];
+    let _p_cov = add_stream_gap_prompt(&mut cov, &[d_cov], 2, 3_072, None);
+    let cov_plan = cov.plan().unwrap();
+    assert_eq!(
+        (cov_plan.kind, cov_plan.token_capacity),
+        (GraphKind::Prefill, 1024),
+        "zero-age stream-gap cover DP must allow non-terminal splits and cap slower Prefill(2048)"
+    );
+
+    // 2. Unmeasured packed prefill cold-seed mode, cold-seed backoff, and post-seed packed
+    //    interpolation under decode_age_price == 0 with an active published stream-gap decoder.
+    let mut pk = stream_gap_engine(
+        &[(1, 100), (2, 100)],
+        &[(512, 0), (2048, 0), (4096, 0)],
+        &[(512, 0), (2048, 0), (4096, 0)],
+        &[],
+        &[],
+        &[
+            (GraphKind::Prefill, 2, 128, 256, 0),
+            (GraphKind::Prefill, 2, 2048, 4096, 0),
+        ],
+        zero_age,
+    );
+    let d0 = add_active_decoder(&mut pk, 1, 256, 63);
+    assert!(!pk.costs.has_measured_prefill_peer(GraphKind::Prefill));
+    let _p0 = add_stream_gap_prompt(&mut pk, &[d0], 2, 2_048, None);
+    let _p1 = add_stream_gap_prompt(&mut pk, &[d0], 3, 2_048, None);
+
+    // Cold-seed mode picks the smallest unmeasured packed shape (256) rather than 4096.
+    let seed = pk.plan().unwrap();
+    assert_eq!(
+        (seed.kind, seed.batch_capacity, seed.packed_token_capacity, seed.origin),
+        (GraphKind::Prefill, 2, 256, PlanOrigin::Discovery),
+        "zero-age active stream-gap decoder must seed smallest packed shape (256) before 4096"
+    );
+
+    // Missing GPU timing on the cold seed arms backoff; a newcomer Init must keep a positive
+    // continuation horizon rather than inheriting horizon=0 from the backed-off packed seed,
+    // and then Decode must run ahead of retrying the backed-off seed.
+    let fs = Fence(pk.submitted.0 + 1);
+    pk.commit(&seed, fs).unwrap();
+    pk.advance_to(pk.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut pk, &seed, fs, 0, true, ExecutionTiming::default());
+    assert!(pk.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    let _p2 = add(&mut pk, 4, 2_048, 64);
+    let init_plan = measured_step(&mut pk, MS, 0);
+    assert_eq!(init_plan.kind, GraphKind::Init);
+    assert!(
+        init_plan.rate.duration_ns > 0,
+        "Init continuation must not inherit horizon=0 from backed-off packed cold seed"
+    );
+    assert!(pk.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    let yield_dec = measured_step(&mut pk, 100 * MS, 1);
+    assert_eq!(
+        yield_dec.kind,
+        GraphKind::Decode,
+        "backed-off zero-age cold seed must yield to waiting stream-gap decoder"
+    );
+
+    // Retry the cold seed with a real 150 ms GPU sample so packed interpolation activates:
+    // upward secant from Decode(100 ms) + Packed(256, 150 ms) prices unmeasured Packed(4096)
+    // well above 380 ms room, so neither plan() nor a newcomer Init continuation uses 0-duration 4096.
+    let seed_retry = measured_step(&mut pk, 150 * MS, 0);
+    assert_eq!(
+        (seed_retry.kind, seed_retry.batch_capacity, seed_retry.packed_token_capacity),
+        (GraphKind::Prefill, 2, 256)
+    );
+    assert!(pk.costs.has_measured_prefill_peer(GraphKind::Prefill));
+    // Refresh decoder timestamp to isolate interpolation from age flushing.
+    let now = pk.now_ns;
+    pk.request_mut(d0).unwrap().accounting.last_output_ns = Some(now);
+    pk.request_mut(d0).unwrap().accounting.last_progress_ns = now;
+
+    let post_seed = pk.plan().unwrap();
+    assert!(
+        post_seed.packed_token_capacity <= 256,
+        "interpolated oversized unmeasured Packed(4096) must not win via zero duration, got {:?} B={} P={}",
+        post_seed.kind,
+        post_seed.batch_capacity,
+        post_seed.packed_token_capacity
+    );
+
+    // Cancel one ready prompt to free the 4th slot and verify newcomer Init continuation
+    // interpolates unmeasured Packed(4096) with a positive horizon rather than 0.
+    pk.cancel(_p1).unwrap();
+    let _p3 = add(&mut pk, 5, 2_048, 64);
+    let init_interp = pk.phase_plan(GraphKind::Init, Some(_p3));
+    assert_eq!(init_interp.kind, GraphKind::Init);
+    assert!(
+        init_interp.rate.duration_ns > 0,
+        "Init continuation over unmeasured packed prefill must use positive interpolated duration"
+    );
+}
+
+#[test]
+fn stream_gap_honors_ttft_max_chunk_and_retries_when_empty() {
+    // 1a. Ordinary-path catalog minimum > ttft_max_chunk (no cut drop): smallest Prefill bucket
+    //     (2048, 220 ms <= 380 ms) exceeds ttft_max_chunk (1024), so ordinary stream-gap must
+    //     retry uncapped solo candidates (and flush Decode once when aged) instead of dispatching
+    //     oversized ordinary Prefill(4096) (410 ms > 380 ms).
+    let mut cat_min = stream_gap_engine(
+        &[(1, 100)],
+        &[(2048, 220), (4096, 410)],
+        &[(2048, 285), (4096, 420)],
+        &[],
+        &[],
+        &[],
+        PolicyConfig {
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            ttft_max_chunk: 1024,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_cm = add_active_decoder(&mut cat_min, 1, 256, 255);
+    let _p_cm = add_stream_gap_prompt(&mut cat_min, &[d_cm], 2, 8_192, None);
+    let cm_plan = cat_min.plan().unwrap();
+    assert_eq!(
+        (cm_plan.kind, cm_plan.token_capacity),
+        (GraphKind::Prefill, 2048),
+        "ordinary path must retry uncapped solo candidates when catalog minimum > ttft_max_chunk"
+    );
+    // At age = 200 ms (room = 180 ms < 220 ms, post-reset gap 220 + 120 = 340 <= 500 ms),
+    // uncapped solo retry emits a one-shot full-cohort Decode flush.
+    cat_min.advance_to(cat_min.now_ns + 200 * MS).unwrap();
+    let cm_flush = cat_min.plan().unwrap();
+    assert_eq!(
+        (cm_flush.kind, cm_flush.batch_capacity, cm_flush.stream_gap_flush),
+        (GraphKind::Decode, 1, true),
+        "aged ordinary path with catalog minimum > ttft_max_chunk must flush full-cohort Decode once"
+    );
+
+    // 1b. Atomic multimodal prefill_span (3072) > ttft_max_chunk (2048) on a standard catalog:
+    //     both TTFT-overdue (interactive) and ordinary (ttft_target_ms = 0) paths must select
+    //     fitting Prefill(4096) (325 ms <= 380 ms) instead of falling through to Prefill(16384)
+    //     (1200 ms).
+    for (overdue, policy) in [
+        (
+            Some(60u64),
+            PolicyConfig { ttft_max_chunk: 2048, ..PolicyConfig::interactive() },
+        ),
+        (
+            None,
+            PolicyConfig {
+                ttft_target_ms: 0.0,
+                ttft_stream_gap_ms: 500.0,
+                ttft_max_chunk: 2048,
+                ..PolicyConfig::throughput()
+            },
+        ),
+    ] {
+        let mut span_s = standard_stream_gap_engine(policy);
+        let d_sp = ready_decoders(&mut span_s, 1)[0];
+        if let Some(ms) = overdue {
+            span_s.advance_to(span_s.now_ns.max((ms + 40) * MS)).unwrap();
+        }
+        let p_sp = add(&mut span_s, 3, 16_384, 64);
+        span_s.set_prefill_spans(p_sp, &[0..3072]).unwrap();
+        if let Some(ms) = overdue {
+            span_s.set_arrival(p_sp, span_s.now_ns - ms * MS, None).unwrap();
+        }
+        initialize(&mut span_s, p_sp);
+        let now = span_s.now_ns;
+        let dec = span_s.request_mut(d_sp).unwrap();
+        dec.accounting.last_output_ns = Some(now);
+        dec.accounting.last_progress_ns = now;
+        let sp_plan = span_s.plan().unwrap();
+        assert_eq!(
+            (sp_plan.kind, sp_plan.token_capacity),
+            (GraphKind::Prefill, 4096),
+            "atomic prefill_span > ttft_max_chunk must retry uncapped solo and pick fitting 4096 (overdue={overdue:?})"
+        );
+    }
+
+    // 1c. plan_stream_gap Mixed winner cut-drop retry: TTFT-forced stream_gap_choice picks
+    //     fitting Mixed(2, 1, 2048) (420 ms <= 500 ms at cut 1536, beating Prefill(4096) at
+    //     370 ms on equal work = 1536), passing max_prefill_capacity = Some(2048) into
+    //     available_plan_inner. When snapshot exhaustion expands Mixed(2, 1, 2048) to
+    //     560 ms > 500 ms and the smallest solo Prefill capacity is 4096 (> 2048),
+    //     stream_gap_live_fallback must retry uncapped solo and select fitting Prefill(4096)
+    //     (370 ms <= 380 ms) rather than dispatching 560 ms Mixed.
+    let mut mix_cap = stream_gap_engine(
+        &[(1, 100)],
+        &[(4096, 370)],
+        &[(4096, 370)],
+        &[(2, 1, 2048, 0)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            output_token_value: 256.0,
+            ttft_target_ms: 50.0,
+            ttft_stream_gap_ms: 500.0,
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_mc = add_active_decoder(&mut mix_cap, 1, 256, 255);
+    let mc_obs = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 2048, prefill_row: Some(0), speculative: false }),
+        lanes: vec![
+            ScheduledLane { request: RequestHandle { slot: 0, generation: 0 }, start_position: 0, tokens: 1024 },
+            ScheduledLane { request: d_mc, start_position: 256, tokens: 1 },
+        ],
+        requires_feedback: true,
+    };
+    mix_cap.costs.observe(&mc_obs, gpu_time(280 * MS));
+    assert_eq!(mix_cap.costs.mixed_duration(2, 1, 2048, 1536, 0), Some(420 * MS));
+    assert_eq!(mix_cap.costs.mixed_duration(2, 1, 2048, 2048, 0), Some(560 * MS));
+    let p_mc = add_stream_gap_prompt_with_cut(
+        &mut mix_cap,
+        &[d_mc],
+        4,
+        16_384,
+        Some(1536),
+        false,
+        Some(60),
+    );
+    assert_eq!(mix_cap.estimated_checkpoint_cut(mix_cap.request(p_mc).unwrap()), Some(1536));
+    let mc_before = mix_cap.plan().unwrap();
+    assert_eq!(
+        (mc_before.kind, mc_before.step.mixed.as_ref().unwrap().prefill_capacity),
+        (GraphKind::Mixed, 2048),
+        "precondition: stream_gap selects fitting Mixed(2, 1, 2048) at cut 1536"
+    );
+    mix_cap.free_snapshots.clear();
+    assert_eq!(mix_cap.checkpoint_cut(mix_cap.request(p_mc).unwrap()), Some(16_384));
+    let mc_after = mix_cap.plan().unwrap();
+    assert_eq!(
+        (mc_after.kind, mc_after.token_capacity),
+        (GraphKind::Prefill, 4096),
+        "plan_stream_gap Mixed cut-drop must retry uncapped solo when smallest solo > Mixed prefill_capacity"
+    );
+
+    // 1d. Stepped max_chunk -> ttft_cap -> usize::MAX retry: when Mixed.prefill_capacity (2048)
+    //     < solo_min (4096) <= ttft_max_chunk (4096) < larger_fitting_solo (8192), a cut-drop
+    //     overflow on Mixed(2, 1, 2048) must retry at ttft_cap (4096) before usize::MAX and pick
+    //     Prefill(4096) rather than bypassing ttft_max_chunk to pick Prefill(8192).
+    let mut mix_step = stream_gap_engine(
+        &[(1, 100)],
+        &[(4096, 370), (8192, 375)],
+        &[(4096, 370), (8192, 375)],
+        &[(2, 1, 2048, 0)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            output_token_value: 256.0,
+            ttft_target_ms: 50.0,
+            ttft_stream_gap_ms: 500.0,
+            ttft_max_chunk: 4096,
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_ms = add_active_decoder(&mut mix_step, 1, 256, 255);
+    let ms_obs = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 2048, prefill_row: Some(0), speculative: false }),
+        lanes: vec![
+            ScheduledLane { request: RequestHandle { slot: 0, generation: 0 }, start_position: 0, tokens: 1024 },
+            ScheduledLane { request: d_ms, start_position: 256, tokens: 1 },
+        ],
+        requires_feedback: true,
+    };
+    mix_step.costs.observe(&ms_obs, gpu_time(280 * MS));
+    assert_eq!(mix_step.costs.mixed_duration(2, 1, 2048, 1536, 0), Some(420 * MS));
+    assert_eq!(mix_step.costs.mixed_duration(2, 1, 2048, 2048, 0), Some(560 * MS));
+    let p_ms = add_stream_gap_prompt_with_cut(
+        &mut mix_step,
+        &[d_ms],
+        8,
+        16_384,
+        Some(1536),
+        false,
+        Some(60),
+    );
+    assert_eq!(mix_step.estimated_checkpoint_cut(mix_step.request(p_ms).unwrap()), Some(1536));
+    let ms_before = mix_step.plan().unwrap();
+    assert_eq!(
+        (ms_before.kind, ms_before.step.mixed.as_ref().unwrap().prefill_capacity),
+        (GraphKind::Mixed, 2048),
+        "precondition: TTFT stream_gap selects fitting Mixed(2, 1, 2048) at cut 1536"
+    );
+    mix_step.free_snapshots.clear();
+    assert_eq!(mix_step.checkpoint_cut(mix_step.request(p_ms).unwrap()), Some(16_384));
+    let ms_after = mix_step.plan().unwrap();
+    assert_eq!(
+        (ms_after.kind, ms_after.token_capacity),
+        (GraphKind::Prefill, 4096),
+        "stream_gap_select_solo must step max_chunk (2048) -> ttft_cap (4096) instead of jumping to 8192"
+    );
+
+    // 2a. stream_gap_choice_or_fallback must never return an over-ttft_max_chunk Mixed candidate
+    //     that stream_gap_choice rejected: with ttft_max_chunk = 2048, unmeasured solo Prefill(256)
+    //     under armed cold-seed backoff, fitting-but-over-cap Mixed(2, 1, 4096) (390 ms <= 500 ms),
+    //     and oversized ordinary Mixed(2, 1, 8192) (600 ms > 500 ms), fallback must select
+    //     cold-seed Prefill(256) Discovery (when flushed) or Decode(1) flush, never Mixed(4096).
+    let mut cap_mix_fb = stream_gap_engine(
+        &[(1, 100)],
+        &[(256, 0), (4096, 0), (8192, 0)],
+        &[(256, 0), (4096, 0), (8192, 0)],
+        &[(2, 1, 4096, 390), (2, 1, 8192, 600)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            ttft_max_chunk: 2048,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_cmf = add_active_decoder(&mut cap_mix_fb, 1, 256, 255);
+    let seed_p = add_stream_gap_prompt(&mut cap_mix_fb, &[d_cmf], 5, 16_384, None);
+    let seed_plan = cap_mix_fb.plan().unwrap();
+    assert_eq!((seed_plan.kind, seed_plan.token_capacity), (GraphKind::Prefill, 256));
+    let scf = Fence(cap_mix_fb.submitted.0 + 1);
+    cap_mix_fb.commit(&seed_plan, scf).unwrap();
+    cap_mix_fb.advance_to(cap_mix_fb.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut cap_mix_fb, &seed_plan, scf, 0, true, ExecutionTiming::default());
+    cap_mix_fb.cancel(seed_p).unwrap();
+    assert!(cap_mix_fb.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    let _p_cmf = add_stream_gap_prompt(&mut cap_mix_fb, &[d_cmf], 6, 16_384, None);
+    cap_mix_fb.stream_gap_flushed = true;
+    let cmf_plan = cap_mix_fb.plan().unwrap();
+    assert_eq!(
+        (cmf_plan.kind, cmf_plan.token_capacity, cmf_plan.origin),
+        (GraphKind::Prefill, 256, PlanOrigin::Discovery),
+        "stream_gap_choice_or_fallback must reject Mixed(2, 1, 4096) exceeding ttft_max_chunk=2048"
+    );
+
+    // 2b. When solo catalog starts at 4096 (325 ms <= 380 ms) alongside over-cap Mixed(2, 1, 4096)
+    //     (390 ms <= 500 ms) and oversized ordinary Mixed(2, 1, 8192) (600 ms > 500 ms) under
+    //     ttft_max_chunk = 2048, fallback rejects over-cap Mixed(4096) and retries uncapped solo
+    //     to pick fitting Prefill(4096).
+    let mut cap_mix_solo = stream_gap_engine(
+        &[(1, 100)],
+        &[(4096, 325), (8192, 700)],
+        &[(4096, 340), (8192, 720)],
+        &[(2, 1, 4096, 390), (2, 1, 8192, 600)],
+        &[],
+        &[],
+        PolicyConfig {
+            token_fairness: 0.0,
+            ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 500.0,
+            ttft_max_chunk: 2048,
+            ..PolicyConfig::throughput()
+        },
+    );
+    let d_cms = add_active_decoder(&mut cap_mix_solo, 1, 256, 255);
+    let _p_cms = add_stream_gap_prompt(&mut cap_mix_solo, &[d_cms], 7, 16_384, None);
+    let cms_plan = cap_mix_solo.plan().unwrap();
+    assert_eq!(
+        (cms_plan.kind, cms_plan.token_capacity),
+        (GraphKind::Prefill, 4096),
+        "over-ttft_max_chunk Mixed(4096) must not leak through fallback ahead of uncapped solo retry"
+    );
 }

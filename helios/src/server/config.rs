@@ -501,6 +501,7 @@ impl Bootstrap {
             ("scheduler_decode_age_price", &mut scheduling_policy.decode_age_price, false),
             ("scheduler_adaptation_ms", &mut scheduling_policy.adaptation_ms, true),
             ("scheduler_ttft_target_ms", &mut scheduling_policy.ttft_target_ms, false),
+            ("scheduler_ttft_stream_gap_ms", &mut scheduling_policy.ttft_stream_gap_ms, false),
         ] {
             if let Some(value) = object.get(name) {
                 reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
@@ -1379,14 +1380,22 @@ mod tests {
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
-        for preference in ["balanced", "throughput"] {
+        for preference in ["balanced", "throughput", "interactive"] {
             let mut configured = legacy.clone();
             configured["scheduler_policy"] = preference.into();
             let defaults = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
             assert_eq!(defaults.server.scheduling_policy.terminal_value, 256.0);
             assert_eq!(defaults.server.scheduling_policy.terminal_age_price, 1.0);
             assert_eq!(defaults.server.scheduling_policy.checkpoint_extra_work_fraction, 0.05);
-            if preference == "balanced" {
+            assert_eq!(
+                defaults.server.scheduling_policy.ttft_target_ms,
+                if preference == "interactive" { 50.0 } else { 0.0 }
+            );
+            assert_eq!(
+                defaults.server.scheduling_policy.ttft_stream_gap_ms,
+                if preference == "interactive" { 500.0 } else { 0.0 }
+            );
+            if preference == "balanced" || preference == "interactive" {
                 assert_eq!(
                     defaults.server.diffusion_scheduling_policy,
                     crate::scheduler::DiffusionPolicyConfig::default()
@@ -1413,7 +1422,12 @@ mod tests {
                 overrides["scheduler_checkpoint_extra_work_fraction"] = invalid;
                 assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_checkpoint_extra_work_fraction"));
             }
-            for key in ["scheduler_terminal_value", "scheduler_terminal_age_price"] {
+            let default_gap = if preference == "interactive" { 500.0 } else { 0.0 };
+            for key in [
+                "scheduler_terminal_value",
+                "scheduler_terminal_age_price",
+                "scheduler_ttft_stream_gap_ms",
+            ] {
                 for number in [0.0, 0.5, 512.0] {
                     let mut overrides = configured.clone();
                     overrides[key] = number.into();
@@ -1422,6 +1436,8 @@ mod tests {
                         if key == "scheduler_terminal_value" { number } else { 256.0 });
                     assert_eq!(loaded.server.scheduling_policy.terminal_age_price,
                         if key == "scheduler_terminal_age_price" { number } else { 1.0 });
+                    assert_eq!(loaded.server.scheduling_policy.ttft_stream_gap_ms,
+                        if key == "scheduler_ttft_stream_gap_ms" { number } else { default_gap });
                 }
                 for invalid in [json!(-1), json!("NaN"), json!(null)] {
                     let mut overrides = configured.clone();

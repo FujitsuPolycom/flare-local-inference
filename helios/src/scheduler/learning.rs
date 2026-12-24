@@ -5,7 +5,7 @@
 
 //! Cost-bounded acquisition of request-local speculative yield observations.
 
-use super::{policy::{Candidate, CurveCache, bits}, utility::LaneValue, *};
+use super::{policy::{Candidate, CurveCache, StreamGapBudget, bits}, utility::LaneValue, *};
 
 impl RequestScheduler {
     #[cfg(test)]
@@ -13,8 +13,15 @@ impl RequestScheduler {
         self.proposal_forecast_tokens(request, batch, width, true)
     }
 
+    #[cfg(test)]
     pub(super) fn acceptance_probe(&self, ordinary: Candidate,
         values: &[LaneValue; REQUEST_LANES], age_price: f64) -> Option<Candidate> {
+        self.acceptance_probe_with_stream_gap(ordinary, values, age_price, None)
+    }
+
+    pub(super) fn acceptance_probe_with_stream_gap(&self, ordinary: Candidate,
+        values: &[LaneValue; REQUEST_LANES], age_price: f64,
+        stream_gap: Option<StreamGapBudget>) -> Option<Candidate> {
         let mut candidates = Vec::new();
         let mut curves = CurveCache::new(true);
         self.packed_round_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves);
@@ -51,6 +58,9 @@ impl RequestScheduler {
         let ucb = candidates[..count].iter().copied()
             .filter(|candidate| {
                 candidate.rate.duration_ns != 0
+                    && stream_gap.is_none_or(|b| {
+                        !b.exceeds(candidate) && !self.exceeds_live_mixed_stream_gap(candidate, b)
+                    })
                     && candidate.rate.compare(ordinary.rate).is_gt()
             })
             .map(|candidate| (candidate, widths(candidate, true)))
