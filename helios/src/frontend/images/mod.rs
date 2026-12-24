@@ -24,6 +24,7 @@ pub use conditioned::{
     ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput, VideoClipSource,
 };
 pub(crate) mod packing;
+pub(crate) mod vision_sidecar;
 mod patches;
 mod patch_merge;
 pub(crate) mod max_side_patch_merge;
@@ -261,6 +262,9 @@ pub struct ProcessedImages {
     pub interpolation_indices: Vec<[i64; 4]>,
     pub interpolation_weights: Vec<[f32; 4]>,
     pub cu_seqlens: Vec<i32>,
+    /// Optional raw little-endian BF16 `[tokens, hidden_dim]` features returned by an external
+    /// vision encoder sidecar when the loaded core omits local vision encoder weights.
+    pub precomputed_features: Option<Vec<u8>>,
 }
 
 impl ProcessedImages {
@@ -835,8 +839,14 @@ impl ImageProcessor {
 
     pub fn process_one(&self, image: &RgbImage) -> Result<ProcessedImages> {
         let images = self.process(std::slice::from_ref(image))?;
-        self.counts.prepared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.record_prepared();
         Ok(images)
+    }
+
+    pub(super) fn record_prepared(&self) {
+        self.counts
+            .prepared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn preparation_counts(&self) -> ImagePreparationCounts {

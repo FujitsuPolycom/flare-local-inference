@@ -43,6 +43,7 @@ pub struct Settings {
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
+    pub vision_endpoint: Option<String>,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
@@ -281,6 +282,7 @@ impl Settings {
         let wake_on_request = configuration
             .wake_on_request_override()
             .unwrap_or(sleep_on_idle.is_some());
+        let vision_endpoint = configuration.vision_endpoint()?;
         let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
         let allowed_origins = configuration.allowed_origins()?;
         let model_concurrency = configuration
@@ -358,6 +360,7 @@ impl Settings {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            vision_endpoint,
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,

@@ -50,6 +50,7 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub vision_endpoint: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -162,6 +163,7 @@ impl Configuration {
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
         configuration.allowed_origins()?;
+        configuration.vision_endpoint()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
             parse_embedding_storage(value, "defaults.embedding_table_storage")?;
         }
@@ -425,6 +427,15 @@ impl Configuration {
         self.server.wake_on_request.unwrap_or(false)
     }
 
+    pub fn vision_endpoint(&self) -> Result<Option<String>, Failure> {
+        nonempty(self.server.vision_endpoint.as_deref())
+            .map(|value| {
+                flare_helios::server::parse_vision_endpoint(value)
+                    .map_err(|error| format!("server.vision_endpoint: {error}").into())
+            })
+            .transpose()
+    }
+
     pub fn allowed_origins(&self) -> Result<Vec<String>, Failure> {
         let mut normalized = Vec::with_capacity(self.server.allowed_origins.len());
         for origin in &self.server.allowed_origins {
@@ -614,6 +625,21 @@ embedding_table_storage = "disk"
         assert_eq!(
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
+        );
+
+        // `[server] vision_endpoint` normalizes valid TCP endpoints and rejects invalid schemes/ports.
+        let vision_cfg =
+            Configuration::parse("[server]\nvision_endpoint = \"192.0.2.10:29868\"\n").unwrap();
+        assert_eq!(
+            vision_cfg.vision_endpoint().unwrap().as_deref(),
+            Some("tcp://192.0.2.10:29868")
+        );
+        assert!(
+            Configuration::parse("[server]\nvision_endpoint = \"http://192.0.2.10:29868\"\n")
+                .is_err()
+        );
+        assert!(
+            Configuration::parse("[server]\nvision_endpoint = \"tcp://192.0.2.10:0\"\n").is_err()
         );
     }
 }

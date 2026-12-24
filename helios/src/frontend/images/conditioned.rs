@@ -363,31 +363,33 @@ impl PreparedImageInput {
     }
 
     #[cfg(feature = "server")]
-    pub fn materialize_cached(
+    fn materialize_with_store(
         &self,
         store: Option<&flare_selene::input::InputStore>,
+        key: [u8; 32],
+        metadata: &'static [u8],
+        validate: impl Fn(&ProcessedImages) -> bool,
+        produce: impl FnOnce() -> Result<ProcessedImages>,
     ) -> Result<ProcessedImages> {
-        if let Some(record) = store.and_then(|s| s.get_blocking(self.identity, true)) {
-            if let Some(bytes) = &record.payload {
-                if let Ok(images) = ProcessedImages::decode(bytes) {
-                    if self.valid_processed(&images) {
-                        self.release_decoded();
-                        return Ok(images);
-                    }
-                }
+        if let Some(record) = store.and_then(|s| s.get_blocking(key, true)) {
+            if let Some(bytes) = &record.payload
+                && let Ok(images) = ProcessedImages::decode(bytes)
+                && validate(&images)
+            {
+                self.release_decoded();
+                return Ok(images);
             }
             if let Some(store) = store {
-                store.invalidate(self.identity);
+                store.invalidate(key);
             }
         }
-        let images = self.materialize()?;
+        let images = produce()?;
         if let Some(store) = store {
-            let metadata = &b"flare-prepared-image-v1"[..];
             let bytes = images
                 .encoded_len()?
                 .checked_add(metadata.len())
                 .ok_or("prepared image record extent overflows")?;
-            store.insert_with(self.identity, bytes as u64, || {
+            store.insert_with(key, bytes as u64, || {
                 Ok(flare_selene::input::PreparedInputRecord {
                     metadata: Arc::from(metadata),
                     payload: Some(Arc::new(images.encode()?)),
@@ -395,6 +397,20 @@ impl PreparedImageInput {
             })?;
         }
         Ok(images)
+    }
+
+    #[cfg(feature = "server")]
+    pub fn materialize_cached(
+        &self,
+        store: Option<&flare_selene::input::InputStore>,
+    ) -> Result<ProcessedImages> {
+        self.materialize_with_store(
+            store,
+            self.identity,
+            b"flare-prepared-image-v1",
+            |images| self.valid_processed(images),
+            || self.materialize(),
+        )
     }
 
     fn valid_processed(&self, images: &ProcessedImages) -> bool {
@@ -425,11 +441,142 @@ impl PreparedImageInput {
             vec![0, patches as i32]
         };
         images.geometry.as_slice() == [self.geometry]
+            && images.precomputed_features.is_none()
             && images.pixel_values.len() == patches * pixel_width
             && images.position_ids.len() == patches
             && images.interpolation_indices.len() == if interpolation { patches } else { 0 }
             && images.interpolation_weights.len() == if interpolation { patches } else { 0 }
             && images.cu_seqlens == sequences
+    }
+
+    fn offloaded_cache_identity(&self, hidden_dim: usize, endpoint: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"flare-offloaded-vision-v1\0");
+        hash.update(self.identity);
+        hash.update((hidden_dim as u64).to_le_bytes());
+        hash.update((endpoint.len() as u64).to_le_bytes());
+        hash.update(endpoint.as_bytes());
+        hash.finalize().into()
+    }
+
+    fn valid_offloaded(&self, images: &ProcessedImages, hidden_dim: usize) -> bool {
+        let Some(expected_bytes) = self
+            .geometry
+            .tokens
+            .checked_mul(hidden_dim)
+            .and_then(|v| v.checked_mul(2))
+        else {
+            return false;
+        };
+        images.geometry.as_slice() == [self.geometry]
+            && images.pixel_values.is_empty()
+            && images.position_ids.is_empty()
+            && images.interpolation_indices.is_empty()
+            && images.interpolation_weights.is_empty()
+            && images.cu_seqlens.is_empty()
+            && images.precomputed_features.as_deref().is_some_and(|bytes| {
+                bytes.len() == expected_bytes
+                    && bytes.len() <= super::vision_sidecar::MAX_RESPONSE_BYTES
+                    && super::vision_sidecar::bf16_all_finite(bytes)
+            })
+    }
+
+    fn load_still_image(&self) -> Result<RetainedDecoded> {
+        let image = match &self.source {
+            ImageSource::Decoded(image) => RetainedDecoded {
+                image: image.clone(),
+                _lease: None,
+            },
+            ImageSource::Encoded {
+                encoding,
+                bytes,
+                decoded,
+            } => {
+                let retained = decoded.lock().unwrap().take();
+                match retained {
+                    Some(image) => image,
+                    None => RetainedDecoded {
+                        image: Arc::new(self.processor.decode_encoded(*encoding, bytes)?),
+                        _lease: None,
+                    },
+                }
+            }
+            ImageSource::VideoChunk { .. } | ImageSource::VideoClip(_) => {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "offloaded vision sidecar does not support video inputs",
+                ));
+            }
+        };
+        if self.processor.semantic_identity(&image.image) != self.identity {
+            return Err("image source differs from its prompt description".into());
+        }
+        Ok(image)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn materialize_offloaded_cached(
+        &self,
+        store: Option<&flare_selene::input::InputStore>,
+        hidden_dim: usize,
+        client: &mut super::vision_sidecar::VisionSidecarClient,
+        stop: &std::sync::atomic::AtomicBool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<ProcessedImages> {
+        let key = self.offloaded_cache_identity(hidden_dim, client.endpoint());
+        self.materialize_with_store(
+            store,
+            key,
+            b"flare-prepared-image-v2",
+            |images| self.valid_offloaded(images, hidden_dim),
+            || self.materialize_offloaded(hidden_dim, client, stop, cancelled),
+        )
+    }
+
+    fn materialize_offloaded(
+        &self,
+        hidden_dim: usize,
+        client: &mut super::vision_sidecar::VisionSidecarClient,
+        stop: &std::sync::atomic::AtomicBool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<ProcessedImages> {
+        let image = self.load_still_image()?;
+        let (geometry, rgb) = self.processor.resized_rgb(&image.image)?;
+        drop(image);
+        if geometry != self.geometry {
+            return Err("resized image geometry differs from its prompt description".into());
+        }
+        let height = u32::try_from(geometry.height)
+            .map_err(|_| crate::Error::from("resized image height exceeds u32"))?;
+        let width = u32::try_from(geometry.width)
+            .map_err(|_| crate::Error::from("resized image width exceeds u32"))?;
+        let features = client
+            .encode_rgb8(&rgb, height, width, stop, cancelled)
+            .map_err(|err| {
+                crate::Error::admission(crate::AdmissionError::Unavailable, err.to_string())
+            })?;
+        drop(rgb);
+        if features.header.num_tokens as usize != geometry.tokens
+            || features.header.hidden_dim as usize != hidden_dim
+        {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Unavailable,
+                format!(
+                    "vision sidecar returned {}x{} features; core expects {}x{}",
+                    features.header.num_tokens,
+                    features.header.hidden_dim,
+                    geometry.tokens,
+                    hidden_dim
+                ),
+            ));
+        }
+        self.processor.record_prepared();
+        Ok(ProcessedImages {
+            geometry: vec![geometry],
+            precomputed_features: Some(features.bf16_bytes),
+            ..Default::default()
+        })
     }
 
     pub fn release_decoded(&self) {
@@ -556,30 +703,7 @@ impl PreparedImageInput {
                     .into(),
             );
         }
-        let image = match &self.source {
-            ImageSource::Decoded(image) => RetainedDecoded {
-                image: image.clone(),
-                _lease: None,
-            },
-            ImageSource::Encoded {
-                encoding,
-                bytes,
-                decoded,
-            } => {
-                let retained = decoded.lock().unwrap().take();
-                match retained {
-                    Some(image) => image,
-                    None => RetainedDecoded {
-                        image: Arc::new(self.processor.decode_encoded(*encoding, bytes)?),
-                        _lease: None,
-                    },
-                }
-            }
-            ImageSource::VideoChunk { .. } | ImageSource::VideoClip(_) => unreachable!(),
-        };
-        if self.processor.semantic_identity(&image.image) != self.identity {
-            return Err("image source differs from its prompt description".into());
-        }
+        let image = self.load_still_image()?;
         let result = self.processor.process_one(&image.image)?;
         if !self.valid_processed(&result) {
             return Err("image preprocessing differs from its prompt geometry".into());
@@ -1899,5 +2023,200 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("timestamp count"), "{err}");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn offloaded_sidecar_materializes_and_caches_bf16_features_in_input_store() {
+        use super::super::vision_sidecar::{
+            DTYPE_BF16, REQ_HEADER_BYTES, VisionResponseHeader, VisionSidecarClient,
+            pack_response_header, unpack_request_header,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let store = flare_selene::input::InputStore::start(
+            64 << 20,
+            None,
+            flare_selene::input::DiskBudget::new(0, 0),
+        )
+        .unwrap();
+        let proc = processor(ImageSettings::DeepseekRowMajor(
+            DeepseekRowMajorImageSettings {
+                min_pixels: 46656,
+                max_tokens: 1024,
+                max_width_height_ratio: None,
+            },
+        ));
+        let source = image(84, 84, 3);
+        let description = proc.describe_image(&source).unwrap();
+        let expected_tokens = description.geometry.tokens;
+        let expected_height = description.geometry.height as u32;
+        let expected_width = description.geometry.width as u32;
+        let hidden_dim = 16usize;
+        let expected_bf16 = [0x80u8, 0x3F].repeat(expected_tokens * hidden_dim);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = server_calls.clone();
+        let response_bytes = expected_bf16.clone();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_raw = [0u8; REQ_HEADER_BYTES];
+            conn.read_exact(&mut req_raw).unwrap();
+            let req = unpack_request_header(&req_raw).unwrap();
+            assert_eq!((req.height, req.width), (expected_height, expected_width));
+            let mut body = vec![0u8; req.rgb8_len as usize];
+            conn.read_exact(&mut body).unwrap();
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let rsp = VisionResponseHeader {
+                req_id: req.req_id,
+                num_tokens: expected_tokens as u32,
+                hidden_dim: hidden_dim as u32,
+                dtype: DTYPE_BF16,
+                elapsed_us: 250,
+            };
+            conn.write_all(&pack_response_header(rsp).unwrap()).unwrap();
+            conn.write_all(&response_bytes).unwrap();
+        });
+
+        let mut client = VisionSidecarClient::with_timeouts(
+            &format!("tcp://127.0.0.1:{port}"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let prepared = input(
+            proc.clone(),
+            proc.encoded_source(ImageEncoding::Png, png(&source), None),
+            description.clone(),
+        );
+        let first = prepared
+            .materialize_offloaded_cached(Some(&store), hidden_dim, &mut client, &stop, &cancelled)
+            .unwrap();
+        assert_eq!(first.precomputed_features.as_deref(), Some(expected_bf16.as_slice()));
+        assert!(first.pixel_values.is_empty());
+        assert_eq!(server_calls.load(Ordering::SeqCst), 1);
+
+        // Record v2 round-trip preserves precomputed_features and rejects truncation and oversize.
+        let encoded = first.encode().unwrap();
+        assert!(encoded.starts_with(b"FLAREIMG\x02"));
+        let decoded = ProcessedImages::decode(&encoded).unwrap();
+        assert_eq!(decoded.precomputed_features, first.precomputed_features);
+        assert!(ProcessedImages::decode(&encoded[..encoded.len() - 1]).is_err());
+        let mut oversized = ProcessedImages::default().encode().unwrap();
+        oversized[8] = 2; // FLAREIMG\x02
+        let over_len = super::super::vision_sidecar::MAX_RESPONSE_BYTES + 2;
+        oversized.extend_from_slice(&(over_len as u64).to_le_bytes());
+        oversized.resize(oversized.len() + over_len, 0);
+        assert!(ProcessedImages::decode(&oversized).is_err());
+
+        // Second call hits InputStore and skips both decode and sidecar TCP RTT.
+        let counts_after_first = proc.preparation_counts();
+        let second = prepared
+            .materialize_offloaded_cached(Some(&store), hidden_dim, &mut client, &stop, &cancelled)
+            .unwrap();
+        assert_eq!(second.precomputed_features, first.precomputed_features);
+        assert_eq!(proc.preparation_counts(), counts_after_first);
+        assert_eq!(server_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stats().hits, 1);
+
+        // Switching to a different endpoint hashes a distinct cache key (no stale disk reuse).
+        assert_ne!(
+            prepared.offloaded_cache_identity(hidden_dim, "127.0.0.1:29868"),
+            prepared.offloaded_cache_identity(hidden_dim, "192.0.2.10:29868")
+        );
+
+        server.join().unwrap();
+
+        // Corrupted InputStore record is invalidated and repaired via a fresh sidecar call,
+        // and mismatched sidecar num_tokens/hidden_dim is rejected cleanly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let repaired_bytes = expected_bf16.clone();
+        let server2 = std::thread::spawn(move || {
+            let (mut conn, _) = listener2.accept().unwrap();
+            // Request 1: valid repair response
+            let mut req_raw = [0u8; REQ_HEADER_BYTES];
+            conn.read_exact(&mut req_raw).unwrap();
+            let req = unpack_request_header(&req_raw).unwrap();
+            let mut body = vec![0u8; req.rgb8_len as usize];
+            conn.read_exact(&mut body).unwrap();
+            let rsp = VisionResponseHeader {
+                req_id: req.req_id,
+                num_tokens: expected_tokens as u32,
+                hidden_dim: hidden_dim as u32,
+                dtype: DTYPE_BF16,
+                elapsed_us: 10,
+            };
+            conn.write_all(&pack_response_header(rsp).unwrap()).unwrap();
+            conn.write_all(&repaired_bytes).unwrap();
+            // Request 2: wrong hidden_dim (8 instead of 16)
+            conn.read_exact(&mut req_raw).unwrap();
+            let req2 = unpack_request_header(&req_raw).unwrap();
+            let mut body2 = vec![0u8; req2.rgb8_len as usize];
+            conn.read_exact(&mut body2).unwrap();
+            let bad_rsp = VisionResponseHeader {
+                req_id: req2.req_id,
+                num_tokens: expected_tokens as u32,
+                hidden_dim: 8,
+                dtype: DTYPE_BF16,
+                elapsed_us: 10,
+            };
+            conn.write_all(&pack_response_header(bad_rsp).unwrap()).unwrap();
+            conn.write_all(&[0x80u8, 0x3F].repeat(expected_tokens * 8)).unwrap();
+        });
+        let mut client2 = VisionSidecarClient::with_timeouts(
+            &format!("tcp://127.0.0.1:{port2}"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let corrupt_key = prepared.offloaded_cache_identity(hidden_dim, client2.endpoint());
+        store.insert(
+            corrupt_key,
+            Arc::new(flare_selene::input::PreparedInputRecord {
+                metadata: Arc::from(&b"flare-prepared-image-v2"[..]),
+                payload: Some(Arc::new(b"FLAREIMG\x02corrupt".to_vec())),
+            }),
+        );
+        let repaired = prepared
+            .materialize_offloaded_cached(Some(&store), hidden_dim, &mut client2, &stop, &cancelled)
+            .unwrap();
+        assert_eq!(repaired.precomputed_features.as_deref(), Some(expected_bf16.as_slice()));
+        let mismatch_err = prepared
+            .materialize_offloaded_cached(None, hidden_dim, &mut client2, &stop, &cancelled)
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch_err.contains("vision sidecar returned"), "{mismatch_err}");
+        server2.join().unwrap();
+
+        // Video inputs are rejected by offloaded materialization.
+        let video_clip = Arc::new(VideoClipSource {
+            mp4_bytes: Arc::from(&b"mp4"[..]),
+            frame_count: 2,
+            src_width: 84,
+            src_height: 84,
+            target_width: 84,
+            target_height: 84,
+            chunk_frames: 2,
+            seek_plan: Arc::new(super::super::video::VideoSeekPlan {
+                sample_count: 2,
+                keep_indices: vec![0, 1],
+                closed_gop_keyframes: vec![0],
+            }),
+            window: Mutex::new(VecDeque::new()),
+        });
+        let video_input = input(proc, ImageSource::VideoClip(video_clip), description);
+        let video_err = video_input
+            .materialize_offloaded_cached(None, hidden_dim, &mut client, &stop, &cancelled)
+            .unwrap_err()
+            .to_string();
+        assert!(video_err.contains("does not support video"), "{video_err}");
     }
 }

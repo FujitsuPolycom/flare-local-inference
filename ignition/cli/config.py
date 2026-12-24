@@ -25,7 +25,8 @@ _SECTIONS = {
     "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
-               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
+               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
+               "vision_endpoint": str},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
     "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
                "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
@@ -53,6 +54,7 @@ _BUILT_IN = {
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
+    "server.vision_endpoint": "",
     "defaults.embedding_table_storage": "auto",
     "memory.reserve": "0",
     "memory.limit": "",
@@ -224,6 +226,47 @@ def _validate_browser_origin(text: str, what: str) -> None:
         raise UsageError(f"{what}: invalid host {host!r} in origin")
 
 
+def _validate_vision_endpoint(text: str, what: str) -> None:
+    """Validate `[server] vision_endpoint` matching Helios's `parse_vision_endpoint`."""
+    value = text.strip()
+    if not value:
+        return
+    if "://" in value:
+        scheme, rest = value.split("://", 1)
+        if scheme != "tcp":
+            raise UsageError(f'{what}: unsupported vision endpoint scheme {scheme!r}; expected "tcp"')
+    else:
+        rest = value
+    if "/" in rest:
+        hp, tail = rest.split("/", 1)
+        if tail:
+            raise UsageError(f"{what}: unexpected path component in vision endpoint {text!r}")
+        rest = hp
+    if not rest or any(ch.isspace() for ch in rest):
+        raise UsageError(f"{what}: invalid vision endpoint {text!r}")
+
+    def _check_port(port_str: str) -> None:
+        if not (port_str.isascii() and port_str.isdigit()) or not (1 <= int(port_str) <= 65535):
+            raise UsageError(f"{what}: invalid port in vision endpoint {text!r}")
+
+    if rest.startswith("["):
+        end = rest.find("]")
+        if end < 0:
+            raise UsageError(f"{what}: unclosed IPv6 bracket in vision endpoint {text!r}")
+        if not rest[1:end]:
+            raise UsageError(f"{what}: missing host in vision endpoint {text!r}")
+        suffix = rest[end + 1:]
+        if suffix:
+            if not suffix.startswith(":"):
+                raise UsageError(f"{what}: invalid IPv6 vision endpoint {text!r}")
+            _check_port(suffix[1:])
+    elif ":" in rest:
+        host, port_str = rest.rsplit(":", 1)
+        if not host or ":" in host:
+            raise UsageError(f"{what}: invalid host in vision endpoint {text!r}")
+        _check_port(port_str)
+
+
 def _validate_kv_cache_extend(text: str, what: str) -> None:
     """Validate `[memory] kv_cache_extend` matching `KvCacheExtend`."""
     value = text.strip()
@@ -368,6 +411,8 @@ class Configuration:
                     )
             if key == "sleep_on_idle_level" and value.strip().lower() not in ("", "auto", "1", "2"):
                 raise UsageError(f"{path}: sleep_on_idle_level in [{section}] must be 1, 2, or auto")
+            if key == "vision_endpoint":
+                _validate_vision_endpoint(value, f"{path}: vision_endpoint in [{section}]")
             if key in ("drain_on_shutdown", "max_age"):
                 text = value.strip()
                 if text in (("", "on", "off", "0") if key == "drain_on_shutdown" else ("", "off")):

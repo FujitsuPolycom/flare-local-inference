@@ -327,6 +327,10 @@ class Plan:
         return bool(self.parameters.vision and self.parameters.vision.language_model_only)
 
     @property
+    def offload_vision(self) -> bool:
+        return bool(self.parameters.vision and self.parameters.vision.offload_encoder)
+
+    @property
     def image_concurrency(self) -> int:
         if self.parameters.vision is None:
             return 0

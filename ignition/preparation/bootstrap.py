@@ -118,6 +118,10 @@ class BasePreparationConfig:
         return bool(self.parameters.vision and self.parameters.vision.language_model_only)
 
     @property
+    def offload_vision(self) -> bool:
+        return bool(self.parameters.vision and self.parameters.vision.offload_encoder)
+
+    @property
     def mixed_prefill(self) -> bool:
         return bool(self.parameters.mixed_prefill and self.parameters.mixed_prefill.enabled)
 

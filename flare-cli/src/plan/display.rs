@@ -116,6 +116,9 @@ impl fmt::Display for Plan {
             "Server       {} · {} scheduler",
             self.bind, self.scheduler_policy
         )?;
+        if let Some(endpoint) = &self.vision_endpoint {
+            writeln!(f, "Vision       {endpoint}")?;
+        }
         writeln!(
             f,
             "Context      {} tokens · prefill chunk {} {}",
