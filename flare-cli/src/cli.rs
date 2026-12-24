@@ -91,6 +91,8 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+    /// Update a standalone Flare installation created by install.sh or install.ps1.
+    Update(UpdateArgs),
     /// Run the interactive coding agent against a Flare server.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Code {
@@ -98,6 +100,25 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<std::ffi::OsString>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Release tag or version to install (for example `v0.8.0` or `0.8.0`); defaults to the latest release.
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<String>,
+
+    /// Check whether a newer release is available without modifying the installation.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Reinstall even when the installed binary already matches the target version.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Internal detached background auto-update check spawned by installer-managed binaries.
+    #[arg(long, hide = true, conflicts_with_all = ["version", "check", "force"])]
+    pub background: bool,
 }
 
 #[derive(Debug, Args)]
@@ -614,8 +635,7 @@ pub struct OrbitArgs {
 pub const DEFAULT_DISCOVER_SECONDS: u64 = 3;
 /// Default rendezvous TCP port used by `flare orbit prepare`.
 pub const DEFAULT_PREPARE_RENDEZVOUS_PORT: u16 = 29600;
-/// Default GitHub repository hosting Flare CLI release archives for `flare orbit update`.
-#[cfg(unix)]
+/// Default GitHub repository hosting Flare CLI release archives for `flare update` and `flare orbit update`.
 pub const DEFAULT_RELEASE_REPO: &str = "NVIDIA/hyperflare-inference";
 
 #[derive(Debug, Subcommand)]
@@ -4495,5 +4515,53 @@ mod cache_cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn update_cli_parses_defaults_and_options() {
+        let Command::Update(args) = Cli::try_parse_from(["flare", "update"]).unwrap().command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version, None);
+        assert!(!args.check);
+        assert!(!args.force);
+        assert!(!args.background);
+
+        let Command::Update(args) = Cli::try_parse_from([
+            "flare",
+            "update",
+            "--version",
+            "0.8.0",
+            "--check",
+            "--force",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version.as_deref(), Some("0.8.0"));
+        assert!(args.check);
+        assert!(args.force);
+        assert!(!args.background);
+
+        let Command::Update(args) = Cli::try_parse_from(["flare", "update", "--background"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version, None);
+        assert!(!args.check);
+        assert!(!args.force);
+        assert!(args.background);
+
+        assert!(
+            Cli::try_parse_from(["flare", "update", "--background", "--version", "0.8.0"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["flare", "update", "--background", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "update", "--background", "--force"]).is_err());
     }
 }

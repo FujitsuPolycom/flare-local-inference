@@ -167,10 +167,99 @@ jobs:
                   echo "::error::flare --version printed \"$reported\"; expected \"flare $VERSION\"."
                   exit 1
                 fi
-                for command in run agent orbit; do
+                for command in run agent orbit update; do
                   /opt/flare/flare "$command" --help > /dev/null
                 done'
           done
+      - name: Verify install.sh against the packaged Linux archive
+        run: |
+          python3 - <<'PY'
+          import hashlib, http.server, json, os, pathlib, socketserver, subprocess, tempfile, threading
+
+          version = os.environ["VERSION"]
+          archive_name = os.environ["ARCHIVE"]
+          archive_bytes = pathlib.Path(archive_name).read_bytes()
+          digest = hashlib.sha256(archive_bytes).hexdigest()
+          sums = f"{digest}  {archive_name}\n".encode()
+          tag = f"v{version}"
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/tag/{tag}":
+                      self.send_response(200)
+                      self.end_headers()
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+              def do_GET(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/tag/{tag}":
+                      self.send_response(200)
+                      self.end_headers()
+                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(sums)))
+                      self.end_headers()
+                      self.wfile.write(sums)
+                  elif self.path == f"/releases/download/{tag}/{archive_name}":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(archive_bytes)))
+                      self.end_headers()
+                      self.wfile.write(archive_bytes)
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      install_dir = pathlib.Path(tmp) / "install"
+                      bin_dir = pathlib.Path(tmp) / "bin"
+                      base_url = f"http://127.0.0.1:{port}/releases"
+                      subprocess.run(
+                          [
+                              "sh",
+                              "packaging/install.sh",
+                              "--install-dir", str(install_dir),
+                              "--bin-dir", str(bin_dir),
+                              "--release-base-url", base_url,
+                          ],
+                          check=True,
+                      )
+                      meta = json.loads((install_dir / "install.json").read_text())
+                      assert meta["method"] == "installer", meta
+                      assert meta["auto_update"] is True, meta
+                      assert meta["installed_version"] == version, meta
+                      reported = subprocess.check_output([str(bin_dir / "flare"), "--version"], text=True).strip()
+                      assert reported == f"flare {version}", reported
+                      assert (install_dir / "current" / "LICENSE").is_file()
+                      subprocess.run(
+                          [
+                              "sh",
+                              "packaging/install.sh",
+                              "--install-dir", str(install_dir),
+                              "--bin-dir", str(bin_dir),
+                              "--uninstall",
+                          ],
+                          check=True,
+                      )
+                      assert not (bin_dir / "flare").exists()
+                      assert not install_dir.exists()
+              finally:
+                  httpd.shutdown()
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: flare-linux-${{ matrix.arch }}
@@ -316,7 +405,7 @@ jobs:
           $reported = (& $cli --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "flare.exe --version failed with exit code $LASTEXITCODE." }
           if ($reported -ne "flare $env:VERSION") { throw "flare.exe --version printed `"$reported`"; expected `"flare $env:VERSION`"." }
-          foreach ($command in @('run', 'download', 'models')) {
+          foreach ($command in @('run', 'download', 'models', 'update')) {
               & $cli $command --help | Out-Null
               if ($LASTEXITCODE -ne 0) { throw "flare.exe $command --help failed with exit code $LASTEXITCODE." }
           }
@@ -351,6 +440,93 @@ jobs:
               if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
               Stop-Process -Id $desktop.Id -Force
           }
+      - name: Verify install.ps1 against the packaged Windows archive
+        run: |
+          @'
+          import hashlib, http.server, json, os, pathlib, socketserver, subprocess, tempfile, threading
+
+          version = os.environ["VERSION"]
+          archive_name = os.environ["ARCHIVE"]
+          archive_bytes = pathlib.Path(archive_name).read_bytes()
+          digest = hashlib.sha256(archive_bytes).hexdigest()
+          sums = f"{digest}  {archive_name}\n".encode()
+          tag = f"v{version}"
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+              def do_GET(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(sums)))
+                      self.end_headers()
+                      self.wfile.write(sums)
+                  elif self.path == f"/releases/download/{tag}/{archive_name}":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(archive_bytes)))
+                      self.end_headers()
+                      self.wfile.write(archive_bytes)
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      install_dir = pathlib.Path(tmp) / "Flare"
+                      base_url = f"http://127.0.0.1:{port}/releases"
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-ReleaseBaseUrl", base_url,
+                              "-NoPath",
+                              "-NoShortcut",
+                          ],
+                          check=True,
+                      )
+                      meta = json.loads((install_dir / "install.json").read_text(encoding="utf-8"))
+                      assert meta["method"] == "installer", meta
+                      assert meta["auto_update"] is True, meta
+                      assert meta["installed_version"] == version, meta
+                      reported = subprocess.check_output([str(install_dir / "flare.exe"), "--version"], text=True).strip()
+                      assert reported == f"flare {version}", reported
+                      assert (install_dir / "flare-app.exe").is_file()
+                      assert (install_dir / "LICENSE").is_file()
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-Uninstall",
+                          ],
+                          check=True,
+                      )
+                      assert not install_dir.exists()
+              finally:
+                  httpd.shutdown()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 verification failed with exit code $LASTEXITCODE." }
       - uses: actions/upload-artifact@v4
         with:
           name: flare-windows-${{ matrix.arch }}
@@ -407,10 +583,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: assets
           merge-multiple: true
+      - name: Generate SHA256SUMS and stage installers
+        run: |
+          (
+            cd assets
+            sha256sum \
+              flare-linux-amd64.tgz \
+              flare-linux-arm64.tgz \
+              flare-windows-amd64.zip \
+              flare-windows-arm64.zip > SHA256SUMS
+          )
+          cp packaging/install.sh assets/install.sh
+          cp packaging/install.ps1 assets/install.ps1
+          cat assets/SHA256SUMS
       # The release stays a draft until every asset is attached.
       - name: Publish the release
         env:
@@ -419,5 +609,6 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
             assets/flare-linux-amd64.tgz assets/flare-linux-arm64.tgz \
-            assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip
+            assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip \
+            assets/SHA256SUMS assets/install.sh assets/install.ps1
           gh release edit "$GITHUB_REF_NAME" --draft=false

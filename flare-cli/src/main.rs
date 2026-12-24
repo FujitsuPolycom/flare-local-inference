@@ -33,11 +33,14 @@ mod launch;
 mod orbit;
 mod parallax;
 mod plan;
+mod release;
+mod self_update;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
 
 use std::{
+    io::IsTerminal,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -72,6 +75,100 @@ fn main() -> std::process::ExitCode {
 /// Large TP directory cores and active serving connections exceed the common Unix 1024 default.
 const STARTUP_OPEN_FILE_LIMIT: u64 = 65_536;
 
+struct CommandUpdatePolicy {
+    background_update: bool,
+    non_run_swap_notice: bool,
+}
+
+fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
+    match command {
+        cli::Command::Run(run) => CommandUpdatePolicy {
+            background_update: !run.hub.offline && run.rank.is_none(),
+            // `Run` renders the `[    OK    ]` notice inside its own `StartupProgress::stderr()`.
+            non_run_swap_notice: false,
+        },
+        cli::Command::Plan(plan) => CommandUpdatePolicy {
+            background_update: !plan.load.hub.offline,
+            non_run_swap_notice: !plan.json,
+        },
+        cli::Command::Inspect(inspect) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !inspect.json,
+        },
+        cli::Command::Doctor(doctor) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !doctor.json,
+        },
+        cli::Command::Parallax(parallax) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !parallax.json,
+        },
+        cli::Command::Models(args) => match &args.command {
+            cli::CacheCommand::List(list) => CommandUpdatePolicy {
+                background_update: !list.offline,
+                non_run_swap_notice: !list.json,
+            },
+            cli::CacheCommand::Download(dl) => CommandUpdatePolicy {
+                background_update: !dl.hub.offline,
+                non_run_swap_notice: true,
+            },
+            cli::CacheCommand::Search(s) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !s.json,
+            },
+            cli::CacheCommand::Inspect(i) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !i.json,
+            },
+            cli::CacheCommand::Downloads(d) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !d.json,
+            },
+            cli::CacheCommand::Gc(g) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !g.json,
+            },
+            cli::CacheCommand::Select(_) | cli::CacheCommand::Remove(_) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: true,
+            },
+        },
+        cli::Command::Download(dl) => CommandUpdatePolicy {
+            background_update: !dl.hub.offline,
+            non_run_swap_notice: true,
+        },
+        cli::Command::Orbit(orbit) => CommandUpdatePolicy {
+            background_update: match &orbit.command {
+                cli::OrbitCommand::Run(run) => !run.serving.hub.offline,
+                cli::OrbitCommand::Push(push) => !push.serving.hub.offline,
+                _ => true,
+            },
+            non_run_swap_notice: true,
+        },
+        cli::Command::Trust { .. } => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: true,
+        },
+        cli::Command::Code { .. } => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: false,
+        },
+        cli::Command::Update(_)
+        | cli::Command::Agent(_)
+        | cli::Command::HardwareRevision { .. }
+        | cli::Command::HardwarePlan { .. }
+        | cli::Command::DeviceCapabilities { .. } => CommandUpdatePolicy {
+            background_update: false,
+            non_run_swap_notice: false,
+        },
+        #[cfg(unix)]
+        cli::Command::CheckpointTransport { .. } => CommandUpdatePolicy {
+            background_update: false,
+            non_run_swap_notice: false,
+        },
+    }
+}
+
 fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     flare_helios::raise_open_file_limit(STARTUP_OPEN_FILE_LIMIT);
     let matches = cli::Cli::command().get_matches();
@@ -105,8 +202,73 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     configuration
         .apply(&mut parsed, &matches, &home)
         .map_err(|error| error.to_string())?;
+    self_update::cleanup_stale_backups();
+    let update_policy = command_update_policy(&parsed.command);
+    let pending_swap_notice = if update_policy.non_run_swap_notice && std::io::stderr().is_terminal()
+    {
+        self_update::take_pending_swap_notice()
+    } else {
+        None
+    };
+    let is_run_command = matches!(&parsed.command, cli::Command::Run(_));
+    if update_policy.background_update && !is_run_command {
+        self_update::maybe_spawn_background_update(
+            configuration.updates.auto,
+            parsed.config.as_deref(),
+        );
+    }
+    if update_policy.non_run_swap_notice
+        && let Some(notice) = &pending_swap_notice
+    {
+        StartupProgress::stderr_rows()
+            .ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
+    }
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
+        cli::Command::Update(update_args) => {
+            let options = self_update::UpdateOptions {
+                version: update_args.version,
+                check: update_args.check,
+                force: update_args.force,
+                background: update_args.background,
+            };
+            if options.background {
+                let _ = self_update::run_update(&options, configuration.updates.auto);
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+            match self_update::run_update(&options, configuration.updates.auto)
+                .map_err(|e| e.to_string())?
+            {
+                self_update::UpdateOutcome::UpToDate { current, .. } => {
+                    println!("Flare {current} is up to date.");
+                }
+                self_update::UpdateOutcome::UpdateAvailable {
+                    current,
+                    latest,
+                    pinned,
+                    force,
+                } => {
+                    let cmd = match (pinned, force) {
+                        (true, true) => format!("flare update --version {latest} --force"),
+                        (true, false) => format!("flare update --version {latest}"),
+                        (false, true) => "flare update --force".to_owned(),
+                        (false, false) => "flare update".to_owned(),
+                    };
+                    if force && current == latest {
+                        println!("Reinstall requested: Flare {current} -> {latest} (run `{cmd}`).");
+                    } else {
+                        println!("Update available: Flare {current} -> {latest} (run `{cmd}`).");
+                    }
+                }
+                self_update::UpdateOutcome::Updated { from, to } => {
+                    println!("Updated Flare {from} -> {to}.");
+                    self_update::maybe_print_orbit_agent_note(&home);
+                }
+                self_update::UpdateOutcome::SkippedNotEligible
+                | self_update::UpdateOutcome::SkippedBusy => {}
+            }
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         cli::Command::Plan(plan) => {
             let json = plan.json;
             plan::run(plan.into_run(), &configuration, json, matches.subcommand_matches("plan").unwrap())?;
@@ -286,6 +448,18 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
+    // Claim the one-shot swap notice after fallible setup (such as API key loading)
+    // and before spawning the background updater so neither a startup error nor
+    // lock contention with the child hides or defers the notice.
+    if let Some(notice) = self_update::take_pending_swap_notice() {
+        progress.ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
+    }
+    if update_policy.background_update {
+        self_update::maybe_spawn_background_update(
+            configuration.updates.auto,
+            parsed.config.as_deref(),
+        );
+    }
     #[cfg(unix)]
     let mut launched = None;
     #[cfg(unix)]
@@ -2101,6 +2275,22 @@ mod tests {
         let single_err = super::validate_single_host_flags(&token_only).unwrap_err();
         assert!(single_err.contains("multi-host core"), "{single_err}");
         assert!(super::validate_single_host_flags(&make(&["flare", "run", "m.safetensors"])).is_ok());
+    }
+
+    #[test]
+    fn orbit_offline_disables_background_update() {
+        let parse = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv).unwrap().command;
+        let run_offline = parse(&["flare", "orbit", "run", "org/model", "--offline"]);
+        assert!(!super::command_update_policy(&run_offline).background_update);
+        let run_online = parse(&["flare", "orbit", "run", "org/model"]);
+        assert!(super::command_update_policy(&run_online).background_update);
+
+        let push_offline = parse(&[
+            "flare", "orbit", "push", "org/model", "--to", "node1", "--offline",
+        ]);
+        assert!(!super::command_update_policy(&push_offline).background_update);
+        let push_online = parse(&["flare", "orbit", "push", "org/model", "--to", "node1"]);
+        assert!(super::command_update_policy(&push_online).background_update);
     }
 }
 

@@ -56,6 +56,12 @@ Monitor live expert-movement and persistent-worker telemetry from a serving
 instance. Alias:
 .BR worker .
 .TP
+.B update
+Update a standalone Flare installation created by \fBinstall.sh\fR or
+\fBinstall.ps1\fR (identified by \fBinstall.json\fR) from official GitHub
+Releases verified with \fBSHA256SUMS\fR. Package-managed installations such as
+the Debian package are rejected; upgrade those through \fBapt\fR.
+.TP
 .B code
 Launch the built-in Linux coding agent interactive TUI (or run a single
 non-interactive turn via

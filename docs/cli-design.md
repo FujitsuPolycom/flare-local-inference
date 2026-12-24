@@ -70,16 +70,24 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
 - Serving & diagnostics: `run`, `plan`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
+- Standalone host updates: `update [--check] [--version VERSION] [--force]`
+  updates an installation created by `install.sh` or `install.ps1` (identified by
+  `install.json`) against official GitHub Releases verified with `SHA256SUMS`;
+  package-managed, Orbit-agent, container, and source builds are rejected.
+  Installer-managed hosts also run opportunistic background updates (controlled
+  by `[updates] auto`) and report a completed swap on next startup as an
+  `[    OK    ] Updated Flare.  <from> -> <to>` row.
 - Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
   TUI) and `code exec` (single non-interactive turn). Requires unprivileged
   user namespaces and `overlayfs`. Accepts `--url`, `--api-key`,
   `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`,
   `--reasoning-effort` (a level the connected server reports; the server default
   applies when omitted), and on `exec` `--json`, `--output-schema`,
-  `--output-lark`. The TUI footer names the effort each turn is served, shows the
-  whole model id while the row has room for it, and elides the id only when the
-  row is full; the `/effort` command lists the reported levels or selects another
-  for the rest of the session, which is not written to `config.toml`. Discovers
+  `--output-lark`. The TUI footer names the effort each turn is
+  served, shows the whole model id while the row has room for it, and elides the
+  id only when the row is full; the `/effort` command lists the reported levels or
+  selects another for the rest of the session, which is not written to
+  `config.toml`. Discovers
   Flare servers via `_ai-gateway._tcp.local.` mDNS unless `--url` is passed
   (never probing a fixed localhost port), inherits `[server]` authentication
   defaults (`api_key`, `api_key_file`) from `~/.config/flare/config.toml` or
@@ -722,14 +730,16 @@ below; additional optional keys are accepted when added manually:
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
+| `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
-`audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), and `[roce]`, ignoring unused keys
-everywhere except `[prefix_cache]` and `[roce]`, which enforce
+`audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
+and `[updates]`, ignoring unused keys
+everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
 `[memory]`, `[defaults] embedding_table_storage`, and the advisory

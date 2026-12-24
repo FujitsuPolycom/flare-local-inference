@@ -224,6 +224,7 @@ impl StartupProgress {
                 },
                 started: Instant::now(),
                 elapsed: Some(snapshot.elapsed),
+                show_timing: true,
                 completed: snapshot.completed,
                 total: snapshot.total,
             };
@@ -251,6 +252,7 @@ impl StartupProgress {
             },
             started: Instant::now(),
             elapsed: Some(snapshot.elapsed),
+            show_timing: true,
             completed: snapshot.completed,
             total: snapshot.total,
         };
@@ -295,6 +297,29 @@ impl StartupProgress {
     /// The startup banner is static, so no background worker needs to settle.
     pub fn finish_animation(&mut self) {}
 
+    /// Emit an already-completed `[    OK    ]` startup notice row without timing.
+    pub fn ok(&self, label: &str, detail: impl Into<String>) {
+        let state = State {
+            stage: StartupStage::Other,
+            label: label.to_owned(),
+            detail: detail.into(),
+            started: self.started,
+            elapsed: Some(Duration::ZERO),
+            show_timing: false,
+            completed: 0,
+            total: None,
+        };
+        if let Some(observation) = &self.observation {
+            observation.publish(&state, StartupStatus::Complete);
+        }
+        if self.enabled {
+            self.output
+                .lock()
+                .unwrap()
+                .write(&state, self.terminal, Status::Ok);
+        }
+    }
+
     /// Emit the final wall-clock startup row after the server is ready.
     pub fn complete(&self) {
         let elapsed = self.started.elapsed();
@@ -304,6 +329,7 @@ impl StartupProgress {
             detail: String::new(),
             started: self.started,
             elapsed: Some(elapsed),
+            show_timing: true,
             completed: 0,
             total: None,
         };
@@ -329,6 +355,7 @@ impl StartupProgress {
             detail: String::new(),
             started: Instant::now(),
             elapsed: None,
+            show_timing: true,
             completed: 0,
             total,
         }));
@@ -533,6 +560,7 @@ struct State {
     detail: String,
     started: Instant,
     elapsed: Option<Duration>,
+    show_timing: bool,
     completed: u64,
     total: Option<u64>,
 }
@@ -601,7 +629,11 @@ impl State {
         } else {
             format!("  {}", self.detail)
         };
-        let timing = format!("  {elapsed:.1}s");
+        let timing = if self.show_timing {
+            format!("  {elapsed:.1}s")
+        } else {
+            String::new()
+        };
         let width = if terminal {
             terminal_width()
         } else {
@@ -757,6 +789,31 @@ mod observation_tests {
         assert_eq!(snapshot.status, StartupStatus::Complete);
         assert_eq!(snapshot.label, "Startup complete");
         assert!(snapshot.detail.is_empty());
+    }
+    #[test]
+    fn ok_emits_completed_row_without_elapsed_timing() {
+        let (progress, observation) = StartupProgress::observed();
+        progress.ok("Updated Flare", "0.7.11 -> 0.8.0");
+        let snapshot = observation.snapshot().unwrap();
+        assert_eq!(snapshot.stage, StartupStage::Other);
+        assert_eq!(snapshot.status, StartupStatus::Complete);
+        assert_eq!(snapshot.label, "Updated Flare");
+        assert_eq!(snapshot.detail, "0.7.11 -> 0.8.0");
+
+        let state = State {
+            stage: StartupStage::Other,
+            label: "Updated Flare".into(),
+            detail: "0.7.11 -> 0.8.0".into(),
+            started: Instant::now(),
+            elapsed: Some(Duration::ZERO),
+            show_timing: false,
+            completed: 0,
+            total: None,
+        };
+        assert_eq!(
+            state.render(false, Status::Ok),
+            "[    OK    ] Updated Flare.  0.7.11 -> 0.8.0"
+        );
     }
 }
 

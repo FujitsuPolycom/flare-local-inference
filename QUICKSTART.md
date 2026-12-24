@@ -15,10 +15,27 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
 
 ## Before you start
 
-1. Download Flare for your CPU architecture from a
-   [binary release](docs/packaging-and-release.md#binary-releases), extract the
-   archive, and put its `flare` executable on your `PATH`. Alternatively, install a
-   [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
+1. Install Flare with the standalone GitHub Releases installer:
+
+   ```sh
+   # Linux (amd64 / arm64)
+   curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
+   ```
+
+   ```powershell
+   # Windows 11 (amd64 / arm64)
+   irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
+   ```
+
+   The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+   first tagged release published after these scripts are merged.
+
+   Standalone installations record `install.json` and update automatically in the
+   background (disable with `[updates] auto = false` in `~/.config/flare/config.toml`
+   or run `flare update` manually). Alternatively, extract a
+   [binary release](docs/packaging-and-release.md#binary-releases) manually or
+   install a [Debian package](docs/packaging-and-release.md#debian-package).
+   Check the installation:
 
    ```sh
    flare --version

@@ -393,6 +393,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
         ("roce", "traffic_class"): "106",
         ("preparation", "checkout"): '"/tmp/recipes"',
+        ("updates", "auto"): "false",
     }
     rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
     assert set(sample_values) == rust_pairs, (

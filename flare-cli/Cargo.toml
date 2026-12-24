@@ -28,6 +28,8 @@ flare-helios = { path = "../helios", features = ["runtime-core", "server"] }
 libc = "0.2.189"
 serde_json = "1.0"
 sha2 = "0.10.9"
+# Decompress release archives (.tgz on Linux, .zip deflate entries on Windows) during self-update.
+flate2 = "1.1.10"
 # Orbit agents fetch authenticated core chunks over HTTP.
 ureq = "3"
 libloading = "0.8.9"
@@ -38,10 +40,6 @@ tempfile = "3"
 
 [dev-dependencies]
 prost = "0.14"
-
-[target.'cfg(unix)'.dependencies]
-# Orbit agents extract Linux release .tgz archives during remote self-update.
-flate2 = "1.1.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 flare-code = { path = "../flare-code", default-features = false }

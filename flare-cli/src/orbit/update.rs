@@ -13,15 +13,21 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 
 use super::{Failure, constant_time_equal, hex, sha256, unhex32};
+use crate::release::{
+    BoundedReader, MAX_ARCHIVE_BYTES, MAX_EXPANDED_ARCHIVE_BYTES, c_str_field, discard_exact,
+    parse_pax_records, parse_tar_octal, read_full_block, verify_tar_checksum,
+};
+pub(crate) use crate::release::check_release_transport_compat;
+pub use crate::release::{normalize_tag, strip_version_prefix, validate_elf_binary};
+#[cfg(test)]
+use crate::release::parse_flare_version_output;
 
 /// Default GitHub REST API base URL.
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_EXPANDED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -76,66 +82,14 @@ pub fn validate_repo(repo: &str) -> Result<(&str, &str), Failure> {
     Ok((owner, name))
 }
 
-/// Normalize a user-supplied release tag or version (for example `0.2.0` -> `v0.2.0`).
-pub fn normalize_tag(version: &str) -> Result<String, Failure> {
-    let trimmed = version.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
-    {
-        return Err(format!("invalid release version {version:?}").into());
-    }
-    if trimmed.as_bytes()[0].is_ascii_digit() {
-        Ok(format!("v{trimmed}"))
-    } else {
-        Ok(trimmed.to_owned())
-    }
-}
-
-/// Strip a leading `v` from a version tag when followed by a digit (for example `v0.2.0` -> `0.2.0`).
-pub fn strip_version_prefix(tag: &str) -> &str {
-    match tag.strip_prefix('v') {
-        Some(rest) if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => rest,
-        _ => tag,
-    }
-}
-
-/// Map a node's `(os, arch)` tuple to the GitHub Release archive name published by `.github/workflows/release.yml`.
+/// Map a node's `(os, arch)` tuple to the Linux GitHub Release archive published by
+/// `.github/workflows/release.yml`.
 pub fn asset_name_for_platform(os: &str, arch: &str) -> Result<&'static str, Failure> {
-    match (os, arch) {
-        ("linux", "x86_64") => Ok("flare-linux-amd64.tgz"),
-        ("linux", "aarch64") => Ok("flare-linux-arm64.tgz"),
-        _ => Err(format!("no published Linux agent archive for {os}/{arch}").into()),
+    if os != "linux" {
+        return Err(format!("no published Linux agent archive for {os}/{arch}").into());
     }
-}
-
-/// Reject self-updates that would replace a transport-capable Linux x86_64 RoCE build with the
-/// published `flare-linux-amd64.tgz` binary (which is built without `--features roce`).
-pub(crate) fn check_release_transport_compat(
-    os: &str,
-    arch: &str,
-    roce_transport: bool,
-) -> Result<(), Failure> {
-    if os == "linux" && arch == "x86_64" && roce_transport {
-        return Err(
-            "refusing self-update on Linux x86_64 RoCE build: published flare-linux-amd64.tgz does not include --features roce; update manually with a RoCE-enabled binary and `flare agent install`"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-/// Parse `flare --version` output (`flare <VERSION>`).
-pub fn parse_flare_version_output(stdout: &str) -> Result<String, Failure> {
-    let trimmed = stdout.trim();
-    let version = trimmed
-        .strip_prefix("flare ")
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| format!("unexpected `flare --version` output: {trimmed:?}"))?;
-    Ok(version.to_owned())
+    crate::release::asset_name_for_platform(os, arch)
+        .map_err(|_| format!("no published Linux agent archive for {os}/{arch}").into())
 }
 
 fn http_agent(timeout: Duration, https_only: bool) -> ureq::Agent {
@@ -346,74 +300,6 @@ fn extract_flare_binary_from_tgz_with_limit(
     )
 }
 
-struct BoundedReader<R> {
-    inner: R,
-    read: u64,
-    limit: u64,
-}
-
-impl<R: Read> Read for BoundedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.read = self.read.saturating_add(n as u64);
-        if self.read > self.limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "decompressed release archive exceeds {}-byte limit",
-                    self.limit
-                ),
-            ));
-        }
-        Ok(n)
-    }
-}
-
-/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), extracting
-/// `path` and `size` overrides when present.
-fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
-    let mut path = None;
-    let mut size = None;
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let rest = &data[offset..];
-        let Some(space) = rest.iter().position(|&b| b == b' ') else {
-            return Err("invalid PAX extended header record: missing length delimiter".into());
-        };
-        let len_str = std::str::from_utf8(&rest[..space])
-            .map_err(|e| format!("invalid PAX record length UTF-8: {e}"))?;
-        let record_len: usize = len_str
-            .parse()
-            .map_err(|e| format!("invalid PAX record length {len_str:?}: {e}"))?;
-        if record_len <= space + 1 || record_len > rest.len() {
-            return Err(format!("invalid PAX record length {record_len}").into());
-        }
-        let record = &rest[..record_len];
-        if record.last() != Some(&b'\n') {
-            return Err("invalid PAX extended header record: missing trailing newline".into());
-        }
-        let kv = &record[space + 1..record.len() - 1];
-        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
-            let key = &kv[..eq];
-            let value = &kv[eq + 1..];
-            if key == b"path" {
-                let text = std::str::from_utf8(value)
-                    .map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
-                path = Some(text.to_owned());
-            } else if key == b"size" {
-                let text = std::str::from_utf8(value)
-                    .map_err(|e| format!("invalid PAX size UTF-8: {e}"))?;
-                let parsed: u64 = text
-                    .parse()
-                    .map_err(|e| format!("invalid PAX size {text:?}: {e}"))?;
-                size = Some(parsed);
-            }
-        }
-        offset += record_len;
-    }
-    Ok((path, size))
-}
-
 fn extract_flare_binary_from_tgz_with_limits(
     archive: &[u8],
     expected_os: &str,
@@ -527,109 +413,6 @@ fn extract_flare_binary_from_tgz_with_limits(
     }
 
     Err("release archive does not contain regular file flare/flare".into())
-}
-
-fn read_full_block(reader: &mut impl Read, buf: &mut [u8; 512]) -> Result<bool, Failure> {
-    let mut read = 0;
-    while read < buf.len() {
-        let n = reader.read(&mut buf[read..])?;
-        if n == 0 {
-            if read == 0 {
-                return Ok(false);
-            }
-            return Err("truncated tar header in release archive".into());
-        }
-        read += n;
-    }
-    Ok(true)
-}
-
-fn discard_exact(reader: &mut impl Read, mut remaining: u64) -> Result<(), Failure> {
-    let mut scratch = [0u8; 8192];
-    while remaining > 0 {
-        let chunk = (remaining as usize).min(scratch.len());
-        let n = reader.read(&mut scratch[..chunk])?;
-        if n == 0 {
-            return Err("truncated tar entry in release archive".into());
-        }
-        remaining -= n as u64;
-    }
-    Ok(())
-}
-
-fn c_str_field(bytes: &[u8]) -> &str {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end]).unwrap_or("")
-}
-
-fn parse_tar_octal(field: &[u8]) -> Result<u64, Failure> {
-    if field.first().copied() == Some(0x80) {
-        let mut value = 0u64;
-        for &b in &field[1..] {
-            value = value
-                .checked_mul(256)
-                .ok_or("tar binary size overflow")?
-                | u64::from(b);
-        }
-        return Ok(value);
-    }
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    let text = std::str::from_utf8(&field[..end])
-        .map_err(|e| format!("invalid non-UTF-8 tar octal field: {e}"))?
-        .trim();
-    if text.is_empty() {
-        return Ok(0);
-    }
-    u64::from_str_radix(text, 8).map_err(|e| format!("invalid tar octal field {text:?}: {e}").into())
-}
-
-fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), Failure> {
-    let stored = parse_tar_octal(&header[148..156])?;
-    let mut unsigned_sum = 0u64;
-    let mut signed_sum = 0i64;
-    for (index, &byte) in header.iter().enumerate() {
-        let value = if (148..156).contains(&index) {
-            b' '
-        } else {
-            byte
-        };
-        unsigned_sum += u64::from(value);
-        signed_sum += i64::from(value as i8);
-    }
-    if stored != unsigned_sum && stored as i64 != signed_sum {
-        return Err("corrupt tar header checksum in release archive".into());
-    }
-    Ok(())
-}
-
-/// Verify that a Linux binary is a 64-bit little-endian ELF matching `expected_arch`.
-pub fn validate_elf_binary(
-    bytes: &[u8],
-    expected_os: &str,
-    expected_arch: &str,
-) -> Result<(), Failure> {
-    if expected_os != "linux" {
-        return Err(format!("unsupported agent OS {expected_os:?}").into());
-    }
-    if bytes.len() < 20 || &bytes[0..4] != b"\x7fELF" {
-        return Err("extracted flare/flare is not an ELF executable".into());
-    }
-    if bytes[4] != 2 || bytes[5] != 1 {
-        return Err("extracted flare/flare is not a 64-bit little-endian ELF executable".into());
-    }
-    let expected_machine: u16 = match expected_arch {
-        "x86_64" => 62,  // EM_X86_64
-        "aarch64" => 183, // EM_AARCH64
-        _ => return Err(format!("unsupported Linux architecture {expected_arch:?}").into()),
-    };
-    let actual_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
-    if actual_machine != expected_machine {
-        return Err(format!(
-            "extracted flare/flare ELF architecture mismatch: expected {expected_arch} (e_machine={expected_machine}), got e_machine={actual_machine}"
-        )
-        .into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

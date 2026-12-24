@@ -29,6 +29,7 @@ pub struct Configuration {
     pub paths: Paths,
     pub roce: Roce,
     pub preparation: Preparation,
+    pub updates: Updates,
 }
 
 #[derive(Default, Deserialize)]
@@ -119,6 +120,14 @@ pub struct Paths {
 #[serde(default)]
 pub struct Preparation {
     pub checkout: Option<String>,
+}
+
+/// `[updates]`: host-side standalone update policy for binaries installed via `install.sh` or `install.ps1`.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    /// Override background auto-updates for standalone installer-managed hosts (`true` or `false`).
+    pub auto: Option<bool>,
 }
 
 impl Configuration {

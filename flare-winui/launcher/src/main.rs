@@ -3,12 +3,15 @@
 use std::{
     ffi::OsString,
     os::windows::{ffi::OsStringExt, process::CommandExt},
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     ptr,
 };
 use windows_sys::Win32::{
-    System::{Com::CoTaskMemFree, Threading::CREATE_NO_WINDOW},
+    System::{
+        Com::CoTaskMemFree,
+        Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS},
+    },
     UI::{
         Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
         WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
@@ -40,12 +43,33 @@ fn local_app_data() -> flare_launcher::Result<PathBuf> {
     }
     Ok(result)
 }
+fn maybe_trigger_standalone_background_update(launcher: &Path) {
+    let Some(dir) = launcher.parent() else {
+        return;
+    };
+    if !dir.join("install.json").is_file() {
+        return;
+    }
+    let cli = dir.join("flare.exe");
+    if !cli.is_file() {
+        return;
+    }
+    let _ = Command::new(&cli)
+        .args(["update", "--background"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn();
+}
+
 fn run() -> flare_launcher::Result<()> {
     let cwd = std::env::current_dir()?;
     let launcher = std::env::current_exe()?;
     if !launcher.is_absolute() {
         return Err("Launcher executable path is not absolute".into());
     }
+    maybe_trigger_standalone_background_update(&launcher);
     let parent = local_app_data()?
         .join("Flare/Desktop")
         .join(env!("FLARE_ARCH"));

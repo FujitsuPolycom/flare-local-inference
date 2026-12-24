@@ -37,6 +37,7 @@ _SECTIONS = {
               "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "cuda": str,
               "embedding_table_share": str},
     "roce": {"devices": list, "traffic_class": int},
+    "updates": {"auto": bool},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
@@ -77,6 +78,7 @@ _BUILT_IN = {
     "paths.embedding_table_share": "",
     "roce.devices": (),
     "roce.traffic_class": 0,
+    "updates.auto": True,
 }
 _SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|B)?)?", re.IGNORECASE)
 

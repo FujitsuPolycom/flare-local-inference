@@ -50,7 +50,7 @@ jobs:
             fi
             changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-code|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-code|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|packaging/install\.ps1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -240,7 +240,9 @@ jobs:
         run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
       - name: Test Windows desktop launcher
         if: runner.os == 'Windows'
-        run: cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
+        run: |
+          cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
+          cargo check --locked --manifest-path flare-winui/launcher/Cargo.toml --bins --target-dir flare-cli/target
       - name: Test native CLI
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
@@ -269,6 +271,101 @@ jobs:
           & $exe run C:\nonexistent\model.safetensors --rank 0 --rendezvous 127.0.0.1:29630 --prestaged
           if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported --prestaged multi-host serving" }
           $global:LASTEXITCODE = 0
+      - name: Verify install.ps1 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, http.server, io, json, pathlib, platform, socketserver, subprocess, tempfile, threading, zipfile
+
+          exe = pathlib.Path("flare-cli/target/release/flare.exe")
+          version_line = subprocess.check_output([str(exe), "--version"], text=True).strip()
+          version = version_line.split()[-1]
+          tag = f"v{version}"
+          machine = platform.machine().lower()
+          arch = "arm64" if machine in ("arm64", "aarch64") else "amd64"
+          archive_name = f"flare-windows-{arch}.zip"
+
+          buf = io.BytesIO()
+          with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("flare/flare.exe", exe.read_bytes())
+              zf.writestr("flare/LICENSE", b"Apache-2.0\n")
+              zf.writestr("flare/NOTICE", b"NVIDIA\n")
+          archive_bytes = buf.getvalue()
+          sums = f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n".encode()
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+              def do_GET(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(sums)))
+                      self.end_headers()
+                      self.wfile.write(sums)
+                  elif self.path == f"/releases/download/{tag}/{archive_name}":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(archive_bytes)))
+                      self.end_headers()
+                      self.wfile.write(archive_bytes)
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      install_dir = pathlib.Path(tmp) / "Flare"
+                      base_url = f"http://127.0.0.1:{port}/releases"
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-ReleaseBaseUrl", base_url,
+                              "-NoPath",
+                              "-NoShortcut",
+                          ],
+                          check=True,
+                      )
+                      meta = json.loads((install_dir / "install.json").read_text(encoding="utf-8"))
+                      assert meta["method"] == "installer", meta
+                      assert meta["installed_version"] == version, meta
+                      reported = subprocess.check_output([str(install_dir / "flare.exe"), "--version"], text=True).strip()
+                      assert reported == f"flare {version}", reported
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-Uninstall",
+                          ],
+                          check=True,
+                      )
+                      assert not install_dir.exists()
+              finally:
+                  httpd.shutdown()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 verification failed with exit code $LASTEXITCODE." }
 
   rdma:
     needs: changes
