@@ -57,6 +57,12 @@ def _add_shared_preparation_arguments(
         help="local GPUs for kernel tuning, starting with --gpus and followed by complete"
              " TP replicas; serving TP size is unchanged (default: serving GPUs)",
     )
+    advanced.add_argument(
+        "--compile-gpus", metavar="LIST",
+        help="local homogeneous GPUs for forward compilation in CompilePool (indices relative to"
+             " CUDA_VISIBLE_DEVICES when set, otherwise NVML indices); serving TP size is"
+             " unchanged (default: serving GPUs)",
+    )
     if not include_multi_host:
         subparser.set_defaults(roce_ring=False, roce_chain=False)
 

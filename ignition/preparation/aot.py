@@ -1615,7 +1615,7 @@ class ForwardCache:
     """Load complete compiled forwards before tracing the serving catalog."""
 
     def __init__(self, *, namespace, device, root=None, headroom_bytes=0, options=None, compile_workers=None,
-                 lock_gpu_clocks=False):
+                 compile_gpus=None, lock_gpu_clocks=False):
         runtime_patches.apply()
         import flashinfer
         from torch._inductor.codecache import torch_key
@@ -1623,6 +1623,7 @@ class ForwardCache:
         self.device = torch.device(device)
         self.headroom_bytes = headroom_bytes
         self.compile_workers = compile_workers
+        self.compile_gpus = compile_gpus
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
         from .kv_codec import effective_device_sm_count
@@ -1886,8 +1887,10 @@ class ForwardCache:
                 _CHECK_ONLY.reset(stage_check_token)
             if missing_items:
                 missing_items.sort(key=lambda unit: unit.priority)
+                compile_gpus = getattr(self, "compile_gpus", None)
+                pool_kwargs = {} if compile_gpus is None else {"compile_gpus": compile_gpus}
                 with CompilePool(self.device, headroom_bytes=self.headroom_bytes, options=self.options,
-                                 compile_workers=self.compile_workers) as compiler:
+                                 compile_workers=self.compile_workers, **pool_kwargs) as compiler:
                     def finish():
                         unit, bound, path = _completed(pending)
                         try:
@@ -2126,7 +2129,12 @@ class ForwardCache:
         """
         import torch.distributed as dist
         from ignition.progress import phase
-        from .compile_pool import CompilePool, allocate_workers, compiler_resources
+        from .compile_pool import (
+            CompilePool,
+            _resolve_effective_compile_gpus,
+            allocate_workers,
+            compiler_resources,
+        )
         from .inductor_tuning import InductorSelections
 
         group, ranks = coordinator.group, coordinator.ranks
@@ -2234,9 +2242,25 @@ class ForwardCache:
                 error = error or f"{type(failure).__name__}: {failure}"
             # Include every rank's retained cache-restoration owners and flushed CUDA caches in host memory admission.
             dist.barrier(group=group)
+            explicit_compile_gpus = getattr(self, "compile_gpus", None)
+            use_compile_gpus, effective_compile_gpus = _resolve_effective_compile_gpus(explicit_compile_gpus)
+            my_host = coordinator.hosts[share]
+            local_members = [index for index, host in enumerate(coordinator.hosts) if host == my_host]
+            local_rank = local_members.index(share)
+            local_world_size = len(local_members)
+            if use_compile_gpus:
+                helper_kwargs = {
+                    "compile_gpus": effective_compile_gpus,
+                    "rank": local_rank,
+                    "world_size": local_world_size,
+                }
+            elif effective_compile_gpus == ():
+                helper_kwargs = {"compile_gpus": ()}
+            else:
+                helper_kwargs = {}
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
-                    options=self.options, compile_workers=self.compile_workers)
+                    options=self.options, compile_workers=self.compile_workers, **helper_kwargs)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
@@ -2258,8 +2282,15 @@ class ForwardCache:
                     for borrower, forwards in zip(members, local):
                         assigned[borrower] = [(members[owner], index) for owner, index in forwards]
                 if workers[share]:
+                    if use_compile_gpus:
+                        pool_helper_kwargs = {
+                            **helper_kwargs,
+                            "per_gpu_capacities": getattr(resources, "per_gpu_capacities", None),
+                        }
+                    else:
+                        pool_helper_kwargs = helper_kwargs
                     compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share]))
+                        self.device, options=self.options, workers=workers[share], **pool_helper_kwargs))
                 loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
                          for owner, index in forwards if owner == share and borrower != share]
                 lent = {(work[index].item_key, work[index].variant) for _, index in loans}

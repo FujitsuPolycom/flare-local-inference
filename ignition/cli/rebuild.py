@@ -368,6 +368,7 @@ def rebuild(args) -> int:
                 explicit_flags=explicit_flags,
                 gpus_arg=args.gpus,
             )
+            compile_gpus_arg = getattr(args, "compile_gpus", None)
             plan = derive(
                 configuration,
                 model,
@@ -375,6 +376,7 @@ def rebuild(args) -> int:
                 gpus=gpus_arg,
                 parameters=parameters,
                 tuning_gpus=args.tuning_gpus,
+                **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
                 explicit_flags=explicit_flags,
             )
             if plan.world_size != importer.tensor_parallel:
@@ -389,6 +391,8 @@ def rebuild(args) -> int:
             parts.extend(plan.parameters.status_parts(plan.parameter_context))
             if plan.tuning_gpus:
                 parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
+            if plan.compile_gpus:
+                parts.append("compile GPUs " + planning.format_gpus(gpu.index for gpu in plan.compile_gpus))
             stage.update(" · ".join(parts))
 
         manifest = from_plan(model, plan)

@@ -1091,10 +1091,12 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 forward_ns = getattr(session, "forward_namespace", None)
                 if forward_ns is None:
                     forward_ns = session.namespace
+                session_compile_gpus = getattr(session, "compile_gpus", None)
                 cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
                                      headroom_bytes=getattr(session, "headroom_bytes", 0),
                                      options=compile_options,
                                      compile_workers=getattr(session, "requested_compile_workers", None),
+                                     **({"compile_gpus": session_compile_gpus} if session_compile_gpus is not None else {}),
                                      lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
                 forwards = {name: function for name, function in functions.items()
                             if name in names and signatures[name].kind in compile_kinds}

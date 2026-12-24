@@ -183,9 +183,12 @@ def run(args):
             parameters,
             vision=replace(parameters.vision, language_model_only=True, image_concurrency=None),
         )
+    compile_gpus_arg = getattr(args, "compile_gpus", None)
     plan = derive(
         configuration, model, Host.discover(), gpus=args.gpus, parameters=parameters,
-        tuning_gpus=args.tuning_gpus, explicit_flags=explicit,
+        tuning_gpus=args.tuning_gpus,
+        **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
+        explicit_flags=explicit,
     )
     plan = replace(plan, benchmark_selection=BenchmarkSelection(
         batches=settings.batches, contexts=settings.contexts, width=settings.width,

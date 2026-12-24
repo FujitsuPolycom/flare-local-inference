@@ -62,7 +62,7 @@ def _receive_embedding_tables(control, model, catalog, count):
 
 
 def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording,
-          extra_roots=(), initial_options=None):
+          extra_roots=(), initial_options=None, compile_gpus=None):
     import flare_heliopause
 
     flare_heliopause.bind_parent_lifetime(parent)
@@ -70,6 +70,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         from ignition import runtime_patches
+        from .compile_pool import bind_compile_gpus
         from .core_snapshot import bind_export_options
         from .source_identity import source_roots as bind_source_roots
 
@@ -79,6 +80,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
                                 timeout=_PREPARATION_TIMEOUT)
         recorder = storage = None
         with (bind_source_roots(extra_roots), bind_export_options(initial_options),
+              bind_compile_gpus(compile_gpus),
               local_progress_pair(connection, _PREPARATION_TIMEOUT)):
             if exporting:
                 from .module_images import ModuleImages
@@ -296,12 +298,20 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
 
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")
+    from .compile_pool import bind_compile_gpus, current_compile_gpus
     from .core_snapshot import _OPTIONS
     from .module_images import ModuleImages
     from .source_identity import current_source_roots
 
     extra_roots = current_source_roots()
     initial_options = _OPTIONS.get()
+    config_compile_gpus = getattr(config, "compile_gpus", None)
+    if config_compile_gpus is None:
+        compile_gpus = current_compile_gpus() or None
+    elif isinstance(config_compile_gpus, str):
+        compile_gpus = config_compile_gpus
+    else:
+        compile_gpus = tuple(config_compile_gpus)
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
     address = Path(rendezvous.name, "gloo").as_uri()
@@ -315,7 +325,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             controls.append(control)
             process = context.Process(target=_peer, args=(os.getpid(), snapshot, config, rank,
                 address, peer, child_control, prepare, core_storage is not None, recording,
-                extra_roots, initial_options),
+                extra_roots, initial_options, compile_gpus),
                 name=f"flare-rank-{rank}")
             try:
                 process.start()
@@ -337,7 +347,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             _use_loopback()
             dist.init_process_group("gloo", init_method=address, rank=0, world_size=len(config.devices),
                                     timeout=_PREPARATION_TIMEOUT)
-        with local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
+        with bind_compile_gpus(compile_gpus), local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
             model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
                             **({} if core_storage is None else {"core_storage": core_storage}))
         if getattr(config, "retain_graphs", False):

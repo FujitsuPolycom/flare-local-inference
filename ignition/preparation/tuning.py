@@ -94,7 +94,7 @@ class RecordedPreparationSession(PreparationSession):
     def __init__(self, *, device, checkpoint: str, workload_schema: str,
                  numerical_policy: str, search_limits=None, namespace=None, forward_namespace=None,
                  race_budget=None, coordinator=None, headroom_bytes=0, benchmark_storage=None,
-                 compile_workers=None, tuning_replica=None, autotune_effort="default",
+                 compile_workers=None, compile_gpus=None, tuning_replica=None, autotune_effort="default",
                  native_dense_activations=False, lock_gpu_clocks=False):
         if not isinstance(checkpoint, str) or not checkpoint:
             raise ValueError("tuning requires an exact checkpoint revision")
@@ -123,6 +123,7 @@ class RecordedPreparationSession(PreparationSession):
         self.headroom_bytes = headroom_bytes
         cpu_workers(compile_workers)
         self.requested_compile_workers = compile_workers
+        self.compile_gpus = compile_gpus
         self.tuning_replica = tuning_replica
         self._replica_coordinator = None
         self._coordinator = coordinator

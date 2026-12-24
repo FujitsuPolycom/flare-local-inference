@@ -37,6 +37,7 @@ class BasePreparationConfig:
     kernel_cache: Path | None = None
     tuning_replica: TuningReplica | None = None
     preparation_capabilities: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
+    compile_gpus: tuple[object, ...] | None = field(default=None, kw_only=True)
 
     @property
     def max_active(self) -> int:
@@ -132,6 +133,7 @@ def common_preparation_kwargs(plan, *, compile_forwards: bool | None = None, ker
     return {
         "parameters": parameters,
         "preparation_capabilities": preparation_capabilities(plan.recipe),
+        "compile_gpus": getattr(plan, "compile_gpus", ()) or None,
         "tuning_replica": plan.tuning_replica,
         "context": plan.declared_context,
         "snapshot_budget_bytes": plan.snapshots * plan.costs.state_row_bytes,

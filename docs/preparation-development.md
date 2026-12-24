@@ -363,7 +363,16 @@ across corresponding ranks of replicas.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and
-exchanging missing artifacts across hosts). While any rank compiles or closes
+exchanging missing artifacts across hosts). Local preparation may also supply
+homogeneous helper GPUs via `--compile-gpus` (propagated through `Plan`,
+`BasePreparationConfig`, `RecordedPreparationSession`, `bind_compile_gpus`, and
+`rank_group.prepare_group` to `ForwardCache` and `CompilePool`), which shards
+helper GPUs disjointly across local ranks, validates hardware parity
+fail-closed before and inside worker subprocesses, preserves each rank's
+logical CUDA ordinal through distinct `CUDA_VISIBLE_DEVICES` padding when
+enough distinct helper GPUs exist (falling back to ordinal 0 with standard
+device relocation on load otherwise), and bounds workers by per-GPU free VRAM,
+shared host RAM, and `--compile-workers`. While any rank compiles or closes
 its compiler pool, all ranks exchange compact heartbeat status tokens on the
 Gloo control group well below its timeout so multi-forward compilations do not
 expire waiting peers while preserving stall bounds, failure propagation, and

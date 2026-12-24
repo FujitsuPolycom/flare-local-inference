@@ -210,8 +210,8 @@ errors, and resolved values serialize into `PreparationManifest`.
   at concurrency 64).
 - **Prompt scoring & tuning resources.** `--prompt-logprobs` captures scored
   prefill graphs ([prompt scoring](logprobs-design.md#prompt-scoring)).
-  `--tuning-gpus`, `--compile-workers`, `--autotune-effort`, and
-  `--lock-gpu-clocks` are documented in
+  `--tuning-gpus`, `--compile-gpus`, `--compile-workers`, `--autotune-effort`,
+  and `--lock-gpu-clocks` are documented in
   [preparation resources](model-preparation.md#preparation-resources).
 
 #### Development without core export
@@ -755,7 +755,7 @@ reasoning-effort vocabulary with its served default, come from core metadata
 | Checkpoint, TP & concurrency | `MODEL`; `--gpus` count else smallest fitting TP; `--max-concurrency` > `[models.<name>]` > `[defaults]` > recipe; `--image-concurrency` = `min(4, max_concurrency)` |
 | Context, KV & prefix cache | Smaller of prepared ceiling and physical KV pool (after fixed memory, reserves, `--kv-cache-limit`, virtual extents); GPU prefix cache borrows KV backing on demand under extra-work allowance |
 | Headroom & margin | Prep: `1 GiB` (`128 MiB` if all GPUs `<= 16 GiB` Linux integrated SoCs) + `128 KiB`/token above `4,096`; serving margin: `64 MiB` |
-| Live state, buckets & tuning | One null row + recipe rows/slot; `1..=max_concurrency` rounded to recipe buckets; recipe defaults overridden by `--prefill-chunk-size`, `--no-mtp`, `--mtp-*`, `--compile-workers`, `--autotune-effort`, `--tuning-gpus` |
+| Live state, buckets & tuning | One null row + recipe rows/slot; `1..=max_concurrency` rounded to recipe buckets; recipe defaults overridden by `--prefill-chunk-size`, `--no-mtp`, `--mtp-*`, `--compile-workers`, `--autotune-effort`, `--tuning-gpus`, `--compile-gpus` |
 | RoCE devices & traffic class | Each host's `[roce] devices` and `traffic_class`; otherwise every eligible device and class 0. Ranks must agree on the class |
 | Toolkit, API key & sampling | `[paths] cuda` else non-Windows `CUDA_HOME` -> `/usr/local/cuda`; `--api-key-file` > `[server] api_key` (excluded from cores); recipe defaults + optional clamping ranges |
 

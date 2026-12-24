@@ -10,7 +10,7 @@ prefix snapshots borrow KV backing while retained; an idle snapshot slot costs
 no physical memory. Active requests need at least 8,192 tokens each.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 
@@ -173,16 +173,20 @@ def restrict_gpus(gpus: tuple[Gpu, ...], visible: str) -> tuple[Gpu, ...]:
     return tuple(replace(gpu, index=index) for index, gpu in enumerate(restricted))
 
 
-def parse_gpus(text: str) -> tuple[int, ...]:
+def parse_gpus(text: str, *, flag: str = "--gpus") -> tuple[int, ...]:
     """Parse `0`, `0,1`, or `0-3` into distinct GPU indices."""
     indices = []
     for part in text.split(","):
         first, dash, last = part.strip().partition("-")
         if not first.isdecimal() or (dash and not last.isdecimal()):
-            raise UsageError(f"--gpus expects indices such as 0, 0,1, or 0-3; got {text!r}")
-        indices.extend(range(int(first), int(last if dash else first) + 1))
+            raise UsageError(f"{flag} expects indices such as 0, 0,1, or 0-3; got {text!r}")
+        start = int(first)
+        end = int(last) if dash else start
+        if start > end:
+            raise UsageError(f"{flag} expects distinct indices in increasing ranges; got {text!r}")
+        indices.extend(range(start, end + 1))
     if not indices or len(set(indices)) != len(indices):
-        raise UsageError(f"--gpus expects distinct indices in increasing ranges; got {text!r}")
+        raise UsageError(f"{flag} expects distinct indices in increasing ranges; got {text!r}")
     return tuple(indices)
 
 
@@ -211,6 +215,7 @@ class Plan:
     tuning_replica: TuningReplica | None = None
     benchmark_selection: BenchmarkSelection | None = None
     lcm_shards: int | None = None
+    compile_gpus: tuple[Gpu, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
@@ -431,6 +436,7 @@ class Plan:
             "tensor_parallel": self.world_size,
             **param_dict,
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
+            "compile_gpus": [gpu.index for gpu in self.compile_gpus],
             "benchmark_selection": None if self.benchmark_selection is None else self.benchmark_selection.to_dict(),
             "context": self.context,
             "checkpoint_context": self.declared_context,

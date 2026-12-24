@@ -110,10 +110,18 @@ lives in `ignition/preparation/host_memory.py` (32 GiB/forward worker, 2 GiB
 single-worker floor; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
 2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
 growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
-tuning into memory-bounded jobs. See
+tuning into memory-bounded jobs. `--compile-gpus LIST` (local preparation only;
+indices relative to `CUDA_VISIBLE_DEVICES` when set, otherwise NVML indices)
+shards `CompilePool` forward compilation across homogeneous local GPUs without
+changing serving tensor parallelism: every helper GPU is validated fail-closed
+against the serving GPU hardware properties (compute capability, device model,
+SM count, opt-in shared memory, and memory topology), partitioned disjointly
+across local ranks, and bounded by per-GPU free VRAM, shared host RAM, and
+`--compile-workers`. Helper GPUs may include the serving GPUs but must stay
+disjoint from non-serving `--tuning-gpus` replicas. See
 [CLI flags](cli-design.md#31-ignition-command-line-flags) for
-`--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--gpus`, and
-runtime memory or capacity flags.
+`--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--compile-gpus`,
+`--gpus`, and runtime memory or capacity flags.
 
 ### Re-exporting with cached weights
 
