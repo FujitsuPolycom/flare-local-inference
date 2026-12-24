@@ -484,7 +484,7 @@ binds/verifies the feature, row-break, and end token IDs against
 `frontend.image_tokens`.
 For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
 `3`) declares the optional video feature placeholder token ID (validated within
-`input_vocabulary`, and permitted to equal `feature_token` for models that
+`input_vocabulary`, and permitted to equal `feature_token` for layouts that
 share one visual placeholder token across images and video);
 `CoreCapabilities::from_contract` derives input `Modality::Video` declaratively
 when `has_image_input`, `has_text_output`, and
@@ -495,10 +495,18 @@ live on `FrontendSettings.video` (field `7`, message `VideoInputSettings`:
 model-specific image profile. Load-time `validate_loaded_image_processor`
 enforces that `image_tokens.video_feature_token` and `FrontendSettings.video`
 are declared together (with `video_token_id` parity on profiles that carry one),
-and fails closed for image preparation profiles and layouts whose video
-preprocessing or multi-chunk layout expansion is not implemented (currently
-accepting `ImagePreparationKind::Qwen` paired with `ImageLayoutKind::Qwen` at
-`temporal_patch_size == 2` and `chunk_frames == 2`). Cores declaring
+enforces layout-specific placeholder and framing delimiter requirements (for
+`ImageLayoutKind::Glm`, `video_feature_token` must differ from `feature_token`,
+both must match single-token `<|video|>` and `<|image|>` tokenizer encodings,
+`TimestampedBracketed` framing requires distinct single-token
+`<|begin_of_image|>` and `<|end_of_image|>` markers, and expanded video chunk
+feature positions emit `feature_token` (`<|image|>`) even though unexpanded
+prompts carry `video_feature_token` (`<|video|>`)), and fails closed for image
+preparation profiles and layouts whose video preprocessing or multi-chunk layout
+expansion is not implemented (currently accepting `ImagePreparationKind::Qwen`
+paired with `ImageLayoutKind::Qwen` and `ImagePreparationKind::Glm` paired with
+`ImageLayoutKind::Glm`, each at `temporal_patch_size == 2` and
+`chunk_frames == 2`). Cores declaring
 `image_tokens.video_feature_token` reserve 256 MiB of
 transient device VRAM headroom for per-clip NVDEC sessions (matching the
 4096×2160 NVDEC decode cap) in both `memory::headroom` and

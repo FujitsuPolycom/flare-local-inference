@@ -442,7 +442,7 @@ enum Profile {
     Moonvit,
     Step,
     Radio,
-    Glm,
+    Glm(glm::Markers),
     PaddedGrid,
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
@@ -477,7 +477,7 @@ impl ImageProcessor {
             ImageSettings::Moonvit {} => Profile::Moonvit,
             ImageSettings::Step {} => Profile::Step,
             ImageSettings::Radio {} => Profile::Radio,
-            ImageSettings::Glm {} => Profile::Glm,
+            ImageSettings::Glm {} => Profile::Glm(glm::Markers::default()),
             ImageSettings::PaddedGrid {} => Profile::PaddedGrid,
             ImageSettings::AreaBudget(settings) => Profile::AreaBudget(area_budget::Processor::load(settings, limits)?),
             ImageSettings::MaxSidePatchMerge(settings) => {
@@ -515,7 +515,7 @@ impl ImageProcessor {
         // are not yet implemented; keep the generic wire contract independent of this gate.
         let supported = matches!(
             (&self.profile, cfg.temporal_patch_size, cfg.chunk_frames),
-            (Profile::Qwen(_), 2, 2)
+            (Profile::Qwen(_) | Profile::Glm(_), 2, 2)
         );
         if !supported {
             return Err(format!(
@@ -605,8 +605,19 @@ impl ImageProcessor {
         hash.finalize().into()
     }
 
-    /// Geometry of one video chunk (one `VISION` graph execution unit).
-    pub fn video_chunk_geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
+    /// Geometry of one video chunk (one `VISION` graph execution unit) within a clip of
+    /// `chunk_count` temporal chunks.
+    pub fn video_chunk_geometry(
+        &self,
+        width: usize,
+        height: usize,
+        chunk_count: usize,
+    ) -> Result<ImageGeometry> {
+        if chunk_count == 0 {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video must contain at least one temporal chunk",
+            ))));
+        }
         let cfg = self.video.ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new(
                 "prepared model does not declare video settings",
@@ -617,6 +628,7 @@ impl ImageProcessor {
                 qwen.patches
                     .geometry_with_bounds(width, height, cfg.min_pixels, cfg.max_pixels)
             }
+            Profile::Glm(_) => glm::video_geometry(self.limits, width, height, &cfg, chunk_count),
             _ => Err(Error::frontend(FrontendError::Input(Failure::new(
                 "prepared image profile does not support video inputs",
             )))),
@@ -630,12 +642,7 @@ impl ImageProcessor {
         height: usize,
         chunk_count: usize,
     ) -> Result<ImageGeometry> {
-        if chunk_count == 0 {
-            return Err(Error::frontend(FrontendError::Input(Failure::new(
-                "video must contain at least one temporal chunk",
-            ))));
-        }
-        let chunk = self.video_chunk_geometry(width, height)?;
+        let chunk = self.video_chunk_geometry(width, height, chunk_count)?;
         let patches = chunk.patches.checked_mul(chunk_count).ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new("patch count overflow")))
         })?;
@@ -649,6 +656,43 @@ impl ImageProcessor {
             patches,
             tokens,
         })
+    }
+
+    /// Target `(width, height)` passed to `VideoDecoder::decode_mp4_window` for each decoded
+    /// frame: full canvas for Qwen, or aspect-preserving pre-pad content dimensions for GLM.
+    pub(super) fn video_frame_target_size(
+        &self,
+        src_width: usize,
+        src_height: usize,
+        geometry: ImageGeometry,
+        chunk_count: usize,
+    ) -> Result<(usize, usize)> {
+        let cfg = self.video.ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new(
+                "prepared model does not declare video settings",
+            )))
+        })?;
+        match &self.profile {
+            Profile::Glm(_) => {
+                let aligned_frames = cfg.aligned_frames(chunk_count)?;
+                Ok(glm::video_content_size(
+                    src_width,
+                    src_height,
+                    geometry,
+                    aligned_frames,
+                    cfg.min_pixels,
+                ))
+            }
+            _ => Ok((geometry.width, geometry.height)),
+        }
+    }
+
+    /// Strategy for deriving per-chunk display timestamps during MP4 metadata probing.
+    pub(super) fn video_chunk_timestamp_mode(&self) -> video::ChunkTimestampMode {
+        match &self.profile {
+            Profile::Glm(_) => video::ChunkTimestampMode::ChunkStart,
+            _ => video::ChunkTimestampMode::Midpoint,
+        }
     }
 
     /// Lazily decode a bounded sub-window of sampled video frames on demand.
@@ -695,10 +739,15 @@ impl ImageProcessor {
     }
 
     /// Pack one video chunk into the vision graph input format for the active profile.
+    ///
+    /// Pass `clip_chunks = Some(chunk_count)` for raw source frames so clip-wide spatiotemporal
+    /// pixel budgets match `video_clip_geometry`, or `None` when frames were already resized to
+    /// `video_frame_target_size` by `VideoDecoder::decode_mp4_window`.
     pub fn process_video_chunk(
         &self,
         frames: &[&RgbImage],
         geometry: ImageGeometry,
+        clip_chunks: Option<usize>,
     ) -> Result<ProcessedImages> {
         let cfg = self.video.ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new(
@@ -715,6 +764,20 @@ impl ImageProcessor {
                 let first = frames[0];
                 let second = frames.get(1).copied().unwrap_or(first);
                 qwen.process_frame_pair(first, second, geometry)?
+            }
+            (Profile::Glm(_), 2, 2) => {
+                if frames.len() > 2 {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "GLM video chunk accepts at most two frames",
+                    ))));
+                }
+                let resize_budget = match clip_chunks {
+                    Some(chunks) => Some((cfg.aligned_frames(chunks)?, cfg.min_pixels)),
+                    None => None,
+                };
+                let first = frames[0];
+                let second = frames.get(1).copied().unwrap_or(first);
+                glm::process_frame_pair(self.limits, first, second, geometry, resize_budget)?
             }
             _ => {
                 return Err(Error::frontend(FrontendError::Input(Failure::new(
@@ -807,7 +870,7 @@ impl ImageProcessor {
             Profile::Moonvit => ImagePreparationKind::Moonvit,
             Profile::Step => ImagePreparationKind::Step,
             Profile::Radio => ImagePreparationKind::Radio,
-            Profile::Glm => ImagePreparationKind::Glm,
+            Profile::Glm(_) => ImagePreparationKind::Glm,
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
@@ -916,6 +979,40 @@ impl ImageProcessor {
         self.envelope()
             .ok_or("image preparation profile defines no envelope tokens")?
             .resolve(frontend)
+    }
+
+    pub(crate) fn resolve_glm_markers_uncached(
+        &self,
+        frontend: &Frontend,
+    ) -> Result<Option<glm::ResolvedMarkers>> {
+        match &self.profile {
+            Profile::Glm(_) => Ok(Some(glm::resolve_markers(frontend)?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn set_glm_markers(&mut self, resolved: glm::ResolvedMarkers) {
+        if let Profile::Glm(markers) = &mut self.profile {
+            markers.set(resolved);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_glm_markers(&self) -> Option<glm::ResolvedMarkers> {
+        match &self.profile {
+            Profile::Glm(markers) => markers.cached(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_glm_markers(
+        &self,
+        frontend: &Frontend,
+    ) -> Result<glm::ResolvedMarkers> {
+        match &self.profile {
+            Profile::Glm(markers) => markers.resolve(frontend),
+            _ => Err("image preparation profile defines no GLM markers".into()),
+        }
     }
 
     pub(crate) fn check_batch(&self, images: usize, patches: usize) -> Result<()> {
@@ -1340,7 +1437,7 @@ impl ImageProcessor {
             Profile::Moonvit => moonvit::geometry(self.limits, width, height),
             Profile::Step => step::geometry(self.limits, width, height),
             Profile::Radio => radio::geometry(self.limits, width, height),
-            Profile::Glm => glm::geometry(self.limits, width, height),
+            Profile::Glm(_) => glm::geometry(self.limits, width, height),
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
@@ -1356,7 +1453,7 @@ impl ImageProcessor {
             Profile::Moonvit => moonvit::resized_rgb(self.limits, image),
             Profile::Step => step::resized_rgb(self.limits, image),
             Profile::Radio => Err("RADIO resizing produces float32 pixels; use process".into()),
-            Profile::Glm => glm::resized_rgb(self.limits, image),
+            Profile::Glm(_) => glm::resized_rgb(self.limits, image),
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
@@ -1377,7 +1474,7 @@ impl ImageProcessor {
             Profile::Moonvit => moonvit::process(self.limits, images),
             Profile::Step => step::process(self.limits, images),
             Profile::Radio => radio::process(self.limits, images),
-            Profile::Glm => glm::process(self.limits, images),
+            Profile::Glm(_) => glm::process(self.limits, images),
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
@@ -1420,7 +1517,7 @@ impl ImageProcessor {
             Profile::Moonvit => Err("MoonViT image expansion requires its model contract".into()),
             Profile::Step => Err("Step image expansion requires its model contract".into()),
             Profile::Radio => Err("RADIO image expansion requires its model contract".into()),
-            Profile::Glm => Err("GLM image expansion requires its prepared layout".into()),
+            Profile::Glm(_) => Err("GLM image expansion requires its prepared layout".into()),
             Profile::PaddedGrid => Err("padded-grid image expansion requires its prepared layout".into()),
             Profile::AreaBudget(_) => {
                 Err("area-budget image expansion requires its prepared layout".into())

@@ -65,7 +65,11 @@ pub fn prepare_image_inputs(
             config.contract.frontend.image_tokens.as_ref(),
         )?,
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
-            frontend, processor, rendered, &images,
+            frontend,
+            processor,
+            rendered,
+            &images,
+            config.contract.frontend.position_dimensions,
         )?,
         Some(ImageLayoutKind::ClassToken) => crate::frontend::images::layouts::class_token::prepare_input(
             config.contract.frontend.image_tokens.as_ref()

@@ -2834,6 +2834,7 @@ mod observation_tests {
                 _: &[u8],
                 _: &VideoConfig,
                 _: ImageLimits,
+                _: crate::frontend::images::video::ChunkTimestampMode,
             ) -> Result<VideoTrackProbe> {
                 unreachable!()
             }

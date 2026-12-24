@@ -7841,6 +7841,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
             _bytes: &[u8],
             video: &VideoConfig,
             _limits: ImageLimits,
+            _timestamp_mode: crate::frontend::images::video::ChunkTimestampMode,
         ) -> Result<VideoTrackProbe> {
             Ok(VideoTrackProbe {
                 width: 64,

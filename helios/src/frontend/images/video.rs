@@ -106,6 +106,20 @@ impl VideoConfig {
             framing: settings.framing,
         })
     }
+
+    /// Total temporal frames covered by `chunk_count` temporal patches (`chunk_count * temporal_patch_size`).
+    pub fn aligned_frames(&self, chunk_count: usize) -> Result<usize> {
+        if chunk_count == 0 {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video must contain at least one temporal chunk",
+            ))));
+        }
+        chunk_count.checked_mul(self.temporal_patch_size).ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new(
+                "video frame count overflow",
+            )))
+        })
+    }
 }
 
 /// Immutable per-clip seek plan computed once during metadata-only admission so lazy windowed
@@ -181,9 +195,24 @@ pub fn sample_frame_indices(
     Ok(indices)
 }
 
-/// Compute midpoint millisecond timestamps per `chunk_frames` video chunk (padding trailing
-/// partial chunks with the final frame's timestamp, matching Qwen3VL `_calculate_timestamps`).
-pub fn chunk_timestamps_ms(frame_pts_secs: &[f64], chunk_frames: usize) -> Vec<u64> {
+/// Strategy for deriving per-chunk display timestamps from sampled frame PTS values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChunkTimestampMode {
+    /// Midpoint of each chunk's first and last frame PTS (padding trailing partial chunks with
+    /// the final frame's timestamp), matching Qwen3VL `_calculate_timestamps`.
+    #[default]
+    Midpoint,
+    /// First frame PTS of each chunk (`timestamps[::chunk_frames]`), matching
+    /// `Glm5NextProcessor.replace_video_token`.
+    ChunkStart,
+}
+
+/// Compute per-chunk millisecond timestamps from sampled frame PTS values under `mode`.
+pub fn chunk_timestamps_ms_for_mode(
+    frame_pts_secs: &[f64],
+    chunk_frames: usize,
+    mode: ChunkTimestampMode,
+) -> Vec<u64> {
     if frame_pts_secs.is_empty() || chunk_frames == 0 {
         return Vec::new();
     }
@@ -192,10 +221,15 @@ pub fn chunk_timestamps_ms(frame_pts_secs: &[f64], chunk_frames: usize) -> Vec<u
     let mut out = Vec::with_capacity(chunks);
     for chunk in 0..chunks {
         let first = frame_pts_secs[chunk * chunk_frames];
-        let end_idx = chunk * chunk_frames + chunk_frames - 1;
-        let second = frame_pts_secs.get(end_idx).copied().unwrap_or(last);
-        let avg = ((first + second) * 0.5).max(0.0);
-        out.push((avg * 1000.0).round() as u64);
+        let ts = match mode {
+            ChunkTimestampMode::Midpoint => {
+                let end_idx = chunk * chunk_frames + chunk_frames - 1;
+                let second = frame_pts_secs.get(end_idx).copied().unwrap_or(last);
+                (first + second) * 0.5
+            }
+            ChunkTimestampMode::ChunkStart => first,
+        };
+        out.push((ts.max(0.0) * 1000.0).round() as u64);
     }
     out
 }
@@ -498,6 +532,7 @@ pub(crate) trait VideoDecoder: Send + Sync {
         mp4_bytes: &[u8],
         cfg: &VideoConfig,
         limits: ImageLimits,
+        timestamp_mode: ChunkTimestampMode,
     ) -> Result<VideoTrackProbe>;
 
     /// Lazily decode a bounded sub-window `[start_frame .. start_frame + max_keep)` of sampled
@@ -683,6 +718,7 @@ impl VideoDecoder for NvdecVideoDecoder {
         mp4_bytes: &[u8],
         cfg: &VideoConfig,
         limits: ImageLimits,
+        timestamp_mode: ChunkTimestampMode,
     ) -> Result<VideoTrackProbe> {
         let demux_limits = self.demux_limits(limits);
         let track = tinymp4::demux_h264_mp4(mp4_bytes, &demux_limits).map_err(|e| {
@@ -706,7 +742,7 @@ impl VideoDecoder for NvdecVideoDecoder {
             .iter()
             .map(|&idx| track.raw_pts_to_secs(display_pts[idx]))
             .collect();
-        let chunk_timestamps_ms = chunk_timestamps_ms(&kept_pts_secs, cfg.chunk_frames);
+        let chunk_timestamps_ms = chunk_timestamps_ms_for_mode(&kept_pts_secs, cfg.chunk_frames, timestamp_mode);
         Ok(VideoTrackProbe {
             width: track.width as usize,
             height: track.height as usize,
@@ -880,9 +916,31 @@ mod tests {
     #[test]
     fn chunk_timestamps_match_midpoints_across_chunk_sizes() {
         let pts = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
-        assert_eq!(chunk_timestamps_ms(&pts, 2), vec![250, 1250, 2250]);
-        assert_eq!(chunk_timestamps_ms(&pts, 1), vec![0, 500, 1000, 1500, 2000, 2500]);
-        assert_eq!(chunk_timestamps_ms(&[0.0, 0.5, 1.0], 2), vec![250, 1000]);
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&pts, 2, ChunkTimestampMode::Midpoint),
+            vec![250, 1250, 2250]
+        );
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&pts, 1, ChunkTimestampMode::Midpoint),
+            vec![0, 500, 1000, 1500, 2000, 2500]
+        );
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&[0.0, 0.5, 1.0], 2, ChunkTimestampMode::Midpoint),
+            vec![250, 1000]
+        );
+        // ChunkStart mode selects each chunk's leading frame PTS (matching Glm5NextProcessor timestamps[::2]).
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&pts, 2, ChunkTimestampMode::ChunkStart),
+            vec![0, 1000, 2000]
+        );
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&[0.2, 0.7, 1.2, 1.7], 2, ChunkTimestampMode::ChunkStart),
+            vec![200, 1200]
+        );
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&[0.0, 0.5, 1.0], 2, ChunkTimestampMode::ChunkStart),
+            vec![0, 1000]
+        );
     }
 
     #[test]
@@ -1057,13 +1115,22 @@ mod tests {
             framing: VideoFramingKind::TimestampedBracketed,
         };
         let limits = ImageLimits::default();
-        let probe = decoder.probe_mp4(&mp4, &cfg, limits).expect("probe MP4");
+        let probe = decoder
+            .probe_mp4(&mp4, &cfg, limits, ChunkTimestampMode::Midpoint)
+            .expect("probe MP4");
         assert_eq!((probe.width, probe.height), (256, 192));
         assert_eq!(probe.seek_plan.keep_indices.len(), 18);
         assert_eq!(probe.seek_plan.closed_gop_keyframes, vec![0, 8, 16, 24, 32]);
         assert_eq!(
             probe.chunk_timestamps_ms,
             vec![250, 1250, 2250, 3250, 4250, 5250, 6250, 7250, 8250]
+        );
+        let glm_probe = decoder
+            .probe_mp4(&mp4, &cfg, limits, ChunkTimestampMode::ChunkStart)
+            .expect("probe MP4 chunk-start");
+        assert_eq!(
+            glm_probe.chunk_timestamps_ms,
+            vec![0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]
         );
 
         let full = decoder

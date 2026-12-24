@@ -983,6 +983,37 @@ pub(crate) fn validate_loaded_image_processor(
             .into());
         }
     }
+    let glm_markers = if let Some(frontend) = frontend {
+        processor.resolve_glm_markers_uncached(frontend)?
+    } else {
+        None
+    };
+    if let Some(resolved) = glm_markers {
+        let tokens = image_tokens
+            .ok_or("GLM image processor requires declared frontend.image_tokens")?;
+        if resolved.image_id != tokens.feature_token {
+            return Err(format!(
+                "GLM image placeholder token ID ({}) differs from declared frontend.image_tokens.feature_token ({})",
+                resolved.image_id, tokens.feature_token
+            )
+            .into());
+        }
+        if let Some(video_token) = tokens.video_feature_token {
+            if resolved.video_id != Some(video_token) {
+                return Err(format!(
+                    "GLM video placeholder token ID ({:?}) differs from declared frontend.image_tokens.video_feature_token ({video_token})",
+                    resolved.video_id
+                )
+                .into());
+            }
+            if processor.video_config().is_some_and(|cfg| {
+                cfg.framing
+                    == crate::frontend::images::video::VideoFramingKind::TimestampedBracketed
+            }) {
+                resolved.timestamp_delimiters()?;
+            }
+        }
+    }
     if let Some(video_token) = image_tokens.and_then(|layout| layout.video_feature_token) {
         if processor.video_config().is_none() {
             return Err(
@@ -990,11 +1021,22 @@ pub(crate) fn validate_loaded_image_processor(
                     .into(),
             );
         }
-        if model.contract.frontend.image_layout
-            != Some(crate::model::contract::ImageLayoutKind::Qwen)
-        {
+        if !matches!(
+            (
+                processor.preparation_kind(),
+                model.contract.frontend.image_layout,
+            ),
+            (
+                crate::model::contract::ImagePreparationKind::Qwen,
+                Some(crate::model::contract::ImageLayoutKind::Qwen),
+            ) | (
+                crate::model::contract::ImagePreparationKind::Glm,
+                Some(crate::model::contract::ImageLayoutKind::Glm),
+            )
+        ) {
             return Err(format!(
-                "image layout {:?} does not support prepared frontend video inputs",
+                "image preparation {:?} with layout {:?} does not support prepared frontend video inputs",
+                processor.preparation_kind(),
                 model.contract.frontend.image_layout
             )
             .into());
@@ -1007,11 +1049,26 @@ pub(crate) fn validate_loaded_image_processor(
             )
             .into());
         }
+        if model.contract.frontend.image_layout
+            == Some(crate::model::contract::ImageLayoutKind::Glm)
+        {
+            let tokens = image_tokens.expect("video_token comes from image_tokens");
+            if video_token == tokens.feature_token {
+                return Err(format!(
+                    "GLM frontend.image_tokens.video_feature_token ({video_token}) must differ from feature_token ({})",
+                    tokens.feature_token
+                )
+                .into());
+            }
+        }
     } else if processor.video_config().is_some() {
         return Err(
             "prepared frontend video settings require declared frontend.image_tokens.video_feature_token"
                 .into(),
         );
+    }
+    if let Some(resolved) = glm_markers {
+        processor.set_glm_markers(resolved);
     }
     Ok(())
 }
@@ -2612,5 +2669,254 @@ mod tests {
                 .to_string();
             assert!(err.contains("does not support video"), "{err}");
         }
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_accepts_glm_video_and_enforces_tokens() {
+        use crate::{
+            frontend::{
+                Asset, Frontend, FrontendAssets,
+                images::{
+                    ImageLimits, ImageSettings,
+                    video::{VideoFramingKind, VideoInputSettings},
+                },
+            },
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+        use serde_json::Map;
+        use sha2::{Digest, Sha256};
+
+        let make_frontend = |specials: &[&str]| {
+            static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "flare-glm-cfg-video-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let vocab: tokenizers::models::bpe::Vocab = (0..128)
+                .map(|id| ((id as u8 as char).to_string(), id))
+                .collect();
+            let model = tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap();
+            let mut tok = tokenizers::Tokenizer::new(model);
+            tok.add_special_tokens(
+                specials
+                    .iter()
+                    .map(|text| tokenizers::AddedToken::from(*text, true))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let asset = |name: &str, bytes: &[u8]| {
+                let path = root.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                }
+            };
+            let frontend = Frontend::load(
+                FrontendAssets {
+                    tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                    tokens: Default::default(),
+                    chat_template: Some(asset(
+                        "chat_template.jinja",
+                        b"{% mark %}{{ messages[0].content }}",
+                    )),
+                },
+                Map::new(),
+            )
+            .unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            frontend
+        };
+
+        let frontend = make_frontend(&[
+            "<|begin_of_image|>",
+            "<|end_of_image|>",
+            "<|begin_of_video|>",
+            "<|end_of_video|>",
+            "<|image|>",
+            "<|video|>",
+        ]);
+        let image_id = frontend.encode("<|image|>", false).unwrap()[0];
+        let video_id = frontend.encode("<|video|>", false).unwrap()[0];
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        model.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        model.contract.frontend.position_dimensions = 3;
+        model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: image_id,
+            video_feature_token: Some(video_id),
+            span: None,
+        });
+        model.contract.vision = VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 8192,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![64, 256, 1024, 4096, 16384, 32768],
+            patch_features: 0,
+        };
+
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels: 16 * 2 * 28 * 28,
+            max_pixels: 240_000 * 2 * 28 * 28,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let limits = ImageLimits {
+            max_images: 16,
+            max_patches_per_image: 32_768,
+            max_total_patches: 128_000,
+            patches_per_feature: 4,
+            ..Default::default()
+        };
+        let mut proc = ImageProcessor::load(ImageSettings::Glm {}, limits)
+            .unwrap()
+            .with_video_settings(Some(video_settings))
+            .unwrap();
+
+        // Rejecting before any successful bind leaves `proc` completely unmutated.
+        let mut missing_tokens_model = model.clone();
+        missing_tokens_model.contract.frontend.image_tokens = None;
+        let err = validate_loaded_image_processor(&missing_tokens_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("frontend.image_tokens"), "{err}");
+        assert!(proc.cached_glm_markers().is_none());
+
+        // Cross-paired Qwen layout with Glm video processor fails closed without mutating `proc`.
+        let mut cross_layout_model = model.clone();
+        cross_layout_model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        let err = validate_loaded_image_processor(&cross_layout_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support prepared frontend video inputs"), "{err}");
+        assert!(proc.cached_glm_markers().is_none());
+
+        validate_loaded_image_processor(&model, &mut proc, Some(&frontend)).unwrap();
+        let caps = CoreCapabilities::from_contract(
+            &model.contract,
+            &crate::model::testing::manifest(&model),
+        )
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(caps.accepts(Modality::Video));
+
+        // Startup validation caches resolved GLM markers on `proc` so request preparation reuses them.
+        let cached = proc.cached_glm_markers().expect("markers bound on success");
+        assert_eq!(cached.image_id, image_id);
+        assert_eq!(cached.video_id, Some(video_id));
+        assert!(cached.timestamp_delimiters().is_ok());
+
+        // Mismatched video_feature_token fails closed against tokenizer without altering cached markers.
+        let mut bad_token_model = model.clone();
+        bad_token_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = Some(video_id + 1);
+        let err = validate_loaded_image_processor(&bad_token_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("GLM video placeholder token ID"), "{err}");
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
+
+        // Missing <|begin_of_image|> / <|end_of_image|> fails closed for TimestampedBracketed
+        // and preserves the previously cached markers without partial mutation.
+        let no_delims = make_frontend(&["<|image|>", "<|video|>"]);
+        let mut model2 = model.clone();
+        model2.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: no_delims.encode("<|image|>", false).unwrap()[0],
+            video_feature_token: Some(no_delims.encode("<|video|>", false).unwrap()[0]),
+            span: None,
+        });
+        let err = validate_loaded_image_processor(&model2, &mut proc, Some(&no_delims))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("<|begin_of_image|>"), "{err}");
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
+
+        // Equal image and video tokens fail closed even when frontend is None.
+        let mut equal_token_model = model.clone();
+        equal_token_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = Some(image_id);
+        let err = validate_loaded_image_processor(&equal_token_model, &mut proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must differ from feature_token"), "{err}");
+
+        // Cross-paired (Qwen, Glm) and (Glm, Qwen) video preparation/layout combinations fail closed.
+        let mut qwen_proc = ImageProcessor::load(
+            ImageSettings::Qwen(crate::frontend::images::QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: image_id,
+                video_token_id: video_id,
+            }),
+            limits,
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap();
+        let mut qwen_prep_glm_layout = model.clone();
+        qwen_prep_glm_layout.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        qwen_prep_glm_layout.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        for fe in [Some(&frontend), None] {
+            let err = validate_loaded_image_processor(&qwen_prep_glm_layout, &mut qwen_proc, fe)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("does not support prepared frontend video inputs"),
+                "{err}"
+            );
+        }
+
+        let mut glm_prep_qwen_layout = model.clone();
+        glm_prep_qwen_layout.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        glm_prep_qwen_layout.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        for fe in [Some(&frontend), None] {
+            let err = validate_loaded_image_processor(&glm_prep_qwen_layout, &mut proc, fe)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("does not support prepared frontend video inputs"),
+                "{err}"
+            );
+            assert_eq!(proc.cached_glm_markers(), Some(cached));
+        }
+
+        // Missing video_feature_token rejects GLM video settings without mutating cached markers.
+        let mut image_only_model = model.clone();
+        image_only_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = None;
+        assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
     }
 }
