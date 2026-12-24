@@ -298,10 +298,11 @@ reused native serving source channels allow 30 minutes idle while receivers flus
 
 `--transfer-streams N` accepts `1..64` parallel TCP streams per destination file across
 available rails ([`flare-cli/src/orbit/controller.rs`](../flare-cli/src/orbit/controller.rs)),
-defaulting to `8` for `orbit push` (`stage_only`) or when `orbit run` stages a multi-host
-core from a non-rank-0 node. On `orbit run`, when the core is single-rank, controller-local,
-or already on rank zero, the controller appends `--transfer-streams 1` to `grant.serving`
-regardless of CLI or saved `transfer_streams` (see [TODO.txt](TODO.txt)).
+defaulting to `8` for `orbit push` (`stage_only`), multi-host `orbit run` serving ranks
+(`grant.serving`), and multi-host `orbit run` staging from a non-rank-0 node. Pre-launch
+agent staging from the controller or from rank zero stays on `1` stream over the single
+agent session while still passing the resolved serving stream count to `grant.serving` when
+`world > 1`. Single-rank `orbit run` appends `--transfer-streams 1` to `grant.serving`.
 
 ### Grants and security boundaries
 
