@@ -62,7 +62,7 @@ def _receive_embedding_tables(control, model, catalog, count):
 
 
 def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording,
-          extra_roots=(), initial_options=None, compile_gpus=None):
+          extra_roots=(), initial_options=None, compile_gpus=None, snapshot_options=None):
     import flare_heliopause
 
     flare_heliopause.bind_parent_lifetime(parent)
@@ -72,6 +72,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         from ignition import runtime_patches
         from .compile_pool import bind_compile_gpus
         from .core_snapshot import bind_export_options
+        from .prepared_weights import PreparedCoreSource
         from .source_identity import source_roots as bind_source_roots
 
         runtime_patches.apply()
@@ -79,9 +80,29 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=len(config.devices),
                                 timeout=_PREPARATION_TIMEOUT)
         recorder = storage = None
+        if isinstance(snapshot, PreparedCoreSource):
+            if snapshot_options is None:
+                snapshot_scope = snapshot.open(rank=rank)
+            else:
+                open_rank = snapshot_options["open_rank"]
+                load_ranks = snapshot_options["load_ranks"]
+                load_payloads = snapshot_options["load_payloads"]
+                target_rank = (
+                    open_rank
+                    if open_rank is not None
+                    else (rank if load_ranks else None)
+                )
+                snapshot_scope = snapshot.open(
+                    rank=target_rank,
+                    load_payloads=load_payloads,
+                    load_ranks=load_ranks,
+                )
+        else:
+            snapshot_scope = contextlib.nullcontext(snapshot)
         with (bind_source_roots(extra_roots), bind_export_options(initial_options),
               bind_compile_gpus(compile_gpus),
-              local_progress_pair(connection, _PREPARATION_TIMEOUT)):
+              local_progress_pair(connection, _PREPARATION_TIMEOUT),
+              snapshot_scope as rank_snapshot):
             if exporting:
                 from .module_images import ModuleImages
                 from .core_storage import CoreStorage
@@ -93,9 +114,9 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
                     torch.cuda.set_device(config.devices[rank])
                     storage = CoreStorage(rank=rank, world=len(config.devices), device=config.devices[rank])
                     with storage:
-                        model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, core_storage=storage)
+                        model = prepare(rank_snapshot, config, rank=rank, group=dist.group.WORLD, core_storage=storage)
             else:
-                model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD)
+                model = prepare(rank_snapshot, config, rank=rank, group=dist.group.WORLD)
         if getattr(config, "retain_graphs", False):
             model.export_manifest()
         else:
@@ -301,8 +322,20 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
     from .compile_pool import bind_compile_gpus, current_compile_gpus
     from .core_snapshot import _OPTIONS
     from .module_images import ModuleImages
+    from .prepared_weights import PreparedWeightImporter
     from .source_identity import current_source_roots
 
+    if isinstance(snapshot, PreparedWeightImporter):
+        snapshot._ensure_open()
+        worker_snapshot = snapshot.source
+        snapshot_options = {
+            "open_rank": snapshot._open_rank,
+            "load_payloads": snapshot._load_payloads,
+            "load_ranks": snapshot._load_ranks,
+        }
+    else:
+        worker_snapshot = snapshot
+        snapshot_options = None
     extra_roots = current_source_roots()
     initial_options = _OPTIONS.get()
     config_compile_gpus = getattr(config, "compile_gpus", None)
@@ -323,9 +356,9 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             connections.append(root)
             control, child_control = context.Pipe()
             controls.append(control)
-            process = context.Process(target=_peer, args=(os.getpid(), snapshot, config, rank,
+            process = context.Process(target=_peer, args=(os.getpid(), worker_snapshot, config, rank,
                 address, peer, child_control, prepare, core_storage is not None, recording,
-                extra_roots, initial_options, compile_gpus),
+                extra_roots, initial_options, compile_gpus, snapshot_options),
                 name=f"flare-rank-{rank}")
             try:
                 process.start()

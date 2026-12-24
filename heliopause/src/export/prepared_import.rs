@@ -929,6 +929,7 @@ struct PreparedCoreInner {
 
 impl PreparedCoreInner {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn open(
         source: &str,
         profiles: &str,
@@ -940,6 +941,35 @@ impl PreparedCoreInner {
         allow_initial_state: bool,
         load_payloads: bool,
         load_ranks: bool,
+    ) -> Result<Self> {
+        Self::open_with_identity(
+            source,
+            profiles,
+            cache_dir,
+            deployment,
+            tensor_parallel,
+            rank,
+            verify_payloads,
+            allow_initial_state,
+            load_payloads,
+            load_ranks,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_identity(
+        source: &str,
+        profiles: &str,
+        cache_dir: Option<&Path>,
+        deployment: Option<&str>,
+        tensor_parallel: Option<u32>,
+        rank: Option<u32>,
+        verify_payloads: bool,
+        allow_initial_state: bool,
+        load_payloads: bool,
+        load_ranks: bool,
+        expected_envelope_digest: Option<&str>,
     ) -> Result<Self> {
         if load_payloads && !load_ranks {
             return Err(invalid("loading payloads requires load_ranks=true"));
@@ -957,6 +987,14 @@ impl PreparedCoreInner {
             &publishers,
             protection::Selection::Catalog,
         )?;
+        if let Some(expected) = expected_envelope_digest {
+            let actual = PayloadId::from_bytes(catalog.envelope_digest()).to_hex();
+            if actual != expected {
+                return Err(invalid(format!(
+                    "reopened core envelope digest {actual} does not match expected {expected}"
+                )));
+            }
+        }
         let deployment_index = select_deployment_index(&catalog, deployment, tensor_parallel)?;
         let (verified, deployment_body) = if load_ranks {
             let verified = catalog.into_deployment(deployment_index, rank)?;
@@ -1334,6 +1372,7 @@ impl PreparedCoreInner {
         Ok(json!({
             "source_path": self.source_path.display().to_string(),
             "core_id": PayloadId::from_bytes(self.verified.core_id()).to_hex(),
+            "envelope_digest": PayloadId::from_bytes(self.verified.envelope_digest()).to_hex(),
             "model_identity": core.model_identity,
             "hardware_identity": core.hardware_identity,
             "publisher": publisher,
@@ -1525,7 +1564,7 @@ impl NativePreparedCore {
 }
 
 #[pyfunction]
-#[pyo3(signature = (source, profiles, *, cache=None, deployment=None, tensor_parallel=None, rank=None, verify_payloads=true, allow_initial_state=false, load_payloads=true, load_ranks=true))]
+#[pyo3(signature = (source, profiles, *, cache=None, deployment=None, tensor_parallel=None, rank=None, verify_payloads=true, allow_initial_state=false, load_payloads=true, load_ranks=true, expected_envelope_digest=None))]
 #[allow(clippy::too_many_arguments)]
 fn export_open_prepared_core(
     py: Python<'_>,
@@ -1539,10 +1578,11 @@ fn export_open_prepared_core(
     allow_initial_state: bool,
     load_payloads: bool,
     load_ranks: bool,
+    expected_envelope_digest: Option<String>,
 ) -> PyResult<NativePreparedCore> {
     let inner = py
         .detach(|| {
-            PreparedCoreInner::open(
+            PreparedCoreInner::open_with_identity(
                 &source,
                 &profiles,
                 cache.as_deref().map(Path::new),
@@ -1553,6 +1593,7 @@ fn export_open_prepared_core(
                 allow_initial_state,
                 load_payloads,
                 load_ranks,
+                expected_envelope_digest.as_deref(),
             )
         })
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -3281,5 +3322,155 @@ mod tests {
             assert_eq!(index.frontend, Some(expected_frontend), "{label}: frontend round-trip mismatch");
             assert_eq!(index.sampling_defaults, Some(expected_sampling), "{label}: sampling_defaults round-trip mismatch");
         }
+    }
+
+    #[test]
+    fn open_with_identity_rejects_replaced_core_with_same_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core_dir = tmp.path().join("signed-core");
+        let (key, profiles, pub_bytes) = test_signer();
+
+        let make_rank = |payload: &[u8]| {
+            let id = PayloadId::of(payload);
+            let rank = pwire::RankBody {
+                rank: 0,
+                deployment_id: "dep-0".into(),
+                context: Some(rwire::Context::default()),
+                allocations: vec![pwire::Allocation {
+                    name: "a0".into(),
+                    nbytes: payload.len() as u64,
+                    alignment: 16,
+                    address: Some(0x0800_0000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                }],
+                initializers: vec![pwire::Initializer {
+                    allocation: "a0".into(),
+                    destination_offset: 0,
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: payload.len() as u64,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                prepared_weights: Some(pwire::PreparedWeightCatalog {
+                    version: 1,
+                    views: vec![pwire::PreparedWeightView {
+                        name: "w".into(),
+                        group: "g".into(),
+                        dtype: "uint8".into(),
+                        element_bytes: 1,
+                        shape: vec![payload.len() as u64],
+                        stride: vec![1],
+                        layout_type: String::new(),
+                        allocation: 0,
+                        offset: 0,
+                        nbytes: payload.len() as u64,
+                        packing: None,
+                        sources: vec![],
+                        padding: vec![],
+                        statistics_domain: String::new(),
+                    }],
+                    unavailable: vec![],
+                }),
+                ..Default::default()
+            };
+            (
+                rank,
+                vec![(
+                    pwire::PayloadRole::Weights,
+                    "weights/w.bin".into(),
+                    payload.to_vec(),
+                )],
+            )
+        };
+
+        // First signed core.
+        write_test_core(
+            &core_dir,
+            &key,
+            pub_bytes,
+            vec![(
+                base_deployment("dep-0", 1, base_preparation_manifest(4, false)),
+                vec![make_rank(&[1u8; 16])],
+            )],
+            vec![],
+        );
+        let original = PreparedCoreInner::open(
+            core_dir.to_str().unwrap(),
+            &profiles,
+            None,
+            Some("dep-0"),
+            Some(1),
+            None,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        let original_meta = original.metadata_json().unwrap();
+        let expected_digest = original_meta["envelope_digest"]
+            .as_str()
+            .expect("envelope_digest must be a hex string")
+            .to_string();
+        assert_eq!(expected_digest.len(), 64);
+
+        // Matching digest reopens cleanly.
+        let reopened = PreparedCoreInner::open_with_identity(
+            core_dir.to_str().unwrap(),
+            &profiles,
+            None,
+            Some("dep-0"),
+            Some(1),
+            Some(0),
+            true,
+            false,
+            true,
+            true,
+            Some(&expected_digest),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.metadata_json().unwrap()["envelope_digest"].as_str(),
+            Some(expected_digest.as_str())
+        );
+
+        // Replace with a second valid signed core sharing publisher, deployment, TP, and core_id.
+        std::fs::remove_dir_all(&core_dir).unwrap();
+        write_test_core(
+            &core_dir,
+            &key,
+            pub_bytes,
+            vec![(
+                base_deployment("dep-0", 1, base_preparation_manifest(4, false)),
+                vec![make_rank(&[2u8; 16])],
+            )],
+            vec![],
+        );
+        let err = match PreparedCoreInner::open_with_identity(
+            core_dir.to_str().unwrap(),
+            &profiles,
+            None,
+            Some("dep-0"),
+            Some(1),
+            Some(0),
+            true,
+            false,
+            true,
+            true,
+            Some(&expected_digest),
+        ) {
+            Ok(_) => panic!("expected envelope digest mismatch after core replacement"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("envelope digest"),
+            "unexpected error: {err}"
+        );
     }
 }
