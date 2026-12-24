@@ -354,7 +354,17 @@ def test_age_continuation_satisfies_the_reference_poisson_equation():
         assert reward / mean == pytest.approx(expected_rate)
 
 
-@pytest.mark.parametrize("config", [(-1, 0, 1, 0), (0, -1, 1, 0), (0, 0, 0, 0), (0, 0, 1, -1)])
+@pytest.mark.parametrize(
+    "config",
+    [
+        (-1, 0, 1, 0),
+        (0, -1, 1, 0),
+        (0, 0, 0, 0),
+        (0, 0, 1, -1),
+        (0, 0, 1, 0, "service", 64.0, -1.0),
+        (0, 0, 1, 0, "service", 64.0, float("nan")),
+    ],
+)
 def test_invalid_preferences_are_rejected(config):
     with pytest.raises(ValueError):
         UtilityConfig(*config)
@@ -718,3 +728,113 @@ def test_utility_cheapest_cover_preserves_smaller_chunk_under_decode_age_pressur
     a128 = Action(graphs[0], (Lane("pre", 128, 0, 0.0, 1.0),))
     a256 = Action(graphs[1], (Lane("pre", 161, 0, 1.0, 1.0),))
     assert policy.score(a128) > policy.score(a256)
+
+
+def test_utility_stream_gap_bounds_gb10_flushes_once_and_narrows_mixed_and_packed():
+    gcat = gb10_catalog()
+    val = Value(64)
+    base_cfg = UtilityConfig(16.0, 4.0, 100.0, age_price=0.1, rate_history="service")
+    gap_cfg = UtilityConfig(16.0, 4.0, 100.0, age_price=0.1, rate_history="service",
+                            ttft_stream_gap_ms=500.0)
+
+    # Solo prompt keeps full 16K capacity.
+    solo = UtilityScheduler(val, gap_cfg)
+    assert solo.choose([View("solo", 16_384, 64, ())], gcat, now_ms=0.0).graph.prefill_capacity == 16_384
+
+    # Under prefill_storm_gb10, stream-gap bound cuts worst decode gap below balanced.
+    base_res = run(prefill_storm_gb10(), gcat, val, seed=0, horizon_ms=15_000,
+                   scheduler=UtilityScheduler(val, base_cfg))
+    gap_res = run(prefill_storm_gb10(), gcat, val, seed=0, horizon_ms=15_000,
+                  scheduler=UtilityScheduler(val, gap_cfg))
+    assert gap_res.summary["max_output_gap_ms"] < base_res.summary["max_output_gap_ms"]
+    assert gap_res.summary["max_output_gap_ms"] <= 400.0
+    assert gap_res.summary["prefill_tokens"] > 0
+
+    # One-shot decode flush at age > 0, non-looping fallback under clock drift, and reset after prefill.
+    flush_graphs = (
+        Graph("p256", 380.0, prefill_capacity=256),
+        Graph("p4096", 800.0, prefill_capacity=4096),
+        Graph("d1", 100.0, decode_capacity=1),
+    )
+    flusher = UtilityScheduler(val, UtilityConfig(0.0, 0.0, 100.0, age_price=0.0,
+                                                  rate_history="service", ttft_stream_gap_ms=500.0))
+    views_flush = [View("dec", 0, 128, (), last_service_ms=0.0),
+                   View("p", 8_192, 64, (), last_service_ms=0.0)]
+    act1 = flusher.choose(views_flush, flush_graphs, now_ms=60.0)
+    assert act1.graph.name == "d1"
+    # Repeated choose() before observe() must stay idempotent.
+    assert flusher.choose(views_flush, flush_graphs, now_ms=60.0).graph.name == "d1"
+    flusher.observe(100.0, [{"request": "dec", "prefill": 0, "emitted": 1}])
+    assert flusher._stream_gap_flushed
+    # Even with +1 ms drift after decode service (room = 379 < 380) and a prompt switch to p2,
+    # a second consecutive full-cohort flush is suppressed.
+    views_switch = [View("dec", 0, 127, (), last_service_ms=160.0),
+                    View("p2", 8_192, 64, (), last_service_ms=0.0)]
+    act_switch = flusher.choose(views_switch, flush_graphs, now_ms=161.0)
+    assert act_switch.graph.name == "p256"
+    assert act_switch.lanes[0].name == "p2"
+    views_drift = [View("dec", 0, 127, (), last_service_ms=160.0),
+                   View("p", 8_192, 64, (), last_service_ms=0.0)]
+    act2 = flusher.choose(views_drift, flush_graphs, now_ms=161.0)
+    assert act2.graph.name == "p256"
+    flusher.observe(380.0, [{"request": "p", "prefill": 256, "emitted": 0}])
+    assert not flusher._stream_gap_flushed
+    # Completing prefill resets the one-shot guard so the next aged round flushes decode again.
+    views_next = [View("dec", 0, 127, (), last_service_ms=160.0),
+                  View("p", 7_936, 64, (), last_service_ms=541.0)]
+    act3 = flusher.choose(views_next, flush_graphs, now_ms=541.0)
+    assert act3.graph.name == "d1"
+    flusher.observe(100.0, [{"request": "dec", "prefill": 0, "emitted": 1}])
+    assert flusher._stream_gap_flushed
+    # When no prefill-phase prompt remains, the one-shot guard clears for future arrivals.
+    act_idle = flusher.choose([View("dec", 0, 126, (), last_service_ms=641.0)], flush_graphs, now_ms=641.0)
+    assert act_idle.graph.name == "d1"
+    assert not flusher._stream_gap_flushed
+
+    # Full-cohort Mixed accepted within target - age; partial-cohort Mixed rejected with 2 decoders.
+    mixed_graphs = (
+        Graph("p256", 60.0, prefill_capacity=256),
+        Graph("p4096", 450.0, prefill_capacity=4096),
+        Graph("d1", 100.0, decode_capacity=1),
+        Graph("d2", 100.0, decode_capacity=2),
+        Graph("m-1d-4096", 430.0, prefill_capacity=4096, decode_capacity=1),
+    )
+    ms_one = UtilityScheduler(val, UtilityConfig(0.0, 0.0, 100.0, age_price=0.0,
+                                                 rate_history="service", ttft_stream_gap_ms=500.0))
+    act_full = ms_one.choose(
+        [View("d0", 0, 128, (), last_service_ms=0.0), View("p", 16_384, 64, (), last_service_ms=0.0)],
+        mixed_graphs, now_ms=0.0,
+    )
+    assert act_full.graph.name == "m-1d-4096"
+    ms_two = UtilityScheduler(val, UtilityConfig(0.0, 0.0, 100.0, age_price=0.0,
+                                                 rate_history="service", ttft_stream_gap_ms=500.0))
+    act_partial = ms_two.choose(
+        [View("d0", 0, 128, (), last_service_ms=0.0),
+         View("d1", 0, 128, (), last_service_ms=0.0),
+         View("p", 16_384, 64, (), last_service_ms=0.0)],
+        mixed_graphs, now_ms=0.0,
+    )
+    assert act_partial.graph.name == "p256"
+
+    # Oversized packed prefill from catalog(mixed=True, packed_prefill=True) narrows to earliest prompt.
+    packed_cat = catalog(mixed=True, packed_prefill=True)
+    packed_views = [
+        View("dec", 0, 128, (0.0,) * 7, last_service_ms=20.0),
+        View("early", 1024, 64, (0.0,) * 7, last_service_ms=5.0),
+        View("late", 1024, 64, (0.0,) * 7, last_service_ms=15.0),
+    ]
+    unbounded_packed = UtilityScheduler(
+        val,
+        UtilityConfig(0.0, 0.0, 100.0, age_price=0.0, rate_history="service", ttft_stream_gap_ms=0.0),
+    ).choose(packed_views, packed_cat, now_ms=20.0)
+    assert unbounded_packed.graph.prefill_batch_capacity >= 2
+    # decode-b1-w1 is 15 ms (reserve 18 ms); target 30 ms -> room 12 ms fits prefill-512 (10 ms)
+    # or mixed-p512-b1-w1 (17.15 ms <= 30 ms), rejecting packed-prefill-b2-w1024-p2048 (34 ms).
+    packed_sched = UtilityScheduler(
+        val,
+        UtilityConfig(0.0, 0.0, 100.0, age_price=0.0, rate_history="service", ttft_stream_gap_ms=30.0),
+    )
+    packed_act = packed_sched.choose(packed_views, packed_cat, now_ms=20.0)
+    assert packed_act.graph.prefill_batch_capacity == 1
+    assert packed_act.graph.duration_ms <= 30.0
+    assert any(l.name == "early" and l.prefill > 0 for l in packed_act.lanes)

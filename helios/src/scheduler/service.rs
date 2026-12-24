@@ -339,7 +339,7 @@ impl RequestScheduler {
             } else {
                 &self.prefill_catalog
             };
-            let terminal_only = if self.has_active_age_priced_stream() {
+            let terminal_only = if self.has_active_age_priced_stream() || self.has_stream_gap_decoders() {
                 self.prefill_must_complete_terminally_from(request, start, cut)
             } else {
                 self.prefill_requires_terminal_completion_from(request, start, cut)

@@ -1101,6 +1101,7 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            stream_gap_flushed: false,
         })
     }
 
