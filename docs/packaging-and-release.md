@@ -141,11 +141,15 @@ the installed command is `flare`.
 sudo apt install ./dist/debian/flare-inference_VERSION_ARCH.deb
 ```
 Installation and upgrades do not create or restart services and do not update
-`~/.local/lib/flare-agent/flare`. After upgrading, stop groups served by the
-agent and rerun `/usr/bin/flare agent install` (re-passing `--listen` if
-customized) to refresh the binary and restart the systemd user service while
-preserving identities and caches; restart saved groups explicitly and confirm
-`command -v flare` resolves to `/usr/bin/flare`
+`~/.local/lib/flare-agent/flare`. Paired agents that advertise `HELLO.self_update`
+can be upgraded directly from official GitHub Releases via `flare orbit update`
+([remote agent updates](orbit.md#phase-2-workflows-discovery-fabric-check-prepare-apply-and-update)).
+To refresh an agent locally from the installed `.deb` binary (or bootstrap an
+agent predating `HELLO.self_update`), stop groups served by the agent and rerun
+`/usr/bin/flare agent install` (re-passing `--listen` if customized) to refresh
+the binary and restart the systemd user service while preserving identities and
+caches; restart saved groups explicitly and confirm `command -v flare` resolves
+to `/usr/bin/flare`
 ([agent setup and pairing](orbit.md#agent-setup-and-pairing)).
 
 Build from a clean committed checkout (uncommitted changes cannot be recorded

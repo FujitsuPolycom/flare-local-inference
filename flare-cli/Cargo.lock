@@ -1030,6 +1030,7 @@ dependencies = [
  "flare",
  "flare-code",
  "flare-helios",
+ "flate2",
  "libc",
  "libloading",
  "prost",

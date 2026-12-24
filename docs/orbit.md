@@ -60,9 +60,12 @@ Uncoded bare-name pairings resolved over mDNS prompt on stderr for confirmation 
 or writing `orbit.toml`, unless `--accept-mdns` is passed, and fail closed when stdin or stderr is
 not a terminal. Explicit `IP:PORT`, DNS, and `--code` pairings proceed without an mDNS prompt.
 Compare printed fingerprints with host output before trusting a node. APT upgrades replace
-`/usr/bin/flare` only; to upgrade a resident agent and its default serving binary, stop
-running groups and re-run `flare agent install` (re-passing custom `--listen` or
-`--core-cache`), preserving node keys, authorized controllers, and caches.
+`/usr/bin/flare` only. Paired Unix agents that advertise `HELLO.self_update` can be upgraded
+remotely from a controller with `flare orbit update` (see
+[remote agent updates](#phase-2-workflows-discovery-fabric-check-prepare-apply-and-update)); to
+upgrade an agent locally or bootstrap one predating `HELLO.self_update`, stop running groups
+and re-run `flare agent install` (re-passing custom `--listen` or `--core-cache`), preserving
+node keys, authorized controllers, and caches.
 
 ## Controller set
 
@@ -85,7 +88,8 @@ Candidate-list precedence differs by command: `orbit run` uses `--nodes`, then e
 `--cluster`, then a saved group's `nodes`, then all paired nodes answering `STATUS` (never
 implicitly choosing a sole named cluster); `status`, `ls`, `cores`, `dashboard`, `attach`,
 and `stop` default to the sole configured cluster when `--cluster` is omitted; `push`
-requires `--to`; `rm` queries every paired node.
+requires `--to`; `rm` queries every paired node; `update` uses `--nodes`, then `--cluster`,
+then all paired nodes.
 
 The planner ([`flare-cli/src/orbit/plan.rs`](../flare-cli/src/orbit/plan.rs)) matches the
 core's signed index against live `STATUS` replies (verifying remembered third-party
@@ -263,8 +267,9 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, and `rendezvous_auth`
-flags within version 7.
+`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, `rendezvous_auth`,
+`self_update`, and `roce_transport` flags, plus optional `cli_version`, `os`, `arch`, and
+per-process `instance_id` metadata fields within version 7.
 `rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
 mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
 `flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
@@ -330,7 +335,7 @@ clears authorized controllers and pairing codes while keeping the node key, cach
 running ranks. RDMA collectives and preparation TCP are unencrypted and require a trusted
 fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
 
-## Phase 2 workflows: discovery, fabric check, prepare, and apply
+## Phase 2 workflows: discovery, fabric check, prepare, apply, and update
 
 - **Agent discovery (`flare orbit discover`, `flare agent [--no-mdns]`):** When `flare agent`
   binds a non-loopback address (including its default `0.0.0.0:29900`), it multicasts
@@ -360,3 +365,31 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   `STATUS` `spec_digest` / `supports_spec_digest`), refuses mixed legacy fleets before
   stopping any group, keeps `--dry-run` strictly read-only (zero `DOWNLOAD` RPCs, trust-store
   writes, or `CONTROLLERS` sync), and collects start errors across all planned starts.
+- **Remote agent updates (`flare orbit update`, `UPDATE` frame 28):** Resolves the latest
+  (or `--version`) GitHub Release from `NVIDIA/hyperflare-inference`, inspects all paired
+  nodes (or `--cluster` / `--nodes`), and sends only the target release tag in `UPDATE` to
+  each agent needing an update. Each remote agent fetches the release metadata and its own
+  platform archive (`flare-linux-amd64.tgz` or `flare-linux-arm64.tgz`) directly over HTTPS
+  from `NVIDIA/hyperflare-inference` (never accepting a controller-supplied executable),
+  verifies the release asset's GitHub `sha256:` digest when present (failing closed on
+  unsupported or malformed digest strings), extracts `flare/flare`, validates its ELF
+  architecture, writes it to a private temp file beside its installed executable, probes
+  `<temp> --version` against the release version, atomically replaces its installed
+  executable, and re-execs in place with its existing arguments (preserving node keys,
+  authorized controllers, caches, and systemd unit configuration). After `UPDATE`, the
+  controller waits for each updated agent to reconnect with both the target `HELLO.cli_version`
+  and a fresh per-process `HELLO.instance_id`. Live updates lock `orbit.toml` (`.apply.lock`
+  and `OrbitFileLock`) and re-verify saved definitions before stopping groups and before
+  relaunching each saved group. When serving groups are running on nodes scheduled for update,
+  `orbit update` warns on stderr before making changes: saved `[[group]]` workloads matching
+  controller ownership and `GroupSpec::digest()` across all ranks are stopped cleanly (rank
+  zero first) and relaunched awake and detached once agents reconnect; if a sleeping saved group shares a GPU on any node
+  with another affected saved group, `orbit update` refuses before stopping any group so the
+  conflicting group can be woken or stopped first. Ephemeral, unmanaged, drifted, or
+  foreign-owned groups cannot be relaunched automatically and are refused unless `--stop` is
+  passed. Agents reporting `roce_transport` on Linux `x86_64` are also refused before stopping
+  any group because the published `flare-linux-amd64.tgz` archive does not include
+  `--features roce`; update those nodes manually with a RoCE-enabled binary and
+  `flare agent install`. `--dry-run` prints the update plan and running-group warnings without
+  modifying any node, and `--force` reinstalls nodes already reporting the target version.
+  Agents predating `HELLO.self_update` must be updated once locally with `flare agent install`.

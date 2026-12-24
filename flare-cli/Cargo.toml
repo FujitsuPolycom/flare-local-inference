@@ -39,6 +39,10 @@ tempfile = "3"
 [dev-dependencies]
 prost = "0.14"
 
+[target.'cfg(unix)'.dependencies]
+# Orbit agents extract Linux release .tgz archives during remote self-update.
+flate2 = "1.1.10"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 flare-code = { path = "../flare-code", default-features = false }
 

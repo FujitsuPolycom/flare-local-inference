@@ -94,9 +94,9 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 - Multi-host (Unix only; Windows rejects them): `agent` (`install` with
   mutually exclusive `--join-code` / `--accept-first`, `pair [--accept-mdns]`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
-  (`discover`, `pair [--accept-mdns]`, `controllers`, `check`, `prepare`, `apply`, `status`,
-  `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`,
-  `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
+  (`discover`, `pair [--accept-mdns]`, `controllers`, `check`, `prepare`, `apply`, `update`,
+  `status`, `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing
+  `packages`, `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
   [Orbit](orbit.md).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options (excluding

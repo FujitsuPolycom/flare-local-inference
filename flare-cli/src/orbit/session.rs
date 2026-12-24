@@ -310,23 +310,68 @@ impl Session {
         Ok((self.stream.local_addr()?, self.stream.peer_addr()?))
     }
 
+    /// Set both read and write timeouts on the underlying TCP stream.
+    pub(crate) fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), Failure> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// Arm or clear the cumulative wall-clock deadline used by frame reads and writes.
+    pub(crate) fn set_auth_deadline(&mut self, deadline: Option<Instant>) {
+        self.auth_deadline = deadline;
+    }
+
     /// Open a session to `address` as the initiator.
     pub fn connect(address: &str, key: &Key) -> Result<Self, Failure> {
-        let stream = TcpStream::connect_timeout(
+        Self::connect_with_timeouts(address, key, Duration::from_secs(10), HANDSHAKE_TIMEOUT)
+    }
+
+    /// Open a session to `address` with one cumulative deadline spanning TCP connect and handshake.
+    pub(crate) fn connect_with_timeout(
+        address: &str,
+        key: &Key,
+        timeout: Duration,
+    ) -> Result<Self, Failure> {
+        let deadline = Instant::now() + timeout;
+        let stream = Self::connect_tcp(address, timeout)?;
+        let handshake_timeout = remaining_until(deadline, "handshake timed out")?;
+        Self::initiate_with_timeout(stream, key, handshake_timeout)
+    }
+
+    fn connect_with_timeouts(
+        address: &str,
+        key: &Key,
+        connect_timeout: Duration,
+        handshake_timeout: Duration,
+    ) -> Result<Self, Failure> {
+        let stream = Self::connect_tcp(address, connect_timeout)?;
+        Self::initiate_with_timeout(stream, key, handshake_timeout)
+    }
+
+    fn connect_tcp(address: &str, timeout: Duration) -> Result<TcpStream, Failure> {
+        TcpStream::connect_timeout(
             &address
                 .to_socket_addrs()
                 .map_err(|e| format!("cannot resolve {address}: {e}"))?
                 .next()
                 .ok_or_else(|| format!("cannot resolve {address}"))?,
-            Duration::from_secs(10),
+            timeout,
         )
-        .map_err(|e| format!("cannot reach flare agent at {address}: {e}"))?;
-        Self::initiate(stream, key)
+        .map_err(|e| format!("cannot reach flare agent at {address}: {e}").into())
     }
 
-    pub fn initiate(mut stream: TcpStream, key: &Key) -> Result<Self, Failure> {
+    pub fn initiate(stream: TcpStream, key: &Key) -> Result<Self, Failure> {
+        Self::initiate_with_timeout(stream, key, HANDSHAKE_TIMEOUT)
+    }
+
+    fn initiate_with_timeout(
+        mut stream: TcpStream,
+        key: &Key,
+        timeout: Duration,
+    ) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
-        let deadline = Some(Instant::now() + HANDSHAKE_TIMEOUT);
+        let deadline = Some(Instant::now() + timeout);
         let rng = ring::rand::SystemRandom::new();
         let ephemeral = EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| "no entropy")?;
         let mine = ephemeral
@@ -976,5 +1021,38 @@ mod tests {
             .to_string();
         assert!(err.contains("exceeds"), "{err}");
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn connect_with_timeout_bounds_combined_connect_and_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 44];
+            let _ = stream.read_exact(&mut buf);
+            thread::sleep(Duration::from_millis(600));
+        });
+        let started = Instant::now();
+        let err = Session::connect_with_timeout(
+            &address.to_string(),
+            &Key::from_seed(&[14; 32]).unwrap(),
+            Duration::from_millis(200),
+        )
+        .err()
+        .expect("connect_with_timeout should fail when peer stalls handshake")
+        .to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("deadline exceeded")
+                || err.contains("handshake")
+                || err.contains("timed out"),
+            "{err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "connect_with_timeout exceeded single budget: {elapsed:?}"
+        );
+        server.join().unwrap();
     }
 }

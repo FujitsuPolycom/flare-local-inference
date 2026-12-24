@@ -614,6 +614,9 @@ pub struct OrbitArgs {
 pub const DEFAULT_DISCOVER_SECONDS: u64 = 3;
 /// Default rendezvous TCP port used by `flare orbit prepare`.
 pub const DEFAULT_PREPARE_RENDEZVOUS_PORT: u16 = 29600;
+/// Default GitHub repository hosting Flare CLI release archives for `flare orbit update`.
+#[cfg(unix)]
+pub const DEFAULT_RELEASE_REPO: &str = "NVIDIA/hyperflare-inference";
 
 #[derive(Debug, Subcommand)]
 pub enum OrbitCommand {
@@ -752,6 +755,32 @@ pub enum OrbitCommand {
     /// Reconcile saved `[[group]]` definitions in the orbit file against running agent groups.
     Apply {
         /// Print the stop/start/placement plan without modifying any running groups.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update paired remote agents to a published GitHub CLI release.
+    Update {
+        /// Restrict updates to nodes in this cluster (defaults to all paired nodes).
+        #[arg(long, value_name = "NAME", conflicts_with = "nodes")]
+        cluster: Option<String>,
+        /// Restrict updates to these comma-separated node names.
+        #[arg(
+            long,
+            value_name = "NODE,...",
+            value_delimiter = ',',
+            conflicts_with = "cluster"
+        )]
+        nodes: Option<Vec<String>>,
+        /// Release tag or version to install (for example `v0.2.0` or `0.2.0`); defaults to the latest GitHub release.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Also stop ephemeral running groups that cannot be automatically relaunched (saved groups are stopped and relaunched automatically).
+        #[arg(long)]
+        stop: bool,
+        /// Reinstall even when an agent already reports the target version.
+        #[arg(long)]
+        force: bool,
+        /// Show the resolved release and per-node update plan without modifying any node.
         #[arg(long)]
         dry_run: bool,
     },
@@ -4379,5 +4408,92 @@ mod cache_cli_tests {
             panic!("expected orbit pair command");
         };
         assert!(!accept_mdns);
+    }
+
+    #[test]
+    fn orbit_update_parses_defaults_and_options() {
+        let Command::Orbit(OrbitArgs {
+            command:
+                OrbitCommand::Update {
+                    cluster,
+                    nodes,
+                    version,
+                    stop,
+                    force,
+                    dry_run,
+                },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "update"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit update command");
+        };
+        assert_eq!(cluster, None);
+        assert_eq!(nodes, None);
+        assert_eq!(version, None);
+        assert!(!stop);
+        assert!(!force);
+        assert!(!dry_run);
+
+        let Command::Orbit(OrbitArgs {
+            command:
+                OrbitCommand::Update {
+                    cluster,
+                    nodes,
+                    version,
+                    stop,
+                    force,
+                    dry_run,
+                },
+            ..
+        }) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "update",
+            "--cluster",
+            "lab",
+            "--version",
+            "v0.5.0",
+            "--stop",
+            "--force",
+            "--dry-run",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected orbit update command");
+        };
+        assert_eq!(cluster.as_deref(), Some("lab"));
+        assert_eq!(nodes, None);
+        assert_eq!(version.as_deref(), Some("v0.5.0"));
+        assert!(stop);
+        assert!(force);
+        assert!(dry_run);
+
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Update { nodes, .. },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "update", "--nodes", "spark-1,spark-2"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit update command");
+        };
+        assert_eq!(nodes, Some(vec!["spark-1".into(), "spark-2".into()]));
+
+        // --cluster and --nodes are mutually exclusive.
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "update",
+                "--cluster",
+                "lab",
+                "--nodes",
+                "spark-1",
+            ])
+            .is_err()
+        );
     }
 }

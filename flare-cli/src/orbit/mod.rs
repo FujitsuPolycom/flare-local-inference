@@ -29,6 +29,7 @@ pub mod plan;
 mod repository_tests;
 pub mod session;
 pub mod store;
+pub mod update;
 
 use std::path::PathBuf;
 
@@ -73,6 +74,8 @@ pub mod frame {
     pub const FABRIC_CHECK: u8 = 26;
     /// Agent-managed Ignition preparation (source-identity check and rank execution).
     pub const PREPARE: u8 = 27;
+    /// Pull a verified GitHub release binary, replace the agent's installed executable, and restart.
+    pub const UPDATE: u8 = 28;
 }
 
 pub fn hex(bytes: &[u8]) -> String {

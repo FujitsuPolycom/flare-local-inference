@@ -81,6 +81,28 @@ impl Client {
         self.node_session_with_sync(node, false)
     }
 
+    /// Connect and authenticate `node` without `CONTROLLERS` updates, bounding TCP connect,
+    /// handshake, and `HELLO` exchange by `timeout`.
+    pub(crate) fn node_session_readonly_with_timeout(
+        &self,
+        node: &Node,
+        timeout: std::time::Duration,
+    ) -> Result<(Session, Hello), Failure> {
+        let deadline = std::time::Instant::now() + timeout;
+        let (session, hello) = self.handshake_with_timeout(&node.address, Some(deadline))?;
+        let expected = node.key()?;
+        if session.remote() != expected {
+            return Err(format!(
+                "{} presents key {}, not the key this node paired with ({})",
+                node.address,
+                session.remote().fingerprint(),
+                expected.fingerprint()
+            )
+            .into());
+        }
+        Ok((session, hello))
+    }
+
     fn node_session_with_sync(
         &self,
         node: &Node,
@@ -104,7 +126,29 @@ impl Client {
     }
 
     pub(crate) fn handshake(&self, address: &str) -> Result<(Session, Hello), Failure> {
-        let mut session = Session::connect(address, &self.key)?;
+        self.handshake_with_timeout(address, None)
+    }
+
+    fn handshake_with_timeout(
+        &self,
+        address: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Session, Hello), Failure> {
+        let mut session = if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("timed out connecting to flare agent at {address}").into());
+            }
+            Session::connect_with_timeout(address, &self.key, remaining)?
+        } else {
+            Session::connect(address, &self.key)?
+        };
+        if let Some(deadline) = deadline {
+            if deadline.saturating_duration_since(std::time::Instant::now()).is_zero() {
+                return Err(format!("timed out waiting for HELLO from {address}").into());
+            }
+            session.set_auth_deadline(Some(deadline));
+        }
         let mine = Hello {
             version: PROTOCOL_VERSION,
             kind: "controller".into(),
@@ -118,8 +162,17 @@ impl Client {
             sleep: true,
             sparse_transfer: true,
             rendezvous_auth: true,
+            self_update: true,
+            cli_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            os: Some(std::env::consts::OS.to_owned()),
+            arch: Some(std::env::consts::ARCH.to_owned()),
+            instance_id: None,
+            roce_transport: cfg!(feature = "roce"),
         };
         let hello = exchange_hello(&mut session, &mine)?;
+        if deadline.is_some() {
+            session.clear_timeouts()?;
+        }
         if hello.kind != "node" {
             return Err(format!("{address} is a flare {}, not an agent node", hello.kind).into());
         }

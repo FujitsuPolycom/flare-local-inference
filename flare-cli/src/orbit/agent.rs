@@ -90,6 +90,25 @@ pub struct Hello {
     /// `flare run --rendezvous-token-file`, and pins rank zero to `Grant.rendezvous`.
     #[serde(default)]
     pub rendezvous_auth: bool,
+    /// The sender supports `frame::UPDATE` to replace its installed executable and restart.
+    #[serde(default)]
+    pub self_update: bool,
+    /// The sender's Flare CLI semantic version (`CARGO_PKG_VERSION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    /// The sender's operating system (`std::env::consts::OS`, e.g. `"linux"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// The sender's CPU architecture (`std::env::consts::ARCH`, e.g. `"x86_64"`, `"aarch64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// Per-process random identifier generated once at agent startup so controllers can verify
+    /// that an agent restarted into a new process across self-update (including `--force`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// True when the sender binary was compiled with `--features roce`.
+    #[serde(default)]
+    pub roce_transport: bool,
 }
 
 impl Hello {
@@ -128,6 +147,17 @@ impl Hello {
         } else {
             Err(
                 "agent does not support sparse rank transfers (--rank); update it with `flare agent install`"
+                    .into(),
+            )
+        }
+    }
+
+    pub fn require_self_update(&self) -> Result<(), Failure> {
+        if self.self_update {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support remote updates (`frame::UPDATE`); update it once manually with `flare agent install`"
                     .into(),
             )
         }
@@ -986,6 +1016,7 @@ impl Drop for RankSpawner {
 struct ExclusiveOps {
     prepares: usize,
     checks: usize,
+    updates: usize,
     probe_listeners: usize,
     probe_cancels: Vec<(Vec<u8>, std::sync::Weak<std::sync::atomic::AtomicBool>)>,
 }
@@ -994,6 +1025,7 @@ struct ExclusiveOps {
 enum ExclusiveKind {
     Prepare,
     FabricCheck,
+    Update,
 }
 
 struct ExclusiveOpGuard {
@@ -1007,6 +1039,7 @@ impl Drop for ExclusiveOpGuard {
         match self.kind {
             ExclusiveKind::Prepare => ops.prepares = ops.prepares.saturating_sub(1),
             ExclusiveKind::FabricCheck => ops.checks = ops.checks.saturating_sub(1),
+            ExclusiveKind::Update => ops.updates = ops.updates.saturating_sub(1),
         }
     }
 }
@@ -1042,7 +1075,9 @@ pub struct Agent {
     /// Checkout whose `.venv` runs `ignition` for Orbit-managed preparation (`[preparation] checkout`).
     preparation_checkout: Option<PathBuf>,
     /// The executable running this agent, also used for serving unless RUN overrides it.
-    executable: PathBuf,
+    pub(crate) executable: PathBuf,
+    /// Per-process random identifier advertised in `HELLO.instance_id`.
+    instance_id: String,
     pins: Pins,
     /// Groups started by this agent, oldest first; finished ones are retained up to a limit.
     groups: Mutex<Vec<Arc<Group>>>,
@@ -1101,6 +1136,21 @@ pub struct Agent {
     >,
     #[cfg(test)]
     download_requests: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) cli_version_override: Option<Arc<Mutex<String>>>,
+    #[cfg(test)]
+    pub(crate) instance_id_override: Option<Arc<Mutex<String>>>,
+    #[cfg(test)]
+    pub(crate) roce_transport_override: Option<bool>,
+    #[cfg(test)]
+    pub(crate) arch_override: Option<String>,
+    #[cfg(test)]
+    pub(crate) update_api_base: Option<String>,
+    #[cfg(test)]
+    pub(crate) update_restart_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) update_version_prober:
+        Option<Arc<dyn Fn(&Path) -> Result<String, Failure> + Send + Sync>>,
 }
 
 /// How often the sampler reads GPUs and scrapes running rank-zero groups.
@@ -1409,6 +1459,7 @@ impl Agent {
             roce: Selection::default(),
             preparation_checkout: None,
             executable: std::env::current_exe()?,
+            instance_id: hex(&super::random(8)?),
             pins: Pins::default(),
             groups: Mutex::new(Vec::new()),
             exclusive_ops: Arc::new(Mutex::new(ExclusiveOps::default())),
@@ -1436,6 +1487,20 @@ impl Agent {
             fabric_prober: None,
             #[cfg(test)]
             download_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            cli_version_override: None,
+            #[cfg(test)]
+            instance_id_override: None,
+            #[cfg(test)]
+            roce_transport_override: None,
+            #[cfg(test)]
+            arch_override: None,
+            #[cfg(test)]
+            update_api_base: None,
+            #[cfg(test)]
+            update_restart_hook: None,
+            #[cfg(test)]
+            update_version_prober: None,
         };
         agent.init_core_cache()?;
         Ok(agent)
@@ -1586,8 +1651,8 @@ impl Agent {
         Ok(raw)
     }
 
-    /// Atomically admit a Phase 2 exclusive operation (`PREPARE` or `FABRIC_CHECK`) under the
-    /// `groups` lock so it cannot race with serving `RUN` or another exclusive operation.
+    /// Atomically admit an exclusive operation (`PREPARE`, `FABRIC_CHECK`, or `UPDATE`)
+    /// under the `groups` lock so it cannot race with serving `RUN` or another exclusive operation.
     fn acquire_exclusive(&self, kind: ExclusiveKind) -> Result<ExclusiveOpGuard, Failure> {
         let groups = self.groups.lock().unwrap();
         if groups.iter().any(|group| group.running()) {
@@ -1598,9 +1663,24 @@ impl Agent {
                 ExclusiveKind::Prepare => {
                     "preparation requires a node with no running group".into()
                 }
+                ExclusiveKind::Update => {
+                    let running: Vec<String> = groups
+                        .iter()
+                        .filter(|g| g.running())
+                        .map(|g| format!("{} (rank {})", g.name, g.rank))
+                        .collect();
+                    format!(
+                        "cannot update agent while serving groups are running: {}; stop them first",
+                        running.join(", ")
+                    )
+                    .into()
+                }
             });
         }
         let mut ops = self.exclusive_ops.lock().unwrap();
+        if ops.updates > 0 {
+            return Err("an agent update is already in progress on this node".into());
+        }
         match kind {
             ExclusiveKind::Prepare => {
                 if ops.prepares > 0 || ops.checks > 0 {
@@ -1615,6 +1695,14 @@ impl Agent {
                     return Err("fabric check cannot run while preparation is active".into());
                 }
                 ops.checks += 1;
+            }
+            ExclusiveKind::Update => {
+                if ops.prepares > 0 || ops.checks > 0 {
+                    return Err(
+                        "cannot update agent while preparation or fabric check is active".into(),
+                    );
+                }
+                ops.updates += 1;
             }
         }
         Ok(ExclusiveOpGuard {
@@ -2340,6 +2428,38 @@ impl Agent {
         })
     }
 
+    pub(crate) fn cli_version(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref version) = self.cli_version_override {
+            return version.lock().unwrap().clone();
+        }
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+
+    pub(crate) fn arch(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref arch) = self.arch_override {
+            return arch.clone();
+        }
+        std::env::consts::ARCH.to_owned()
+    }
+
+    pub(crate) fn instance_id(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref id) = self.instance_id_override {
+            return id.lock().unwrap().clone();
+        }
+        self.instance_id.clone()
+    }
+
+    pub(crate) fn roce_transport(&self) -> bool {
+        #[cfg(test)]
+        if let Some(roce) = self.roce_transport_override {
+            return roce;
+        }
+        cfg!(feature = "roce")
+    }
+
     pub fn hello(&self) -> Result<Hello, Failure> {
         Ok(Hello {
             version: PROTOCOL_VERSION,
@@ -2354,6 +2474,12 @@ impl Agent {
             sleep: true,
             sparse_transfer: true,
             rendezvous_auth: true,
+            self_update: true,
+            cli_version: Some(self.cli_version()),
+            os: Some(std::env::consts::OS.to_owned()),
+            arch: Some(self.arch()),
+            instance_id: Some(self.instance_id()),
+            roce_transport: self.roce_transport(),
         })
     }
 
@@ -2785,6 +2911,26 @@ fn session(
                         Err(error) => Err(error),
                     },
                     other => Err(format!("unknown PREPARE action {other:?}").into()),
+                }
+            }
+            frame::UPDATE => {
+                let request = json_body(&mut session, length)?;
+                if !hello.self_update {
+                    Err("controller did not negotiate self_update".into())
+                } else {
+                    match self_update(agent, &request) {
+                        Ok((reply, guard)) => {
+                            if let Err(error) = session.ok(&reply) {
+                                eprintln!(
+                                    "flare agent updated executable {}, but failed to reply to controller: {error}; restarting anyway",
+                                    agent.executable.display()
+                                );
+                            }
+                            finish_self_update_restart(agent, &mut session, guard);
+                            return Ok(());
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
             }
             frame::METRICS => {
@@ -5065,9 +5211,10 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     let mut groups = agent.groups.lock().unwrap();
     {
         let ops = agent.exclusive_ops.lock().unwrap();
-        if ops.prepares > 0 || ops.checks > 0 {
+        if ops.prepares > 0 || ops.checks > 0 || ops.updates > 0 {
             return Err(
-                "cannot start a serving group while preparation or fabric check is active".into(),
+                "cannot start a serving group while preparation, fabric check, or agent update is active"
+                    .into(),
             );
         }
     }
@@ -6289,6 +6436,236 @@ fn prepare_start(agent: &Agent, session: &mut Session, request: &Value) -> Resul
     }
     Ok(())
 }
+
+// ---- self-update -------------------------------------------------------------------------------
+
+const UPDATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPDATE_PROBE_OUTPUT_CAP: usize = 16 * 1024;
+
+fn spawn_bounded_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = UPDATE_PROBE_OUTPUT_CAP.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(captured);
+    });
+    rx
+}
+
+fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
+    let mut child = Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to execute downloaded binary {}: {e}", binary.display()))?;
+    let stdout_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
+    let deadline = Instant::now() + UPDATE_PROBE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "downloaded binary {} --version timed out after {}s",
+                binary.display(),
+                UPDATE_PROBE_TIMEOUT.as_secs()
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let stdout_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(500));
+    let stdout_bytes = match stdout_rx {
+        Some(rx) => match rx.recv_timeout(stdout_timeout) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out draining stdout from downloaded binary {} --version",
+                    binary.display()
+                )
+                .into());
+            }
+        },
+        None => Vec::new(),
+    };
+    let stderr_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(500));
+    let stderr_bytes = match stderr_rx {
+        Some(rx) => match rx.recv_timeout(stderr_timeout) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out draining stderr from downloaded binary {} --version",
+                    binary.display()
+                )
+                .into());
+            }
+        },
+        None => Vec::new(),
+    };
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if !status.success() {
+        return Err(format!(
+            "downloaded binary {} --version exited with {status}{}",
+            binary.display(),
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        )
+        .into());
+    }
+    super::update::parse_flare_version_output(&stdout)
+}
+
+fn write_and_verify_update_binary(
+    agent: &Agent,
+    bytes: &[u8],
+    expected_version: &str,
+) -> Result<String, Failure> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let parent = agent.executable.parent().ok_or_else(|| {
+        format!(
+            "agent executable {} has no parent directory",
+            agent.executable.display()
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let nonce = hex(&super::random(8)?);
+    let temp = parent.join(format!(".flare.update.{}.{nonce}.tmp", std::process::id()));
+    let result = (|| -> Result<String, Failure> {
+        let mut dst = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&temp)?;
+        dst.write_all(bytes)?;
+        dst.sync_all()?;
+        drop(dst);
+
+        #[cfg(test)]
+        let reported_version = if let Some(prober) = &agent.update_version_prober {
+            prober(&temp)?
+        } else {
+            probe_binary_version(&temp)?
+        };
+        #[cfg(not(test))]
+        let reported_version = probe_binary_version(&temp)?;
+
+        if reported_version != expected_version {
+            return Err(format!(
+                "downloaded release binary reported version {reported_version:?}, expected {expected_version:?}"
+            )
+            .into());
+        }
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&temp, &agent.executable)?;
+        Ok(reported_version)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn self_update(
+    agent: &Agent,
+    request: &Value,
+) -> Result<(Vec<u8>, ExclusiveOpGuard), Failure> {
+    let guard = agent.acquire_exclusive(ExclusiveKind::Update)?;
+    let os = std::env::consts::OS;
+    let arch = agent.arch();
+    super::update::check_release_transport_compat(os, &arch, agent.roce_transport())?;
+    let tag = request
+        .get("tag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("UPDATE request lacks a valid release tag")?;
+
+    #[cfg(test)]
+    let api_base = agent
+        .update_api_base
+        .as_deref()
+        .unwrap_or(super::update::DEFAULT_GITHUB_API_BASE);
+    #[cfg(not(test))]
+    let api_base = super::update::DEFAULT_GITHUB_API_BASE;
+
+    // Agents pull strictly from the official NVIDIA/hyperflare-inference GitHub Releases origin
+    // and never accept a controller-supplied repository, URL, or executable payload.
+    let release =
+        super::update::fetch_release_from(api_base, crate::cli::DEFAULT_RELEASE_REPO, Some(tag))?;
+    let asset = release.asset_for_platform(os, &arch)?;
+    let bytes =
+        super::update::download_and_extract_binary_for_base(api_base, asset, os, &arch)?;
+    let reported_version = write_and_verify_update_binary(agent, &bytes, &release.version)?;
+    let reply = json!({
+        "tag": release.tag_name,
+        "version": reported_version,
+        "executable": agent.executable,
+        "restarting": true,
+    })
+    .to_string()
+    .into_bytes();
+    Ok((reply, guard))
+}
+
+fn finish_self_update_restart(agent: &Agent, session: &mut Session, guard: ExclusiveOpGuard) {
+    let _ = session
+        .shutdown_handle()
+        .map(|stream| stream.shutdown(std::net::Shutdown::Write));
+    *agent.mdns.lock().unwrap() = None;
+    #[cfg(test)]
+    if let Some(hook) = &agent.update_restart_hook {
+        hook(&agent.executable);
+        drop(guard);
+        return;
+    }
+    // Give the controller a short window to read the flushed OK frame before exec replaces
+    // the process image and closes all CLOEXEC sockets.
+    thread::sleep(Duration::from_millis(100));
+    std::mem::forget(guard);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    eprintln!(
+        "flare agent restarting into updated executable {}",
+        agent.executable.display()
+    );
+    let error = Command::new(&agent.executable).args(&args).exec();
+    eprintln!(
+        "failed to exec updated agent {}: {error}; attempting systemd user service restart",
+        agent.executable.display()
+    );
+    let _ = Command::new("systemctl")
+        .args(["--user", "--no-block", "restart", "flare-agent"])
+        .status();
+    std::process::exit(1);
+}
+
 // ---- install -----------------------------------------------------------------------------------
 
 /// Quote one argument for a systemd `ExecStart=` line, escaping `%` specifiers and quotes.
@@ -6748,6 +7125,12 @@ pub mod tests {
             sleep: true,
             sparse_transfer: true,
             rendezvous_auth: true,
+            self_update: true,
+            cli_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            os: Some(std::env::consts::OS.to_owned()),
+            arch: Some(std::env::consts::ARCH.to_owned()),
+            instance_id: None,
+            roce_transport: cfg!(feature = "roce"),
         }
     }
 
@@ -13732,5 +14115,359 @@ exit 0
                 "expected acceptance for {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn self_update_pulls_release_verifies_and_replaces_executable() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let exe_path = temp.path().join("installed/flare");
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        fs::write(&exe_path, b"old-agent-binary").unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Also exercise real `probe_binary_version` on executable scripts.
+        let good_probe = temp.path().join("good-probe");
+        fs::write(&good_probe, b"#!/bin/sh\necho 'flare 0.2.0'\n").unwrap();
+        fs::set_permissions(&good_probe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_binary_version(&good_probe).unwrap(), "0.2.0");
+        let bad_probe = temp.path().join("bad-probe");
+        fs::write(&bad_probe, b"#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&bad_probe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_binary_version(&bad_probe).is_err());
+
+        // Local mock GitHub Releases server serving valid v0.2.0 and corrupt-digest v0.3.0.
+        let elf = crate::orbit::update::tests::fake_elf("x86_64", b"flare-0.2.0-bytes");
+        let tgz = crate::orbit::update::tests::build_tgz(&[("flare/flare", &elf)]);
+        let good_digest = format!("sha256:{}", hex(&super::super::sha256(&tgz)));
+        let bad_digest = format!("sha256:{}", "00".repeat(32));
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_tgz = tgz.clone();
+        let stop_http = Arc::new(AtomicBool::new(false));
+        let http_stop = Arc::clone(&stop_http);
+        http_listener.set_nonblocking(true).unwrap();
+        let http_handle = thread::spawn(move || {
+            while !http_stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = http_listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut req = [0u8; 4096];
+                let Ok(n) = stream.read(&mut req) else {
+                    continue;
+                };
+                let line = String::from_utf8_lossy(&req[..n]);
+                if line.starts_with(
+                    "GET /repos/NVIDIA/hyperflare-inference/releases/tags/v0.2.0",
+                ) {
+                    let body = json!({
+                        "tag_name": "v0.2.0",
+                        "assets": [{
+                            "name": "flare-linux-amd64.tgz",
+                            "browser_download_url": format!("http://{http_addr}/dl/flare-linux-amd64.tgz"),
+                            "digest": good_digest,
+                            "size": http_tgz.len(),
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if line.starts_with(
+                    "GET /repos/NVIDIA/hyperflare-inference/releases/tags/v0.3.0",
+                ) {
+                    let body = json!({
+                        "tag_name": "v0.3.0",
+                        "assets": [{
+                            "name": "flare-linux-amd64.tgz",
+                            "browser_download_url": format!("http://{http_addr}/dl/flare-linux-amd64.tgz"),
+                            "digest": bad_digest,
+                            "size": http_tgz.len(),
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        http_tgz.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&http_tgz);
+                }
+            }
+        });
+
+        let restarted = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let restarted_hook = Arc::clone(&restarted);
+        let mut agent = Agent::with_fakes(
+            dir,
+            temp.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(Vec::new())),
+        )
+        .unwrap();
+        agent.executable = exe_path.clone();
+        agent.arch_override = Some("x86_64".to_owned());
+        agent.update_api_base = Some(format!("http://{http_addr}"));
+        agent.update_version_prober = Some(Arc::new(|_| Ok("0.2.0".to_owned())));
+        agent.update_restart_hook = Some(Arc::new(move |path| {
+            restarted_hook.lock().unwrap().push(path.to_path_buf());
+        }));
+        let agent = Arc::new(agent);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server_agent = Arc::clone(&agent);
+        thread::spawn(move || {
+            let _ = serve_on(listener, server_agent);
+        });
+
+        let controller = Key::from_seed(&[88; 32]).unwrap();
+        agent.dir.set_accept_first().unwrap();
+        let mut session = Session::connect(&address, &controller).unwrap();
+        let node_hello = exchange_hello(&mut session, &controller_hello(&controller)).unwrap();
+        assert!(node_hello.self_update);
+        assert_eq!(node_hello.os.as_deref(), Some(std::env::consts::OS));
+        assert_eq!(node_hello.arch.as_deref(), Some("x86_64"));
+        let inst_id = node_hello
+            .instance_id
+            .as_deref()
+            .expect("agent HELLO must advertise per-process instance_id");
+        assert_eq!(inst_id.len(), 16);
+        assert!(inst_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        session
+            .request(frame::PAIR, &json!({"controllers": record(&controller)}))
+            .unwrap();
+
+        // STATUS omits unused cli_version/os/arch fields (read from HELLO instead).
+        let status_reply: Value =
+            serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
+        assert!(status_reply.get("cli_version").is_none());
+        assert!(status_reply.get("os").is_none());
+        assert!(status_reply.get("arch").is_none());
+
+        // Unauthorized controller is rejected.
+        let intruder = Key::from_seed(&[89; 32]).unwrap();
+        let mut bad_session = Session::connect(&address, &intruder).unwrap();
+        exchange_hello(&mut bad_session, &controller_hello(&intruder)).unwrap();
+        assert!(
+            bad_session
+                .request(frame::UPDATE, &json!({"tag": "v0.2.0"}))
+                .is_err()
+        );
+
+        // Corrupt GitHub asset SHA-256 digest is rejected without modifying installed exe.
+        let err = session
+            .request(frame::UPDATE, &json!({"tag": "v0.3.0"}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+        assert_eq!(fs::read(&exe_path).unwrap(), b"old-agent-binary");
+
+        // Valid UPDATE pulls from GitHub, verifies digest + ELF + version, installs atomically
+        // with 0755, and invokes the restart hook.
+        let mut session = Session::connect(&address, &controller).unwrap();
+        exchange_hello(&mut session, &controller_hello(&controller)).unwrap();
+        let reply: Value = serde_json::from_slice(
+            &session
+                .request(frame::UPDATE, &json!({"tag": "v0.2.0"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["tag"].as_str(), Some("v0.2.0"));
+        assert_eq!(reply["version"].as_str(), Some("0.2.0"));
+        assert_eq!(reply["restarting"].as_bool(), Some(true));
+        assert_eq!(fs::read(&exe_path).unwrap(), elf);
+        assert_eq!(
+            fs::metadata(&exe_path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while restarted.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*restarted.lock().unwrap(), vec![exe_path]);
+
+        stop_http.store(true, Ordering::Relaxed);
+        http_handle.join().unwrap();
+    }
+
+    #[test]
+    fn self_update_exclusive_admission_version_mismatch_and_large_probe_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let exe_path = temp.path().join("installed/flare");
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        fs::write(&exe_path, b"old-agent-binary").unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. probe_binary_version drains >64 KiB stdout/stderr concurrently without deadlocking.
+        let noisy_fail = temp.path().join("noisy-fail");
+        fs::write(
+            &noisy_fail,
+            b"#!/bin/sh\nyes 'stdout-padding-line' | head -c 131072\nyes 'stderr-diagnostic' | head -c 131072 >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let err = probe_binary_version(&noisy_fail).unwrap_err().to_string();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "noisy failing probe must drain without hitting timeout: {err}"
+        );
+        assert!(!err.contains("timed out"), "got: {err}");
+        assert!(err.contains("stderr-diagnostic"), "got: {err}");
+
+        let noisy_ok = temp.path().join("noisy-ok");
+        fs::write(
+            &noisy_ok,
+            b"#!/bin/sh\nyes 'unexpected-usage-dump' | head -c 131072\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy_ok, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let err = probe_binary_version(&noisy_ok).unwrap_err().to_string();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "noisy zero-exit probe must drain without hitting timeout: {err}"
+        );
+        assert!(err.contains("unexpected `flare --version` output"), "got: {err}");
+
+        // 2. ExclusiveKind::Update mutual exclusion against Prepare, FabricCheck, concurrent
+        // Update, and running groups.
+        let mut agent = Agent::with_fakes(
+            dir,
+            temp.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(Vec::new())),
+        )
+        .unwrap();
+        agent.executable = exe_path.clone();
+        agent.update_version_prober = Some(Arc::new(|_| Ok("0.1.0".to_owned())));
+        let agent = Arc::new(agent);
+
+        let prep_guard = agent.acquire_exclusive(ExclusiveKind::Prepare).unwrap();
+        let err = agent
+            .acquire_exclusive(ExclusiveKind::Update)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preparation or fabric check"), "got: {err}");
+        drop(prep_guard);
+
+        let check_guard = agent.acquire_exclusive(ExclusiveKind::FabricCheck).unwrap();
+        let err = agent
+            .acquire_exclusive(ExclusiveKind::Update)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preparation or fabric check"), "got: {err}");
+        drop(check_guard);
+
+        let upd_guard = agent.acquire_exclusive(ExclusiveKind::Update).unwrap();
+        for blocked in [
+            ExclusiveKind::Update,
+            ExclusiveKind::Prepare,
+            ExclusiveKind::FabricCheck,
+        ] {
+            let err = agent.acquire_exclusive(blocked).err().unwrap().to_string();
+            assert!(err.contains("already in progress"), "got: {err}");
+        }
+        drop(upd_guard);
+
+        // Running serving group rejects Update without mutating installed executable.
+        let running = agent.spawn_test_group(
+            "g-live-upd",
+            "serving-llm",
+            0,
+            vec!["GPU-0".into()],
+            None,
+            None,
+        );
+        let err = agent
+            .acquire_exclusive(ExclusiveKind::Update)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("while serving groups are running"), "got: {err}");
+        let _ = stop(&agent, &json!({"group": "g-live-upd"}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running.running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running.running());
+
+        // 3. Version-mismatch rollback leaves installed executable untouched and cleans temp file.
+        let elf = crate::orbit::update::tests::fake_elf("x86_64", b"wrong-version-elf");
+        let err = write_and_verify_update_binary(&agent, &elf, "0.2.0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reported version \"0.1.0\", expected \"0.2.0\""),
+            "got: {err}"
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), b"old-agent-binary");
+        let leftover_temps: Vec<_> = fs::read_dir(exe_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".flare.update."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "temp file must be removed on version-mismatch rollback: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn self_update_rejects_missing_tag_and_linux_x86_64_roce_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_path = dir.path().join("flare");
+        fs::write(&exe_path, b"old-agent-binary").unwrap();
+        let mut agent = Agent::with_fakes(
+            AgentDir::new(dir.path().join("agent")),
+            dir.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(Vec::new())),
+        )
+        .unwrap();
+        agent.executable = exe_path;
+        agent.arch_override = Some("x86_64".into());
+        // Missing, blank, and non-string tags must fail before fetching metadata.
+        for bad in [
+            json!({}),
+            json!({"tag": ""}),
+            json!({"tag": "   "}),
+            json!({"tag": 42}),
+        ] {
+            let err = match self_update(&agent, &bad) {
+                Ok(_) => panic!("expected error for {bad}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("UPDATE request lacks a valid release tag"),
+                "for {bad}: got {err}"
+            );
+        }
+        // Linux x86_64 RoCE build must refuse self-update from stock flare-linux-amd64.tgz.
+        agent.roce_transport_override = Some(true);
+        let err = match self_update(&agent, &json!({"tag": "v0.2.0"})) {
+            Ok(_) => panic!("expected error for Linux x86_64 RoCE build"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("refusing self-update on Linux x86_64 RoCE build"),
+            "got: {err}"
+        );
     }
 }

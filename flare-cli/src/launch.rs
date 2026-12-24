@@ -428,6 +428,12 @@ mod tests {
                         sleep: false,
                         sparse_transfer: false,
                         rendezvous_auth: false,
+                        self_update: false,
+                        cli_version: None,
+                        os: None,
+                        arch: None,
+                        instance_id: None,
+                        roce_transport: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
