@@ -13,6 +13,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// File name searched in the repository root and in its ancestor directories.
@@ -94,10 +95,104 @@ pub fn compose_section(docs: &[AgentsDoc]) -> Option<String> {
     Some(section)
 }
 
+/// Reads `AGENTS.md` from `target_git_tree_oid` for `repo_root` (never falling back to the
+/// working tree's file when the target tree does not contain one), and from up to
+/// [`MAX_ANCESTOR_DEPTH`] ancestor directories on disk above `repo_root`.
+pub fn discover_agents_docs_for_git_tree(repo_root: &Path, target_git_tree_oid: &str) -> Vec<AgentsDoc> {
+    let mut docs = Vec::new();
+    let mut remaining = AGENTS_MD_TOTAL_BYTE_CAP;
+    if remaining > 0
+        && let Some(bytes) = read_agents_md_from_git_tree(repo_root, target_git_tree_oid)
+    {
+        let kept = truncate_utf8(&bytes, remaining);
+        let truncated = kept.len() < bytes.len();
+        remaining -= kept.len();
+        docs.push(AgentsDoc {
+            path: repo_root.join(AGENTS_MD_NAME),
+            text: String::from_utf8_lossy(kept).into_owned(),
+            truncated,
+        });
+    }
+    let mut cursor = repo_root.parent();
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(dir) = cursor else { break };
+        let candidate = dir.join(AGENTS_MD_NAME);
+        if remaining > 0
+            && candidate.is_file()
+            && let Ok(bytes) = fs::read(&candidate)
+        {
+            let kept = truncate_utf8(&bytes, remaining);
+            let truncated = kept.len() < bytes.len();
+            remaining -= kept.len();
+            docs.push(AgentsDoc {
+                path: candidate,
+                text: String::from_utf8_lossy(kept).into_owned(),
+                truncated,
+            });
+        }
+        cursor = dir.parent();
+    }
+    docs.reverse();
+    docs
+}
+
+fn read_agents_md_from_git_tree(repo_root: &Path, target_git_tree_oid: &str) -> Option<Vec<u8>> {
+    let prefix_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()?;
+    let git_path = if prefix_out.status.success() {
+        let prefix = String::from_utf8_lossy(&prefix_out.stdout);
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            AGENTS_MD_NAME.to_owned()
+        } else {
+            format!("{trimmed}{AGENTS_MD_NAME}")
+        }
+    } else {
+        AGENTS_MD_NAME.to_owned()
+    };
+    let spec = format!("{target_git_tree_oid}:{git_path}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", &spec])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
 /// Appends the discovered repository guidance to `base`, returning `base` unchanged when the
 /// repository has no readable `AGENTS.md`.
 pub fn compose_system_prompt(base: &str, repo_root: &Path) -> String {
     let docs = discover_agents_docs(repo_root);
+    let Some(section) = compose_section(&docs) else {
+        return base.to_owned();
+    };
+    let mut prompt = String::with_capacity(base.len() + section.len() + 2);
+    prompt.push_str(base);
+    prompt.push_str("\n\n");
+    prompt.push_str(&section);
+    prompt
+}
+
+/// Appends repository guidance resolved for `target_git_tree_oid` when present, so a rewind
+/// builds message 0 for the tree it is about to restore rather than the tree it is discarding.
+pub fn compose_system_prompt_for_git_tree(
+    base: &str,
+    repo_root: &Path,
+    target_git_tree_oid: Option<&str>,
+) -> String {
+    let docs = match target_git_tree_oid {
+        Some(oid) => discover_agents_docs_for_git_tree(repo_root, oid),
+        None => discover_agents_docs(repo_root),
+    };
     let Some(section) = compose_section(&docs) else {
         return base.to_owned();
     };

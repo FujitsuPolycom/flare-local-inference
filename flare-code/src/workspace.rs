@@ -1183,13 +1183,16 @@ fn is_ignored_rel(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn is_overlay_whiteout(path: &Path) -> bool {
+pub(crate) fn is_overlay_whiteout_meta(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        const S_IFMT: u32 = 0o170000;
-        const S_IFCHR: u32 = 0o020000;
-        (meta.mode() & S_IFMT) == S_IFCHR && meta.rdev() == 0
-    })
+    const S_IFMT: u32 = 0o170000;
+    const S_IFCHR: u32 = 0o020000;
+    (meta.mode() & S_IFMT) == S_IFCHR && meta.rdev() == 0
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_overlay_whiteout(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| is_overlay_whiteout_meta(&meta))
 }
 
 /// Checks whether a Linux `overlayfs` upper directory carries the `user.overlay.opaque=y` or

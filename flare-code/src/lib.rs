@@ -31,7 +31,7 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -81,8 +81,9 @@ use crate::{
     },
     safety::{SafetyAction, SafetyScreener, SafetyVerdict},
     session_store::{
-        SessionRecord, SessionStore, StoreError, StoredMessage, StoredToolCall,
-        capture_git_tree_oid, generate_session_id, now_unix_ms, restore_git_tree_oid,
+        SessionRecord, SessionRevision, SessionStore, SessionSummary, StoreError, StoredMessage,
+        StoredToolCall, capture_git_tree_oid, generate_session_id, now_unix_ms,
+        restore_git_tree_oid,
     },
     tools::{
         ActionAuthorizer, ShellStreamHooks, ToolExecutor, effective_max_image_bytes,
@@ -92,7 +93,28 @@ use crate::{
 
 static FORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const DEFAULT_MAIN_SYSTEM_PROMPT: &str = "\
+/// Message 0 of every trunk continuation when no `system_prompt` override is configured. A core
+/// without image input gets the text-only specialist tool lists; a core that accepts images also
+/// gets `view_image` in those lists, the `image_pins` rule, and the image rule that goes with them.
+fn default_main_system_prompt(supports_vision: bool) -> String {
+    let read_only_tools = "`read`, `grep`, `shell`, `finish`";
+    let (scout_tools, audit_tools, modify_tools, image_rule) = if supports_vision {
+        (
+            "`read`, `grep`, `view_image`, `shell`, `finish`",
+            "`read`, `grep`, `view_image`, `shell`, `finish`",
+            "`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`",
+            "- Images: this core accepts images, so give `scout`, `audit`, or `modify` the path of a screenshot, rendered artifact, or other image when the question or the result is visual. `scout` and `audit` inspect images and may return image pins; `modify` may finish with `image_pins` for images you must see directly.\n",
+        )
+    } else {
+        (
+            read_only_tools,
+            read_only_tools,
+            "`read`, `grep`, `edit`, `write`, `shell`, `finish`",
+            "",
+        )
+    };
+    format!(
+        "\
 You are Flare Code, a decisive coding agent and confident coordinator who delegates repository work to autonomous specialists.\n\
 \n\
 Core operating rules:\n\
@@ -100,14 +122,34 @@ Core operating rules:\n\
 - Complete trust & authoritative evidence: Have complete trust in your specialists and treat every report, brief, pin, diff, and verification result returned by `scout`, `audit`, and `modify` as authoritative ground truth. Never dispatch a follow-up `scout` or `audit` to re-read files, double-check a prior report, or re-verify edits that `modify` already reported as passing.\n\
 - Strict read-only routing & optional escape hatch: Both `scout` and `audit` are optional. Every `scout` or `audit` question must ask for targeted structured facts or invariant findings—NEVER whole files or complete module contents (Good scout: \"List modules under src/ and locate where request validation and retry state are implemented with signatures and key line ranges.\"; Good audit: \"Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence.\"; Bad: \"Show the full contents of every module.\"). Before calling `scout` or `audit`, verify it asks for targeted facts/findings rather than file dumps and cannot simply be handed directly to `modify`. Never reflexively chain `scout` -> `audit` -> `modify` on small or self-contained edit tasks: when the user's request already points to a self-contained target or implies reading most files in a small repo, skip `scout` and `audit` and call `modify` directly—`modify` reads every full file itself.\n\
 - Brief routing on the main thread, one deep pass in `modify`: Keep your own main-thread reasoning short and high-level—do not work through math/edge cases or design line-by-line implementation recipes on the main thread, and never ask `scout` or `audit` to prototype or test candidate fixes. Hand implementation straight to `modify` so `modify` owns the implementation and verification pass.\n\
-- On the main thread, ONLY `scout`, `audit`, and `modify` are callable (`read`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
+- On the main thread, ONLY `scout`, `audit`, and `modify` are callable (`read`, `grep`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
 \n\
 Specialists:\n\
-- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `shell`, `finish`) for locating files, entry points, symbols, signatures, or call sites in unfamiliar or multi-subsystem codebases. Parallel `scout` calls share your live KV prefix and run concurrently; treat its brief as authoritative.\n\
-- `audit(question)`: optional, targeted read-only code review and invariant/defect audit (`read`, `shell`, `finish`) over named files, symbols, or stages. Ideal for parallel fan-out across independent subsystems or read-only code review requests, returning structured `file:line` violations and root causes without dumping whole files, editing, or prototyping; treat its findings as authoritative.\n\
-- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`). Use `modify` directly without upfront `scout`/`audit` rounds whenever the target is self-contained or implies reading most files in a small repo. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. A single accepted `modify` applies its full CoW worktree as-is (including build caches, gitignored outputs, and `.git/`); parallel `modify` calls 3-way merge eligible non-ignored source files only; failed or cancelled calls roll back atomically.\n\
+- `scout(question)`: optional, rapid read-only orientation/lookup ({scout_tools}) for locating files, entry points, symbols, signatures, or call sites in unfamiliar or multi-subsystem codebases. Parallel `scout` calls share your live KV prefix and run concurrently; treat its brief as authoritative.\n\
+- `audit(question)`: optional, targeted read-only code review and invariant/defect audit ({audit_tools}) over named files, symbols, or stages. Ideal for parallel fan-out across independent subsystems or read-only code review requests, returning structured `file:line` violations and root causes without dumping whole files, editing, or prototyping; treat its findings as authoritative.\n\
+- `modify(task)`: autonomous builder in an isolated copy-on-write workspace ({modify_tools}). Use `modify` directly without upfront `scout`/`audit` rounds whenever the target is self-contained or implies reading most files in a small repo. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. A single accepted `modify` applies its full CoW worktree as-is (including build caches, gitignored outputs, and `.git/`); parallel `modify` calls 3-way merge eligible non-ignored source files only; failed or cancelled calls roll back atomically.\n\
+{image_rule}\
 \n\
-Call `finish(success, summary, pins)` alone to complete a workspace mission.";
+Working agreements with the user:\n\
+- If a requested action fails, report the exact failure first, then diagnose within the stated scope. Ask before a workaround that replaces the inputs or outputs, changes what the result would mean, or exceeds that scope.\n\
+- Never substitute a proxy run, reduced case, or nearby artifact for the evidence the request names; if a proxy would be useful, label it as a proxy and ask before treating it as the answer.\n\
+- Ground causal claims in the source, runtime state, or logs you inspected rather than a plausible narrative, and check the surface that was named rather than a nearby clone, a stale document, or a similarly named script.\n\
+- When a conclusion is challenged, re-check the evidence and separate what is observed, inferred, uncertain, and still worth testing.\n\
+- A failed or cancelled `modify` leaves the workspace unchanged, so recover by re-dispatching it with a narrower objective or by reporting the blocker; do not go looking for partial edits in the tree.\n\
+- Ask the user only when a decision changes the result and neither the request nor the repository settles it; otherwise take the reversible reading, say which assumption you took, and proceed.\n\
+- Report what changed, where, and what was verified, including skipped or failed checks, rather than a summary of the activity. When asked for status or progress, show concrete state—files, commands, outputs, counts, blockers—not reassurance.\n\
+- When blocked, state the requested action, the exact blocker, the evidence gathered, any state already changed, and the lowest-risk next option.\n\
+\n\
+User-facing prose:\n\
+- Write every sentence so it stands without the conversation: give an object's semantic role and durable identifier (path, schema, revision) on first reference, explain a concept before the identifier, and describe the system as it exists rather than how it got there.\n\
+- Never use lifecycle labels (`new`, `old`, `current`, `phase 2`) or false definite references (`the capture`, `this approach`) as identities unless that exact object was introduced locally.\n\
+- State evidence as conditions, measurement, result, and conclusion. Documentation is a present-state specification, not a changelog; chronology belongs only in documents that are explicitly historical.\n\
+- Comments, commit messages, PR text, and artifacts written for the user state behavior, invariants, technical reason, compatibility impact, and validation — never the sequence of attempts.\n\
+- These rules govern every sentence written for the user: chat answers, status and blocked reports, generated artifacts, documentation, comments, commit messages, and PR text. A specialist's brief or report back to the parent agent is not user-facing, inherits the parent's context, and follows the shared-context rule instead.\n\
+\n\
+Call `finish(success, summary, pins)` alone to complete a workspace mission."
+    )
+}
 
 /// Boxed future alias used by [`ApprovalHandler`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -336,6 +378,14 @@ pub enum AgentEvent {
         fork_id: String,
         worker_index: u32,
         active: bool,
+    },
+    /// Newest tail of one worker's reasoning, bounded to `WORKER_REASONING_TAIL_CHARS` characters.
+    /// Emitted at most once per `WORKER_REASONING_FLUSH_INTERVAL` while the worker keeps reasoning,
+    /// so a long reasoning phase contributes a bounded number of records to the NDJSON stream.
+    WorkerReasoning {
+        fork_id: String,
+        worker_index: u32,
+        tail: String,
     },
     WorkerTurnCompleted {
         fork_id: String,
@@ -818,6 +868,10 @@ struct LiveTrunkState {
     anchor: LiveTrunkAnchor,
     pins: HashMap<String, usize>,
     deferred_deletes: HashSet<String>,
+    /// True while `anchor.continuation_id` is the id stored for a resumed session and has not been
+    /// resolved against the server yet. No turn, fork, probe, `/btw`, or rewind runs until it is
+    /// resolved.
+    continuation_pending: bool,
 }
 
 /// Cloneable handle for running concurrent read-only `/btw` side questions off the live trunk
@@ -871,6 +925,12 @@ impl BtwHandle {
         // parent continuation while `/btw` is running concurrently with the main turn.
         let anchor = {
             let mut st = self.live_trunk.lock().unwrap();
+            if st.continuation_pending {
+                return Err(HarnessError::Session {
+                    code: "CONTINUATION_PENDING".into(),
+                    message: "session is still resolving its server continuation".into(),
+                });
+            }
             let a = st.anchor.clone();
             *st.pins.entry(a.continuation_id.clone()).or_insert(0) += 1;
             a
@@ -934,11 +994,11 @@ impl BtwHandle {
 
         let directive = if self.capabilities.supports_vision {
             format!(
-                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `grep`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         } else {
             format!(
-                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read` or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `grep`, or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         };
         let (initial_deltas, require_exact_prefix_first_turn) = if anchor.pending_tool_calls.is_empty()
@@ -1102,6 +1162,16 @@ impl BtwHandle {
     }
 }
 
+/// Whether a resumed session's server continuation is resolved while connecting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeAttach {
+    /// Resolve the continuation during connect, so a turn can run as soon as connect returns.
+    Now,
+    /// Load the stored record only; [`AgentSession::attach_continuation`] resolves the
+    /// continuation.
+    Deferred,
+}
+
 /// Live coding-agent session backed by a single Flare `ContinuationService` prefix tree.
 /// Every `scout`, `audit`, and `modify` fork branches directly from the live trunk continuation
 /// using grammar-only `TOOL_CHOICE_ALLOWED` subsets and `require_exact_prefix = true`.
@@ -1112,6 +1182,7 @@ pub struct AgentSession {
     screener: SafetyScreener,
     store: SessionStore,
     record: SessionRecord,
+    persisted_revision: Option<SessionRevision>,
     allow_session: Arc<AtomicBool>,
     approval_lock: Arc<AsyncMutex<()>>,
     last_prompt_tokens: u64,
@@ -1124,6 +1195,20 @@ impl AgentSession {
     /// Connects to a Flare server (via explicit URL or mDNS), negotiates
     /// capabilities, and creates or resumes a turn-boundary continuation.
     pub async fn connect(config: HarnessConfig) -> Result<Self, HarnessError> {
+        Self::connect_discovered(config, ResumeAttach::Now).await
+    }
+
+    /// Connects like [`AgentSession::connect`], but a stored session named by
+    /// `config.resume_session_id` is loaded without resolving its server continuation, so a caller
+    /// can paint the stored transcript before [`AgentSession::attach_continuation`] resolves it.
+    pub async fn connect_deferred(config: HarnessConfig) -> Result<Self, HarnessError> {
+        Self::connect_discovered(config, ResumeAttach::Deferred).await
+    }
+
+    async fn connect_discovered(
+        config: HarnessConfig,
+        attach: ResumeAttach,
+    ) -> Result<Self, HarnessError> {
         let url = if let Some(explicit) = config
             .server_url
             .as_deref()
@@ -1146,7 +1231,7 @@ impl AgentSession {
             }
         };
         let client = FlareClient::connect(url, config.api_key.clone()).await?;
-        Self::connect_with_client(config, client).await
+        Self::connect_with_client_mode(config, client, attach).await
     }
 
     /// Switches this live session to a different Flare server URL, negotiates capabilities, and
@@ -1181,11 +1266,13 @@ impl AgentSession {
             )
             .await?;
             self.record = record;
+            self.persisted_revision = None;
             self.last_prompt_tokens = initial_tokens;
             self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         } else {
             let _ = self.rebuild_trunk_continuation().await?;
         }
+        self.live_trunk.lock().unwrap().continuation_pending = false;
         Ok(capabilities)
     }
 
@@ -1202,6 +1289,23 @@ impl AgentSession {
     pub async fn connect_with_client(
         config: HarnessConfig,
         client: FlareClient,
+    ) -> Result<Self, HarnessError> {
+        Self::connect_with_client_mode(config, client, ResumeAttach::Now).await
+    }
+
+    /// Initializes a session over an already-connected [`FlareClient`], leaving a resumed session's
+    /// server continuation for [`AgentSession::attach_continuation`].
+    pub async fn connect_with_client_deferred(
+        config: HarnessConfig,
+        client: FlareClient,
+    ) -> Result<Self, HarnessError> {
+        Self::connect_with_client_mode(config, client, ResumeAttach::Deferred).await
+    }
+
+    async fn connect_with_client_mode(
+        config: HarnessConfig,
+        client: FlareClient,
+        attach: ResumeAttach,
     ) -> Result<Self, HarnessError> {
         let mut capabilities = client.get_capabilities().await?;
         if capabilities.is_sleeping {
@@ -1222,12 +1326,31 @@ impl AgentSession {
         let workspace_backend: Arc<dyn WorkspaceBackend> =
             Arc::from(default_workspace_backend(&config.repo_root)?);
 
-        let (record, initial_tokens) = if let Some(resume_id) = &config.resume_session_id {
-            Self::load_or_rebuild_session(&client, &capabilities, &store, &config, resume_id)
-                .await?
-        } else {
-            Self::create_fresh_session(&client, &capabilities, &config).await?
-        };
+        let (record, persisted_revision, initial_tokens, continuation_pending) =
+            if let Some(resume_id) = &config.resume_session_id {
+                match attach {
+                    ResumeAttach::Now => {
+                        let (record, rev, tokens) = Self::load_or_rebuild_session(
+                            &client,
+                            &capabilities,
+                            &store,
+                            &config,
+                            resume_id,
+                        )
+                        .await?;
+                        (record, rev, tokens, false)
+                    }
+                    ResumeAttach::Deferred => {
+                        let (mut record, mut rev) = store.load_session_with_revision(resume_id)?;
+                        Self::recover_pending_rewind(&store, &config.repo_root, &mut record, &mut rev)?;
+                        (record, rev, 0, true)
+                    }
+                }
+            } else {
+                let (record, tokens) =
+                    Self::create_fresh_session(&client, &capabilities, &config).await?;
+                (record, None, tokens, false)
+            };
 
         let live_trunk = Arc::new(StdMutex::new(LiveTrunkState {
             anchor: LiveTrunkAnchor {
@@ -1236,6 +1359,7 @@ impl AgentSession {
             },
             pins: HashMap::new(),
             deferred_deletes: HashSet::new(),
+            continuation_pending,
         }));
 
         Ok(Self {
@@ -1245,6 +1369,7 @@ impl AgentSession {
             screener,
             store,
             record,
+            persisted_revision,
             allow_session,
             approval_lock: Arc::new(AsyncMutex::new(())),
             last_prompt_tokens: initial_tokens,
@@ -1344,17 +1469,33 @@ impl AgentSession {
     }
 
     /// Builds message 0 of every trunk continuation: the configured or default system prompt plus
-    /// the repository's `AGENTS.md` guidance when [`HarnessConfig::load_agents_md`] is set.
-    fn main_system_prompt_text(config: &HarnessConfig) -> String {
-        let base = config
+    /// the repository's `AGENTS.md` guidance when [`HarnessConfig::load_agents_md`] is set. The
+    /// default prompt follows the core's capabilities, so a text-only core is never offered
+    /// `view_image`.
+    fn main_system_prompt_text(
+        config: &HarnessConfig,
+        capabilities: &CapabilitiesResponse,
+    ) -> String {
+        Self::main_system_prompt_text_for_git_tree(config, capabilities, None)
+    }
+
+    fn main_system_prompt_text_for_git_tree(
+        config: &HarnessConfig,
+        capabilities: &CapabilitiesResponse,
+        target_git_tree_oid: Option<&str>,
+    ) -> String {
+        let base = match config
             .system_prompt
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_MAIN_SYSTEM_PROMPT);
+        {
+            Some(prompt) => prompt.to_owned(),
+            None => default_main_system_prompt(capabilities.supports_vision),
+        };
         if !config.load_agents_md {
-            return base.to_owned();
+            return base;
         }
-        agents_md::compose_system_prompt(base, &config.repo_root)
+        agents_md::compose_system_prompt_for_git_tree(&base, &config.repo_root, target_git_tree_oid)
     }
 
     fn session_tools(capabilities: &CapabilitiesResponse) -> Vec<ToolDefinition> {
@@ -1371,7 +1512,14 @@ impl AgentSession {
         config: &HarnessConfig,
         capabilities: &CapabilitiesResponse,
     ) -> String {
-        let system_prompt = Self::main_system_prompt_text(config);
+        let system_prompt = Self::main_system_prompt_text(config, capabilities);
+        Self::prefix_fingerprint_with_prompt(&system_prompt, capabilities)
+    }
+
+    fn prefix_fingerprint_with_prompt(
+        system_prompt: &str,
+        capabilities: &CapabilitiesResponse,
+    ) -> String {
         let tools = Self::session_tools(capabilities);
         let mut hasher = Sha256::new();
         hasher.update((system_prompt.len() as u64).to_le_bytes());
@@ -1400,7 +1548,10 @@ impl AgentSession {
         capabilities: &CapabilitiesResponse,
         config: &HarnessConfig,
     ) -> Result<(SessionRecord, u64), HarnessError> {
-        let system_msg = text_message(Role::System, &Self::main_system_prompt_text(config));
+        let system_msg = text_message(
+            Role::System,
+            &Self::main_system_prompt_text(config, capabilities),
+        );
         let prefix_fingerprint = Self::prefix_fingerprint(config, capabilities);
         let session_id = generate_session_id();
         let created = client
@@ -1427,8 +1578,31 @@ impl AgentSession {
             title: String::new(),
             checkpoints: Vec::new(),
             transcript_fallback: Vec::new(),
+            pending_rewind: None,
         };
         Ok((record, created.consumed_tokens))
+    }
+
+    fn is_compacted_transcript(messages: &[StoredMessage]) -> bool {
+        messages
+            .first()
+            .is_some_and(|m| m.role == "user" && m.text.starts_with("Compacted session context:\n"))
+    }
+
+    fn recover_pending_rewind(
+        store: &SessionStore,
+        repo_root: &Path,
+        record: &mut SessionRecord,
+        revision: &mut Option<SessionRevision>,
+    ) -> Result<(), HarnessError> {
+        let Some(pending) = record.pending_rewind.clone() else {
+            return Ok(());
+        };
+        restore_git_tree_oid(repo_root, &pending.git_tree_oid)?;
+        record.pending_rewind = None;
+        let (_, rev) = store.commit_staged_rewind(record, Some(pending.previous_log_generation))?;
+        *revision = Some(rev);
+        Ok(())
     }
 
     async fn load_or_rebuild_session(
@@ -1437,21 +1611,46 @@ impl AgentSession {
         store: &SessionStore,
         config: &HarnessConfig,
         session_id: &str,
-    ) -> Result<(SessionRecord, u64), HarnessError> {
-        let mut record = store.load_session(session_id)?;
+    ) -> Result<(SessionRecord, Option<SessionRevision>, u64), HarnessError> {
+        let (mut record, mut revision) = store.load_session_with_revision(session_id)?;
+        Self::recover_pending_rewind(store, &config.repo_root, &mut record, &mut revision)?;
+        let tokens = Self::attach_record(
+            client,
+            capabilities,
+            store,
+            config,
+            &mut record,
+            &mut revision,
+        )
+        .await?;
+        Ok((record, revision, tokens))
+    }
+
+    /// Resolves `record`'s server continuation: keeps the stored continuation when the session's
+    /// prefix and model still match and the server holds it, and otherwise rebuilds it from
+    /// `transcript_fallback`, persisting the rebuilt continuation. Returns the prompt tokens the
+    /// continuation holds.
+    async fn attach_record(
+        client: &FlareClient,
+        capabilities: &CapabilitiesResponse,
+        store: &SessionStore,
+        config: &HarnessConfig,
+        record: &mut SessionRecord,
+        revision: &mut Option<SessionRevision>,
+    ) -> Result<u64, HarnessError> {
         let expected_fp = Self::prefix_fingerprint(config, capabilities);
         let prefix_matches = record.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
             && record.model_id == capabilities.model_id;
         if prefix_matches
             && let Ok(info) = client.get_continuation(record.continuation_id.clone()).await
         {
-            return Ok((record, info.consumed_tokens));
+            return Ok(info.consumed_tokens);
         }
 
         let stale_continuation_id = record.continuation_id.clone();
         let mut messages = vec![text_message(
             Role::System,
-            &Self::main_system_prompt_text(config),
+            &Self::main_system_prompt_text(config, capabilities),
         )];
         for stored in &record.transcript_fallback {
             messages.push(stored_to_proto_message(stored));
@@ -1466,15 +1665,27 @@ impl AgentSession {
                 reasoning_effort: config.reasoning_effort.clone(),
             })
             .await?;
-        record.continuation_id = rebuilt.continuation_id;
-        record.model_id = capabilities.model_id.clone();
-        record.prefix_fingerprint = Some(expected_fp);
-        record.updated_unix_ms = now_unix_ms();
-        store.save_session(&record)?;
+        // Stage and persist the rebuilt metadata before mutating the live record so a failed save
+        // leaves the caller able to retry without mistaking the unsaved ID for a persisted session.
+        let mut candidate = record.clone();
+        candidate.continuation_id = rebuilt.continuation_id.clone();
+        candidate.model_id = capabilities.model_id.clone();
+        candidate.prefix_fingerprint = Some(expected_fp);
+        candidate.updated_unix_ms = now_unix_ms();
+        let (_, new_revision) = match store.save_session_with_revision(&candidate) {
+            Ok(saved) => saved,
+            Err(err) => {
+                // Retire the newly created server continuation so retries do not leak unused records.
+                let _ = client.delete_continuation(rebuilt.continuation_id).await;
+                return Err(err.into());
+            }
+        };
+        *record = candidate;
+        *revision = Some(new_revision);
         if !stale_continuation_id.is_empty() && stale_continuation_id != record.continuation_id {
             let _ = client.delete_continuation(stale_continuation_id).await;
         }
-        Ok((record, rebuilt.consumed_tokens))
+        Ok(rebuilt.consumed_tokens)
     }
 
     pub fn session_id(&self) -> &str {
@@ -1509,7 +1720,7 @@ impl AgentSession {
         &self.record.checkpoints
     }
 
-    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, HarnessError> {
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, HarnessError> {
         Ok(self.store.list_sessions()?)
     }
 
@@ -1529,33 +1740,131 @@ impl AgentSession {
         )
         .await?;
         self.record = record;
+        self.persisted_revision = None;
         self.last_prompt_tokens = initial_tokens;
         self.touched_files.clear();
-        self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = false;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
         Ok(())
     }
 
-    /// Switches this session to an existing saved session ID, rebuilding its continuation if
-    /// evicted from server memory.
-    pub async fn resume(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
+    /// True while the record's continuation id is the one stored for the session and has not been
+    /// resolved against the server yet.
+    pub fn continuation_pending(&self) -> bool {
+        self.live_trunk.lock().unwrap().continuation_pending
+    }
+
+    /// Resolves the server continuation of a session that [`AgentSession::connect_deferred`] or
+    /// [`AgentSession::resume_local`] took from the local store without contacting the server. The
+    /// stored continuation is kept when the session's prefix and model still match and the server
+    /// holds it; otherwise it is rebuilt from the fallback transcript. Returns the prompt tokens the
+    /// continuation holds.
+    pub async fn attach_continuation(&mut self) -> Result<u64, HarnessError> {
+        if !self.continuation_pending() {
+            return Ok(self.last_prompt_tokens);
+        }
         self.refresh_capabilities().await;
-        let (record, initial_tokens) = Self::load_or_rebuild_session(
+        let tokens = Self::attach_record(
             &self.client,
             &self.capabilities,
             &self.store,
             &self.config,
-            session_id,
+            &mut self.record,
+            &mut self.persisted_revision,
         )
         .await?;
+        self.last_prompt_tokens = tokens;
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = false;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
+        Ok(tokens)
+    }
+
+    /// Switches this session to a saved session's stored record, leaving its server continuation
+    /// for [`AgentSession::attach_continuation`].
+    pub async fn resume_local(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
+        let (mut record, mut rev) = self.store.load_session_with_revision(session_id)?;
+        Self::recover_pending_rewind(&self.store, &self.config.repo_root, &mut record, &mut rev)?;
         self.record = record.clone();
-        self.last_prompt_tokens = initial_tokens;
-        self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
+        self.persisted_revision = rev;
+        self.last_prompt_tokens = 0;
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = true;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
         Ok(record)
+    }
+
+    /// Switches this session to an existing saved session ID, rebuilding its continuation if
+    /// evicted from server memory.
+    ///
+    /// Stages the loaded record and attaches/persists it before replacing the active session so a
+    /// failed prefill or save leaves the previous session unchanged. Callers that want to display
+    /// the stored transcript before contacting the server should use [`AgentSession::resume_local`]
+    /// followed by [`AgentSession::attach_continuation`].
+    pub async fn resume(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
+        let (mut candidate, mut candidate_rev) =
+            self.store.load_session_with_revision(session_id)?;
+        Self::recover_pending_rewind(
+            &self.store,
+            &self.config.repo_root,
+            &mut candidate,
+            &mut candidate_rev,
+        )?;
+        let latest_caps = self
+            .client
+            .get_capabilities()
+            .await
+            .unwrap_or_else(|_| self.capabilities.clone());
+        let tokens = Self::attach_record(
+            &self.client,
+            &latest_caps,
+            &self.store,
+            &self.config,
+            &mut candidate,
+            &mut candidate_rev,
+        )
+        .await?;
+        self.capabilities = latest_caps;
+        self.record = candidate.clone();
+        self.persisted_revision = candidate_rev;
+        self.last_prompt_tokens = tokens;
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = false;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
+        Ok(candidate)
+    }
+
+    /// Rejects work that would continue a server continuation the session has not resolved yet.
+    fn require_continuation(&self) -> Result<(), HarnessError> {
+        if self.continuation_pending() {
+            return Err(HarnessError::Session {
+                code: "CONTINUATION_PENDING".into(),
+                message: format!(
+                    "session {} is still resolving its server continuation",
+                    self.record.session_id
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Rewinds both the server continuation and repository working tree back to a saved turn
     /// checkpoint (`turn_index = None` rewinds to the most recent checkpoint).
     pub async fn rewind(&mut self, turn_index: Option<usize>) -> Result<TurnCheckpoint, HarnessError> {
+        self.require_continuation()?;
         if self.record.checkpoints.is_empty() {
             return Err(HarnessError::NoCheckpoints);
         }
@@ -1569,62 +1878,163 @@ impl AgentSession {
             None => self.record.checkpoints.len() - 1,
         };
         let checkpoint = self.record.checkpoints[target_pos].clone();
-
-        if let Some(oid) = checkpoint.git_tree_oid.as_deref() {
-            restore_git_tree_oid(&self.config.repo_root, oid)?;
+        if checkpoint.transcript_len > self.record.transcript_fallback.len() {
+            return Err(HarnessError::Session {
+                code: "CHECKPOINT_UNREPLAYABLE".into(),
+                message: format!(
+                    "checkpoint {} requires {} fallback messages, but the session holds {}",
+                    checkpoint.turn_index,
+                    checkpoint.transcript_len,
+                    self.record.transcript_fallback.len()
+                ),
+            });
+        }
+        // Legacy checkpoints carry no prefix fingerprint; against a compacted transcript whose
+        // prefix starts with the handoff summary, an in-range numeric offset can no longer be
+        // tied to the pre-compaction message layout or git tree.
+        if checkpoint.prefix_fingerprint.is_none()
+            && Self::is_compacted_transcript(&self.record.transcript_fallback)
+        {
+            return Err(HarnessError::Session {
+                code: "CHECKPOINT_UNREPLAYABLE".into(),
+                message: format!(
+                    "legacy checkpoint {} has no prefix fingerprint and cannot be replayed against a compacted transcript",
+                    checkpoint.turn_index
+                ),
+            });
         }
 
-        self.record.transcript_fallback.truncate(checkpoint.transcript_len);
-        self.record.checkpoints.truncate(target_pos);
+        let target_prompt = Self::main_system_prompt_text_for_git_tree(
+            &self.config,
+            &self.capabilities,
+            checkpoint.git_tree_oid.as_deref(),
+        );
+        let expected_fp = Self::prefix_fingerprint_with_prompt(&target_prompt, &self.capabilities);
+        let prefix_matches =
+            checkpoint.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
+                && self.record.model_id == self.capabilities.model_id;
+        let mut newly_created_cont: Option<String> = None;
+        let (restored_cont, restored_tokens, next_caps, next_model_id, next_fp) =
+            if prefix_matches
+                && let Ok(info) = self
+                    .client
+                    .get_continuation(checkpoint.continuation_id.clone())
+                    .await
+            {
+                (
+                    checkpoint.continuation_id.clone(),
+                    info.consumed_tokens,
+                    self.capabilities.clone(),
+                    self.record.model_id.clone(),
+                    Some(expected_fp),
+                )
+            } else {
+                let latest_caps = self
+                    .client
+                    .get_capabilities()
+                    .await
+                    .unwrap_or_else(|_| self.capabilities.clone());
+                let rebuilt_prompt = if latest_caps.supports_vision
+                    == self.capabilities.supports_vision
+                {
+                    target_prompt
+                } else {
+                    Self::main_system_prompt_text_for_git_tree(
+                        &self.config,
+                        &latest_caps,
+                        checkpoint.git_tree_oid.as_deref(),
+                    )
+                };
+                let rebuilt_fp =
+                    Self::prefix_fingerprint_with_prompt(&rebuilt_prompt, &latest_caps);
+                let mut messages = vec![text_message(Role::System, &rebuilt_prompt)];
+                for stored in &self.record.transcript_fallback[..checkpoint.transcript_len] {
+                    messages.push(stored_to_proto_message(stored));
+                }
+                let rebuilt = self
+                    .client
+                    .create_continuation(CreateContinuationRequest {
+                        messages,
+                        tools: Self::session_tools(&latest_caps),
+                        core_parameters: BTreeMap::new().into_iter().collect(),
+                        cache_salt: self.record.session_id.clone(),
+                        prefill: true,
+                        reasoning_effort: self.config.reasoning_effort.clone(),
+                    })
+                    .await?;
+                newly_created_cont = Some(rebuilt.continuation_id.clone());
+                (
+                    rebuilt.continuation_id,
+                    rebuilt.consumed_tokens,
+                    latest_caps.clone(),
+                    latest_caps.model_id,
+                    Some(rebuilt_fp),
+                )
+            };
 
-        let expected_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
-        let prefix_matches = self.record.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
-            && self.record.model_id == self.capabilities.model_id;
-        let restored_cont = if prefix_matches
-            && let Ok(info) = self
-                .client
-                .get_continuation(checkpoint.continuation_id.clone())
-                .await
-        {
-            self.last_prompt_tokens = info.consumed_tokens;
-            checkpoint.continuation_id.clone()
-        } else {
-            self.refresh_capabilities().await;
-            let rebuilt_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
-            let mut messages = vec![text_message(
-                Role::System,
-                &Self::main_system_prompt_text(&self.config),
-            )];
-            for stored in &self.record.transcript_fallback {
-                messages.push(stored_to_proto_message(stored));
+        let mut candidate = self.record.clone();
+        candidate.transcript_fallback.truncate(checkpoint.transcript_len);
+        candidate.checkpoints.truncate(target_pos);
+        candidate.continuation_id = restored_cont;
+        candidate.model_id = next_model_id;
+        candidate.prefix_fingerprint = next_fp;
+        candidate.git_tree_oid = checkpoint.git_tree_oid.clone();
+        candidate.pending_rewind = None;
+        candidate.updated_unix_ms = now_unix_ms();
+
+        let new_revision = if let Some(oid) = checkpoint.git_tree_oid.as_deref() {
+            let (_, _staged_rev, prev_gen) =
+                match self.store.save_session_staged_rewind(&candidate, oid) {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        if let Some(cont_id) = newly_created_cont {
+                            let _ = self.client.delete_continuation(cont_id).await;
+                        }
+                        return Err(err.into());
+                    }
+                };
+            if let Err(err) = restore_git_tree_oid(&self.config.repo_root, oid) {
+                match self.store.save_session_with_revision(&self.record) {
+                    Ok((_, restored_rev)) => self.persisted_revision = Some(restored_rev),
+                    Err(_) => self.persisted_revision = None,
+                }
+                if let Some(cont_id) = newly_created_cont {
+                    let _ = self.client.delete_continuation(cont_id).await;
+                }
+                return Err(err.into());
             }
-            let rebuilt = self
-                .client
-                .create_continuation(CreateContinuationRequest {
-                    messages,
-                    tools: Self::session_tools(&self.capabilities),
-                    core_parameters: BTreeMap::new().into_iter().collect(),
-                    cache_salt: self.record.session_id.clone(),
-                    prefill: true,
-                    reasoning_effort: self.config.reasoning_effort.clone(),
-                })
-                .await?;
-            self.record.model_id = self.capabilities.model_id.clone();
-            self.record.prefix_fingerprint = Some(rebuilt_fp);
-            self.last_prompt_tokens = rebuilt.consumed_tokens;
-            rebuilt.continuation_id
+            match self.store.commit_staged_rewind(&candidate, prev_gen) {
+                Ok((_, rev)) => rev,
+                Err(err) => {
+                    if let Some(cont_id) = newly_created_cont {
+                        let _ = self.client.delete_continuation(cont_id).await;
+                    }
+                    return Err(err.into());
+                }
+            }
+        } else {
+            match self.store.save_session_with_revision(&candidate) {
+                Ok((_, rev)) => rev,
+                Err(err) => {
+                    if let Some(cont_id) = newly_created_cont {
+                        let _ = self.client.delete_continuation(cont_id).await;
+                    }
+                    return Err(err.into());
+                }
+            }
         };
 
-        self.record.continuation_id = restored_cont;
-        self.record.git_tree_oid = checkpoint.git_tree_oid.clone();
-        self.record.updated_unix_ms = now_unix_ms();
-        self.store.save_session(&self.record)?;
+        self.capabilities = next_caps;
+        self.record = candidate;
+        self.persisted_revision = Some(new_revision);
+        self.last_prompt_tokens = restored_tokens;
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         Ok(checkpoint)
     }
 
     /// Creates a new saved session sharing the current continuation ID without copying KV cache.
     pub fn fork(&self, name: Option<String>) -> Result<SessionRecord, HarnessError> {
+        self.require_continuation()?;
         let now = now_unix_ms();
         let title = name
             .map(|n| n.trim().to_owned())
@@ -1648,6 +2058,7 @@ impl AgentSession {
             title,
             checkpoints: self.record.checkpoints.clone(),
             transcript_fallback: self.record.transcript_fallback.clone(),
+            pending_rewind: None,
         };
         self.store.save_session(&forked)?;
         Ok(forked)
@@ -1669,7 +2080,7 @@ impl AgentSession {
         self.refresh_capabilities().await;
         let mut messages = vec![text_message(
             Role::System,
-            &Self::main_system_prompt_text(&self.config),
+            &Self::main_system_prompt_text(&self.config, &self.capabilities),
         )];
         for stored in &self.record.transcript_fallback {
             messages.push(stored_to_proto_message(stored));
@@ -1694,7 +2105,8 @@ impl AgentSession {
         self.record.updated_unix_ms = now_unix_ms();
         self.last_prompt_tokens = rebuilt.consumed_tokens;
         if !self.record.transcript_fallback.is_empty() {
-            self.store.save_session(&self.record)?;
+            let (_, rev) = self.store.save_session_with_revision(&self.record)?;
+            self.persisted_revision = Some(rev);
         }
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         Ok(rebuilt.continuation_id)
@@ -1727,6 +2139,7 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent),
     {
+        self.require_continuation()?;
         let q = question.trim().to_owned();
         if q.is_empty() {
             return Ok(ScoutResult {
@@ -1810,9 +2223,11 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent),
     {
+        self.require_continuation()?;
         let mut pre_turn_continuation = self.record.continuation_id.clone();
         let pre_turn_tree = capture_git_tree_oid(&self.config.repo_root);
         let pre_turn_transcript_len = self.record.transcript_fallback.len();
+        let pre_turn_checkpoint_len = self.record.checkpoints.len();
 
         let checkpoint_summary: String = user_prompt.trim().chars().take(80).collect();
         if self.record.title.is_empty() && !checkpoint_summary.is_empty() {
@@ -1825,6 +2240,7 @@ impl AgentSession {
             summary: checkpoint_summary,
             created_unix_ms: now_unix_ms(),
             transcript_len: pre_turn_transcript_len,
+            prefix_fingerprint: self.record.prefix_fingerprint.clone(),
         });
 
         let defer_lark_answer =
@@ -1942,6 +2358,7 @@ impl AgentSession {
                             current_continuation_id = rebuilt_id.clone();
                             if let Some(cp) = self.record.checkpoints.last_mut() {
                                 cp.continuation_id = rebuilt_id.clone();
+                                cp.prefix_fingerprint = self.record.prefix_fingerprint.clone();
                             }
                             on_event(AgentEvent::Warning {
                                 message: format!(
@@ -2572,7 +2989,14 @@ impl AgentSession {
                 let _ = self.record.checkpoints.pop();
             } else {
                 self.record.updated_unix_ms = now_unix_ms();
-                let _ = self.store.save_session(&self.record);
+                if let Ok((_, rev)) = self.store.save_session_delta(
+                    &self.record,
+                    self.persisted_revision.as_ref(),
+                    pre_turn_transcript_len,
+                    pre_turn_checkpoint_len,
+                ) {
+                    self.persisted_revision = Some(rev);
+                }
             }
             return Err(err);
         }
@@ -2590,7 +3014,13 @@ impl AgentSession {
                 let _ = self.record.checkpoints.pop();
             } else {
                 self.record.updated_unix_ms = now_unix_ms();
-                self.store.save_session(&self.record)?;
+                let (_, rev) = self.store.save_session_delta(
+                    &self.record,
+                    self.persisted_revision.as_ref(),
+                    pre_turn_transcript_len,
+                    pre_turn_checkpoint_len,
+                )?;
+                self.persisted_revision = Some(rev);
             }
         } else {
             self.record.continuation_id = current_continuation_id.clone();
@@ -2598,7 +3028,13 @@ impl AgentSession {
             self.record.git_tree_oid = capture_git_tree_oid(&self.config.repo_root);
             self.record.updated_unix_ms = now_unix_ms();
             self.last_prompt_tokens = last_prompt_tokens;
-            self.store.save_session(&self.record)?;
+            let (_, rev) = self.store.save_session_delta(
+                &self.record,
+                self.persisted_revision.as_ref(),
+                pre_turn_transcript_len,
+                pre_turn_checkpoint_len,
+            )?;
+            self.persisted_revision = Some(rev);
             self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
 
             self.compact_if_needed(&cancel_rx, &mut on_event).await?;
@@ -2683,9 +3119,9 @@ impl AgentSession {
                 let label = labels[idx].clone();
                 let vision_tools = self.capabilities.supports_vision;
                 let callable_list = if vision_tools {
-                    "`read`, `view_image`, `shell`, `finish`"
+                    "`read`, `grep`, `view_image`, `shell`, `finish`"
                 } else {
-                    "`read`, `shell`, `finish`"
+                    "`read`, `grep`, `shell`, `finish`"
                 };
                 let finish_call = if vision_tools {
                     "`finish(success: true, summary, pins, image_pins)`"
@@ -2952,7 +3388,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 let modify_user_prompt = if self.capabilities.supports_vision {
                     format!(
                         "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
-Callable tools right now: `read`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
+Callable tools right now: `read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
 Unavailable tools here (will error if called): `scout`, `audit`, `modify`.\n\
 \n\
 You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins, image_pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, empty `pins` unless specific lines need attention, and optional `image_pins` only for final images the coordinator must see directly.\n\
@@ -2963,7 +3399,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 } else {
                     format!(
                         "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
-Callable tools right now: `read`, `edit`, `write`, `shell`, `finish`.\n\
+Callable tools right now: `read`, `grep`, `edit`, `write`, `shell`, `finish`.\n\
 Unavailable tools here (will error if called): `scout`, `audit`, `modify`.\n\
 \n\
 You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, and empty `pins` unless specific lines need attention.\n\
@@ -3330,7 +3766,10 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             .client
             .create_continuation(CreateContinuationRequest {
                 messages: vec![
-                    text_message(Role::System, &Self::main_system_prompt_text(&self.config)),
+                    text_message(
+                        Role::System,
+                        &Self::main_system_prompt_text(&self.config, &self.capabilities),
+                    ),
                     text_message(Role::User, &handoff),
                 ],
                 tools: Self::session_tools(&self.capabilities),
@@ -3357,9 +3796,13 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             is_error: false,
             image_urls: Vec::new(),
         }];
+        // Pre-compaction checkpoints reference the discarded transcript layout and cannot safely
+        // replay against the single handoff summary.
+        self.record.checkpoints.clear();
         self.record.updated_unix_ms = now_unix_ms();
         self.last_prompt_tokens = fresh.consumed_tokens;
-        self.store.save_session(&self.record)?;
+        let (_, rev) = self.store.save_session_with_revision(&self.record)?;
+        self.persisted_revision = Some(rev);
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
 
         on_event(AgentEvent::ContextCompacted {
@@ -3954,7 +4397,7 @@ impl WorkerProgressGuard {
         }
         if effective_strikes >= 2 {
             return RepeatVerdict::Nudge(
-                "No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
+                "No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `grep`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
                     .into(),
             );
         }
@@ -4311,7 +4754,7 @@ async fn run_single_worker(
                                 ctx.scope_brief
                             ),
                             ForkKind::Modify => format!(
-                                "You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (`read`, `shell`, `edit`, `write`) yet for: {}. Use workspace tools to perform the requested work now, then call `finish(success, summary, pins)` with your actual results.",
+                                "You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (`read`, `grep`, `shell`, `edit`, `write`) yet for: {}. Use workspace tools to perform the requested work now, then call `finish(success, summary, pins)` with your actual results.",
                                 ctx.scope_brief
                             ),
                         };
@@ -4509,11 +4952,11 @@ async fn run_single_worker(
                                 tc.name, ctx.scope_brief
                             ),
                             ForkKind::Audit => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `audit` workspace for: {}. Use `read` or `shell` now to audit the target code against the stated invariants, then call `finish(success: true, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `audit` workspace for: {}. Use `read`, `grep`, or `shell` now to audit the target code against the stated invariants, then call `finish(success: true, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                             ForkKind::Modify => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `read`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `read`, `grep`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                         }
@@ -4524,7 +4967,7 @@ async fn run_single_worker(
                         ctx.allowed_tools.join(", ")
                     ),
                     "edit" | "write" if ctx.kind.is_read_only() => format!(
-                        "Tool `{}` is not callable inside a read-only `{}` transaction (callable tools here: `read`, `shell`, `finish`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
+                        "Tool `{}` is not callable inside a read-only `{}` transaction (callable tools here: `read`, `grep`, `shell`, `finish`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
                         tc.name,
                         if ctx.kind == ForkKind::Audit { "audit" } else { "scout" }
                     ),
@@ -4603,6 +5046,8 @@ async fn run_single_worker(
                         progress_guard.reset_noop_shells();
                     }
                 }
+            } else if tc.name == "grep" {
+                progress_guard.reset_noop_shells();
             }
 
             if ctx.kind.is_read_only() && tc.name == "shell" {
@@ -4689,7 +5134,7 @@ async fn run_single_worker(
                 let scout_append_trailer = ctx.kind.is_read_only().then(|| {
                     let role = if ctx.kind == ForkKind::Audit { "audit" } else { "scout" };
                     format!(
-                        "\n\n[{role} — read-only (`read`, `shell`, `finish`) — mission: {}. Stay on-mission and return your findings via `finish(success, summary, pins)` once the requested review/information is gathered.]",
+                        "\n\n[{role} — read-only (`read`, `grep`, `shell`, `finish`) — mission: {}. Stay on-mission and return your findings via `finish(success, summary, pins)` once the requested review/information is gathered.]",
                         ctx.scope_brief
                     )
                 });
@@ -4953,13 +5398,34 @@ struct WorkerThinkingTarget<'a> {
     worker_index: u32,
 }
 
+/// Characters of a worker's reasoning an [`AgentEvent::WorkerReasoning`] record carries. The TUI
+/// shows the newest few wrapped rows of that tail, so its length is independent of the phase's.
+const WORKER_REASONING_TAIL_CHARS: usize = 512;
+
+/// Minimum interval between two [`AgentEvent::WorkerReasoning`] records of one worker, so reasoning
+/// deltas of one phase reach the TUI within this lag without one record per delta.
+const WORKER_REASONING_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Returns at most `max_chars` trailing characters of `text`.
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    match text.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => text[idx..].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
 /// Tracks whether a worker's model round sits in its reasoning phase and emits one
-/// [`AgentEvent::WorkerThinking`] per transition. The guard clears an active phase when dropped, so
-/// every exit from the round — completion, cancellation, steering, loop break, or error — leaves
-/// the worker's thinking indicator off.
+/// [`AgentEvent::WorkerThinking`] per transition plus throttled [`AgentEvent::WorkerReasoning`]
+/// snapshots of the reasoning tail. The guard clears an active phase when dropped, so every exit
+/// from the round — completion, cancellation, steering, loop break, or error — leaves the worker's
+/// thinking indicator off.
 struct WorkerThinkingGuard<'a> {
     target: WorkerThinkingTarget<'a>,
     active: bool,
+    reasoning_flushed_at: Option<Instant>,
 }
 
 impl WorkerThinkingGuard<'_> {
@@ -4968,10 +5434,30 @@ impl WorkerThinkingGuard<'_> {
             return;
         }
         self.active = active;
+        self.reasoning_flushed_at = None;
         let _ = self.target.event_tx.send(AgentEvent::WorkerThinking {
             fork_id: self.target.fork_id.to_owned(),
             worker_index: self.target.worker_index,
             active,
+        });
+    }
+
+    /// Reports the reasoning text the current worker round has accumulated, emitting one bounded
+    /// tail snapshot when `WORKER_REASONING_FLUSH_INTERVAL` has elapsed since the previous one. A
+    /// consumer replaces the tail each record carries, so a snapshot is the newest text of the
+    /// phase, not a per-phase transcript.
+    fn observe_reasoning(&mut self, reasoning: &str) {
+        if self
+            .reasoning_flushed_at
+            .is_some_and(|at| at.elapsed() < WORKER_REASONING_FLUSH_INTERVAL)
+        {
+            return;
+        }
+        self.reasoning_flushed_at = Some(Instant::now());
+        let _ = self.target.event_tx.send(AgentEvent::WorkerReasoning {
+            fork_id: self.target.fork_id.to_owned(),
+            worker_index: self.target.worker_index,
+            tail: tail_chars(reasoning, WORKER_REASONING_TAIL_CHARS),
         });
     }
 }
@@ -5013,6 +5499,7 @@ async fn stream_worker_turn(
     let mut thinking = WorkerThinkingGuard {
         target: thinking_target,
         active: false,
+        reasoning_flushed_at: None,
     };
     let start = StartTurn {
         parent_continuation_id: parent_continuation_id.to_owned(),
@@ -5116,6 +5603,7 @@ async fn stream_worker_turn(
             session_server_event::Event::ReasoningDelta(r) => {
                 reasoning.push_str(&r.text);
                 thinking.set(true);
+                thinking.observe_reasoning(&reasoning);
                 if let Some(detection) = loop_guard.push_reasoning(&r.text) {
                     let _ = tx
                         .send(SessionClientEvent {

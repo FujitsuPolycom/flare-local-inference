@@ -295,7 +295,9 @@ async fn run_interactive(cli: &Cli, defaults: &CliServerDefaults) -> ExitCode {
         }
     }
 
-    let session = match AgentSession::connect(config).await {
+    // The interactive session takes a resumed session's stored record from disk and resolves its
+    // server continuation from the TUI, so the transcript is on screen before any server work.
+    let session = match AgentSession::connect_deferred(config).await {
         Ok(session) => session,
         Err(err) => {
             eprintln!("flare code: {err}");

@@ -393,7 +393,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                                 400,
                             );
                         }
-                    } else if allowed == vec!["read", "shell", "finish"] {
+                    } else if allowed == vec!["read", "grep", "shell", "finish"] {
                         assert!(
                             start.tool_choice.as_ref().unwrap().require_tool_call,
                             "worker turns must set require_tool_call=true"
@@ -530,12 +530,12 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
 
     {
         let st = state.lock().unwrap();
-        // Exactly ONE root continuation created with all 8 tools and prefill=true (no W_ro/W_rw!).
+        // Exactly ONE root continuation created with all 9 tools and prefill=true (no W_ro/W_rw!).
         assert_eq!(st.created_tools.len(), 1);
         assert_eq!(
             st.created_tools[0].1,
             vec![
-                "scout", "audit", "modify", "read", "edit", "write", "shell", "finish"
+                "scout", "audit", "modify", "read", "grep", "edit", "write", "shell", "finish"
             ]
         );
         assert!(st.created_tools[0].2);
@@ -1901,13 +1901,13 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
         "not_found recovery must emit a visible warning"
     );
 
-    // Verify rebuilt CreateContinuation preserved all 8 tools plus the assistant ToolCall chain.
+    // Verify rebuilt CreateContinuation preserved all 9 tools plus the assistant ToolCall chain.
     {
         let st = state.lock().unwrap();
         assert_eq!(st.store.created_requests.len(), 2);
         let rebuilt_req = &st.store.created_requests[1];
         assert!(rebuilt_req.prefill);
-        assert_eq!(rebuilt_req.tools.len(), 8);
+        assert_eq!(rebuilt_req.tools.len(), 9);
         assert!(
             rebuilt_req.messages.iter().any(|m| {
                 m.parts
@@ -3703,7 +3703,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     // Delta 0: activation with scope; Delta 1: read with scope reminder; Delta 2: EROFS redirect;
     // Delta 3: immediate no-op shell nudge after EROFS.
     assert!(st.explore_one_deltas[0].1.contains("ACTIVE TRANSACTION SCOPE: Inspect lib.rs only"));
-    assert!(st.explore_one_deltas[1].1.contains("`read`, `shell`, `finish`"));
+    assert!(st.explore_one_deltas[1].1.contains("`read`, `grep`, `shell`, `finish`"));
     assert!(st.explore_one_deltas[1].1.contains("Inspect lib.rs only"));
     assert!(
         st.explore_one_deltas[2].0
@@ -3737,7 +3737,8 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     assert!(
         st.appended_texts
             .iter()
-            .any(|t| t.contains("`read`, `shell`, `finish`") && t.contains("Check directory layout")),
+            .any(|t| t.contains("`read`, `grep`, `shell`, `finish`")
+                && t.contains("Check directory layout")),
         "explore Append stream must include the read-only scope trailer: {:?}",
         st.appended_texts
     );
@@ -3762,20 +3763,187 @@ fn main_system_prompt_text_appends_repository_guidance_once_and_stays_byte_ident
     fs::write(repo.path().join("AGENTS.md"), "Run cargo test offline.\n").unwrap();
 
     let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
-    let first = AgentSession::main_system_prompt_text(&cfg);
-    let second = AgentSession::main_system_prompt_text(&cfg);
+    let capabilities = CapabilitiesResponse::default();
+    let default_text = default_main_system_prompt(capabilities.supports_vision);
+    let first = AgentSession::main_system_prompt_text(&cfg, &capabilities);
+    let second = AgentSession::main_system_prompt_text(&cfg, &capabilities);
     assert_eq!(
         first, second,
         "message 0 must be byte-identical across constructions so forks keep sharing the KV prefix"
     );
-    assert!(first.starts_with(DEFAULT_MAIN_SYSTEM_PROMPT));
+    assert!(first.starts_with(&default_text));
     assert!(first.contains("Run cargo test offline."));
 
     cfg.load_agents_md = false;
     assert_eq!(
-        AgentSession::main_system_prompt_text(&cfg),
-        DEFAULT_MAIN_SYSTEM_PROMPT
+        AgentSession::main_system_prompt_text(&cfg, &capabilities),
+        default_text
     );
+}
+
+#[test]
+fn default_main_system_prompt_names_image_tools_only_on_vision_cores() {
+    let text = default_main_system_prompt(false);
+    let vision = default_main_system_prompt(true);
+
+    assert!(
+        !text.contains("view_image") && !text.contains("image_pins"),
+        "a text-only core must not be offered image tools: {text}"
+    );
+    assert!(text.contains(
+        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `shell`, `finish`)"
+    ));
+    assert!(text.contains(
+        "invariant/defect audit (`read`, `grep`, `shell`, `finish`) over named files, symbols, or stages"
+    ));
+    assert!(text.contains(
+        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `edit`, `write`, `shell`, `finish`)"
+    ));
+
+    assert!(vision.contains(
+        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `view_image`, `shell`, `finish`)"
+    ));
+    assert!(vision.contains(
+        "invariant/defect audit (`read`, `grep`, `view_image`, `shell`, `finish`) over named files"
+    ));
+    assert!(vision.contains(
+        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)"
+    ));
+    assert!(
+        vision.contains("`modify` may finish with `image_pins`"),
+        "a vision core states where image pins come from: {vision}"
+    );
+
+    // The variants differ only by the three specialist tool lists and the image rule, so the
+    // routing and working-agreement text stays byte-identical across cores.
+    let image_rule = vision
+        .split("failed or cancelled calls roll back atomically.\n")
+        .nth(1)
+        .and_then(|tail| tail.split("\nWorking agreements with the user:").next())
+        .expect("the image rule follows the modify contract");
+    assert!(
+        image_rule.trim_end().starts_with("- Images:"),
+        "unexpected segment between the modify contract and the working agreements: {image_rule:?}"
+    );
+    let without_images = vision.replace(image_rule, "");
+    let text_with_vision_lists = text
+        .replace(
+            "(`read`, `grep`, `shell`, `finish`) for locating",
+            "(`read`, `grep`, `view_image`, `shell`, `finish`) for locating",
+        )
+        .replace(
+            "(`read`, `grep`, `shell`, `finish`) over named",
+            "(`read`, `grep`, `view_image`, `shell`, `finish`) over named",
+        )
+        .replace(
+            "(`read`, `grep`, `edit`, `write`, `shell`, `finish`)",
+            "(`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)",
+        );
+    assert_eq!(
+        without_images, text_with_vision_lists,
+        "the two variants must differ only by the specialist tool lists and the image rule"
+    );
+}
+
+#[test]
+fn default_main_system_prompt_states_user_working_agreements_and_prose_rules() {
+    let text = default_main_system_prompt(false);
+
+    let agreements = text
+        .split("Working agreements with the user:\n")
+        .nth(1)
+        .and_then(|tail| tail.split("\n\nUser-facing prose:\n").next())
+        .expect("the working agreements section heads the prose section");
+    assert!(
+        !text.contains("\nWorking agreements:\n"),
+        "the agreements name the relationship they govern: {text}"
+    );
+    for bullet in [
+        "- If a requested action fails, report the exact failure first, then diagnose within the stated scope.",
+        "- Never substitute a proxy run, reduced case, or nearby artifact for the evidence the request names",
+        "- Ground causal claims in the source, runtime state, or logs you inspected",
+        "- When a conclusion is challenged, re-check the evidence and separate what is observed, inferred, uncertain, and still worth testing.",
+        "- A failed or cancelled `modify` leaves the workspace unchanged",
+        "- Ask the user only when a decision changes the result",
+        "- Report what changed, where, and what was verified, including skipped or failed checks",
+        "- When blocked, state the requested action, the exact blocker, the evidence gathered, any state already changed, and the lowest-risk next option.",
+    ] {
+        assert!(
+            agreements.contains(bullet),
+            "the working agreements carry {bullet:?}: {agreements}"
+        );
+    }
+
+    let heading = "User-facing prose:";
+    assert!(
+        text.contains(&format!("\n\n{heading}\n")),
+        "the prose rules are scoped by their heading: {text}"
+    );
+
+    let prose = text
+        .split(&format!("\n\n{heading}\n"))
+        .nth(1)
+        .and_then(|tail| {
+            tail.split("\n\nCall `finish(success, summary, pins)`")
+                .next()
+        })
+        .expect("the prose rules precede the closing finish line");
+    for rule in [
+        "- Write every sentence so it stands without the conversation:",
+        "- Never use lifecycle labels (`new`, `old`, `current`, `phase 2`) or false definite references",
+        "- State evidence as conditions, measurement, result, and conclusion.",
+        "- Comments, commit messages, PR text, and artifacts written for the user state behavior, invariants, technical reason, compatibility impact, and validation — never the sequence of attempts.",
+    ] {
+        assert!(
+            prose.contains(rule),
+            "the prose rules carry {rule:?}: {prose}"
+        );
+    }
+
+    // The section ends by naming the writing it governs and excluding a specialist's report to the
+    // parent agent, so that report cannot be read as needing to stand without the parent's context.
+    let scope_rule = "- These rules govern every sentence written for the user: chat answers, status and blocked reports, generated artifacts, documentation, comments, commit messages, and PR text. A specialist's brief or report back to the parent agent is not user-facing, inherits the parent's context, and follows the shared-context rule instead.";
+    assert!(
+        prose.trim_end().ends_with(scope_rule),
+        "the prose rules close by excluding specialist reports to the parent: {prose}"
+    );
+}
+
+#[test]
+fn main_system_prompt_text_follows_the_core_capabilities() {
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(repo.path().join("AGENTS.md"), "Run cargo test offline.\n").unwrap();
+
+    let cfg = HarnessConfig::new(repo.path().to_path_buf());
+    let text_core = CapabilitiesResponse::default();
+    let vision_core = CapabilitiesResponse {
+        supports_vision: true,
+        ..Default::default()
+    };
+    let text = AgentSession::main_system_prompt_text(&cfg, &text_core);
+    let vision = AgentSession::main_system_prompt_text(&cfg, &vision_core);
+
+    assert!(
+        text.starts_with(&default_main_system_prompt(false)) && !text.contains("view_image"),
+        "a text-only core gets the text contract: {text}"
+    );
+    assert!(
+        vision.starts_with(&default_main_system_prompt(true)) && vision.contains("view_image"),
+        "a vision core gets the vision contract: {vision}"
+    );
+    assert!(text.contains("Run cargo test offline.") && vision.contains("Run cargo test offline."));
+
+    let mut custom = cfg.clone();
+    custom.system_prompt = Some("Stay in scope.\n".into());
+    custom.load_agents_md = false;
+    for capabilities in [&text_core, &vision_core] {
+        assert_eq!(
+            AgentSession::main_system_prompt_text(&custom, capabilities),
+            "Stay in scope.\n",
+            "a configured system prompt replaces the default for either core"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3881,7 +4049,7 @@ async fn repository_guidance_reaches_created_continuation_message_zero_until_dis
     let created = state.lock().unwrap().created_system_text.clone();
     assert_eq!(created.len(), 2);
     assert!(
-        created[0].starts_with(DEFAULT_MAIN_SYSTEM_PROMPT),
+        created[0].starts_with(&default_main_system_prompt(false)),
         "message 0 keeps the orchestrator contract ahead of the guidance"
     );
     assert!(created[0].contains("Run cargo test --offline --locked in flare-code/."));
@@ -3889,7 +4057,7 @@ async fn repository_guidance_reaches_created_continuation_message_zero_until_dis
         !created[1].contains("Run cargo test --offline --locked in flare-code/."),
         "load_agents_md=false must leave message 0 free of repository guidance"
     );
-    assert_eq!(created[1], DEFAULT_MAIN_SYSTEM_PROMPT);
+    assert_eq!(created[1], default_main_system_prompt(false));
 
     server_task.abort();
 }
@@ -6803,6 +6971,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
     // `prefix_fingerprint` saved on disk.
     let mut mock_store = BoundedMockStore::new(16);
     let legacy_cont_id = mock_store.put("legacy-live");
+    let legacy_cp_cont_id = mock_store.put("legacy-cp-live");
     let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
     store
         .save_session(&SessionRecord {
@@ -6824,7 +6993,16 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
                 is_error: false,
                 image_urls: Vec::new(),
             }],
-            checkpoints: Vec::new(),
+            checkpoints: vec![TurnCheckpoint {
+                turn_index: 1,
+                continuation_id: legacy_cp_cont_id.clone(),
+                git_tree_oid: None,
+                summary: "old cp".into(),
+                created_unix_ms: 1000,
+                transcript_len: 0,
+                prefix_fingerprint: None,
+            }],
+            pending_rewind: None,
         })
         .unwrap();
 
@@ -6836,7 +7014,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
     cfg.resume_session_id = Some("s-legacy".into());
     cfg.allow_unsafe = true;
 
-    let session = AgentSession::connect_with_client(cfg.clone(), client.clone())
+    let mut session = AgentSession::connect_with_client(cfg.clone(), client.clone())
         .await
         .unwrap();
     assert_ne!(
@@ -6864,6 +7042,16 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
         );
     }
 
+    // Rewinding to a checkpoint captured before the catalog upgrade must rebuild instead of
+    // reusing its live old-schema continuation ID.
+    session.rewind(Some(1)).await.unwrap();
+    assert_ne!(
+        session.session_record().continuation_id,
+        legacy_cp_cont_id,
+        "rewinding to a checkpoint with no matching prefix_fingerprint must rebuild"
+    );
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 2);
+
     // Resuming a second time with the matching fingerprint must reuse the live continuation with
     // zero extra CreateContinuation calls.
     let second_id = session.session_record().continuation_id.clone();
@@ -6871,6 +7059,338 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
         .await
         .unwrap();
     assert_eq!(resumed_again.session_record().continuation_id, second_id);
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 2);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn deferred_resume_reads_the_stored_record_before_resolving_the_continuation() {
+    struct State {
+        store: BoundedMockStore,
+        get_continuation_calls: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("rebuilt");
+            Ok(Response::new(cont_info(&id, "", 120)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            st.get_continuation_calls += 1;
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.delete(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    store
+        .save_session(&SessionRecord {
+            session_id: "s-stored".into(),
+            continuation_id: "stored-continuation".into(),
+            git_tree_oid: None,
+            model_id: "mock-model".into(),
+            prefix_fingerprint: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 2000,
+            title: "Stored session".into(),
+            transcript_fallback: vec![StoredMessage {
+                role: "user".into(),
+                text: "Earlier question".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                image_urls: Vec::new(),
+            }],
+            checkpoints: Vec::new(),
+            pending_rewind: None,
+        })
+        .unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(16),
+        get_continuation_calls: 0,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.resume_session_id = Some("s-stored".into());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client_deferred(cfg, client)
+        .await
+        .unwrap();
+
+    // The stored record is current and on screen; nothing about its continuation has reached the
+    // server yet.
+    assert_eq!(session.session_id(), "s-stored");
+    assert_eq!(session.session_record().title, "Stored session");
+    assert_eq!(session.session_record().transcript_fallback.len(), 1);
+    assert_eq!(
+        session.session_record().continuation_id,
+        "stored-continuation"
+    );
+    assert!(session.continuation_pending());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.get_continuation_calls, 0,
+            "connecting with a deferred resume must not look the continuation up"
+        );
+        assert!(st.store.created_requests.is_empty());
+    }
+
+    // No turn can run on the unresolved continuation.
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let err = session
+        .run_turn(
+            "Carry on",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .expect_err("a turn must not run before the continuation is resolved");
+    assert!(
+        matches!(&err, HarnessError::Session { code, .. } if code == "CONTINUATION_PENDING"),
+        "unexpected error: {err}"
+    );
+    let (_btw_cancel_tx, btw_cancel_rx) = watch::channel(false);
+    let btw_err = session
+        .btw_handle()
+        .run_btw(
+            "What is here?",
+            btw_cancel_rx,
+            None,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .expect_err("/btw must not fork off an unresolved continuation");
+    assert!(
+        matches!(&btw_err, HarnessError::Session { code, .. } if code == "CONTINUATION_PENDING"),
+        "unexpected /btw error: {btw_err}"
+    );
+
+    // Resolving the continuation rebuilds it from the stored transcript and makes the session
+    // usable.
+    session.attach_continuation().await.unwrap();
+    assert!(!session.continuation_pending());
+    assert_ne!(session.continuation_id(), "stored-continuation");
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+
+    // A second resolve is a no-op.
+    session.attach_continuation().await.unwrap();
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn attach_continuation_stays_pending_when_the_rebuild_fails_and_resolves_on_retry() {
+    struct State {
+        store: BoundedMockStore,
+        fail_create: bool,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            if st.fail_create {
+                return Err(Status::unavailable("prefill failed"));
+            }
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("rebuilt");
+            Ok(Response::new(cont_info(&id, "", 120)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    store
+        .save_session(&SessionRecord {
+            session_id: "s-stored".into(),
+            continuation_id: "stored-continuation".into(),
+            git_tree_oid: None,
+            model_id: "mock-model".into(),
+            prefix_fingerprint: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 2000,
+            title: "Stored session".into(),
+            transcript_fallback: vec![StoredMessage {
+                role: "user".into(),
+                text: "Earlier question".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                image_urls: Vec::new(),
+            }],
+            checkpoints: Vec::new(),
+            pending_rewind: None,
+        })
+        .unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(16),
+        fail_create: true,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.resume_session_id = Some("s-stored".into());
+
+    let mut session = AgentSession::connect_with_client_deferred(cfg, client)
+        .await
+        .unwrap();
+    assert!(session.continuation_pending());
+
+    // A failed rebuild leaves the stored continuation in place and the session unresolved, so a
+    // later attempt retries instead of running against a continuation the server never confirmed.
+    session.attach_continuation().await.unwrap_err();
+    assert!(session.continuation_pending());
+    assert_eq!(
+        session.session_record().continuation_id,
+        "stored-continuation"
+    );
+    assert!(state.lock().unwrap().store.created_requests.is_empty());
+
+    state.lock().unwrap().fail_create = false;
+    session.attach_continuation().await.unwrap();
+    assert!(!session.continuation_pending());
+    assert_ne!(
+        session.session_record().continuation_id,
+        "stored-continuation"
+    );
     assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
 
     server_task.abort();
@@ -8527,6 +9047,7 @@ fn worker_thinking_guard_emits_one_record_per_transition_and_clears_on_drop() {
                 worker_index: 2,
             },
             active: false,
+            reasoning_flushed_at: None,
         };
         // Repeated reasoning deltas inside one thinking phase emit nothing further.
         thinking.set(true);
@@ -8566,6 +9087,91 @@ fn worker_thinking_guard_emits_one_record_per_transition_and_clears_on_drop() {
             },
         ],
         "one record per reasoning-phase transition plus the clear a drop emits"
+    );
+}
+
+#[test]
+fn worker_reasoning_snapshots_are_throttled_and_carry_a_bounded_tail() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut thinking = WorkerThinkingGuard {
+        target: WorkerThinkingTarget {
+            event_tx: &event_tx,
+            fork_id: "fork-7",
+            worker_index: 1,
+        },
+        active: false,
+        reasoning_flushed_at: None,
+    };
+    let drain = |rx: &mut mpsc::UnboundedReceiver<AgentEvent>| {
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    };
+
+    // The first observation of a phase emits at once; observations inside the flush interval are
+    // folded into that record instead of emitting one record per reasoning delta.
+    thinking.set(true);
+    thinking.observe_reasoning("first thought\n");
+    thinking.observe_reasoning("first thought\nsecond thought\n");
+    assert_eq!(
+        drain(&mut event_rx),
+        vec![
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                active: true,
+            },
+            AgentEvent::WorkerReasoning {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                tail: "first thought\n".into(),
+            },
+        ],
+        "one snapshot per flush interval, carrying the reasoning text seen so far"
+    );
+
+    // A snapshot taken after the interval carries only the newest WORKER_REASONING_TAIL_CHARS
+    // characters of the reasoning text.
+    thinking.reasoning_flushed_at = Some(Instant::now() - WORKER_REASONING_FLUSH_INTERVAL);
+    let reasoning = format!("{}newest text", "a".repeat(WORKER_REASONING_TAIL_CHARS));
+    thinking.observe_reasoning(&reasoning);
+    let events = drain(&mut event_rx);
+    let [AgentEvent::WorkerReasoning { tail, .. }] = events.as_slice() else {
+        panic!("expected one reasoning snapshot for the current phase: {events:?}");
+    };
+    assert_eq!(tail.chars().count(), WORKER_REASONING_TAIL_CHARS);
+    assert!(
+        tail.ends_with("newest text") && tail.starts_with('a'),
+        "the snapshot is the tail of the reasoning text: {tail}"
+    );
+
+    // A new phase starts with an immediate snapshot rather than waiting for the interval.
+    thinking.set(false);
+    thinking.set(true);
+    thinking.observe_reasoning("second phase\n");
+    let events = drain(&mut event_rx);
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                active: false,
+            },
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                active: true,
+            },
+            AgentEvent::WorkerReasoning {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                tail: "second phase\n".into(),
+            },
+        ],
+        "entering a reasoning phase resets the flush interval"
     );
 }
 
@@ -8834,6 +9440,37 @@ async fn worker_thinking_events_track_each_reasoning_phase_transition() {
         ],
         "each worker round reports one reasoning start and one clear: {thinking:?}"
     );
+    let reasoning: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::WorkerReasoning {
+                fork_id,
+                worker_index,
+                tail,
+            } if fork_id == &scout_fork && *worker_index == 0 => Some(tail.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasoning.len() >= 2,
+        "each worker round reports its reasoning text: {reasoning:?}"
+    );
+    assert!(
+        reasoning[0].contains("Checking lib.rs first."),
+        "the first snapshot carries the round's reasoning: {reasoning:?}"
+    );
+    assert!(
+        reasoning
+            .iter()
+            .any(|tail| tail.contains("The parser is clean.")),
+        "the second round's snapshot carries its own reasoning: {reasoning:?}"
+    );
+    assert!(
+        reasoning
+            .iter()
+            .all(|tail| tail.chars().count() <= WORKER_REASONING_TAIL_CHARS),
+        "every snapshot is bounded to the reasoning tail: {reasoning:?}"
+    );
 
     let position = |pred: &dyn Fn(&AgentEvent) -> bool| {
         events
@@ -8872,5 +9509,772 @@ async fn worker_thinking_events_track_each_reasoning_phase_transition() {
         "the reasoning phase opens and closes before the worker invokes its tool: {events:#?}"
     );
 
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rewind_rejects_unreplayable_checkpoints_on_both_paths_and_clears_on_compaction() {
+    struct MockSvc {
+        created: Arc<Mutex<usize>>,
+    }
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut n = self.created.lock().unwrap();
+            *n += 1;
+            Ok(Response::new(cont_info(&format!("cont-{n}"), "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    if matches!(msg.event, Some(session_client_event::Event::Start(_))) {
+                        send_text_turn(&tx, "cont-summary", "handoff summary", 900);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc {
+        created: Arc::new(Mutex::new(0)),
+    })
+    .await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.compaction_threshold = 0.8;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let fp = AgentSession::prefix_fingerprint(&session.config, &session.capabilities);
+    session.record.transcript_fallback = vec![StoredMessage {
+        role: "user".into(),
+        text: "hello".into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    }];
+
+    // Fast path: matching prefix_fingerprint and live continuation in mock server.
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-live".into(),
+        transcript_len: 5,
+        git_tree_oid: None,
+        summary: "hello".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: Some(fp),
+    }];
+    let err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(
+        matches!(err, HarnessError::Session { ref code, .. } if code == "CHECKPOINT_UNREPLAYABLE"),
+        "expected fast-path CHECKPOINT_UNREPLAYABLE, got {err:?}"
+    );
+    assert_eq!(session.record.transcript_fallback.len(), 1);
+    assert_eq!(session.record.checkpoints.len(), 1);
+
+    // Rebuild path: mismatched prefix_fingerprint.
+    session.record.checkpoints[0].prefix_fingerprint = Some("stale-fp".into());
+    let err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(
+        matches!(err, HarnessError::Session { ref code, .. } if code == "CHECKPOINT_UNREPLAYABLE"),
+        "expected rebuild-path CHECKPOINT_UNREPLAYABLE, got {err:?}"
+    );
+
+    // Compaction clears pre-compaction checkpoints so subsequent rewind returns NoCheckpoints.
+    session.last_prompt_tokens = 900;
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut events = Vec::new();
+    session
+        .compact_if_needed(&cancel_rx, &mut |ev| events.push(ev))
+        .await
+        .unwrap();
+    assert!(session.record.checkpoints.is_empty());
+    assert!(matches!(
+        session.rewind(None).await,
+        Err(HarnessError::NoCheckpoints)
+    ));
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rewind_persists_before_worktree_restore_and_repersists_on_git_error() {
+    struct MockSvc;
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("cont-init", "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc).await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let file_path = repo.path().join("file.txt");
+    std::fs::write(&file_path, "before\n").unwrap();
+    let before_oid = capture_git_tree_oid(repo.path()).expect("git tree oid");
+    std::fs::write(&file_path, "after\n").unwrap();
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let fp = AgentSession::prefix_fingerprint(&session.config, &session.capabilities);
+    let make_msg = |text: &str| StoredMessage {
+        role: "user".into(),
+        text: text.into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    };
+    session.record.transcript_fallback = vec![make_msg("turn-1"), make_msg("turn-2")];
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-init".into(),
+        transcript_len: 1,
+        git_tree_oid: Some(before_oid),
+        summary: "turn-1".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: Some(fp),
+    }];
+    let (_, rev) = session
+        .store
+        .save_session_with_revision(&session.record)
+        .unwrap();
+    session.persisted_revision = Some(rev);
+
+    // Case 1: if persisting the rewound record fails, the worktree must remain untouched.
+    let manifest_path = session
+        .store
+        .repo_dir()
+        .join(format!("{}.json", session.record.session_id));
+    let backup = std::fs::read(&manifest_path).unwrap();
+    std::fs::remove_file(&manifest_path).unwrap();
+    std::fs::create_dir(&manifest_path).unwrap();
+    let save_err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(!save_err.to_string().is_empty());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "after\n");
+
+    // Restore manifest and verify Case 2: if worktree restore fails after saving the candidate,
+    // the pre-rewind record is re-persisted so memory and disk stay aligned.
+    std::fs::remove_dir(&manifest_path).unwrap();
+    std::fs::write(&manifest_path, backup).unwrap();
+    session.record.checkpoints[0].git_tree_oid = Some("0".repeat(40));
+    let git_err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(!git_err.to_string().is_empty());
+    let reloaded = session
+        .store
+        .load_session(&session.record.session_id)
+        .unwrap();
+    assert_eq!(reloaded.transcript_fallback.len(), 2);
+    assert_eq!(reloaded.checkpoints.len(), 1);
+    assert_eq!(session.record.transcript_fallback.len(), 2);
+    assert_eq!(session.record.checkpoints.len(), 1);
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "after\n");
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rewind_fast_path_persists_checkpoint_matched_fingerprint() {
+    struct MockSvc;
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("cont-init", "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc).await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let expected_fp = AgentSession::prefix_fingerprint(&session.config, &session.capabilities);
+    let stale_fp = "stale-fingerprint-from-prior-agents-md".to_owned();
+    assert_ne!(expected_fp, stale_fp);
+
+    let make_msg = |text: &str| StoredMessage {
+        role: "user".into(),
+        text: text.into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    };
+    session.record.transcript_fallback = vec![make_msg("turn-1"), make_msg("turn-2")];
+    session.record.prefix_fingerprint = Some(stale_fp);
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-cp-1".into(),
+        transcript_len: 1,
+        git_tree_oid: None,
+        summary: "turn-1".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: Some(expected_fp.clone()),
+    }];
+    let (_, rev) = session
+        .store
+        .save_session_with_revision(&session.record)
+        .unwrap();
+    session.persisted_revision = Some(rev);
+
+    session.rewind(Some(1)).await.unwrap();
+    assert_eq!(session.record.continuation_id, "cont-cp-1");
+    assert_eq!(
+        session.record.prefix_fingerprint.as_deref(),
+        Some(expected_fp.as_str())
+    );
+    let reloaded = session
+        .store
+        .load_session(&session.record.session_id)
+        .unwrap();
+    assert_eq!(
+        reloaded.prefix_fingerprint.as_deref(),
+        Some(expected_fp.as_str())
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rewind_recovers_pending_intent_and_previous_generation_on_reopen() {
+    struct MockSvc;
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("cont-reopen", "", 100)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let file_path = repo.path().join("tracked.txt");
+    std::fs::write(&file_path, "before\n").unwrap();
+    let before_oid = crate::session_store::capture_git_tree_oid(repo.path()).unwrap();
+    std::fs::write(&file_path, "after\n").unwrap();
+
+    let store_dir = TempDir::new().unwrap();
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    let mut record = SessionRecord {
+        session_id: "sess-interrupted-rewind".into(),
+        continuation_id: "cont-full".into(),
+        git_tree_oid: None,
+        model_id: "mock-model".into(),
+        prefix_fingerprint: None,
+        created_unix_ms: 1,
+        updated_unix_ms: 1,
+        title: "interrupted".into(),
+        transcript_fallback: vec![StoredMessage {
+            role: "user".into(),
+            text: "turn-1".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+        }],
+        checkpoints: Vec::new(),
+        pending_rewind: None,
+    };
+    let (_, _initial_rev) = store.save_session_with_revision(&record).unwrap();
+    let old_log = store
+        .repo_dir()
+        .join(format!("{}.transcript.1.jsonl", record.session_id));
+    assert!(old_log.exists());
+
+    // Simulate process exit after staging the rewind manifest but before running git restore.
+    record.transcript_fallback.clear();
+    let (_, _staged_rev, prev_gen) = store
+        .save_session_staged_rewind(&record, &before_oid)
+        .unwrap();
+    assert_eq!(prev_gen, Some(1));
+    assert!(
+        old_log.exists(),
+        "previous generation log must stay on disk until restore completes"
+    );
+    let staged = store.load_session(&record.session_id).unwrap();
+    assert!(staged.pending_rewind.is_some());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "after\n");
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc).await;
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.resume_session_id = Some(record.session_id.clone());
+    let reopened = AgentSession::connect_with_client_deferred(cfg, client)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "before\n");
+    assert!(reopened.record.pending_rewind.is_none());
+    assert!(
+        !old_log.exists(),
+        "previous generation log should be retired once restore completes"
+    );
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rewind_rejects_legacy_checkpoint_against_compacted_transcript() {
+    struct MockSvc;
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("cont-init", "", 100)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc).await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let make_msg = |role: &str, text: &str| StoredMessage {
+        role: role.into(),
+        text: text.into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    };
+    session.record.transcript_fallback = vec![
+        make_msg("user", "Compacted session context:\nGoal: keep going\n"),
+        make_msg("user", "later user message"),
+        make_msg("assistant", "later assistant answer"),
+    ];
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-old".into(),
+        transcript_len: 2, // In range of the compacted transcript, but from pre-compaction history.
+        git_tree_oid: None,
+        summary: "stale pre-compaction checkpoint".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: None,
+    }];
+    let err = session.rewind(Some(1)).await.unwrap_err();
+    match err {
+        HarnessError::Session { code, .. } => assert_eq!(code, "CHECKPOINT_UNREPLAYABLE"),
+        other => panic!("expected CHECKPOINT_UNREPLAYABLE, got {other:?}"),
+    }
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rewind_rebuild_uses_target_tree_agents_md_for_message_zero() {
+    struct CaptureSvc {
+        last_system_prompt: Arc<Mutex<Option<String>>>,
+    }
+    #[tonic::async_trait]
+    impl ContinuationService for CaptureSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let sys = req
+                .into_inner()
+                .messages
+                .first()
+                .and_then(|m| {
+                    m.parts.iter().find_map(|p| match &p.part {
+                        Some(message_part::Part::Text(t)) => Some(t.clone()),
+                        _ => None,
+                    })
+                });
+            *self.last_system_prompt.lock().unwrap() = sys;
+            Ok(Response::new(cont_info("cont-rebuilt", "", 100)))
+        }
+        async fn get_continuation(
+            &self,
+            _: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Err(Status::not_found("evicted"))
+        }
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(None));
+    let (_addr, client, server_task) = spawn_mock_service(CaptureSvc {
+        last_system_prompt: captured.clone(),
+    })
+    .await;
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let agents_path = repo.path().join("AGENTS.md");
+    std::fs::write(&agents_path, "rule set A\n").unwrap();
+    let tree_a = crate::session_store::capture_git_tree_oid(repo.path()).unwrap();
+    std::fs::write(&agents_path, "rule set B\n").unwrap();
+
+    let store_dir = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.load_agents_md = true;
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    session.record.transcript_fallback = vec![StoredMessage {
+        role: "user".into(),
+        text: "turn-1".into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    }];
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-evicted".into(),
+        transcript_len: 1,
+        git_tree_oid: Some(tree_a.clone()),
+        summary: "turn-1".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: None,
+    }];
+    let (_, rev) = session
+        .store
+        .save_session_with_revision(&session.record)
+        .unwrap();
+    session.persisted_revision = Some(rev);
+
+    session.rewind(Some(1)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&agents_path).unwrap(), "rule set A\n");
+    let sys = captured.lock().unwrap().clone().unwrap();
+    assert!(
+        sys.contains("rule set A") && !sys.contains("rule set B"),
+        "expected message 0 to contain target tree AGENTS.md A, got: {sys}"
+    );
+    let expected_prompt = AgentSession::main_system_prompt_text_for_git_tree(
+        &session.config,
+        &session.capabilities,
+        Some(&tree_a),
+    );
+    let expected_fp =
+        AgentSession::prefix_fingerprint_with_prompt(&expected_prompt, &session.capabilities);
+    assert_eq!(
+        session.record.prefix_fingerprint.as_deref(),
+        Some(expected_fp.as_str())
+    );
     server_task.abort();
 }

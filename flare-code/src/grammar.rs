@@ -5,7 +5,7 @@
 
 //! Single immutable session tool catalog and grammar-only `TOOL_CHOICE_ALLOWED` subsets.
 //!
-//! All 8 tools (`scout`, `audit`, `modify`, `read`, `edit`, `write`, `shell`, `finish`) are
+//! All 9 tools (`scout`, `audit`, `modify`, `read`, `grep`, `edit`, `write`, `shell`, `finish`) are
 //! declared once at session creation with byte-identical `parameters_json`. Per-turn
 //! `TOOL_CHOICE_ALLOWED` allowlists restrict callable tools strictly in the speculative grammar
 //! and output validator without modifying token 0, enabling zero-duplication KV prefix sharing
@@ -23,14 +23,21 @@ use crate::proto::{
 /// Callable tools on the main orchestrator trunk.
 pub const MAIN_ALLOWED_TOOLS: &[&str] = &["scout", "audit", "modify"];
 /// Callable tools inside a `scout` or `audit` (read-only isolated overlay) fork on text-only cores.
-pub const SCOUT_ALLOWED_TOOLS: &[&str] = &["read", "shell", "finish"];
+pub const SCOUT_ALLOWED_TOOLS: &[&str] = &["read", "grep", "shell", "finish"];
 /// Callable tools inside a `scout` or `audit` fork on vision-capable cores.
-pub const SCOUT_VISION_ALLOWED_TOOLS: &[&str] = &["read", "view_image", "shell", "finish"];
+pub const SCOUT_VISION_ALLOWED_TOOLS: &[&str] = &["read", "grep", "view_image", "shell", "finish"];
 /// Callable tools inside a `modify` (read-write isolated overlay) fork on text-only cores.
-pub const MODIFY_ALLOWED_TOOLS: &[&str] = &["read", "edit", "write", "shell", "finish"];
+pub const MODIFY_ALLOWED_TOOLS: &[&str] = &["read", "grep", "edit", "write", "shell", "finish"];
 /// Callable tools inside a `modify` fork on vision-capable cores.
-pub const MODIFY_VISION_ALLOWED_TOOLS: &[&str] =
-    &["read", "view_image", "edit", "write", "shell", "finish"];
+pub const MODIFY_VISION_ALLOWED_TOOLS: &[&str] = &[
+    "read",
+    "grep",
+    "view_image",
+    "edit",
+    "write",
+    "shell",
+    "finish",
+];
 
 /// Returns the read-only (`scout` / `audit`) worker allowlist for the connected core's capabilities.
 pub fn scout_allowed_tools(capabilities: &CapabilitiesResponse) -> &'static [&'static str] {
@@ -224,6 +231,52 @@ fn static_shell_schema() -> Value {
     ])
 }
 
+fn static_grep_schema() -> Value {
+    object_schema(vec![
+        (
+            "pattern",
+            json!({
+                "type": "string",
+                "minLength": 1,
+                "description": "Rust regular expression matched against each line, unanchored; use `(?i)` for case-insensitivity."
+            }),
+        ),
+        (
+            "path",
+            json!({
+                "type": "string",
+                "minLength": 1,
+                "description": "File or directory to search, relative to the repository root (pass \".\" for the repository root)."
+            }),
+        ),
+        (
+            "glob",
+            json!({
+                "type": ["array", "null"],
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Optional glob filters; a leading `!` excludes matching paths."
+            }),
+        ),
+        (
+            "max_matches",
+            json!({
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "maximum": 500,
+                "description": "Optional maximum number of matches to return (default 50, maximum 500)."
+            }),
+        ),
+        (
+            "offset",
+            json!({
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Optional number of matches to skip before returning results (default 0)."
+            }),
+        ),
+    ])
+}
+
 fn static_view_image_schema() -> Value {
     object_schema(vec![(
         "path",
@@ -297,8 +350,8 @@ pub fn strict_tools_enabled(capabilities: &CapabilitiesResponse) -> bool {
     capabilities.strict_tools && capabilities.speculative_grammar_delivery
 }
 
-/// Builds the complete immutable tool catalog declared once on session creation (8 tools on
-/// text-only cores; 9 tools adding `view_image` and `finish.image_pins` on vision cores).
+/// Builds the complete immutable tool catalog declared once on session creation (9 tools on
+/// text-only cores; 10 tools adding `view_image` and `finish.image_pins` on vision cores).
 /// Per-turn `TOOL_CHOICE_ALLOWED` allowlists select which subset is callable on each turn.
 pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Vec<ToolDefinition> {
     let strict = strict_tools_enabled(capabilities);
@@ -307,9 +360,9 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
         ToolDefinition {
             name: "scout".into(),
             description: if vision {
-                "Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts or inspect images and return actionable intelligence plus targeted pins and optional visual image pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).".into()
+                "Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `grep`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts or inspect images and return actionable intelligence plus targeted pins and optional visual image pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).".into()
             } else {
-                "Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).".into()
+                "Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `grep`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).".into()
             },
             parameters_json: serde_json::to_string(&static_scout_schema())
                 .expect("serialize scout schema"),
@@ -318,9 +371,9 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
         ToolDefinition {
             name: "audit".into(),
             description: if vision {
-                "Dispatch a targeted read-only code review or invariant audit (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins (and optional visual image pins) without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.".into()
+                "Dispatch a targeted read-only code review or invariant audit (`read`, `grep`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins (and optional visual image pins) without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.".into()
             } else {
-                "Dispatch a targeted read-only code review or invariant audit (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.".into()
+                "Dispatch a targeted read-only code review or invariant audit (`read`, `grep`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.".into()
             },
             parameters_json: serde_json::to_string(&static_audit_schema())
                 .expect("serialize audit schema"),
@@ -329,9 +382,9 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
         ToolDefinition {
             name: "modify".into(),
             description: if vision {
-                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written. Optional `image_pins` expand final artifacts visually.".into()
+                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written. Optional `image_pins` expand final artifacts visually.".into()
             } else {
-                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written.".into()
+                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written.".into()
             },
             parameters_json: serde_json::to_string(&static_modify_schema())
                 .expect("serialize modify schema"),
@@ -342,6 +395,13 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
             description: "Read numbered lines from a UTF-8 text file inside the active transaction (capped at 2000 lines / 64 KiB per call).".into(),
             parameters_json: serde_json::to_string(&static_read_schema())
                 .expect("serialize read schema"),
+            strict,
+        },
+        ToolDefinition {
+            name: "grep".into(),
+            description: "Search file contents under `path` for lines matching a Rust regular expression, returning `path:line:text` matches in path order. Respects ignore files and skips hidden and binary files. Use `path` and `glob` to narrow, `offset` to page past `max_matches`, and `read` to see a matched line in context.".into(),
+            parameters_json: serde_json::to_string(&static_grep_schema())
+                .expect("serialize grep schema"),
             strict,
         },
         ToolDefinition {
@@ -516,7 +576,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "scout", "audit", "modify", "read", "edit", "write", "shell", "finish"
+                "scout", "audit", "modify", "read", "grep", "edit", "write", "shell", "finish"
             ]
         );
 
@@ -557,15 +617,49 @@ mod tests {
         assert!(!trunk.require_tool_call);
 
         let scout = allowed_tool_choice(SCOUT_ALLOWED_TOOLS, true);
-        assert_eq!(scout.allowed_tools, vec!["read", "shell", "finish"]);
+        assert_eq!(scout.allowed_tools, vec!["read", "grep", "shell", "finish"]);
         assert!(scout.require_tool_call);
 
         let modify = allowed_tool_choice(MODIFY_ALLOWED_TOOLS, true);
         assert_eq!(
             modify.allowed_tools,
-            vec!["read", "edit", "write", "shell", "finish"]
+            vec!["read", "grep", "edit", "write", "shell", "finish"]
         );
         assert!(modify.require_tool_call);
+    }
+
+    #[test]
+    fn grep_tool_declares_the_search_parameters_and_stays_off_the_trunk() {
+        let c = caps(true, true);
+        let tools = build_session_tool_definitions(&c);
+        let grep = tools
+            .iter()
+            .find(|t| t.name == "grep")
+            .expect("the session catalog declares grep");
+        let schema: Value = serde_json::from_str(&grep.parameters_json).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["glob", "max_matches", "offset", "path", "pattern"]
+        );
+        assert_eq!(props["max_matches"]["maximum"], json!(500));
+        assert_eq!(props["offset"]["minimum"], json!(0));
+        assert!(
+            grep.description.contains("path:line:text"),
+            "the description names the result shape: {}",
+            grep.description
+        );
+
+        // `grep` is a worker affordance: every fork kind may call it, the main thread may not.
+        assert!(!MAIN_ALLOWED_TOOLS.contains(&"grep"));
+        assert!(scout_allowed_tools(&c).contains(&"grep"));
+        assert!(modify_allowed_tools(&c).contains(&"grep"));
+        let mut vc = caps(true, true);
+        vc.supports_vision = true;
+        assert!(scout_allowed_tools(&vc).contains(&"grep"));
+        assert!(modify_allowed_tools(&vc).contains(&"grep"));
     }
 
     #[test]
