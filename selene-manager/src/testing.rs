@@ -434,6 +434,65 @@ pub fn certificate() -> rcgen::CertifiedKey<rcgen::KeyPair> {
     rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap()
 }
 
+/// A self-contained CA, server cert for `localhost`, CA-signed client cert, and an untrusted
+/// client cert signed by a separate CA, for mutual-TLS tests.
+pub struct MtlsBundle {
+    pub ca_pem: String,
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+    pub client_cert_pem: String,
+    pub client_key_pem: String,
+    pub untrusted_client_cert_pem: String,
+    pub untrusted_client_key_pem: String,
+}
+
+pub fn mtls_bundle() -> MtlsBundle {
+    let make_ca = |name: &str| {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let issuer = rcgen::Issuer::new(params, key);
+        (cert, issuer)
+    };
+
+    let (ca_cert, ca_issuer) = make_ca("selene-test-ca");
+    let (_, other_issuer) = make_ca("selene-other-ca");
+
+    let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
+
+    let sign_client = |name: &str, issuer: &rcgen::Issuer<'_, rcgen::KeyPair>| {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (client_cert_pem, client_key_pem) = sign_client("selene-client", &ca_issuer);
+    let (untrusted_client_cert_pem, untrusted_client_key_pem) =
+        sign_client("selene-intruder", &other_issuer);
+
+    MtlsBundle {
+        ca_pem: ca_cert.pem(),
+        server_cert_pem: server_cert.pem(),
+        server_key_pem: server_key.serialize_pem(),
+        client_cert_pem,
+        client_key_pem,
+        untrusted_client_cert_pem,
+        untrusted_client_key_pem,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

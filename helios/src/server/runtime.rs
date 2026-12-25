@@ -9508,10 +9508,7 @@ mod tests {
         //    accepted for exact peer count after join_rank_zero, rejected for mismatched count.
         let mut manager = selene_manager::testing::Manager::new();
         manager.run();
-        let pool_opts = PoolOptions {
-            address: manager.address(),
-            ca: None,
-        };
+        let pool_opts = PoolOptions::new(manager.address());
         let fp = flare_selene::geometry::fingerprint(std::slice::from_ref(&geo));
         let offer0 = PoolOffer {
             enabled: true,

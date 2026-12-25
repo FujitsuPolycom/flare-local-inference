@@ -1711,6 +1711,33 @@ pub struct CoreOptions {
         help_heading = "Prefix cache options"
     )]
     pub prefix_cache_pool_ca: Option<PathBuf>,
+
+    /// Client TLS certificate chain PEM for mutual TLS with a `tls:` pool manager (requires --prefix-cache-pool-key).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires_all = ["prefix_cache_pool", "prefix_cache_pool_key"],
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_pool_cert: Option<PathBuf>,
+
+    /// Client TLS private key PEM for mutual TLS with a `tls:` pool manager (requires --prefix-cache-pool-cert).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires_all = ["prefix_cache_pool", "prefix_cache_pool_cert"],
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_pool_key: Option<PathBuf>,
+
+    /// File containing the shared bearer authentication token for a network pool manager.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "prefix_cache_pool",
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_pool_token_file: Option<PathBuf>,
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
@@ -1971,6 +1998,21 @@ impl ServingOptions {
         if let Some(ca) = &self.prefix_cache_pool_ca {
             options.extend(["--prefix-cache-pool-ca".into(), ca.display().to_string()]);
         }
+        if let Some(cert) = &self.prefix_cache_pool_cert {
+            options.extend([
+                "--prefix-cache-pool-cert".into(),
+                cert.display().to_string(),
+            ]);
+        }
+        if let Some(key) = &self.prefix_cache_pool_key {
+            options.extend(["--prefix-cache-pool-key".into(), key.display().to_string()]);
+        }
+        if let Some(token_file) = &self.prefix_cache_pool_token_file {
+            options.extend([
+                "--prefix-cache-pool-token-file".into(),
+                token_file.display().to_string(),
+            ]);
+        }
         options
     }
 
@@ -2018,6 +2060,9 @@ impl ServingOptions {
                 pool: self.prefix_cache_pool.clone().map(|address| PoolOptions {
                     address,
                     ca: self.prefix_cache_pool_ca.clone(),
+                    cert: self.prefix_cache_pool_cert.clone(),
+                    key: self.prefix_cache_pool_key.clone(),
+                    token_file: self.prefix_cache_pool_token_file.clone(),
                 }),
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
@@ -3280,10 +3325,7 @@ mod tests {
         ]);
         assert_eq!(
             single.load_options().prefix_cache.pool,
-            Some(PoolOptions {
-                address: "unix:/run/selene.sock".into(),
-                ca: None
-            })
+            Some(PoolOptions::new("unix:/run/selene.sock"))
         );
         assert_eq!(
             single.rank_options(),
@@ -3331,10 +3373,7 @@ mod tests {
             ]);
             assert_eq!(
                 args.load_options().prefix_cache.pool,
-                Some(PoolOptions {
-                    address: address.into(),
-                    ca: None
-                })
+                Some(PoolOptions::new(address))
             );
             // Every rank receives the same pool settings.
             assert_eq!(args.rank_options(), ["--prefix-cache-pool", address]);
@@ -3365,7 +3404,10 @@ mod tests {
             args.load_options().prefix_cache.pool,
             Some(PoolOptions {
                 address: "tls:selene.local:7000".into(),
-                ca: Some("/etc/selene/ca.pem".into())
+                ca: Some("/etc/selene/ca.pem".into()),
+                cert: None,
+                key: None,
+                token_file: None,
             })
         );
         assert_eq!(
@@ -3375,6 +3417,79 @@ mod tests {
                 "tls:selene.local:7000",
                 "--prefix-cache-pool-ca",
                 "/etc/selene/ca.pem"
+            ]
+        );
+        let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+        forwarded.extend(args.rank_options());
+        let Command::Run(peer) = Cli::try_parse_from(forwarded).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(
+            peer.load_options().prefix_cache.pool,
+            args.load_options().prefix_cache.pool
+        );
+    }
+
+    #[test]
+    fn pool_auth_flags_validate_pairing_and_reach_every_rank() {
+        let rejected = |arguments: &[&str]| {
+            let mut all = vec!["flare", "run", "model.safetensors"];
+            all.extend(arguments);
+            Cli::try_parse_from(all).is_err()
+        };
+        assert!(rejected(&["--prefix-cache-pool-cert", "/c.pem", "--prefix-cache-pool-key", "/c.key"]));
+        assert!(rejected(&[
+            "--prefix-cache-pool",
+            "tls:selene.local:7000",
+            "--prefix-cache-pool-cert",
+            "/c.pem",
+        ]));
+        assert!(rejected(&[
+            "--prefix-cache-pool",
+            "tls:selene.local:7000",
+            "--prefix-cache-pool-key",
+            "/c.key",
+        ]));
+        assert!(rejected(&["--prefix-cache-pool-token-file", "/tok"]));
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-pool",
+            "tls:selene.local:7000",
+            "--prefix-cache-pool-ca",
+            "/etc/selene/ca.pem",
+            "--prefix-cache-pool-cert",
+            "/etc/selene/client.pem",
+            "--prefix-cache-pool-key",
+            "/etc/selene/client.key",
+            "--prefix-cache-pool-token-file",
+            "/etc/selene/pool.token",
+        ]);
+        assert_eq!(
+            args.load_options().prefix_cache.pool,
+            Some(PoolOptions {
+                address: "tls:selene.local:7000".into(),
+                ca: Some("/etc/selene/ca.pem".into()),
+                cert: Some("/etc/selene/client.pem".into()),
+                key: Some("/etc/selene/client.key".into()),
+                token_file: Some("/etc/selene/pool.token".into()),
+            })
+        );
+        assert_eq!(
+            args.rank_options(),
+            [
+                "--prefix-cache-pool",
+                "tls:selene.local:7000",
+                "--prefix-cache-pool-ca",
+                "/etc/selene/ca.pem",
+                "--prefix-cache-pool-cert",
+                "/etc/selene/client.pem",
+                "--prefix-cache-pool-key",
+                "/etc/selene/client.key",
+                "--prefix-cache-pool-token-file",
+                "/etc/selene/pool.token",
             ]
         );
         let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];

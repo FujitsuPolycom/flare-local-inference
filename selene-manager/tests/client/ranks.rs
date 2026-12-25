@@ -62,6 +62,9 @@ fn config_at(address: PoolAddress, world: usize, gpus: Vec<[u8; 16]>) -> PoolCon
     PoolConfig {
         address,
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(world),
         gpu_uuids: gpus,
         export_slots: 2,
@@ -362,6 +365,9 @@ fn instance_with(
             RankAgent::start(AgentConfig {
                 address: address_for(manager, reach[rank]),
                 ca: None,
+                cert: None,
+                key: None,
+                token_file: None,
                 scope: scope(world),
                 rank,
                 world,
@@ -1842,6 +1848,9 @@ fn an_agent_waits_for_rank_zero_to_open_late() {
         RankAgent::start(AgentConfig {
             address,
             ca: None,
+            cert: None,
+            key: None,
+            token_file: None,
             scope: scope(2),
             rank: 1,
             world: 2,
@@ -1926,6 +1935,9 @@ fn an_agent_refused_by_the_manager_fails_startup_after_registration() {
     let result = RankAgent::start(AgentConfig {
         address: PoolAddress::Unix(manager.config.socket.clone()),
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(2),
         rank: 1,
         world: 2,
@@ -1956,6 +1968,9 @@ fn closed_rank_links_fail_agent_startup_with_the_cause() {
     let reason = RankAgent::start(AgentConfig {
         address: PoolAddress::Unix(manager.config.socket.clone()),
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(2),
         rank: 1,
         world: 2,
@@ -1985,6 +2000,9 @@ fn an_agent_whose_plan_is_refused_fails_startup() {
     let reason = RankAgent::start(AgentConfig {
         address: PoolAddress::Unix(manager.config.socket.clone()),
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(2),
         rank: 1,
         world: 2,
@@ -2029,6 +2047,9 @@ fn rank_zero_approval_rejection_fails_startup_and_stops_its_agents() {
     let agent = RankAgent::start(AgentConfig {
         address: PoolAddress::Unix(manager.config.socket.clone()),
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(2),
         rank: 1,
         world: 2,

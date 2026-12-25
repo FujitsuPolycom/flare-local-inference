@@ -729,10 +729,7 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
     for compression in [offload::KvCompression::Cpu, offload::KvCompression::Gpu] {
         let options = PrefixCacheOffload {
             compression,
-            pool: Some(crate::pool::PoolOptions {
-                address: "127.0.0.1:9200".to_owned(),
-                ca: None,
-            }),
+            pool: Some(crate::pool::PoolOptions::new("127.0.0.1:9200")),
             ..Default::default()
         };
         assert!(options.validate_topology(true).is_ok());

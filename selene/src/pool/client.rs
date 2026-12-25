@@ -56,6 +56,12 @@ pub struct PoolConfig {
     pub address: PoolAddress,
     /// A CA certificate file. When set the connection must be TLS.
     pub ca: Option<PathBuf>,
+    /// Client TLS certificate chain PEM for mutual TLS (`tls:` only; requires `key`).
+    pub cert: Option<PathBuf>,
+    /// Client TLS private key PEM for mutual TLS (`tls:` only; requires `cert`).
+    pub key: Option<PathBuf>,
+    /// Shared bearer authentication token file for network pool connections.
+    pub token_file: Option<PathBuf>,
     /// Model identity, layout fingerprint and record geometry.
     pub scope: Scope,
     /// The instance's GPUs; the instance id is derived from them and is stable
@@ -132,11 +138,13 @@ impl PoolClient {
                 "the number of rank links does not match the scope's rank count",
             ));
         }
-        if config.ca.is_some() && !matches!(config.address, PoolAddress::Tcp(_)) {
-            return Err(Error::new(
-                "a CA certificate applies to an encrypted network address",
-            ));
-        }
+        let (client_identity, auth_token) = super::options::validate_network_auth(
+            &config.address,
+            config.ca.as_deref(),
+            config.cert.as_deref(),
+            config.key.as_deref(),
+            config.token_file.as_deref(),
+        )?;
         let wake = Arc::new(Notify::new());
         let shared = Shared::new(wake.clone());
         shared.set_status(PoolStatus::Connecting);
@@ -183,6 +191,8 @@ impl PoolClient {
         let link = conn::Link {
             address: config.address,
             ca: config.ca,
+            client_identity,
+            auth_token,
             roots,
             wake,
             stop: stop.clone(),

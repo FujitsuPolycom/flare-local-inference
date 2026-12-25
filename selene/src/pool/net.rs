@@ -519,18 +519,171 @@ pub fn trusted(
     }
 }
 
+/// Maximum byte length read from an authentication token file before trimming.
+const MAX_AUTH_TOKEN_FILE_BYTES: u64 = 8192;
+/// Maximum byte length of a trimmed pool bearer authentication token.
+const MAX_AUTH_TOKEN_BYTES: usize = 4096;
+
+/// A shared bearer token loaded from a file for network pool authentication.
+/// Debug output is redacted so the secret never appears in logs or error chains.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthToken(Arc<str>);
+
+impl AuthToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        hash_auth_token(&self.0)
+    }
+}
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthToken(<redacted>)")
+    }
+}
+
+/// Hash a bearer token into a fixed 32-byte BLAKE2b digest so verification never
+/// retains raw token bytes on the server and hides token length during comparison.
+pub fn hash_auth_token(token: &str) -> [u8; 32] {
+    use blake2::{Blake2b, Digest, digest::consts::U32};
+    let digest = Blake2b::<U32>::digest(token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Constant-time verification of a presented bearer token against a stored token digest.
+pub fn verify_auth_token_hash(expected: &[u8; 32], presented: &str) -> bool {
+    let actual = hash_auth_token(presented);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(actual.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Load and validate a pool bearer authentication token from `path`.
+pub fn read_auth_token(path: &Path) -> Result<AuthToken> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Open nonblocking so a FIFO without a writer cannot hang startup before the
+        // regular-file check below rejects it.
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open.open(path).map_err(|e| {
+        Error::caused_by(format!("cannot read auth token file {}", path.display()), e)
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        Error::caused_by(format!("cannot stat auth token file {}", path.display()), e)
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(Error::new(format!(
+            "auth token file {} must be a regular file",
+            path.display()
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_AUTH_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| Error::caused_by(format!("cannot read auth token file {}", path.display()), e))?;
+    if raw.len() as u64 > MAX_AUTH_TOKEN_FILE_BYTES {
+        return Err(Error::new(format!(
+            "auth token file {} exceeds {MAX_AUTH_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let text = String::from_utf8(raw).map_err(|_| {
+        Error::new(format!(
+            "auth token file {} must be valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(Error::new(format!(
+            "auth token file {} is empty",
+            path.display()
+        )));
+    }
+    if token.len() > MAX_AUTH_TOKEN_BYTES {
+        return Err(Error::new(format!(
+            "auth token file {} exceeds {MAX_AUTH_TOKEN_BYTES} bytes",
+            path.display()
+        )));
+    }
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(Error::new(format!(
+            "auth token file {} must contain a single visible ASCII token with no whitespace or control characters",
+            path.display()
+        )));
+    }
+    Ok(AuthToken(Arc::from(token)))
+}
+
+/// A parsed client TLS certificate chain and private key for mutual TLS authentication.
+pub struct ClientIdentity {
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+}
+
+impl Clone for ClientIdentity {
+    fn clone(&self) -> Self {
+        Self {
+            chain: self.chain.clone(),
+            key: self.key.clone_key(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("certs", &self.chain.len())
+            .finish()
+    }
+}
+
+/// Load a client TLS certificate chain and private key from PEM files.
+pub fn read_client_identity(cert: &Path, key: &Path) -> Result<ClientIdentity> {
+    use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+    let chain = read_bundle(cert)
+        .map_err(|e| Error::new(format!("the client certificate file {}: {e}", cert.display())))?;
+    let key_pem = std::fs::read(key).map_err(|e| {
+        Error::caused_by(format!("cannot read client key file {}", key.display()), e)
+    })?;
+    let private_key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+        Error::new(format!(
+            "the client key file {}: {e}",
+            key.display()
+        ))
+    })?;
+    Ok(ClientIdentity {
+        chain,
+        key: private_key,
+    })
+}
+
 /// A TLS connector trusting the CA file's certificates, and the name to expect.
 #[cfg(test)]
 pub(crate) fn tls_for(
     ca: &Path,
     host: &str,
 ) -> Result<(TlsConnector, rustls::pki_types::ServerName<'static>)> {
-    tls_trusting(trusted(Some(ca), &Roots::System)?, host)
+    tls_trusting(trusted(Some(ca), &Roots::System)?, None, host)
 }
 
-/// A TLS connector trusting `certificates`, and the name to expect.
+/// A TLS connector trusting `certificates`, optionally presenting `client_identity` for mTLS,
+/// and the server name to expect.
 pub(crate) fn tls_trusting(
     certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
+    client_identity: Option<&ClientIdentity>,
     host: &str,
 ) -> Result<(TlsConnector, rustls::pki_types::ServerName<'static>)> {
     use rustls::pki_types::ServerName;
@@ -543,11 +696,16 @@ pub(crate) fn tls_trusting(
         return Err(Error::new("no usable CA certificate"));
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::new(format!("TLS: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut config = match client_identity {
+        Some(identity) => builder
+            .with_client_auth_cert(identity.chain.clone(), identity.key.clone_key())
+            .map_err(|e| Error::new(format!("client TLS identity: {e}")))?,
+        None => builder.with_no_client_auth(),
+    };
     config.alpn_protocols = vec![b"h2".to_vec()];
     let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
         .map_err(|e| Error::new(format!("the pool host is not a valid TLS name: {e}")))?;
@@ -1721,6 +1879,95 @@ mod tests {
         std::fs::write(&empty, "nothing here").unwrap();
         assert!(tls_for(&empty, "localhost").is_err());
         assert!(tls_for(&dir.join("missing.pem"), "localhost").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auth_token_reading_hashing_and_redaction() {
+        let dir = std::env::temp_dir().join(format!("selene-net-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("valid.token");
+        std::fs::write(&valid, "  super-secret-token-42\r\n").unwrap();
+        let token = read_auth_token(&valid).unwrap();
+        assert_eq!(token.as_str(), "super-secret-token-42");
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("super-secret-token-42"), "{debug}");
+        assert!(debug.contains("redacted"), "{debug}");
+
+        let digest = hash_auth_token(token.as_str());
+        assert!(verify_auth_token_hash(&digest, "super-secret-token-42"));
+        assert!(!verify_auth_token_hash(&digest, "super-secret-token-43"));
+        assert!(!verify_auth_token_hash(&digest, "short"));
+        assert!(!verify_auth_token_hash(&digest, ""));
+
+        // Empty, whitespace-containing, control-char, non-UTF-8, oversized, directory, missing.
+        for (name, bytes) in [
+            ("empty", b"   \n\t".as_slice()),
+            ("space", b"token with space\n".as_slice()),
+            ("newline", b"line1\nline2\n".as_slice()),
+            ("control", b"tok\x01en\n".as_slice()),
+            ("non_utf8", &[0xff, 0xfe, 0x0a]),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_auth_token(&path).is_err(), "{name} must be rejected");
+        }
+        let too_long = dir.join("too_long");
+        std::fs::write(&too_long, "a".repeat(4097)).unwrap();
+        assert!(read_auth_token(&too_long).is_err());
+        let oversized = dir.join("oversized");
+        std::fs::write(&oversized, "a".repeat(8193)).unwrap();
+        assert!(read_auth_token(&oversized).is_err());
+        assert!(read_auth_token(&dir).is_err());
+        assert!(read_auth_token(&dir.join("missing")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.join("blocked.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let started = std::time::Instant::now();
+            let err = read_auth_token(&fifo).unwrap_err().to_string();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "FIFO rejection must not block: {:?}",
+                started.elapsed()
+            );
+            assert!(err.contains("regular file"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_identity_loading_validates_pem_and_redacts_debug() {
+        let dir = std::env::temp_dir().join(format!("selene-net-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let generated = rcgen::generate_simple_self_signed(vec!["client".to_owned()]).unwrap();
+        let cert = dir.join("client.pem");
+        let key = dir.join("client.key");
+        std::fs::write(&cert, generated.cert.pem()).unwrap();
+        std::fs::write(&key, generated.signing_key.serialize_pem()).unwrap();
+
+        let identity = read_client_identity(&cert, &key).unwrap();
+        assert_eq!(identity.chain.len(), 1);
+        let debug = format!("{identity:?}");
+        assert!(debug.contains("certs: 1"), "{debug}");
+        assert!(!debug.contains("PRIVATE"), "{debug}");
+
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "not pem").unwrap();
+        assert!(read_client_identity(&empty, &key).is_err());
+        assert!(read_client_identity(&cert, &empty).is_err());
+        assert!(read_client_identity(&dir.join("missing.pem"), &key).is_err());
+        assert!(read_client_identity(&cert, &dir.join("missing.key")).is_err());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

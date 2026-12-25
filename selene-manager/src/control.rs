@@ -278,9 +278,10 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
     for warning in config.startup_warnings() {
         eprintln!("{warning}");
     }
-    // Validate TLS before anything is started or accepted: a certificate error must not
-    // leave an accepting listener behind.
+    // Validate TLS and network authentication token before anything is started or accepted:
+    // a configuration error must not leave an accepting listener behind.
     let tls = server_tls(&config)?;
+    let auth_token = server_auth_token(&config)?;
     #[cfg(any(test, feature = "test-support"))]
     let limits = config.limits.clone();
     #[cfg(not(any(test, feature = "test-support")))]
@@ -355,7 +356,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
     };
     let (pool_core, pool_handle, pool_events) =
         crate::pool::Core::new(pool_config, shm, staging_arena, Some(commands.clone()));
-    let pool_service = crate::pool::PoolService::new(pool_handle.clone());
+    let pool_service = crate::pool::PoolService::with_auth(pool_handle.clone(), auth_token);
     let pool_task = runtime.spawn(pool_core.run(pool_events));
     if let Some(mut events) = channel_events {
         let pool_events = pool_handle.events.clone();
@@ -481,25 +482,70 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                             handshakes.spawn(async move {
                                 let _permit = permit;
                                 let conn = match tls {
-                                    Some(config) => match tokio::time::timeout(
-                                        Duration::from_secs(5),
-                                        tokio_rustls::TlsAcceptor::from(config).accept(stream),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(stream)) => Ok(Box::new(stream)
-                                            as Box<dyn crate::data::channel::Conn>),
-                                        Ok(Err(error)) => Err(error),
-                                        Err(_) => Err(io::Error::new(
-                                            io::ErrorKind::TimedOut,
-                                            "TLS handshake timed out",
-                                        )),
-                                    },
-                                    None => {
-                                        Ok(Box::new(stream) as Box<dyn crate::data::channel::Conn>)
+                                    Some(config) => {
+                                        // Best-effort duplicate socket handle across the handshake
+                                        // so a rejected TLS 1.3 client certificate can half-close
+                                        // cleanly (FIN) instead of sending a TCP RST that discards
+                                        // the fatal alert when the client already piped HTTP/2.
+                                        // If duplication fails (e.g. under fd pressure), retain the
+                                        // original socket and run the TLS handshake normally.
+                                        let linger = {
+                                            use std::os::fd::AsFd;
+                                            stream
+                                                .as_fd()
+                                                .try_clone_to_owned()
+                                                .ok()
+                                                .map(std::net::TcpStream::from)
+                                                .and_then(|s| {
+                                                    s.set_nonblocking(true).ok()?;
+                                                    tokio::net::TcpStream::from_std(s).ok()
+                                                })
+                                        };
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            tokio_rustls::TlsAcceptor::from(config).accept(stream),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(stream)) => {
+                                                drop(linger);
+                                                Some(Ok(Box::new(stream)
+                                                    as Box<dyn crate::data::channel::Conn>))
+                                            }
+                                            // Drop failed or timed-out TLS handshakes (including
+                                            // rejected mTLS client certs) without forwarding io::Error
+                                            // to tonic's accept loop, which sleeps 1 s on unknown errors.
+                                            Ok(Err(_)) => {
+                                                if let Some(mut linger) = linger {
+                                                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                                    let _ = linger.shutdown().await;
+                                                    let _ = tokio::time::timeout(
+                                                        Duration::from_millis(100),
+                                                        async {
+                                                            let mut buf = [0u8; 512];
+                                                            let mut drained = 0usize;
+                                                            while drained < 4096 {
+                                                                match linger.read(&mut buf).await {
+                                                                    Ok(0) | Err(_) => break,
+                                                                    Ok(n) => drained += n,
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                    .await;
+                                                }
+                                                None
+                                            }
+                                            Err(_) => None,
+                                        }
                                     }
+                                    None => Some(Ok(
+                                        Box::new(stream) as Box<dyn crate::data::channel::Conn>
+                                    )),
                                 };
-                                let _ = accepted.send(conn).await;
+                                if let Some(conn) = conn {
+                                    let _ = accepted.send(conn).await;
+                                }
                             });
                             while handshakes.try_join_next().is_some() {}
                         }
@@ -595,15 +641,28 @@ fn rdma_device(
     Ok(None)
 }
 
-/// One TLS identity for the session listener and data channel, validated before startup.
+/// One TLS identity (and optional mTLS client CA) for the session listener and data channel,
+/// validated before startup.
 fn server_tls(config: &crate::config::Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
     let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
         return Ok(None);
     };
+    let client_ca = config.tls_client_ca.as_deref().map(fs::read).transpose()?;
     Ok(Some(crate::data::channel::server_config(
         &fs::read(cert)?,
         &fs::read(key)?,
+        client_ca.as_deref(),
     )?))
+}
+
+/// Network gRPC bearer authentication token digest, loaded and validated before startup.
+fn server_auth_token(config: &crate::config::Config) -> Result<Option<[u8; 32]>> {
+    let Some(path) = &config.auth_token_file else {
+        return Ok(None);
+    };
+    let token =
+        flare_selene::pool::read_auth_token(path).map_err(|error| invalid(error.to_string()))?;
+    Ok(Some(token.digest()))
 }
 
 /// The data transports Hello offers. Only a manager that listens for other hosts offers any.

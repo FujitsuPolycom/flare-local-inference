@@ -1034,10 +1034,12 @@ async fn receive_windows(
     }
 }
 
-/// Parse the manager's certificate chain and key into a TLS server configuration.
+/// Parse the manager's certificate chain, key, and optional client CA bundle (mTLS) into a
+/// TLS server configuration shared by the gRPC control listener and data channel.
 pub fn server_config(
     certificate_pem: &[u8],
     key_pem: &[u8],
+    client_ca_pem: Option<&[u8]>,
 ) -> io::Result<Arc<rustls::ServerConfig>> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(certificate_pem)
@@ -1049,12 +1051,37 @@ pub fn server_config(
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|error| invalid(format!("the TLS key: {error}")))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|error| invalid(format!("TLS: {error}")))?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
         .map_err(|error| invalid(format!("TLS: {error}")))?;
+    let mut config = match client_ca_pem {
+        Some(ca_pem) => {
+            let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid(format!("the TLS client CA: {error}")))?;
+            if ca_certs.is_empty() {
+                return Err(invalid("the TLS client CA file holds no certificate"));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in ca_certs {
+                roots
+                    .add(cert)
+                    .map_err(|error| invalid(format!("the TLS client CA: {error}")))?;
+            }
+            let verifier =
+                rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                    .build()
+                    .map_err(|error| invalid(format!("the TLS client CA: {error}")))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain, key)
+                .map_err(|error| invalid(format!("TLS: {error}")))?
+        }
+        None => builder
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|error| invalid(format!("TLS: {error}")))?,
+    };
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(config))
 }
@@ -1767,6 +1794,7 @@ mod tests {
         let config = server_config(
             pem.as_bytes(),
             generated.signing_key.serialize_pem().as_bytes(),
+            None,
         )
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -1851,11 +1879,28 @@ mod tests {
         assert!(
             server_config(
                 one.cert.pem().as_bytes(),
-                two.signing_key.serialize_pem().as_bytes()
+                two.signing_key.serialize_pem().as_bytes(),
+                None,
             )
             .is_err()
         );
-        assert!(server_config(b"", one.signing_key.serialize_pem().as_bytes()).is_err());
+        assert!(server_config(b"", one.signing_key.serialize_pem().as_bytes(), None).is_err());
+        assert!(
+            server_config(
+                one.cert.pem().as_bytes(),
+                one.signing_key.serialize_pem().as_bytes(),
+                Some(b""),
+            )
+            .is_err()
+        );
+        assert!(
+            server_config(
+                one.cert.pem().as_bytes(),
+                one.signing_key.serialize_pem().as_bytes(),
+                Some(b"not-a-pem-cert"),
+            )
+            .is_err()
+        );
     }
 
     /// An RDMA WRITE device backed by ordinary memory for CPU tests.
@@ -2360,6 +2405,7 @@ mod tests {
                 let tls = server_config(
                     generated.cert.pem().as_bytes(),
                     generated.signing_key.serialize_pem().as_bytes(),
+                    None,
                 )
                 .unwrap();
                 let device = crate::data::ibv::Device::open(
@@ -2471,6 +2517,112 @@ mod tests {
                 "expected Abort without Accept, got {reply:?}"
             );
             assert!(matches!(next(&mut events).await, Event::Failed { .. }));
+            assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+        });
+    }
+
+    #[test]
+    fn mtls_hub_accepts_signed_client_cert_and_rejects_missing_or_untrusted_client_cert() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+        bounded(async {
+            let bundle = crate::testing::mtls_bundle();
+            let tls = server_config(
+                bundle.server_cert_pem.as_bytes(),
+                bundle.server_key_pem.as_bytes(),
+                Some(bundle.ca_pem.as_bytes()),
+            )
+            .unwrap();
+            let regions = regions();
+            let (hub, mut events, address) = start(regions.clone(), Some(tls));
+            let (transfer, token) = hub.open(Kind::Get).unwrap();
+            let payload_bytes: Vec<u8> = (0..PAGE).map(|i| (i % 239) as u8).collect();
+            fill(&regions, Region::Arena, 0, &payload_bytes);
+
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in
+                CertificateDer::pem_slice_iter(bundle.ca_pem.as_bytes()).map(|r| r.unwrap())
+            {
+                roots.add(cert).unwrap();
+            }
+            let dial = |identity: Option<(&str, &str)>| {
+                let provider = provider.clone();
+                let roots = roots.clone();
+                let addr = address.clone();
+                let identity = identity.map(|(c, k)| (c.to_owned(), k.to_owned()));
+                async move {
+                    let builder = rustls::ClientConfig::builder_with_provider(provider)
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(roots);
+                    let config = match identity {
+                        Some((cert_pem, key_pem)) => {
+                            let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                                .map(|r| r.unwrap())
+                                .collect();
+                            let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+                            builder.with_client_auth_cert(certs, key).unwrap()
+                        }
+                        None => builder.with_no_client_auth(),
+                    };
+                    let tcp = TcpStream::connect(&addr).await.unwrap();
+                    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+                    let name = ServerName::try_from("localhost").unwrap();
+                    let mut stream = connector.connect(name, tcp).await?;
+                    stream.write_all(&token).await?;
+                    ToManager::Hello(Carrier::Stream).write(&mut stream).await?;
+                    stream.flush().await?;
+                    Ok::<_, std::io::Error>(stream)
+                }
+            };
+
+            // 1. Client without a client certificate is rejected before consuming the token.
+            if let Ok(mut no_cert) = dial(None).await {
+                assert!(ToInstance::read(&mut no_cert, 64).await.is_err());
+            }
+
+            // 2. Client with an untrusted client certificate is rejected before consuming the token.
+            if let Ok(mut wrong_cert) = dial(Some((
+                &bundle.untrusted_client_cert_pem,
+                &bundle.untrusted_client_key_pem,
+            )))
+            .await
+            {
+                assert!(ToInstance::read(&mut wrong_cert, 64).await.is_err());
+            }
+
+            // 3. Legitimate client with a CA-signed client certificate succeeds on the same token.
+            let mut stream = dial(Some((&bundle.client_cert_pem, &bundle.client_key_pem)))
+                .await
+                .unwrap();
+            hub.push_window(
+                transfer,
+                WindowOut {
+                    packed: Default::default(),
+                    shape: shape(0, 1, false),
+                    page_xxh3: vec![42],
+                    row_xxh3: 0,
+                    region: Region::Arena,
+                    offset: 0,
+                },
+            );
+            hub.finish(transfer);
+            let ToInstance::Window(window) = ToInstance::read(&mut stream, 64).await.unwrap()
+            else {
+                panic!("expected window over mTLS data channel");
+            };
+            assert_eq!(window.shape.index, 0);
+            let mut got = vec![0u8; PAGE];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, payload_bytes);
+            assert_eq!(
+                ToInstance::read(&mut stream, 64).await.unwrap(),
+                ToInstance::End
+            );
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Sent { index: 0, .. }
+            ));
             assert!(matches!(next(&mut events).await, Event::Closed { .. }));
         });
     }

@@ -219,6 +219,15 @@ impl Configuration {
                     if serving.prefix_cache_pool_ca.is_none() {
                         serving.prefix_cache_pool_ca = pool.ca;
                     }
+                    if serving.prefix_cache_pool_cert.is_none()
+                        && serving.prefix_cache_pool_key.is_none()
+                    {
+                        serving.prefix_cache_pool_cert = pool.cert;
+                        serving.prefix_cache_pool_key = pool.key;
+                    }
+                    if serving.prefix_cache_pool_token_file.is_none() {
+                        serving.prefix_cache_pool_token_file = pool.token_file;
+                    }
                 }
             }
             serving.hub.core_cache.get_or_insert(cache);
@@ -1063,6 +1072,9 @@ kv_cache_limit = "concurrency"
 [prefix_cache]
 pool = "tls:127.0.0.1:9443"
 pool_ca = "~/ca.pem"
+pool_cert = "~/client.pem"
+pool_key = "~/client.key"
+pool_token_file = "~/pool.token"
 
 [models."recipe"]
 served_model_name = "my-recipe"
@@ -1084,6 +1096,18 @@ embedding_table_storage = "ram"
         assert_eq!(
             run.prefix_cache_pool_ca.as_deref(),
             Some(Path::new("/home/test/ca.pem"))
+        );
+        assert_eq!(
+            run.prefix_cache_pool_cert.as_deref(),
+            Some(Path::new("/home/test/client.pem"))
+        );
+        assert_eq!(
+            run.prefix_cache_pool_key.as_deref(),
+            Some(Path::new("/home/test/client.key"))
+        );
+        assert_eq!(
+            run.prefix_cache_pool_token_file.as_deref(),
+            Some(Path::new("/home/test/pool.token"))
         );
 
         let (_, other_model) = configured(text, &["flare", "run", "model"], &["other"]);

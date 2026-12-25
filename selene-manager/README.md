@@ -66,7 +66,8 @@ Key constraints: sizes accept binary `K`/`M`/`G`/`T` suffixes; `--memory` (>= 4 
 `--staging` (>= 8 MiB, default 4 GiB) must be multiples of 4,096 bytes; `--nvme` requires
 `--root` (>= 8 KiB with `--root`, `0` without); `--name` is 1–64 ASCII bytes of letters, digits,
 `.`, `_`, or `-`; `--socket` is at most 107 bytes; `--listen-data`, paired
-`--tls-cert`/`--tls-key`, and `--rdma` require `--listen`; `--max-age DURATION|off` accepts
+`--tls-cert`/`--tls-key`, `--auth-token-file`, and `--rdma` require `--listen`;
+`--tls-client-ca` requires `--tls-cert` and `--tls-key`; `--max-age DURATION|off` accepts
 `ms`, `s`, `m`, `h`, or bare seconds.
 
 Deployment manifests in `deploy/`: `compose.yaml` (single host), `compose-network.yaml` (plus
@@ -219,24 +220,40 @@ unpinned lookup hints racing source disconnects or evictions.
 ## Network and RDMA
 
 Remote instances connect over TCP with `--prefix-cache-pool HOST:PORT` (plaintext) or
-`tls:HOST:PORT` (TLS), with optional `--prefix-cache-pool-ca FILE` (see
-[CLI design](../docs/cli-design.md) for client address syntax). Without
-`--prefix-cache-pool-ca`, TLS clients load the first existing file in fixed order
-(`selene/src/pool/net.rs:470`): `/etc/ssl/certs/ca-certificates.crt`,
-`/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/ssl/cert.pem`, and
-`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`. Client certificates are not used. For TCP
-clients, `Hello.encryption` must match the client's chosen mode; mismatches or untrusted
-certificates fail startup without downgrading. Unix-socket clients work against either manager
-network mode. Server certificate SANs must match every hostname or IP clients dial; keep private
-keys outside images and mounted read-only (`deploy/compose-network.yaml`).
+`tls:HOST:PORT` (TLS), with optional `--prefix-cache-pool-ca FILE`, paired
+`--prefix-cache-pool-cert FILE` / `--prefix-cache-pool-key FILE` (mTLS, `tls:` only), and
+`--prefix-cache-pool-token-file FILE` (bearer token; see [CLI design](../docs/cli-design.md)
+for client flags and `[prefix_cache]` config keys). Without `--prefix-cache-pool-ca`, TLS
+clients load the first existing file in fixed order (`selene/src/pool/net.rs`):
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+`/etc/ssl/ca-bundle.pem`, `/etc/ssl/cert.pem`, and
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`. For TCP clients, `Hello.encryption` must
+match the client's chosen mode; mismatches, untrusted certificates, or rejected client
+credentials fail startup without downgrading. Unix-socket clients authenticate through kernel
+`SO_PEERCRED` uid/gid and socket permissions and work against any manager network mode. Server
+certificate SANs must match every hostname or IP clients dial; keep private keys and token
+files outside images and mounted read-only (`deploy/compose-network.yaml`).
 
+- **Client authentication.** `--listen` stays opt-in for backward compatibility and prints an
+  unauthenticated warning unless at least one network authenticator is configured:
+  - **Mutual TLS (`--tls-client-ca FILE`).** Requires `--tls-cert` and `--tls-key`; verifies
+    client certificates against `FILE` on both `--listen` (gRPC) and `--listen-data` (data
+    channel). Instances supply `--prefix-cache-pool-cert` and `--prefix-cache-pool-key`.
+  - **Shared bearer token (`--auth-token-file FILE`).** Requires `--listen`; enforces
+    constant-time `Authorization: Bearer <token>` verification on every non-Unix `Hello`,
+    `Session`, and `Rank` RPC before session permits are acquired (works with TLS, plaintext
+    TCP, and `--rdma`; plaintext TCP and `--rdma` transmit the reusable token in cleartext and
+    require an isolated trusted fabric). Token files hold a single trimmed visible-ASCII secret
+    (at most 4,096 bytes). Instances supply `--prefix-cache-pool-token-file`. Both
+    `--tls-client-ca` and `--auth-token-file` may be enabled together.
 - **Listeners and warnings.** `--listen ADDR:PORT` enables network sessions alongside the Unix
   socket. `--listen-data ADDR:PORT` defaults to `--listen`'s IP on `port + 1` (ephemeral when
   `--listen` uses port `0`; explicit `--listen-data` is required when `--listen` uses port
   `65535`). When `--listen-data` binds a wildcard (`0.0.0.0` or `[::]`), clients connect to the
   host dialed for `--listen`; publish both ports. Startup prints
-  `selene: warning: network listening enabled on ADDR (TLS|plaintext, data on ADDR)` and, with
-  `--rdma`, `selene: warning: RDMA enabled (experimental)`.
+  `selene: warning: network listening enabled on ADDR (TLS|plaintext, <auth>, data on ADDR)`
+  (naming `mTLS+token auth`, `mTLS`, `token auth`, or `unauthenticated; pass --tls-client-ca and/or --auth-token-file to authenticate network clients`)
+  and, with `--rdma`, `selene: warning: RDMA enabled (experimental)`.
 - **Data channel.** Remote sessions lack shared memory and move bytes over `DATA_CHANNEL` (level
   5 for manager-store records; peer exports relay through manager staging; framing in
   [`selene/src/shared/frame.rs`](../selene/src/shared/frame.rs)). Transfers fail after the

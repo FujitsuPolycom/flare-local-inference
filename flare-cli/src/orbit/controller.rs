@@ -4511,15 +4511,38 @@ fn apply_spec_trust_options(args: &mut crate::cli::Run, spec: &GroupSpec) {
     }
 }
 
+const POOL_CREDENTIAL_FLAGS: &[&str] = &[
+    "--prefix-cache-pool-ca",
+    "--prefix-cache-pool-cert",
+    "--prefix-cache-pool-key",
+    "--prefix-cache-pool-token-file",
+];
+
 /// Merge the saved rank arguments and CLI overrides before parsing them for placement or launch.
 fn group_serving(spec: Option<&GroupSpec>, overrides: &[String]) -> Vec<String> {
     let mut serving = spec.map_or_else(Vec::new, |s| s.serving.clone());
+    // Saved pool credentials belong to the saved pool endpoint: when the caller overrides
+    // `--prefix-cache-pool` to a different address, drop every saved pool credential so no
+    // CA, client certificate/key, or bearer token can be sent to the new manager.
+    let saved_pool = last_option_value(&serving, "--prefix-cache-pool").map(str::to_owned);
+    if let Some(new_pool) = last_option_value(overrides, "--prefix-cache-pool")
+        && saved_pool.as_deref() != Some(new_pool)
+    {
+        strip_option(&mut serving, "--prefix-cache-pool");
+        for flag in POOL_CREDENTIAL_FLAGS {
+            strip_option(&mut serving, flag);
+        }
+    }
     serving.extend_from_slice(overrides);
     let (cleaned, _) = flare_helios::runtime_core::policy::strip_retired_cli_flags(&serving);
     serving = cleaned;
     strip_shape_flags(&mut serving);
     deduplicate_tensor_parallel(&mut serving);
     deduplicate_option(&mut serving, "--deployment");
+    deduplicate_option(&mut serving, "--prefix-cache-pool");
+    for flag in POOL_CREDENTIAL_FLAGS {
+        deduplicate_option(&mut serving, flag);
+    }
     serving
 }
 
@@ -4865,6 +4888,51 @@ fn apply_config_memory_limit(
         serving.push(format!("--memory-limit={limit}"));
     }
     serving
+}
+
+/// Return the final value supplied for a value-taking `--flag` in `args`, if any.
+fn last_option_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    let mut last = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == flag {
+            if let Some(value) = args.get(index + 1) {
+                last = Some(value.as_str());
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix(&prefix) {
+            last = Some(value);
+        }
+        index += 1;
+    }
+    last
+}
+
+/// Remove every occurrence of a value-taking `--flag` (and its value) from `args`.
+fn strip_option(args: &mut Vec<String>, flag: &str) {
+    let prefix = format!("{flag}=");
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == flag {
+            index += if index + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
+        if arg.starts_with(&prefix) {
+            index += 1;
+            continue;
+        }
+        cleaned.push(arg.clone());
+        index += 1;
+    }
+    *args = cleaned;
 }
 
 /// Retain only the final occurrence of a value-taking `--flag` in `args` and return its value.
@@ -13853,6 +13921,88 @@ mod tests {
         assert_eq!(
             overridden.load_options().pool_ram_limit,
             Some(runtime_core::PoolMemoryLimit::bytes(64 << 30))
+        );
+    }
+
+    #[test]
+    fn group_serving_clears_saved_pool_credentials_when_pool_address_changes() {
+        let spec = GroupSpec {
+            serving: vec![
+                "--memory-limit=40G".to_owned(),
+                "--prefix-cache-pool".to_owned(),
+                "tls:pool-a.internal:9200".to_owned(),
+                "--prefix-cache-pool-ca".to_owned(),
+                "/etc/selene/pool-a-ca.pem".to_owned(),
+                "--prefix-cache-pool-cert".to_owned(),
+                "/etc/selene/pool-a-client.pem".to_owned(),
+                "--prefix-cache-pool-key".to_owned(),
+                "/etc/selene/pool-a-client.key".to_owned(),
+                "--prefix-cache-pool-token-file".to_owned(),
+                "/etc/selene/pool-a.token".to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Address-only override must strip every saved pool credential (CA, mTLS, token).
+        let address_only = group_serving(
+            Some(&spec),
+            &[
+                "--prefix-cache-pool".to_owned(),
+                "tls:pool-b.internal:9200".to_owned(),
+            ],
+        );
+        let mut run_b = crate::cli::Run::orbit_defaults();
+        merge_launch_serving_into_run_args(&mut run_b, &address_only).unwrap();
+        let pool_b = run_b.load_options().prefix_cache.pool.unwrap();
+        assert_eq!(pool_b.address, "tls:pool-b.internal:9200");
+        assert_eq!(pool_b.ca, None);
+        assert_eq!(pool_b.cert, None);
+        assert_eq!(pool_b.key, None);
+        assert_eq!(pool_b.token_file, None);
+        assert!(!address_only.iter().any(|w| w.contains("pool-a")));
+
+        // 2. Address override with explicit new credentials applies only the new credentials.
+        let with_new_creds = group_serving(
+            Some(&spec),
+            &[
+                "--prefix-cache-pool=tls:pool-b.internal:9200".to_owned(),
+                "--prefix-cache-pool-token-file".to_owned(),
+                "/etc/selene/pool-b.token".to_owned(),
+            ],
+        );
+        let mut run_b_tok = crate::cli::Run::orbit_defaults();
+        merge_launch_serving_into_run_args(&mut run_b_tok, &with_new_creds).unwrap();
+        let pool_b_tok = run_b_tok.load_options().prefix_cache.pool.unwrap();
+        assert_eq!(pool_b_tok.address, "tls:pool-b.internal:9200");
+        assert_eq!(pool_b_tok.ca, None);
+        assert_eq!(pool_b_tok.cert, None);
+        assert_eq!(pool_b_tok.key, None);
+        assert_eq!(
+            pool_b_tok.token_file.as_deref(),
+            Some(Path::new("/etc/selene/pool-b.token"))
+        );
+
+        // 3. Unrelated override (same saved pool) preserves saved pool credentials.
+        let unchanged = group_serving(Some(&spec), &["--memory-limit=80G".to_owned()]);
+        let mut run_a = crate::cli::Run::orbit_defaults();
+        merge_launch_serving_into_run_args(&mut run_a, &unchanged).unwrap();
+        let pool_a = run_a.load_options().prefix_cache.pool.unwrap();
+        assert_eq!(pool_a.address, "tls:pool-a.internal:9200");
+        assert_eq!(
+            pool_a.ca.as_deref(),
+            Some(Path::new("/etc/selene/pool-a-ca.pem"))
+        );
+        assert_eq!(
+            pool_a.cert.as_deref(),
+            Some(Path::new("/etc/selene/pool-a-client.pem"))
+        );
+        assert_eq!(
+            pool_a.key.as_deref(),
+            Some(Path::new("/etc/selene/pool-a-client.key"))
+        );
+        assert_eq!(
+            pool_a.token_file.as_deref(),
+            Some(Path::new("/etc/selene/pool-a.token"))
         );
     }
 

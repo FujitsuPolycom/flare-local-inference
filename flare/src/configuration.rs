@@ -89,6 +89,9 @@ pub struct PrefixCache {
     pub background_batch_bytes: Option<String>,
     pub pool: Option<String>,
     pub pool_ca: Option<String>,
+    pub pool_cert: Option<String>,
+    pub pool_key: Option<String>,
+    pub pool_token_file: Option<String>,
 }
 
 /// `[roce]`: which of this host's RDMA devices multi-host serving, core distribution, agent
@@ -231,6 +234,31 @@ impl Configuration {
             && !pool_addr.as_deref().is_some_and(|addr| addr.starts_with("tls:"))
         {
             return Err("prefix_cache.pool_ca requires a tls: prefix_cache.pool address".into());
+        }
+        let has_pool_cert = nonempty(configuration.prefix_cache.pool_cert.as_deref()).is_some();
+        let has_pool_key = nonempty(configuration.prefix_cache.pool_key.as_deref()).is_some();
+        if has_pool_cert != has_pool_key {
+            return Err(
+                "prefix_cache.pool_cert and prefix_cache.pool_key must be set together".into(),
+            );
+        }
+        if has_pool_cert
+            && !pool_addr.as_deref().is_some_and(|addr| addr.starts_with("tls:"))
+        {
+            return Err(
+                "prefix_cache.pool_cert and prefix_cache.pool_key require a tls: prefix_cache.pool address"
+                    .into(),
+            );
+        }
+        if nonempty(configuration.prefix_cache.pool_token_file.as_deref()).is_some()
+            && !pool_addr
+                .as_deref()
+                .is_some_and(|addr| !addr.starts_with("unix:"))
+        {
+            return Err(
+                "prefix_cache.pool_token_file requires a network (HOST:PORT or tls:HOST:PORT) prefix_cache.pool address"
+                    .into(),
+            );
         }
         configuration
             .roce_selection()
@@ -391,7 +419,19 @@ impl Configuration {
             parse_pool_address(raw).map_err(|error| format!("prefix_cache.pool: {error}"))?;
         let ca = nonempty(self.prefix_cache.pool_ca.as_deref())
             .map(|path| expand(home, Path::new(path.trim())));
-        Ok(Some(PoolOptions { address, ca }))
+        let cert = nonempty(self.prefix_cache.pool_cert.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())));
+        let key = nonempty(self.prefix_cache.pool_key.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())));
+        let token_file = nonempty(self.prefix_cache.pool_token_file.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())));
+        Ok(Some(PoolOptions {
+            address,
+            ca,
+            cert,
+            key,
+            token_file,
+        }))
     }
 
     pub fn wake_on_request_override(&self) -> Option<bool> {
@@ -553,6 +593,15 @@ embedding_table_storage = "disk"
         assert_eq!(cfg.served_model_name("demo"), Some("demo-alias"));
         let pool = cfg.prefix_cache_pool(dir.path()).unwrap().unwrap();
         assert_eq!(pool.ca, Some(dir.path().join("ca.pem")));
+        let auth_cfg = Configuration::parse(
+            "[prefix_cache]\npool = \"tls:127.0.0.1:9443\"\npool_ca = \"~/ca.pem\"\npool_cert = \"~/client.pem\"\npool_key = \"~/client.key\"\npool_token_file = \"~/pool.token\"\n",
+        )
+        .unwrap();
+        let auth_pool = auth_cfg.prefix_cache_pool(dir.path()).unwrap().unwrap();
+        assert_eq!(auth_pool.ca, Some(dir.path().join("ca.pem")));
+        assert_eq!(auth_pool.cert, Some(dir.path().join("client.pem")));
+        assert_eq!(auth_pool.key, Some(dir.path().join("client.key")));
+        assert_eq!(auth_pool.token_file, Some(dir.path().join("pool.token")));
     }
 
     #[test]
@@ -570,6 +619,26 @@ embedding_table_storage = "disk"
             (
                 "ca_without_tls.toml",
                 "[prefix_cache]\npool = \"unix:/tmp/selene.sock\"\npool_ca = \"/tmp/ca.pem\"\n",
+            ),
+            (
+                "cert_without_key.toml",
+                "[prefix_cache]\npool = \"tls:127.0.0.1:9443\"\npool_cert = \"/tmp/c.pem\"\n",
+            ),
+            (
+                "key_without_cert.toml",
+                "[prefix_cache]\npool = \"tls:127.0.0.1:9443\"\npool_key = \"/tmp/c.key\"\n",
+            ),
+            (
+                "cert_without_tls.toml",
+                "[prefix_cache]\npool = \"127.0.0.1:9443\"\npool_cert = \"/tmp/c.pem\"\npool_key = \"/tmp/c.key\"\n",
+            ),
+            (
+                "token_on_unix.toml",
+                "[prefix_cache]\npool = \"unix:/tmp/selene.sock\"\npool_token_file = \"/tmp/tok\"\n",
+            ),
+            (
+                "token_without_pool.toml",
+                "[prefix_cache]\npool_token_file = \"/tmp/tok\"\n",
             ),
             (
                 "hybrid_embedding_storage.toml",

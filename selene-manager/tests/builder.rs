@@ -64,7 +64,7 @@ fn start(
 ) -> Result<(PreparedPool, Vec<u64>)> {
     let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)];
     start_with_registrar(
-        &PoolOptions { address: manager.address(), ca: None },
+        &PoolOptions::new(manager.address()),
         [3; 32],
         &geometry,
         vec![[1; 16]],
@@ -123,10 +123,7 @@ fn an_absent_manager_fails_startup_without_registering_memory() {
     let manager = Manager::new();
     let registrar = Arc::new(Registrar::default());
     let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)];
-    let options = PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let options = PoolOptions::new(manager.address());
     let reason = PoolBuilder {
         options: &options,
         identity: [3; 32],
@@ -155,7 +152,7 @@ fn an_absent_manager_fails_startup_without_registering_memory() {
 fn startup_wait_precedes_readiness_and_restart_never_registers_again() {
     let mut manager = Manager::new();
     let registrar = Arc::new(Registrar::default());
-    let options = PoolOptions { address: manager.address(), ca: None };
+    let options = PoolOptions::new(manager.address());
     let registered = registrar.clone();
     let (ready, readiness) = std::sync::mpsc::channel();
     let startup = thread::spawn(move || {
@@ -332,10 +329,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
     let tp2_geo = vec![rank_geo.clone(), rank_geo.clone()];
     let tp2_layout = flare_selene::Layout::new(&tp2_geo).unwrap();
     let rank_layout = flare_selene::Layout::new(std::slice::from_ref(&rank_geo)).unwrap();
-    let pool_opts = PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let pool_opts = PoolOptions::new(manager.address());
 
     // 1. Seed a real TP2 checkpoint into selene-manager via a single-process writer
     //    with distinct rank-0 and rank-1 halves for every page and the state row.
@@ -661,10 +655,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
     manager.run();
     let identity = [17; 32];
     let rank_geo = geometry(64, &[("kv", 4096)], 4096);
-    let pool_opts = PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let pool_opts = PoolOptions::new(manager.address());
     let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
 
     // 1. Single-process pool-only (capture buffer, rank_process=false) must NEVER be accepted

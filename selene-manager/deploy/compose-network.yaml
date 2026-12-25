@@ -3,8 +3,9 @@
 # A manager that also serves instances on other hosts over TLS.
 # See README.md#network-and-rdma for client address forms, trust, and startup warnings.
 #
-# TLS material, mounted read-only at /tls: server.pem and server-key.pem. Instances on this
-# host still connect through /run/selene; share it and /dev/shm/selene as in compose.yaml.
+# TLS material, mounted read-only at /tls: server.pem, server-key.pem, and (for client auth)
+# client-ca.pem and/or pool.token (mode 0400/0440). Instances on this host still connect through
+# /run/selene; share it and /dev/shm/selene as in compose.yaml.
 services:
   manager:
     stop_grace_period: 5m
@@ -29,6 +30,11 @@ services:
       - /tls/server.pem
       - --tls-key
       - /tls/server-key.pem
+      # Recommended: authenticate network clients with mTLS and/or a shared bearer token.
+      # - --tls-client-ca
+      # - /tls/client-ca.pem
+      # - --auth-token-file
+      # - /tls/pool.token
       - --metrics
       - 0.0.0.0:9108
     volumes:

@@ -402,8 +402,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--prefix-cache-memory`, `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
   `--prefix-cache-max-age`, `--prefix-cache-drain-on-shutdown[=VAL]` (bare
   means `on`; value requires `=`), `--prefix-cache-pool ADDRESS` (`[prefix_cache]
-  pool`: `unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT`), and
-  `--prefix-cache-pool-ca FILE` (`[prefix_cache] pool_ca`, requires `tls:`).
+  pool`: `unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT`),
+  `--prefix-cache-pool-ca FILE` (`[prefix_cache] pool_ca`, requires `tls:`),
+  paired `--prefix-cache-pool-cert FILE` / `--prefix-cache-pool-key FILE`
+  (`[prefix_cache] pool_cert`, `pool_key`, mTLS, requires `tls:`), and
+  `--prefix-cache-pool-token-file FILE` (`[prefix_cache] pool_token_file`,
+  bearer token, requires a network pool address).
   `--prefix-cache-background-batch-bytes` (`1M..=16M`, default `4M`) stays
   hidden until auto-derivation is qualified. Derived automatic host prefix-cache
   defaults (centralized `~/.cache/flare/prefix-cache`, discrete single-host warm
@@ -731,7 +735,7 @@ below; additional optional keys are accepted when added manually:
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
-| `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
+| `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca`, `pool_cert`, `pool_key`, `pool_token_file` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |

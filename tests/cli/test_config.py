@@ -384,6 +384,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("prefix_cache", "compression"): '"cpu"',
         ("prefix_cache", "pool"): '"tls:127.0.0.1:9443"',
         ("prefix_cache", "pool_ca"): '"/tmp/ca.pem"',
+        ("prefix_cache", "pool_cert"): '"/tmp/client.pem"',
+        ("prefix_cache", "pool_key"): '"/tmp/client.key"',
+        ("prefix_cache", "pool_token_file"): '"/tmp/pool.token"',
         ("paths", "core_cache"): '"/tmp/cores"',
         ("paths", "prefix_cache"): '"/tmp/prefix"',
         ("paths", "hub_cache"): '"/tmp/hub"',
@@ -420,6 +423,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_cert") == Setting("/tmp/client.pem", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_key") == Setting("/tmp/client.key", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_token_file") == Setting("/tmp/pool.token", "[prefix_cache]")
 
     overlay = load(
         tmp_path,
@@ -446,6 +452,18 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
     with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):
         load(tmp_path, '[prefix_cache]\npool = "unix:/tmp/selene.sock"\npool_ca = "/tmp/ca.pem"\n')
+    with pytest.raises(UsageError, match="pool_cert and pool_key in \\[prefix_cache\\] must be set together"):
+        load(tmp_path, '[prefix_cache]\npool = "tls:127.0.0.1:9443"\npool_cert = "/tmp/c.pem"\n')
+    with pytest.raises(UsageError, match="pool_cert and pool_key in \\[prefix_cache\\] require a tls:"):
+        load(
+            tmp_path,
+            '[prefix_cache]\npool = "127.0.0.1:9443"\npool_cert = "/tmp/c.pem"\npool_key = "/tmp/c.key"\n',
+        )
+    with pytest.raises(UsageError, match="pool_token_file in \\[prefix_cache\\] requires a network"):
+        load(
+            tmp_path,
+            '[prefix_cache]\npool = "unix:/tmp/selene.sock"\npool_token_file = "/tmp/tok"\n',
+        )
 
     for section, section_aliases in rust_aliases.items():
         for alias in section_aliases:

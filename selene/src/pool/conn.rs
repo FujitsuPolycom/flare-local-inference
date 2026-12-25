@@ -38,6 +38,8 @@ use super::{
 pub(crate) struct Link {
     pub address: PoolAddress,
     pub ca: Option<std::path::PathBuf>,
+    pub client_identity: Option<net::ClientIdentity>,
+    pub auth_token: Option<net::AuthToken>,
     /// Where the trusted certificates come from when there is no CA file.
     pub roots: net::Roots,
     pub wake: Arc<Notify>,
@@ -46,6 +48,114 @@ pub(crate) struct Link {
     pub startup: Arc<Startup>,
     /// The startup approval of the registration plan, if any.
     pub approve: Option<Approve>,
+}
+
+/// Wrap an outbound gRPC request with the configured `authorization: Bearer <token>` header.
+pub(crate) fn authorized<T>(payload: T, token: Option<&net::AuthToken>) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(payload);
+    if let Some(token) = token {
+        let mut header =
+            tonic::metadata::MetadataValue::try_from(format!("Bearer {}", token.as_str()))
+                .expect("validated visible ASCII pool auth token");
+        header.set_sensitive(true);
+        request.metadata_mut().insert("authorization", header);
+    }
+    request
+}
+
+/// Shared slot recording a permanent TLS client/server certificate authentication rejection
+/// observed on the underlying TLS stream before HTTP/2 collapses it into a generic error.
+pub(crate) type ObservedTlsRejection = Arc<std::sync::Mutex<Option<String>>>;
+
+/// Classify a failed gRPC RPC status: explicit bearer-token and TLS certificate authentication
+/// rejections fail immediately without retrying, while transient TLS/transport errors retry.
+pub(crate) fn status_attempt(
+    context: &str,
+    status: tonic::Status,
+    observed_tls_rejection: Option<&ObservedTlsRejection>,
+) -> Attempt {
+    if status.code() == tonic::Code::Unauthenticated {
+        return Attempt::Disabled(format!(
+            "the pool manager rejected authentication ({}); check --prefix-cache-pool-token-file",
+            status.message()
+        ));
+    }
+    let observed = observed_tls_rejection.and_then(|slot| slot.lock().unwrap().take());
+    if let Some(why) = observed.or_else(|| tls_auth_rejection(&status)) {
+        return Attempt::Disabled(format!(
+            "cannot authenticate to the pool manager over TLS ({why}); check --prefix-cache-pool-ca, --prefix-cache-pool-cert, and --prefix-cache-pool-key"
+        ));
+    }
+    Attempt::Retry(format!("{context}: {status}"))
+}
+
+/// Wraps a client TLS stream so post-handshake TLS 1.3 certificate authentication alerts (such as
+/// `CertificateRequired` or `UnknownCA` on mutual TLS) are captured before HTTP/2 collapses them
+/// into a generic canceled stream error. Transient TLS alerts are ignored here so callers retry.
+struct ObservedTlsStream<S> {
+    inner: S,
+    alert: ObservedTlsRejection,
+}
+
+impl<S> ObservedTlsStream<S> {
+    fn record_alert(&self, error: &std::io::Error) {
+        if let Some(why) = tls_auth_rejection(error) {
+            let mut slot = self.alert.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(why);
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ObservedTlsStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Err(ref error)) = poll {
+            self.record_alert(error);
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ObservedTlsStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Err(ref error)) = poll {
+            self.record_alert(error);
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if let std::task::Poll::Ready(Err(ref error)) = poll {
+            self.record_alert(error);
+        }
+        poll
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        if let std::task::Poll::Ready(Err(ref error)) = poll {
+            self.record_alert(error);
+        }
+        poll
+    }
 }
 
 pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -246,9 +356,10 @@ impl From<String> for Unreachable {
     }
 }
 
-/// The failure of a TLS handshake in a connection error's causes, if that is what failed.
-fn tls_failure(error: &(dyn std::error::Error + 'static)) -> Option<String> {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+fn find_rustls_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a rustls::Error> {
+    let mut cause: Option<&'a (dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         let found = current.downcast_ref::<rustls::Error>().or_else(|| {
             current
@@ -256,37 +367,73 @@ fn tls_failure(error: &(dyn std::error::Error + 'static)) -> Option<String> {
                 .and_then(|io| io.get_ref())
                 .and_then(|inner| inner.downcast_ref::<rustls::Error>())
         });
-        if let Some(found) = found {
-            return Some(match found {
-                rustls::Error::InvalidCertificate(why) => {
-                    use rustls::CertificateError as Cert;
-                    match why {
-                        Cert::UnknownIssuer => {
-                            "the manager's certificate was issued by a CA that is not trusted"
-                                .to_string()
-                        }
-                        Cert::BadSignature => {
-                            "the manager's certificate was not signed by a trusted CA".to_string()
-                        }
-                        Cert::Expired | Cert::ExpiredContext { .. } => {
-                            "the manager's certificate has expired".to_string()
-                        }
-                        Cert::NotValidYet | Cert::NotValidYetContext { .. } => {
-                            "the manager's certificate is not valid yet".to_string()
-                        }
-                        Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
-                            "the manager's certificate is not valid for the name it was reached by"
-                                .to_string()
-                        }
-                        other => format!("the manager's certificate is not valid: {other:?}"),
-                    }
-                }
-                other => format!("the TLS handshake failed: {other}"),
-            });
+        if found.is_some() {
+            return found;
         }
         cause = current.source();
     }
     None
+}
+
+/// Extract a permanent TLS certificate/identity authentication rejection (excluding transient TLS
+/// alerts such as `InternalError` or `CloseNotify`).
+fn tls_auth_rejection(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    match find_rustls_error(error)? {
+        rustls::Error::InvalidCertificate(why) => {
+            use rustls::CertificateError as Cert;
+            Some(match why {
+                Cert::UnknownIssuer => {
+                    "the manager's certificate was issued by a CA that is not trusted".to_string()
+                }
+                Cert::BadSignature => {
+                    "the manager's certificate was not signed by a trusted CA".to_string()
+                }
+                Cert::Expired | Cert::ExpiredContext { .. } => {
+                    "the manager's certificate has expired".to_string()
+                }
+                Cert::NotValidYet | Cert::NotValidYetContext { .. } => {
+                    "the manager's certificate is not valid yet".to_string()
+                }
+                Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
+                    "the manager's certificate is not valid for the name it was reached by"
+                        .to_string()
+                }
+                other => format!("the manager's certificate is not valid: {other:?}"),
+            })
+        }
+        rustls::Error::AlertReceived(alert) => {
+            use rustls::AlertDescription as Alert;
+            match alert {
+                Alert::CertificateRequired => Some(
+                    "the manager requires a client TLS certificate (--prefix-cache-pool-cert and --prefix-cache-pool-key)"
+                        .to_string(),
+                ),
+                Alert::BadCertificate
+                | Alert::UnknownCA
+                | Alert::CertificateExpired
+                | Alert::CertificateRevoked
+                | Alert::UnsupportedCertificate
+                | Alert::AccessDenied => Some(format!(
+                    "the manager rejected this client's TLS certificate ({alert:?})"
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The failure of a TLS handshake in a connection error's causes, if that is what failed.
+fn tls_failure(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if let Some(reason) = tls_auth_rejection(error) {
+        return Some(reason);
+    }
+    match find_rustls_error(error)? {
+        rustls::Error::AlertReceived(alert) => {
+            Some(format!("the TLS handshake failed: alert {alert:?}"))
+        }
+        other => Some(format!("the TLS handshake failed: {other}")),
+    }
 }
 
 fn retry_reason(error: &(dyn std::error::Error + 'static)) -> String {
@@ -306,9 +453,11 @@ pub(crate) async fn connect(
         Channel,
         wire::Encryption,
         Option<(TlsConnector, ServerName<'static>)>,
+        Arc<std::sync::Mutex<Option<String>>>,
     ),
     Unreachable,
 > {
+    let observed_alert: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     match &link.address {
         #[cfg(not(unix))]
         PoolAddress::Unix(_) => Err("Unix-socket pool addresses need a Unix host".to_string().into()),
@@ -328,7 +477,7 @@ pub(crate) async fn connect(
                 }))
                 .await
                 .map_err(|error| retry_reason(&error))?;
-            Ok((channel, wire::Encryption::Plaintext, None))
+            Ok((channel, wire::Encryption::Plaintext, None, observed_alert))
         }
         PoolAddress::Tcp(address) | PoolAddress::TcpPlaintext(address) => {
             let tls = if matches!(link.address, PoolAddress::Tcp(_)) {
@@ -339,6 +488,7 @@ pub(crate) async fn connect(
                     net::tls_trusting(
                         net::trusted(link.ca.as_deref(), &link.roots)
                             .map_err(|e| Unreachable::Untrusted(e.to_string()))?,
+                        link.client_identity.as_ref(),
                         host,
                     )
                     .map_err(|e| Unreachable::Untrusted(e.to_string()))?,
@@ -352,14 +502,23 @@ pub(crate) async fn connect(
             let channel = match tls.clone() {
                 Some((connector, name)) => {
                     let address = address.clone();
+                    let alert = observed_alert.clone();
                     endpoint
                         .connect_with_connector(service_fn(move |_: Uri| {
-                            let (address, connector, name) =
-                                (address.clone(), connector.clone(), name.clone());
+                            let (address, connector, name, alert) = (
+                                address.clone(),
+                                connector.clone(),
+                                name.clone(),
+                                alert.clone(),
+                            );
                             async move {
                                 let stream = tokio::net::TcpStream::connect(address).await?;
                                 stream.set_nodelay(true)?;
-                                connector.connect(name, stream).await.map(TokioIo::new)
+                                let tls = connector.connect(name, stream).await?;
+                                Ok::<_, std::io::Error>(TokioIo::new(ObservedTlsStream {
+                                    inner: tls,
+                                    alert,
+                                }))
                             }
                         }))
                         .await
@@ -375,7 +534,7 @@ pub(crate) async fn connect(
             } else {
                 wire::Encryption::Plaintext
             };
-            Ok((channel, encryption, tls))
+            Ok((channel, encryption, tls, observed_alert))
         }
     }
 }
@@ -438,22 +597,32 @@ pub(crate) async fn reach(
         wire::pool_client::PoolClient<tonic::transport::Channel>,
         wire::HelloReply,
         Option<(TlsConnector, ServerName<'static>)>,
+        ObservedTlsRejection,
     ),
     Attempt,
 > {
-    let (channel, connected_with, tls) = connect(link).await.map_err(|error| match error {
+    let (channel, connected_with, tls, observed_alert) = connect(link).await.map_err(|error| match error {
         Unreachable::Retry(why) => Attempt::Retry(why),
         Unreachable::Untrusted(why) => Attempt::Disabled(format!("cannot verify the pool manager over TLS ({why}); trust its CA on this host or give --prefix-cache-pool-ca")),
     })?;
     let mut client = wire::pool_client::PoolClient::new(channel);
     let hello = match tokio::time::timeout(
         timeout,
-        client.hello(wire::HelloRequest { protocol: PROTOCOL }),
+        client.hello(authorized(
+            wire::HelloRequest { protocol: PROTOCOL },
+            link.auth_token.as_ref(),
+        )),
     )
     .await
     {
         Ok(Ok(reply)) => reply.into_inner(),
-        Ok(Err(status)) => return Err(Attempt::Retry(format!("Hello failed: {status}"))),
+        Ok(Err(status)) => {
+            return Err(status_attempt(
+                "Hello failed",
+                status,
+                Some(&observed_alert),
+            ));
+        }
         Err(_) => return Err(Attempt::Retry("Hello timed out".into())),
     };
     check_hello(
@@ -461,12 +630,12 @@ pub(crate) async fn reach(
         (!matches!(link.address, PoolAddress::Unix(_))).then_some(connected_with),
     )
     .map_err(Attempt::Disabled)?;
-    Ok((client, hello, tls))
+    Ok((client, hello, tls, observed_alert))
 }
 
 async fn establish(engine: &mut Engine, link: &Link) -> std::result::Result<Established, Attempt> {
     let hello_started = Instant::now();
-    let (mut client, hello, tls) = reach(link, HELLO_TIMEOUT).await?;
+    let (mut client, hello, tls, observed_alert) = reach(link, HELLO_TIMEOUT).await?;
     if !matches!(link.address, PoolAddress::Unix(_)) {
         engine.shared.set_lookup_rtt(hello_started.elapsed());
     }
@@ -507,11 +676,23 @@ async fn establish(engine: &mut Engine, link: &Link) -> std::result::Result<Esta
             m: Some(Out::Open(open)),
         })
         .await;
-    let response =
-        tokio::time::timeout(OPEN_TIMEOUT, client.session(ReceiverStream::new(rx))).await;
+    let response = tokio::time::timeout(
+        OPEN_TIMEOUT,
+        client.session(authorized(
+            ReceiverStream::new(rx),
+            link.auth_token.as_ref(),
+        )),
+    )
+    .await;
     let mut stream = match response {
         Ok(Ok(response)) => response.into_inner(),
-        Ok(Err(status)) => return Err(Attempt::Retry(format!("session failed: {status}"))),
+        Ok(Err(status)) => {
+            return Err(status_attempt(
+                "session failed",
+                status,
+                Some(&observed_alert),
+            ));
+        }
         Err(_) => return Err(Attempt::Retry("opening the session timed out".into())),
     };
     let opened = match tokio::time::timeout(OPEN_TIMEOUT, stream.message()).await {
@@ -524,7 +705,13 @@ async fn establish(engine: &mut Engine, link: &Link) -> std::result::Result<Esta
                 "the manager did not open the session".into(),
             ));
         }
-        Ok(Err(status)) => return Err(Attempt::Retry(format!("session failed: {status}"))),
+        Ok(Err(status)) => {
+            return Err(status_attempt(
+                "session failed",
+                status,
+                Some(&observed_alert),
+            ));
+        }
         Err(_) => return Err(Attempt::Retry("opening the session timed out".into())),
     };
     match wire::OpenStatus::try_from(opened.status) {
@@ -1112,5 +1299,87 @@ mod tests {
         assert_eq!(checked_limits(Some(limits)).max_candidates, 3);
         limits.max_window_bytes = 0;
         assert!(super::super::limits::validate(Some(limits)).is_err());
+    }
+
+    #[test]
+    fn authorized_marks_bearer_header_sensitive_for_debug_redaction() {
+        let dir = std::env::temp_dir().join(format!("selene-auth-hdr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pool.token");
+        let secret = "top-secret-bearer-987654";
+        std::fs::write(&path, format!("{secret}\n")).unwrap();
+        let token = net::read_auth_token(&path).unwrap();
+
+        let request = authorized((), Some(&token));
+        let header = request.metadata().get("authorization").unwrap();
+        assert!(header.is_sensitive(), "authorization metadata must be marked sensitive");
+        assert_eq!(header.to_str().unwrap(), format!("Bearer {secret}"));
+        let debug = format!("{:?}", request.metadata());
+        assert!(!debug.contains(secret), "{debug}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tls_alert_classification_disables_on_cert_rejection_and_retries_on_transient_errors() {
+        use rustls::AlertDescription as Alert;
+
+        // Permanent client-cert rejection fails immediately via ObservedTlsStream or status cause.
+        for alert in [
+            Alert::CertificateRequired,
+            Alert::UnknownCA,
+            Alert::BadCertificate,
+            Alert::CertificateExpired,
+            Alert::CertificateRevoked,
+            Alert::UnsupportedCertificate,
+            Alert::AccessDenied,
+        ] {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(alert),
+            );
+            let slot: ObservedTlsRejection = Arc::new(std::sync::Mutex::new(None));
+            let stream = ObservedTlsStream {
+                inner: (),
+                alert: slot.clone(),
+            };
+            stream.record_alert(&io_err);
+            let attempt = status_attempt(
+                "session failed",
+                tonic::Status::cancelled("connection closed"),
+                Some(&slot),
+            );
+            assert!(
+                matches!(attempt, Attempt::Disabled(ref why) if why.contains("TLS")),
+                "{alert:?} must disable the pool"
+            );
+        }
+
+        // Transient TLS alerts (e.g., InternalError, CloseNotify, UserCanceled) must NOT disable
+        // the pool.
+        for transient in [
+            rustls::Error::AlertReceived(Alert::InternalError),
+            rustls::Error::AlertReceived(Alert::CloseNotify),
+            rustls::Error::AlertReceived(Alert::UserCanceled),
+        ] {
+            let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, transient);
+            let slot: ObservedTlsRejection = Arc::new(std::sync::Mutex::new(None));
+            let stream = ObservedTlsStream {
+                inner: (),
+                alert: slot.clone(),
+            };
+            stream.record_alert(&io_err);
+            assert!(slot.lock().unwrap().is_none(), "transient error must not latch");
+            let attempt = status_attempt(
+                "Hello failed",
+                tonic::Status::unavailable("transient tls error"),
+                Some(&slot),
+            );
+            assert!(
+                matches!(attempt, Attempt::Retry(_)),
+                "transient TLS failure must retry"
+            );
+        }
     }
 }

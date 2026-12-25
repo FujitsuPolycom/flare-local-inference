@@ -145,6 +145,9 @@ impl PoolBuilder<'_> {
         let config = PoolConfig {
             address: pool_address(&options.address)?,
             ca: options.ca.clone(),
+            cert: options.cert.clone(),
+            key: options.key.clone(),
+            token_file: options.token_file.clone(),
             scope,
             gpu_uuids: peers
                 .as_ref()
@@ -164,6 +167,9 @@ impl PoolBuilder<'_> {
                 let agent = RankAgent::start(AgentConfig {
                     address: config.address,
                     ca: config.ca,
+                    cert: config.cert,
+                    key: config.key,
+                    token_file: config.token_file,
                     scope: config.scope,
                     rank: peers.rank,
                     world: all_ranks.len(),

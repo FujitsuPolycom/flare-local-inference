@@ -154,6 +154,9 @@ fn config_on(manager: &Manager, gpu: u8, local: bool, geometry: &[CacheGeometry]
     PoolConfig {
         address,
         ca,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: Scope::new([7; 32], fingerprint(geometry), geometry).unwrap(),
         gpu_uuids: vec![[gpu; 16]],
         export_slots: 2,
@@ -1403,6 +1406,9 @@ fn pool_thread_unwind_during_registration_fails_startup() {
                 flare_selene::pool::RankAgent::start(flare_selene::pool::AgentConfig {
                     address: config.address,
                     ca: None,
+                    cert: None,
+                    key: None,
+                    token_file: None,
                     scope: Scope::new([7; 32], fingerprint(&geometry), &geometry).unwrap(),
                     rank: 1,
                     world: 2,
@@ -1445,10 +1451,7 @@ fn pool_thread_unwind_during_registration_fails_startup() {
 #[test]
 fn the_weight_load_probe_reaches_hello_without_opening_a_session() {
     let mut manager = Manager::new();
-    let options = flare_selene::pool::PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let options = flare_selene::pool::PoolOptions::new(manager.address());
     let reason = options
         .reach(Duration::from_millis(20))
         .unwrap_err()
@@ -3278,10 +3281,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                     memory_bytes: Some(if warm { 512 * PAGE as u64 } else { 0 }),
                     disk: disk.then(|| directory.clone()),
                     disk_limit: Some(1 << 20),
-                    pool: pooled.then(|| PoolOptions {
-                        address: manager.address(),
-                        ca: None,
-                    }),
+                    pool: pooled.then(|| PoolOptions::new(manager.address())),
                     ..Default::default()
                 };
                 let registrar = Arc::new(OneRank(CountingRegistrar::default()));
@@ -3525,10 +3525,7 @@ fn prepared_pool_store_with_geometry(
     };
     use flare_selene::pool::{Budget, PoolBuilder, PoolOptions};
 
-    let pool = PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let pool = PoolOptions::new(manager.address());
     let mut options = PrefixCacheOffload {
         pool: Some(pool.clone()),
         memory_bytes: Some((warm_slots * PAGE) as u64),

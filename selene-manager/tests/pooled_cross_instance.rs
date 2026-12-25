@@ -498,10 +498,7 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
     .unwrap()
     .unwrap();
 
-    let pool_options = PoolOptions {
-        address: manager_addr.to_owned(),
-        ca: None,
-    };
+    let pool_options = PoolOptions::new(manager_addr);
     let mut startup = Startup::default();
     startup
         .start_pool(
@@ -753,10 +750,7 @@ fn run_spanning_peer(
         .unwrap()
         .unwrap();
 
-    let pool_options = PoolOptions {
-        address: manager_addr.to_owned(),
-        ca: None,
-    };
+    let pool_options = PoolOptions::new(manager_addr);
     let mut startup = Startup::default();
     startup
         .start_pool(
@@ -1164,10 +1158,7 @@ struct SingleProcessInstance {
 impl SingleProcessInstance {
     fn start(root: &Path, manager_addr: &str, gpu_seed: u8, disk_limit: u64) -> Self {
         let geom = whole_geometry();
-        let pool_options = PoolOptions {
-            address: manager_addr.to_owned(),
-            ca: None,
-        };
+        let pool_options = PoolOptions::new(manager_addr);
         let mut startup = Startup::default();
         startup
             .start_pool(

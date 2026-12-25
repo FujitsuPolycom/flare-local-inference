@@ -49,7 +49,10 @@ pub use announce::{Announcer, IndexEntry, Notice, Snapshot};
 pub use client::{PoolAddress, PoolClient, PoolConfig, STARTUP_WAIT};
 pub use exporter::{Checksums, HostChain, HostPin, HostRecord, HostWindow, PutBytes};
 pub use lookup::{Answer, LookupState, LookupTicket};
-pub use net::Roots;
+pub use net::{
+    AuthToken, ClientIdentity, Roots, hash_auth_token, read_auth_token, read_client_identity,
+    verify_auth_token_hash,
+};
 pub use peers::{PoolOffer, PoolPeers, pool_rank_zero, pool_peer};
 pub use pins::{FilePin, MemoryPin};
 pub use rank::{RankLink, RankSet};

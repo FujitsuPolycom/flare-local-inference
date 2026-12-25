@@ -33,9 +33,13 @@ pub struct Config {
     /// the next port; set it when that port is taken or when it is not the one clients reach.
     pub listen_data: Option<SocketAddr>,
     /// TLS for `listen`: the manager's certificate chain and key. Clients verify the
-    /// certificate against their configured CA; there are no client certificates.
+    /// certificate against their configured CA.
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// Client CA certificate PEM for mutual TLS on `listen` and `listen_data`.
+    pub tls_client_ca: Option<PathBuf>,
+    /// Shared bearer token file required from network (`--listen`) gRPC clients.
+    pub auth_token_file: Option<PathBuf>,
     /// Offer the RDMA data transport. Experimental; needs the `rdma` build feature and
     /// cannot be combined with TLS.
     pub rdma: bool,
@@ -90,6 +94,8 @@ impl Config {
             listen_data: None,
             tls_cert: None,
             tls_key: None,
+            tls_client_ca: None,
+            auth_token_file: None,
             rdma: false,
             metrics: None,
             max_age: std::time::Duration::ZERO,
@@ -153,14 +159,25 @@ impl Config {
             } else {
                 "plaintext"
             };
+            let auth = match (self.tls_client_ca.is_some(), self.auth_token_file.is_some()) {
+                (true, true) => ", mTLS+token auth",
+                (true, false) => ", mTLS",
+                (false, true) => ", token auth",
+                (false, false) => ", unauthenticated",
+            };
             let data = self
                 .data_address()
                 .ok()
                 .flatten()
                 .map(|data| format!(", data on {data}"))
                 .unwrap_or_default();
+            let advice = if self.tls_client_ca.is_none() && self.auth_token_file.is_none() {
+                "; pass --tls-client-ca and/or --auth-token-file to authenticate network clients"
+            } else {
+                ""
+            };
             warnings.push(format!(
-                "selene: warning: network listening enabled on {address} ({mode}{data})"
+                "selene: warning: network listening enabled on {address} ({mode}{auth}{data}){advice}"
             ));
         }
         if self.rdma_enabled() {
@@ -206,6 +223,12 @@ impl Config {
         }
         if self.tls_cert.is_some() && self.listen.is_none() {
             return Err(invalid("--tls-cert and --tls-key apply to --listen"));
+        }
+        if self.tls_client_ca.is_some() && self.tls_cert.is_none() {
+            return Err(invalid("--tls-client-ca requires --tls-cert and --tls-key"));
+        }
+        if self.auth_token_file.is_some() && self.listen.is_none() {
+            return Err(invalid("--auth-token-file applies to --listen"));
         }
         if self.rdma && !cfg!(feature = "rdma") {
             return Err(invalid("--rdma requires a build with the `rdma` feature"));
@@ -253,6 +276,8 @@ pub fn help_text() -> String {
      --listen ADDR:PORT              serve instances on other hosts\n\
      --listen-data ADDR:PORT         where they copy bytes, default --listen's next port\n\
      --tls-cert PATH --tls-key PATH  TLS for --listen (clients verify against their CA)\n\
+     --tls-client-ca PATH            require client certificates signed by this CA (mTLS)\n\
+     --auth-token-file PATH          require bearer token from network (--listen) clients\n\
      --rdma                          offer RDMA (experimental; not with TLS)\n\
      --max-age DURATION|off          Last-use expiry [default: off]\n\
      --metrics ADDR:PORT\n\
@@ -325,6 +350,14 @@ where
             }
             "--tls-key" => {
                 config.tls_key = Some(value(index)?.into());
+                index += 2;
+            }
+            "--tls-client-ca" => {
+                config.tls_client_ca = Some(value(index)?.into());
+                index += 2;
+            }
+            "--auth-token-file" => {
+                config.auth_token_file = Some(value(index)?.into());
                 index += 2;
             }
             "--rdma" => {
@@ -584,5 +617,125 @@ mod tests {
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains("rdma"), "{error}");
         }
+    }
+
+    #[test]
+    fn tls_client_ca_requires_server_tls_and_auth_token_file_requires_listen() {
+        // --tls-client-ca without --tls-cert/--tls-key fails.
+        let mut config = Config::defaults();
+        config.listen = Some("127.0.0.1:9200".parse().unwrap());
+        config.tls_client_ca = Some("/ca.pem".into());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("--tls-client-ca"), "{err}");
+
+        // --tls-client-ca with --tls-cert and --tls-key succeeds.
+        let parsed = run(&[
+            "--listen",
+            "127.0.0.1:9200",
+            "--tls-cert",
+            "/srv.pem",
+            "--tls-key",
+            "/srv.key",
+            "--tls-client-ca",
+            "/ca.pem",
+        ]);
+        assert_eq!(parsed.tls_client_ca, Some(PathBuf::from("/ca.pem")));
+
+        // --auth-token-file without --listen fails.
+        let mut config = Config::defaults();
+        config.auth_token_file = Some("/tok".into());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("--auth-token-file"), "{err}");
+
+        // --auth-token-file works with both plaintext --listen and TLS + mTLS.
+        let plain = run(&["--listen", "127.0.0.1:9200", "--auth-token-file", "/tok"]);
+        assert_eq!(plain.auth_token_file, Some(PathBuf::from("/tok")));
+        let combined = run(&[
+            "--listen",
+            "127.0.0.1:9200",
+            "--tls-cert",
+            "/srv.pem",
+            "--tls-key",
+            "/srv.key",
+            "--tls-client-ca",
+            "/ca.pem",
+            "--auth-token-file",
+            "/tok",
+        ]);
+        assert_eq!(combined.tls_client_ca, Some(PathBuf::from("/ca.pem")));
+        assert_eq!(combined.auth_token_file, Some(PathBuf::from("/tok")));
+    }
+
+    #[test]
+    fn startup_warnings_describe_network_authentication_mode() {
+        let unauth_plain = run(&["--listen", "127.0.0.1:9200"]).startup_warnings();
+        assert!(
+            unauth_plain[0].contains("plaintext")
+                && unauth_plain[0].contains("unauthenticated")
+                && unauth_plain[0].contains("--tls-client-ca")
+                && unauth_plain[0].contains("--auth-token-file"),
+            "{unauth_plain:?}"
+        );
+
+        let token_plain = run(&["--listen", "127.0.0.1:9200", "--auth-token-file", "/tok"])
+            .startup_warnings();
+        assert!(
+            token_plain[0].contains("plaintext")
+                && token_plain[0].contains("token auth")
+                && !token_plain[0].contains("unauthenticated"),
+            "{token_plain:?}"
+        );
+
+        let unauth_tls = run(&[
+            "--listen",
+            "127.0.0.1:9200",
+            "--tls-cert",
+            "/srv.pem",
+            "--tls-key",
+            "/srv.key",
+        ])
+        .startup_warnings();
+        assert!(
+            unauth_tls[0].contains("TLS") && unauth_tls[0].contains("unauthenticated"),
+            "{unauth_tls:?}"
+        );
+
+        let mtls = run(&[
+            "--listen",
+            "127.0.0.1:9200",
+            "--tls-cert",
+            "/srv.pem",
+            "--tls-key",
+            "/srv.key",
+            "--tls-client-ca",
+            "/ca.pem",
+        ])
+        .startup_warnings();
+        assert!(
+            mtls[0].contains("TLS")
+                && mtls[0].contains("mTLS")
+                && !mtls[0].contains("unauthenticated"),
+            "{mtls:?}"
+        );
+
+        let both = run(&[
+            "--listen",
+            "127.0.0.1:9200",
+            "--tls-cert",
+            "/srv.pem",
+            "--tls-key",
+            "/srv.key",
+            "--tls-client-ca",
+            "/ca.pem",
+            "--auth-token-file",
+            "/tok",
+        ])
+        .startup_warnings();
+        assert!(
+            both[0].contains("TLS")
+                && both[0].contains("mTLS+token auth")
+                && !both[0].contains("unauthenticated"),
+            "{both:?}"
+        );
     }
 }

@@ -13,16 +13,80 @@ pub struct PoolOptions {
     /// The CA certificate the manager's TLS certificate must chain to. Without
     /// one, TLS uses the host's trust store. Only a `tls:HOST:PORT` manager can use one.
     pub ca: Option<std::path::PathBuf>,
+    /// Client TLS certificate chain PEM for mutual TLS (`tls:HOST:PORT` only; requires `key`).
+    pub cert: Option<std::path::PathBuf>,
+    /// Client TLS private key PEM for mutual TLS (`tls:HOST:PORT` only; requires `cert`).
+    pub key: Option<std::path::PathBuf>,
+    /// File containing the shared bearer authentication token for network (`HOST:PORT` or
+    /// `tls:HOST:PORT`) managers.
+    pub token_file: Option<std::path::PathBuf>,
+}
+
+/// Validate and eagerly load network authentication credentials for a pool connection.
+pub(crate) fn validate_network_auth(
+    address: &super::PoolAddress,
+    ca: Option<&std::path::Path>,
+    cert: Option<&std::path::Path>,
+    key: Option<&std::path::Path>,
+    token_file: Option<&std::path::Path>,
+) -> crate::Result<(Option<super::net::ClientIdentity>, Option<super::net::AuthToken>)> {
+    if ca.is_some() && !matches!(address, super::PoolAddress::Tcp(_)) {
+        return Err(crate::Error::new(
+            "a CA certificate applies to an encrypted network address",
+        ));
+    }
+    if cert.is_some() != key.is_some() {
+        return Err(crate::Error::new(
+            "client TLS certificate and key go together",
+        ));
+    }
+    if cert.is_some() && !matches!(address, super::PoolAddress::Tcp(_)) {
+        return Err(crate::Error::new(
+            "a client TLS certificate applies to an encrypted network address",
+        ));
+    }
+    if token_file.is_some() && matches!(address, super::PoolAddress::Unix(_)) {
+        return Err(crate::Error::new(
+            "a pool authentication token file applies to a network address",
+        ));
+    }
+    let client_identity = match (cert, key) {
+        (Some(cert), Some(key)) => Some(super::net::read_client_identity(cert, key)?),
+        _ => None,
+    };
+    let auth_token = token_file.map(super::net::read_auth_token).transpose()?;
+    Ok((client_identity, auth_token))
 }
 
 impl PoolOptions {
+    /// Pool options targeting `address` with no TLS CA, client certificate, or token file.
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            ca: None,
+            cert: None,
+            key: None,
+            token_file: None,
+        }
+    }
+
     /// Check reachability and Hello before loading weights; registers no memory.
     pub fn reach(&self, wait: std::time::Duration) -> crate::Result<()> {
         use super::{Roots, conn, startup};
         use std::sync::{Arc, atomic::AtomicBool};
+        let address = pool_address(&self.address)?;
+        let (client_identity, auth_token) = validate_network_auth(
+            &address,
+            self.ca.as_deref(),
+            self.cert.as_deref(),
+            self.key.as_deref(),
+            self.token_file.as_deref(),
+        )?;
         let link = conn::Link {
-            address: pool_address(&self.address)?,
+            address,
             ca: self.ca.clone(),
+            client_identity,
+            auth_token,
             roots: Roots::System,
             wake: Arc::new(tokio::sync::Notify::new()),
             stop: Arc::new(AtomicBool::new(false)),

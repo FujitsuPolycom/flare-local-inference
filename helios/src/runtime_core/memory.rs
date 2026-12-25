@@ -5879,7 +5879,7 @@ pub(super) mod tests {
         // Uncompressed pool-only uses direct GPU puts (no private capture buffer),
         // so zero capture host budget still plans cleanly.
         let direct_cfg = crate::offload::PrefixCacheOffload {
-            pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
+            pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
             ..Default::default()
         };
         assert!(plan_prefix_cache_overhead(
@@ -5890,7 +5890,7 @@ pub(super) mod tests {
         // Capacity before registration when the host budget is short.
         let cfg = crate::offload::PrefixCacheOffload {
             compression: crate::offload::KvCompression::Cpu,
-            pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
+            pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
             ..Default::default()
         };
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;

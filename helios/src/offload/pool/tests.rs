@@ -29,7 +29,7 @@ fn peer_registration_budget_fails_startup() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let zero_stream = listener.accept().unwrap().0;
-        let options = PoolOptions { address: manager.address(), ca: None };
+        let options = PoolOptions::new(manager.address());
         let peer_registrar = Arc::new(Registrar::default());
         let registered = peer_registrar.clone();
         let offer = |rank| PoolOffer {
@@ -69,7 +69,7 @@ fn peer_registration_budget_fails_startup() {
         });
         let peers = pool_rank_zero(offer(0), &mut [RankStream::Tcp(zero_stream)]).unwrap();
         let (mut zero, _) = start_with_registrar(
-            &PoolOptions { address: manager.address(), ca: None },
+            &PoolOptions::new(manager.address()),
             [3; 32],
             &[flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)],
             vec![[1; 16]],
@@ -116,7 +116,7 @@ fn peer_registration_budget_fails_startup() {
             ])
         );
         zero.close().unwrap();
-        let options = PoolOptions { address: manager.address(), ca: None };
+        let options = PoolOptions::new(manager.address());
         let options = super::super::PrefixCacheOffload {
             pool: Some(options),
             ..Default::default()

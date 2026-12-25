@@ -64,10 +64,7 @@ fn test_directory() -> PathBuf {
 }
 
 fn pool(address: &str) -> PoolOptions {
-    PoolOptions {
-        address: address.into(),
-        ca: None,
-    }
+    PoolOptions::new(address)
 }
 
 #[test]

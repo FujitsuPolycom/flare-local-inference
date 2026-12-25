@@ -32,7 +32,8 @@ _SECTIONS = {
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str, "checkout": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str, "background_batch_bytes": str,
-                     "pool": str, "pool_ca": str},
+                     "pool": str, "pool_ca": str, "pool_cert": str, "pool_key": str,
+                     "pool_token_file": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
               "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "cuda": str,
               "embedding_table_share": str},
@@ -68,6 +69,8 @@ _BUILT_IN = {
     "prefix_cache.compression": "off",
     "prefix_cache.background_batch_bytes": "",
     "prefix_cache.pool": "", "prefix_cache.pool_ca": "",
+    "prefix_cache.pool_cert": "", "prefix_cache.pool_key": "",
+    "prefix_cache.pool_token_file": "",
     "paths.hub_cache": "~/.cache/huggingface/hub", "paths.kernel_cache": "~/.cache/flare/kernels",
     "paths.core_cache": "~/.cache/flare/cores",
     "paths.export_staging": "",
@@ -299,8 +302,23 @@ class Configuration:
         if isinstance(prefix_tbl, dict):
             pool_val = str(prefix_tbl.get("pool", "")).strip()
             pool_ca_val = str(prefix_tbl.get("pool_ca", "")).strip()
+            pool_cert_val = str(prefix_tbl.get("pool_cert", "")).strip()
+            pool_key_val = str(prefix_tbl.get("pool_key", "")).strip()
+            pool_token_val = str(prefix_tbl.get("pool_token_file", "")).strip()
             if pool_ca_val and not pool_val.startswith("tls:"):
                 raise UsageError(f"{resolved}: pool_ca in [prefix_cache] requires a tls: pool address")
+            if bool(pool_cert_val) != bool(pool_key_val):
+                raise UsageError(
+                    f"{resolved}: pool_cert and pool_key in [prefix_cache] must be set together"
+                )
+            if pool_cert_val and not pool_val.startswith("tls:"):
+                raise UsageError(
+                    f"{resolved}: pool_cert and pool_key in [prefix_cache] require a tls: pool address"
+                )
+            if pool_token_val and (not pool_val or pool_val.startswith("unix:")):
+                raise UsageError(
+                    f"{resolved}: pool_token_file in [prefix_cache] requires a network pool address"
+                )
         parse_size(configuration.get("memory.reserve").value)
         mem_limit = configuration.get("memory.limit").value
         if mem_limit.strip():

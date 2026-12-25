@@ -324,3 +324,575 @@ fn startup_names_each_option_that_widens_the_exposure() {
     assert!(!text.contains("RDMA"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn mtls_authenticates_control_and_data_channels_and_fast_fails_unauthenticated_clients() {
+    use flare_selene::{
+        History, PageId, StateSlotId,
+        geometry::fingerprint,
+        plan::{self, Identity, Request},
+        pool::{
+            FetchPart, LookupState, PoolAddress, PoolClient, PoolConfig, PoolEvent, PoolFetch,
+            PoolOptions, PoolStatus, PutOutcome, PutRequest, PutSource, Roots,
+        },
+        record::checksum,
+        shared::Scope,
+        testing::{IdentityRegistrar, RecordBytes, SimulatedGpu, TestHistory, geometry},
+    };
+    use selene_manager::testing::wait;
+    use std::sync::Arc;
+
+    let bundle = selene_manager::testing::mtls_bundle();
+    let dir = std::env::temp_dir().join(format!("selene-mtls-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    let srv_cert = dir.join("server.pem");
+    let srv_key = dir.join("server.key");
+    let cli_cert = dir.join("client.pem");
+    let cli_key = dir.join("client.key");
+    let bad_cert = dir.join("bad.pem");
+    let bad_key = dir.join("bad.key");
+    std::fs::write(&ca, &bundle.ca_pem).unwrap();
+    std::fs::write(&srv_cert, &bundle.server_cert_pem).unwrap();
+    std::fs::write(&srv_key, &bundle.server_key_pem).unwrap();
+    std::fs::write(&cli_cert, &bundle.client_cert_pem).unwrap();
+    std::fs::write(&cli_key, &bundle.client_key_pem).unwrap();
+    std::fs::write(&bad_cert, &bundle.untrusted_client_cert_pem).unwrap();
+    std::fs::write(&bad_key, &bundle.untrusted_client_key_pem).unwrap();
+
+    let net = Net::start(|config| {
+        config.tls_cert = Some(srv_cert.clone());
+        config.tls_key = Some(srv_key.clone());
+        config.tls_client_ca = Some(ca.clone());
+    });
+    let tls_addr = format!("tls:localhost:{}", net.address.port());
+
+    // 1. Client without a client certificate fails fast (not a 30s retry loop).
+    let no_cert_opts = PoolOptions {
+        address: tls_addr.clone(),
+        ca: Some(ca.clone()),
+        cert: None,
+        key: None,
+        token_file: None,
+    };
+    let start = Instant::now();
+    let err = no_cert_opts.reach(Duration::from_secs(10)).unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "missing client cert must fail fast, took {:?}: {err}",
+        start.elapsed()
+    );
+
+    // 2. Client with an untrusted client certificate also fails fast.
+    let bad_cert_opts = PoolOptions {
+        address: tls_addr.clone(),
+        ca: Some(ca.clone()),
+        cert: Some(bad_cert),
+        key: Some(bad_key),
+        token_file: None,
+    };
+    let start = Instant::now();
+    let err = bad_cert_opts.reach(Duration::from_secs(10)).unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "untrusted client cert must fail fast, took {:?}: {err}",
+        start.elapsed()
+    );
+
+    // 3. Legitimate client with CA-signed cert connects immediately (failed handshakes did not
+    //    stall tonic's accept loop) and performs a full Put + Get over the mTLS data channel.
+    let good_opts = PoolOptions {
+        address: tls_addr.clone(),
+        ca: Some(ca.clone()),
+        cert: Some(cli_cert.clone()),
+        key: Some(cli_key.clone()),
+        token_file: None,
+    };
+    good_opts.reach(Duration::from_secs(5)).unwrap();
+
+    let geo = vec![geometry(16, &[("kv", 8192)], 4096)];
+    let scope = Scope::new([7; 32], fingerprint(&geo), &geo).unwrap();
+    let make_client = |address: PoolAddress, with_tls: bool, gpu: u8| {
+        let (copier, memory) = SimulatedGpu::shared(&geo).unwrap();
+        let client = PoolClient::start(
+            PoolConfig {
+                address,
+                ca: with_tls.then(|| ca.clone()),
+                cert: with_tls.then(|| cli_cert.clone()),
+                key: with_tls.then(|| cli_key.clone()),
+                token_file: None,
+                scope: scope.clone(),
+                gpu_uuids: vec![[gpu; 16]],
+                export_slots: 2,
+                claim_slots: 2,
+                registration_context: 0,
+                approve: None,
+            },
+            None,
+            copier,
+            Arc::new(IdentityRegistrar),
+            Roots::System,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        wait("client ready", || client.status() == PoolStatus::Ready);
+        (client, memory)
+    };
+
+    let tls_pool_addr = PoolAddress::Tcp(format!("localhost:{}", net.address.port()));
+    let (mut writer, _wmem) = make_client(tls_pool_addr.clone(), true, 1);
+    let mut history = TestHistory::new([7; 32]);
+    history.append(&(0..64u32).collect::<Vec<_>>(), &[]).unwrap();
+    let key = history.key_at(64).unwrap();
+    let pages = 4usize;
+    let payload: Vec<u8> = (0..pages * 8192 + 4096)
+        .map(|i| (i.wrapping_mul(17) + 3) as u8)
+        .collect();
+    let page_sums: Vec<u64> = (0..pages)
+        .map(|p| checksum(&payload[p * 8192..(p + 1) * 8192]))
+        .collect();
+    let row_sum = checksum(&payload[pages * 8192..]);
+    let put_id = writer
+        .put(PutRequest {
+            ancestor_keys: Vec::new(),
+            key,
+            parent: None,
+            bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+            chain_pages: pages as u64,
+            tail_pages: pages as u64,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(RecordBytes {
+                data: payload.clone(),
+                sums: page_sums,
+                row: row_sum,
+                page_bytes: 8192,
+                row_bytes: 4096,
+            })),
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    wait("mTLS put stored", || {
+        writer.poll(&mut events).unwrap();
+        events.iter().any(|e| {
+            matches!(
+                e,
+                PoolEvent::Put {
+                    id,
+                    outcome: PutOutcome::Stored { .. }
+                } if *id == put_id
+            )
+        })
+    });
+
+    // 4. Both another mTLS network client and a local Unix client (without client cert) fetch it.
+    let (mut remote_reader, rmem) = make_client(tls_pool_addr, true, 2);
+    let (mut unix_reader, umem) = make_client(PoolAddress::Unix(net.socket.clone()), false, 3);
+    for (label, reader, mem) in [
+        ("mTLS reader", &mut remote_reader, &rmem),
+        ("Unix reader", &mut unix_reader, &umem),
+    ] {
+        let ticket = reader.begin_lookup(&history, 0);
+        wait(label, || !matches!(ticket.state(), LookupState::Pending));
+        let LookupState::Ready(answer) = ticket.state() else {
+            panic!("{label}: expected lookup answer");
+        };
+        let req = Request {
+            history: &history,
+            identity: &Identity {
+                model: [7; 32],
+                layout: fingerprint(&geo),
+            },
+            page_tokens: 16,
+            resident: 0,
+            before: u64::MAX,
+        };
+        let plan = plan::plan(&req, &answer.plan_candidates()).expect("a plan");
+        let part = plan.part.clone();
+        let candidate = answer
+            .candidates
+            .iter()
+            .find(|c| c.plan.source == part.source)
+            .unwrap()
+            .clone();
+        reader
+            .fetch(PoolFetch {
+                id: 1,
+                page_tokens: 16,
+                part: FetchPart {
+                    candidate,
+                    part,
+                    pages: (0..pages as u32).map(PageId).collect(),
+                    slot: Some(StateSlotId(0)),
+                },
+            })
+            .unwrap();
+        let mut fevents = Vec::new();
+        wait(label, || {
+            reader.poll(&mut fevents).unwrap();
+            fevents.iter().any(|e| {
+                matches!(e, PoolEvent::Fetched { id: 1, result, .. } if result.is_ok())
+            })
+        });
+        let gpu_pages = mem.pages.lock().unwrap();
+        for p in 0..pages {
+            assert_eq!(
+                gpu_pages[&(p as u32)],
+                payload[p * 8192..(p + 1) * 8192],
+                "{label} page {p}"
+            );
+        }
+        assert_eq!(
+            mem.rows.lock().unwrap()[&0],
+            payload[pages * 8192..],
+            "{label} row"
+        );
+    }
+
+    writer.close().unwrap();
+    remote_reader.close().unwrap();
+    unix_reader.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bearer_token_authenticates_tcp_and_tls_clients_and_ranks_while_exempting_unix() {
+    use flare_selene::{
+        geometry::fingerprint,
+        pool::{
+            AgentConfig, PoolAddress, PoolClient, PoolConfig, PoolOptions, PoolStatus, RankAgent,
+            Roots, rank::memory_links,
+        },
+        shared::Scope,
+        testing::{IdentityRegistrar, SimulatedGpu, geometry},
+    };
+    use selene_manager::testing::wait;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("selene-token-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let good_token = dir.join("good.token");
+    let wrong_token = dir.join("wrong.token");
+    std::fs::write(&good_token, "correct-horse-battery-staple\n").unwrap();
+    std::fs::write(&wrong_token, "wrong-secret\n").unwrap();
+    let (srv_cert, srv_key, srv_pem) = certificate(&dir);
+    let ca_file = dir.join("ca.pem");
+    std::fs::write(&ca_file, srv_pem).unwrap();
+
+    for use_tls in [false, true] {
+        let net = Net::start(|config| {
+            config.auth_token_file = Some(good_token.clone());
+            if use_tls {
+                config.tls_cert = Some(srv_cert.clone());
+                config.tls_key = Some(srv_key.clone());
+            }
+        });
+        let (addr, pool_addr) = if use_tls {
+            (
+                format!("tls:localhost:{}", net.address.port()),
+                PoolAddress::Tcp(format!("localhost:{}", net.address.port())),
+            )
+        } else {
+            (
+                net.address.to_string(),
+                PoolAddress::TcpPlaintext(net.address.to_string()),
+            )
+        };
+        let ca = use_tls.then(|| ca_file.clone());
+
+        // Missing token fails fast with Unauthenticated.
+        let start = Instant::now();
+        let err = PoolOptions {
+            address: addr.clone(),
+            ca: ca.clone(),
+            cert: None,
+            key: None,
+            token_file: None,
+        }
+        .reach(Duration::from_secs(10))
+        .unwrap_err()
+        .to_string();
+        assert!(start.elapsed() < Duration::from_secs(5), "{err}");
+        assert!(err.contains("--prefix-cache-pool-token-file"), "{err}");
+
+        // Wrong token fails fast with Unauthenticated.
+        let start = Instant::now();
+        let err = PoolOptions {
+            address: addr.clone(),
+            ca: ca.clone(),
+            cert: None,
+            key: None,
+            token_file: Some(wrong_token.clone()),
+        }
+        .reach(Duration::from_secs(10))
+        .unwrap_err()
+        .to_string();
+        assert!(start.elapsed() < Duration::from_secs(5), "{err}");
+        assert!(err.contains("--prefix-cache-pool-token-file"), "{err}");
+
+        // Valid token succeeds on probe, PoolClient, and multi-rank RankAgent.
+        PoolOptions {
+            address: addr.clone(),
+            ca: ca.clone(),
+            cert: None,
+            key: None,
+            token_file: Some(good_token.clone()),
+        }
+        .reach(Duration::from_secs(5))
+        .unwrap();
+
+        let local_geo = geometry(16, &[("kv", 8192)], 4096);
+        let tp2_geo = vec![local_geo.clone(), local_geo.clone()];
+        let scope = Scope::new([8; 32], fingerprint(&tp2_geo), &tp2_geo).unwrap();
+        let (zero_link, peer_link) = memory_links();
+        let (copier0, _m0) = SimulatedGpu::shared(&[local_geo.clone()]).unwrap();
+        let (copier1, _m1) = SimulatedGpu::shared(&[local_geo.clone()]).unwrap();
+
+        // RankAgent with wrong token fails fast.
+        let (_bad_zero, bad_peer) = memory_links();
+        let (bad_copier, _bm) = SimulatedGpu::shared(&[local_geo.clone()]).unwrap();
+        let start = Instant::now();
+        let bad_agent = RankAgent::start(AgentConfig {
+            address: pool_addr.clone(),
+            ca: ca.clone(),
+            cert: None,
+            key: None,
+            token_file: Some(wrong_token.clone()),
+            scope: scope.clone(),
+            rank: 1,
+            world: 2,
+            link: bad_peer,
+            copier: bad_copier,
+            registrar: Arc::new(IdentityRegistrar),
+            registration_context: 0,
+            gpu_uuid: [9; 16],
+            records: None,
+            approve: None,
+        });
+        assert!(bad_agent.is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // Valid rank 0 + rank 1 attach over network with bearer token.
+        let agent_addr = pool_addr.clone();
+        let agent_ca = ca.clone();
+        let agent_tok = good_token.clone();
+        let agent_scope = scope.clone();
+        let agent_thread = thread::spawn(move || {
+            RankAgent::start(AgentConfig {
+                address: agent_addr,
+                ca: agent_ca,
+                cert: None,
+                key: None,
+                token_file: Some(agent_tok),
+                scope: agent_scope,
+                rank: 1,
+                world: 2,
+                link: peer_link,
+                copier: copier1,
+                registrar: Arc::new(IdentityRegistrar),
+                registration_context: 0,
+                gpu_uuid: [2; 16],
+                records: None,
+                approve: None,
+            })
+        });
+        let mut rank0 = PoolClient::start(
+            PoolConfig {
+                address: pool_addr,
+                ca: ca.clone(),
+                cert: None,
+                key: None,
+                token_file: Some(good_token.clone()),
+                scope: scope.clone(),
+                gpu_uuids: vec![[1; 16], [2; 16]],
+                export_slots: 2,
+                claim_slots: 2,
+                registration_context: 0,
+                approve: None,
+            },
+            Some(vec![zero_link]),
+            copier0,
+            Arc::new(IdentityRegistrar),
+            Roots::System,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut agent = agent_thread.join().unwrap().unwrap();
+        wait("rank0 ready", || rank0.status() == PoolStatus::Ready);
+        wait("agent ready", || agent.status() == PoolStatus::Ready);
+        agent.close().unwrap();
+        rank0.close().unwrap();
+
+        // Unix-socket peer connects without any token.
+        PoolOptions::new(format!("unix:{}", net.socket.display()))
+            .reach(Duration::from_secs(5))
+            .unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mtls_and_bearer_token_together_require_both_credentials() {
+    use flare_selene::pool::PoolOptions;
+
+    let bundle = selene_manager::testing::mtls_bundle();
+    let dir = std::env::temp_dir().join(format!("selene-both-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    let srv_cert = dir.join("server.pem");
+    let srv_key = dir.join("server.key");
+    let cli_cert = dir.join("client.pem");
+    let cli_key = dir.join("client.key");
+    let token = dir.join("pool.token");
+    std::fs::write(&ca, &bundle.ca_pem).unwrap();
+    std::fs::write(&srv_cert, &bundle.server_cert_pem).unwrap();
+    std::fs::write(&srv_key, &bundle.server_key_pem).unwrap();
+    std::fs::write(&cli_cert, &bundle.client_cert_pem).unwrap();
+    std::fs::write(&cli_key, &bundle.client_key_pem).unwrap();
+    std::fs::write(&token, "combined-auth-secret\n").unwrap();
+
+    let net = Net::start(|config| {
+        config.tls_cert = Some(srv_cert.clone());
+        config.tls_key = Some(srv_key.clone());
+        config.tls_client_ca = Some(ca.clone());
+        config.auth_token_file = Some(token.clone());
+    });
+    let tls_addr = format!("tls:localhost:{}", net.address.port());
+
+    // Valid client cert without token -> rejected.
+    let err = PoolOptions {
+        address: tls_addr.clone(),
+        ca: Some(ca.clone()),
+        cert: Some(cli_cert.clone()),
+        key: Some(cli_key.clone()),
+        token_file: None,
+    }
+    .reach(Duration::from_secs(10))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--prefix-cache-pool-token-file"), "{err}");
+
+    // Valid token without client cert -> rejected.
+    assert!(
+        PoolOptions {
+            address: tls_addr.clone(),
+            ca: Some(ca.clone()),
+            cert: None,
+            key: None,
+            token_file: Some(token.clone()),
+        }
+        .reach(Duration::from_secs(10))
+        .is_err()
+    );
+
+    // Both valid client cert and valid token -> succeeds.
+    PoolOptions {
+        address: tls_addr,
+        ca: Some(ca),
+        cert: Some(cli_cert),
+        key: Some(cli_key),
+        token_file: Some(token),
+    }
+    .reach(Duration::from_secs(5))
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthenticated_network_peer_cannot_supersede_a_live_unix_session() {
+    let dir = std::env::temp_dir().join(format!("selene-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("pool.token");
+    std::fs::write(&token, "replay-guard-secret\n").unwrap();
+
+    let net = Net::start(|config| {
+        config.auth_token_file = Some(token.clone());
+    });
+    let mut unix = net.unix().await;
+    let ident = Ident::new("local-worker");
+    let mut local = unix.open(&ident).await;
+    assert_eq!(local.opened.status, v2::OpenStatus::OpenOk as i32);
+    local.snapshot(vec![]).await;
+
+    // An unauthenticated network peer sending a populated OpenSession replaying the exact
+    // same instance_id is rejected at gRPC auth before reaching Core::open.
+    let deadline = Duration::from_secs(5);
+    let channel = Endpoint::from_shared(format!("http://{}", net.address))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = v2::pool_client::PoolClient::new(channel);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(v2::ClientMessage {
+        header: None,
+        m: Some(c::M::Open(v2::OpenSession {
+            manager_incarnation: unix.hello.manager_incarnation,
+            instance_id: ident.instance_id.to_vec(),
+            scope: Some(pool::scope()),
+            process_nonce: [0x99; 16].to_vec(),
+            export_slots: 2,
+            claim_slots: 2,
+            rank_secret: Vec::new(),
+            codec: None,
+        })),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let err = tokio::time::timeout(
+        deadline,
+        client.session(tokio_stream::wrappers::ReceiverStream::new(rx)),
+    )
+    .await
+    .expect("unauthenticated Session must reject promptly")
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
+
+    // The original Unix session is still open and serves lookups cleanly.
+    let reply = local.lookup(1, 1024, 0).await;
+    assert_eq!(reply.lookup_id, 1);
+
+    // Unauthenticated Hello and populated Rank RPCs are equally rejected within the deadline.
+    let err = tokio::time::timeout(deadline, client.hello(v2::HelloRequest { protocol: 2 }))
+        .await
+        .expect("unauthenticated Hello must reject promptly")
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
+
+    let (rtx, rrx) = tokio::sync::mpsc::channel(4);
+    rtx.send(v2::RankClientMessage {
+        m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+            manager_incarnation: unix.hello.manager_incarnation,
+            instance_id: ident.instance_id.to_vec(),
+            rank0_nonce: ident.nonce.to_vec(),
+            rank: 1,
+            agent_nonce: [0x77; 16].to_vec(),
+            rank_secret: Vec::new(),
+            codec: None,
+        })),
+    })
+    .await
+    .unwrap();
+    drop(rtx);
+    let err = tokio::time::timeout(
+        deadline,
+        client.rank(tokio_stream::wrappers::ReceiverStream::new(rrx)),
+    )
+    .await
+    .expect("unauthenticated Rank must reject promptly")
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

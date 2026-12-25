@@ -13,12 +13,16 @@ fencing before memory reuse. `selene-manager/` implements the manager side; `fla
   `session_incarnation` is a manager counter. `instance_id` is stable across restarts
   (BLAKE2b-128 of pool name, model identity, layout fingerprint, sorted GPU UUIDs);
   `process_nonce` is random per process and constant across reconnects.
-- **Encryption & host proof.** Clients declare connection mode upfront
+- **Encryption, client auth, & host proof.** Clients declare connection mode upfront
   ([`README.md#network-and-rdma`](README.md#network-and-rdma)); TCP clients require exact
   `Hello.encryption` match (TLS managers omit RDMA from `data_transports`), while Unix-socket
-  clients accept either mode. `shared_memory` is granted only on a Unix socket with matching
-  uid/gid and watchable exit (nonzero pid or `SO_PEERPIDFD` on Linux 6.5+); other sessions use
-  `DATA_CHANNEL` only.
+  clients accept either mode. When `--tls-client-ca` is configured, both `--listen` and
+  `--listen-data` require a client certificate chained to that CA; when `--auth-token-file` is
+  configured, every non-Unix `Hello`, `Session`, and `Rank` RPC must carry a matching
+  `authorization: Bearer <token>` header (verified in constant time before session permits are
+  acquired, returning gRPC `UNAUTHENTICATED` on mismatch). `shared_memory` is granted only on a
+  Unix socket with matching uid/gid and watchable exit (nonzero pid or `SO_PEERPIDFD` on Linux
+  6.5+); other sessions use `DATA_CHANNEL` only.
 - **Keys, checksums, & admission.** Index entries are unpinned hints; claims run after admission
   in `PooledStore::fetch` (`selene/src/pool/store.rs`) and validate/pin by scoped prefix key.
   `COPIED` requires requester-verified exact coverage; all other terminal states are `FAILED`.

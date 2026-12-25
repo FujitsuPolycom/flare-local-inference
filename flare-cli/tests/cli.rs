@@ -157,6 +157,9 @@ fn help_exits_successfully_before_accessing_files() {
             assert!(!help.contains("--no-mtp-adaptive-verification"), "{help}");
             assert!(!help.contains("--mtp-adaptive-verification-alpha"), "{help}");
             assert!(help.contains("--prefix-cache-pool-ca"), "{help}");
+            assert!(help.contains("--prefix-cache-pool-cert"), "{help}");
+            assert!(help.contains("--prefix-cache-pool-key"), "{help}");
+            assert!(help.contains("--prefix-cache-pool-token-file"), "{help}");
             let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
                 words.contains(
