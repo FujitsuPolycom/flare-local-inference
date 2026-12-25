@@ -31,8 +31,174 @@ enum TuningPhase {
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
     cache::Fence,
-    cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
+    cuda::{BATCH_BYTES, BATCH_ENTRIES, DeviceBuffer, Event, PinnedHost, Stream},
 };
+
+const D2H_TAIL_FENCE_BYTES: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_u64_nvidia_param(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn strip_matching_quotes(raw: &str) -> &str {
+    let s = raw.trim();
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+/// Report whether `/proc/driver/nvidia/params` enables PCIe Relaxed Ordering
+/// globally (`EnablePCIERelaxedOrderingMode != 0`) or through `RegistryDwords`
+/// / `RegistryDwordsPerDevice` (`RmSetPCIERelaxedOrdering != 0`, matched
+/// case-insensitively). Unparseable values on a matching key fail safe to `true`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pcie_relaxed_ordering_requires_d2h_fence(params: &str) -> bool {
+    let mut global_ro = 0u64;
+    let mut rm_ro = 0u64;
+    let mut per_device_ro = false;
+    for line in params.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let unquoted = strip_matching_quotes(value);
+        match key.trim() {
+            "EnablePCIERelaxedOrderingMode" => match parse_u64_nvidia_param(unquoted) {
+                Some(parsed) => global_ro = parsed,
+                None => return true,
+            },
+            "RegistryDwords" => {
+                for entry in unquoted.split(';') {
+                    if let Some((k, v)) = entry.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("RmSetPCIERelaxedOrdering")
+                    {
+                        match parse_u64_nvidia_param(v) {
+                            Some(parsed) => rm_ro = parsed,
+                            None => return true,
+                        }
+                    }
+                }
+            }
+            "RegistryDwordsPerDevice" => {
+                let mut device_ro = 0u64;
+                for mut segment in unquoted.split(';') {
+                    while let Some((raw_k, raw_v)) = segment.split_once('=') {
+                        let k = raw_k.split_whitespace().last().unwrap_or("");
+                        let v_trimmed = raw_v.trim_start();
+                        let (val, rest) = match v_trimmed.find(char::is_whitespace) {
+                            Some(idx) => (&v_trimmed[..idx], v_trimmed[idx..].trim_start()),
+                            None => (v_trimmed, ""),
+                        };
+                        if k.eq_ignore_ascii_case("pci") {
+                            per_device_ro |= device_ro != 0;
+                            device_ro = 0;
+                        } else if k.eq_ignore_ascii_case("RmSetPCIERelaxedOrdering") {
+                            match parse_u64_nvidia_param(val) {
+                                Some(parsed) => device_ro = parsed,
+                                None => return true,
+                            }
+                        }
+                        segment = rest;
+                    }
+                }
+                per_device_ro |= device_ro != 0;
+            }
+            _ => {}
+        }
+    }
+    global_ro != 0 || rm_ro != 0 || per_device_ro
+}
+
+#[cfg(target_os = "linux")]
+fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    match std::fs::read_to_string("/proc/driver/nvidia/params") {
+        Ok(params) => pcie_relaxed_ordering_requires_d2h_fence(&params),
+        // Fail-safe on Linux when driver parameters cannot be read (for example,
+        // inside a restricted container where /proc/driver/nvidia is masked).
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    false
+}
+
+/// Compute the trailing non-posted H2D readback span `(host_tail_addr, count)`
+/// for a staged pinned D2H destination of `len` bytes.
+fn d2h_tail_fence_span(
+    host_base: u64,
+    len: usize,
+    fence_device_ptr: u64,
+) -> Result<Option<(u64, usize)>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let count = len.min(D2H_TAIL_FENCE_BYTES);
+    let offset = (len - count) as u64;
+    let tail = host_base.checked_add(offset).filter(|&tail| {
+        host_base != 0
+            && fence_device_ptr != 0
+            && host_base.checked_add(len as u64).is_some()
+            && usize::try_from(tail).is_ok()
+    });
+    match tail {
+        Some(tail) => Ok(Some((tail, count))),
+        None => Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "invalid D2H tail fence span ({len} bytes at {host_base:#x}, fence {fence_device_ptr:#x})"
+            ),
+        )),
+    }
+}
+
+/// Drain posted PCIe device-to-host writes into coherent host memory before
+/// stream event or wake-word completion.
+///
+/// Under PCIe Relaxed Ordering, posted `RO=1` D2H writes can be overtaken by a
+/// subsequent event or wake-word completion write in the Root Complex. Queueing
+/// a same-stream non-posted H2D read (`cuMemcpyHtoDAsync_v2`) of up to 64
+/// trailing bytes from each distinct staged pinned destination into a dedicated
+/// device scratch buffer enforces both PCIe link ordering (non-posted read
+/// behind prior posted writes) and per-buffer Root Complex address-hazard drain
+/// before completion becomes visible to the CPU.
+unsafe fn flush_d2h_tail(
+    stream: &Stream,
+    fence: &DeviceBuffer,
+    host_base: u64,
+    len: usize,
+) -> Result<()> {
+    let Some((tail, count)) = d2h_tail_fence_span(host_base, len, fence.ptr())? else {
+        return Ok(());
+    };
+    // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live pinned
+    // host range and `fence` is a live `>= D2H_TAIL_FENCE_BYTES`-byte device
+    // buffer retained until `stream` drains.
+    unsafe {
+        stream.copy_htod_async(
+            fence.ptr(),
+            tail as usize as *const std::ffi::c_void,
+            count,
+        )
+    }
+    .map_err(|error| {
+        Error::Execution(ExecutionError::State(Failure::caused_by(
+            format!(
+                "flushing {count}-byte D2H tail from {tail:#x} (span {len} bytes at {host_base:#x}) into fence {:#x}: {error}",
+                fence.ptr()
+            ),
+            error,
+        )))
+    })
+}
 
 use super::{
     COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
@@ -1320,10 +1486,10 @@ impl Readback {
         })
     }
 
-    fn device_copy_destination(&self) -> Option<u64> {
+    fn host_tail_span(&self, active_nbytes: usize) -> (u64, usize) {
         match self {
-            Self::MappedHost { .. } => None,
-            Self::DeviceCopy(host) => Some(host.address() as u64),
+            Self::MappedHost { address, nbytes } => (*address as u64, active_nbytes.min(*nbytes)),
+            Self::DeviceCopy(host) => (host.address() as u64, active_nbytes.min(host.bytes().len())),
         }
     }
 
@@ -1415,8 +1581,8 @@ impl ReadbackCopyBatch {
         nbytes: usize,
         submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
     ) -> Result<()> {
-        if let Some(dst) = readback.device_copy_destination() {
-            self.push_and_flush(dst, source as u64, nbytes, submit)?;
+        if let Readback::DeviceCopy(host) = readback {
+            self.push_and_flush(host.address() as u64, source as u64, nbytes, submit)?;
         }
         Ok(())
     }
@@ -1499,6 +1665,7 @@ struct Resources {
     copy: Stream,
     frames: [Frame; 2],
     output_readback: Option<PinnedHost>,
+    d2h_tail_fence: Option<DeviceBuffer>,
     nvenc: Option<tinymp4::NvencLibrary>,
     engram: Option<crate::engram::Transfers>,
     grammar_delivery: Option<crate::grammar_delivery::Transfers>,
@@ -1740,7 +1907,16 @@ impl GraphExecutor {
         };
         let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
-        let park_mode = if model.is_integrated(manifest.device)? {
+        let is_integrated = model.is_integrated(manifest.device)?;
+        #[cfg(not(target_os = "linux"))]
+        let is_integrated = false;
+        let d2h_tail_fence = if !is_integrated && detect_pcie_relaxed_ordering_d2h_fence() {
+            Some(copy.alloc_device(D2H_TAIL_FENCE_BYTES)?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let park_mode = if is_integrated {
             #[cfg(target_arch = "aarch64")]
             {
                 if host_wait::wfxt_available() {
@@ -1802,6 +1978,7 @@ impl GraphExecutor {
                 copy,
                 frames,
                 output_readback,
+                d2h_tail_fence,
                 nvenc,
                 engram,
                 grammar_delivery,
@@ -1956,6 +2133,9 @@ impl GraphExecutor {
             wait_completed()?;
             unsafe {
                 resources.model.download(&readback, status_buf.address, 4)?;
+                if let Some(fence) = resources.d2h_tail_fence.as_ref() {
+                    flush_d2h_tail(&resources.model, fence, readback.address() as u64, 4)?;
+                }
             }
             resources.model.record(&completed)?;
             wait_completed()?;
@@ -2633,6 +2813,7 @@ impl GraphExecutor {
                     &self.output_readbacks[graph_index],
                     &resources.copy,
                     resources.output_readback.as_ref(),
+                    resources.d2h_tail_fence.as_ref(),
                     &resources.park_mode,
                     frame,
                     index,
@@ -2702,6 +2883,7 @@ impl GraphExecutor {
                 &self.output_readbacks[graph_index],
                 &resources.copy,
                 resources.output_readback.as_ref(),
+                resources.d2h_tail_fence.as_ref(),
                 &resources.park_mode,
                 &resources.frames[frame_idx],
                 frame_idx,
@@ -3230,6 +3412,7 @@ fn enqueue_frame_readback(
     graph_readbacks: &[ResolvedOutputReadback],
     copy: &Stream,
     output_readback: Option<&PinnedHost>,
+    d2h_tail_fence: Option<&DeviceBuffer>,
     park_mode: &ParkMode,
     frame: &Frame,
     index: usize,
@@ -3242,6 +3425,25 @@ fn enqueue_frame_readback(
     let graph = &manifest.graphs[pending.graph_index];
     let address = manifest.buffer("completion_records")?.address + index * manifest.completion_bytes();
     let mut submitted_copy = false;
+    // Each `Readback` telemetry buffer (`DeviceCopy` or `MappedHost`) is an
+    // independent pinned host allocation that can land on distinct memory
+    // channels, and `cuMemcpyBatchAsync_v2` may dispatch batch entries
+    // concurrently. Record the trailing span of each active telemetry readback
+    // (at most 6; 1 on non-speculative steps), and fence each of those spans
+    // plus every `graph_readbacks` item with a same-stream 64-byte H2D read
+    // before recording `frame.transferred` and writing any wake word.
+    let mut tail_spans = [(0u64, 0usize); 6];
+    let mut tail_count = 0usize;
+    let mut record_tail = |host_base: u64, nbytes: usize| {
+        if nbytes > 0 {
+            debug_assert!(tail_count < tail_spans.len());
+            if let Some(slot) = tail_spans.get_mut(tail_count) {
+                *slot = (host_base, nbytes);
+                tail_count += 1;
+            }
+        }
+    };
+    let mut output_readback_base = 0u64;
     if wait_produced {
         copy.wait(&frame.produced)?;
     }
@@ -3256,51 +3458,41 @@ fn enqueue_frame_readback(
             submitted_copy = true;
             copy.copy_batch(dst, src, sizes)
         };
-        downloads.push_readback(
-            &frame.output,
-            address,
-            manifest.completion_bytes(),
-            &mut submit_downloads,
-        )?;
-        if pending.prompt_rows != 0 {
-            let b = manifest.buffer("prompt_logprobs")?;
-            downloads.push_readback(
-                frame.prompt_logprobs.as_ref().unwrap(),
-                b.address + index * b.nbytes / 2,
-                pending.prompt_rows * super::PROMPT_FIELDS * 4,
-                &mut submit_downloads,
-            )?;
-        }
-        if graph.confidence_width > 0 {
-            let confidence = manifest.buffer("proposal_confidence")?;
-            downloads.push_readback(
-                frame.confidence.as_ref().unwrap(),
-                confidence.address + index * confidence.nbytes / 2,
-                confidence.nbytes / 2,
-                &mut submit_downloads,
-            )?;
-        }
-        if reads_speculative_survival(graph) {
-            if let Some(readback) = &frame.survival {
-                let buffer = manifest.buffer("completion_speculative_survival")?;
-                downloads.push_readback(
-                    readback,
-                    buffer.address + index * buffer.nbytes / 2,
-                    buffer.nbytes / 2,
-                    &mut submit_downloads,
+        {
+            let mut queue_readback = |readback: &Readback, source: usize, nbytes: usize| -> Result<()> {
+                let (host_base, tail_nbytes) = readback.host_tail_span(nbytes);
+                record_tail(host_base, tail_nbytes);
+                downloads.push_readback(readback, source, nbytes, &mut submit_downloads)
+            };
+            queue_readback(&frame.output, address, manifest.completion_bytes())?;
+            if pending.prompt_rows != 0 {
+                let b = manifest.buffer("prompt_logprobs")?;
+                queue_readback(
+                    frame.prompt_logprobs.as_ref().unwrap(),
+                    b.address + index * b.nbytes / 2,
+                    pending.prompt_rows * super::PROMPT_FIELDS * 4,
                 )?;
             }
-        }
-        let readiness_plan = GraphExecutor::readiness_plan(manifest, graph);
-        if readiness_plan.downloads_readiness() {
-            if let Some(readback) = &frame.readiness {
-                let buffer = manifest.buffer("readiness_timestamps")?;
-                downloads.push_readback(
-                    readback,
-                    buffer.address + index * buffer.nbytes / 2,
-                    buffer.nbytes / 2,
-                    &mut submit_downloads,
+            if graph.confidence_width > 0 {
+                let confidence = manifest.buffer("proposal_confidence")?;
+                queue_readback(
+                    frame.confidence.as_ref().unwrap(),
+                    confidence.address + index * confidence.nbytes / 2,
+                    confidence.nbytes / 2,
                 )?;
+            }
+            if reads_speculative_survival(graph) {
+                if let Some(readback) = &frame.survival {
+                    let buffer = manifest.buffer("completion_speculative_survival")?;
+                    queue_readback(readback, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2)?;
+                }
+            }
+            let readiness_plan = GraphExecutor::readiness_plan(manifest, graph);
+            if readiness_plan.downloads_readiness() {
+                if let Some(readback) = &frame.readiness {
+                    let buffer = manifest.buffer("readiness_timestamps")?;
+                    queue_readback(readback, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2)?;
+                }
             }
         }
         if !graph_readbacks.is_empty() {
@@ -3310,10 +3502,10 @@ fn enqueue_frame_readback(
                     "output readback buffer is not allocated",
                 )
             })?;
-            let base = host.address() as u64;
+            output_readback_base = host.address() as u64;
             for item in graph_readbacks {
                 downloads.push_and_flush(
-                    base + item.host_offset as u64,
+                    output_readback_base + item.host_offset as u64,
                     item.device_address,
                     item.nbytes,
                     &mut submit_downloads,
@@ -3324,16 +3516,42 @@ fn enqueue_frame_readback(
         if pending.logprobs != 0 {
             let b = manifest.buffer("completion_logprobs")?;
             let readback = frame.logprobs.as_ref().unwrap();
-            if readback.device_copy_destination().is_some() {
-                submitted_copy = true;
-            }
+            let width = (2 + 2 * pending.logprob_width) * 4;
+            let rows = manifest.request_capacity() * manifest.completion_token_capacity;
+            let source_pitch = b.shape[3] * 4;
+            let active_nbytes = match readback {
+                Readback::DeviceCopy(_) => {
+                    submitted_copy = true;
+                    width * rows
+                }
+                Readback::MappedHost { .. } => rows * source_pitch,
+            };
+            let (host_base, tail_nbytes) = readback.host_tail_span(active_nbytes);
+            record_tail(host_base, tail_nbytes);
             readback.enqueue_pitched_copy(
                 copy,
                 b.address + index * b.nbytes / 2,
-                b.shape[3] * 4,
-                (2 + 2 * pending.logprob_width) * 4,
-                manifest.request_capacity() * manifest.completion_token_capacity,
+                source_pitch,
+                width,
+                rows,
             )?;
+        }
+        if let Some(fence) = d2h_tail_fence {
+            for &(host_base, len) in &tail_spans[..tail_count] {
+                submitted_copy = true;
+                flush_d2h_tail(copy, fence, host_base, len)?;
+            }
+            for item in graph_readbacks {
+                if item.nbytes > 0 {
+                    submitted_copy = true;
+                }
+                flush_d2h_tail(
+                    copy,
+                    fence,
+                    output_readback_base + item.host_offset as u64,
+                    item.nbytes,
+                )?;
+            }
         }
     }
     if wait_produced || submitted_copy {
@@ -3697,7 +3915,11 @@ pub(super) fn decode_records_with_options(
     let mut records = CompletionRecords {
         records: vec![CompletionRecord::default(); capacity],
     };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
+    for (slot, (record, bytes)) in records
+        .iter_mut()
+        .zip(bytes.chunks_exact(fields * 8))
+        .enumerate()
+    {
         let mut fields = vec![0i64; fields];
         for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
             *field = i64::from_le_bytes(bytes.try_into().unwrap());
@@ -3746,7 +3968,18 @@ pub(super) fn decode_records_with_options(
         {
             return Err(Error::execution(
                 ExecutionError::Completion,
-                "invalid or stale device completion record",
+                format!(
+                    "invalid or stale device completion record (slot={slot}, expected_fence={}, status={}, generation={}, submission_sequence={}, consumed_tokens={}, generated_tokens={}, token_id={}, error_code={}, reserved={})",
+                    fence.0,
+                    record.status,
+                    record.generation,
+                    record.submission_sequence,
+                    record.consumed_tokens,
+                    record.generated_tokens,
+                    record.token_id,
+                    record.error_code,
+                    record.reserved,
+                ),
             ));
         }
     }
@@ -4010,6 +4243,185 @@ mod input_copy_tests {
         }
         assert_eq!(cursor, big);
     }
+
+    #[test]
+    fn pcie_relaxed_ordering_params_detection() {
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(""));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "malformed line without colon\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"ForceP2P=0x11\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: \"0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0x0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=0x0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 1\nRegistryDwords: \"\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: \"1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0x1\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RMSetPCIERelaxedOrdering=1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPcieRelaxedOrdering=0x2\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"ForceP2P=0x11; RmSetPCIERelaxedOrdering = 2 ; Other=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwords: 'RmSetPCIERelaxedOrdering=0x1'\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwords: RmSetPCIERelaxedOrdering=0X2;ForceP2P=0x11\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"ForceP2P=0x11;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=1;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        // RegistryDwordsPerDevice: enabled on any device triggers the fence.
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrdering=1 pci=0000:02:00.0;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RMSetPCIERelaxedOrdering=0x1;pci=0000:02:00.0;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrdering=0 pci=0000:02:00.0;RmSetPCIERelaxedOrdering=0x0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrdering=1;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci = 0000:01:00.0; RmSetPCIERelaxedOrdering = 1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0 RmSetPCIERelaxedOrdering = 1\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0; RmSetPCIERelaxedOrdering=1; RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0; RmSetPCIERelaxedOrdering=0 pci=0000:02:00.0; RmSetPCIERelaxedOrdering = 1\"\n"
+        ));
+        // Unparseable values on a matching RO key fail safe to enabled.
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: invalid\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=nope\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RMSetPCIERelaxedOrdering=bad\"\n"
+        ));
+        // Substring non-matches must not trigger the fence.
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "FooEnablePCIERelaxedOrderingMode: 1\nRegistryDwords: \"RmSetPCIERelaxedOrderingEx=1\"\nRegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrderingEx=1\"\n"
+        ));
+    }
+
+    #[test]
+    fn d2h_tail_fence_span_bounds_and_tail_offsets() {
+        let base = 0x7f00_0000_0000u64;
+        let fence = 0x1000_0000u64;
+        assert_eq!(d2h_tail_fence_span(base, 0, fence).unwrap(), None);
+        assert_eq!(d2h_tail_fence_span(0, 0, 0).unwrap(), None);
+        for len in [1usize, 4, 32, 63] {
+            assert_eq!(
+                d2h_tail_fence_span(base, len, fence).unwrap(),
+                Some((base, len))
+            );
+        }
+        assert_eq!(
+            d2h_tail_fence_span(base, 64, fence).unwrap(),
+            Some((base, 64))
+        );
+        assert_eq!(
+            d2h_tail_fence_span(base, 12_288, fence).unwrap(),
+            Some((base + 12_288 - 64, 64))
+        );
+        assert!(d2h_tail_fence_span(0, 64, fence).is_err());
+        assert!(d2h_tail_fence_span(base, 64, 0).is_err());
+        assert!(d2h_tail_fence_span(u64::MAX - 16, 32, fence).is_err());
+
+        let mapped = Readback::MappedHost {
+            address: base as usize,
+            nbytes: 1024,
+        };
+        assert_eq!(mapped.host_tail_span(0), (base, 0));
+        assert_eq!(mapped.host_tail_span(256), (base, 256));
+        assert_eq!(mapped.host_tail_span(4096), (base, 1024));
+    }
+
+    #[test]
+    fn decode_records_stale_fence_reports_diagnostic_fields_with_stable_prefix() {
+        const CAPACITY: usize = 64;
+        const FIELDS: usize = COMPLETION_METADATA_FIELDS + 8;
+        let mut bytes = vec![0u8; CAPACITY * FIELDS * 8];
+        let slot = 63usize;
+        let slot_base = slot * FIELDS * 8;
+        let write_field = |buf: &mut [u8], field_idx: usize, value: i64| {
+            let offset = slot_base + field_idx * 8;
+            buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        // Populate a valid-vector but stale `fence - 2` record in trailing slot 63.
+        let expected_fence = Fence(100);
+        write_field(&mut bytes, 0, 7); // generation
+        write_field(&mut bytes, 1, 98); // submission_sequence = fence - 2
+        write_field(&mut bytes, 2, 128); // consumed_tokens
+        write_field(&mut bytes, 3, 1); // generated_tokens
+        write_field(&mut bytes, 4, 42); // token_id
+        write_field(&mut bytes, 5, 1); // status = active
+        write_field(&mut bytes, 6, 0); // error_code
+        write_field(&mut bytes, 7, 0); // reserved
+        write_field(&mut bytes, 8, 1); // emitted_count
+        write_field(&mut bytes, 9, 0); // offered_drafts
+        write_field(&mut bytes, 10, 0); // accepted_drafts
+        write_field(&mut bytes, 11, 0); // copy_offered_mask
+        write_field(&mut bytes, 12, -1); // model_reserved
+        write_field(&mut bytes, 13, 0); // draft_cache_consumed
+        write_field(&mut bytes, 14, 0); // reserved vector field
+        write_field(&mut bytes, 15, 1); // verification_width
+        write_field(&mut bytes, COMPLETION_METADATA_FIELDS, 42);
+        for tok_idx in 1..8 {
+            write_field(&mut bytes, COMPLETION_METADATA_FIELDS + tok_idx, -1);
+        }
+
+        let err = decode_records_with_options(&bytes, expected_fence, CAPACITY, FIELDS, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("invalid or stale device completion record"),
+            "unexpected prefix: {err}"
+        );
+        for needle in [
+            "slot=63",
+            "expected_fence=100",
+            "status=1",
+            "generation=7",
+            "submission_sequence=98",
+            "consumed_tokens=128",
+            "generated_tokens=1",
+            "token_id=42",
+            "error_code=0",
+            "reserved=0",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in {err:?}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]
@@ -4149,6 +4561,121 @@ mod confidence_tests {
             driver.check("cuMemFree_v2", (driver.free)(source)).unwrap();
             driver
                 .check("cuMemFree_v2", (driver.free)(device_output))
+                .unwrap();
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn d2h_tail_fence_repeated_ping_pong_transfers_preserve_trailing_bytes() {
+        const FRAME_BYTES: usize = 12_288;
+        const PATTERNS: usize = 64;
+        const ITERATIONS: usize = 4096;
+        const TAIL_WINDOW: usize = 256;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device_patterns = 0u64;
+        let total_bytes = FRAME_BYTES * PATTERNS;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemAlloc_v2",
+                    (driver.allocate)(&mut device_patterns, total_bytes),
+                )
+                .unwrap();
+        }
+        {
+            let copy = Stream::open(context as usize, 0).unwrap();
+            let mut host_patterns = vec![0u8; total_bytes];
+            for (pattern, chunk) in host_patterns.chunks_exact_mut(FRAME_BYTES).enumerate() {
+                let tag = ((pattern as u64) + 1) << 32;
+                for (word_index, slot) in chunk.chunks_exact_mut(8).enumerate() {
+                    slot.copy_from_slice(&(tag | word_index as u64).to_le_bytes());
+                }
+            }
+            let mut staging = copy.host_buffer(total_bytes).unwrap();
+            staging.bytes_mut().copy_from_slice(&host_patterns);
+            unsafe {
+                copy.upload(device_patterns as usize, &staging, 0, total_bytes)
+                    .unwrap();
+            }
+            copy.synchronize().unwrap();
+            drop(staging);
+
+            let frames = [
+                copy.host_buffer(FRAME_BYTES).unwrap(),
+                copy.host_buffer(FRAME_BYTES).unwrap(),
+            ];
+            let transferred = [copy.event().unwrap(), copy.event().unwrap()];
+            let fence = copy.alloc_device(D2H_TAIL_FENCE_BYTES).unwrap();
+            let mut in_flight: [Option<(usize, usize)>; 2] = [None, None];
+
+            let verify_slot = |slot: usize, iteration: usize, pattern: usize| {
+                while !transferred[slot].completed().unwrap() {
+                    std::thread::yield_now();
+                }
+                let offset = pattern * FRAME_BYTES;
+                let expected = &host_patterns[offset..offset + FRAME_BYTES];
+                let actual = frames[slot].bytes();
+                let tail_start = FRAME_BYTES - TAIL_WINDOW;
+                assert_eq!(
+                    &actual[tail_start..],
+                    &expected[tail_start..],
+                    "slot {slot} corrupted trailing {TAIL_WINDOW} bytes of pattern {pattern} on iteration {iteration}"
+                );
+                assert_eq!(
+                    actual, expected,
+                    "slot {slot} corrupted frame payload of pattern {pattern} on iteration {iteration}"
+                );
+            };
+
+            for iteration in 0..ITERATIONS {
+                let slot = iteration % 2;
+                if let Some((prev_iter, prev_pattern)) = in_flight[slot].take() {
+                    verify_slot(slot, prev_iter, prev_pattern);
+                }
+                let pattern = iteration % PATTERNS;
+                let src = device_patterns + (pattern * FRAME_BYTES) as u64;
+                let dst = frames[slot].address() as u64;
+                unsafe {
+                    let mut downloads = ReadbackCopyBatch::new();
+                    let mut submit_downloads = |d: &[u64], s: &[u64], sizes: &[usize]| {
+                        copy.copy_batch(d, s, sizes)
+                    };
+                    downloads
+                        .push_and_flush(dst, src, FRAME_BYTES, &mut submit_downloads)
+                        .unwrap();
+                    downloads.flush(&mut submit_downloads).unwrap();
+                    flush_d2h_tail(&copy, &fence, dst, FRAME_BYTES).unwrap();
+                }
+                copy.record(&transferred[slot]).unwrap();
+                in_flight[slot] = Some((iteration, pattern));
+            }
+            for (slot, pending) in in_flight.iter_mut().enumerate() {
+                if let Some((prev_iter, prev_pattern)) = pending.take() {
+                    verify_slot(slot, prev_iter, prev_pattern);
+                }
+            }
+            copy.synchronize().unwrap();
+        }
+        unsafe {
+            driver
+                .check("cuMemFree_v2", (driver.free)(device_patterns))
                 .unwrap();
             driver
                 .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
@@ -5116,6 +5643,441 @@ mod confidence_tests {
                 .unwrap();
             driver
                 .check("cuGraphDestroy", (driver.graph_destroy)(graph))
+                .unwrap();
+            for ptr in allocations {
+                driver.check("cuMemFree_v2", (driver.free)(ptr)).unwrap();
+            }
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn d2h_tail_fence_graph_executor_exercises_tuning_and_frame_readback() {
+        use super::super::{
+            ABI_VERSION, BufferDescriptor, InputBinding, OutputReadback, SamplingMode,
+            TunedBinding, TuningGraphDescriptor,
+        };
+
+        const BATCH: usize = 4;
+        const HEIGHT: usize = 16;
+        const WIDTH: usize = 16;
+        const PIXEL_BYTES: usize = BATCH * HEIGHT * WIDTH * 3;
+        const RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + DEFAULT_COMPLETION_TOKEN_CAPACITY;
+        const SLOT_BYTES: usize = BATCH * RECORD_FIELDS * 8;
+        const RECORDS_BYTES: usize = 2 * SLOT_BYTES;
+        const CYCLES: u64 = 64;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device = 0;
+        let mut allocations = Vec::new();
+        let alloc = |allocations: &mut Vec<u64>, nbytes: usize| -> u64 {
+            let mut ptr = 0u64;
+            unsafe {
+                driver
+                    .check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, nbytes))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(ptr, 0, nbytes))
+                    .unwrap();
+            }
+            allocations.push(ptr);
+            ptr
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+        }
+
+        let frame_index = alloc(&mut allocations, 4);
+        let submission_sequence = alloc(&mut allocations, 8);
+        let completion_records = alloc(&mut allocations, RECORDS_BYTES);
+        let records_input = alloc(&mut allocations, RECORDS_BYTES);
+        let pixel_input = alloc(&mut allocations, PIXEL_BYTES);
+        let pixel_output = alloc(&mut allocations, PIXEL_BYTES);
+        let tuning_zero = alloc(&mut allocations, 4);
+        let tuning_status = alloc(&mut allocations, 4);
+        let tuned_binding = alloc(&mut allocations, 4);
+
+        let add_copy_node = |graph: *mut std::ffi::c_void, src: u64, dst: u64, nbytes: usize| unsafe {
+            let endpoint = |addr| CopyEndpoint {
+                memory_type: 2,
+                device: addr,
+                pitch: nbytes,
+                height: 1,
+                ..CopyEndpoint::default()
+            };
+            let params = CopyParams {
+                source: endpoint(src),
+                destination: endpoint(dst),
+                width: nbytes,
+                height: 1,
+                depth: 1,
+            };
+            let mut node = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(
+                        &mut node,
+                        graph,
+                        std::ptr::null(),
+                        0,
+                        &params,
+                        context,
+                    ),
+                )
+                .unwrap();
+        };
+
+        // Startup tuning graph overwrites the `-1` sentinel in `tuning_status` with `0`.
+        let mut tuning_graph = std::ptr::null_mut();
+        let mut tuning_executable = std::ptr::null_mut();
+        // Frame graph copies uploaded completion records and RGB payload into readback targets.
+        let mut frame_graph = std::ptr::null_mut();
+        let mut frame_executable = std::ptr::null_mut();
+        unsafe {
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut tuning_graph, 0))
+                .unwrap();
+            add_copy_node(tuning_graph, tuning_zero, tuning_status, 4);
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut tuning_executable, tuning_graph, 0),
+                )
+                .unwrap();
+
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut frame_graph, 0))
+                .unwrap();
+            add_copy_node(frame_graph, records_input, completion_records, RECORDS_BYTES);
+            add_copy_node(frame_graph, pixel_input, pixel_output, PIXEL_BYTES);
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut frame_executable, frame_graph, 0),
+                )
+                .unwrap();
+        }
+
+        let records_host_offset = 64;
+        let pixel_host_offset = (records_host_offset + RECORDS_BYTES + 63) & !63;
+        let input_frame_bytes = pixel_host_offset + PIXEL_BYTES;
+        let manifest = ExecutionManifest {
+            abi_version: ABI_VERSION,
+            completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
+            context: context as usize,
+            device,
+            max_active: BATCH,
+            input_frame_bytes,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            grammar_delivery: None,
+            cache: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: frame_index as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: submission_sequence as usize,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "completion_records".into(),
+                    address: completion_records as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "records_input".into(),
+                    address: records_input as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "pixel_input".into(),
+                    address: pixel_input as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "rgb_output".into(),
+                    address: pixel_output as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "tuning_status".into(),
+                    address: tuning_status as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "tuned_binding".into(),
+                    address: tuned_binding as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                name: "diffusion_decode_b4".into(),
+                kind: GraphKind::DiffusionDecode,
+                sampling_mode: SamplingMode::General,
+                handle: frame_executable as usize,
+                batch_capacity: BATCH,
+                token_capacity: 64,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 0,
+                grammar_delivery: false,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "frame_index".into(),
+                        host_offset: 0,
+                        nbytes: 4,
+                    },
+                    InputBinding {
+                        buffer_name: "submission_sequence".into(),
+                        host_offset: 8,
+                        nbytes: 8,
+                    },
+                    InputBinding {
+                        buffer_name: "records_input".into(),
+                        host_offset: records_host_offset,
+                        nbytes: RECORDS_BYTES,
+                    },
+                    InputBinding {
+                        buffer_name: "pixel_input".into(),
+                        host_offset: pixel_host_offset,
+                        nbytes: PIXEL_BYTES,
+                    },
+                ],
+                tuned_bindings: vec![TunedBinding {
+                    buffer: "tuned_binding".into(),
+                    tuning_graph: "startup_tune".into(),
+                }],
+                output_bindings: vec![OutputReadback {
+                    buffer_name: "rgb_output".into(),
+                    rank_zero_only: true,
+                }],
+            }],
+            peer_copy_graphs: vec![],
+            video_outputs: Vec::new(),
+            audio_output_graphs: Vec::new(),
+            tuning_graphs: vec![TuningGraphDescriptor {
+                name: "startup_tune".into(),
+                handle: tuning_executable as usize,
+                outputs: vec!["tuned_binding".into()],
+                status_buffer: "tuning_status".into(),
+                completed: false,
+            }],
+            persistent_workers: vec![],
+            engram: None,
+            shared_host_kv: None,
+            copy_gate: None,
+            offload: None,
+            collectives: None,
+            async_transfers: None,
+        };
+
+        // Constructing GraphExecutor executes `startup_tune` through `execute_tuning_graph`
+        // (including its 4-byte status D2H tail fence on discrete Linux RO=1 hosts).
+        let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
+        #[cfg(target_os = "linux")]
+        let expected_fence = {
+            let is_integrated = executor
+                .resources
+                .as_ref()
+                .unwrap()
+                .model
+                .is_integrated(device)
+                .unwrap();
+            !is_integrated && detect_pcie_relaxed_ordering_d2h_fence()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let expected_fence = false;
+        assert_eq!(
+            executor.resources.as_ref().unwrap().d2h_tail_fence.is_some(),
+            expected_fence
+        );
+
+        let build_records = |step: u64, slot0_reserved: i64| -> Vec<u8> {
+            let mut buf = vec![0u8; RECORDS_BYTES];
+            for ping in 0..2 {
+                for slot in 0..BATCH {
+                    let base = ping * SLOT_BYTES + slot * RECORD_FIELDS * 8;
+                    let mut write_field = |field_idx: usize, value: i64| {
+                        let offset = base + field_idx * 8;
+                        buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+                    };
+                    let token_id = (100 + step * BATCH as u64 + slot as u64) as i64;
+                    write_field(0, 7); // generation
+                    write_field(1, step as i64); // submission_sequence
+                    write_field(2, step as i64); // consumed_tokens
+                    write_field(3, 1); // generated_tokens
+                    write_field(4, token_id); // token_id
+                    write_field(5, 1); // status = active
+                    write_field(6, 0); // error_code
+                    write_field(7, if slot == 0 { slot0_reserved } else { 0 }); // reserved
+                    write_field(8, 1); // emitted_count
+                    write_field(9, 0); // offered_drafts
+                    write_field(10, 0); // accepted_drafts
+                    write_field(11, 0); // copy_offered_mask
+                    write_field(12, -1); // model_reserved
+                    write_field(13, 0); // draft_cache_consumed
+                    write_field(14, 0); // reserved vector field
+                    write_field(15, 1); // verification_width
+                    write_field(COMPLETION_METADATA_FIELDS, token_id);
+                    for tok_idx in 1..DEFAULT_COMPLETION_TOKEN_CAPACITY {
+                        write_field(COMPLETION_METADATA_FIELDS + tok_idx, -1);
+                    }
+                }
+            }
+            buf
+        };
+
+        for step in 1..=CYCLES {
+            let records_bytes = build_records(step, 0);
+            let payload: Vec<u8> = (0..PIXEL_BYTES)
+                .map(|i| ((i.wrapping_mul(17) ^ (step as usize).wrapping_mul(31) ^ 0x5a) & 0xff) as u8)
+                .collect();
+            let uploads = [
+                Upload {
+                    buffer: "records_input",
+                    offset: 0,
+                    bytes: &records_bytes,
+                },
+                Upload {
+                    buffer: "pixel_input",
+                    offset: 0,
+                    bytes: &payload,
+                },
+            ];
+            let fence = executor.submit(0, &uploads, false).unwrap().unwrap();
+            assert_eq!(fence, Fence(step));
+            let completion = loop {
+                if let Some(done) = executor.poll().unwrap() {
+                    break done;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(completion.fence, Fence(step));
+            assert_eq!(completion.records.len(), BATCH);
+            for (slot, record) in completion.records.iter().enumerate() {
+                assert_eq!(record.submission_sequence, step as i64);
+                assert_eq!(
+                    record.token_id,
+                    (100 + step * BATCH as u64 + slot as u64) as i64
+                );
+            }
+            assert_eq!(completion.outputs.len(), 1);
+            assert_eq!(completion.outputs[0].buffer_name, "rgb_output");
+            assert_eq!(completion.outputs[0].bytes, payload);
+        }
+
+        // Submit a malformed completion frame (`reserved = 1` in slot 0) and verify
+        // production `GraphExecutor::poll` reports the stable prefix and diagnostic suffix.
+        let malformed_step = CYCLES + 1;
+        let bad_records = build_records(malformed_step, 1);
+        let dummy_payload = vec![0x3cu8; PIXEL_BYTES];
+        let bad_uploads = [
+            Upload {
+                buffer: "records_input",
+                offset: 0,
+                bytes: &bad_records,
+            },
+            Upload {
+                buffer: "pixel_input",
+                offset: 0,
+                bytes: &dummy_payload,
+            },
+        ];
+        let bad_fence = executor.submit(0, &bad_uploads, false).unwrap().unwrap();
+        assert_eq!(bad_fence, Fence(malformed_step));
+        let err = loop {
+            match executor.poll() {
+                Ok(None) => std::thread::yield_now(),
+                Ok(Some(_)) => panic!("malformed completion record must fail poll"),
+                Err(error) => break error.to_string(),
+            }
+        };
+        assert!(
+            err.starts_with("invalid or stale device completion record"),
+            "unexpected error prefix: {err}"
+        );
+        for needle in [
+            "slot=0",
+            &format!("expected_fence={malformed_step}"),
+            "reserved=1",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in {err:?}");
+        }
+
+        let shutdown = executor.close();
+        assert!(shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().starts_with("invalid or stale device completion record"))
+        );
+
+        unsafe {
+            driver
+                .check(
+                    "cuGraphExecDestroy",
+                    (driver.executable_destroy)(frame_executable),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy", (driver.graph_destroy)(frame_graph))
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphExecDestroy",
+                    (driver.executable_destroy)(tuning_executable),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy", (driver.graph_destroy)(tuning_graph))
                 .unwrap();
             for ptr in allocations {
                 driver.check("cuMemFree_v2", (driver.free)(ptr)).unwrap();
