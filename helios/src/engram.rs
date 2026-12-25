@@ -3804,13 +3804,16 @@ mod tests {
     fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
         // Where the readers park, the step that ran on the unchanged word must have taken a
         // hardware-wait park (`WFET` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let parks_expected = published_park_ticks() != 0;
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let parks_expected = crate::execution::host_wait::has_hw_wait();
-        #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
-        let parks_expected = false;
         let check_parks = |probe: &PublishedProbe| {
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            let parks_expected = published_park_ticks() != 0;
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            let parks_expected = crate::execution::host_wait::has_hw_wait();
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )))]
+            let parks_expected = false;
             assert!(
                 !parks_expected || probe.parks.load(Ordering::Relaxed) > 0,
                 "expected hardware-wait park"
