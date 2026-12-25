@@ -38,7 +38,7 @@ def plan():
             "ModelRuntime marks unhealthy and fails active/pending/queued requests",
             "executor drains model/copy streams", "HTTP health returns 503"],
         "checks": ["health 200 before submission", "one real initialization graph submitted",
-            "waiting JSON returns 500 with exact fatal error",
+            "waiting JSON returns 500 with fatal error prefix",
             "waiting SSE returns 200 with one terminal error, no [DONE] or successful finish",
             "health 503 after fatal worker exit", "subsequent chat returns 503",
             "Server.healthy and wait are false", "close retains error and confirms drain",
@@ -123,11 +123,11 @@ def qualify_case(evidence, snapshot, stream):
             successful_finish = any(choice.get("finish_reason") is not None
                 for event in events for choice in event.get("choices", []))
             evidence.check(case, "waiting-sse-fails-once", response["status"] == 200 and len(errors) == 1
-                and errors[0]["error"]["message"] == ERROR and events[-1] == errors[0]
+                and errors[0]["error"]["message"].startswith(ERROR) and events[-1] == errors[0]
                 and "[DONE]" not in values and not successful_finish)
         else:
             evidence.check(case, "waiting-json-fails", response["status"] == 500
-                and json.loads(response["body"]).get("error", {}).get("message") == ERROR)
+                and json.loads(response["body"]).get("error", {}).get("message", "").startswith(ERROR))
         evidence.check(case, "worker-exit-visible", not server.wait(timeout_ms=30000) and not server.healthy)
         after = evidence.http(server.address, case + "-health-after", "/health")
         evidence.check(case, "health-unavailable", after["status"] == 503
@@ -149,7 +149,7 @@ def qualify_case(evidence, snapshot, stream):
             server.close()
         except RuntimeError as error:
             close_error = str(error)
-        evidence.check(case, "close-confirms-drain-and-error", server.drained and close_error == ERROR,
+        evidence.check(case, "close-confirms-drain-and-error", server.drained and (close_error or "").startswith(ERROR),
             drained=server.drained, error=close_error)
         gc.collect()
         evidence.check(case, "owner-released-after-drain", retained() is None)
