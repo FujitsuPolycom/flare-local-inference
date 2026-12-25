@@ -212,3 +212,55 @@ def test_finalization_releases_portable_owners_and_retains_live_checks(tmp_path,
     assert callback_ref() is None
     assert all(reference() is None for reference in execution_refs)
     assert type(forward) is GuardedForward
+
+
+class HandleContainerForward:
+    """Holds integer runtime handles in the container shapes recipes use, beside an ordinary integer list."""
+
+    def __init__(self, handles, sizes):
+        self.value = torch.ones(4)
+        self.selector_handles = handles
+        self.sizes = list(sizes)
+
+    def __call__(self):
+        handles = self.selector_handles
+        handle = handles.get(128) if isinstance(handles, dict) else handles[0]
+        return self.value * self.sizes[0] + handle
+
+
+class NestedHandleForward:
+    def __init__(self, handle):
+        self.value = torch.ones(4)
+        self.selector_handles = [[handle]]
+
+    def __call__(self):
+        return self.value + self.selector_handles[0][0]
+
+
+@pytest.mark.parametrize("container", [
+    pytest.param(lambda handle: (handle, 9), id="tuple"),
+    pytest.param(lambda handle: {128: handle}, id="integer-keyed-dict"),
+])
+def test_aot_forward_binds_handle_container_elements_per_call(container):
+    """Elements of ``*handles`` containers are runtime bindings like ``*handle`` attributes: one
+    compiled forward serves owners whose process-local handle numbers differ, while integer
+    lists with other names stay value-guarded."""
+    from ignition.preparation.aot import aot_forward
+
+    compiled = aot_forward(HandleContainerForward(container(5), [2]), options={"compile_threads": 1})
+
+    assert compiled(HandleContainerForward(container(5), [2])).tolist() == [7.0] * 4
+    assert compiled(HandleContainerForward(container(11), [2])).tolist() == [13.0] * 4
+    with pytest.raises(RuntimeError, match="GuardManager check failed"):
+        compiled(HandleContainerForward(container(5), [3]))
+
+
+def test_aot_forward_guards_nested_handle_container_elements():
+    """Only direct elements of a ``*handles`` container are bound per call; nested elements keep value guards."""
+    from ignition.preparation.aot import aot_forward
+
+    compiled = aot_forward(NestedHandleForward(5), options={"compile_threads": 1})
+
+    assert compiled(NestedHandleForward(5)).tolist() == [6.0] * 4
+    with pytest.raises(RuntimeError, match="GuardManager check failed"):
+        compiled(NestedHandleForward(11))

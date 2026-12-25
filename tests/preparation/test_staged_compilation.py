@@ -1062,3 +1062,42 @@ def test_composite_single_segment_bytes_tightens_hoisted_isolated_outputs():
 
 
 
+
+
+_RECORDED_SELECTOR_HANDLES: list[list[int]] = []
+
+
+@torch.library.custom_op("flare_test::record_selector_handles", mutates_args=("out",))
+def _record_selector_handles(out: torch.Tensor, handles: list[int]) -> None:
+    _RECORDED_SELECTOR_HANDLES.append(list(handles))
+    out.fill_(float(sum(handles)))
+
+
+@_record_selector_handles.register_fake
+def _record_selector_handles_fake(out: torch.Tensor, handles: list[int]) -> None:
+    pass
+
+
+class _SelectorHandlesHolder:
+    def __init__(self, handles: list[int]):
+        self.selector_handles = list(handles)
+
+
+class _SelectorHandlesForward:
+    def __init__(self, handles: list[int]):
+        self.holder = _SelectorHandlesHolder(handles)
+        self.out = torch.zeros(4, dtype=torch.float32)
+
+    def __call__(self):
+        _record_selector_handles(self.out, self.holder.selector_handles)
+        return self.out
+
+
+def test_aot_forward_treats_indexed_handles_list_as_unbacked_sources():
+    """Indexed *_handles[i] lists (such as selector_handles[0]) must not bake per-process handle IDs into guards."""
+    _RECORDED_SELECTOR_HANDLES.clear()
+    compiled = aot.aot_forward(_SelectorHandlesForward([101, 202]), options={"compile_threads": 1})
+    second = _SelectorHandlesForward([303, 404])
+    result = compiled(second)
+    assert _RECORDED_SELECTOR_HANDLES == [[303, 404]]
+    assert torch.equal(result, torch.full((4,), 707.0))
