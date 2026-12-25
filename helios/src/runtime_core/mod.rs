@@ -3926,56 +3926,79 @@ impl NativeResources {
         })
     }
 
-    /// Copy an allocation after the caller has drained every replay that uses it.
+    /// Copy an allocation after draining replay. Keep other replay submissions
+    /// that use this allocation excluded until the copy returns.
     pub fn download(&self, name: &str) -> Result<Vec<u8>> {
-        if matches!(
-            self.persistent_worker_state(),
-            Some(WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain)
-        ) {
-            return Err(invalid(
-                "cannot synchronize primary context while persistent worker is running",
-            ));
-        }
-        let a = self.allocation(name)?;
-        let mut bytes = vec![0u8; a.nbytes];
-        // SAFETY: The allocation remains owned by self and the output is sized to it.
-        unsafe {
-            self.driver
-                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            self.driver
-                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
-            self.driver.check(
-                "cuMemcpyDtoH_v2",
-                (self.driver.download)(bytes.as_mut_ptr().cast(), a.address as u64, bytes.len()),
-            )?;
-        }
-        Ok(bytes)
+        self.with_copy_allocation(name, |span| {
+            let mut bytes = vec![0; span.nbytes];
+            self.read_span(span, &mut bytes)?;
+            Ok(bytes)
+        })
     }
 
-    /// Replace allocation contents after draining replay on the owned context.
+    /// Replace the entire allocation. Drain and exclude replay as for
+    /// [`Self::download`]. The next replay may begin as soon as the upload succeeds.
     pub fn upload(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        if matches!(
-            self.persistent_worker_state(),
-            Some(WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain)
-        ) {
-            return Err(invalid(
-                "cannot synchronize primary context while persistent worker is running",
-            ));
+        self.with_copy_allocation(name, |span| self.write_span(span, bytes))
+    }
+
+    fn with_copy_allocation<T>(
+        &self,
+        name: &str,
+        copy: impl FnOnce(BufferSpan) -> Result<T>,
+    ) -> Result<T> {
+        let copy = || copy(self.allocation(name)?);
+        match &self.persistent_worker {
+            Some(worker) => worker.with_copy_guard(copy),
+            None => copy(),
         }
-        let a = self.allocation(name)?;
-        if bytes.len() != a.nbytes {
-            return Err(invalid("upload size differs from allocation"));
-        }
-        // SAFETY: The owned allocation and input span have equal validated sizes.
+    }
+
+    fn synchronize_for_copy(&self) -> Result<()> {
+        // SAFETY: The owner retains its CUDA context through the copy.
         unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
             self.driver
                 .check("cuCtxSynchronize", (self.driver.context_sync)())?;
-            self.driver.check(
-                "cuMemcpyHtoD_v2",
-                (self.driver.upload)(a.address as u64, bytes.as_ptr().cast(), bytes.len()),
-            )?;
+        }
+        Ok(())
+    }
+
+    fn read_span(&self, span: BufferSpan, dst: &mut [u8]) -> Result<()> {
+        if dst.len() != span.nbytes {
+            return Err(invalid("download size differs from allocation"));
+        }
+        self.synchronize_for_copy()?;
+        if !dst.is_empty() {
+            // SAFETY: The checked source and writable destination span dst.len() bytes.
+            unsafe {
+                self.driver.check(
+                    "cuMemcpyDtoH_v2",
+                    (self.driver.download)(dst.as_mut_ptr().cast(), span.address as u64, dst.len()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_span(&self, span: BufferSpan, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != span.nbytes {
+            return Err(invalid("upload size differs from allocation"));
+        }
+        self.synchronize_for_copy()?;
+        if !bytes.is_empty() {
+            // SAFETY: The checked destination and input slice span bytes.len() bytes.
+            unsafe {
+                self.driver.check(
+                    "cuMemcpyHtoD_v2",
+                    (self.driver.upload)(span.address as u64, bytes.as_ptr().cast(), bytes.len()),
+                )?;
+                // CUDA can return after staging pageable bytes. Nonblocking
+                // replay streams do not wait for the default stream.
+                self.driver
+                    .check("cuStreamSynchronize", (self.driver.stream_sync)(null_mut()))?;
+            }
         }
         Ok(())
     }

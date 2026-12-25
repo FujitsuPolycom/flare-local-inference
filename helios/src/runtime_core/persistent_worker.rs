@@ -1578,6 +1578,24 @@ impl PersistentWorkerRuntime {
         result
     }
 
+    /// Exclude worker startup until synchronization and the copy both finish.
+    pub(super) fn with_copy_guard<T>(&self, copy: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::sync::TryLockError;
+
+        let guard = self.machine.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => {
+                invalid("cannot copy during a persistent worker transition")
+            }
+            TryLockError::Poisoned(_) => invalid("persistent worker lifecycle lock is poisoned"),
+        })?;
+        match guard.state() {
+            WorkerState::Idle | WorkerState::Stopped => copy(),
+            WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain => Err(
+                invalid("primary context copies require an idle or stopped persistent worker"),
+            ),
+        }
+    }
+
     /// Lock-free read of the worker lifecycle state.
     pub(super) fn state(&self) -> WorkerState {
         WorkerState::from_u8(self.atomic_state.load(Ordering::Acquire))
@@ -3249,7 +3267,23 @@ extern "C" __global__ void cluster_2cta(int* out) {
             );
 
             assert_eq!(owner.persistent_worker_state(), Some(WorkerState::Idle));
-            owner.start_persistent_worker().unwrap();
+            let full = owner.download("compute_state").unwrap();
+            owner.upload("compute_state", &full).unwrap();
+            // Startup takes the same mutex. It must stay locked throughout the copy.
+            owner
+                .with_copy_allocation("compute_state", |_| {
+                    let worker = owner.persistent_worker.as_ref().unwrap();
+                    assert!(matches!(
+                        worker.machine.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    assert!(owner.download("compute_state").is_err());
+                    assert!(owner.upload("compute_state", &full).is_err());
+                    Ok(())
+                })
+                .unwrap();
+
+            owner.persistent_worker_control().unwrap().start().unwrap();
             owner.start_persistent_worker().unwrap();
             assert_eq!(owner.persistent_worker_state(), Some(WorkerState::Running));
 
@@ -3266,10 +3300,18 @@ extern "C" __global__ void cluster_2cta(int* out) {
                 std::thread::yield_now();
             };
 
-            assert!(
-                owner.download("compute_state").is_err(),
-                "primary context download must refuse while persistent worker is running"
-            );
+            // Check the guard before risking a blocking synchronization on a spinning worker.
+            let worker = owner.persistent_worker.as_ref().unwrap();
+            assert!(worker.with_copy_guard(|| Ok(())).is_err());
+            for result in [
+                owner.download("compute_state").map(drop),
+                owner.upload("compute_state", &full),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Execution(ExecutionError::Manifest(_)))
+                ));
+            }
 
             let coop_idx = owner
                 .names
@@ -4022,6 +4064,7 @@ extern "C" __global__ void worker_ignore_stop(
             "expected ExecutionError::Drain on timeout, got {err:?}"
         );
         assert_eq!(timed_worker.state(), WorkerState::FailedDrain);
+        let copy = timed_worker.with_copy_guard(|| Ok(()));
         // Stop flag was written before polling timed out.
         let stop_val = unsafe { AtomicU32::from_ptr(ctrl_base as *mut u32).load(Ordering::Acquire) };
         assert_eq!(stop_val, 1);
@@ -4044,6 +4087,10 @@ extern "C" __global__ void worker_ignore_stop(
         }
         drop(timed_worker);
         drop(owner);
+        assert!(matches!(
+            copy,
+            Err(Error::Execution(ExecutionError::Manifest(_)))
+        ));
     }
 
     #[test]

@@ -33,17 +33,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return tp4_collective::run(root);
     }
     let expected: Expected = serde_json::from_slice(&std::fs::read(root.join("expected.json"))?)?;
-    let owner = unsafe {
+    // The caller must bind the owning context even when another thread loaded the core.
+    let owner = std::thread::spawn(move || unsafe {
         NativeResources::load(
             flare_helios::runtime_core::test_support::authorize(root.join("core")),
             0,
-        )?
-    };
+        )
+    })
+    .join()
+    .unwrap()?;
     for (name, address) in expected.addresses {
         assert_eq!(owner.allocation(&name)?.address, address);
     }
     owner.execution_manifest()?.validate()?;
-    let transient = owner.download(&expected.zero_reference.allocation)?;
+    let name = &expected.zero_reference.allocation;
+    let mut transient = owner.download(name)?;
     assert!(
         transient
             [expected.zero_reference.offset..expected.zero_reference.offset + expected.zero_bytes]
@@ -51,14 +55,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .all(|byte| *byte == 0)
     );
     let worker = unsafe { ReplayWorker::new(owner.graph_bundle(), 1)? };
-    let ticket = worker.submit(0, 7)?;
-    let result = worker
-        .poll(Duration::from_secs(30))?
-        .ok_or("replay timed out")?;
-    assert_eq!(result.ticket, ticket);
-    if let Some(error) = result.error {
-        return Err(error.into());
+    let replay = |repetitions| -> Result<(), Box<dyn std::error::Error>> {
+        let ticket = worker.submit(0, repetitions)?;
+        let result = worker
+            .poll(Duration::from_secs(30))?
+            .ok_or("replay timed out")?;
+        assert_eq!(result.ticket, ticket);
+        if let Some(error) = result.error {
+            return Err(error.into());
+        }
+        Ok(())
+    };
+    // The first kernel inverts the last byte into its neighbor. A readback
+    // before replay would hide a device transfer that finished after upload.
+    let end = expected.zero_reference.offset + expected.zero_bytes;
+    for value in [0x35, 0xca] {
+        transient[end - 1] = value;
+        owner.upload(name, &transient)?;
+        replay(1)?;
+        assert_eq!(&owner.download(name)?[end - 2..end], &[!value, value]);
     }
+    replay(7)?;
     let bytes = owner.download(&expected.reference.allocation)?;
     assert_eq!(
         &bytes[expected.reference.offset..expected.reference.offset + expected.bytes.len()],
