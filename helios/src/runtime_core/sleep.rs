@@ -130,6 +130,50 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 drained: true,
             });
         }
+        #[cfg(target_os = "linux")]
+        let mut fence_ptr: u64 = 0;
+        #[cfg(not(target_os = "linux"))]
+        let fence_ptr: u64 = 0;
+        #[cfg(target_os = "linux")]
+        if crate::cuda::detect_pcie_relaxed_ordering_d2h_fence() {
+            let mut device: std::ffi::c_int = -1;
+            let mut integrated: std::ffi::c_int = 0;
+            let query_result = driver
+                .check("cuCtxGetDevice(tuning)", (driver.context_device)(&mut device))
+                .and_then(|()| {
+                    driver.check(
+                        "cuDeviceGetAttribute(INTEGRATED, tuning)",
+                        (driver.device_attribute)(
+                            &mut integrated,
+                            super::driver::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                            device,
+                        ),
+                    )
+                });
+            if let Err(error) = query_result {
+                let _ = (driver.host_free)(status_host);
+                let _ = (driver.event_destroy)(completed);
+                let _ = (driver.stream_destroy)(stream);
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+            if integrated == 0 {
+                if let Err(error) = driver.check(
+                    "cuMemAlloc_v2(tuning_d2h_fence)",
+                    (driver.allocate)(&mut fence_ptr, crate::cuda::D2H_TAIL_FENCE_BYTES),
+                ) {
+                    let _ = (driver.host_free)(status_host);
+                    let _ = (driver.event_destroy)(completed);
+                    let _ = (driver.stream_destroy)(stream);
+                    return Err(TuningLaunchError {
+                        error,
+                        drained: true,
+                    });
+                }
+            }
+        }
         let reset_ptr = status_host.cast::<i32>();
         let readback_ptr = status_host.cast::<u8>().add(4).cast::<i32>();
         std::ptr::write(reset_ptr, -1i32);
@@ -147,6 +191,12 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 "cuMemcpyDtoHAsync_v2(tuning_status)",
                 (driver.download_async)(readback_ptr.cast(), status_address, 4, stream),
             )?;
+            if fence_ptr != 0 {
+                driver.check(
+                    "cuMemcpyHtoDAsync_v2(tuning_status_d2h_fence)",
+                    (driver.upload_async)(fence_ptr, readback_ptr.cast(), 4, stream),
+                )?;
+            }
             driver.check(
                 "cuEventRecord(tuning)",
                 (driver.event_record)(completed, stream),
@@ -175,6 +225,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
         })();
         match run_result {
             Ok(status) => {
+                if fence_ptr != 0 {
+                    let _ = (driver.free)(fence_ptr);
+                }
                 let _ = (driver.host_free)(status_host);
                 let _ = (driver.event_destroy)(completed);
                 let _ = (driver.stream_destroy)(stream);
@@ -208,6 +261,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                     }
                 }
                 if drained {
+                    if fence_ptr != 0 {
+                        let _ = (driver.free)(fence_ptr);
+                    }
                     let _ = (driver.host_free)(status_host);
                     let _ = (driver.event_destroy)(completed);
                     let _ = (driver.stream_destroy)(stream);
@@ -6448,5 +6504,93 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             let _ = (driver.context_destroy)(context);
         }
         let _ = std::fs::remove_file(&reload_path);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn launch_and_drain_tuning_work_fences_status_readback_and_reports_nonzero() {
+        let driver = Driver::load().expect("load CUDA driver");
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut status_va = 0u64;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+            driver
+                .check("cuMemAlloc_v2(status)", (driver.allocate)(&mut status_va, 64))
+                .unwrap();
+        }
+        struct Cleanup<'a>(&'a Driver, Handle, u64);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.0.context_set)(self.1);
+                    if self.2 != 0 {
+                        let _ = (self.0.free)(self.2);
+                    }
+                    if !self.1.is_null() {
+                        let _ = (self.0.context_destroy)(self.1);
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup(&driver, context, status_va);
+
+        for iter in 0..64 {
+            let result = unsafe {
+                launch_and_drain_tuning_work(
+                    &driver,
+                    context,
+                    0,
+                    "tuning_status_ok",
+                    status_va,
+                    Instant::now() + Duration::from_secs(10),
+                    "test",
+                    Duration::from_secs(5),
+                    || Ok(()),
+                    |stream| {
+                        driver.check(
+                            "cuMemsetD32Async(status=0)",
+                            (driver.memset_d32_async)(status_va, 0, 1, stream),
+                        )
+                    },
+                )
+            };
+            assert!(
+                result.is_ok(),
+                "tuning status 0 failed on iteration {iter}: {:?}",
+                result.err().map(|e| e.error)
+            );
+        }
+
+        let err = unsafe {
+            launch_and_drain_tuning_work(
+                &driver,
+                context,
+                0,
+                "tuning_status_fail",
+                status_va,
+                Instant::now() + Duration::from_secs(10),
+                "test",
+                Duration::from_secs(5),
+                || Ok(()),
+                |stream| {
+                    driver.check(
+                        "cuMemsetD32Async(status=7)",
+                        (driver.memset_d32_async)(status_va, 7, 1, stream),
+                    )
+                },
+            )
+        }
+        .expect_err("nonzero tuning status must fail");
+        assert!(err.drained, "nonzero tuning status must report drained=true");
+        assert!(
+            err.error.to_string().contains("failed with status 7"),
+            "unexpected error: {}",
+            err.error
+        );
     }
 }
