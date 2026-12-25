@@ -5901,7 +5901,8 @@ fn normalizer_spec(token: u32, prompt: usize, boundaries: &[usize], output: u32)
 }
 
 /// Plans, commits, and completes one step. A prefill launch takes 6 ms plus 1 ms per 64 tokens
-/// of work, except a 15,000-token launch on the 16384 graph, which takes 236.8 ms (1.5% less).
+/// of work, except partial launches on the 16384 graph at 15,000 tokens (236.8 ms, narrow span)
+/// and 13,500 tokens (215 ms, wide span >= 0.15), which run slightly faster than affine scaling.
 /// Every other graph takes its estimate, and every speculative lane accepts all of its drafts.
 fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
     let plan = s.plan().expect("a runnable step");
@@ -5912,6 +5913,8 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
         plan.estimated_duration_ns().max(1)
     } else if plan.token_capacity == 16384 && work == 15_000 {
         236_800_000
+    } else if plan.token_capacity == 16384 && work == 13_500 {
+        215_000_000
     } else {
         6 * MS + work as u64 * MS / 64
     };
@@ -5937,15 +5940,16 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
 /// over the steps where the prompt waits in prefill, of its `service_rates` token normalizer to
 /// the best token rate among the prefill candidates that survive padding pruning.
 ///
-/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 31,384-token prompt
-/// measured at fills 1.0 and 0.916 only. Its duration fit keeps no intercept, so it predicts a
-/// few-token launch in tens of microseconds, while padding dominance never offers it for work
-/// that fits a smaller graph.
+/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 29,884-token prompt
+/// measured at fills 1.0 and 0.824 (span 0.176 >= 0.15, leaving the lower-fill floor inactive).
+/// Its duration fit keeps no intercept, so it predicts a few-token launch in tens of microseconds
+/// and any prompt up to 343 tokens faster than the smaller offered graphs, while padding dominance
+/// never offers it for work that fits a smaller graph.
 fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[usize]) -> (f64, f64) {
     let caps: &[usize] = if large_graph { &[128, 2048, 16384] } else { &[128, 2048] };
     let mut s = normalizer_engine(caps);
     if large_graph {
-        let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+        let warm = s.admit(normalizer_spec(1, 29_884, &[], 1)).unwrap();
         for _ in 0..1000 {
             if s.request(warm).is_err() {
                 break;
@@ -5953,6 +5957,15 @@ fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[u
             normalizer_step(&mut s);
         }
         assert!(s.request(warm).is_err(), "the long prompt should finish");
+        let p16k = s
+            .costs
+            .prefill_predictor(GraphKind::Prefill, 16384)
+            .expect("warm-up prompt should fit the 16384 predictor");
+        assert!(
+            p16k.predict(343, 0) < 8 * MS,
+            "dominated 16384 graph must predict small fills strictly faster than offered smaller graphs so service_rates padding dominance is exercised, got {} ns",
+            p16k.predict(343, 0)
+        );
     }
     let decoder = s.admit(normalizer_spec(3, 256, &[], 20_000)).unwrap();
     while s.request(decoder).unwrap().generated_tokens < 200 {
@@ -6017,13 +6030,93 @@ fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder
     }
 }
 
+#[test]
+fn near_full_large_prefill_does_not_undercut_tail_in_cover_dp_or_unmeasured_normalizer() {
+    // Part 1: All capacities measured; the 16384 graph has only near-full observations (1.0 and
+    // 0.916) whose jittered affine intercept drops to zero. `PrefillCoverCatalog::solve_dp`
+    // evaluates every capacity directly without padding pruning, so without a lower-fill floor
+    // it would price a 2-token tail at ~32 us on 16384 instead of 8 ms on 128.
+    let mut s = normalizer_engine(&[128, 2048, 16384]);
+    let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+    for _ in 0..1000 {
+        if s.request(warm).is_err() {
+            break;
+        }
+        normalizer_step(&mut s);
+    }
+    assert!(s.request(warm).is_err(), "warm-up prompt should finish");
+    let cover = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
+    let tail_ns = cover.solve_dp(1481, 1483, 0.0)[0][0];
+    assert_eq!(
+        tail_ns,
+        8 * MS,
+        "2-token tail cover DP must use cap 128 (8 ms), not extrapolated cap 16384"
+    );
+
+    // Part 2: When smaller capacities (128, 2048) are unmeasured and only 16384 has the near-full
+    // zero-intercept fit, `service_rates` falls through to 16384. The lower-fill floor prevents
+    // inflating the 2-token tail normalizer to ~94.4 tok/ms.
+    let mut s_unmeasured = normalizer_engine(&[128, 2048, 16384]);
+    let graphs: Vec<_> = [128usize, 2048, 16384]
+        .into_iter()
+        .map(|capacity| crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        })
+        .collect();
+    let mut base_graphs = super::tests::duration_graphs(4);
+    base_graphs.retain(|g| g.kind != GraphKind::Prefill);
+    base_graphs.extend(graphs);
+    s_unmeasured.measured_graph_durations(&base_graphs).unwrap();
+    for (start_position, work, ns) in [(0u64, 16384usize, 262 * MS), (16384, 15000usize, 236_800_000)] {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 16384,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        s_unmeasured.costs.observe(&step, gpu_time(ns));
+    }
+    let p16k = s_unmeasured.costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+    assert!(!p16k.is_constant(), "16384 fixture should fit two context strata, not collapse into one bucket");
+    let prompt = s_unmeasured.admit(normalizer_spec(4, 1483, &[700, 1481], 16)).unwrap();
+    initialize(&mut s_unmeasured, prompt);
+    s_unmeasured.request_mut(prompt).unwrap().consumed_tokens = 1481;
+    let rate = s_unmeasured.service_rates(s_unmeasured.request(prompt).unwrap()).0.unwrap();
+    assert!(
+        rate < 0.02,
+        "2-token tail normalizer from near-full 16384 must reflect the floored duration (~0.0126 tok/ms), got {rate}"
+    );
+}
+
 /// Token-rate normalizer of a prompt whose next chunk is 16 tokens up to a message anchor, with
 /// mixed shapes `(rows, decode width, prompt capacity)` registered. Each shape in `small` is
 /// observed running that chunk in 8 ms. Shapes in `unmeasured` are registered without a duration
-/// and never observed. `large`, when given, has prompt capacity 2048 and is observed only at
-/// fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192), so its duration fit
-/// predicts the 16-token chunk in 0.3 ms. Also asserts that padding dominance offers the prompt a
-/// mixed candidate and does not offer `large`.
+/// and never observed. `large`, when given, has prompt capacity 2048 and is observed across a wide
+/// fill span at fill 1.0 (38 ms, position 0) and fill 0.824 (31.2 ms, position 8192; span 0.176 >=
+/// 0.15), so its duration fit keeps no intercept and predicts the 16-token chunk in ~0.3 ms. Also
+/// asserts that padding dominance offers the prompt a mixed candidate and does not offer `large`.
 fn mixed_chunk_normalizer(
     small: &[(usize, usize, usize)],
     unmeasured: &[(usize, usize, usize)],
@@ -6072,7 +6165,17 @@ fn mixed_chunk_normalizer(
     }
     if let Some(shape) = large {
         observe(shape, 0, 2048, 38 * MS);
-        observe(shape, 8192, 1876, 34_780_000);
+        observe(shape, 8192, 1688, 31_200_000);
+        let large_ns = s
+            .costs
+            .mixed_entry(shape.0, shape.1, shape.2)
+            .flatten()
+            .expect("large mixed shape should have a duration predictor")
+            .predict(16, 0);
+        assert!(
+            large_ns < MS,
+            "dominated large mixed shape {shape:?} must predict the 16-token chunk strictly faster than 8 ms so service_rates padding dominance is exercised, got {large_ns} ns"
+        );
     }
     for &(batch, width, capacity) in unmeasured {
         assert!(

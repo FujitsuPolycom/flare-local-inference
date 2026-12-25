@@ -77,9 +77,14 @@ pub(super) struct PackedRoundShape {
 
 const PREFILL_FILL_STRATA: usize = 4;
 const PREFILL_NEAR_FULL_MIN_FILL: f64 = 0.85;
+const PREFILL_NARROW_FILL_SPAN: f64 = 0.15;
 const PREFILL_CTX_STRATA: usize = 4;
 const PREFILL_STRATA: usize = PREFILL_FILL_STRATA * PREFILL_CTX_STRATA;
 const PREFILL_CTX_SCALE: f64 = 4096.0;
+const PREFILL_MIN_CTX_SPAN: f64 = 1.0;
+const PREFILL_MAX_CONTEXT_SHARE: f64 = 0.75;
+const PREFILL_MAX_CONTEXT_TO_BASE_RATIO: f64 =
+    PREFILL_MAX_CONTEXT_SHARE / (1.0 - PREFILL_MAX_CONTEXT_SHARE);
 const PREFILL_MAX_UPWARD_EXTRAPOLATION: f64 = 4.0;
 /// Context-length boundary separating shallow (`<64K`) and deep (`>=64K`) speculative decode bins.
 pub(super) const SPEC_DEEP_CONTEXT_THRESHOLD: u64 = 65_536;
@@ -241,7 +246,7 @@ impl PrefillPredictor {
                 // base'_at_umax >= 0.25 * base_at_umax.
                 let shift = theta2 * self.pos_h_at_umax;
                 let base_at_umax = self.theta[0] + self.theta[1] * self.pos_u_max;
-                let max_shift = 0.75 * base_at_umax;
+                let max_shift = PREFILL_MAX_CONTEXT_SHARE * base_at_umax;
                 let applied_theta2 = if shift > max_shift {
                     max_shift / self.pos_h_at_umax
                 } else {
@@ -252,8 +257,8 @@ impl PrefillPredictor {
                 self.theta[1] = (self.theta[1] - from_t1 / self.pos_u_max).max(0.0);
                 let from_t0 = applied_shift - from_t1;
                 self.theta[0] = (self.theta[0] - from_t0).max(0.0);
-                self.pos_t_at_umax =
-                    (self.pos_t_at_umax - applied_shift).max(0.25 * self.pos_t_at_umax);
+                self.pos_t_at_umax = (self.pos_t_at_umax - applied_shift)
+                    .max((1.0 - PREFILL_MAX_CONTEXT_SHARE) * self.pos_t_at_umax);
                 applied_theta2
             } else {
                 theta2
@@ -271,9 +276,27 @@ impl PrefillPredictor {
         self.pos_u_max > PREFILL_NEAR_FULL_MIN_FILL
     }
 
+    fn lower_extrapolation_floor(&self, u: f64) -> f64 {
+        // Without a zero-fill observation, the intercept is unidentifiable across narrow
+        // positive-fill spans; slight timing jitter can drop `theta[0]` to zero and extrapolate
+        // tiny fills orders of magnitude below `predict(0, 0)` and the smallest measured sample.
+        // Holding base cost at `theta[0] + theta[1] * pos_u_min` preserves continuity at
+        // `pos_u_min`, reflects any borrowed context-slope de-biasing, and avoids a cliff when
+        // jitter flips the fitted intercept sign.
+        if !self.has_zero_fill
+            && self.pos_u_max > 0.0
+            && (self.pos_u_max - self.pos_u_min) < PREFILL_NARROW_FILL_SPAN
+            && u < self.pos_u_min
+        {
+            self.theta[0] + self.theta[1] * self.pos_u_min
+        } else {
+            0.0
+        }
+    }
+
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
         if self.pos_u_max > 0.0
-            && (self.pos_u_max - self.pos_u_min) < 0.15
+            && (self.pos_u_max - self.pos_u_min) < PREFILL_NARROW_FILL_SPAN
             && u > self.pos_u_max
         {
             self.pos_t_at_umax * (u / self.pos_u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION)
@@ -300,7 +323,9 @@ impl PrefillPredictor {
     }
 
     fn base_cost(&self, u: f64) -> f64 {
-        let mut base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
+        let mut base = (self.theta[0] + self.theta[1] * u)
+            .max(self.lower_extrapolation_floor(u))
+            .max(self.upward_extrapolation_floor(u));
         if let Some(cap) = self.extrapolation_cap(u) {
             base = base.min(cap);
         }
@@ -365,9 +390,9 @@ impl PrefillPredictor {
         let cap = self.capacity.max(1);
         let u = work.clamp(1, cap) as f64 / cap as f64;
         let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
-        // Bounded constant-throughput upward guard when only a narrow positive-fill regime has
-        // been observed (`pos_u_max - pos_u_min < 0.15`), preventing partial fills from discounting
-        // full-chunk cost while avoiding uncapped post-TTL lockout on large capacities.
+        // `base_cost` applies the narrow-span (`< PREFILL_NARROW_FILL_SPAN`) unanchored
+        // lower-fill and bounded constant-throughput upward guards, plus any partial-fill
+        // prior-baseline cap.
         let base = self.base_cost(u);
         clamp_nanos(base + self.theta[2] * h)
     }
@@ -555,6 +580,10 @@ impl PrefillCostModel {
         let mut pos_u_max = 0.0f64;
         let mut pos_t_at_umax = 0.0f64;
         let mut pos_h_at_umax = f64::INFINITY;
+        let mut pos_ctx_min = f64::INFINITY;
+        let mut pos_ctx_max = 0.0f64;
+        let mut pos_u_at_min_ctx = 0.0f64;
+        let mut pos_h_at_min_ctx = 0.0f64;
         let mut has_zero_fill = false;
         let mut ctx_strata_mask = 0u8;
         let mut record_point = |t: f64, u: f64, h: f64| {
@@ -573,6 +602,17 @@ impl PrefillCostModel {
                     pos_u_max = u;
                     pos_t_at_umax = t;
                     pos_h_at_umax = h;
+                }
+                let ctx = h / u;
+                if ctx > pos_ctx_max {
+                    pos_ctx_max = ctx;
+                }
+                if ctx < pos_ctx_min - 1e-12
+                    || ((ctx - pos_ctx_min).abs() <= 1e-12 && u > pos_u_at_min_ctx)
+                {
+                    pos_ctx_min = ctx;
+                    pos_u_at_min_ctx = u;
+                    pos_h_at_min_ctx = h;
                 }
             }
         };
@@ -594,9 +634,13 @@ impl PrefillCostModel {
             record_point(t, u, h);
         }
         // Identifying an entry's own context slope requires observations in at least two
-        // distinct context strata; a single deep tail observation cannot identify theta[2]
-        // and must remain eligible to borrow the context slope from a larger capacity.
-        let has_deep_context = ctx_strata_mask.count_ones() >= 2;
+        // distinct context strata separated by at least `PREFILL_MIN_CTX_SPAN` scale units
+        // (4096 tokens); a single deep tail or narrow bin-straddling pair cannot identify
+        // theta[2] reliably and must remain eligible to borrow the context slope from a larger
+        // capacity.
+        let has_deep_context = ctx_strata_mask.count_ones() >= 2
+            && pos_u_max > 0.0
+            && (pos_ctx_max - pos_ctx_min) >= PREFILL_MIN_CTX_SPAN - 1e-9;
         if n == 0 {
             return PrefillPredictor::constant(self.capacity, 1);
         }
@@ -619,8 +663,27 @@ impl PrefillCostModel {
         let mut best_theta = [fallback_t, 0.0, 0.0];
         let mut best_sse = f64::INFINITY;
         let mut best_params = usize::MAX;
+        let mut consider = |theta: [f64; 3], k: usize| {
+            let sse: f64 = pts
+                .iter()
+                .map(|&(t, u, h)| {
+                    let err = (theta[0] + theta[1] * u + theta[2] * h - t) / t;
+                    err * err
+                })
+                .sum();
+            let better = sse + 1e-12 < best_sse
+                || ((sse - best_sse).abs() <= 1e-12 && k < best_params);
+            if better {
+                best_sse = sse;
+                best_theta = theta;
+                best_params = k;
+            }
+        };
         for mask in 1u8..8u8 {
-            if !has_deep_context && (mask & 4) != 0 {
+            // Require a positive base-cost parameter (`theta[0]` or `theta[1]`): a context-only
+            // fit (`mask == 4`) predicts zero runtime at `start_position == 0` and collapses
+            // `lower_extrapolation_floor` and persisted `last_measured_full_nanos` to zero.
+            if (mask & 3) == 0 || (!has_deep_context && (mask & 4) != 0) {
                 continue;
             }
             let mut idx = [0usize; 3];
@@ -641,23 +704,74 @@ impl PrefillCostModel {
             for pos in 0..k {
                 theta[idx[pos]] = sol[pos].max(0.0);
             }
-            let sse: f64 = pts
-                .iter()
-                .map(|&(t, u, h)| {
-                    let err = (theta[0] + theta[1] * u + theta[2] * h - t) / t;
-                    err * err
-                })
-                .sum();
-            let better = sse + 1e-12 < best_sse
-                || ((sse - best_sse).abs() <= 1e-12 && k < best_params);
-            if better {
-                best_sse = sse;
-                best_theta = theta;
-                best_params = k;
+            if theta[0] == 0.0 && theta[1] == 0.0 {
+                continue;
+            }
+            // Enforce `PREFILL_MAX_CONTEXT_SHARE` (75% context share, >= 25% base cost) at the
+            // shallowest observed positive-fill context position, matching
+            // `with_borrowed_context_slope`. Violating unconstrained faces are handled by the
+            // exact constrained boundary solve below so genuine deep-context-only fits retain a
+            // continuous context slope instead of collapsing to `constant_nanos`.
+            if pos_u_max > 0.0 {
+                let base_at_min_ctx = theta[0] + theta[1] * pos_u_at_min_ctx;
+                if theta[2] * pos_h_at_min_ctx
+                    > PREFILL_MAX_CONTEXT_TO_BASE_RATIO * base_at_min_ctx + 1e-9
+                {
+                    continue;
+                }
+            }
+            consider(theta, k);
+        }
+        // Solve the active share-constraint boundary
+        // `theta[2] = PREFILL_MAX_CONTEXT_TO_BASE_RATIO * (theta[0] + theta[1] * pos_u_at_min_ctx) / pos_h_at_min_ctx`
+        // across all non-empty subsets of `(theta[0], theta[1])` so the constrained cone yields
+        // a globally continuous NNLS optimum without cliffs or constant-predictor collapse.
+        if has_deep_context && pos_h_at_min_ctx > 0.0 {
+            let alpha = PREFILL_MAX_CONTEXT_TO_BASE_RATIO / pos_h_at_min_ctx;
+            let mut b_ata = [[0.0f64; 3]; 3];
+            let mut b_atb = [0.0f64; 3];
+            for &(t, u, h) in pts {
+                let inv = 1.0 / t;
+                let row = [
+                    (1.0 + alpha * h) * inv,
+                    (u + alpha * pos_u_at_min_ctx * h) * inv,
+                ];
+                for i in 0..2 {
+                    b_atb[i] += row[i];
+                    for j in 0..2 {
+                        b_ata[i][j] += row[i] * row[j];
+                    }
+                }
+            }
+            for bmask in 1u8..4u8 {
+                let mut idx = [0usize; 2];
+                let mut bk = 0usize;
+                for j in 0..2 {
+                    if bmask & (1 << j) != 0 {
+                        idx[bk] = j;
+                        bk += 1;
+                    }
+                }
+                let Some(sol) = solve_small_spd(&b_ata, &b_atb, &idx[..bk]) else {
+                    continue;
+                };
+                if sol[..bk].iter().any(|&v| !v.is_finite() || v < -1e-9) {
+                    continue;
+                }
+                let mut theta = [0.0f64; 3];
+                for pos in 0..bk {
+                    theta[idx[pos]] = sol[pos].max(0.0);
+                }
+                if theta[0] == 0.0 && theta[1] == 0.0 {
+                    continue;
+                }
+                theta[2] = alpha * (theta[0] + theta[1] * pos_u_at_min_ctx);
+                consider(theta, bk + 1);
             }
         }
-        let wide_or_full_positive =
-            pos_u_max > 0.0 && (pos_u_max >= 1.0 - 1e-9 || (pos_u_max - pos_u_min) >= 0.15);
+        let wide_or_full_positive = pos_u_max > 0.0
+            && (pos_u_max >= 1.0 - 1e-9
+                || (pos_u_max - pos_u_min) >= PREFILL_NARROW_FILL_SPAN);
         let constant_nanos = (best_theta[1] == 0.0
             && best_theta[2] == 0.0
             && wide_or_full_positive)
@@ -4959,5 +5073,289 @@ mod tests {
             .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
             .unwrap();
         assert_eq!(t1024_saved.nanos, 6 * MS);
+    }
+
+    #[test]
+    fn prefill_predictor_floors_narrow_unanchored_lower_fill_extrapolation() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![
+            make_test_graph("p16384", GraphKind::Prefill, 1, 16384),
+            make_test_graph("t16384", GraphKind::TerminalPrefill, 1, 16384),
+            make_test_graph("p32768", GraphKind::Prefill, 1, 32768),
+            GraphDescriptor {
+                grammar_delivery: false,
+                output_bindings: vec![],
+                name: "m16384".into(),
+                kind: GraphKind::Mixed,
+                sampling_mode: SamplingMode::General,
+                confidence_width: 0,
+                draft_tokens: 0,
+                handle: 99,
+                batch_capacity: 2,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                prefill_capacity: 16384,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            },
+        ];
+        let step_at = |kind, cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        let mixed_step = |work: Option<usize>, pos: u64| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: 2,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: Some(super::super::MixedStep {
+                prefill_capacity: 16384,
+                prefill_row: work.map(|_| 0),
+                speculative: false,
+            }),
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work.unwrap_or(1),
+            }],
+            requires_feedback: true,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // Case 1: Near-full narrow span (fill 1.0 at pos=0 and fill 0.916 at pos=16384, landing
+        // in distinct context strata with span 0.084 < 0.15) whose affine intercept goes negative
+        // under timing noise, so NNLS clamps theta[0] = 0.
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 16384, 0), make_test_timing(262 * MS));
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 15000, 16384), make_test_timing(236_800_000));
+        let pred_zero_intercept = costs.prefill_predictor(GraphKind::TerminalPrefill, 16384).unwrap();
+        assert_eq!(pred_zero_intercept.theta[0], 0.0, "fixture should trigger zero-intercept NNLS fit");
+        let tail_2 = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 2, 1481).unwrap();
+        let at_umin = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 15000, 0).unwrap();
+        let at_full = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 16384, 0).unwrap();
+        let at_zero = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 0, 0).unwrap();
+        assert_eq!(tail_2, at_umin, "narrow-span lower fill must hold continuous at pos_u_min");
+        assert!(tail_2 >= 236 * MS && at_zero == 236_800_000, "tail_2={tail_2}, at_zero={at_zero}");
+        assert!(at_full > at_umin && at_full <= 262 * MS, "at_full={at_full}, at_umin={at_umin}");
+        // Same-capacity sibling interpolation inherits the floored duration.
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 16384, 2, 1481),
+            Some(at_umin)
+        );
+
+        // Case 2: Narrow span across distinct context strata with slight jitter in the opposite
+        // direction (positive theta[0]) still holds at the fitted value at pos_u_min instead of
+        // dropping to a cliff.
+        costs.advance_to(TTL + 2_000, TTL);
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 16384, 0), make_test_timing(262 * MS));
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 15000, 16384), make_test_timing(244 * MS));
+        let pred_pos_intercept = costs.prefill_predictor(GraphKind::TerminalPrefill, 16384).unwrap();
+        assert!(pred_pos_intercept.theta[0] > 0.0, "fixture should yield positive theta[0]");
+        let pos_tail_2 = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 2, 0).unwrap();
+        let pos_at_umin = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 15000, 0).unwrap();
+        assert_eq!(pos_tail_2, pos_at_umin);
+
+        // Case 3: Single-context-stratum narrow span straddling fill_bin 2/3 (0.84 and 0.90 at
+        // pos=65536, span 0.06 < 0.15) with a borrowed context slope de-biases the lower floor.
+        costs.advance_to(2 * TTL + 4_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 32768, 32768, 0), make_test_timing(500 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 32768, 32768, 65_536), make_test_timing(628 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 14746, 65_536), make_test_timing(236 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 13762, 65_536), make_test_timing(218 * MS));
+        let deep_pred = costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+        assert!(!deep_pred.has_deep_context(), "fixture should borrow context slope from 32768");
+        let deep_tail_shallow = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+        let deep_umin_shallow = costs.prefill_duration(GraphKind::Prefill, 16384, 13762, 0).unwrap();
+        let deep_umin_deep = costs.prefill_duration(GraphKind::Prefill, 16384, 13762, 65_536).unwrap();
+        assert_eq!(deep_tail_shallow, deep_umin_shallow);
+        assert!(
+            deep_umin_shallow < deep_umin_deep && deep_umin_shallow > 150 * MS,
+            "borrowed context slope should de-bias lower floor: shallow={deep_umin_shallow}, deep={deep_umin_deep}"
+        );
+
+        // Case 4: Wide positive-fill span (>= 0.15) leaves the affine model unfloored.
+        costs.advance_to(3 * TTL + 6_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 4096, 0), make_test_timing(70 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 16384, 0), make_test_timing(262 * MS));
+        let wide_tail_2 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+        assert!(
+            wide_tail_2 > 5 * MS && wide_tail_2 < 10 * MS,
+            "wide-span affine intercept must remain unfloored: wide_tail_2={wide_tail_2}"
+        );
+
+        // Case 5: Zero-fill-anchored Mixed predictor trusts its measured intercept.
+        costs.observe(&mixed_step(None, 0), make_test_timing(10 * MS));
+        costs.observe(&mixed_step(Some(15000), 16384), make_test_timing(236_800_000));
+        costs.observe(&mixed_step(Some(16384), 0), make_test_timing(262 * MS));
+        let mixed_tail_2 = costs.mixed_duration(2, 1, 16384, 2, 0).unwrap();
+        assert!(
+            mixed_tail_2 >= 9 * MS && mixed_tail_2 < 15 * MS,
+            "zero-fill-anchored Mixed fit must remain unfloored: mixed_tail_2={mixed_tail_2}"
+        );
+
+        // Case 6: Two closely spaced nonzero-position observations straddling the 32_768 context
+        // boundary (`pos = 31_000` in `ctx_bin = 1` and `pos = 34_000` in `ctx_bin = 2`, span
+        // 3_000 < 4096 tokens) must not fit a noisy self-identified context slope (`has_deep_context`
+        // remains false), keeping base cost, lower-fill floor, and persisted full-chunk baseline
+        // near the measured duration and eligible to borrow a real context slope.
+        costs.advance_to(4 * TTL + 8_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 16384, 31_000), make_test_timing(280 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 15000, 34_000), make_test_timing(282 * MS));
+        let pred_two_nonzero = costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+        assert!(
+            !pred_two_nonzero.has_deep_context(),
+            "narrow bin-straddling context span (< 4096 tokens) must not self-fit context slope"
+        );
+        assert!(
+            pred_two_nonzero.theta[0] + pred_two_nonzero.theta[1] > 0.0,
+            "multi-stratum nonzero-position fit must keep positive base cost: {:?}",
+            pred_two_nonzero.theta
+        );
+        let tail_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+        let tail_pos1481 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 1481).unwrap();
+        let full_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 16384, 0).unwrap();
+        assert!(
+            tail_pos0 >= 275 * MS && tail_pos1481 >= 275 * MS && full_pos0 >= 275 * MS,
+            "narrow bin-straddling span must not collapse at shallow context: tail_pos0={tail_pos0}, tail_pos1481={tail_pos1481}, full_pos0={full_pos0}"
+        );
+        let p16k_saved = costs
+            .retained_durations()
+            .into_iter()
+            .find(|r| r.key == "Prefill:1:0:16384:0:0")
+            .expect("p16384 baseline must be retained");
+        // `!has_deep_context()` keeps persistence eligible to de-bias against `p32768`'s
+        // retained context slope (~30 ms at pos=31_000 -> ~251 ms) without collapsing to 1 ns.
+        assert!(
+            p16k_saved.nanos >= 240 * MS && p16k_saved.nanos <= 282 * MS,
+            "persisted full-chunk baseline must stay near de-biased 280 ms (not 1 ns), got {:?}",
+            p16k_saved
+        );
+
+        // Case 7: Well-separated nonzero-position strata (`pos = 31_000` and `pos = 36_000`, span
+        // 5_000 >= 4096 tokens) across both the 75% context-share boundary (`~293_270_551 ns`) and
+        // the unconstrained zero-intercept threshold (`~297_694_068 ns`) solve the constrained NNLS
+        // boundary smoothly without any +/-1 ns cliff or collapse toward 1 ns.
+        let mut prev_full_pos0 = None;
+        for (idx, t_b_ns) in [293_270_550u64, 293_270_551, 297_694_067, 297_694_068]
+            .into_iter()
+            .enumerate()
+        {
+            costs.advance_to((5 + idx as u64) * TTL + 10_000, TTL);
+            costs.observe(&step_at(GraphKind::Prefill, 16384, 16384, 31_000), make_test_timing(280 * MS));
+            costs.observe(&step_at(GraphKind::Prefill, 16384, 15000, 36_000), make_test_timing(t_b_ns));
+            let pred = costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+            assert!(pred.has_deep_context(), "t_b_ns={t_b_ns} should identify deep context");
+            assert!(!pred.is_constant(), "constrained boundary fit must retain context slope");
+            let tail_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+            let tail_pos1481 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 1481).unwrap();
+            let full_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 16384, 0).unwrap();
+            assert!(
+                tail_pos0 >= 69 * MS && tail_pos1481 >= 69 * MS && full_pos0 >= 69 * MS,
+                "t_b_ns={t_b_ns} must preserve >= 25% base cost: theta={:?}, tail_pos0={tail_pos0}, tail_pos1481={tail_pos1481}, full_pos0={full_pos0}",
+                pred.theta
+            );
+            if let Some(prev) = prev_full_pos0 {
+                assert!(
+                    full_pos0.abs_diff(prev) < 2 * MS,
+                    "constrained NNLS boundary must be continuous without cliff: prev={prev}, full_pos0={full_pos0}"
+                );
+            }
+            prev_full_pos0 = Some(full_pos0);
+            let saved = costs
+                .retained_durations()
+                .into_iter()
+                .find(|r| r.key == "Prefill:1:0:16384:0:0")
+                .expect("p16384 baseline must be retained");
+            assert!(
+                saved.nanos >= 69 * MS,
+                "persisted full-chunk baseline must stay >= 25% of shallowest measurement, got {:?}",
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn prefill_predictor_preserves_deep_context_only_slope_on_constrained_boundary() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("p8192", GraphKind::Prefill, 1, 8192),
+        ];
+        let step_at = |cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // True curve 100 ms + 20 ms/4K observed post-TTL exclusively at 64K (420 ms) and
+        // 128K (740 ms). Context share at 64K is 320/420 = 76.2% > 75%, so the constrained NNLS
+        // boundary solve activates and preserves the context slope instead of collapsing to a
+        // constant ~498 ms predictor.
+        costs.observe(&step_at(4096, 4096, 65_536), make_test_timing(420 * MS));
+        costs.observe(&step_at(4096, 4096, 131_072), make_test_timing(740 * MS));
+        let pred_4k = costs.prefill_predictor(GraphKind::Prefill, 4096).unwrap();
+        assert!(pred_4k.has_deep_context());
+        assert!(!pred_4k.is_constant(), "deep-context-only fit must not collapse to constant_nanos");
+        assert!(
+            pred_4k.context_slope_per_token().is_some(),
+            "deep-context-only fit must preserve context_slope_per_token"
+        );
+        let at_0 = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        let at_64k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536).unwrap();
+        let at_128k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 131_072).unwrap();
+        assert!(
+            at_0 >= 95 * MS && at_0 <= 115 * MS,
+            "zero-context base should stay near 100 ms (not ~498 ms): at_0={at_0}"
+        );
+        assert!(
+            at_64k.abs_diff(420 * MS) < 5 * MS && at_128k.abs_diff(740 * MS) < 5 * MS,
+            "deep-context predictions must match observations: at_64k={at_64k}, at_128k={at_128k}"
+        );
+
+        // Steeper deep-context-only curve: 8192 at 32K (60 ms) and 128K (200 ms).
+        costs.observe(&step_at(8192, 8192, 32_768), make_test_timing(60 * MS));
+        costs.observe(&step_at(8192, 8192, 131_072), make_test_timing(200 * MS));
+        let pred_8k = costs.prefill_predictor(GraphKind::Prefill, 8192).unwrap();
+        assert!(pred_8k.has_deep_context());
+        assert!(!pred_8k.is_constant());
+        assert!(pred_8k.context_slope_per_token().is_some());
+        let at_8k_0 = costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 0).unwrap();
+        let at_8k_32k = costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 32_768).unwrap();
+        let at_8k_128k = costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 131_072).unwrap();
+        assert!(
+            at_8k_0 >= 12 * MS && at_8k_0 <= 18 * MS,
+            "zero-context base should stay near 15 ms (not ~72 ms): at_8k_0={at_8k_0}"
+        );
+        assert!(
+            at_8k_32k.abs_diff(60 * MS) < 2 * MS && at_8k_128k.abs_diff(200 * MS) < 5 * MS,
+            "deep-context predictions must match observations: at_8k_32k={at_8k_32k}, at_8k_128k={at_8k_128k}"
+        );
     }
 }
