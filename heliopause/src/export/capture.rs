@@ -485,21 +485,91 @@ fn kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
         .map_err(|error| invalid(error.to_string()))
 }
 
+fn kernel_required_compute_sms(reserve_sms: u32, min_compute_sms: u32) -> ExportResult<u32> {
+    if reserve_sms > 0 {
+        reserve_sms
+            .checked_add(min_compute_sms.max(1))
+            .ok_or_else(|| invalid("kernel reserve_sms + min_compute_sms overflows u32"))
+    } else {
+        Ok(min_compute_sms)
+    }
+}
+
+fn kernel_is_cooperative(kernel: &wire::Kernel) -> bool {
+    kernel.attributes.iter().any(|attr| {
+        attr.id == 2
+            && attr
+                .value
+                .as_ref()
+                .and_then(|blob| blob.data.get(0..4))
+                .is_some_and(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()) != 0)
+    })
+}
+
 fn graph_sm_requirements(
     nodes: &[wire::Node],
     declared_min_compute_sms: u32,
 ) -> ExportResult<(u32, u32)> {
+    let mut min_compute_sms = declared_min_compute_sms;
     let mut max_cluster_size = 0u32;
     for node in nodes {
         if let Some(wire::node::Operation::Kernel(kernel)) = &node.operation {
             max_cluster_size = max_cluster_size.max(kernel_cluster_size(kernel)?);
+            let node_required =
+                kernel_required_compute_sms(kernel.reserve_sms, kernel.min_compute_sms)?;
+            min_compute_sms = min_compute_sms.max(node_required);
         }
     }
-    Ok((declared_min_compute_sms, max_cluster_size))
+    Ok((min_compute_sms, max_cluster_size))
+}
+
+fn enforce_irreducible_sm_export_gate(
+    graph_name: &str,
+    nodes: &[wire::Node],
+    functions: &[wire::Function],
+    declared_min_compute_sms: u32,
+    max_irreducible_min_compute_sms: u32,
+) -> ExportResult<()> {
+    if max_irreducible_min_compute_sms == 0 {
+        return Ok(());
+    }
+    for (node_index, node) in nodes.iter().enumerate() {
+        let Some(wire::node::Operation::Kernel(kernel)) = &node.operation else {
+            continue;
+        };
+        let required = kernel_required_compute_sms(kernel.reserve_sms, kernel.min_compute_sms)?;
+        if required <= max_irreducible_min_compute_sms {
+            continue;
+        }
+        let symbol = functions
+            .get(kernel.function as usize)
+            .map(|f| f.symbol.as_str())
+            .unwrap_or("unknown");
+        let kind = if !kernel_is_cooperative(kernel) {
+            "non-cooperative irreducible kernel"
+        } else {
+            match wire::CooperativeGridPolicy::try_from(kernel.cooperative_grid_policy) {
+                Ok(wire::CooperativeGridPolicy::Fixed) => "fixed-grid irreducible cooperative kernel",
+                Ok(wire::CooperativeGridPolicy::ClampLargestAxis) => "clampable cooperative kernel",
+                _ => "unannotated cooperative kernel",
+            }
+        };
+        return Err(invalid(format!(
+            "graph {graph_name} node {node_index} {kind} {symbol} requires {required} compute SMs (min_compute_sms={}, reserve_sms={}), exceeding export ceiling {max_irreducible_min_compute_sms}",
+            kernel.min_compute_sms, kernel.reserve_sms,
+        )));
+    }
+    if declared_min_compute_sms > max_irreducible_min_compute_sms {
+        return Err(invalid(format!(
+            "graph {graph_name} declares unattributed min_compute_sms={declared_min_compute_sms}, exceeding export ceiling {max_irreducible_min_compute_sms}",
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
 struct RecordedKernel {
+    node_handle: usize,
     function: usize,
     grid: [u32; 3],
     block: [u32; 3],
@@ -746,6 +816,7 @@ fn record_kernel(
         }
     }
     Ok(RecordedKernel {
+        node_handle: node as usize,
         function,
         grid: params.grid,
         block: params.block,
@@ -1013,32 +1084,102 @@ fn graph_metadata(
     )?))
 }
 
-fn resolve_cooperative_grid_policies(
-    bindings: &[super::CooperativeGridPolicyBinding],
-) -> ExportResult<HashMap<usize, wire::CooperativeGridPolicy>> {
-    let mut policies = HashMap::with_capacity(bindings.len());
-    for binding in bindings {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelSmSpec {
+    policy: Option<wire::CooperativeGridPolicy>,
+    reserve_sms: u32,
+    min_compute_sms: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ResolvedKernelSmBindings {
+    by_node: HashMap<usize, KernelSmSpec>,
+    by_function: HashMap<usize, KernelSmSpec>,
+}
+
+fn wire_cooperative_policy(
+    policy: super::CooperativeGridPolicyInput,
+) -> wire::CooperativeGridPolicy {
+    match policy {
+        super::CooperativeGridPolicyInput::ClampLargestAxis => {
+            wire::CooperativeGridPolicy::ClampLargestAxis
+        }
+        super::CooperativeGridPolicyInput::Fixed => wire::CooperativeGridPolicy::Fixed,
+    }
+}
+
+fn merge_kernel_sm_spec(
+    target: &mut HashMap<usize, KernelSmSpec>,
+    handle: usize,
+    spec: KernelSmSpec,
+    kind: &str,
+) -> ExportResult<()> {
+    kernel_required_compute_sms(spec.reserve_sms, spec.min_compute_sms)?;
+    if let Some(previous) = target.get(&handle).copied() {
+        if previous.policy.is_some()
+            && spec.policy.is_some()
+            && previous.policy != spec.policy
+        {
+            return Err(invalid(format!(
+                "conflicting cooperative_grid_policy declarations for {kind} {handle:#x}",
+            )));
+        }
+        let merged = KernelSmSpec {
+            policy: previous.policy.or(spec.policy),
+            reserve_sms: previous.reserve_sms.max(spec.reserve_sms),
+            min_compute_sms: previous.min_compute_sms.max(spec.min_compute_sms),
+        };
+        kernel_required_compute_sms(merged.reserve_sms, merged.min_compute_sms)?;
+        target.insert(handle, merged);
+    } else {
+        target.insert(handle, spec);
+    }
+    Ok(())
+}
+
+fn resolve_kernel_sm_bindings(
+    policy_bindings: &[super::CooperativeGridPolicyBinding],
+    sm_bindings: &[super::KernelNodeSmBinding],
+) -> ExportResult<ResolvedKernelSmBindings> {
+    let mut resolved = ResolvedKernelSmBindings::default();
+    for binding in policy_bindings {
         if binding.function == 0 {
             return Err(invalid(
                 "cooperative_grid_policies requires a nonzero CUDA function handle",
             ));
         }
-        let policy = match binding.policy {
-            super::CooperativeGridPolicyInput::ClampLargestAxis => {
-                wire::CooperativeGridPolicy::ClampLargestAxis
-            }
-            super::CooperativeGridPolicyInput::Fixed => wire::CooperativeGridPolicy::Fixed,
+        let spec = KernelSmSpec {
+            policy: Some(wire_cooperative_policy(binding.policy)),
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
-        if let Some(previous) = policies.insert(binding.function, policy)
-            && previous != policy
-        {
-            return Err(invalid(format!(
-                "conflicting cooperative_grid_policy declarations for function {:#x}",
-                binding.function
-            )));
+        merge_kernel_sm_spec(&mut resolved.by_function, binding.function, spec, "function")?;
+    }
+    for binding in sm_bindings {
+        if binding.node == 0 && binding.function == 0 {
+            return Err(invalid(
+                "kernel_sm_bindings requires a nonzero CUDA graph node or function handle",
+            ));
+        }
+        let spec = KernelSmSpec {
+            policy: binding.policy.map(wire_cooperative_policy),
+            reserve_sms: binding.reserve_sms,
+            min_compute_sms: binding.min_compute_sms,
+        };
+        if binding.node != 0 {
+            merge_kernel_sm_spec(&mut resolved.by_node, binding.node, spec, "node")?;
+        } else {
+            merge_kernel_sm_spec(&mut resolved.by_function, binding.function, spec, "function")?;
         }
     }
-    Ok(policies)
+    Ok(resolved)
+}
+
+#[cfg(test)]
+fn resolve_cooperative_grid_policies(
+    bindings: &[super::CooperativeGridPolicyBinding],
+) -> ExportResult<ResolvedKernelSmBindings> {
+    resolve_kernel_sm_bindings(bindings, &[])
 }
 
 fn encode_kernel(
@@ -1048,8 +1189,8 @@ fn encode_kernel(
     kernels: &[Kernel],
     layouts: &[Vec<(usize, usize)>],
     indices: &HashMap<usize, usize>,
-    cooperative_policies: &HashMap<usize, wire::CooperativeGridPolicy>,
-) -> ExportResult<wire::Kernel> {
+    sm_bindings: &ResolvedKernelSmBindings,
+) -> ExportResult<(wire::Kernel, Option<usize>, Option<usize>)> {
     let index = *indices
         .get(&recorded.function)
         .ok_or_else(|| invalid("no explicit argument bindings for kernel"))?;
@@ -1118,25 +1259,76 @@ fn encode_kernel(
         .attributes
         .iter()
         .any(|&(id, value)| id == 2 && (value[0] as u32) != 0);
-    let cooperative_grid_policy = match cooperative_policies.get(&recorded.function).copied() {
-        Some(policy) if is_cooperative => policy as i32,
-        Some(_) => {
-            return Err(invalid(format!(
-                "cooperative_grid_policy declared for non-cooperative kernel {:#x}",
-                recorded.function
-            )));
+    let (matched_node, matched_function, spec) = {
+        let node_spec = if recorded.node_handle != 0 {
+            sm_bindings.by_node.get(&recorded.node_handle).copied()
+        } else {
+            None
+        };
+        let fn_spec = sm_bindings.by_function.get(&recorded.function).copied();
+        match (node_spec, fn_spec) {
+            (Some(node_s), Some(fn_s)) => {
+                if node_s.policy.is_some() && fn_s.policy.is_some() && node_s.policy != fn_s.policy
+                {
+                    return Err(invalid(format!(
+                        "conflicting cooperative_grid_policy between node {:#x} and function {:#x}",
+                        recorded.node_handle, recorded.function
+                    )));
+                }
+                (
+                    Some(recorded.node_handle),
+                    Some(recorded.function),
+                    Some(KernelSmSpec {
+                        policy: node_s.policy.or(fn_s.policy),
+                        reserve_sms: node_s.reserve_sms.max(fn_s.reserve_sms),
+                        min_compute_sms: node_s.min_compute_sms.max(fn_s.min_compute_sms),
+                    }),
+                )
+            }
+            (Some(node_s), None) => (Some(recorded.node_handle), None, Some(node_s)),
+            (None, Some(fn_s)) => (None, Some(recorded.function), Some(fn_s)),
+            (None, None) => (None, None, None),
         }
-        None => wire::CooperativeGridPolicy::Unspecified as i32,
     };
-    Ok(wire::Kernel {
-        function: index as u64,
-        grid: recorded.grid.to_vec(),
-        block: recorded.block.to_vec(),
-        shared: recorded.shared,
-        arguments,
-        attributes,
-        cooperative_grid_policy,
-    })
+    let (cooperative_grid_policy, reserve_sms, min_compute_sms) = match spec {
+        Some(spec) => {
+            let policy = if let Some(policy) = spec.policy {
+                if !is_cooperative {
+                    return Err(invalid(format!(
+                        "cooperative_grid_policy declared for non-cooperative kernel {:#x}",
+                        recorded.function
+                    )));
+                }
+                policy
+            } else {
+                wire::CooperativeGridPolicy::Unspecified
+            };
+            if spec.reserve_sms > 0 && !is_cooperative {
+                return Err(invalid(format!(
+                    "reserve_sms declared for non-cooperative kernel {:#x}",
+                    recorded.function
+                )));
+            }
+            (policy as i32, spec.reserve_sms, spec.min_compute_sms)
+        }
+        None => (wire::CooperativeGridPolicy::Unspecified as i32, 0, 0),
+    };
+    kernel_required_compute_sms(reserve_sms, min_compute_sms)?;
+    Ok((
+        wire::Kernel {
+            function: index as u64,
+            grid: recorded.grid.to_vec(),
+            block: recorded.block.to_vec(),
+            shared: recorded.shared,
+            arguments,
+            attributes,
+            cooperative_grid_policy,
+            reserve_sms,
+            min_compute_sms,
+        },
+        matched_node,
+        matched_function,
+    ))
 }
 
 /// Reject an edge annotation that the replay side would refuse.
@@ -1166,7 +1358,7 @@ fn capture_graph(
     layouts: &[Vec<(usize, usize)>],
     indices: &HashMap<usize, usize>,
     events: &BTreeMap<String, usize>,
-    cooperative_policies: &HashMap<usize, wire::CooperativeGridPolicy>,
+    sm_bindings: &ResolvedKernelSmBindings,
 ) -> ExportResult<(Vec<wire::Node>, Vec<wire::Edge>, u64)> {
     for (function, layout) in &recorded.layouts {
         let index = indices
@@ -1178,7 +1370,8 @@ fn capture_graph(
             ));
         }
     }
-    let mut matched_policies = HashSet::with_capacity(cooperative_policies.len());
+    let mut matched_nodes = HashSet::with_capacity(sm_bindings.by_node.len());
+    let mut matched_functions = HashSet::with_capacity(sm_bindings.by_function.len());
     let nodes = recorded
         .nodes
         .iter()
@@ -1186,17 +1379,20 @@ fn capture_graph(
             use wire::node::Operation;
             let operation = match node {
                 RecordedNode::Kernel(kernel) => {
-                    let encoded = encode_kernel(
+                    let (encoded, matched_node, matched_function) = encode_kernel(
                         cuda,
                         kernel,
                         allocations,
                         kernels,
                         layouts,
                         indices,
-                        cooperative_policies,
+                        sm_bindings,
                     )?;
-                    if cooperative_policies.contains_key(&kernel.function) {
-                        matched_policies.insert(kernel.function);
+                    if let Some(node_handle) = matched_node {
+                        matched_nodes.insert(node_handle);
+                    }
+                    if let Some(fn_handle) = matched_function {
+                        matched_functions.insert(fn_handle);
                     }
                     Operation::Kernel(encoded)
                 }
@@ -1255,16 +1451,36 @@ fn capture_graph(
             })
         })
         .collect::<ExportResult<Vec<_>>>()?;
-    if matched_policies.len() != cooperative_policies.len() {
-        let mut unmatched: Vec<usize> = cooperative_policies
+    if matched_nodes.len() != sm_bindings.by_node.len() {
+        let mut unmatched: Vec<usize> = sm_bindings
+            .by_node
             .keys()
             .copied()
-            .filter(|function| !matched_policies.contains(function))
+            .filter(|node| !matched_nodes.contains(node))
             .collect();
         unmatched.sort_unstable();
         return Err(invalid(format!(
-            "graph {name}: cooperative_grid_policy handle {:#x} matched no cooperative kernel node",
+            "graph {name}: kernel_sm_bindings node handle {:#x} matched no kernel node",
             unmatched[0]
+        )));
+    }
+    if matched_functions.len() != sm_bindings.by_function.len() {
+        let mut unmatched: Vec<usize> = sm_bindings
+            .by_function
+            .keys()
+            .copied()
+            .filter(|function| !matched_functions.contains(function))
+            .collect();
+        unmatched.sort_unstable();
+        let function = unmatched[0];
+        let spec = sm_bindings.by_function[&function];
+        if spec.policy.is_some() && spec.reserve_sms == 0 && spec.min_compute_sms == 0 {
+            return Err(invalid(format!(
+                "graph {name}: cooperative_grid_policy handle {function:#x} matched no cooperative kernel node",
+            )));
+        }
+        return Err(invalid(format!(
+            "graph {name}: kernel_sm_bindings function handle {function:#x} matched no kernel node",
         )));
     }
     for edge in &recorded.edges {
@@ -4227,8 +4443,10 @@ pub(crate) fn capture_rank(
     let graph_phase = progress.phase("Serialize CUDA graphs", Some(request.graphs.len() as u64));
     let mut graph_bytes = 0u64;
     for (index, graph) in request.graphs.iter().enumerate() {
-        let cooperative_policies =
-            resolve_cooperative_grid_policies(&graph.cooperative_grid_policies)?;
+        let sm_bindings = resolve_kernel_sm_bindings(
+            &graph.cooperative_grid_policies,
+            &graph.kernel_sm_bindings,
+        )?;
         let (nodes, edges, flags) = capture_graph(
             &cuda,
             &graph.name,
@@ -4238,7 +4456,14 @@ pub(crate) fn capture_rank(
             &layouts,
             &indices,
             &request.events,
-            &cooperative_policies,
+            &sm_bindings,
+        )?;
+        enforce_irreducible_sm_export_gate(
+            &graph.name,
+            &nodes,
+            &output.index.ranks[0].functions,
+            graph.min_compute_sms,
+            graph.max_irreducible_min_compute_sms,
         )?;
         reach.graph(&graph.name, &nodes, &kernels)?;
         if let Some(execution) = output.index.ranks[0].execution.as_ref() {
@@ -5793,6 +6018,7 @@ mod tests {
             layouts: BTreeMap::from([(0x1234, layout.clone())]),
             nodes: vec![
                 RecordedNode::Kernel(RecordedKernel {
+                    node_handle: 0x7001,
                     function: 0x1234,
                     grid: [3, 2, 1],
                     block: [32, 1, 1],
@@ -5856,7 +6082,7 @@ mod tests {
     fn retained_graph_encodes_owned_arguments_attributes_endpoints_and_edges() {
         let (graph, kernels, layouts) = recorded_kernel_graph();
         let allocations = vec![allocation("buffer", 0x1000, 0x100)];
-        let empty_policies = HashMap::new();
+        let empty_policies = ResolvedKernelSmBindings::default();
         let (nodes, edges, flags) = capture_graph(
             &metadata_cuda(),
             "serving",
@@ -5951,7 +6177,7 @@ mod tests {
                 &layouts,
                 &HashMap::from([(0x1234, 0)]),
                 &BTreeMap::from([("ready".into(), 0x5555)]),
-                &HashMap::new(),
+                &ResolvedKernelSmBindings::default(),
             )
             .unwrap_err();
             assert!(
@@ -5974,7 +6200,7 @@ mod tests {
                 &layouts,
                 &HashMap::from([(0x1234, 0)]),
                 &BTreeMap::from([("ready".into(), 0x5555)]),
-                &HashMap::new(),
+                &ResolvedKernelSmBindings::default(),
             )
             .unwrap();
             assert_eq!(edges[0].data, annotation);
@@ -5987,7 +6213,7 @@ mod tests {
         let allocations = vec![allocation("buffer", 0x1000, 0x100)];
         let indices = HashMap::from([(0x1234, 0)]);
         let events = BTreeMap::from([("ready".into(), 0x5555)]);
-        let empty_policies = HashMap::new();
+        let empty_policies = ResolvedKernelSmBindings::default();
         let encode = |graph: &RecordedGraph,
                       layouts: &[Vec<(usize, usize)>],
                       events: &BTreeMap<String, usize>| {
@@ -6046,14 +6272,14 @@ mod tests {
         };
         kernel.attribute_11 = false;
         kernel.attributes.push((14, [2, 0, 0, 0, 0, 0, 0, 0]));
-        let encoded = encode_kernel(
+        let (encoded, _, _) = encode_kernel(
             &metadata_cuda(),
             kernel,
             &[allocation("buffer", 0x1000, 0x100)],
             &kernels,
             &layouts,
             &HashMap::from([(0x1234, 0)]),
-            &HashMap::new(),
+            &ResolvedKernelSmBindings::default(),
         )
         .unwrap();
         assert_eq!(
@@ -6099,7 +6325,7 @@ mod tests {
 
         // Adding CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 1 emits the declared policy.
         kernel.attributes.push((2, [1, 0, 0, 0, 0, 0, 0, 0]));
-        let encoded_fixed = encode_kernel(
+        let (encoded_fixed, _, _) = encode_kernel(
             &metadata_cuda(),
             kernel,
             &allocations,
@@ -6121,7 +6347,7 @@ mod tests {
             },
         ])
         .unwrap();
-        let encoded_clamp = encode_kernel(
+        let (encoded_clamp, _, _) = encode_kernel(
             &metadata_cuda(),
             kernel,
             &allocations,
@@ -6207,6 +6433,343 @@ mod tests {
         assert!(unmatched_err.contains("graph serving"));
         assert!(unmatched_err.contains("0x9999"));
         assert!(unmatched_err.contains("matched no cooperative kernel node"));
+    }
+
+    #[test]
+    fn per_node_kernel_sm_bindings_disambiguate_same_function_and_gate_irreducible_exports() {
+        let (mut graph, kernels, layouts) = recorded_kernel_graph();
+        let RecordedNode::Kernel(first) = &graph.nodes[0] else {
+            panic!()
+        };
+        let second = RecordedKernel {
+            node_handle: 0x7002,
+            function: first.function,
+            grid: first.grid,
+            block: first.block,
+            shared: first.shared,
+            arguments: first.arguments.clone(),
+            attributes: first.attributes.clone(),
+            attribute_11: first.attribute_11,
+        };
+        let third_noncoop = RecordedKernel {
+            node_handle: 0x7003,
+            function: first.function,
+            grid: first.grid,
+            block: first.block,
+            shared: first.shared,
+            arguments: first.arguments.clone(),
+            attributes: first
+                .attributes
+                .iter()
+                .copied()
+                .filter(|&(id, _)| id != 2)
+                .collect(),
+            attribute_11: first.attribute_11,
+        };
+        graph.nodes.push(RecordedNode::Kernel(second));
+        graph.nodes.push(RecordedNode::Kernel(third_noncoop));
+
+        let allocations = [allocation("buffer", 0x1000, 0x100)];
+        let indices = HashMap::from([(0x1234, 0)]);
+        let events = BTreeMap::from([("ready".into(), 0x5555)]);
+        let sm_bindings = resolve_kernel_sm_bindings(
+            &[],
+            &[
+                super::super::KernelNodeSmBinding {
+                    node: 0x7001,
+                    function: 0,
+                    policy: Some(super::super::CooperativeGridPolicyInput::ClampLargestAxis),
+                    reserve_sms: 4,
+                    min_compute_sms: 1,
+                },
+                super::super::KernelNodeSmBinding {
+                    node: 0x7002,
+                    function: 0,
+                    policy: Some(super::super::CooperativeGridPolicyInput::ClampLargestAxis),
+                    reserve_sms: 0,
+                    min_compute_sms: 1,
+                },
+                super::super::KernelNodeSmBinding {
+                    node: 0x7003,
+                    function: 0,
+                    policy: None,
+                    reserve_sms: 0,
+                    min_compute_sms: 8,
+                },
+            ],
+        )
+        .unwrap();
+        let (nodes, _, _) = capture_graph(
+            &metadata_cuda(),
+            "mixed",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &sm_bindings,
+        )
+        .unwrap();
+
+        let extract_sm = |node: &wire::Node| match &node.operation {
+            Some(wire::node::Operation::Kernel(k)) => {
+                (k.cooperative_grid_policy, k.reserve_sms, k.min_compute_sms)
+            }
+            _ => panic!("expected kernel node"),
+        };
+        assert_eq!(
+            extract_sm(&nodes[0]),
+            (wire::CooperativeGridPolicy::ClampLargestAxis as i32, 4, 1)
+        );
+        assert_eq!(
+            extract_sm(&nodes[5]),
+            (wire::CooperativeGridPolicy::ClampLargestAxis as i32, 0, 1)
+        );
+        assert_eq!(
+            extract_sm(&nodes[6]),
+            (wire::CooperativeGridPolicy::Unspecified as i32, 0, 8)
+        );
+
+        // graph_sm_requirements folds per-node (reserve_sms + max(1, min_compute_sms)) and min_compute_sms.
+        assert_eq!(graph_sm_requirements(&nodes, 0).unwrap(), (8, 0));
+
+        // Export gate passes when ceiling >= 8 and rejects when ceiling < 8.
+        let funcs = vec![wire::Function {
+            module: "m".into(),
+            symbol: "moe_or_comm".into(),
+            parameter_sizes: vec![],
+            attributes: vec![],
+        }];
+        enforce_irreducible_sm_export_gate("mixed", &nodes, &funcs, 0, 110).unwrap();
+        let gate_err = enforce_irreducible_sm_export_gate("mixed", &nodes, &funcs, 0, 4)
+            .unwrap_err()
+            .to_string();
+        assert!(gate_err.contains("graph mixed"));
+        assert!(gate_err.contains("moe_or_comm"));
+        assert!(gate_err.contains("exceeding export ceiling 4"));
+
+        // Non-cooperative node declaring reserve_sms > 0 fails closed.
+        let bad_reserve = resolve_kernel_sm_bindings(
+            &[],
+            &[super::super::KernelNodeSmBinding {
+                node: 0x7003,
+                function: 0,
+                policy: None,
+                reserve_sms: 4,
+                min_compute_sms: 1,
+            }],
+        )
+        .unwrap();
+        let reserve_err = capture_graph(
+            &metadata_cuda(),
+            "mixed",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &bad_reserve,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(reserve_err.contains("reserve_sms declared for non-cooperative kernel"));
+
+        // Unmatched node handle fails closed.
+        let unmatched_node = resolve_kernel_sm_bindings(
+            &[],
+            &[super::super::KernelNodeSmBinding {
+                node: 0xdead,
+                function: 0,
+                policy: None,
+                reserve_sms: 0,
+                min_compute_sms: 4,
+            }],
+        )
+        .unwrap();
+        let unmatched_err = capture_graph(
+            &metadata_cuda(),
+            "mixed",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &unmatched_node,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unmatched_err.contains("0xdead"));
+        assert!(unmatched_err.contains("matched no kernel node"));
+
+        // Unmatched function-keyed non-cooperative kernel_sm_bindings reports a kernel_sm_bindings
+        // diagnostic instead of cooperative_grid_policy.
+        let unmatched_fn_sm = resolve_kernel_sm_bindings(
+            &[],
+            &[super::super::KernelNodeSmBinding {
+                node: 0,
+                function: 0xbeef,
+                policy: None,
+                reserve_sms: 0,
+                min_compute_sms: 8,
+            }],
+        )
+        .unwrap();
+        let unmatched_fn_err = capture_graph(
+            &metadata_cuda(),
+            "mixed",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &unmatched_fn_sm,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unmatched_fn_err.contains("kernel_sm_bindings function handle 0xbeef"));
+        assert!(unmatched_fn_err.contains("matched no kernel node"));
+    }
+
+    #[test]
+    fn merge_kernel_sm_bindings_composes_legacy_fallback_and_multi_tracker_entries() {
+        use super::super::{CooperativeGridPolicyBinding, CooperativeGridPolicyInput, KernelNodeSmBinding};
+
+        // 1. Legacy function-keyed cooperative_grid_policies composes with function-keyed
+        //    kernel_sm_bindings carrying nonzero reserve_sms / min_compute_sms or policy=None.
+        let composed_legacy = resolve_kernel_sm_bindings(
+            &[CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: CooperativeGridPolicyInput::ClampLargestAxis,
+            }],
+            &[KernelNodeSmBinding {
+                node: 0,
+                function: 0x1234,
+                policy: None,
+                reserve_sms: 4,
+                min_compute_sms: 12,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            composed_legacy.by_function.get(&0x1234).copied(),
+            Some(KernelSmSpec {
+                policy: Some(wire::CooperativeGridPolicy::ClampLargestAxis),
+                reserve_sms: 4,
+                min_compute_sms: 12,
+            })
+        );
+
+        // 2. Multiple node == 0 fallback launches of the same CUfunction compose via field-wise max.
+        let composed_fallback = resolve_kernel_sm_bindings(
+            &[],
+            &[
+                KernelNodeSmBinding {
+                    node: 0,
+                    function: 0x1234,
+                    policy: Some(CooperativeGridPolicyInput::Fixed),
+                    reserve_sms: 2,
+                    min_compute_sms: 18,
+                },
+                KernelNodeSmBinding {
+                    node: 0,
+                    function: 0x1234,
+                    policy: Some(CooperativeGridPolicyInput::Fixed),
+                    reserve_sms: 6,
+                    min_compute_sms: 96,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            composed_fallback.by_function.get(&0x1234).copied(),
+            Some(KernelSmSpec {
+                policy: Some(wire::CooperativeGridPolicy::Fixed),
+                reserve_sms: 6,
+                min_compute_sms: 96,
+            })
+        );
+
+        // 3. Two capture trackers annotating the same CUgraphNode compose cleanly.
+        let composed_node = resolve_kernel_sm_bindings(
+            &[],
+            &[
+                KernelNodeSmBinding {
+                    node: 0x7001,
+                    function: 0,
+                    policy: Some(CooperativeGridPolicyInput::ClampLargestAxis),
+                    reserve_sms: 4,
+                    min_compute_sms: 1,
+                },
+                KernelNodeSmBinding {
+                    node: 0x7001,
+                    function: 0,
+                    policy: None,
+                    reserve_sms: 0,
+                    min_compute_sms: 8,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            composed_node.by_node.get(&0x7001).copied(),
+            Some(KernelSmSpec {
+                policy: Some(wire::CooperativeGridPolicy::ClampLargestAxis),
+                reserve_sms: 4,
+                min_compute_sms: 8,
+            })
+        );
+
+        // 4. Conflicting policies on the same handle still fail closed.
+        let policy_conflict = resolve_kernel_sm_bindings(
+            &[],
+            &[
+                KernelNodeSmBinding {
+                    node: 0x7001,
+                    function: 0,
+                    policy: Some(CooperativeGridPolicyInput::ClampLargestAxis),
+                    reserve_sms: 0,
+                    min_compute_sms: 1,
+                },
+                KernelNodeSmBinding {
+                    node: 0x7001,
+                    function: 0,
+                    policy: Some(CooperativeGridPolicyInput::Fixed),
+                    reserve_sms: 0,
+                    min_compute_sms: 1,
+                },
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(policy_conflict.contains("conflicting cooperative_grid_policy"));
+
+        // 5. Post-merge u32 overflow fails closed even when each individual entry fits in u32.
+        let overflow_err = resolve_kernel_sm_bindings(
+            &[],
+            &[
+                KernelNodeSmBinding {
+                    node: 0x7002,
+                    function: 0,
+                    policy: None,
+                    reserve_sms: u32::MAX - 2,
+                    min_compute_sms: 1,
+                },
+                KernelNodeSmBinding {
+                    node: 0x7002,
+                    function: 0,
+                    policy: None,
+                    reserve_sms: 0,
+                    min_compute_sms: 10,
+                },
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(overflow_err.contains("overflows u32"));
     }
     #[test]
     fn packed_arguments_honor_abi_offsets_and_parameterless_launches() {
@@ -6746,6 +7309,8 @@ mod tests {
                     arguments: vec![],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             },
             wire::Node {
@@ -6763,6 +7328,8 @@ mod tests {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             },
         ];
@@ -7462,7 +8029,7 @@ mod tests {
             &[],
             &HashMap::new(),
             &BTreeMap::new(),
-            &HashMap::new(),
+            &ResolvedKernelSmBindings::default(),
         )
         .unwrap();
         assert!(edges.is_empty());
@@ -7744,7 +8311,7 @@ mod tests {
             &[],
             &HashMap::new(),
             &BTreeMap::new(),
-            &HashMap::new(),
+            &ResolvedKernelSmBindings::default(),
         )?;
         assert!(edges.is_empty());
         assert_eq!(flags, 0);

@@ -118,6 +118,20 @@ pub(crate) struct CooperativeGridPolicyBinding {
     pub policy: CooperativeGridPolicyInput,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct KernelNodeSmBinding {
+    #[serde(default)]
+    pub node: usize,
+    #[serde(default)]
+    pub function: usize,
+    #[serde(default)]
+    pub policy: Option<CooperativeGridPolicyInput>,
+    #[serde(default)]
+    pub reserve_sms: u32,
+    #[serde(default)]
+    pub min_compute_sms: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct GraphHandle {
     pub name: String,
@@ -133,6 +147,10 @@ pub(crate) struct GraphHandle {
     pub min_compute_sms: u32,
     #[serde(default)]
     pub cooperative_grid_policies: Vec<CooperativeGridPolicyBinding>,
+    #[serde(default)]
+    pub kernel_sm_bindings: Vec<KernelNodeSmBinding>,
+    #[serde(default)]
+    pub max_irreducible_min_compute_sms: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

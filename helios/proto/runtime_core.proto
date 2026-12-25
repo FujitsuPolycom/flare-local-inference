@@ -958,6 +958,13 @@ message Kernel {
   repeated Blob arguments = 5;
   repeated Attribute attributes = 6;
   CooperativeGridPolicy cooperative_grid_policy = 7;
+  // Minimum SMs this cooperative kernel must leave unscheduled for concurrent
+  // side-stream work when Helios clamps its grid on smaller-SM devices or
+  // Green Context partitions; 0 means no reserved headroom.
+  uint32 reserve_sms = 8;
+  // Minimum compute-partition SMs required by this specific kernel launch;
+  // 0 means unspecified (legacy cores rely on GraphIndex/Graph.min_compute_sms).
+  uint32 min_compute_sms = 9;
 }
 message Memset {
   Reference destination = 1;

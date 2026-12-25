@@ -6109,6 +6109,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 ],
                 attributes: vec![],
                 cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
             })),
         };
 

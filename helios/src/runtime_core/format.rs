@@ -497,6 +497,8 @@ pub(super) enum Node {
         arguments: Vec<Blob>,
         attributes: Vec<Attribute>,
         cooperative_grid_policy: CooperativeGridPolicy,
+        reserve_sms: u32,
+        min_compute_sms: u32,
     },
     Memset {
         destination: Reference,
@@ -1007,6 +1009,8 @@ impl Core {
                 arguments,
                 attributes,
                 cooperative_grid_policy,
+                reserve_sms,
+                min_compute_sms,
                 ..
             } => {
                 let f = self
@@ -1049,6 +1053,18 @@ impl Core {
                 {
                     return Err(invalid(
                         "cooperative_grid_policy requires a cooperative kernel launch attribute",
+                    ));
+                }
+                if *reserve_sms > 0 && !is_cooperative {
+                    return Err(invalid(
+                        "reserve_sms requires a cooperative kernel launch attribute",
+                    ));
+                }
+                if *reserve_sms > 0
+                    && reserve_sms.checked_add((*min_compute_sms).max(1)).is_none()
+                {
+                    return Err(invalid(
+                        "kernel reserve_sms + min_compute_sms overflows u32",
                     ));
                 }
             }

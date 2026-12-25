@@ -115,11 +115,24 @@ class ScratchArena:
         return self._auxiliary_stream
 
     @property
+    def min_reserve_sms(self) -> int:
+        """Arena-wide minimum SMs cooperative kernels on this arena must leave unscheduled."""
+        if not self.overlap:
+            return 0
+        return self._min_reserve_sms
+
+    @property
     def reserve_sms_floor(self) -> int:
-        """Minimum SMs cooperative kernels on this arena must leave unscheduled."""
+        """High-water mark of arena-wide and parallel-edge SM reservations on this arena."""
         if not self.overlap:
             return 0
         return max(self._min_reserve_sms, self._max_parallel_reserve_sms)
+
+    def parallel_reserve_sms(self, plan) -> int:
+        """Return the SM reservation required by parallel edges touching ``plan``."""
+        if not self.overlap or plan is None:
+            return 0
+        return self._parallel_reserve_sms.get(id(plan), 0)
 
     def require_reserve_sms(self, count: int) -> None:
         """Raise the arena-wide cooperative SM reservation floor."""
@@ -137,12 +150,13 @@ class ScratchArena:
                 )
         self._min_reserve_sms = max(self._min_reserve_sms, count)
 
-    def resolve_reserve_sms(self, requested: int = 0) -> int:
-        """Return at least ``requested`` and any active overlap SM floor."""
+    def resolve_reserve_sms(self, requested: int = 0, *, plan=None) -> int:
+        """Return at least ``requested``, the arena-wide floor, and any parallel edge on ``plan``."""
         _validate_reserve_sms(requested)
         if not self.overlap:
             return requested
-        return max(requested, self.reserve_sms_floor)
+        edge_floor = self._parallel_reserve_sms.get(id(plan), 0) if plan is not None else 0
+        return max(requested, self._min_reserve_sms, edge_floor)
 
     def register_cooperative_plan(self, plan, *, reserve_sms: int) -> None:
         """Record a cooperative plan's reserved SM count and verify overlap floors."""

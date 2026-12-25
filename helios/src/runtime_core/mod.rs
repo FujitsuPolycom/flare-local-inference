@@ -1149,6 +1149,42 @@ fn validate_retained_dependencies(
     Ok(())
 }
 
+fn node_required_compute_sms(reserve_sms: u32, min_compute_sms: u32) -> Result<u32> {
+    if reserve_sms > 0 {
+        reserve_sms
+            .checked_add(min_compute_sms.max(1))
+            .ok_or_else(|| invalid("kernel reserve_sms + min_compute_sms overflows u32"))
+    } else {
+        Ok(min_compute_sms)
+    }
+}
+
+fn validate_kernel_sm_bounds(
+    graph_name: &str,
+    node_index: usize,
+    symbol: &str,
+    reserve_sms: u32,
+    min_compute_sms: u32,
+    avail_sms: u32,
+    scope: &str,
+    effective_hint: &str,
+) -> Result<()> {
+    let required_sms = node_required_compute_sms(reserve_sms, min_compute_sms)?;
+    if required_sms > avail_sms {
+        let detail = if reserve_sms > 0 {
+            format!(
+                "min_compute_sms={min_compute_sms}, reserve_sms={reserve_sms}"
+            )
+        } else {
+            format!("min_compute_sms={min_compute_sms}")
+        };
+        return Err(invalid(format!(
+            "graph {graph_name} node {node_index} kernel {symbol} requires at least {required_sms} compute SMs ({detail}), but {scope} has {avail_sms} SMs{effective_hint}",
+        )));
+    }
+    Ok(())
+}
+
 fn validate_graph_sm_bounds(
     graph_name: &str,
     min_compute_sms: u32,
@@ -2310,9 +2346,10 @@ impl NativeResources {
     /// Preflight initial Green Context SM partitioning before allocating model memory or loading
     /// weights, without creating green contexts or reserving virtual addresses.
     ///
-    /// Scans non-worker graph node records whenever a graph leaves `max_cluster_size == 0`
-    /// (covering legacy cores exported before graph SM metadata was recorded) and caches the
-    /// resolved `(min_compute_sms, max_cluster_size)` for `prepare_kernels` once preflight passes.
+    /// Scans non-worker graph node records whenever a graph leaves `max_cluster_size == 0` or
+    /// `min_compute_sms == 0` (folding per-node SM requirements and covering legacy cores exported
+    /// before graph SM metadata was recorded) and caches the resolved
+    /// `(min_compute_sms, max_cluster_size)` for `prepare_kernels` once preflight passes.
     unsafe fn preflight_green_partition<F: payload::Files>(
         &mut self,
         files: &F,
@@ -4357,11 +4394,61 @@ fn bind_blob_with_resolver(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn plan_cooperative_grid_with_sm_budget(
+    grid: [u32; 3],
+    blocks_per_sm: i32,
+    avail_sms: u32,
+    reserve_sms: u32,
+    min_compute_sms: u32,
+    active_cluster_cta_cap: Option<u64>,
+    policy: CooperativeGridPolicy,
+    launch_too_large: bool,
+    graph_name: &str,
+    symbol: &str,
+    codec_hint: &str,
+    regular_dims: Option<[u32; 3]>,
+    preferred_dims: Option<[u32; 3]>,
+) -> Result<Option<[u32; 3]>> {
+    if blocks_per_sm <= 0 || avail_sms == 0 {
+        return Err(invalid("cooperative kernel has no resident CTA capacity"));
+    }
+    let required_sms = node_required_compute_sms(reserve_sms, min_compute_sms)?;
+    if required_sms > avail_sms {
+        let detail = if reserve_sms > 0 {
+            format!("min_compute_sms={min_compute_sms}, reserve_sms={reserve_sms}")
+        } else {
+            format!("min_compute_sms={min_compute_sms}")
+        };
+        return Err(invalid(format!(
+            "graph {graph_name} cooperative kernel {symbol} requires at least {required_sms} compute SMs ({detail}), but available capacity is {avail_sms} SMs{codec_hint}",
+        )));
+    }
+    let usable_sms = avail_sms - reserve_sms;
+    let sm_capacity = blocks_per_sm as u64 * u64::from(usable_sms);
+    plan_cooperative_grid_for_cluster(
+        grid,
+        sm_capacity,
+        active_cluster_cta_cap,
+        policy,
+        launch_too_large,
+        graph_name,
+        symbol,
+        blocks_per_sm,
+        usable_sms,
+        codec_hint,
+        regular_dims,
+        preferred_dims,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn resolve_cooperative_launch_with_driver(
     driver: &Driver,
     params: &mut KernelParams,
     avail_sms: u32,
     policy: CooperativeGridPolicy,
+    reserve_sms: u32,
+    min_compute_sms: u32,
     launch_too_large: bool,
     graph_name: &str,
     symbol: &str,
@@ -4387,20 +4474,17 @@ unsafe fn resolve_cooperative_launch_with_driver(
             ),
         )?;
     }
-    if blocks_per_sm <= 0 || avail_sms == 0 {
-        return Err(invalid("cooperative kernel has no resident CTA capacity"));
-    }
-    let sm_capacity = blocks_per_sm as u64 * u64::from(avail_sms);
-    match plan_cooperative_grid_for_cluster(
+    match plan_cooperative_grid_with_sm_budget(
         params.grid,
-        sm_capacity,
+        blocks_per_sm,
+        avail_sms,
+        reserve_sms,
+        min_compute_sms,
         active_cluster_cta_cap,
         policy,
         launch_too_large,
         graph_name,
         symbol,
-        blocks_per_sm,
-        avail_sms,
         codec_hint,
         regular_cluster_dims,
         preferred_cluster_dims,
@@ -4477,7 +4561,24 @@ unsafe fn add_graph_node(
                 arguments,
                 attributes,
                 cooperative_grid_policy,
+                reserve_sms,
+                min_compute_sms,
             } => {
+                let symbol = ctx
+                    .function_symbols
+                    .get(function)
+                    .copied()
+                    .unwrap_or("unknown");
+                validate_kernel_sm_bounds(
+                    ctx.graph_name,
+                    node_index,
+                    symbol,
+                    *reserve_sms,
+                    *min_compute_sms,
+                    ctx.avail_sms,
+                    ctx.scope,
+                    ctx.effective_hint,
+                )?;
                 let &function_handle = ctx
                     .functions
                     .get(function)
@@ -4510,11 +4611,6 @@ unsafe fn add_graph_node(
                     context: null_mut(),
                 };
                 let status = (driver.graph_kernel)(&mut result, handle, null(), 0, &params);
-                let symbol = ctx
-                    .function_symbols
-                    .get(function)
-                    .copied()
-                    .unwrap_or("unknown");
                 if status != 0 {
                     driver.check(
                         &format!(
@@ -4585,6 +4681,8 @@ unsafe fn add_graph_node(
                                 kernel_params,
                                 ctx.avail_sms,
                                 *cooperative_grid_policy,
+                                *reserve_sms,
+                                *min_compute_sms,
                                 launch_too_large,
                                 ctx.graph_name,
                                 symbol,
@@ -4669,6 +4767,8 @@ unsafe fn add_graph_node(
                                 kernel_params,
                                 ctx.avail_sms,
                                 *cooperative_grid_policy,
+                                *reserve_sms,
+                                *min_compute_sms,
                                 launch_too_large,
                                 ctx.graph_name,
                                 symbol,
@@ -5114,10 +5214,12 @@ fn can_launch_direct(nodes: &[Node]) -> bool {
         Node::Kernel {
             attributes,
             cooperative_grid_policy,
+            reserve_sms,
             ..
         } => {
             attributes.iter().all(can_forward_launch_attribute_ex)
                 && matches!(cooperative_grid_policy, CooperativeGridPolicy::Unspecified)
+                && *reserve_sms == 0
         }
         Node::Memset { element_size, .. } => matches!(element_size, 1 | 2 | 4),
         Node::EventWait { .. } | Node::BatchMemOp { .. } => false,
@@ -5197,6 +5299,37 @@ unsafe fn execute_cold_wake_tuning_graph(
         decoded_edges.push(protobuf::edge(raw).map_err(drained_err)?);
     }
     records.finish().map_err(drained_err)?;
+    let (avail_sms, scope, hint) = match ctx.partition_cluster {
+        Some(partition) => (partition.avail_sms, "partition", partition.codec_hint),
+        None => (ctx.device_sms, "device", ""),
+    };
+    for (node_index, node) in decoded_nodes.iter().enumerate() {
+        if let Node::Kernel {
+            function,
+            reserve_sms,
+            min_compute_sms,
+            ..
+        } = node
+        {
+            let symbol = cold_graph
+                .functions
+                .iter()
+                .find(|f| f.id == *function)
+                .map(|f| f.symbol.as_str())
+                .unwrap_or("unknown");
+            validate_kernel_sm_bounds(
+                &cold_graph.graph_header.name,
+                node_index,
+                symbol,
+                *reserve_sms,
+                *min_compute_sms,
+                avail_sms,
+                scope,
+                hint,
+            )
+            .map_err(drained_err)?;
+        }
+    }
 
     let resolve_address = |reference: &Reference| -> Result<u64> {
         let info = ctx
@@ -6612,10 +6745,12 @@ fn apply_count_split_kernel_node_attributes(
 
 /// Resolve `(min_compute_sms, max_cluster_size)` across all non-worker graphs.
 ///
-/// Any non-worker graph whose manifest leaves `max_cluster_size == 0` (which includes all legacy
-/// cores exported before graph SM-budget metadata was recorded) has its node records scanned for
-/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` so Green Context SM partitioning knows the maximum
-/// explicitly recorded regular cluster size upfront.
+/// Any non-worker graph whose manifest leaves `max_cluster_size == 0` or `min_compute_sms == 0`
+/// (including legacy cores exported before graph SM-budget metadata was recorded) has its kernel
+/// node records scanned to fold per-node `node_required_compute_sms(reserve_sms, min_compute_sms)`
+/// into `min_compute_sms` and (when `max_cluster_size == 0`) extract
+/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` so Green Context SM partitioning knows the required SM
+/// floor and maximum explicitly recorded regular cluster size upfront.
 fn resolve_compute_graph_bounds<F: payload::Files>(
     files: &F,
     core: &Core,
@@ -6630,15 +6765,26 @@ fn resolve_compute_graph_bounds<F: payload::Files>(
         min_compute_sms = min_compute_sms.max(graph.min_compute_sms);
         if graph.max_cluster_size > 0 {
             max_cluster_size = max_cluster_size.max(graph.max_cluster_size);
-        } else if graph.node_count > 0 {
+        }
+        if (graph.max_cluster_size == 0 || graph.min_compute_sms == 0) && graph.node_count > 0 {
             let mut records = files.records(core, &graph.resource)?;
             for _ in 0..graph.node_count {
                 let node = protobuf::node(records.read()?)?;
-                if let Node::Kernel { attributes, .. } = &node {
-                    for attribute in attributes {
-                        if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
-                            let cluster_size = cluster_size_from_attribute(attribute)?;
-                            max_cluster_size = max_cluster_size.max(cluster_size);
+                if let Node::Kernel {
+                    attributes,
+                    reserve_sms,
+                    min_compute_sms: node_min_sms,
+                    ..
+                } = &node
+                {
+                    min_compute_sms = min_compute_sms
+                        .max(node_required_compute_sms(*reserve_sms, *node_min_sms)?);
+                    if graph.max_cluster_size == 0 {
+                        for attribute in attributes {
+                            if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+                                let cluster_size = cluster_size_from_attribute(attribute)?;
+                                max_cluster_size = max_cluster_size.max(cluster_size);
+                            }
                         }
                     }
                 }
@@ -7820,6 +7966,8 @@ mod peer_usage_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert_eq!(
             node_peer_usage(
@@ -7845,6 +7993,8 @@ mod peer_usage_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert_eq!(
             node_peer_usage(
@@ -7883,6 +8033,8 @@ mod peer_usage_tests {
                 },
             }],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert_eq!(
             node_peer_usage(
@@ -7908,6 +8060,8 @@ mod peer_usage_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert_eq!(
             node_peer_usage(
@@ -7933,6 +8087,8 @@ mod peer_usage_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert_eq!(
             node_peer_usage(
@@ -8171,6 +8327,8 @@ mod peer_usage_tests {
                         shared: 0,
                         arguments: vec![],
                         cooperative_grid_policy: 0,
+                        reserve_sms: 0,
+                        min_compute_sms: 0,
                         attributes: vec![protobuf::wire::Attribute {
                             id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                             value: Some(protobuf::wire::Blob { data, relocations }),
@@ -8217,6 +8375,8 @@ mod peer_usage_tests {
                     shared: 0,
                     arguments: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                     attributes: vec![protobuf::wire::Attribute {
                         id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                         value: Some(protobuf::wire::Blob {
@@ -8688,6 +8848,8 @@ mod peer_usage_tests {
                     shared: 0,
                     arguments: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                     attributes: vec![protobuf::wire::Attribute {
                         id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                         value: Some(protobuf::wire::Blob {
@@ -13210,6 +13372,8 @@ mod early_tuning_tests {
             ],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert!(!node_unready_usage(
             &clean_kernel,
@@ -13230,6 +13394,8 @@ mod early_tuning_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert!(node_unready_usage(
             &sub_span_kernel,
@@ -13259,6 +13425,8 @@ mod early_tuning_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert!(node_unready_usage(
             &inline_kv,
@@ -13306,6 +13474,8 @@ mod early_tuning_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert!(node_unready_usage(
             &mc_reloc,
@@ -13352,6 +13522,8 @@ mod early_tuning_tests {
             }],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert!(node_unready_usage(
             &mc_tma,
@@ -13382,6 +13554,8 @@ mod early_tuning_tests {
                 }],
                 attributes: vec![],
                 cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+                reserve_sms: 0,
+                min_compute_sms: 0,
             };
             assert!(
                 node_unready_usage(
@@ -14012,6 +14186,8 @@ mod early_tuning_tests {
             arguments: vec![],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         let coop_kernel = Node::Kernel {
             function: 0,
@@ -14021,6 +14197,8 @@ mod early_tuning_tests {
             arguments: vec![],
             attributes: vec![],
             cooperative_grid_policy: CooperativeGridPolicy::Fixed,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         let batch_op = Node::BatchMemOp {
             ops: vec![BatchMemOpKind::Barrier { flags: 0 }],
@@ -14082,6 +14260,8 @@ mod early_tuning_tests {
                 },
             ],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         let nonzero_cluster_kernel = Node::Kernel {
             function: 0,
@@ -14101,6 +14281,8 @@ mod early_tuning_tests {
                 },
             }],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         let nonzero_coop_attr_kernel = Node::Kernel {
             function: 0,
@@ -14120,6 +14302,8 @@ mod early_tuning_tests {
                 },
             }],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         let graphs_only_attr_kernel = Node::Kernel {
             function: 0,
@@ -14135,6 +14319,8 @@ mod early_tuning_tests {
                 },
             }],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
         assert!(can_launch_direct(&[Node::Empty, plain_kernel, forwardable_attr_kernel]));
         assert!(!can_launch_direct(&[nonzero_cluster_kernel]));
@@ -14157,6 +14343,8 @@ mod early_tuning_tests {
                 value: Blob { data, relocations },
             }],
             cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
         };
 
         // Literal all-zero 64-byte attribute 11 with no relocations remains on the zero-QMD

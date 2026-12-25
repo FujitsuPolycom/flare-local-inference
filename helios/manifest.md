@@ -76,13 +76,16 @@ persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
 non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
 both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
-explicit structured compute group. Before reserving virtual addresses for a
-partitioned load, Helios resolves the maximum `min_compute_sms` and
-`max_cluster_size` across non-worker graphs. For each graph with zero
-`max_cluster_size`, it scans recorded regular cluster dimensions (attribute 4).
-Structured partitions must also satisfy the required co-scheduled alignment;
-both bounds and per-node cluster dimensions are also enforced against the
-physical device's SM count when no green context partition is active.
+explicit structured compute group. Before reserving virtual addresses for a partitioned load, Helios resolves the
+maximum `min_compute_sms` and `max_cluster_size` across non-worker graphs. For
+each graph with zero `max_cluster_size` or zero `min_compute_sms`, it scans
+recorded kernel node records, folding per-node `reserve_sms` and
+`min_compute_sms` requirements into `min_compute_sms` and (when
+`max_cluster_size` is zero) scanning recorded regular cluster dimensions
+(attribute 4). Structured partitions must also satisfy the required co-scheduled
+alignment; graph bounds, per-node SM bounds, and per-node cluster dimensions are
+also enforced against the physical device's SM count when no green context
+partition is active.
 
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context. Modules load on the primary
@@ -96,11 +99,17 @@ one null-stream retry in the same context. If setting a kernel-node attribute
 or instantiating a partitioned graph rejects the cluster size (912), the loader
 reports the graph and partition geometry.
 
-Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
-`active_clusters * regular_cluster_size` for clustered cooperative nodes on a
-count-based compute partition. Helios resolves cooperative residency proactively
-when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` on both partitioned and
-unpartitioned loads. `FIXED` rejects oversized grids or
+Cooperative capacity is `blocks_per_sm * usable_sms`, where `usable_sms =
+avail_sms - kernel.reserve_sms`, limited further to `active_clusters *
+regular_cluster_size` for clustered cooperative nodes on a count-based compute
+partition. Each `Kernel` node may declare per-launch `reserve_sms` (cooperative
+kernels only; SMs left unscheduled for concurrent side-stream work during
+clamping) and `min_compute_sms` (minimum compute-partition SMs required by that
+launch; defaults to `0` on legacy cores). Every kernel node must satisfy
+`avail_sms >= reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0` or
+`avail_sms >= min_compute_sms` otherwise. Helios resolves cooperative residency
+proactively when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` on both partitioned
+and unpartitioned loads. `FIXED` rejects oversized grids or
 `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` rather than changing them.
 `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the largest axis; when a
 regular (or compile-time required) cluster dimension applies, Helios validates

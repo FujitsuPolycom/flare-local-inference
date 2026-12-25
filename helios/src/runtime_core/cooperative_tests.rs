@@ -170,6 +170,191 @@ fn plan_cooperative_grid_enforces_fixed_policy_and_clamps_clampable_or_legacy() 
 }
 
 #[test]
+fn plan_cooperative_grid_with_sm_budget_preserves_reserve_sms_and_enforces_min_compute_sms() {
+    // 188-SM export with reserve_sms=4 (grid=184, 1 block/SM):
+    // - On 188-SM GPU: usable_sms=184 -> grid fits untouched.
+    // - On 170-SM RTX 5090: usable_sms=166 -> clamps from 184 to 166, preserving 4 SMs free.
+    // - On 110-SM RTX PRO 5000: usable_sms=106 -> clamps from 184 to 106, preserving 4 SMs free.
+    // - On 40-SM Green Context: usable_sms=36 -> clamps from 184 to 36, preserving 4 SMs free.
+    assert_eq!(
+        plan_cooperative_grid_with_sm_budget(
+            [184, 1, 1],
+            1,
+            188,
+            4,
+            1,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "prefill",
+            "moe_kernel",
+            "",
+            None,
+            None,
+        )
+        .unwrap(),
+        None,
+    );
+    assert_eq!(
+        plan_cooperative_grid_with_sm_budget(
+            [184, 1, 1],
+            1,
+            170,
+            4,
+            1,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "prefill",
+            "moe_kernel",
+            "",
+            None,
+            None,
+        )
+        .unwrap(),
+        Some([166, 1, 1]),
+    );
+    assert_eq!(
+        plan_cooperative_grid_with_sm_budget(
+            [184, 1, 1],
+            1,
+            110,
+            4,
+            1,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "prefill",
+            "moe_kernel",
+            "",
+            None,
+            None,
+        )
+        .unwrap(),
+        Some([106, 1, 1]),
+    );
+    assert_eq!(
+        plan_cooperative_grid_with_sm_budget(
+            [184, 1, 1],
+            1,
+            40,
+            4,
+            1,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "prefill",
+            "moe_kernel",
+            "",
+            None,
+            None,
+        )
+        .unwrap(),
+        Some([36, 1, 1]),
+    );
+
+    // Multi-CTA/SM cooperative kernel scales usable_sms * blocks_per_sm.
+    assert_eq!(
+        plan_cooperative_grid_with_sm_budget(
+            [368, 1, 1],
+            2,
+            110,
+            4,
+            1,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "decode",
+            "w4a16_fused",
+            "",
+            None,
+            None,
+        )
+        .unwrap(),
+        Some([212, 1, 1]),
+    );
+
+    // Fixed policy with reserve_sms rejects when grid exceeds usable_sms * blocks_per_sm.
+    let fixed_err = plan_cooperative_grid_with_sm_budget(
+        [184, 1, 1],
+        1,
+        184,
+        4,
+        1,
+        None,
+        CooperativeGridPolicy::Fixed,
+        false,
+        "prefill",
+        "fixed_coop",
+        "",
+        None,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(fixed_err.contains("fixed-grid cooperative kernel fixed_coop"));
+    assert!(fixed_err.contains("exceeding resident capacity 180"));
+
+    // Partition with avail_sms < reserve_sms + max(1, min_compute_sms) fails closed.
+    let floor_err = plan_cooperative_grid_with_sm_budget(
+        [16, 1, 1],
+        1,
+        19,
+        4,
+        16,
+        None,
+        CooperativeGridPolicy::ClampLargestAxis,
+        false,
+        "prefill",
+        "moe_kernel",
+        "; use --lossless-kv-compression cpu",
+        None,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(floor_err.contains("requires at least 20 compute SMs"));
+    assert!(floor_err.contains("min_compute_sms=16, reserve_sms=4"));
+    assert!(floor_err.contains("--lossless-kv-compression cpu"));
+
+    // reserve_sms >= avail_sms fails closed even when min_compute_sms == 0.
+    let reserve_err = plan_cooperative_grid_with_sm_budget(
+        [4, 1, 1],
+        1,
+        4,
+        4,
+        0,
+        None,
+        CooperativeGridPolicy::ClampLargestAxis,
+        false,
+        "prefill",
+        "moe_kernel",
+        "",
+        None,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(reserve_err.contains("requires at least 5 compute SMs"));
+}
+
+#[test]
+fn validate_kernel_sm_bounds_enforces_per_node_min_and_reserve_sms() {
+    validate_kernel_sm_bounds("g", 0, "k", 0, 0, 48, "device", "").unwrap();
+    validate_kernel_sm_bounds("g", 1, "k", 4, 1, 48, "partition", "").unwrap();
+    let err = validate_kernel_sm_bounds("g", 2, "streamk", 0, 188, 170, "device", "")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("graph g node 2 kernel streamk requires at least 188 compute SMs"));
+    assert!(err.contains("device has 170 SMs"));
+
+    let overflow = validate_kernel_sm_bounds("g", 3, "k", u32::MAX, 1, 188, "device", "")
+        .unwrap_err()
+        .to_string();
+    assert!(overflow.contains("overflows u32"));
+}
+
+#[test]
 #[ignore = "requires FLARE_COOPERATIVE_TEST_CORE exported by cooperative_core_fixture.py on the assigned GPU"]
 fn oversized_cooperative_grids_replay_at_device_capacity() {
     let root =

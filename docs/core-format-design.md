@@ -193,8 +193,11 @@ Two rank-body mechanisms support mixed residency and slab sharing:
   sibling strided fields so interleaved column-sharded weights and shared
   4 KiB-aligned payload slabs load without overlap or host repacking.
 - `Graph` records optional per-graph SM bounds (`min_compute_sms`,
-  `max_cluster_size`, with `0` meaning unspecified), validated against the
-  active Green Context partition or physical device SM count.
+  `max_cluster_size`, with `0` meaning unspecified), and each `Kernel` node
+  records optional per-launch `reserve_sms` (cooperative kernels only) and
+  `min_compute_sms` fields (`0` meaning unspecified on legacy cores), all
+  validated against the active Green Context compute partition or physical
+  device SM count.
 - `ExternalExtentTable` binds an `Execution.async_transfers` channel name to a
   `Weights`-role directory payload and ordered `Weights`-role segment slices.
   Each directory entry is 24 little-endian bytes (`segment_index: u32`,

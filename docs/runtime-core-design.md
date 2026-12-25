@@ -742,10 +742,14 @@ exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
 `min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
-with a zero `max_cluster_size` (including legacy cores), it scans recorded
-regular cluster dimensions (attribute 4). SM bounds apply to the compute
-partition, or to the physical device for unpartitioned loads. Structured splits
-must also satisfy the required co-scheduled alignment.
+with zero `max_cluster_size` or zero `min_compute_sms` (including legacy cores),
+it scans recorded kernel node records, folding per-node SM requirements
+(`reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0`, or
+`min_compute_sms` otherwise) into `min_compute_sms` and (when `max_cluster_size`
+is zero) extracting recorded regular cluster dimensions (attribute 4). Graph and
+per-node SM bounds apply to the compute partition, or to the physical device for
+unpartitioned loads. Structured splits must also satisfy the required
+co-scheduled alignment.
 
 On a count-based compute partition, a regular cluster wider than the reported
 alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)
@@ -758,13 +762,17 @@ load. If setting a kernel-node attribute or instantiating a partitioned graph re
 `CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
 partition geometry. This status does not trigger an occupancy retry.
 
-Cooperative grid capacity in CTAs is `blocks_per_sm * available_sms`. For a
+Cooperative grid capacity in CTAs is `blocks_per_sm * usable_sms`, where
+`usable_sms = available_sms - kernel.reserve_sms` (`reserve_sms > 0` is valid
+only on cooperative kernels and excludes the node from direct launch). Every
+kernel node must satisfy `available_sms >= reserve_sms + max(1, min_compute_sms)`
+when `reserve_sms > 0`, or `available_sms >= min_compute_sms` otherwise. For a
 clustered cooperative node on a count-based compute partition, capacity is the
-lesser of that bound and `active_clusters * regular_cluster_size`. Helios
-resolves cooperative residency proactively on both partitioned and unpartitioned
-loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than waiting for
-deferred instantiation errors). `FIXED` preserves the captured grid (for
-example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
+lesser of `blocks_per_sm * usable_sms` and `active_clusters * regular_cluster_size`.
+Helios resolves cooperative residency proactively on both partitioned and
+unpartitioned loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than
+waiting for deferred instantiation errors). `FIXED` preserves the captured grid
+(for example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
 capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`. `CLAMP_LARGEST_AXIS` and
 legacy `UNSPECIFIED` reduce only the largest axis; when a regular (or
 compile-time required) cluster dimension applies, Helios validates recorded

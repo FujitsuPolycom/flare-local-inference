@@ -344,6 +344,8 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
                     })
                 })?,
                 cooperative_grid_policy,
+                reserve_sms: value.reserve_sms,
+                min_compute_sms: value.min_compute_sms,
             }
         }
         Operation::Memset(value) => Node::Memset {
@@ -2775,25 +2777,54 @@ mod payload_tests {
             }),
         };
 
-        let make_wire_node = |policy: i32, with_coop: bool| wire::Node {
-            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
-                function: 0,
-                grid: vec![64, 2, 1],
-                block: vec![128, 1, 1],
-                shared: 0,
-                arguments: vec![],
-                attributes: if with_coop { vec![coop_attr.clone()] } else { vec![] },
-                cooperative_grid_policy: policy,
-            })),
-        };
+        let make_wire_node_sm =
+            |policy: i32, with_coop: bool, reserve_sms: u32, min_compute_sms: u32| wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![64, 2, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: if with_coop {
+                        vec![coop_attr.clone()]
+                    } else {
+                        vec![]
+                    },
+                    cooperative_grid_policy: policy,
+                    reserve_sms,
+                    min_compute_sms,
+                })),
+            };
+        let make_wire_node = |policy: i32, with_coop: bool| make_wire_node_sm(policy, with_coop, 0, 0);
 
-        // Legacy wire bytes omitting tag 7 decode to Unspecified.
+        // Legacy wire bytes omitting tags 7, 8, 9 decode to Unspecified, 0, 0.
         let legacy_bytes = make_wire_node(0, true).encode_to_vec();
         let decoded_legacy = node(wire::Node::decode(legacy_bytes.as_slice()).unwrap()).unwrap();
         assert!(matches!(
             decoded_legacy,
             Node::Kernel {
                 cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+                ..
+            }
+        ));
+
+        // Per-node reserve_sms and min_compute_sms round-trip cleanly.
+        let sm_bytes = make_wire_node_sm(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            true,
+            4,
+            16,
+        )
+        .encode_to_vec();
+        let decoded_sm = node(wire::Node::decode(sm_bytes.as_slice()).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_sm,
+            Node::Kernel {
+                cooperative_grid_policy: CooperativeGridPolicy::ClampLargestAxis,
+                reserve_sms: 4,
+                min_compute_sms: 16,
                 ..
             }
         ));
@@ -2866,6 +2897,33 @@ mod payload_tests {
         ))
         .unwrap();
         assert!(core.validate_node(&invalid_clamp).is_err());
+
+        // Non-cooperative kernel with reserve_sms > 0 fails Core::validate_node;
+        // non-cooperative kernel with min_compute_sms > 0 and reserve_sms == 0 is valid.
+        let valid_noncoop_min = node(make_wire_node_sm(0, false, 0, 8)).unwrap();
+        core.validate_node(&valid_noncoop_min).unwrap();
+        let valid_coop_reserve = node(make_wire_node_sm(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            true,
+            4,
+            1,
+        ))
+        .unwrap();
+        core.validate_node(&valid_coop_reserve).unwrap();
+        let invalid_noncoop_reserve = node(make_wire_node_sm(0, false, 4, 1)).unwrap();
+        let reserve_err = core
+            .validate_node(&invalid_noncoop_reserve)
+            .unwrap_err()
+            .to_string();
+        assert!(reserve_err.contains("reserve_sms requires a cooperative kernel launch attribute"));
+        let overflow_reserve = node(make_wire_node_sm(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            true,
+            u32::MAX,
+            1,
+        ))
+        .unwrap();
+        assert!(core.validate_node(&overflow_reserve).is_err());
     }
 
     #[test]

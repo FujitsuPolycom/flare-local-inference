@@ -574,15 +574,22 @@ def test_priming_owners_retain_arena_instead_of_transient_views():
 
 def test_arena_reserve_sms_floor_and_bidirectional_parallel_enforcement():
     arena = ScratchArena("cpu", min_reserve_sms=2)
+    assert arena.min_reserve_sms == 2
     assert arena.reserve_sms_floor == 2
     assert arena.resolve_reserve_sms(0) == 2
     assert arena.resolve_reserve_sms(6) == 6
 
     plan_a, plan_b, plan_c = SimpleNamespace(name="a"), SimpleNamespace(name="b"), SimpleNamespace(name="c")
-    # Parallel overlap before cooperative registration raises the floor and rejects undersized plans.
+    # Parallel overlap before cooperative registration raises the high-water mark and
+    # enforces the edge requirement on participating plans without leaking into unrelated plans.
     arena.register_parallel(plan_a, plan_b, reserve_sms=4)
+    assert arena.min_reserve_sms == 2
     assert arena.reserve_sms_floor == 4
-    assert arena.resolve_reserve_sms(0) == 4
+    assert arena.parallel_reserve_sms(plan_a) == 4
+    assert arena.parallel_reserve_sms(plan_c) == 0
+    assert arena.resolve_reserve_sms(0) == 2
+    assert arena.resolve_reserve_sms(0, plan=plan_c) == 2
+    assert arena.resolve_reserve_sms(0, plan=plan_a) == 4
     with pytest.raises(ValueError, match="requires reserve_sms >= 4"):
         arena.register_cooperative_plan(plan_a, reserve_sms=2)
     arena.register_cooperative_plan(plan_a, reserve_sms=4)
@@ -605,7 +612,9 @@ def test_arena_reserve_sms_floor_and_bidirectional_parallel_enforcement():
     with pytest.raises(ValueError, match="below required floor 6"):
         arena.require_reserve_sms(6)
     arena.require_reserve_sms(4)
+    assert arena.min_reserve_sms == 4
     assert arena.reserve_sms_floor == 4
+    assert arena.resolve_reserve_sms(0) == 4
 
     arena.freeze()
     with pytest.raises(RuntimeError, match="frozen"):
@@ -615,17 +624,33 @@ def test_arena_reserve_sms_floor_and_bidirectional_parallel_enforcement():
     arena.finalize()
     arena.release_preparation()
     assert not arena._cooperative_plans and not arena._parallel_reserve_sms
+    assert arena.min_reserve_sms == 0
     assert arena.reserve_sms_floor == 0
 
 
 def test_arena_reserve_sms_validation_and_serial_mode():
     serial = ScratchArena("cpu", overlap=False, min_reserve_sms=4)
+    assert serial.min_reserve_sms == 0
     assert serial.reserve_sms_floor == 0
+    assert serial.parallel_reserve_sms(SimpleNamespace()) == 0
     assert serial.resolve_reserve_sms(0) == 0
     assert serial.resolve_reserve_sms(3) == 3
     serial.register_cooperative_plan(SimpleNamespace(), reserve_sms=0)
     with pytest.raises(RuntimeError, match="stream overlap is disabled"):
         serial.require_reserve_sms(2)
+
+    # Unrelated parallel edges on an overlap arena must not leak into serial plans with min_reserve_sms=0.
+    scoped = ScratchArena("cpu", overlap=True)
+    serial_plan, edge_a, edge_b = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    scoped.register_parallel(edge_a, edge_b, reserve_sms=4)
+    assert scoped.min_reserve_sms == 0
+    assert scoped.reserve_sms_floor == 4
+    assert scoped.resolve_reserve_sms(0) == 0
+    assert scoped.resolve_reserve_sms(0, plan=serial_plan) == 0
+    assert scoped.resolve_reserve_sms(0, plan=edge_a) == 4
+    scoped.register_cooperative_plan(serial_plan, reserve_sms=0)
+    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+        scoped.register_parallel(serial_plan, edge_b, reserve_sms=4)
 
     arena = ScratchArena("cpu")
     for bad in (-1, True, False, 1.5, "4"):

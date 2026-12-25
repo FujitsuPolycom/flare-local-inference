@@ -723,3 +723,258 @@ def test_capture_forwards_records_cooperative_grid_policies_and_validates(monkey
     graphs["plain"]._flare_cooperative_grid_policies = {123: ["fixed"]}
     with pytest.raises(ValueError, match="unsupported cooperative_grid_policy"):
         _graphs({"plain": graphs["plain"]})
+
+
+def test_capture_forwards_records_per_node_kernel_sm_bindings_and_export_gate(monkeypatch, recorder):
+    from ignition.runtime_patches.static_triton import record_cooperative_kernel_capture
+
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+    )
+    _patch_export_capture(monkeypatch, stream)
+
+    def multi_launch_forward():
+        # Same CUfunction launched twice with different CUgraphNode handles and reserve_sms.
+        record_cooperative_kernel_capture(
+            0x1234,
+            policy="clamp_largest_axis",
+            reserve_sms=4,
+            min_compute_sms=1,
+            node=0x7001,
+        )
+        record_cooperative_kernel_capture(
+            0x1234,
+            policy="clamp_largest_axis",
+            reserve_sms=0,
+            min_compute_sms=1,
+            node=0x7002,
+        )
+
+    graphs, _ = capture.capture_forwards(
+        {"mixed": multi_launch_forward},
+        {"mixed": SimpleNamespace(kind="prefill")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    assert graphs["mixed"]._flare_min_compute_sms == 5
+    assert graphs["mixed"]._flare_kernel_sm_bindings == (
+        {
+            "node": 0x7001,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 4,
+            "min_compute_sms": 1,
+        },
+        {
+            "node": 0x7002,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 0,
+            "min_compute_sms": 1,
+        },
+    )
+    expected_flags = (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+    assert _graphs(graphs, max_irreducible_min_compute_sms=110) == [
+        dict(
+            name="mixed",
+            graph=11,
+            instantiate_flags=expected_flags,
+            min_compute_sms=5,
+            kernel_sm_bindings=[
+                {
+                    "node": 0x7001,
+                    "function": 0,
+                    "policy": "clamp_largest_axis",
+                    "reserve_sms": 4,
+                    "min_compute_sms": 1,
+                },
+                {
+                    "node": 0x7002,
+                    "function": 0,
+                    "policy": "clamp_largest_axis",
+                    "reserve_sms": 0,
+                    "min_compute_sms": 1,
+                },
+            ],
+            max_irreducible_min_compute_sms=110,
+        )
+    ]
+
+    graphs["mixed"]._flare_kernel_sm_bindings = ({"node": 0, "function": 0, "reserve_sms": 0, "min_compute_sms": 1},)
+    with pytest.raises(ValueError, match="requires a positive node or function handle"):
+        _graphs({"mixed": graphs["mixed"]})
+    graphs["mixed"]._flare_kernel_sm_bindings = ({"node": 1, "reserve_sms": -1, "min_compute_sms": 1},)
+    with pytest.raises(ValueError, match="reserve_sms must be a nonnegative integer"):
+        _graphs({"mixed": graphs["mixed"]})
+    graphs["mixed"]._flare_kernel_sm_bindings = ({"node": 1, "reserve_sms": 0, "min_compute_sms": 1},)
+    for bad_gate in (True, "110", -1, {"mixed": True}, {"mixed": "110"}):
+        with pytest.raises(ValueError, match="max_irreducible_min_compute_sms must be a nonnegative integer"):
+            _graphs({"mixed": graphs["mixed"]}, max_irreducible_min_compute_sms=bad_gate)
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and an assigned CUDA_VISIBLE_DEVICES",
+)
+def test_live_cuda_capture_frontier_node_attribution_and_heliopause_export(tmp_path):
+    import ctypes as C
+    import os
+    from pathlib import Path
+    import struct
+    import subprocess
+    import sys
+
+    from cuda.bindings import driver as cuda
+    from ignition.preparation import runtime_core_pb2 as pb
+    from ignition.preparation.core_file import read_sources_record
+    from ignition.preparation.runtime_core import Allocation, Argument, Kernel, RuntimeCore
+    from ignition.runtime_patches.static_triton import (
+        record_cooperative_kernel_capture,
+        track_capture_kernel_sm_bindings,
+    )
+
+    assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign CUDA_VISIBLE_DEVICES before running GPU tests"
+    out = torch.zeros(4, dtype=torch.int32, device="cuda")
+    major, minor = torch.cuda.get_device_capability(0)
+    cu_src = tmp_path / "coop_attr.cu"
+    cubin = tmp_path / "coop_attr.cubin"
+    cu_src.write_text(
+        'extern "C" __global__ void record_slot(int* out, int slot) {\n'
+        "    if (threadIdx.x == 0 && blockIdx.x == 0) out[slot] = gridDim.x;\n"
+        "}\n"
+    )
+    nvcc = next(
+        (p for p in ("/usr/local/cuda-13.2/bin/nvcc", "/opt/cuda/bin/nvcc") if Path(p).exists()),
+        "nvcc",
+    )
+    subprocess.run(
+        [nvcc, "--cubin", "-O3", f"-arch=sm_{major}{minor}", str(cu_src), "-o", str(cubin)],
+        check=True,
+    )
+
+    err, mod = cuda.cuModuleLoad(str(cubin).encode())
+    assert err == cuda.CUresult.CUDA_SUCCESS
+    err, fn = cuda.cuModuleGetFunction(mod, b"record_slot")
+    assert err == cuda.CUresult.CUDA_SUCCESS
+    fn_handle = int(fn)
+
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+
+    out_ptr = C.c_uint64(out.data_ptr())
+    slot0 = C.c_int32(0)
+    slot1 = C.c_int32(1)
+    args0 = (C.c_void_p * 2)(C.addressof(out_ptr), C.addressof(slot0))
+    args1 = (C.c_void_p * 2)(C.addressof(out_ptr), C.addressof(slot1))
+
+    # Warm up the stream before graph capture.
+    torch.cuda.synchronize()
+    with track_capture_kernel_sm_bindings() as sm_bindings:
+        with torch.cuda.graph(graph, stream=stream):
+            (err,) = cuda.cuLaunchCooperativeKernel(
+                fn, 4, 1, 1, 32, 1, 1, 0, cuda.CUstream(stream.cuda_stream), C.addressof(args0)
+            )
+            assert err == cuda.CUresult.CUDA_SUCCESS
+            record_cooperative_kernel_capture(
+                fn_handle,
+                policy="clamp_largest_axis",
+                reserve_sms=4,
+                min_compute_sms=1,
+                stream=stream,
+            )
+            (err,) = cuda.cuLaunchCooperativeKernel(
+                fn, 4, 1, 1, 32, 1, 1, 0, cuda.CUstream(stream.cuda_stream), C.addressof(args1)
+            )
+            assert err == cuda.CUresult.CUDA_SUCCESS
+            record_cooperative_kernel_capture(
+                fn_handle,
+                policy="clamp_largest_axis",
+                reserve_sms=0,
+                min_compute_sms=2,
+                stream=stream,
+            )
+
+    assert len(sm_bindings) == 2
+    node0 = sm_bindings[0]["node"]
+    node1 = sm_bindings[1]["node"]
+    assert isinstance(node0, int) and node0 > 0
+    assert isinstance(node1, int) and node1 > 0
+    assert node0 != node1
+
+    err_c, _, count = cuda.cuGraphGetNodes(cuda.CUgraph(graph.raw_cuda_graph()), 0)
+    assert err_c == cuda.CUresult.CUDA_SUCCESS and count == 2
+    err_n, graph_nodes, _ = cuda.cuGraphGetNodes(cuda.CUgraph(graph.raw_cuda_graph()), count)
+    assert err_n == cuda.CUresult.CUDA_SUCCESS
+    assert {node0, node1} == {int(n) for n in graph_nodes}
+
+    graph._flare_kernel_sm_bindings = tuple(sm_bindings)
+    graph.instantiate()
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "helios/tests"))
+    try:
+        from fixture_frontend import server_config
+    finally:
+        sys.path.pop(0)
+
+    core = RuntimeCore(
+        allocations=[Allocation("out", out.data_ptr(), out.numel() * 4, initialize="zero")],
+        modules={"coop_attr": cubin},
+        kernels=[Kernel(fn_handle, "coop_attr", (Argument(8), Argument(4)))],
+    )
+    stage = tmp_path / "rank.json"
+    core.write(
+        stage,
+        {"step": graph},
+        sources=True,
+        server=server_config(tmp_path),
+        max_irreducible_min_compute_sms=16,
+    )
+    index, locate, _ = read_sources_record(stage)
+    bundle = index.ranks[0]
+    g_entry = bundle.graphs[0]
+    assert g_entry.min_compute_sms == 5
+    span = bundle.resources[g_entry.resource]
+    source_path, offset, length = locate(span)[0]
+    with source_path.open("rb") as fh:
+        fh.seek(offset)
+        raw = fh.read(length)
+    pos = 0
+    kernels = []
+    for _ in range(g_entry.node_count):
+        (rec_len,) = struct.unpack_from("<I", raw, pos)
+        pos += 4
+        node_pb = pb.Node.FromString(raw[pos : pos + rec_len])
+        pos += rec_len
+        if node_pb.WhichOneof("operation") == "kernel":
+            kernels.append(node_pb.kernel)
+    assert len(kernels) == 2
+    observed = sorted(
+        (k.cooperative_grid_policy, k.reserve_sms, k.min_compute_sms) for k in kernels
+    )
+    assert observed == [
+        (pb.COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS, 0, 2),
+        (pb.COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS, 4, 1),
+    ]
+
+    # Export ceiling below node0's required 5 SMs fails closed via Heliopause.
+    with pytest.raises(RuntimeError, match="exceeding export ceiling 4"):
+        core.write(
+            tmp_path / "rank_fail.json",
+            {"step": graph},
+            sources=True,
+            server=server_config(tmp_path),
+            max_irreducible_min_compute_sms=4,
+        )
+
+    cuda.cuModuleUnload(mod)
