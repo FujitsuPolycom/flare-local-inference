@@ -188,7 +188,9 @@ Two rank-body mechanisms support mixed residency and slab sharing:
 - `StridedInitializer` scatters 2D or 3D (`inner_count`, `inner_source_stride`,
   `inner_destination_stride`) fixed-stride per-record fields from a `Weights` or
   `TunedWeights` payload directly into fixed `Device` or `MappedHost`
-  allocations via `cuMemcpy2DAsync_v2`, with `O(F log F)` periodic
+  allocations via `cuMemcpy2DAsync_v2` (staging narrow `< 256 B` 2D/3D `Device`
+  fields contiguously through a temporary per-rank device bounce buffer before
+  device-to-device `cuMemcpy2DAsync_v2` scatter), with `O(F log F)` periodic
   interleave-family disjointness validation across plain `Initializer`s and
   sibling strided fields so interleaved column-sharded weights and shared
   4 KiB-aligned payload slabs load without overlap or host repacking.
