@@ -385,6 +385,7 @@ mod imp {
         // [16..20] err_flag (u32), [20..24] low_base (u32).
         d_scalars: DeviceBuffer,
         d_batch_meta: DeviceBuffer,
+        d2h_tail_fence: Option<DeviceBuffer>,
         dev_plans: Vec<DevicePlan>,
         h_pinned: PinnedHost,
         d2h_event: Event,
@@ -498,6 +499,7 @@ mod imp {
             if row_plan.id() != page_plan.id() {
                 dev_plans.push(DevicePlan::upload(row_plan, &mut h_meta, stream, event)?);
             }
+            let d2h_tail_fence = stream.alloc_d2h_tail_fence_current().map_err(io_err)?;
 
             Ok(Self {
                 _module: module,
@@ -531,6 +533,7 @@ mod imp {
                 d_crc_part_lens: stream.alloc_device(CRC_BLOCKS * 8).map_err(io_err)?,
                 d_scalars: stream.alloc_device(64).map_err(io_err)?,
                 d_batch_meta: stream.alloc_device(BATCH_META_BYTES).map_err(io_err)?,
+                d2h_tail_fence,
                 dev_plans,
                 h_pinned: stream.mapped_host_buffer(max_pkt).map_err(io_err)?,
                 d2h_event: stream.blocking_event().map_err(io_err)?,
@@ -593,6 +596,9 @@ mod imp {
             for buf in self.workspace_buffers_mut() {
                 freed = freed.saturating_add(buf.release()?);
             }
+            if let Some(fence) = self.d2h_tail_fence.as_mut() {
+                freed = freed.saturating_add(fence.release()?);
+            }
             for plan in &mut self.dev_plans {
                 freed = freed.saturating_add(plan.release()?);
             }
@@ -606,6 +612,9 @@ mod imp {
             let result = (|| -> crate::Result<u64> {
                 for buf in self.workspace_buffers_mut() {
                     allocated = allocated.saturating_add(buf.reallocate()?);
+                }
+                if let Some(fence) = self.d2h_tail_fence.as_mut() {
+                    allocated = allocated.saturating_add(fence.reallocate()?);
                 }
                 for plan in &mut self.dev_plans {
                     allocated = allocated.saturating_add(plan.reallocate()?);
@@ -633,8 +642,37 @@ mod imp {
                 .into_iter()
                 .map(DeviceBuffer::allocated_bytes)
                 .sum();
+            let fence_bytes = self
+                .d2h_tail_fence
+                .as_ref()
+                .map_or(0, DeviceBuffer::allocated_bytes);
             let plans_bytes: usize = self.dev_plans.iter().map(DevicePlan::allocated_bytes).sum();
-            (workspace_bytes + plans_bytes) as u64
+            (workspace_bytes + fence_bytes + plans_bytes) as u64
+        }
+
+        /// Enqueue a pinned D2H copy and, when discrete-Linux PCIe Relaxed Ordering fencing is
+        /// active, follow it with a same-stream 64-byte trailing H2D read so subsequent stream
+        /// events observe coherent host memory.
+        unsafe fn copy_dtoh_fenced(
+            &self,
+            stream: &Stream,
+            dst_host_addr: u64,
+            src_dev: u64,
+            nbytes: usize,
+        ) -> Result<()> {
+            if nbytes == 0 {
+                return Ok(());
+            }
+            unsafe {
+                stream
+                    .copy_dtoh_async(dst_host_addr as usize as *mut c_void, src_dev, nbytes)
+                    .map_err(io_err)?;
+                if let Some(fence) = self.d2h_tail_fence.as_ref() {
+                    crate::cuda::flush_d2h_tail(stream, fence, dst_host_addr, nbytes)
+                        .map_err(io_err)?;
+                }
+            }
+            Ok(())
         }
 
         fn device_plan_index(&self, plan: &GpuPlan) -> Result<usize> {
@@ -1111,9 +1149,12 @@ mod imp {
 
             // 7. Read back 16-byte pinned scalar summary: (total_pkt, orig_crc, stored_crc).
             unsafe {
-                stream
-                    .copy_dtoh_async(self.h_scalars.address() as _, self.d_scalars.ptr(), 16)
-                    .map_err(io_err)?;
+                self.copy_dtoh_fenced(
+                    stream,
+                    self.h_scalars.address() as u64,
+                    self.d_scalars.ptr(),
+                    16,
+                )?;
             }
             sync_stream(stream, event)?;
             let sc = &self.h_scalars.bytes()[..16];
@@ -1133,9 +1174,7 @@ mod imp {
                     self.buf_c.ptr()
                 };
                 unsafe {
-                    stream
-                        .copy_dtoh_async(self.h_pinned.address() as _, lit_src, n)
-                        .map_err(io_err)?;
+                    self.copy_dtoh_fenced(stream, self.h_pinned.address() as u64, lit_src, n)?;
                 }
                 sync_stream(stream, event)?;
                 on_d2h_complete();
@@ -1149,9 +1188,12 @@ mod imp {
             } else {
                 // 8. ONE exact-size pinned D2H of the finished `GKV1/v2` packet.
                 unsafe {
-                    stream
-                        .copy_dtoh_async(self.h_pinned.address() as _, self.buf_b.ptr(), total_pkt)
-                        .map_err(io_err)?;
+                    self.copy_dtoh_fenced(
+                        stream,
+                        self.h_pinned.address() as u64,
+                        self.buf_b.ptr(),
+                        total_pkt,
+                    )?;
                 }
                 sync_stream(stream, event)?;
                 on_d2h_complete();
@@ -1382,13 +1424,12 @@ mod imp {
             let n = plan.original_bytes();
             self.launch_gpu_crc32(self.buf_a.ptr(), 0, n as u64, 0, self.d_scalars.ptr() + 8, stream)?;
             unsafe {
-                stream
-                    .copy_dtoh_async(
-                        (self.h_scalars.address() + 8) as _,
-                        self.d_scalars.ptr() + 8,
-                        12,
-                    )
-                    .map_err(io_err)?;
+                self.copy_dtoh_fenced(
+                    stream,
+                    (self.h_scalars.address() + 8) as u64,
+                    self.d_scalars.ptr() + 8,
+                    12,
+                )?;
             }
             sync_stream(stream, event)?;
             let sc = &self.h_scalars.bytes()[..20];
@@ -1775,13 +1816,12 @@ mod imp {
 
             // 7. Queue compact batch metadata (`1544` bytes) D2H.
             unsafe {
-                stream
-                    .copy_dtoh_async(
-                        self.h_batch_meta.address() as _,
-                        self.d_batch_meta.ptr(),
-                        BATCH_OFF_TOTAL_BYTES + 8,
-                    )
-                    .map_err(io_err)
+                self.copy_dtoh_fenced(
+                    stream,
+                    self.h_batch_meta.address() as u64,
+                    self.d_batch_meta.ptr(),
+                    BATCH_OFF_TOTAL_BYTES + 8,
+                )
             }
         }
 
@@ -1890,13 +1930,12 @@ mod imp {
                 }
                 if total_batch_bytes > 0 {
                     unsafe {
-                        stream
-                            .copy_dtoh_async(
-                                self.h_pinned.address() as _,
-                                self.buf_b.ptr(),
-                                total_batch_bytes,
-                            )
-                            .map_err(io_err)?;
+                        self.copy_dtoh_fenced(
+                            stream,
+                            self.h_pinned.address() as u64,
+                            self.buf_b.ptr(),
+                            total_batch_bytes,
+                        )?;
                     }
                     stream.record(&self.d2h_event).map_err(io_err)?;
                 }
@@ -1960,13 +1999,12 @@ mod imp {
             }
             if total_batch_bytes > 0 {
                 unsafe {
-                    stream
-                        .copy_dtoh_async(
-                            self.h_pinned.address() as _,
-                            self.buf_b.ptr(),
-                            total_batch_bytes,
-                        )
-                        .map_err(io_err)?;
+                    self.copy_dtoh_fenced(
+                        stream,
+                        self.h_pinned.address() as u64,
+                        self.buf_b.ptr(),
+                        total_batch_bytes,
+                    )?;
                 }
                 stream.record(&self.d2h_event).map_err(io_err)?;
                 self.d2h_event.synchronize().map_err(io_err)?;
@@ -2288,20 +2326,18 @@ mod imp {
                 )?;
             }
             unsafe {
-                stream
-                    .copy_dtoh_async(
-                        (self.h_batch_meta.address() + BATCH_OFF_ORIG_CRC) as _,
-                        self.d_batch_meta.ptr() + BATCH_OFF_ORIG_CRC as u64,
-                        batch * 4,
-                    )
-                    .map_err(io_err)?;
-                stream
-                    .copy_dtoh_async(
-                        (self.h_scalars.address() + 16) as _,
-                        self.d_scalars.ptr() + 16,
-                        4,
-                    )
-                    .map_err(io_err)?;
+                self.copy_dtoh_fenced(
+                    stream,
+                    (self.h_batch_meta.address() + BATCH_OFF_ORIG_CRC) as u64,
+                    self.d_batch_meta.ptr() + BATCH_OFF_ORIG_CRC as u64,
+                    batch * 4,
+                )?;
+                self.copy_dtoh_fenced(
+                    stream,
+                    (self.h_scalars.address() + 16) as u64,
+                    self.d_scalars.ptr() + 16,
+                    4,
+                )?;
             }
             sync_stream(stream, event)?;
             let err_val =
@@ -3180,17 +3216,47 @@ mod imp {
                 .unwrap();
             assert_eq!(before_pages.len(), 2);
             assert_eq!(before_row_u.representation, Representation::Packet as i32);
+            let expect_fence = !stream.is_current_device_integrated().unwrap()
+                && crate::cuda::detect_pcie_relaxed_ordering_d2h_fence();
+            assert_eq!(
+                codec.lock().unwrap().d2h_tail_fence.is_some(),
+                expect_fence
+            );
 
-            // 2. Sleep release frees every workspace and plan buffer and stays idempotent.
+            // 2. Sleep release frees every workspace, tail-fence, and plan buffer and stays idempotent.
             let freed = handle.release_device_buffers().unwrap();
             assert_eq!(freed, expected_bytes);
             assert_eq!(codec.lock().unwrap().allocated_device_bytes(), 0);
+            if expect_fence {
+                assert_eq!(
+                    codec
+                        .lock()
+                        .unwrap()
+                        .d2h_tail_fence
+                        .as_ref()
+                        .unwrap()
+                        .ptr(),
+                    0
+                );
+            }
             assert_eq!(handle.release_device_buffers().unwrap(), 0);
 
-            // 3. Wake reallocation restores every workspace and plan table and stays idempotent.
+            // 3. Wake reallocation restores every workspace, tail-fence, and plan table and stays idempotent.
             let restored = handle.reallocate_device_buffers().unwrap();
             assert_eq!(restored, expected_bytes);
             assert_eq!(codec.lock().unwrap().allocated_device_bytes(), expected_bytes);
+            if expect_fence {
+                assert_ne!(
+                    codec
+                        .lock()
+                        .unwrap()
+                        .d2h_tail_fence
+                        .as_ref()
+                        .unwrap()
+                        .ptr(),
+                    0
+                );
+            }
             assert_eq!(handle.reallocate_device_buffers().unwrap(), 0);
 
             // 4. Post-wake encode/decode matches pre-sleep bit-exact across both plans.

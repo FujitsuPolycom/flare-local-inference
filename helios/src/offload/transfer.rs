@@ -316,6 +316,36 @@ pub(crate) fn coalesce_descriptors(descriptors: &mut Vec<Descriptor>, max_batch_
     descriptors.truncate(write + 1);
 }
 
+/// Coalesce contiguous or overlapping `(destination, bytes)` spans before issuing
+/// PCIe Relaxed Ordering D2H tail-fence reads, collapsing multi-plane staging or
+/// page bursts into one non-posted read per contiguous host region.
+fn coalesce_d2h_tail_spans(spans: &mut Vec<(u64, usize)>) {
+    spans.retain(|&(_, size)| size > 0);
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable_by_key(|&(dst, size)| (dst, size));
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let next = spans[read];
+        let prev = &mut spans[write];
+        if let (Some(prev_end), Some(next_end)) = (
+            prev.0.checked_add(prev.1 as u64),
+            next.0.checked_add(next.1 as u64),
+        ) && prev_end >= next.0
+        {
+            let merged_end = prev_end.max(next_end);
+            if let Ok(merged_len) = usize::try_from(merged_end - prev.0) {
+                prev.1 = merged_len;
+                continue;
+            }
+        }
+        write += 1;
+        spans[write] = next;
+    }
+    spans.truncate(write + 1);
+}
+
 /// End of the longest run of descriptors from `start` that one batched copy may carry.
 #[cfg(test)]
 pub(crate) fn batch_end(descriptors: &[Descriptor], start: usize) -> usize {
@@ -441,6 +471,9 @@ pub(super) struct GatedCopies<'a, 'g> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'g>>,
+    direction: Direction,
+    d2h_tail_fence: Option<&'a crate::cuda::DeviceBuffer>,
+    d2h_tail_scratch: &'a mut Vec<(u64, usize)>,
     priority: super::OffloadPriority,
     lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     needs_drain: bool,
@@ -452,8 +485,18 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
+        d2h_tail_fence: Option<&'a crate::cuda::DeviceBuffer>,
+        d2h_tail_scratch: &'a mut Vec<(u64, usize)>,
     ) -> Self {
-        Self::with_lease(stream, event, copy_gate, direction, None)
+        Self::with_lease(
+            stream,
+            event,
+            copy_gate,
+            direction,
+            d2h_tail_fence,
+            d2h_tail_scratch,
+            None,
+        )
     }
 
     pub(super) fn with_lease(
@@ -461,12 +504,18 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
+        d2h_tail_fence: Option<&'a crate::cuda::DeviceBuffer>,
+        d2h_tail_scratch: &'a mut Vec<(u64, usize)>,
         lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Self {
+        d2h_tail_scratch.clear();
         Self {
             stream,
             event,
             copy_gate,
+            direction,
+            d2h_tail_fence,
+            d2h_tail_scratch,
             priority: offload_priority(direction),
             lease,
             needs_drain: false,
@@ -492,12 +541,25 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             let result = (|| -> Result<()> {
                 unsafe {
                     self.stream.copy_batch(destinations, sources, sizes)?;
+                    if self.direction == Direction::Out
+                        && let Some(fence) = self.d2h_tail_fence
+                    {
+                        self.d2h_tail_scratch.clear();
+                        self.d2h_tail_scratch
+                            .extend(destinations.iter().copied().zip(sizes.iter().copied()));
+                        coalesce_d2h_tail_spans(self.d2h_tail_scratch);
+                        for &(dst, size) in self.d2h_tail_scratch.iter() {
+                            crate::cuda::flush_d2h_uva_tail(self.stream, fence, dst, size)?;
+                        }
+                        self.d2h_tail_scratch.clear();
+                    }
                 }
                 self.stream.record(self.event)?;
                 self.event.synchronize()?;
                 Ok(())
             })();
             if result.is_err() {
+                self.d2h_tail_scratch.clear();
                 drain_stream(self.stream, self.event);
             }
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
@@ -509,6 +571,10 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             self.needs_drain = true;
             unsafe {
                 self.stream.copy_batch(destinations, sources, sizes)?;
+            }
+            if self.direction == Direction::Out && self.d2h_tail_fence.is_some() {
+                self.d2h_tail_scratch
+                    .extend(destinations.iter().copied().zip(sizes.iter().copied()));
             }
             Ok(())
         }
@@ -523,6 +589,21 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         mut self,
     ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'g>>> {
         if self.copy_gate.is_none() {
+            if self.direction == Direction::Out
+                && let Some(fence) = self.d2h_tail_fence
+            {
+                coalesce_d2h_tail_spans(self.d2h_tail_scratch);
+                for &(dst, size) in self.d2h_tail_scratch.iter() {
+                    // SAFETY: Every queued D2H destination stays mapped and
+                    // owned until the caller observes completion after this
+                    // method returns, and `fence` lives on `RankWorker` until
+                    // `stream` drains.
+                    unsafe {
+                        crate::cuda::flush_d2h_uva_tail(self.stream, fence, dst, size)?;
+                    }
+                }
+                self.d2h_tail_scratch.clear();
+            }
             self.stream.record(self.event)?;
             self.event.synchronize()?;
         }
@@ -533,6 +614,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
 
 impl Drop for GatedCopies<'_, '_> {
     fn drop(&mut self) {
+        self.d2h_tail_scratch.clear();
         if self.needs_drain {
             drain_stream(self.stream, self.event);
         }
@@ -551,6 +633,8 @@ struct RankWorker {
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
+    d2h_tail_fence: Option<crate::cuda::DeviceBuffer>,
+    d2h_tail_scratch: Vec<(u64, usize)>,
     descriptors: Vec<Descriptor>,
     destinations: Vec<u64>,
     sources: Vec<u64>,
@@ -574,6 +658,7 @@ impl RankWorker {
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
+        let d2h_tail_fence = stream.alloc_d2h_tail_fence(device)?;
         let codec = decode
             .map(|counters| {
                 codec::RankCodec::new(
@@ -597,6 +682,11 @@ impl RankWorker {
             .sum::<usize>()
             * WINDOW_PAGES
             + chunks(geometry.row.unit_bytes);
+        let d2h_tail_scratch = Vec::with_capacity(if d2h_tail_fence.is_some() {
+            window.max(BATCH_ENTRIES)
+        } else {
+            0
+        });
         Ok(Self {
             codec,
             rank,
@@ -606,6 +696,8 @@ impl RankWorker {
             copy_gate,
             stream,
             event,
+            d2h_tail_fence,
+            d2h_tail_scratch,
             descriptors: Vec::with_capacity(window),
             destinations: Vec::with_capacity(BATCH_ENTRIES),
             sources: Vec::with_capacity(BATCH_ENTRIES),
@@ -633,6 +725,8 @@ impl RankWorker {
                     &self.stream,
                     &self.event,
                     copy_gate,
+                    self.d2h_tail_fence.as_ref(),
+                    &mut self.d2h_tail_scratch,
                     job,
                     window,
                 );
@@ -658,6 +752,8 @@ impl RankWorker {
             &self.event,
             copy_gate,
             job.direction,
+            self.d2h_tail_fence.as_ref(),
+            &mut self.d2h_tail_scratch,
             initial_lease,
         );
         let mut start = 0;
@@ -3565,6 +3661,225 @@ mod tests {
                 (4, true),
             ]
         );
+    }
+
+    #[test]
+    fn coalesce_d2h_tail_spans_merges_contiguous_and_preserves_disjoint() {
+        // 1. Contiguous staging spans (8 pages x 4 planes) collapse to 1 span.
+        let staging_base = 0x7f00_1000_0000u64;
+        let mut staging: Vec<(u64, usize)> = (0..32)
+            .map(|i| (staging_base + i * 4096, 4096))
+            .collect();
+        coalesce_d2h_tail_spans(&mut staging);
+        assert_eq!(staging, vec![(staging_base, 32 * 4096)]);
+
+        // 2. Multi-page disjoint spans (4 pages x 8 contiguous planes) collapse to 4 spans.
+        let mut multi_page = Vec::new();
+        for page in [3u64, 0, 2, 1] {
+            let page_base = 0x7f00_2000_0000u64 + page * (1 << 20);
+            for plane in 0..8u64 {
+                multi_page.push((page_base + plane * 8192, 8192));
+            }
+        }
+        coalesce_d2h_tail_spans(&mut multi_page);
+        assert_eq!(
+            multi_page,
+            vec![
+                (0x7f00_2000_0000, 8 * 8192),
+                (0x7f00_2010_0000, 8 * 8192),
+                (0x7f00_2020_0000, 8 * 8192),
+                (0x7f00_2030_0000, 8 * 8192),
+            ]
+        );
+
+        // 3. Unsorted, overlapping, nested, and zero-byte spans coalesce cleanly.
+        let mut mixed = vec![
+            (0x4000, 0),
+            (0x2080, 128),
+            (0x1000, 200),
+            (0x1020, 40),
+            (0x1050, 200),
+            (0x2000, 128),
+            (0x9000, 0),
+        ];
+        coalesce_d2h_tail_spans(&mut mixed);
+        assert_eq!(mixed, vec![(0x1000, 0x118), (0x2000, 256)]);
+
+        // 4. All zero-byte spans empty out; overflowing address stays unmerged for error checks.
+        let mut zeros = vec![(0x1000, 0), (0x2000, 0)];
+        coalesce_d2h_tail_spans(&mut zeros);
+        assert!(zeros.is_empty());
+
+        let mut overflow = vec![(u64::MAX - 16, 32), (0x1000, 64)];
+        coalesce_d2h_tail_spans(&mut overflow);
+        assert_eq!(overflow, vec![(0x1000, 64), (u64::MAX - 16, 32)]);
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn gated_copies_drains_and_releases_lease_on_d2h_tail_fence_error() {
+        use crate::runtime_core::driver::Driver as Loader;
+        const BYTES: usize = 4096;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut dev_src = 0u64;
+        // SAFETY: Driver signatures match cuda.h and every output pointer is valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            loader
+                .check("cuMemAlloc_v2", (loader.allocate)(&mut dev_src, BYTES))
+                .unwrap();
+        }
+        let stream = Stream::open_lowest_priority(context as usize, 0).unwrap();
+        let event = stream.blocking_event().unwrap();
+        let mut host = stream.mapped_host_buffer(BYTES).unwrap();
+        let host_gpu = stream.mapped_address(&host).unwrap() as u64;
+        let src_image: Vec<u8> = (0..BYTES).map(|i| (i as u8).wrapping_mul(17) ^ 0x5A).collect();
+        // SAFETY: `dev_src` is a live `BYTES`-byte device buffer on `context`.
+        unsafe {
+            loader
+                .check(
+                    "cuMemcpyHtoD_v2",
+                    (loader.upload)(dev_src, src_image.as_ptr().cast(), BYTES),
+                )
+                .unwrap();
+        }
+        let mut released_fence = stream
+            .alloc_device(crate::cuda::D2H_TAIL_FENCE_BYTES)
+            .unwrap();
+        released_fence.release().unwrap();
+        assert_eq!(released_fence.ptr(), 0);
+
+        let mut scratch = Vec::with_capacity(8);
+
+        // 1. Ungated `finish_returning_lease` fails closed on released fence, clears scratch,
+        //    and drains the already-enqueued D2H batch in `Drop`.
+        host.bytes_mut().fill(0);
+        {
+            let mut copies = GatedCopies::new(
+                &stream,
+                &event,
+                None,
+                Direction::Out,
+                Some(&released_fence),
+                &mut scratch,
+            );
+            // SAFETY: `host_gpu` and `dev_src` are live non-overlapping `BYTES`-byte ranges.
+            unsafe {
+                copies
+                    .batch(
+                        &[host_gpu, host_gpu + 2048],
+                        &[dev_src, dev_src + 2048],
+                        &[2048, 2048],
+                    )
+                    .unwrap();
+            }
+            let err = copies.finish_returning_lease().unwrap_err();
+            assert!(
+                err.to_string().contains("D2H tail fence"),
+                "unexpected fence error: {err}"
+            );
+        }
+        assert!(scratch.is_empty());
+        assert_eq!(host.bytes(), &src_image[..]);
+
+        // 2. Gated `batch` fails closed on released fence (both fresh and carried urgent leases),
+        //    clears scratch, drains the stream, and releases the `CopyEngineGate` lease so a peer
+        //    graph enters immediately.
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        gate.set_background_urgent(true);
+        gate.set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+        let timed_gate = TimedGate::new(&gate);
+
+        host.bytes_mut().fill(0);
+        {
+            let mut copies = GatedCopies::new(
+                &stream,
+                &event,
+                Some(&timed_gate),
+                Direction::Out,
+                Some(&released_fence),
+                &mut scratch,
+            );
+            let err = unsafe { copies.batch(&[host_gpu], &[dev_src], &[BYTES]) }.unwrap_err();
+            assert!(
+                err.to_string().contains("D2H tail fence"),
+                "unexpected gated fence error: {err}"
+            );
+            // Lease must already be released before `copies` drops.
+            let peer_after_fresh_err = gate.enter_peer_graph().unwrap();
+            drop(peer_after_fresh_err);
+        }
+        assert!(scratch.is_empty());
+        assert_eq!(host.bytes(), &src_image[..]);
+
+        host.bytes_mut().fill(0);
+        {
+            let carried = timed_gate
+                .enter_offload_batch(crate::offload::OffloadPriority::Background)
+                .unwrap();
+            let mut copies = GatedCopies::with_lease(
+                &stream,
+                &event,
+                Some(&timed_gate),
+                Direction::Out,
+                Some(&released_fence),
+                &mut scratch,
+                Some(carried),
+            );
+            let err = unsafe { copies.batch(&[host_gpu], &[dev_src], &[BYTES]) }.unwrap_err();
+            assert!(
+                err.to_string().contains("D2H tail fence"),
+                "unexpected carried-lease fence error: {err}"
+            );
+            // Carried urgent-wave lease must also be released before `copies` drops.
+            let peer_after_carried_err = gate.enter_peer_graph().unwrap();
+            drop(peer_after_carried_err);
+        }
+        assert!(scratch.is_empty());
+        assert_eq!(host.bytes(), &src_image[..]);
+
+        // 3. `Direction::In` ignores the fence completely and leaves scratch untouched.
+        {
+            let mut copies = GatedCopies::new(
+                &stream,
+                &event,
+                Some(&timed_gate),
+                Direction::In,
+                Some(&released_fence),
+                &mut scratch,
+            );
+            unsafe {
+                copies.batch(&[dev_src], &[host_gpu], &[BYTES]).unwrap();
+            }
+            copies.finish().unwrap();
+        }
+        assert!(scratch.is_empty());
+        let peer_after_in = gate.enter_peer_graph().unwrap();
+        drop(peer_after_in);
+
+        drop(released_fence);
+        drop(host);
+        drop(event);
+        drop(stream);
+        // SAFETY: All stream resources on `context` have been dropped.
+        unsafe {
+            loader.check("cuMemFree_v2", (loader.free)(dev_src)).unwrap();
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
     }
 }
 

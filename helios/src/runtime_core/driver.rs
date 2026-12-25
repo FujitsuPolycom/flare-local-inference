@@ -430,6 +430,7 @@ driver! {
     context_set: "cuCtxSetCurrent"(Handle);
     context_pop: "cuCtxPopCurrent_v2"(*mut Handle);
     context_get: "cuCtxGetCurrent"(*mut Handle);
+    context_device: "cuCtxGetDevice"(*mut c_int);
     context_sync: "cuCtxSynchronize"();
     context_destroy: "cuCtxDestroy_v2"(Handle);
     ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange"(*mut c_int, *mut c_int);

@@ -166,6 +166,8 @@ impl RankCodec {
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&TimedGate<'_>>,
+        d2h_tail_fence: Option<&crate::cuda::DeviceBuffer>,
+        d2h_tail_scratch: &mut Vec<(u64, usize)>,
         job: &Job,
         window: &Window,
     ) -> Result<u64> {
@@ -189,6 +191,8 @@ impl RankCodec {
                 stream,
                 event,
                 copy_gate,
+                d2h_tail_fence,
+                d2h_tail_scratch,
                 job,
                 window,
                 &mut stats,
@@ -233,6 +237,8 @@ impl RankCodec {
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&TimedGate<'_>>,
+        d2h_tail_fence: Option<&crate::cuda::DeviceBuffer>,
+        d2h_tail_scratch: &mut Vec<(u64, usize)>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -480,6 +486,8 @@ impl RankCodec {
                         event,
                         copy_gate,
                         Direction::Out,
+                        d2h_tail_fence,
+                        d2h_tail_scratch,
                         &batch_spans,
                         self.cpu.staging_alias,
                     )?;
@@ -551,6 +559,8 @@ impl RankCodec {
                         event,
                         copy_gate,
                         Direction::Out,
+                        d2h_tail_fence,
+                        d2h_tail_scratch,
                         &[(0, spans)],
                         self.cpu.staging_alias,
                     )?;
@@ -660,6 +670,8 @@ impl RankCodec {
             event,
             copy_gate,
             Direction::In,
+            None,
+            &mut Vec::new(),
             batch_spans,
             self.cpu.staging_alias,
         )
@@ -739,6 +751,8 @@ impl RankCodec {
                 event,
                 copy_gate,
                 Direction::In,
+                None,
+                &mut Vec::new(),
                 &[(0, spans)],
                 self.cpu.staging_alias,
             )?;
@@ -1254,16 +1268,26 @@ fn gated_gpu_page_batch_cap(
     batch_cap.min((limit / page_bytes.max(1)).max(1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
     copy_gate: Option<&TimedGate<'_>>,
     direction: Direction,
+    d2h_tail_fence: Option<&crate::cuda::DeviceBuffer>,
+    d2h_tail_scratch: &mut Vec<(u64, usize)>,
     batch: &[(usize, S)],
     host: u64,
 ) -> Result<()> {
     let max_batch = copy_batch_limit_for_gate(direction, copy_gate.map(TimedGate::gate));
-    let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
+    let mut copies = GatedCopies::new(
+        stream,
+        event,
+        copy_gate,
+        direction,
+        d2h_tail_fence,
+        d2h_tail_scratch,
+    );
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();
