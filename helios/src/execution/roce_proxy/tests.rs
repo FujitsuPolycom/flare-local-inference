@@ -670,7 +670,7 @@ impl MockCluster {
             .map(|_| AlignedRegion::new_zeroed(layout.total_bytes as usize))
             .collect();
         let hca_names: Vec<&str> = (0..n_rail)
-            .map(|k| if k == 0 { "mlx5_0" } else { "mlx5_1" })
+            .map(|k| if k == 0 { "mock_0" } else { "mock_1" })
             .collect();
         let gids = vec![3i32; n_rail];
 
@@ -3171,6 +3171,558 @@ fn doorbell_rung_after_the_idle_loop_resumes_is_dispatched() {
             "{seq_abi:?}: {}",
             cluster.proxies[0].error()
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod cpu_pinning {
+    use super::super::engine::{select_proxy_cpus, set_thread_affinity, thread_affinity};
+    use super::*;
+
+    struct TempSysfsDir(std::path::PathBuf);
+
+    impl TempSysfsDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempSysfsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_synthetic_sysfs(
+        root: &std::path::Path,
+        cpus: &[(usize, Option<u32>, &str, &str)],
+        hcas: &[(&str, &str)],
+    ) {
+        let _ = std::fs::remove_dir_all(root);
+        for &(cpu, cap, l3_index, l3_list) in cpus {
+            let dir = root.join(format!("devices/system/cpu/cpu{cpu}"));
+            let cache = dir.join(format!("cache/{l3_index}"));
+            std::fs::create_dir_all(&cache).unwrap();
+            if let Some(c) = cap {
+                std::fs::write(dir.join("cpu_capacity"), format!("{c}\n")).unwrap();
+            }
+            std::fs::write(cache.join("level"), "3\n").unwrap();
+            std::fs::write(cache.join("shared_cpu_list"), format!("{l3_list}\n")).unwrap();
+        }
+        for &(name, cpulist) in hcas {
+            let hca = root.join(format!("class/infiniband/{name}/device"));
+            std::fs::create_dir_all(&hca).unwrap();
+            std::fs::write(hca.join("local_cpulist"), format!("{cpulist}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn select_proxy_cpus_covers_big_little_fallbacks_l3_discovery_and_symmetric_topologies() {
+        let tmp = TempSysfsDir::new("flare-roce-cpu-selector");
+
+        // 1. Interleaved GB10 big.LITTLE: 0..5 (cap 512) + 5..10 (cap 1024) share L3 "0-9";
+        //    10..15 (cap 512) + 15..20 (cap 1024) share L3 "10-19".
+        let gb10 = tmp.0.join("gb10");
+        let gb10_cpus: Vec<_> = (0..20usize)
+            .map(|c| {
+                let cap = if (c % 10) < 5 { 512 } else { 1024 };
+                let l3 = if c < 10 { "0-9" } else { "10-19" };
+                (c, Some(cap), "index3", l3)
+            })
+            .collect();
+        write_synthetic_sysfs(
+            &gb10,
+            &gb10_cpus,
+            &[
+                ("rocep1s0f0", "0-19"),
+                ("roce_cluster0", "0-9"),
+                ("roce_disjoint", "20-23"),
+            ],
+        );
+        let all_20: Vec<usize> = (0..20).collect();
+        // Full-host HCA covers both clusters: little cores 10-14 are filtered out of L3 10-19.
+        assert_eq!(select_proxy_cpus(&gb10, &["rocep1s0f0"], &all_20), vec![15, 16, 17, 18, 19]);
+        // Cluster-0 HCA narrows an asymmetric host to 5-9 instead of 15-19.
+        assert_eq!(select_proxy_cpus(&gb10, &["roce_cluster0"], &all_20), vec![5, 6, 7, 8, 9]);
+        // Multi-HCA priority and disjoint-first fallthrough on asymmetric hosts.
+        assert_eq!(
+            select_proxy_cpus(&gb10, &["roce_cluster0", "rocep1s0f0"], &all_20),
+            vec![5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            select_proxy_cpus(&gb10, &["roce_disjoint", "roce_cluster0"], &all_20),
+            vec![5, 6, 7, 8, 9]
+        );
+        // Partial cpuset straddling L3 (0..=15 has 5 big cores in L3 0-9 vs 1 big core [15] in L3
+        // 10-19) must select the intact cluster 5-9 instead of collapsing onto [15].
+        let partial_16: Vec<usize> = (0..=15).collect();
+        assert_eq!(select_proxy_cpus(&gb10, &["rocep1s0f0"], &partial_16), vec![5, 6, 7, 8, 9]);
+        // Split 1-per-L3 cpuset: every L3 intersection has < 2 high-capacity CPUs, so
+        // `narrow_to_single_l3` must retain the un-narrowed candidate set instead of collapsing.
+        assert_eq!(select_proxy_cpus(&gb10, &["rocep1s0f0"], &[0, 5, 10, 15]), vec![5, 15]);
+        // 1-big + 5-little mask must enforce the >= 2 CPU floor and refuse single-core pinning.
+        let one_big: Vec<usize> = (0..=5).collect();
+        assert!(select_proxy_cpus(&gb10, &["rocep1s0f0"], &one_big).is_empty());
+        // Asymmetric partial cpusets where HCA local_cpulist covers only little cores or a single
+        // big core must evaluate cpu_capacity over `allowed` first and fall back to allowed's big
+        // cores.
+        let little_local_big_remote = [0, 1, 2, 3, 4, 15, 16, 17, 18, 19];
+        assert_eq!(
+            select_proxy_cpus(&gb10, &["roce_cluster0"], &little_local_big_remote),
+            vec![15, 16, 17, 18, 19]
+        );
+        let one_big_local_five_remote = [0, 1, 2, 3, 4, 5, 15, 16, 17, 18, 19];
+        assert_eq!(
+            select_proxy_cpus(&gb10, &["roce_cluster0"], &one_big_local_five_remote),
+            vec![15, 16, 17, 18, 19]
+        );
+        // Asymmetric container fallback: missing or disjoint HCA local_cpulist still falls back to
+        // allowed -> high-capacity -> single-L3 rather than leaving the proxy on little cores.
+        assert_eq!(select_proxy_cpus(&gb10, &["mock_0"], &all_20), vec![15, 16, 17, 18, 19]);
+        assert_eq!(select_proxy_cpus(&gb10, &["roce_disjoint"], &all_20), vec![15, 16, 17, 18, 19]);
+        assert!(select_proxy_cpus(&gb10, &["rocep1s0f0"], &[]).is_empty());
+
+        // 1b. Realistic GB10 ACPI CPPC capacities (matching eos/src/unix.rs: 0..5=718, 5..10=997,
+        //     10..15=731, 15..19=1017, 19=1024): single-tier cpusets with < 10% within-tier spread
+        //     must follow the symmetric HCA-locality path (no blind pinning without readable HCA),
+        //     while full 20-core hosts still protect against little cores even without HCA sysfs.
+        let gb10_cppc = tmp.0.join("gb10_cppc");
+        let gb10_cppc_cpus: Vec<_> = (0..20usize)
+            .map(|c| {
+                let cap = match c {
+                    0..5 => 718,
+                    5..10 => 997,
+                    10..15 => 731,
+                    15..19 => 1017,
+                    _ => 1024,
+                };
+                let l3 = if c < 10 { "0-9" } else { "10-19" };
+                (c, Some(cap), "index3", l3)
+            })
+            .collect();
+        write_synthetic_sysfs(
+            &gb10_cppc,
+            &gb10_cppc_cpus,
+            &[
+                ("rocep1s0f0", "0-19"),
+                ("roce_cluster0", "0-9"),
+                ("roce_disjoint", "20-23"),
+            ],
+        );
+        let p_only: Vec<usize> = (5..10).chain(15..20).collect();
+        assert!(select_proxy_cpus(&gb10_cppc, &["mock_0"], &p_only).is_empty());
+        assert!(select_proxy_cpus(&gb10_cppc, &["roce_disjoint"], &p_only).is_empty());
+        assert_eq!(
+            select_proxy_cpus(&gb10_cppc, &["roce_cluster0"], &p_only),
+            vec![5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            select_proxy_cpus(&gb10_cppc, &["rocep1s0f0"], &p_only),
+            vec![15, 16, 17, 18, 19]
+        );
+        let e_only: Vec<usize> = (0..5).chain(10..15).collect();
+        assert!(select_proxy_cpus(&gb10_cppc, &["mock_0"], &e_only).is_empty());
+        assert!(select_proxy_cpus(&gb10_cppc, &["roce_disjoint"], &e_only).is_empty());
+        assert_eq!(
+            select_proxy_cpus(&gb10_cppc, &["roce_cluster0"], &e_only),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            select_proxy_cpus(&gb10_cppc, &["mock_0"], &all_20),
+            vec![15, 16, 17, 18, 19]
+        );
+
+        // 2. Above-midpoint cpu_capacity fallback + non-index3 L3 discovery (cache/index2) across
+        //    distinct L3 domains: cpu1 (cap 700) is in L3 "0-1" while cpu2 (cap 700) and cpu3 (cap
+        //    1000) are in L3 "2-3". Also add an empty level=3 index0 and a level=2 index1 on cpu3
+        //    to verify deterministic sorted scanning skips unreadable/non-L3 entries.
+        let midpoint = tmp.0.join("midpoint");
+        write_synthetic_sysfs(
+            &midpoint,
+            &[
+                (0, Some(200), "index2", "0-1"),
+                (1, Some(700), "index2", "0-1"),
+                (2, Some(700), "index2", "2-3"),
+                (3, Some(1000), "index2", "2-3"),
+            ],
+            &[("mlx5_0", "0-3")],
+        );
+        let empty_l3 = midpoint.join("devices/system/cpu/cpu3/cache/index0");
+        std::fs::create_dir_all(&empty_l3).unwrap();
+        std::fs::write(empty_l3.join("level"), "3\n").unwrap();
+        let l2_dir = midpoint.join("devices/system/cpu/cpu3/cache/index1");
+        std::fs::create_dir_all(&l2_dir).unwrap();
+        std::fs::write(l2_dir.join("level"), "2\n").unwrap();
+        std::fs::write(l2_dir.join("shared_cpu_list"), "3\n").unwrap();
+        assert_eq!(select_proxy_cpus(&midpoint, &["mlx5_0"], &[0, 1, 2, 3]), vec![2, 3]);
+
+        // Missing L3 cache directories fall back to preserving high-capacity candidates.
+        let no_l3 = tmp.0.join("no_l3");
+        for (cpu, cap) in [(0usize, 512u32), (1, 512), (2, 1024), (3, 1024)] {
+            let dir = no_l3.join(format!("devices/system/cpu/cpu{cpu}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpu_capacity"), format!("{cap}\n")).unwrap();
+        }
+        assert_eq!(select_proxy_cpus(&no_l3, &["mock_0"], &[0, 1, 2, 3]), vec![2, 3]);
+
+        // 3. Synthetic multi-CCD x86_64 (no cpu_capacity; NUMA0 0-23, NUMA1 24-47, 8-core CCDs).
+        let ccd = tmp.0.join("x86_ccd");
+        let ccd_l3: Vec<String> = (0..48usize)
+            .map(|c| {
+                let s = (c / 8) * 8;
+                format!("{s}-{}", s + 7)
+            })
+            .collect();
+        let ccd_cpus: Vec<_> = (0..48usize)
+            .map(|c| (c, None, "index3", ccd_l3[c].as_str()))
+            .collect();
+        write_synthetic_sysfs(
+            &ccd,
+            &ccd_cpus,
+            &[
+                ("mlx5_0", "0-23"),
+                ("mlx5_1", "24-47"),
+                ("mlx5_multi", "0-3,8-11,5-3"),
+            ],
+        );
+        // Decoy file above class/infiniband to ensure ".." traversal cannot escape sysfs_root.
+        let decoy = ccd.join("class/device");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join("local_cpulist"), "0-7\n").unwrap();
+
+        let all_48: Vec<usize> = (0..48).collect();
+        assert_eq!(select_proxy_cpus(&ccd, &["mlx5_0"], &all_48), vec![16, 17, 18, 19, 20, 21, 22, 23]);
+        assert_eq!(select_proxy_cpus(&ccd, &["mlx5_1"], &all_48), vec![40, 41, 42, 43, 44, 45, 46, 47]);
+        // Multi-HCA order and disjoint-first fallthrough.
+        assert_eq!(
+            select_proxy_cpus(&ccd, &["mlx5_0", "mlx5_1"], &all_48),
+            vec![16, 17, 18, 19, 20, 21, 22, 23]
+        );
+        assert_eq!(
+            select_proxy_cpus(&ccd, &["mlx5_1", "mlx5_0"], &all_48),
+            vec![40, 41, 42, 43, 44, 45, 46, 47]
+        );
+        let first_24: Vec<usize> = (0..24).collect();
+        assert_eq!(
+            select_proxy_cpus(&ccd, &["mlx5_1", "mlx5_0"], &first_24),
+            vec![16, 17, 18, 19, 20, 21, 22, 23]
+        );
+        // Dual-HCA 1-CPU intersection on the first HCA must fall through to the second HCA.
+        let one_on_first_hca = [0, 24, 25, 26, 27, 28, 29, 30, 31];
+        assert_eq!(
+            select_proxy_cpus(&ccd, &["mlx5_0", "mlx5_1"], &one_on_first_hca),
+            vec![24, 25, 26, 27, 28, 29, 30, 31]
+        );
+        // Partial cpuset straddling CCD boundary (0..=16) selects intact 8-core CCD 8-15, not [16].
+        let partial_17: Vec<usize> = (0..=16).collect();
+        assert_eq!(select_proxy_cpus(&ccd, &["mlx5_0"], &partial_17), vec![8, 9, 10, 11, 12, 13, 14, 15]);
+        // Split 1-per-L3 symmetric cpuset retains both HCA-local CPUs instead of collapsing to 1.
+        assert_eq!(select_proxy_cpus(&ccd, &["mlx5_0"], &[0, 8]), vec![0, 8]);
+        // Multi-range CPU list with reversed token ("5-3" ignored).
+        assert_eq!(select_proxy_cpus(&ccd, &["mlx5_multi"], &all_48), vec![8, 9, 10, 11]);
+        let first_8: Vec<usize> = (0..8).collect();
+        assert_eq!(select_proxy_cpus(&ccd, &["mlx5_multi"], &first_8), vec![0, 1, 2, 3]);
+        // Single-CPU allowed mask enforces the >= 2 CPU floor.
+        assert!(select_proxy_cpus(&ccd, &["mlx5_0"], &[0]).is_empty());
+        // Symmetric host with invalid/traversal/missing/disjoint HCA names must not blindly pin.
+        for bad in ["", ".", "..", "../mlx5_0", "a/b", "a\\b", "mlx5\0", "mock_0"] {
+            assert!(
+                select_proxy_cpus(&ccd, &[bad], &all_48).is_empty(),
+                "invalid or unknown HCA name {bad:?} must be ignored"
+            );
+        }
+        assert_eq!(
+            select_proxy_cpus(&ccd, &["..", "mlx5_1"], &all_48),
+            vec![40, 41, 42, 43, 44, 45, 46, 47]
+        );
+        assert!(select_proxy_cpus(&ccd, &["mlx5_1"], &[0, 1, 2, 3]).is_empty());
+
+        // 4. Synthetic homogeneous ARM64 Grace: single-socket shared L3 (0-71) and dual-socket NUMA
+        //    (socket 0: 0-71, socket 1: 72-143, all cpu_capacity=1024).
+        let grace = tmp.0.join("grace");
+        let grace_cpus: Vec<_> = (0..144usize)
+            .map(|c| (c, Some(1024), "index3", if c < 72 { "0-71" } else { "72-143" }))
+            .collect();
+        write_synthetic_sysfs(&grace, &grace_cpus, &[("mlx5_0", "0-71"), ("mlx5_1", "72-143")]);
+        let sock0: Vec<usize> = (0..72).collect();
+        let all_144: Vec<usize> = (0..144).collect();
+        assert_eq!(select_proxy_cpus(&grace, &["mlx5_0"], &sock0), sock0);
+        assert_eq!(select_proxy_cpus(&grace, &["mlx5_0"], &all_144), sock0);
+        assert_eq!(select_proxy_cpus(&grace, &["mlx5_1"], &all_144), (72..144).collect::<Vec<_>>());
+        assert!(select_proxy_cpus(&grace, &["mock_0"], &sock0).is_empty());
+    }
+
+    #[test]
+    fn live_worker_pins_to_full_single_l3_mask_and_respects_fallbacks() {
+        let allowed = thread_affinity().expect("sched_getaffinity must succeed for calling thread");
+        assert!(!allowed.is_empty());
+        if allowed.len() < 4 {
+            eprintln!(
+                "skipped: live worker CPU pinning test needs >= 4 allowed CPUs (got {})",
+                allowed.len()
+            );
+            return;
+        }
+
+        let layout = roce_layout_for_abi(RoceSeqAbi::V15U64, 2, 4096, 4096, 4096).unwrap();
+        let make_proxy = |fabric: MockVerbs,
+                          world: usize,
+                          rank: usize,
+                          hcas: &[&str],
+                          region: &mut AlignedRegion| {
+            let gids = vec![3i32; hcas.len()];
+            fabric.set_current_rank(rank);
+            fabric.register_region_addr(region.as_ptr() as usize);
+            unsafe {
+                RoceProxy::create_with_backend(
+                    fabric,
+                    world,
+                    rank,
+                    hcas,
+                    &gids,
+                    0,
+                    4,
+                    region.as_mut_ptr(),
+                    region.len as u64,
+                    4096,
+                    4096,
+                    4096,
+                )
+            }
+            .unwrap()
+        };
+        let run_and_read_affinity = |proxy: &RoceProxy<MockVerbs>| -> Vec<usize> {
+            proxy.start().unwrap();
+            proxy.stop();
+            proxy
+                .worker_affinity()
+                .unwrap()
+                .expect("worker thread must record OS affinity in pin_cpus")
+        };
+        let make_connected = |world: usize, ring: bool| {
+            let c_layout =
+                roce_layout_for_abi(RoceSeqAbi::V15U64, world, 4096, 4096, 4096).unwrap();
+            let fabric = MockVerbs::new(false);
+            let hcas = ["mlx5_unused", "mlx5_routed"];
+            let mut regions: Vec<_> = (0..world)
+                .map(|_| AlignedRegion::new_zeroed(c_layout.total_bytes as usize))
+                .collect();
+            let proxies: Vec<_> = regions
+                .iter_mut()
+                .enumerate()
+                .map(|(r, reg)| {
+                    let p = make_proxy(fabric.clone(), world, r, &hcas, reg);
+                    if ring {
+                        p.enable_ring().unwrap();
+                    }
+                    p
+                })
+                .collect();
+            let mut blobs = Vec::with_capacity(world * ROCE_BLOB_BYTES);
+            for p in &proxies {
+                blobs.extend_from_slice(&p.local_blob().unwrap());
+            }
+            (proxies, blobs, regions)
+        };
+        let assert_worker_affinity =
+            |sysfs: &std::path::Path, hca: &str, expected: &[usize], msg: &str| {
+                let mut region = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+                let proxy = make_proxy(MockVerbs::new(false), 2, 0, &[hca], &mut region);
+                proxy.set_sysfs_root(sysfs.to_path_buf()).unwrap();
+                assert_eq!(run_and_read_affinity(&proxy), expected, "{msg}");
+            };
+
+        let tmp = TempSysfsDir::new("flare-roce-live-pin");
+        let mid = allowed.len() / 2;
+        let lower = &allowed[..mid];
+        let upper = &allowed[mid..];
+        let fmt_list = |s: &[usize]| -> String {
+            s.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")
+        };
+        let lower_s = fmt_list(lower);
+        let upper_s = fmt_list(upper);
+        let all_s = fmt_list(&allowed);
+
+        // A. Symmetric multi-L3 host: matching HCA pins to the full upper L3 slice, unknown HCA
+        //    leaves the worker on the full allowed mask.
+        let sym_root = tmp.0.join("sym");
+        let sym_cpus: Vec<_> = allowed
+            .iter()
+            .enumerate()
+            .map(|(idx, &c)| {
+                (c, None, "index3", if idx < mid { lower_s.as_str() } else { upper_s.as_str() })
+            })
+            .collect();
+        write_synthetic_sysfs(
+            &sym_root,
+            &sym_cpus,
+            &[
+                ("mlx5_test", &all_s),
+                ("mlx5_unused", &lower_s),
+                ("mlx5_routed", &upper_s),
+            ],
+        );
+        assert_worker_affinity(
+            &sym_root,
+            "mlx5_test",
+            upper,
+            "live flare-roce worker must pin to the full HCA-local single-L3 mask",
+        );
+        assert_worker_affinity(
+            &sym_root,
+            "mock_0",
+            &allowed,
+            "symmetric host with unknown HCA must leave live worker on full allowed mask",
+        );
+
+        // B. Symmetric single-L3 host covering all allowed CPUs: targets.len() == allowed.len() is
+        //    a no-op and preserves the full allowed mask.
+        let single_l3 = tmp.0.join("single_l3");
+        let single_cpus: Vec<_> = allowed.iter().map(|&c| (c, None, "index3", all_s.as_str())).collect();
+        write_synthetic_sysfs(&single_l3, &single_cpus, &[("mlx5_test", &all_s)]);
+        assert_worker_affinity(
+            &single_l3,
+            "mlx5_test",
+            &allowed,
+            "single-L3 symmetric host covering all allowed CPUs must preserve full allowed mask",
+        );
+
+        // C. Asymmetric big.LITTLE container fallback: missing HCA still pins live worker to the
+        //    high-capacity single-L3 upper slice.
+        let asym_root = tmp.0.join("asym");
+        let asym_cpus: Vec<_> = allowed
+            .iter()
+            .enumerate()
+            .map(|(idx, &c)| {
+                if idx < mid {
+                    (c, Some(512), "index3", lower_s.as_str())
+                } else {
+                    (c, Some(1024), "index3", upper_s.as_str())
+                }
+            })
+            .collect();
+        write_synthetic_sysfs(&asym_root, &asym_cpus, &[]);
+        assert_worker_affinity(
+            &asym_root,
+            "mock_0",
+            upper,
+            "asymmetric host with missing HCA sysfs must still pin live worker to high-cap single-L3 mask",
+        );
+
+        // D. Active routed HCA priority and `connect()` cache invalidation: an unused discovery-first
+        //    HCA (`mlx5_unused`, lower L3) must not override the routed HCA (`mlx5_routed`, upper L3),
+        //    and re-routing onto HCA 0 via `connect()` invalidates `pinned_cpus` on the next `start()`.
+        {
+            // Keep tuple intact so field 0 (`proxies`) drops before field 2 (`regions`).
+            let cluster = make_connected(2, false);
+            let (proxies, blobs) = (&cluster.0, &cluster.1);
+            // Single rail routed over local HCA 1 (`mlx5_routed`) -> remote HCA 1.
+            proxies[0].connect(blobs, &[1, 1, 1, 1], 1).unwrap();
+            proxies[0].set_sysfs_root(sym_root.clone()).unwrap();
+            assert_eq!(
+                run_and_read_affinity(&proxies[0]),
+                upper,
+                "unused discovery-first HCA must not override the active routed HCA"
+            );
+            // Re-route onto local HCA 0 (`mlx5_unused`, lower L3) and restart.
+            proxies[0].connect(blobs, &[0, 0, 0, 0], 1).unwrap();
+            assert_eq!(
+                run_and_read_affinity(&proxies[0]),
+                lower,
+                "connect() must invalidate cached pinned_cpus when peer routes change"
+            );
+        }
+
+        // E. 4-rank ring `ring_relayed(p)` exclusion: on rank 2 of a 4-rank closed ring, peer 0 is
+        //    relayed (`rail_hca[0][0]` stays zero-initialized at `mlx5_unused`) while connected
+        //    neighbors 1 and 3 route over HCA 1 (`mlx5_routed`).
+        {
+            let cluster = make_connected(4, true);
+            let (proxies, blobs) = (&cluster.0, &cluster.1);
+            // Relayed peer 0 keeps default [0, 0] (ignored by connect); neighbors 1 and 3 route on HCA 1.
+            let routes = [0i32, 0, 1, 1, 0, 0, 1, 1];
+            proxies[2].connect(blobs, &routes, 1).unwrap();
+            proxies[2].set_sysfs_root(sym_root.clone()).unwrap();
+            assert_eq!(
+                run_and_read_affinity(&proxies[2]),
+                upper,
+                "ring-relayed peer 0 default rail_hca=0 must not override routed neighbor HCA 1"
+            );
+        }
+
+        // F. Rollover mask preservation and cache-miss re-pinning: after `pause_and_drain()` +
+        //    `reset_and_resume()` from a thread narrowed to uniform high-capacity CPUs without HCA
+        //    sysfs, the cached single-L3 mask is re-applied; if caller affinity shifts to exclude
+        //    a cached CPU or become disjoint, the cache misses and re-pins within the new mask.
+        {
+            struct RestoreAffinity(Vec<usize>);
+            impl Drop for RestoreAffinity {
+                fn drop(&mut self) {
+                    let _ = set_thread_affinity(&self.0);
+                }
+            }
+            let rollover_root = tmp.0.join("rollover");
+            let l3_a = fmt_list(&allowed[..2]);
+            let l3_b = fmt_list(&allowed[2..]);
+            let rollover_cpus: Vec<_> = allowed
+                .iter()
+                .enumerate()
+                .map(|(idx, &c)| match idx {
+                    0 => (c, Some(512), "index3", l3_a.as_str()),
+                    1 => (c, Some(1024), "index3", l3_a.as_str()),
+                    _ => (c, Some(1024), "index3", l3_b.as_str()),
+                })
+                .collect();
+            write_synthetic_sysfs(&rollover_root, &rollover_cpus, &[]);
+            let mut region = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+            let proxy = make_proxy(MockVerbs::new(false), 2, 0, &["mock_0"], &mut region);
+            proxy.set_sysfs_root(rollover_root).unwrap();
+            proxy.start().unwrap();
+            proxy.pause_and_drain().unwrap();
+            assert_eq!(
+                proxy.worker_affinity().unwrap().unwrap(),
+                &allowed[2..],
+                "initial start must pin to the intact high-capacity L3 cluster"
+            );
+            // Simulate caller already pinned by `prefer_high_capacity_cpus()` (uniform cap=1024).
+            let _restore = RestoreAffinity(allowed.clone());
+            assert!(set_thread_affinity(&allowed[1..]));
+            proxy.reset_and_resume().unwrap();
+            proxy.pause_and_drain().unwrap();
+            assert_eq!(
+                proxy.worker_affinity().unwrap().unwrap(),
+                &allowed[2..],
+                "reset_and_resume must preserve the cached single-L3 mask on uniform high-cap threads"
+            );
+            // Cache-miss path (`targets.len() < allowed.len()` true, `targets.iter().all(...)`
+            // false): drop the last CPU so the cached mask is no longer a subset and must re-pin.
+            let without_last = &allowed[..allowed.len() - 1];
+            assert!(set_thread_affinity(without_last));
+            proxy.reset_and_resume().unwrap();
+            proxy.pause_and_drain().unwrap();
+            let expected_repinned = if allowed.len() >= 5 {
+                &allowed[2..allowed.len() - 1]
+            } else {
+                &allowed[1..3]
+            };
+            assert_eq!(
+                proxy.worker_affinity().unwrap().unwrap(),
+                expected_repinned,
+                "reset_and_resume must recompute when cached pinned_cpus is no longer a subset of allowed"
+            );
+            // Disjoint subset where fewer than two high-cap CPUs remain must stay on caller mask.
+            assert!(set_thread_affinity(&allowed[..2]));
+            proxy.reset_and_resume().unwrap();
+            proxy.stop();
+            assert_eq!(
+                proxy.worker_affinity().unwrap().unwrap(),
+                &allowed[..2],
+                "reset_and_resume must not escape a disjoint narrowed caller mask"
+            );
+        }
     }
 }
 
