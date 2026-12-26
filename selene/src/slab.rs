@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Registered host memory in equal page-record-sized slots.
+//! Host memory in equal page-record-sized slots.
 //!
 //! One anonymous mapping, 4 KiB aligned and advised for transparent huge pages,
 //! holds every slot. Rows use several slots, with each rank using its page share.
-//! Registration with the CUDA driver is a separate step so CPU tests run without a driver. Allocation never blocks: when no
-//! slot is free the caller evicts or fails its job.
+//! Compact disk pools use pageable storage. Other contiguous pools register
+//! the mapping with CUDA before serving. Allocation never blocks.
 //!
 //! A pool split by rank instead keeps each rank's part of every slot in pinned
 //! memory that only that rank's device maps, for stores whose records the CPU
@@ -73,16 +73,18 @@ fn slot_count(layout: &Layout, bytes: u64) -> usize {
     (bytes / layout.page_record_bytes) as usize
 }
 
-/// Device addresses of one rank's part of every slot.
+/// Copy addresses of one rank's part of every slot.
 ///
 /// A split pool keeps each rank's share of every slot contiguously in its memory.
 /// Slot addresses remain identities:
 /// where each slot would begin if the pool held whole cross-rank records. They
 /// lie inside the pool's reserved range, so they never name another pool's slot.
 /// A registered pool instead uses CPU slot addresses as identities and the
-/// registration's device alias for copies, keeping cross-rank record strides.
+/// registration's device alias for copies, keeping cross-rank record strides; a
+/// pageable pool retains the CPU slot addresses directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankPart {
+    pageable: bool,
     /// The pool's reserved range.
     range: std::ops::Range<usize>,
     /// Identity of slot 0; identities advance by one cross-rank record.
@@ -95,6 +97,11 @@ pub struct RankPart {
 }
 
 impl RankPart {
+    /// Copies must use the host address and an explicit transfer direction.
+    pub fn pageable(&self) -> bool {
+        self.pageable
+    }
+
     fn offset(&self, address: usize) -> Option<usize> {
         self.range
             .contains(&address)
@@ -143,6 +150,7 @@ struct Split {
 /// Shared slots with immutable mapping geometry and resource ownership.
 #[derive(Clone)]
 pub struct SlabPool {
+    pageable: bool,
     pub(crate) memory: Arc<Memory>,
     slots: Arc<Mutex<Slots>>,
 }
@@ -167,6 +175,20 @@ fn check_intake(intake_slots: usize, slot_count: usize) -> Result<()> {
 }
 
 impl SlabPool {
+    /// One private pageable mapping alternates between a full page window and a
+    /// whole row; [`SlabPool::register`] refuses CUDA registration.
+    pub fn compact(layout: &Layout) -> Result<Self> {
+        let slots = layout.row_slots().max(WINDOW_PAGES);
+        Ok(Self {
+            pageable: true,
+            ..Self::new(layout.page_record_bytes, slots, slots)?
+        })
+    }
+
+    pub fn pageable(&self) -> bool {
+        self.pageable
+    }
+
     /// Map equal, page-record-sized slots.
     pub fn new(page_bytes: u64, count: usize, intake_slots: usize) -> Result<Self> {
         check_intake(intake_slots, count)?;
@@ -174,6 +196,7 @@ impl SlabPool {
         let base = flare_eos::map_host(mapping_bytes)
             .map_err(|error| invalid(format!("allocate host slots: {error}")))?;
         Ok(Self {
+            pageable: false,
             memory: Arc::new(Memory {
                 intake_slots,
                 mapping: base,
@@ -237,6 +260,7 @@ impl SlabPool {
             .iter()
             .enumerate()
             .map(|(rank, &page)| RankPart {
+                pageable: false,
                 range: range.clone(),
                 identity: base,
                 record_bytes: layout.page_record_bytes as usize,
@@ -246,6 +270,7 @@ impl SlabPool {
             })
             .collect();
         Ok(Some(Self {
+            pageable: false,
             memory: Arc::new(Memory {
                 intake_slots,
                 mapping: base,
@@ -285,8 +310,8 @@ impl SlabPool {
         self.memory.split.as_ref().map(|split| split.parts.clone())
     }
 
-    /// Resolve GPU copy addresses once at startup. Disk I/O and CPU slices
-    /// continue to use the host addresses returned by `slot_address`.
+    /// Resolve copy addresses once at startup. Pageable parts retain CPU
+    /// pointers and require explicit host-to-device or device-to-host copies.
     pub fn device_parts(&self, layout: &Layout) -> Result<Vec<RankPart>> {
         if layout.page_record_bytes != self.page_bytes() as u64 {
             return Err(invalid(
@@ -298,6 +323,9 @@ impl SlabPool {
                 return Err(invalid("a split pool needs one part per transfer rank"));
             }
             return Ok(parts);
+        }
+        if self.pageable {
+            return Ok(self.registered_parts(layout, self.memory.mapping as u64));
         }
         let registration = self
             .memory
@@ -312,6 +340,7 @@ impl SlabPool {
             .ranks
             .iter()
             .map(|rank| RankPart {
+                pageable: self.pageable,
                 range: self.memory.mapping..self.memory.mapping + self.memory.mapping_bytes,
                 identity: self.memory.mapping,
                 record_bytes: self.page_bytes(),
@@ -326,6 +355,9 @@ impl SlabPool {
     /// can address it, with `context` made current on the calling thread.
     /// A pool that is already registered is not registered again.
     pub fn register(&mut self, registrar: &dyn HostRegistrar, context: usize) -> Result<()> {
+        if self.pageable {
+            return Err(invalid("compact disk staging must remain pageable"));
+        }
         if self.registered() {
             return Err(invalid(
                 "slot pool is already registered with the CUDA driver",
@@ -340,7 +372,7 @@ impl SlabPool {
         Ok(())
     }
 
-    /// Whether the driver can copy the slots: after `register`, and always for a pool split by rank.
+    /// Whether CUDA has a device mapping for the slots.
     pub fn registered(&self) -> bool {
         self.memory.registration.is_some() || self.memory.split.is_some()
     }
@@ -466,6 +498,7 @@ pub fn rank_part(
     (record_bytes, count, base, part_bytes): (usize, usize, usize, usize),
 ) -> RankPart {
     RankPart {
+        pageable: false,
         identity: range.start,
         record_bytes,
         count,
@@ -817,5 +850,30 @@ mod tests {
         }
         assert!(part.page(start + 4096).is_err());
         assert_eq!(part.page(start - 4096).unwrap(), None);
+    }
+
+    #[test]
+    fn compact_pool_stays_pageable_uses_host_addresses_and_refuses_registration() {
+        let registrar = crate::testing::TrackingRegistrar::default();
+        for (rows, expected_slots) in [(40, WINDOW_PAGES), (77, 77)] {
+            let layout = Layout::new(&[geometry(64, &[("kv", 4096)], rows * 4096)]).unwrap();
+            let mut pool = SlabPool::compact(&layout).unwrap();
+            assert!(pool.pageable());
+            assert!(!pool.registered());
+            assert_eq!(pool.slot_count(), expected_slots);
+            assert_eq!(pool.intake_slots(), expected_slots);
+            assert_eq!(pool.slot_address(Slot(0)) % flare_eos::page_size(), 0);
+            for idx in 0..expected_slots as u32 {
+                assert_eq!(pool.slot_address(Slot(idx)) % BLOCK_BYTES as usize, 0);
+            }
+            let part = &pool.device_parts(&layout).unwrap()[0];
+            assert!(part.pageable());
+            let first = pool.slot_address(Slot(0));
+            let last = pool.slot_address(Slot(expected_slots as u32 - 1));
+            assert_eq!(part.page(first).unwrap(), Some(first as u64));
+            assert_eq!(part.page(last).unwrap(), Some(last as u64));
+            assert!(pool.register(&registrar, 0).is_err());
+            assert!(registrar.calls.lock().unwrap().is_empty());
+        }
     }
 }

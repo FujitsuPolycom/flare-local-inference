@@ -10,7 +10,7 @@ fn inputs(max_active: usize) -> PrepareInputs {
         max_active,
         input_staging: 0,
         shard: None,
-        integrated: false,
+        integrated: None,
         max_sequence_pages: None,
     }
 }
@@ -47,7 +47,7 @@ fn prepare_with_inputs(
             max_active: 1,
             input_staging,
             shard,
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &crate::testing::IdentityRegistrar,
@@ -883,7 +883,7 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
-    for integrated in [false, true] {
+    for integrated in [None, Some(8 << 30), Some(128 << 30)] {
         // Explicit pre-planned host budget preserves exact reserved intake slots.
         let Preparation::Store(prepared) = super::prepare_with_inputs_budget(
             &options,
@@ -903,7 +903,7 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
         let pool_mem = prepared.memory_pool.as_ref().unwrap();
         assert_eq!(
             pool_mem.intake_slots(),
-            intake_slots(&layout, if integrated { 1 } else { 16 })
+            intake_slots(&layout, if integrated.is_some() { 1 } else { 16 })
         );
         assert!(prepared.intake_warning().is_none());
         drop(prepared);
@@ -919,7 +919,7 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
         ..Default::default()
     };
     let capture_bytes = (256 + layout.row_slots() as u64) * layout.page_record_bytes;
-    for integrated in [false, true] {
+    for integrated in [None, Some(8 << 30), Some(128 << 30)] {
         let Preparation::Store(captured) = super::prepare_with_inputs_budget(
             &capture_opts,
             [0; 32],
@@ -1022,6 +1022,172 @@ fn memory_only_falls_back_to_registered_mapping_when_host_numa_split_is_unsuppor
 }
 
 #[test]
+fn integrated_private_disk_sizes_one_window_or_one_large_row() {
+    let directory = test_directory();
+    let disk = PrefixCacheOffload {
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
+        ..Default::default()
+    };
+    let small_integrated = PrepareInputs {
+        integrated: Some(8 << 30),
+        ..inputs(8)
+    };
+    for rows in [31, 32, 57, 62, 64, 77] {
+        let geometry = vec![crate::testing::geometry(128, &[("kv", 4096)], rows * 4096)];
+        let layout = Layout::new(&geometry).unwrap();
+        let normal = intake_slots(&layout, 1);
+        for total in [
+            8 << 30,
+            SMALL_INTEGRATED_MEMORY_BYTES,
+            SMALL_INTEGRATED_MEMORY_BYTES + 1,
+            32 << 30,
+            128 << 30,
+        ] {
+            let integrated = PrepareInputs {
+                integrated: Some(total),
+                ..inputs(8)
+            };
+            let pageable = total <= SMALL_INTEGRATED_MEMORY_BYTES && rows >= 32;
+            let expected = if pageable {
+                rows.max(64) as usize
+            } else {
+                normal
+            };
+            let expected_host = expected as u64 * 4096;
+            let expected_device = if pageable {
+                STORE_DEVICE_MARGIN_BYTES
+            } else {
+                expected_host.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
+            };
+            for compression in [KvCompression::Off, KvCompression::Cpu] {
+                let cfg = PrefixCacheOffload {
+                    compression,
+                    ..disk.clone()
+                };
+                assert_eq!(
+                    cfg.compact_disk_intake(&layout, integrated),
+                    pageable.then_some(expected)
+                );
+                let (device, host) = cfg
+                    .headroom_with_inputs_for_budget(1, &layout, integrated, None, 0)
+                    .unwrap();
+                assert_eq!((device, host), (expected_device, expected_host));
+                let registrar = crate::testing::TrackingRegistrar::default();
+                let Preparation::Store(prepared) = super::prepare_with_inputs_budget(
+                    &cfg,
+                    [0; 32],
+                    geometry.clone(),
+                    vec![(0, 0)],
+                    integrated,
+                    Some(host),
+                    &registrar,
+                )
+                .unwrap() else {
+                    panic!("missing disk store")
+                };
+                assert_eq!(
+                    registrar.calls.lock().unwrap().len(),
+                    usize::from(!pageable)
+                );
+                let slab = prepared.memory_pool.as_ref().unwrap();
+                assert_eq!(
+                    (slab.slot_count(), slab.intake_slots()),
+                    (expected, expected)
+                );
+                assert_eq!(slab.pageable(), pageable);
+                assert_eq!(slab.registered(), !pageable);
+                if pageable {
+                    assert!(slab.clone().register(&registrar, 0).is_err());
+                }
+                let summary = prepared.summary();
+                assert_eq!(summary.contains("pageable"), pageable, "{summary}");
+                assert_eq!(summary.contains("register "), !pageable, "{summary}");
+                let part = &slab.device_parts(&layout).unwrap()[0];
+                assert_eq!(part.pageable(), pageable);
+                let address = slab.slot_address(slab::Slot(0));
+                assert_eq!(part.page(address).unwrap(), Some(address as u64));
+                assert!(prepared.intake_warning().is_none());
+                drop(prepared);
+            }
+        }
+        assert_eq!(disk.compact_disk_intake(&layout, inputs(8)), None);
+        assert_eq!(
+            disk.headroom_with_inputs(1, &layout, inputs(8), None)
+                .unwrap()
+                .1,
+            intake_slots(&layout, 8) as u64 * 4096
+        );
+        let sharded = PrepareInputs {
+            shard: Some((0, 2)),
+            ..small_integrated
+        };
+        assert_eq!(disk.compact_disk_intake(&layout, sharded), None);
+        assert!(
+            disk.headroom_with_inputs_for_budget(1, &layout, sharded, None, 0)
+                .unwrap()
+                .0
+                > STORE_DEVICE_MARGIN_BYTES
+        );
+        for (cfg, margin) in [
+            (
+                PrefixCacheOffload {
+                    memory_bytes: Some(4096),
+                    ..disk.clone()
+                },
+                STORE_DEVICE_MARGIN_BYTES,
+            ),
+            (
+                PrefixCacheOffload {
+                    pool: Some(pool("unix:/run/selene.sock")),
+                    ..disk.clone()
+                },
+                2 * STORE_DEVICE_MARGIN_BYTES,
+            ),
+            (
+                PrefixCacheOffload {
+                    compression: KvCompression::Gpu,
+                    ..disk.clone()
+                },
+                GPU_CODEC_STORE_DEVICE_MARGIN_BYTES,
+            ),
+        ] {
+            assert_eq!(cfg.compact_disk_intake(&layout, small_integrated), None);
+            let (device, host) = cfg
+                .headroom_with_inputs_for_budget(1, &layout, small_integrated, None, 0)
+                .unwrap();
+            assert_eq!(device, host.div_ceil(512) + margin);
+            let registrar = crate::testing::TrackingRegistrar::default();
+            let Preparation::Store(prepared) = super::prepare_with_inputs_budget(
+                &cfg,
+                [0; 32],
+                geometry.clone(),
+                vec![(0, 0)],
+                small_integrated,
+                Some(host),
+                &registrar,
+            )
+            .unwrap() else {
+                panic!("missing disk store")
+            };
+            assert_eq!(registrar.calls.lock().unwrap().len(), 1);
+            let slab = prepared.memory_pool.as_ref().unwrap();
+            assert!(!slab.pageable() && slab.registered());
+            drop(prepared);
+        }
+        let tp = Layout::new(&[geometry[0].clone(), geometry[0].clone()]).unwrap();
+        assert_eq!(disk.compact_disk_intake(&tp, small_integrated), None);
+        assert_eq!(
+            disk.headroom_with_inputs_for_budget(2, &tp, small_integrated, None, 0)
+                .unwrap()
+                .1,
+            intake_slots(&tp, 1) as u64 * tp.page_record_bytes
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes() {
     let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 5 * 4096)];
     let layout = Layout::new(&geometry).unwrap();
@@ -1041,7 +1207,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     };
     assert!(disk_only.disk_only());
     let integrated_inputs = PrepareInputs {
-        integrated: true,
+        integrated: Some(8 << 30),
         ..inputs(active)
     };
     let (device, host) = disk_only
@@ -1237,7 +1403,7 @@ fn degraded_disk_with_pool_stays_restore_only_under_planned_budget() {
     assert!(options.disk_only());
     assert!(!options.pool_only());
 
-    for (integrated, host_budget) in [(true, Some(bounded_bytes)), (false, None)] {
+    for (integrated, host_budget) in [(Some(8 << 30), Some(bounded_bytes)), (None, None)] {
         let registrar = crate::testing::TrackingRegistrar::default();
         let Preparation::Store(prepared) = super::prepare_with_inputs_budget(
             &options,

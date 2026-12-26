@@ -146,7 +146,8 @@ impl PrefixCacheOffload {
         inputs: PrepareInputs,
         local_pages: Option<u64>,
     ) -> Result<(u64, u64)> {
-        self.headroom_inner(ranks, layout, inputs, local_pages, None)
+        let (device, host, _) = self.headroom_inner(ranks, layout, inputs, local_pages, None)?;
+        Ok((device, host))
     }
 
     /// Like [`Self::headroom_with_inputs`], using a caller-supplied host budget
@@ -160,7 +161,9 @@ impl PrefixCacheOffload {
         local_pages: Option<u64>,
         host_budget: u64,
     ) -> Result<(u64, u64)> {
-        self.headroom_inner(ranks, layout, inputs, local_pages, Some(host_budget))
+        let (device, host, _) =
+            self.headroom_inner(ranks, layout, inputs, local_pages, Some(host_budget))?;
+        Ok((device, host))
     }
 
     fn headroom_inner(
@@ -170,12 +173,13 @@ impl PrefixCacheOffload {
         inputs: PrepareInputs,
         local_pages: Option<u64>,
         budget_override: Option<u64>,
-    ) -> Result<(u64, u64)> {
+    ) -> Result<(u64, u64, Option<usize>)> {
         if !self.enabled() {
-            return Ok((0, 0));
+            return Ok((0, 0, None));
         }
         let memory = self.memory_bytes.unwrap_or(0);
         let disk = self.disk_enabled();
+        let compact = self.compact_disk_intake(layout, inputs);
         let capture = local_pages.filter(|_| self.pool_only_uses_capture_buffer());
         let intake = if let Some(pages) = capture {
             let chain_pages = inputs
@@ -197,16 +201,14 @@ impl PrefixCacheOffload {
             chain
                 .max(intake_slots(layout, inputs.max_active) as u64)
                 .min(budget)
+        } else if let Some(slots) = compact {
+            slots as u64
+        } else if disk && inputs.integrated.is_some() {
+            intake_slots(layout, 1) as u64
         } else if disk {
-            let budget = match budget_override {
-                Some(budget) => budget,
-                None => host_pool_budget(memory)?,
-            } / layout.page_record_bytes;
-            (target_intake_slots(
-                layout,
-                inputs.max_active,
-                inputs.integrated,
-            ) as u64)
+            let budget = budget_override.map_or_else(|| host_pool_budget(memory), Ok)?
+                / layout.page_record_bytes;
+            (intake_slots(layout, inputs.max_active) as u64)
                 .min(budget)
                 .max(intake_slots(layout, 1) as u64)
         } else {
@@ -219,7 +221,9 @@ impl PrefixCacheOffload {
             .checked_add(intake)
             .ok_or("prefix cache host memory overflows the device budget")?;
         let pinned = memory - input_memory_bytes(memory, inputs.input_staging != 0);
-        let mapped = if disk || self.pool.is_some() {
+        let mapped = if compact.is_some() {
+            0
+        } else if disk || self.pool.is_some() {
             pinned + intake
         } else {
             (pinned + intake).div_ceil(ranks.max(1) as u64)
@@ -233,7 +237,23 @@ impl PrefixCacheOffload {
             0
         };
         let pool = if self.pool.is_some() { margin } else { 0 };
-        Ok((tiers + pool, host))
+        Ok((tiers + pool, host, compact))
+    }
+
+    fn compact_disk_intake(&self, layout: &Layout, inputs: PrepareInputs) -> Option<usize> {
+        // On small unified-memory SoCs (<= 16 GiB) where two continuation rows
+        // alone occupy a full window, a private single-rank disk store stages
+        // pages and rows separately in one pageable pool.
+        (inputs
+            .integrated
+            .is_some_and(|total| total <= SMALL_INTEGRATED_MEMORY_BYTES)
+            && self.disk_only()
+            && self.pool.is_none()
+            && inputs.shard.is_none()
+            && layout.ranks.len() == 1
+            && self.compression != KvCompression::Gpu
+            && layout.row_slots() >= slab::WINDOW_PAGES / 2)
+            .then(|| layout.row_slots().max(slab::WINDOW_PAGES))
     }
 
     fn store_device_margin_bytes(&self) -> u64 {
@@ -258,25 +278,6 @@ pub fn intake_slots(layout: &Layout, max_active: usize) -> usize {
 /// target while still keeping bounded room ahead of concurrent captures.
 pub fn capture_headroom_slots(layout: &Layout, retention_slots: usize) -> usize {
     crate::store::headroom(retention_slots as u64, layout.row_slots().max(1) as u64) as usize
-}
-
-/// Target intake slot count for local tiers before clamping to the host budget
-/// and the `intake_slots(layout, 1)` two-window floor.
-///
-/// Local offload tiers on an integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`)
-/// share physical RAM with the GPU KV cache, so they target two streaming windows and
-/// two continuation rows (`intake_slots(layout, 1)`) rather than scaling with `max_active`,
-/// whether warm host memory is zero or positive.
-fn target_intake_slots(
-    layout: &Layout,
-    max_active: usize,
-    integrated: bool,
-) -> usize {
-    if integrated {
-        intake_slots(layout, 1)
-    } else {
-        intake_slots(layout, max_active)
-    }
 }
 
 /// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
@@ -410,9 +411,9 @@ pub struct PrepareInputs {
     pub input_staging: u64,
     /// Local `(rank, world)` identity when multi-host ranks run in separate processes.
     pub shard: Option<(usize, usize)>,
-    /// Whether any local rank's device reports integrated memory (`CU_DEVICE_ATTRIBUTE_INTEGRATED`);
-    /// bounds disk-only intake on shared-memory GPUs.
-    pub integrated: bool,
+    /// Total unified memory bytes (`CU_DEVICE_ATTRIBUTE_INTEGRATED`) of the smallest local
+    /// integrated device, or `None` when every local device has discrete memory.
+    pub integrated: Option<u64>,
     /// Optional single-sequence page ceiling (`max_sequence_tokens.div_ceil(page_tokens)`).
     /// When `Some(limit)`, `headroom_inner` bounds `pool_only()`'s capture chain to
     /// `local_pages.min(limit.get())` because no single sequence chain exceeds `limit` pages.
@@ -526,6 +527,9 @@ impl Prepared {
                     details.push(format!("allocate {}", elapsed_seconds(allocate)));
                 }
             } else {
+                if pool.pageable() {
+                    details.push("pageable".to_owned());
+                }
                 if let Some(populate) = self.timings.slab_populate {
                     details.push(format!("populate {}", elapsed_seconds(populate)));
                 }
@@ -811,12 +815,8 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         disk_limit: Some(disk_limit),
         ..options.clone()
     };
-    let sized_concurrency = if integrated { 1 } else { max_active };
-    let required_intake = if directory.is_some() {
-        target_intake_slots(&layout, max_active, integrated)
-    } else {
-        0
-    };
+    let sized_concurrency = if integrated.is_some() { 1 } else { max_active };
+    let mut required_intake = 0;
     let directory_lock = directory
         .as_deref()
         .map(record::DirectoryLock::acquire)
@@ -840,13 +840,11 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let capture = pool_only_mode == PoolOnlyMode::CaptureBuffer;
     let mut timings = PrepareTimings::default();
     let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
-        let (_, host) = effective.headroom_inner(
-            contexts.len(),
-            &layout,
-            inputs,
-            local_pages,
-            host_budget,
-        )?;
+        let (_, host, compact) =
+            effective.headroom_inner(contexts.len(), &layout, inputs, local_pages, host_budget)?;
+        if directory.is_some() {
+            required_intake = compact.unwrap_or_else(|| intake_slots(&layout, sized_concurrency));
+        }
         let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
         let intake = if capture { 0 } else { transfer_slots as usize };
         let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots)
@@ -882,12 +880,18 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
             None => {
                 on_step(&format!("populating {size_label} host slab"));
                 let started = Instant::now();
-                let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
+                let mut pool = if compact.is_some() {
+                    slab::SlabPool::compact(&layout)?
+                } else {
+                    slab::SlabPool::sized(&layout, bytes, intake)?
+                };
                 timings.slab_populate = Some(started.elapsed());
-                on_step(&format!("registering {size_label} host slab with CUDA"));
-                let started = Instant::now();
-                pool.register(registrar, context)?;
-                timings.cuda_register = Some(started.elapsed());
+                if !pool.pageable() {
+                    on_step(&format!("registering {size_label} host slab with CUDA"));
+                    let started = Instant::now();
+                    pool.register(registrar, context)?;
+                    timings.cuda_register = Some(started.elapsed());
+                }
                 pool
             }
         };
@@ -1085,12 +1089,13 @@ mod tests;
 
 pub const HOST_SERVICE_HEADROOM_BYTES: u64 = 2 << 30;
 pub const HOST_SYSTEM_SHARE: u64 = 20;
+pub const SMALL_INTEGRATED_MEMORY_BYTES: u64 = 16 << 30;
 
 /// Service headroom kept for later host allocations on a host with `total` bytes of RAM.
 /// Small unified-memory SoCs (<= 16 GiB) scale down to 64 MiB; larger hosts scale up to
 /// `min(2 GiB, total / 32)`, matching integrated GPU cache planning.
 pub fn host_service_headroom_bytes(total: u64) -> u64 {
-    if total <= (16u64 << 30) {
+    if total <= SMALL_INTEGRATED_MEMORY_BYTES {
         64 << 20
     } else {
         HOST_SERVICE_HEADROOM_BYTES.min(total / 32)

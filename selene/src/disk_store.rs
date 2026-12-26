@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Records retained as files, moved through registered host staging.
+//! Records retained as files, moved through host staging.
 //!
 //! [`DiskStore`] indexes the record files under one directory, accounts their
 //! bytes against a limit, and evicts under the tree policy of the index: the
 //! least recently used unpinned leaf is unlinked, and when every leaf is pinned
 //! the least recently used single-child ancestor is compacted by truncating its
 //! file at the row segment. Every byte movement goes through a [`DiskTransport`].
-//! [`Staged`] streams records between GPU ids and files through a registered
+//! [`Staged`] streams records between GPU ids and files through a
 //! shared slot pool, the shared transfer threads, and the disk thread, in windows of
 //! at most [`WINDOW_PAGES`] pages. Outbound and caller-buffer pipelines stage at
 //! most [`WINDOWS_IN_FLIGHT`] windows per record. Each device `fetch` holds at
@@ -304,17 +304,36 @@ impl Resources {
         lock(&self.transfers).codec_profile().is_some()
     }
 
+    fn separate_row(&self) -> bool {
+        self.pool.as_ref().is_some_and(SlabPool::pageable)
+    }
+
     /// Free slots in the shared pool; zero when this transport has no pool.
     fn free_slots(&self) -> usize {
-        self.pool.as_ref().map_or(0, SlabPool::free_slots)
+        self.pool.as_ref().map_or(0, |pool| {
+            let free = pool.free_slots();
+            // Partial windows must drain before another can take the row's slots.
+            if pool.pageable() && free != pool.slot_count() {
+                0
+            } else {
+                free
+            }
+        })
+    }
+
+    fn allocate_slots(&self, needed: usize) -> Option<(&SlabPool, Vec<Slot>)> {
+        if self.separate_row() && self.free_slots() == 0 {
+            return None;
+        }
+        let pool = self.pool.as_ref()?;
+        Some((pool, pool.allocate(needed)?))
     }
 
     /// Slots for `pages` page records and, when `row`, all row pieces;
     /// `None` leaves the pool unchanged when it cannot supply all of them.
     fn allocate(&mut self, pages: usize, row: bool) -> Option<Buffers> {
-        let pool = self.pool.as_mut()?;
         let needed = lock(&self.transfers).layout().record_slots(pages, row);
-        let mut slots = pool.allocate(needed)?;
+        let (pool, mut slots) = self.allocate_slots(needed)?;
         let row_slots = slots.split_off(pages);
         let row = row.then_some(row_slots);
         Some(Buffers {
@@ -599,9 +618,12 @@ impl OutboundRecord {
         path: PathBuf,
         source: Source,
         packed: bool,
+        separate_row: bool,
     ) -> Self {
         let windows = if matches!(source, Source::HostPacked { .. }) {
             0
+        } else if separate_row && !packed && matches!(source, Source::Device { .. }) {
+            (header.tail_pages as usize).div_ceil(WINDOW_PAGES) as u32 + 1
         } else {
             (header.tail_pages as usize).div_ceil(WINDOW_PAGES).max(1) as u32
         };
@@ -878,7 +900,7 @@ impl OutboundRecord {
     /// or queue space free up.
     fn start_window(&mut self, id: JobId, resources: &mut Resources) -> Result<bool> {
         let index = self.next_window;
-        let first = index as usize * WINDOW_PAGES;
+        let first = (index as usize * WINDOW_PAGES).min(self.header.tail_pages as usize);
         let count = (self.header.tail_pages as usize - first).min(WINDOW_PAGES);
         let last = index + 1 == self.windows;
         let (buffers, phase, referenced) = match &self.source {
@@ -1905,7 +1927,15 @@ impl Staged {
         self.owners.insert(disk, Owner::Outbound(id));
         self.outbound.insert(
             id,
-            OutboundRecord::new(disk, header, temporary, path, source, packed),
+            OutboundRecord::new(
+                disk,
+                header,
+                temporary,
+                path,
+                source,
+                packed,
+                self.resources.separate_row(),
+            ),
         );
         self.pump_outbound(id);
     }
@@ -2208,7 +2238,8 @@ impl DiskTransport for Staged {
                 }
             }
         }
-        self.device.start_fetch(id, plan, ticket)?;
+        self.device
+            .start_fetch(id, plan, ticket, self.resources.separate_row())?;
         self.pump_device_inbound();
         Ok(())
     }
@@ -9958,13 +9989,28 @@ mod tests {
 
     #[test]
     fn integrated_two_window_intake_serializes_concurrent_unique_prefix_restores() {
-        let Some(directory) = test_directory("disk-store", "two-window-burst") else {
+        concurrent_prefix_restores("two-window-burst", geometry(), false);
+    }
+
+    #[test]
+    fn one_row_intake_reuses_the_same_slots_for_pages_and_concurrent_restores() {
+        for slots in [62, 77] {
+            let geometry = vec![rank(PAGE_TOKENS, &[("kv", 4096)], slots * 4096)];
+            concurrent_prefix_restores("one-row-burst", geometry, true);
+        }
+    }
+
+    fn concurrent_prefix_restores(name: &str, geometry: Vec<CacheGeometry>, separate_row: bool) {
+        let Some(directory) = test_directory("disk-store", name) else {
             return;
         };
-        let geometry = geometry();
         let layout = Layout::new(&geometry).unwrap();
-        let bounded_slots = crate::offload::intake_slots(&layout, 1);
-        let pool = SlabPool::new(layout.page_record_bytes, bounded_slots, bounded_slots).unwrap();
+        let pool = if separate_row {
+            SlabPool::compact(&layout).unwrap()
+        } else {
+            let slots = crate::offload::intake_slots(&layout, 1);
+            SlabPool::new(layout.page_record_bytes, slots, slots).unwrap()
+        };
         let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
         let guard = crate::testing::directory_lock(&directory).unwrap();
         let mut store = DiskStore::new(
@@ -9975,52 +10021,65 @@ mod tests {
             geometry,
             Vec::new(),
             Box::new(Staged::new(
-                Some(pool),
+                Some(pool.clone()),
                 copier,
-                DiskThread::start("two-window-burst").unwrap(),
+                DiskThread::start(name).unwrap(),
             )),
         )
         .unwrap();
 
-        // Each prefix spans two windows (`WINDOW_PAGES + 8`), so four concurrent restores
-        // require eight windows and serialize through `intake_slots(&layout, 1)`.
+        // Each prefix spans a full window, a partial tail, and a continuation row.
         const PREFIXES: usize = 4;
         const PAGES: usize = WINDOW_PAGES + 8;
         let page_fill = |prefix: usize, page: u32| ((prefix as u32 * 31 + page * 7 + 5) % 251) as u8;
         let row_fill = |prefix: usize| (prefix as u8).wrapping_mul(37).wrapping_add(9);
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut ids = Ids::new();
+        let stage_root =
+            |ids: &mut Ids, token: u32, base: u32, slot: u32, seed: usize, row_byte: u8| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                h.append(&vec![token; PAGES * PAGE_TOKENS as usize], &[])
+                    .unwrap();
+                for page in 0..PAGES as u32 {
+                    gpu.pages.lock().unwrap().insert(
+                        base + page,
+                        vec![page_fill(seed, page); layout.page_record_bytes as usize],
+                    );
+                }
+                gpu.rows
+                    .lock()
+                    .unwrap()
+                    .insert(slot, vec![row_byte; layout.row_record_bytes as usize]);
+                let ckpt = checkpoint(
+                    ids,
+                    &h,
+                    PAGES as u64 * PAGE_TOKENS,
+                    None,
+                    pages(base..base + PAGES as u32),
+                    PAGES,
+                    StateSlotId(slot),
+                );
+                (h, ckpt)
+            };
+        let store_sync = |store: &mut DiskStore, ckpt: &PublishedCheckpoint| {
+            assert_eq!(store.store(ckpt).unwrap(), StoreOutcome::Queued);
+            assert!(matches!(
+                &poll_until(store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+                [StoreEvent::Stored { result: Ok(_), .. }]
+            ));
+        };
         let mut entries = Vec::with_capacity(PREFIXES);
 
         for prefix in 0..PREFIXES {
-            let mut h = PrefixHistory::new(IDENTITY);
-            h.append(&vec![(prefix + 11) as u32; PAGES * PAGE_TOKENS as usize], &[])
-                .unwrap();
-            let base = (prefix * PAGES) as u32;
-            for page in 0..PAGES as u32 {
-                gpu.pages.lock().unwrap().insert(
-                    base + page,
-                    vec![page_fill(prefix, page); layout.page_record_bytes as usize],
-                );
-            }
-            gpu.rows.lock().unwrap().insert(
-                prefix as u32,
-                vec![row_fill(prefix); layout.row_record_bytes as usize],
-            );
-            let ckpt = checkpoint(
+            let (h, ckpt) = stage_root(
                 &mut ids,
-                &h,
-                PAGES as u64 * PAGE_TOKENS,
-                None,
-                pages(base..base + PAGES as u32),
-                PAGES,
-                StateSlotId(prefix as u32),
+                (prefix + 11) as u32,
+                (prefix * PAGES) as u32,
+                prefix as u32,
+                prefix,
+                row_fill(prefix),
             );
-            assert_eq!(store.store(&ckpt).unwrap(), StoreOutcome::Queued);
-            assert!(matches!(
-                &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
-                [StoreEvent::Stored { result: Ok(_), .. }]
-            ));
+            store_sync(&mut store, &ckpt);
             entries.push((h, ckpt.key));
         }
 
@@ -10052,10 +10111,7 @@ mod tests {
             }
         }
         assert_eq!(store.stats().fetch_failed, 0);
-        assert_eq!(
-            store.transport.staged().unwrap().pool().unwrap().free_slots(),
-            bounded_slots
-        );
+        assert_eq!(pool.free_slots(), pool.slot_count());
 
         let (gpu_pages, gpu_rows) = (gpu.pages.lock().unwrap(), gpu.rows.lock().unwrap());
         for prefix in 0..PREFIXES {
@@ -10072,6 +10128,78 @@ mod tests {
             );
         }
         drop((gpu_pages, gpu_rows));
+
+        // Verify a zero-tail-page child endpoint stores and restores its row cleanly
+        // while another multi-window store contends for the same bounded pool.
+        let (parent_history, _) = &entries[0];
+        let parent_tokens = PAGES as u64 * PAGE_TOKENS;
+        let child_tokens = parent_tokens + PAGE_TOKENS / 2;
+        let mut child_history = parent_history.clone();
+        child_history
+            .append(&vec![99u32; (PAGE_TOKENS / 2) as usize], &[])
+            .unwrap();
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(50, vec![0xA7; layout.row_record_bytes as usize]);
+        let mut child_ckpt = checkpoint(
+            &mut ids,
+            &child_history,
+            child_tokens,
+            Some(parent_tokens),
+            pages(0..PAGES as u32),
+            0,
+            StateSlotId(50),
+        );
+        child_ckpt.capture_role = crate::CaptureRole::Message;
+        store_sync(&mut store, &child_ckpt);
+
+        // Contend a fresh multi-window store against a row-only restore of `child_ckpt`.
+        let (_, contend_ckpt) = stage_root(&mut ids, 77, 500, 51, 9, 0x5C);
+        let row_only_hit = store
+            .lookup(&child_history, parent_tokens, u64::MAX)
+            .unwrap();
+        assert_eq!(row_only_hit.pages, 0);
+        store
+            .fetch(
+                row_only_hit,
+                InboundTicket {
+                    key: child_ckpt.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(150),
+                },
+            )
+            .unwrap();
+        let contend_outcome = store.store(&contend_ckpt).unwrap();
+        assert!(matches!(
+            contend_outcome,
+            StoreOutcome::Queued | StoreOutcome::Retry(StoreReason::Queue)
+        ));
+        let mut saw_fetch = false;
+        let mut saw_store = contend_outcome != StoreOutcome::Queued;
+        while !saw_fetch || !saw_store {
+            for event in poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Fetched { .. } | StoreEvent::Stored { .. })
+            }) {
+                match event {
+                    StoreEvent::Fetched { result, .. } => {
+                        result.unwrap();
+                        saw_fetch = true;
+                    }
+                    StoreEvent::Stored { result, .. } => {
+                        result.unwrap();
+                        saw_store = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            gpu.rows.lock().unwrap()[&150],
+            vec![0xA7; layout.row_record_bytes as usize]
+        );
+        assert_eq!(pool.free_slots(), pool.slot_count());
+
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();

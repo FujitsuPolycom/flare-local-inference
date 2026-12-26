@@ -821,7 +821,7 @@ pub(crate) struct Stream {
 /// Reject a batch whose arrays disagree in length, that has more than
 /// [`BATCH_ENTRIES`] entries, that carries more than [`BATCH_BYTES`], or that
 /// contains an empty entry.
-fn check_batch(destinations: &[u64], sources: &[u64], sizes: &[usize]) -> Result<()> {
+pub(crate) fn check_batch(destinations: &[u64], sources: &[u64], sizes: &[usize]) -> Result<()> {
     let invalid = |message: String| Error::execution(ExecutionError::State, message);
     if destinations.len() != sources.len() || sources.len() != sizes.len() {
         return Err(invalid(format!(
