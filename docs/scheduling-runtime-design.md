@@ -108,7 +108,20 @@ without acceptance observations. Confidence-producing programs declare
 Execution.max_active.next_power_of_two()`, depths `1..=completion_token_capacity
 - 1`). Only completed rounds update forecasts; rank zero drives host decisions
 while peers supply valid probabilities without bitwise equality (identities,
-consumption, emitted prefixes, and committed state match across ranks).
+consumption, emitted prefixes, committed state, and any `-1.0` economic-cut
+sentinel positions at unoffered depths match across ranks). On active or
+terminal non-error lanes, exact `-1.0` is valid only at unoffered depths
+(0-based draft index `depth >= offered_drafts`) and is rejected atomically
+before committing state if written at any offered depth (0-based draft index
+`depth < offered_drafts`). On active non-terminal lanes, encountering `-1.0` at
+`depth >= offered_drafts` latches the economic cut for all deeper suffix depths
+on that lane, recording zero attainable yield into per-request prefix forecasts
+and global cross-lane `SurplusHistory` without mutating the global population
+prior or `DepthCalibration`; raw `[0.0, 1.0]` values (including `0.0`) update
+per-request forecasts, the population prior, calibration, and `SurplusHistory`
+normally. On terminal (EOS or `max_new_tokens`) lanes carrying `-1.0`, the
+sentinel suffix is ignored and that lane's `SurplusHistory` update is skipped;
+error lanes skip all forecast and `SurplusHistory` updates.
 
 The population prior starts at `0.5^d` (weight `4.0`, EWMA cap `64.0`) and
 updates once per round: from completed sidecars on models with any
