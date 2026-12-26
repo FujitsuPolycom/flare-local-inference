@@ -2982,6 +2982,7 @@ pub(crate) mod tests {
             ("thinking_token_budget", json!(512)),
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
+            ("scheduler_ttft_stream_gap_ms", json!(500.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
         ] {
             let mut bad = base_config.clone();

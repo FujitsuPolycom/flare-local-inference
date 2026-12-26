@@ -969,7 +969,7 @@ pub struct OrbitRun {
     #[arg(long, help_heading = "Serving options")]
     pub no_advertise: bool,
 
-    /// Favor throughput or output cadence, or bound first-token waits [default: saved group or balanced].
+    /// Favor throughput or output cadence, or bound first-token waits and active-stream gaps [default: saved group or balanced].
     #[arg(long, value_name = "MODE",
         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: Option<String>,
@@ -1189,7 +1189,7 @@ pub struct ServerOptions {
     pub core_parameter: Vec<(String, f32)>,
 
     /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
-    /// Interactive is balanced with a 50 ms first-token target.
+    /// Interactive is balanced with a 50 ms first-token target and a 500 ms active-stream gap bound.
     #[arg(long, value_name = "MODE", default_value = "balanced",
         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: String,

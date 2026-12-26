@@ -63,7 +63,11 @@ pub struct PolicyConfig {
     /// Wait since arrival after which a request still awaiting its first token takes the next
     /// round; zero disables the guard.
     pub ttft_target_ms: f64,
-    /// Largest prefill chunk a guarded round may use; zero allows the largest prepared one.
+    /// Target upper bound (ms) on active decoding stream inter-token gap while a prompt prefills;
+    /// zero disables stream-gap chunk sizing.
+    pub ttft_stream_gap_ms: f64,
+    /// Largest prefill chunk a TTFT-forced or stream-gap-resized round may use; zero allows the
+    /// largest prepared one.
     pub ttft_max_chunk: usize,
     /// Rounds other work may take between two guarded rounds of one overdue request.
     pub ttft_decode_interleave: u32,
@@ -98,6 +102,7 @@ impl Default for PolicyConfig {
             adaptive_verification_alpha: 1.0,
             adaptive_verification_alpha_by_batch: Vec::new(),
             ttft_target_ms: 0.0,
+            ttft_stream_gap_ms: 0.0,
             ttft_max_chunk: 0,
             ttft_decode_interleave: 1,
             ttft_order: TtftOrder::Oldest,
@@ -146,6 +151,7 @@ impl PolicyConfig {
                 self.terminal_value,
                 self.terminal_age_price,
                 self.ttft_target_ms,
+                self.ttft_stream_gap_ms,
                 self.coalescing_horizon_tokens,
             ]
             .into_iter()
@@ -156,9 +162,9 @@ impl PolicyConfig {
         Ok(())
     }
 
-    /// Balanced service, but a prompt waiting 50 ms for its first token takes the next round.
+    /// Balanced service with a 50 ms first-token target and a 500 ms active-stream gap bound.
     pub fn interactive() -> Self {
-        Self { ttft_target_ms: 50.0, ..Self::default() }
+        Self { ttft_target_ms: 50.0, ttft_stream_gap_ms: 500.0, ..Self::default() }
     }
 
     /// Adaptive verification exponent for a physical round batch capacity.
@@ -491,6 +497,16 @@ impl PrefillCoverCatalog {
         age_price: f64,
         dp: &mut Vec<[u64; 2]>,
     ) -> usize {
+        self.solve_dp_into_with_splits(start, end, age_price > 0.0, dp)
+    }
+
+    fn solve_dp_into_with_splits(
+        &self,
+        start: usize,
+        end: usize,
+        allow_non_terminal_splits: bool,
+        dp: &mut Vec<[u64; 2]>,
+    ) -> usize {
         let rem = end.saturating_sub(start);
         let units = rem.div_ceil(self.unit);
         dp.clear();
@@ -503,7 +519,7 @@ impl PrefillCoverCatalog {
             for def_idx in 0..def_states {
                 let cur_deferred = def_idx != 0;
                 let terminal_only = self.has_terminal_catalog
-                    && age_price == 0.0
+                    && !allow_non_terminal_splits
                     && if cur_deferred {
                         pos_rem <= self.max_terminal_capacity
                     } else {
@@ -564,9 +580,19 @@ impl PrefillCoverCatalog {
         units
     }
 
+    #[cfg(test)]
     pub(super) fn solve_dp(&self, start: usize, end: usize, age_price: f64) -> Vec<[u64; 2]> {
+        self.solve_dp_with_splits(start, end, age_price > 0.0)
+    }
+
+    fn solve_dp_with_splits(
+        &self,
+        start: usize,
+        end: usize,
+        allow_non_terminal_splits: bool,
+    ) -> Vec<[u64; 2]> {
         let mut dp = Vec::new();
-        self.solve_dp_into(start, end, age_price, &mut dp);
+        self.solve_dp_into_with_splits(start, end, allow_non_terminal_splits, &mut dp);
         dp
     }
 
@@ -964,7 +990,7 @@ impl PrefillCoverCache {
         start_deferred: bool,
         work: usize,
         next_deferred: bool,
-        age_price: f64,
+        allow_non_terminal_splits: bool,
     ) -> Option<(u64, u64, bool)> {
         let slot_entry = if prompt_logprobs {
             self.scored
@@ -985,7 +1011,7 @@ impl PrefillCoverCache {
         if self.slots[slot].is_none() {
             let tail_units = slot_entry.tail_units();
             let computed = if units <= tail_units {
-                let dp = slot_entry.solve_dp(start, end, age_price);
+                let dp = slot_entry.solve_dp_with_splits(start, end, allow_non_terminal_splits);
                 if dp[0][start_def_idx] == u64::MAX {
                     SlotCover::Unavailable
                 } else {
@@ -993,7 +1019,8 @@ impl PrefillCoverCache {
                 }
             } else {
                 let tail_start = start + (units - tail_units) * slot_entry.unit;
-                let tail_dp = slot_entry.solve_dp(tail_start, end, age_price);
+                let tail_dp =
+                    slot_entry.solve_dp_with_splits(tail_start, end, allow_non_terminal_splits);
                 match slot_entry.bulk_cover_with_tail_ns(start, tail_start, &tail_dp, start_deferred)
                 {
                     Some(best_total) => SlotCover::Bulk {
@@ -1077,6 +1104,39 @@ impl CurveCache {
     #[cfg(test)]
     pub(super) fn is_cached(&self, slot: usize) -> bool {
         self.raw[slot].is_some()
+    }
+}
+
+/// Fraction of active decode duration reserved for the post-prefill turn (`1.2x`, mirrored in
+/// `scripts/scheduling_sim/utility.py::STREAM_GAP_DECODE_RESERVE_RATIO`).
+const STREAM_GAP_DECODE_RESERVE_NUM: u64 = 6;
+const STREAM_GAP_DECODE_RESERVE_DEN: u64 = 5;
+
+#[derive(Clone, Copy)]
+pub(super) struct StreamGapBudget {
+    mask: u64,
+    age: u64,
+    target_ns: u64,
+    mixed_room: u64,
+    room: u64,
+    reserve: u64,
+    decode: Candidate,
+}
+
+impl StreamGapBudget {
+    fn full_cohort(&self) -> bool {
+        (self.decode.mask & self.mask) == self.mask
+    }
+
+    pub(super) fn exceeds(&self, c: &Candidate) -> bool {
+        (c.kind.is_prefill() || c.prefill_slot.is_some())
+            && c.duration_ns > 0
+            && c.duration_ns
+                > if c.prefill_slot.is_some() && (c.mask & self.mask) == self.mask {
+                    self.mixed_room
+                } else {
+                    self.room
+                }
     }
 }
 
@@ -1553,10 +1613,10 @@ impl RequestScheduler {
         base_ok && (anchor_split || age_priced_chunk)
     }
 
-    fn prefill_slot_state(&self, plan: &mut PrefillSlotPlan, request: &LiveRequest, age_price: f64) -> (Option<usize>, bool) {
+    fn prefill_slot_state(&self, plan: &mut PrefillSlotPlan, request: &LiveRequest, bounded: bool) -> (Option<usize>, bool) {
         if !plan.ready {
             plan.cut = self.estimated_checkpoint_cut(request);
-            plan.terminal_only = self.prefill_requires_terminal_completion_for_age(request, plan.cut, age_price);
+            plan.terminal_only = self.prefill_requires_terminal_completion_bounded(request, plan.cut, bounded);
             plan.ready = true;
         }
         (plan.cut, plan.terminal_only)
@@ -1565,7 +1625,7 @@ impl RequestScheduler {
     #[allow(clippy::too_many_arguments)]
     fn prefill_candidate_ns(
         &self, plan: &mut PrefillSlotPlan, request: &LiveRequest, kind: GraphKind, capacity: usize,
-        work: usize, age_price: f64, predictor: Option<cost::PrefillPredictor>,
+        work: usize, bounded: bool, predictor: Option<cost::PrefillPredictor>,
         discovery: cost::PrefillDiscoveryAvailability,
         last_interp: &mut Option<(usize, u64, Option<u64>)>,
     ) -> Option<(u64, bool)> {
@@ -1582,7 +1642,7 @@ impl RequestScheduler {
             )
         });
         let fit = fit?;
-        if age_price > 0.0 {
+        if bounded {
             if discovery.has_measured_decode && !discovery.has_measured_prefill_peer(kind) {
                 if discovery.yield_backed_off_cold_seed && discovery.cold_seed_backed_off(kind) {
                     return None;
@@ -1615,6 +1675,14 @@ impl RequestScheduler {
             self.costs.duration_key(key)
         };
         candidate.rate.duration_ns == 0 || duration.unwrap_or(0) == 0
+    }
+
+    fn plan_origin(&self, candidate: Candidate) -> PlanOrigin {
+        if self.is_unmeasured_candidate(candidate) {
+            PlanOrigin::Discovery
+        } else {
+            PlanOrigin::Ordinary
+        }
     }
 
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
@@ -1950,16 +2018,7 @@ impl RequestScheduler {
                 values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                 values[slot].age_price = self.policy.decode_age_price;
                 let last_delivery = self
-                    .submissions
-                    .values()
-                    .filter(|submission| {
-                        submission.as_text().is_some_and(|sub| {
-                            matches!(sub.kind, GraphKind::Decode | GraphKind::Speculative)
-                                && sub.lanes.iter().any(|lane| lane.request == r.handle)
-                        })
-                    })
-                    .map(|submission| submission.expected_finish_ns)
-                    .max()
+                    .projected_decode_finish_ns(r.handle)
                     .unwrap_or_else(|| {
                         r.accounting
                             .last_output_ns
@@ -2239,6 +2298,7 @@ impl RequestScheduler {
         first_offers: &[(usize, f64)],
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        bounded: bool,
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) -> Option<(u64, ValueRate)> {
@@ -2296,7 +2356,7 @@ impl RequestScheduler {
                     if !matches_kind {
                         continue;
                     }
-                    let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
+                    let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], request, bounded);
                     if following == GraphKind::Prefill && terminal_only { continue; }
                     let work = self.prefill_work_through(request, width, cut);
                     if work == 0 || (matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
@@ -2305,7 +2365,7 @@ impl RequestScheduler {
                         continue;
                     }
                     let Some((ns, cold_seed)) = self.prefill_candidate_ns(
-                        &mut prefill_plans[slot], request, following, width, work, age_price, predictor, discovery, &mut last_interp,
+                        &mut prefill_plans[slot], request, following, width, work, bounded, predictor, discovery, &mut last_interp,
                     ) else {
                         continue;
                     };
@@ -2652,7 +2712,7 @@ impl RequestScheduler {
             consider(GraphKind::Mixed, batch, width, prefill);
         }
         drop(consider);
-        let cold_seed_packed = age_price > 0.0
+        let cold_seed_packed = bounded
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_packed_seed: Option<(usize, usize, usize, u8, PackedCohort)> = None;
@@ -2676,7 +2736,7 @@ impl RequestScheduler {
                 width,
                 non_terminal,
                 values,
-                age_price,
+                bounded,
                 &mut prefill_plans,
                 Some((mask, kind)),
             );
@@ -2697,7 +2757,7 @@ impl RequestScheduler {
             }
             let ns = if raw_ns > 0 {
                 raw_ns
-            } else if age_price > 0.0 {
+            } else if bounded {
                 let max_pos = bits(choice.mask)
                     .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
                     .max()
@@ -2941,6 +3001,7 @@ impl RequestScheduler {
         duration_ns: u64,
         value: LaneValue,
         age_price: f64,
+        bounded: bool,
     ) -> Option<ValueRate> {
         if duration_ns == 0 || !r.prefill_spans.is_empty() {
             return None;
@@ -2973,7 +3034,7 @@ impl RequestScheduler {
             start_deferred,
             work,
             next_deferred,
-            age_price,
+            bounded,
         )?;
         let sequence_ns = duration_ns.saturating_add(rest_ns);
         if sequence_ns <= best_ns {
@@ -2995,7 +3056,7 @@ impl RequestScheduler {
     #[allow(clippy::too_many_arguments)]
     fn add_prefill_candidate(
         &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: u64,
-        values: &[LaneValue; REQUEST_LANES], age_price: f64,
+        values: &[LaneValue; REQUEST_LANES], age_price: f64, bounded: bool,
         discovery: cost::PrefillDiscoveryAvailability,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
         cover_cache: &mut PrefillCoverCache,
@@ -3005,12 +3066,12 @@ impl RequestScheduler {
         let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
         for slot in bits(mask) {
             let r = self.slots[slot].request.as_ref().unwrap();
-            let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], r, age_price);
+            let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], r, bounded);
             if kind == GraphKind::Prefill && terminal_only { continue; }
             let work = self.prefill_work_through(r, capacity, cut);
             if work == 0 || self.resolve_prefill_kind(r, capacity, work, cut) != kind { continue; }
             let Some((slot_ns, cold_seed)) = self.prefill_candidate_ns(
-                &mut prefill_plans[slot], r, kind, capacity, work, age_price, predictor, discovery, &mut last_interp,
+                &mut prefill_plans[slot], r, kind, capacity, work, bounded, predictor, discovery, &mut last_interp,
             ) else {
                 continue;
             };
@@ -3019,7 +3080,7 @@ impl RequestScheduler {
             // starts, preventing full smaller chunks from stranding padded tails.
             if predictor.is_some()
                 && let Some(seq_rate) = self.prefill_sequence_rate(
-                    cover_cache, slot, r, kind, capacity, work, cut, slot_ns, values[slot], age_price,
+                    cover_cache, slot, r, kind, capacity, work, cut, slot_ns, values[slot], age_price, bounded,
                 )
                 && seq_rate.score < rate.score
             {
@@ -3231,7 +3292,7 @@ impl RequestScheduler {
         width: usize,
         non_terminal: bool,
         values: &[LaneValue; REQUEST_LANES],
-        age_price: f64,
+        bounded: bool,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
         continuation: Option<(u64, GraphKind)>,
     ) -> ([(usize, usize, f64, bool); REQUEST_LANES], usize) {
@@ -3268,7 +3329,7 @@ impl RequestScheduler {
                 }
             };
             let (cut, terminal_only) =
-                self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
+                self.prefill_slot_state(&mut prefill_plans[slot], request, bounded);
             let work = self.prefill_work_through(request, width, cut);
             if work == 0
                 || !self.packed_prefill_lane_compatible(
@@ -3326,11 +3387,12 @@ impl RequestScheduler {
         output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        bounded: bool,
         discovery: cost::PrefillDiscoveryAvailability,
         min_solo_ordinary_seed: Option<usize>,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
     ) {
-        let cold_seed_mode = age_price > 0.0
+        let cold_seed_mode = bounded
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_cold_seed: Option<(usize, usize, usize, u8, Candidate)> = None;
@@ -3355,7 +3417,7 @@ impl RequestScheduler {
                 width,
                 non_terminal,
                 values,
-                age_price,
+                bounded,
                 prefill_plans,
                 None,
             );
@@ -3398,7 +3460,7 @@ impl RequestScheduler {
             }
             let duration_ns = if raw_duration_ns > 0 {
                 raw_duration_ns
-            } else if age_price > 0.0 {
+            } else if bounded {
                 let max_pos = bits(choice.mask)
                     .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
                     .max()
@@ -3439,6 +3501,7 @@ impl RequestScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(super) fn add_candidate(
         &self,
         output: &mut Vec<Candidate>,
@@ -3448,6 +3511,26 @@ impl RequestScheduler {
         mask: u64,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        discovery: cost::PrefillDiscoveryAvailability,
+        curves: &mut CurveCache,
+    ) {
+        let bounded = age_price > 0.0 || self.has_stream_gap_decoders();
+        self.add_candidate_bounded(
+            output, kind, batch, capacity, mask, values, age_price, bounded, discovery, curves,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_candidate_bounded(
+        &self,
+        output: &mut Vec<Candidate>,
+        kind: GraphKind,
+        batch: usize,
+        capacity: usize,
+        mask: u64,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        bounded: bool,
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
@@ -3464,24 +3547,24 @@ impl RequestScheduler {
             }
             if shallow_mask != 0 && deep_mask != 0 {
                 self.add_candidate_for_spec_bin(
-                    output, kind, batch, capacity, shallow_mask, 0, 0, values, age_price,
+                    output, kind, batch, capacity, shallow_mask, 0, 0, values, age_price, bounded,
                     discovery, curves,
                 );
                 self.add_candidate_for_spec_bin(
-                    output, kind, batch, capacity, mask, deep_mask, 1, values, age_price,
+                    output, kind, batch, capacity, mask, deep_mask, 1, values, age_price, bounded,
                     discovery, curves,
                 );
             } else {
                 let spec_bin = usize::from(deep_mask != 0);
                 self.add_candidate_for_spec_bin(
-                    output, kind, batch, capacity, mask, 0, spec_bin, values, age_price,
+                    output, kind, batch, capacity, mask, 0, spec_bin, values, age_price, bounded,
                     discovery, curves,
                 );
             }
             return;
         }
         self.add_candidate_for_spec_bin(
-            output, kind, batch, capacity, mask, 0, 0, values, age_price, discovery, curves,
+            output, kind, batch, capacity, mask, 0, 0, values, age_price, bounded, discovery, curves,
         );
     }
 
@@ -3497,6 +3580,7 @@ impl RequestScheduler {
         spec_bin: usize,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        bounded: bool,
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
@@ -3592,6 +3676,7 @@ impl RequestScheduler {
                 &offers[..count],
                 values,
                 age_price,
+                bounded,
                 discovery,
                 curves,
             )
@@ -3658,6 +3743,7 @@ impl RequestScheduler {
         self.candidates_with_curves(output, values, age_price, &mut curves);
     }
 
+    #[cfg(test)]
     pub(super) fn candidates_with_curves(
         &self,
         output: &mut Vec<Candidate>,
@@ -3665,12 +3751,24 @@ impl RequestScheduler {
         age_price: f64,
         curves: &mut CurveCache,
     ) {
+        let bounded = age_price > 0.0 || self.has_stream_gap_decoders();
+        self.candidates_with_curves_bounded(output, values, age_price, bounded, curves);
+    }
+
+    fn candidates_with_curves_bounded(
+        &self,
+        output: &mut Vec<Candidate>,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        bounded: bool,
+        curves: &mut CurveCache,
+    ) {
         output.clear();
         // Request and forecast state stay fixed within a candidate pass; evaluate each lane curve at most once.
         self.mixed_candidates_with_curves(output, values, age_price, false, None, curves);
         self.packed_round_candidates_with_curves(output, values, age_price, false, curves);
         let mut discovery = self.costs.prefill_discovery_availability();
-        let backoff_armed = age_price > 0.0
+        let backoff_armed = bounded
             && (discovery.ordinary_cold_seed_backed_off || discovery.scored_cold_seed_backed_off);
         if backoff_armed {
             // Emit non-prerequisite service kinds (Resume, Decode) first only while a
@@ -3682,8 +3780,8 @@ impl RequestScheduler {
                     continue;
                 }
                 for &batch in self.costs.batches(kind) {
-                    self.add_candidate(
-                        output, kind, batch, 1, mask, values, age_price, discovery, curves,
+                    self.add_candidate_bounded(
+                        output, kind, batch, 1, mask, values, age_price, bounded, discovery, curves,
                     );
                 }
             }
@@ -3731,32 +3829,32 @@ impl RequestScheduler {
             if kind.is_prefill() {
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery,
+                        output, kind, capacity, mask, values, age_price, bounded, discovery,
                         &mut prefill_plans, &mut cover_cache,
                     );
                 }
             } else if kind == GraphKind::Vision {
                 for &capacity in &self.capabilities.vision.patch_capacities {
-                    self.add_candidate(
-                        output, kind, 1, capacity, mask, values, age_price, discovery, curves,
+                    self.add_candidate_bounded(
+                        output, kind, 1, capacity, mask, values, age_price, bounded, discovery, curves,
                     );
                 }
             } else if kind == GraphKind::AudioEncode {
-                self.add_candidate(
-                    output, kind, 1, 1, mask, values, age_price, discovery, curves,
+                self.add_candidate_bounded(
+                    output, kind, 1, 1, mask, values, age_price, bounded, discovery, curves,
                 );
             } else if kind == GraphKind::Speculative {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &capacity in widths {
-                        self.add_candidate(
-                            output, kind, batch, capacity, mask, values, age_price, discovery, curves,
+                        self.add_candidate_bounded(
+                            output, kind, batch, capacity, mask, values, age_price, bounded, discovery, curves,
                         );
                     }
                 }
             } else {
                 for &batch in self.costs.batches(kind) {
-                    self.add_candidate(
-                        output, kind, batch, 1, mask, values, age_price, discovery, curves,
+                    self.add_candidate_bounded(
+                        output, kind, batch, 1, mask, values, age_price, bounded, discovery, curves,
                     );
                 }
             }
@@ -3774,6 +3872,7 @@ impl RequestScheduler {
             output,
             values,
             age_price,
+            bounded,
             discovery,
             min_solo_ordinary_seed,
             &mut prefill_plans,
@@ -3800,7 +3899,7 @@ impl RequestScheduler {
                 }
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery,
+                        output, kind, capacity, mask, values, age_price, bounded, discovery,
                         &mut prefill_plans, &mut cover_cache,
                     );
                 }
@@ -3819,6 +3918,7 @@ impl RequestScheduler {
                     output,
                     values,
                     age_price,
+                    bounded,
                     discovery,
                     min_solo,
                     &mut prefill_plans,
@@ -4078,20 +4178,37 @@ impl RequestScheduler {
         defer_empty_queue_check: bool,
         curves: &mut CurveCache,
     ) -> Option<ScheduledPlan> {
+        let bounded = age_price > 0.0 || self.has_stream_gap_decoders();
         let mut candidates = self.candidates.borrow_mut();
-        self.candidates_with_curves(&mut candidates, values, age_price, curves);
+        self.candidates_with_curves_bounded(&mut candidates, values, age_price, bounded, curves);
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
+        let stream_gap = self.stream_gap_budget(&candidates[..ordinary_count]);
+        let plan_stream_gap = |(winner, flush): (Candidate, bool)| {
+            let cap = match winner.kind {
+                k if k.is_prefill() => Some(winner.capacity),
+                GraphKind::Mixed => Some(winner.prefill_capacity),
+                _ => None,
+            };
+            let mut plan = self.available_plan_inner(
+                winner, values, age_price, bounded, log_scale, self.plan_origin(winner),
+                defer_empty_queue_check, cap, stream_gap,
+            )?;
+            plan.stream_gap_flush |= flush;
+            Some(plan)
+        };
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
-        if self.is_unmeasured_candidate(ordinary) {
+        if self.is_unmeasured_candidate(ordinary) && stream_gap.is_none_or(|b| !b.exceeds(&ordinary)) {
             return self.available_plan_inner(
                 ordinary,
                 values,
                 age_price,
+                bounded,
                 log_scale,
                 PlanOrigin::Discovery,
                 defer_empty_queue_check,
                 None,
+                stream_gap,
             );
         }
         // An overdue first token outranks cost refresh and acceptance probes, not discovery.
@@ -4099,11 +4216,18 @@ impl RequestScheduler {
             let slot = r.handle.slot as usize;
             let chunk = if self.policy.ttft_max_chunk == 0 { usize::MAX } else { self.policy.ttft_max_chunk };
             let mut forced = Vec::new();
-            self.ttft_candidates(&mut forced, r, values, age_price, curves);
-            let count = self.prune_padding(&mut forced);
+            let count = self.stream_gap_prompt_candidates(&mut forced, r, values, age_price, bounded, curves);
+            if self.request_kind(r).is_some_and(GraphKind::is_prefill)
+                && let Some(budget) = stream_gap
+                && let Some(choice) = self.stream_gap_choice(r, &forced[..count], budget)
+            {
+                return plan_stream_gap(choice);
+            }
             // Prompt tokens the round advances; fewest chunks first, then value rate.
             let progress = |c: &Candidate| {
-                if c.mask & (1 << slot) == 0 { return None; }
+                if c.mask & (1 << slot) == 0 || stream_gap.is_some_and(|b| b.exceeds(c)) {
+                    return None;
+                }
                 match c.kind {
                     GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
                         (c.capacity <= chunk).then_some(c.work)
@@ -4121,10 +4245,12 @@ impl RequestScheduler {
                     *forced,
                     values,
                     age_price,
+                    bounded,
                     log_scale,
-                    PlanOrigin::Ordinary,
+                    self.plan_origin(*forced),
                     defer_empty_queue_check,
                     max_prefill_capacity,
+                    stream_gap,
                 );
             }
         }
@@ -4154,7 +4280,9 @@ impl RequestScheduler {
                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
                 choices.clear();
                 choices.extend(candidates.iter().copied().filter(|candidate| {
-                    if candidate.cost_key() != target {
+                    if candidate.cost_key() != target
+                        || stream_gap.is_some_and(|b| b.exceeds(candidate))
+                    {
                         return false;
                     }
                     if candidate.kind == GraphKind::Speculative {
@@ -4167,9 +4295,7 @@ impl RequestScheduler {
                             return false;
                         }
                     }
-                    if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                        && candidate.batch == 1
-                    {
+                    if candidate.kind.is_prefill() && candidate.batch == 1 {
                         let slot = bits(candidate.mask).next().unwrap();
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let cut = self.checkpoint_cut(request);
@@ -4177,9 +4303,30 @@ impl RequestScheduler {
                         if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
                             != candidate.kind
                             || (candidate.kind == GraphKind::Prefill
-                                && self.prefill_requires_terminal_completion_for_age(
-                                    request, cut, age_price,
+                                && self.prefill_requires_terminal_completion_bounded(
+                                    request, cut, bounded,
                                 ))
+                        {
+                            return false;
+                        }
+                        if work != candidate.work
+                            && let Some(budget) = stream_gap
+                            && let Some(duration_ns) = self.costs.prefill_duration(
+                                candidate.kind,
+                                candidate.capacity,
+                                work,
+                                request.scheduled_consumed,
+                            )
+                        {
+                            let mut live_probe = *candidate;
+                            live_probe.duration_ns = duration_ns;
+                            if budget.exceeds(&live_probe) {
+                                return false;
+                            }
+                        }
+                    } else if candidate.prefill_slot.is_some() {
+                        if stream_gap
+                            .is_some_and(|budget| self.exceeds_live_mixed_stream_gap(candidate, budget))
                         {
                             return false;
                         }
@@ -4196,8 +4343,8 @@ impl RequestScheduler {
                             let cut = self.checkpoint_cut(request);
                             let work = self.prefill_work_through(request, candidate.capacity, cut);
                             let terminal_only = self
-                                .prefill_requires_terminal_completion_for_age(
-                                    request, cut, age_price,
+                                .prefill_requires_terminal_completion_bounded(
+                                    request, cut, bounded,
                                 );
                             if work == 0
                                 || !self.packed_prefill_lane_compatible(
@@ -4230,35 +4377,347 @@ impl RequestScheduler {
                     candidate,
                     values,
                     age_price,
+                    bounded,
                     log_scale,
                     PlanOrigin::RefreshStart(target),
                     defer_empty_queue_check,
                     None,
+                    stream_gap,
                 );
             }
         }
         if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
-            if let Some(candidate) = self.acceptance_probe(ordinary, values, age_price) {
+            if let Some(candidate) = self
+                .acceptance_probe_with_stream_gap(ordinary, values, age_price, stream_gap)
+            {
                 return self.available_plan_inner(
                     candidate,
                     values,
                     age_price,
+                    bounded,
                     log_scale,
                     PlanOrigin::AcceptanceStart(ordinary.duration_ns),
                     defer_empty_queue_check,
                     None,
+                    stream_gap,
                 );
             }
+        }
+        if let Some(budget) = stream_gap
+            && budget.exceeds(&ordinary)
+            && let Some(r) = ordinary
+                .prefill_slot
+                .and_then(|s| self.slots[s].request.as_ref())
+                .or_else(|| {
+                    bits(ordinary.mask)
+                        .filter_map(|s| self.slots[s].request.as_ref())
+                        .min_by_key(|r| (r.accounting.arrival_ns, r.admission_order))
+                })
+            && let Some(choice) =
+                self.stream_gap_select_ordinary(r, values, age_price, curves, budget)
+        {
+            return plan_stream_gap(choice);
         }
         self.available_plan_inner(
             ordinary,
             values,
             age_price,
+            bounded,
             log_scale,
-            PlanOrigin::Ordinary,
+            self.plan_origin(ordinary),
             defer_empty_queue_check,
             None,
+            stream_gap,
         )
+    }
+
+    fn projected_decode_finish_ns(&self, handle: RequestHandle) -> Option<u64> {
+        self.submissions
+            .values()
+            .filter(|s| {
+                s.as_text().is_some_and(|sub| {
+                    matches!(sub.kind, GraphKind::Decode | GraphKind::Speculative)
+                        && sub.lanes.iter().any(|lane| lane.request == handle)
+                })
+            })
+            .map(|s| s.expected_finish_ns)
+            .max()
+    }
+
+    fn stream_gap_budget(&self, ordinary: &[Candidate]) -> Option<StreamGapBudget> {
+        if self.policy.ttft_stream_gap_ms <= 0.0 {
+            return None;
+        }
+        let target_ns = (self.policy.ttft_stream_gap_ms * 1e6) as u64;
+        let start_ns = self.submissions.values().fold(self.now_ns, |t, s| t.max(s.expected_finish_ns));
+        let mut mask = 0u64;
+        let mut oldest = u64::MAX;
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                r.phase == RequestPhase::Decode && self.eligible(r)
+            }) else {
+                continue;
+            };
+            let Some(last_output) = r.accounting.last_output_ns else { continue };
+            let projected = self
+                .projected_decode_finish_ns(r.handle)
+                .map_or(last_output, |f| f.max(last_output));
+            mask |= 1u64 << slot;
+            oldest = oldest.min(projected);
+        }
+        if mask == 0 {
+            return None;
+        }
+        let age = start_ns.saturating_sub(oldest);
+        let decode = *ordinary
+            .iter()
+            .filter(|c| {
+                matches!(c.kind, GraphKind::Decode | GraphKind::Speculative)
+                    && c.duration_ns > 0
+                    && (c.mask & mask) != 0
+            })
+            .max_by(|a, b| {
+                (a.mask & mask)
+                    .count_ones()
+                    .cmp(&(b.mask & mask).count_ones())
+                    .then_with(|| self.compare_candidates(a, b))
+            })?;
+        let reserve = ((u128::from(decode.duration_ns) * u128::from(STREAM_GAP_DECODE_RESERVE_NUM))
+            / u128::from(STREAM_GAP_DECODE_RESERVE_DEN))
+            .min(u128::from(u64::MAX)) as u64;
+        let mixed_room = target_ns.saturating_sub(age);
+        let room = mixed_room.saturating_sub(reserve);
+        Some(StreamGapBudget { mask, age, target_ns, mixed_room, room, reserve, decode })
+    }
+
+    pub(super) fn exceeds_live_mixed_stream_gap(
+        &self,
+        candidate: &Candidate,
+        budget: StreamGapBudget,
+    ) -> bool {
+        let Some(slot) = candidate.prefill_slot else {
+            return false;
+        };
+        let request = self.slots[slot].request.as_ref().unwrap();
+        let cut = self.checkpoint_cut(request);
+        let work = self.prefill_work_through(request, candidate.prefill_capacity, cut);
+        if work == self.prefill_work(request, candidate.prefill_capacity) {
+            return false;
+        }
+        let Some(duration_ns) = self.costs.mixed_duration(
+            candidate.batch,
+            candidate.capacity,
+            candidate.prefill_capacity,
+            work,
+            request.scheduled_consumed,
+        ) else {
+            return false;
+        };
+        let mut live_probe = *candidate;
+        live_probe.duration_ns = duration_ns;
+        budget.exceeds(&live_probe)
+    }
+
+    fn stream_gap_prompt_candidates(
+        &self,
+        output: &mut Vec<Candidate>,
+        r: &LiveRequest,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        bounded: bool,
+        curves: &mut CurveCache,
+    ) -> usize {
+        self.ttft_candidates_bounded(output, r, values, age_price, bounded, curves);
+        self.prune_padding(output)
+    }
+
+    fn stream_gap_select_ordinary(
+        &self,
+        r: &LiveRequest,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        curves: &mut CurveCache,
+        budget: StreamGapBudget,
+    ) -> Option<(Candidate, bool)> {
+        let mut prompts = Vec::new();
+        let count = self.stream_gap_prompt_candidates(&mut prompts, r, values, age_price, true, curves);
+        self.stream_gap_choice_or_fallback(r, &prompts[..count], budget).or_else(|| {
+            (self.policy.ttft_max_chunk > 0)
+                .then(|| self.stream_gap_select_solo(r, None, values, age_price, usize::MAX, budget))
+                .flatten()
+        })
+    }
+
+    /// Select a stream-gap-bounded solo prefill (or one-shot full-cohort decode flush) for
+    /// `request`, stepping `max_chunk -> ttft_cap -> usize::MAX` when a tighter cap yields no
+    /// selectable candidate.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_gap_select_solo(
+        &self,
+        request: &LiveRequest,
+        cut: Option<Option<usize>>,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        max_chunk: usize,
+        budget: StreamGapBudget,
+    ) -> Option<(Candidate, bool)> {
+        let slot = request.handle.slot as usize;
+        let mut plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        if let Some(live_cut) = cut {
+            plans[slot] = PrefillSlotPlan {
+                ready: true,
+                cut: live_cut,
+                fit: None,
+                terminal_only: self.prefill_requires_terminal_completion_bounded(
+                    request, live_cut, true,
+                ),
+            };
+        }
+        let discovery = self.costs.prefill_discovery_availability();
+        let mut run = |cap: usize| {
+            let mut solo = Vec::new();
+            self.add_solo_prefill_candidates(
+                &mut solo, request.prompt_logprobs, slot, cap, values, age_price, true,
+                discovery, &mut plans,
+            );
+            let retained = self.prune_padding(&mut solo);
+            self.stream_gap_choice_or_fallback(request, &solo[..retained], budget)
+        };
+        let ttft_cap = if self.policy.ttft_max_chunk == 0 {
+            usize::MAX
+        } else {
+            self.policy.ttft_max_chunk
+        };
+        run(max_chunk)
+            .or_else(|| (max_chunk < ttft_cap).then(|| run(ttft_cap)).flatten())
+            .or_else(|| (max_chunk.max(ttft_cap) < usize::MAX).then(|| run(usize::MAX)).flatten())
+    }
+
+    fn mixed_exceeds_chunk_cap(&self, c: &Candidate) -> bool {
+        c.kind == GraphKind::Mixed
+            && self.policy.ttft_max_chunk != 0
+            && c.prefill_capacity > self.policy.ttft_max_chunk
+    }
+
+    fn can_stream_gap_flush(&self, budget: &StreamGapBudget) -> bool {
+        !self.stream_gap_flushed && budget.full_cohort()
+    }
+
+    fn stream_gap_choice_or_fallback(
+        &self,
+        prompt: &LiveRequest,
+        prompts: &[Candidate],
+        budget: StreamGapBudget,
+    ) -> Option<(Candidate, bool)> {
+        if let Some(choice) = self.stream_gap_choice(prompt, prompts, budget) {
+            return Some(choice);
+        }
+        if self.can_stream_gap_flush(&budget)
+            && self
+                .costs
+                .prefill_discovery_availability()
+                .cold_seed_backed_off(prompt.prefill_kind())
+        {
+            return Some((budget.decode, true));
+        }
+        prompts
+            .iter()
+            .copied()
+            .filter(|c| !budget.exceeds(c) && !self.mixed_exceeds_chunk_cap(c))
+            .max_by(|a, b| self.compare_candidates(a, b))
+            .map(|fallback| (fallback, false))
+    }
+
+    fn stream_gap_choice(
+        &self,
+        prompt: &LiveRequest,
+        prompts: &[Candidate],
+        budget: StreamGapBudget,
+    ) -> Option<(Candidate, bool)> {
+        let mut best: Option<(usize, Candidate)> = None;
+        let mut cheapest: Option<(u64, usize, Candidate)> = None;
+        for &c in prompts {
+            if c.duration_ns == 0 {
+                continue;
+            }
+            let (work, fits, gap_ns) = if c.kind == GraphKind::Mixed {
+                if self.mixed_exceeds_chunk_cap(&c) || (c.mask & budget.mask) != budget.mask {
+                    continue;
+                }
+                (
+                    self.prefill_work(prompt, c.prefill_capacity),
+                    c.duration_ns <= budget.mixed_room,
+                    c.duration_ns,
+                )
+            } else {
+                (
+                    c.work,
+                    c.duration_ns <= budget.room,
+                    c.duration_ns.saturating_add(budget.reserve),
+                )
+            };
+            if fits {
+                if best.is_none_or(|(bw, bc)| {
+                    work.cmp(&bw).then_with(|| self.compare_candidates(&c, &bc)).is_gt()
+                }) {
+                    best = Some((work, c));
+                }
+            } else if best.is_none()
+                && cheapest.is_none_or(|(mg, mw, mc)| {
+                    mg.cmp(&gap_ns)
+                        .then_with(|| work.cmp(&mw))
+                        .then_with(|| self.compare_candidates(&c, &mc))
+                        .is_gt()
+                })
+            {
+                cheapest = Some((gap_ns, work, c));
+            }
+        }
+        if let Some((_, winner)) = best {
+            return Some((winner, false));
+        }
+        let (min_gap_ns, _, cheapest_c) = cheapest?;
+        if self.can_stream_gap_flush(&budget)
+            && budget.age > 0
+            && min_gap_ns <= budget.target_ns
+        {
+            return Some((budget.decode, true));
+        }
+        Some((cheapest_c, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_solo_prefill_candidates(
+        &self, output: &mut Vec<Candidate>, prompt_logprobs: bool, slot: usize, max_chunk: usize,
+        values: &[LaneValue; REQUEST_LANES], age_price: f64, bounded: bool,
+        discovery: cost::PrefillDiscoveryAvailability,
+        prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+    ) {
+        let mut cover_cache = PrefillCoverCache::default();
+        let kinds: &[GraphKind] = if prompt_logprobs {
+            &[GraphKind::ScoredPrefill]
+        } else {
+            &[GraphKind::Prefill, GraphKind::TerminalPrefill]
+        };
+        for &kind in kinds {
+            for &capacity in self.prefill_catalog(kind) {
+                if capacity <= max_chunk {
+                    self.add_prefill_candidate(
+                        output, kind, capacity, 1u64 << slot, values, age_price, bounded, discovery,
+                        prefill_plans, &mut cover_cache,
+                    );
+                }
+            }
+        }
+    }
+
+    fn stream_gap_live_fallback(
+        &self, request: &LiveRequest, cut: Option<usize>, values: &[LaneValue; REQUEST_LANES],
+        age_price: f64, max_prefill_capacity: Option<usize>, budget: StreamGapBudget,
+    ) -> Option<(Candidate, bool)> {
+        let ttft_cap = if self.policy.ttft_max_chunk == 0 { usize::MAX } else { self.policy.ttft_max_chunk };
+        let max_chunk = max_prefill_capacity.unwrap_or(usize::MAX).min(ttft_cap);
+        self.stream_gap_select_solo(request, Some(cut), values, age_price, max_chunk, budget)
     }
 
     fn compare_candidates(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
@@ -4287,6 +4746,7 @@ impl RequestScheduler {
 
     /// Rounds that advance `r` itself: its prompt alone or as the mixed prompt row, or its
     /// lifecycle step batched with peers in the same phase.
+    #[cfg(test)]
     pub(super) fn ttft_candidates(
         &self,
         output: &mut Vec<Candidate>,
@@ -4295,58 +4755,39 @@ impl RequestScheduler {
         age_price: f64,
         curves: &mut CurveCache,
     ) {
+        let bounded = age_price > 0.0 || self.has_stream_gap_decoders();
+        self.ttft_candidates_bounded(output, r, values, age_price, bounded, curves);
+    }
+
+    fn ttft_candidates_bounded(
+        &self,
+        output: &mut Vec<Candidate>,
+        r: &LiveRequest,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        bounded: bool,
+        curves: &mut CurveCache,
+    ) {
         let slot = r.handle.slot as usize;
         let Some(kind) = self.request_kind(r) else { return };
         let discovery = self.costs.prefill_discovery_availability();
-        let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
-        let mut cover_cache = PrefillCoverCache::default();
         if kind.is_prefill() {
-            let max_chunk = if self.policy.ttft_max_chunk == 0 {
-                usize::MAX
-            } else {
-                self.policy.ttft_max_chunk
-            };
+            let max_chunk = if self.policy.ttft_max_chunk == 0 { usize::MAX } else { self.policy.ttft_max_chunk };
             self.mixed_candidates_with_curves(output, values, age_price, false, Some(slot), curves);
-            for &capacity in self.prefill_catalog(kind) {
-                if capacity > max_chunk {
-                    continue;
-                }
-                self.add_prefill_candidate(
-                    output,
-                    kind,
-                    capacity,
-                    1 << slot,
-                    values,
-                    age_price,
-                    discovery,
-                    &mut prefill_plans,
-                    &mut cover_cache,
-                );
-            }
-            if kind == GraphKind::Prefill {
-                for &capacity in &self.terminal_prefill_catalog {
-                    if capacity > max_chunk {
-                        continue;
-                    }
-                    self.add_prefill_candidate(
-                        output,
-                        GraphKind::TerminalPrefill,
-                        capacity,
-                        1 << slot,
-                        values,
-                        age_price,
-                        discovery,
-                        &mut prefill_plans,
-                        &mut cover_cache,
-                    );
-                }
-            }
+            self.add_solo_prefill_candidates(
+                output, r.prompt_logprobs, slot, max_chunk, values, age_price, bounded, discovery,
+                &mut [PrefillSlotPlan::default(); REQUEST_LANES],
+            );
         } else if kind == GraphKind::Vision {
             for &capacity in &self.capabilities.vision.patch_capacities {
-                self.add_candidate(output, kind, 1, capacity, 1 << slot, values, age_price, discovery, curves);
+                self.add_candidate_bounded(
+                    output, kind, 1, capacity, 1 << slot, values, age_price, bounded, discovery, curves,
+                );
             }
         } else if kind == GraphKind::AudioEncode {
-            self.add_candidate(output, kind, 1, 1, 1 << slot, values, age_price, discovery, curves);
+            self.add_candidate_bounded(
+                output, kind, 1, 1, 1 << slot, values, age_price, bounded, discovery, curves,
+            );
         } else {
             let mask = self
                 .slots
@@ -4360,7 +4801,9 @@ impl RequestScheduler {
                 })
                 .fold(0u64, |mask, (peer, _)| mask | 1 << peer);
             for &batch in self.costs.batches(kind) {
-                self.add_candidate(output, kind, batch, 1, mask, values, age_price, discovery, curves);
+                self.add_candidate_bounded(
+                    output, kind, batch, 1, mask, values, age_price, bounded, discovery, curves,
+                );
             }
         }
     }
@@ -4444,19 +4887,24 @@ impl RequestScheduler {
         log_scale: f64,
         origin: PlanOrigin,
     ) -> Option<ScheduledPlan> {
-        self.available_plan_inner(candidate, values, age_price, log_scale, origin, false, None)
+        let bounded = age_price > 0.0 || self.has_stream_gap_decoders();
+        self.available_plan_inner(candidate, values, age_price, bounded, log_scale, origin, false, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn available_plan_inner(
         &self,
         mut candidate: Candidate,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        bounded: bool,
         log_scale: f64,
         mut origin: PlanOrigin,
         defer_empty_queue_check: bool,
         max_prefill_capacity: Option<usize>,
+        stream_gap: Option<StreamGapBudget>,
     ) -> Option<ScheduledPlan> {
+        let mut stream_gap_flush = false;
         if ((candidate.kind.is_prefill() && candidate.batch == 1)
             || candidate.prefill_slot.is_some())
             && matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery)
@@ -4473,8 +4921,8 @@ impl RequestScheduler {
             let kind_changed = candidate.kind != GraphKind::Mixed
                 && (self.resolve_prefill_kind(request, capacity, actual_work, cut) != candidate.kind
                     || (candidate.kind == GraphKind::Prefill
-                        && self.prefill_requires_terminal_completion_for_age(
-                            request, cut, age_price,
+                        && self.prefill_requires_terminal_completion_bounded(
+                            request, cut, bounded,
                         )));
             if actual_work != work || kind_changed {
                 if let Some(resized) = self.resize_prefill(
@@ -4483,14 +4931,37 @@ impl RequestScheduler {
                     cut,
                     values,
                     age_price,
+                    bounded,
                     max_prefill_capacity,
                 ) {
-                    candidate = resized;
-                    origin = if candidate.duration_ns == 0 {
-                        PlanOrigin::Discovery
+                    let resized_exceeds = stream_gap.filter(|b| {
+                        let duration_ns = if resized.kind.is_prefill() && resized.duration_ns == 0 {
+                            self.costs
+                                .interpolated_prefill_duration(
+                                    resized.kind, resized.capacity, resized.work,
+                                    request.scheduled_consumed,
+                                )
+                                .unwrap_or(0)
+                        } else {
+                            resized.duration_ns
+                        };
+                        let mut resized_probe = resized;
+                        resized_probe.duration_ns = duration_ns;
+                        b.exceeds(&resized_probe)
+                    });
+                    if let Some(budget) = resized_exceeds {
+                        if let Some((winner, flush)) = self.stream_gap_live_fallback(
+                            request, cut, values, age_price, max_prefill_capacity, budget,
+                        ) {
+                            candidate = winner;
+                            stream_gap_flush = flush;
+                        } else {
+                            candidate = resized;
+                        }
                     } else {
-                        PlanOrigin::Ordinary
-                    };
+                        candidate = resized;
+                    }
+                    origin = self.plan_origin(candidate);
                 }
             }
         } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
@@ -4511,7 +4982,7 @@ impl RequestScheduler {
                 let cut = self.checkpoint_cut(request);
                 let actual_work = self.prefill_work_through(request, candidate.capacity, cut);
                 let terminal_only =
-                    self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
+                    self.prefill_requires_terminal_completion_bounded(request, cut, bounded);
                 if actual_work != host[slot] {
                     changed = true;
                 }
@@ -4535,15 +5006,12 @@ impl RequestScheduler {
             let fits_packed = compatible && new_work <= candidate.packed_token_capacity;
             if matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery) {
                 if changed || !fits_packed {
-                    if let Some(resized) =
-                        self.resize_packed_prefill(candidate, values, age_price)
+                    if let Some((resized, flush)) =
+                        self.resize_packed_prefill(candidate, values, age_price, bounded, stream_gap)
                     {
                         candidate = resized;
-                        origin = if self.is_unmeasured_candidate(candidate) {
-                            PlanOrigin::Discovery
-                        } else {
-                            PlanOrigin::Ordinary
-                        };
+                        stream_gap_flush = flush;
+                        origin = self.plan_origin(candidate);
                     } else if !fits_packed {
                         return None;
                     }
@@ -4556,7 +5024,8 @@ impl RequestScheduler {
                 candidate.rate = ValueRate::new(candidate.duration_ns, new_value, age_price);
             }
         }
-        let plan = self.materialize(candidate, log_scale, origin);
+        let mut plan = self.materialize(candidate, log_scale, origin);
+        plan.stream_gap_flush = stream_gap_flush;
         // A winning operation that requires an empty queue drains the queue instead
         // of yielding to lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
@@ -4574,7 +5043,9 @@ impl RequestScheduler {
         candidate: Candidate,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
-    ) -> Option<Candidate> {
+        bounded: bool,
+        stream_gap: Option<StreamGapBudget>,
+    ) -> Option<(Candidate, bool)> {
         let mut quoted_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(request) = entry.request.as_ref() else {
@@ -4590,8 +5061,8 @@ impl RequestScheduler {
             quoted_plans[slot] = PrefillSlotPlan {
                 ready: true,
                 cut,
-                terminal_only: self.prefill_requires_terminal_completion_for_age(
-                    request, cut, age_price,
+                terminal_only: self.prefill_requires_terminal_completion_bounded(
+                    request, cut, bounded,
                 ),
                 fit: None,
             };
@@ -4608,6 +5079,7 @@ impl RequestScheduler {
                     candidate.mask,
                     values,
                     age_price,
+                    bounded,
                     discovery,
                     &mut quoted_plans,
                     &mut cover_cache,
@@ -4628,6 +5100,7 @@ impl RequestScheduler {
             &mut rebuilt,
             values,
             age_price,
+            bounded,
             discovery,
             min_solo_seed,
             &mut quoted_plans,
@@ -4636,17 +5109,31 @@ impl RequestScheduler {
         if let Some(best) = rebuilt[..retained]
             .iter()
             .copied()
+            .filter(|c| stream_gap.is_none_or(|b| !b.exceeds(c)))
             .max_by(|a, b| self.compare_candidates(a, b))
         {
-            return Some(best);
+            return Some((best, false));
+        }
+        if let Some(budget) = stream_gap
+            && let Some(r) = bits(candidate.mask)
+                .filter_map(|s| self.slots[s].request.as_ref())
+                .min_by_key(|r| (r.accounting.arrival_ns, r.admission_order))
+            && let Some(choice) = self.stream_gap_live_fallback(
+                r, quoted_plans[r.handle.slot as usize].cut, values, age_price, None, budget,
+            )
+        {
+            return Some(choice);
         }
         let solo_retained = self.prune_padding(&mut solo);
         solo[..solo_retained]
             .iter()
             .copied()
+            .filter(|c| stream_gap.is_none_or(|b| !b.exceeds(c)))
             .max_by(|a, b| self.compare_candidates(a, b))
+            .map(|c| (c, false))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resize_prefill(
         &self,
         mut candidate: Candidate,
@@ -4654,6 +5141,7 @@ impl RequestScheduler {
         cut: Option<usize>,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        bounded: bool,
         max_prefill_capacity: Option<usize>,
     ) -> Option<Candidate> {
         let mixed = candidate.kind == GraphKind::Mixed;
@@ -4672,7 +5160,7 @@ impl RequestScheduler {
                             )
                         })
                 });
-            let max_prefill = if age_price > 0.0 {
+            let max_prefill = if bounded {
                 candidate.prefill_capacity.min(catalog.clone().max()?)
             } else {
                 catalog.clone().max()?
@@ -4682,7 +5170,7 @@ impl RequestScheduler {
             (candidate.kind, candidate.capacity, prefill, work)
         } else {
             let terminal_only =
-                self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
+                self.prefill_requires_terminal_completion_bounded(request, cut, bounded);
             let catalog = self.prefill_catalog_for_terminal(
                 request.prefill_kind(),
                 terminal_only || request.deferred_prefill,
@@ -4692,7 +5180,7 @@ impl RequestScheduler {
                 .copied()
                 .filter(|&capacity| max_prefill_capacity.is_none_or(|cap| capacity <= cap))
                 .last()?;
-            let max_capacity = if age_price > 0.0 && !terminal_only {
+            let max_capacity = if bounded && !terminal_only {
                 candidate.capacity.min(ceiling)
             } else {
                 ceiling
@@ -4798,6 +5286,7 @@ impl RequestScheduler {
         let mut plan = ScheduledPlan {
             checkpoint_plans: Vec::new(),
             cold_seed_prefill: candidate.cold_seed_prefill && origin == PlanOrigin::Discovery,
+            stream_gap_flush: false,
             origin,
             selected_cost: self.selected_cost_for_spec_bin(candidate.cost_key(), selected_spec_bin),
             owner: self.plan_owner.clone(),
@@ -4858,11 +5347,12 @@ impl RequestScheduler {
         let mut candidates = Vec::new();
         let discovery = cost::PrefillDiscoveryAvailability::default();
         if kind.is_prefill() {
+            let bounded = age_price > 0.0 || self.has_stream_gap_decoders();
             let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
             let mut cover_cache = PrefillCoverCache::default();
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
-                    &mut candidates, kind, capacity, mask, &values, age_price, discovery,
+                    &mut candidates, kind, capacity, mask, &values, age_price, bounded, discovery,
                     &mut prefill_plans, &mut cover_cache,
                 );
             }
@@ -4888,8 +5378,7 @@ impl RequestScheduler {
                     .then(b.batch.cmp(&a.batch))
             })
             .expect("requested lifecycle operation must be feasible");
-        let origin = if self.is_unmeasured_candidate(candidate) { PlanOrigin::Discovery } else { PlanOrigin::Ordinary };
-        self.materialize(candidate, scale, origin)
+        self.materialize(candidate, scale, self.plan_origin(candidate))
     }
 }
 

@@ -10,6 +10,7 @@ from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
 
 COALESCING_HORIZON_TOKENS = 64.0
+STREAM_GAP_DECODE_RESERVE_RATIO = 1.2
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class UtilityConfig:
     age_price: float = 0.0
     rate_history: str = "exponential"
     coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
+    ttft_stream_gap_ms: float = 0.0
 
     def __post_init__(self):
         if any(not isfinite(v) or v < 0 for v in (
@@ -27,6 +29,7 @@ class UtilityConfig:
             self.delivery_fairness,
             self.age_price,
             self.coalescing_horizon_tokens,
+            self.ttft_stream_gap_ms,
         )):
             raise ValueError("fairness values must be finite and nonnegative")
         if not isfinite(self.adaptation_ms) or self.adaptation_ms <= 0:
@@ -134,6 +137,8 @@ class UtilityScheduler:
         self._known_solo_prefills: dict[str, tuple[int, float]] = {}
         self._prefill_cover_cache: dict[int, float | None] = {}
         self._mask_unknown_prices = False
+        self._stream_gap_flushed = False
+        self._pending_stream_gap_flush = False
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
                 *, known_graphs: set[str] | None = None, mask_unknown_prices: bool = False):
@@ -148,6 +153,8 @@ class UtilityScheduler:
         self._first_output_value.clear()
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
         self._remaining_prefill = {v.name: v.remaining_prefill for v in views}
+        if not any(v.remaining_prefill > 0 for v in views):
+            self._stream_gap_flushed = False
         self._output_budget = {v.name: v.output_budget for v in views}
         for view in views:
             if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
@@ -389,16 +396,85 @@ class UtilityScheduler:
         return reward
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:
+        self._pending_stream_gap_flush = False
         self.prepare(views, catalog, now_ms)
         clocks = {v.name: v.last_service_ms for v in views}
         actions = candidates(views, catalog, self.value, lane_value=self.action_lane_value)
-        return min(actions, key=lambda a: (
-            -self.score(a), a.graph.duration_ms, min(clocks[lane.name] for lane in a.lanes),
-            (a.graph.packed_token_capacity or a.graph.prefill_capacity)
-            + a.graph.decode_capacity * a.graph.width,
-            a.graph.name, tuple(lane.name for lane in a.lanes)))
+        def rank(a):
+            return (
+                -self.score(a), a.graph.duration_ms, min(clocks[lane.name] for lane in a.lanes),
+                (a.graph.packed_token_capacity or a.graph.prefill_capacity)
+                + a.graph.decode_capacity * a.graph.width,
+                a.graph.name, tuple(lane.name for lane in a.lanes),
+            )
+        ordinary = min(actions, key=rank)
+        if self.config.ttft_stream_gap_ms > 0.0 and any(lane.prefill > 0 for lane in ordinary.lanes):
+            return self._stream_gap_choose(views, actions, ordinary, clocks, now_ms, rank) or ordinary
+        return ordinary
+
+    def _stream_gap_choose(self, views: list[View], actions: list[Action], ordinary: Action,
+                           clocks: dict[str, float], now_ms: float, rank) -> Action | None:
+        decoder_names = {v.name for v in views if v.remaining_prefill == 0}
+        if not decoder_names:
+            return None
+        decode_action = min(
+            (a for a in actions if a.graph.prefill_capacity == 0 and a.graph.decode_capacity > 0),
+            key=lambda a: (-len(a.lanes), rank(a)),
+            default=None,
+        )
+        if decode_action is None:
+            return None
+        full_cohort = len(decode_action.lanes) == len(decoder_names)
+        age = now_ms - min(clocks[name] for name in decoder_names)
+        target = self.config.ttft_stream_gap_ms
+        reserve = decode_action.graph.duration_ms * STREAM_GAP_DECODE_RESERVE_RATIO
+        mixed_room = max(0.0, target - age)
+        room = max(0.0, mixed_room - reserve)
+        ordinary_is_full_mixed = (
+            ordinary.graph.decode_capacity > 0
+            and decoder_names.issubset({l.name for l in ordinary.lanes})
+        )
+        if ordinary.graph.duration_ms <= (mixed_room if ordinary_is_full_mixed else room):
+            return None
+        prompt_name = min(
+            (l.name for l in ordinary.lanes if l.prefill > 0),
+            key=lambda name: (clocks[name], name),
+        )
+        fitting: list[tuple[int, Action]] = []
+        fallback: list[tuple[float, int, Action]] = []
+        for a in actions:
+            if a.graph.decode_capacity > 0:
+                if not decoder_names.issubset({l.name for l in a.lanes}):
+                    continue
+                work = next((l.prefill for l in a.lanes if l.name == prompt_name and l.prefill > 0), 0)
+                if not work:
+                    continue
+                fits, gap = a.graph.duration_ms <= mixed_room, a.graph.duration_ms
+            elif len(a.lanes) == 1 and a.lanes[0].name == prompt_name:
+                work = a.lanes[0].prefill
+                fits, gap = a.graph.duration_ms <= room, a.graph.duration_ms + reserve
+            else:
+                continue
+            if fits:
+                fitting.append((work, a))
+            elif not fitting:
+                fallback.append((gap, work, a))
+        if fitting:
+            return min(fitting, key=lambda item: (-item[0], rank(item[1])))[1]
+        if not fallback:
+            return None
+        min_gap, _, cheapest = min(fallback, key=lambda item: (item[0], -item[1], rank(item[2])))
+        if not self._stream_gap_flushed and full_cohort and age > 0.0 and min_gap <= target:
+            self._pending_stream_gap_flush = True
+            return decode_action
+        return cheapest
 
     def observe(self, duration_ms: float, committed: list[dict]):
+        if any(row.get("prefill", 0) > 0 for row in committed):
+            self._stream_gap_flushed = False
+        elif self._pending_stream_gap_flush:
+            self._stream_gap_flushed = True
+        self._pending_stream_gap_flush = False
         delivered = {row["request"]: row for row in committed}
         for name, prices in self.prices.items():
             row = delivered.get(name, {})

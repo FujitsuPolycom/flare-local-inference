@@ -275,13 +275,22 @@ candidates only in the tail for timing refresh.
 Prefill planning predicts checkpoint-cut work without quoting storage (estimate
 and quote selections cache separately per planning scope, reusing entries with
 non-anchor cuts or unreached guarded/charged/spent anchors); submission quotes
-storage for the winning row. If storage shortage changes quoted work, mixed
-plans and pure prefills with `age_price == 0` or required terminal completion
-advance toward the cut up to catalog max, while age-priced non-terminal prefills
-cap growth at the winning capacity; both pick the smallest eligible capacity
-(restricting `deferred_prefill` to `TERMINAL_PREFILL`) and recompute duration/value
-(mixed resizes only prompt capacity; unavailable lookups, refresh, and discovery
-keep capacity and clip work). Atomic spans, feature windows, and prompt length
+storage for the winning row. If storage shortage changes quoted work, mixed plans when `age_price == 0` and
+no active stream-gap decoders exist, and pure prefills when either
+(`age_price == 0` and no active stream-gap decoders exist) or terminal
+completion is required, advance toward the cut up to catalog max, while
+age-priced or stream-gap-bounded non-terminal prefills and age-priced or
+stream-gap-bounded mixed plans cap growth at the winning capacity; both pick the
+smallest eligible capacity (restricting `deferred_prefill` to `TERMINAL_PREFILL`)
+and recompute duration/value (mixed resizes only prompt capacity before
+stream-gap fallback; unavailable lookups, refresh, and discovery keep capacity
+and clip work; when `ttft_stream_gap_ms > 0` with active published decoders, a
+resized `MIXED` or pure prefill whose measured or interpolated duration exceeds
+the stream-gap budget routes to `stream_gap_live_fallback`, choosing a fitting
+solo prefill, a one-shot full-cohort decode flush (including under armed
+cold-seed backoff), or the minimum-gap or non-exceeding solo prefill (retrying
+uncapped solo capacities whenever `max_chunk` excludes every legal solo
+candidate)). Atomic spans, feature windows, and prompt length
 bound logical work. When `TERMINAL_PREFILL` covers a subset of aligned prefill
 capacities, the tail-protection window is the largest ordinary `PREFILL`
 capacity absent from `TERMINAL_PREFILL`. On terminal-catalog capacities,
@@ -289,10 +298,11 @@ capacity absent from `TERMINAL_PREFILL`. On terminal-catalog capacities,
 boundaries, and penultimate chunks leaving `<=` tail-protection window; earlier
 chunks run `PREFILL` and set `deferred_prefill` until a `TERMINAL_PREFILL`
 completes (excluding `MIXED` and non-terminal-catalog capacities and suppressing
-checkpoints/early retirement). Under active age-priced streams, prompts fitting
-the largest terminal capacity still allow non-terminal `PREFILL` chunks leaving
-more than the tail-protection window; cut budgeting uses separate non-terminal
-and terminal durations (with sibling fallback).
+checkpoints/early retirement). Under active age-priced streams or active
+stream-gap decoders (`ttft_stream_gap_ms > 0` with published decoding output),
+prompts fitting the largest terminal capacity still allow non-terminal `PREFILL`
+chunks leaving more than the tail-protection window; cut budgeting uses separate
+non-terminal and terminal durations (with sibling fallback).
 
 Measured solo prefill candidates (`batch == 1`, no atomic prefill spans) that
 do not finish the current segment (up to the next checkpoint cut, conditioned
@@ -396,13 +406,16 @@ replaces it on a follow-up replay within the freshness window. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
-Cold pure-prefill discovery (no active age-priced stream) restricts unmeasured
+Cold pure-prefill discovery (no active age-priced stream and no active
+stream-gap decoder) restricts unmeasured
 graphs to natural fit: the smallest catalog capacity achieving max single-step
 work through the next cut, atomic span, or endpoint (excluding larger padded
 shapes; smaller unmeasured shapes do not preempt larger fitting graphs except
-under the active-age cold-seed rule). When active age-priced streams (decoding,
-resume, or terminal cleanup, including under `throughput` while terminal cleanup
-carries `terminal_age_price > 0`) exist and a full forward-pass decode step
+under the active-age or stream-gap cold-seed rule). When active age-priced
+streams (decoding, resume, or terminal cleanup, including under `throughput`
+while terminal cleanup carries `terminal_age_price > 0`) or active stream-gap
+decoders (`ttft_stream_gap_ms > 0` with published decoding output, even at
+`decode_age_price == 0`) exist and a full forward-pass decode step
 (`Decode` or `Speculative`) is measured before any pure-prefill peer of that
 family, cold discovery seeds from the smallest eligible legal catalog capacity
 across both solo (`B == 1`) and packed (`B >= 2`) shapes by aggregate token
@@ -787,7 +800,8 @@ Correctness relies on read-side KV masking:
 | `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
-| `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
+| `ttft_stream_gap_ms` | 0 (`interactive`: 500) | Target upper bound (ms) on active decoding stream inter-token gap while a prompt prefills (`0` disables) |
+| `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced or stream-gap-resized round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
@@ -802,7 +816,8 @@ Coefficients express throughput/cadence preferences, not hard latency guarantees
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
 `step_age_price`); `--scheduler-policy interactive` keeps `balanced`
-coefficients with `ttft_target_ms = 50`. The CLI selects among these three named
+coefficients with `ttft_target_ms = 50` and `ttft_stream_gap_ms = 500`.
+The CLI selects among these three named
 presets through `--scheduler-policy` (`balanced`, `throughput`, `interactive`)
 while `[server] scheduler_checkpoint_extra_work_fraction` remains configurable
 in `config.toml`; individual internal utility coefficients are configured only
@@ -817,6 +832,25 @@ or `0` when none exists, rather than an extrapolated partial-fill prediction) un
 driver, resolved embedding-table storage, and graph catalog (disable explicitly via
 `--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
 the scheduler avoids cold-start mispredictions.
+
+When `ttft_stream_gap_ms > 0` and active eligible decoding streams have
+published output, both the TTFT-forced path and the ordinary prefill / `MIXED`
+path bound prefill duration from live measured graph costs and active decoder
+ages (filtering out oversized interpolated `Discovery` and measured
+`RefreshStart` / `AcceptanceStart` prefill or `MIXED` probes). Helios reserves
+`1.2x` of the active decode duration for the post-prefill turn, chooses the
+largest-work prefill chunk within `ttft_stream_gap_ms - age - reserve` (or a
+full-cohort `MIXED` step within `ttft_stream_gap_ms - age`, breaking ties by
+candidate value rate and tie-break order (`compare_candidates`)), and narrows
+an oversized ordinary packed prefill (`batch >= 2`) to its earliest-arriving
+prompt lane (honoring `ttft_max_chunk` when nonzero, and retrying uncapped
+solo capacities if `ttft_max_chunk` excludes every legal solo capacity). If
+no candidate fits, Helios flushes at most one consecutive full-cohort decode
+before advancing a prompt when `age > 0` makes the minimum post-reset gap cost
+(`duration` for full-cohort `MIXED`, `duration + reserve` for pure prefill)
+fit `ttft_stream_gap_ms`, and otherwise advances the candidate minimizing
+post-reset gap cost so prompts never starve. Solo prompts with no active
+published decoding streams retain full catalog capacity.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the

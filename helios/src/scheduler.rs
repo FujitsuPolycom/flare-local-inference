@@ -750,6 +750,7 @@ pub struct ScheduledPlan {
     selected_cost: SelectedCost,
     checkpoint_plans: Vec<checkpoints::CapturePlan>,
     cold_seed_prefill: bool,
+    stream_gap_flush: bool,
 }
 
 impl ScheduledPlan {
@@ -1035,6 +1036,10 @@ pub struct RequestScheduler {
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
+    /// Whether a one-shot stream-gap decode flush has already been committed;
+    /// cleared on the next prefill or prefill-carrying mixed commit, or when no
+    /// prefill-phase prompt remains, so monotonic clock advance cannot livelock.
+    stream_gap_flushed: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -1146,6 +1151,7 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            stream_gap_flushed: false,
         })
     }
 
@@ -1439,13 +1445,22 @@ impl RequestScheduler {
         })
     }
 
-    pub(super) fn prefill_requires_terminal_completion_for_age(
+    pub(super) fn has_stream_gap_decoders(&self) -> bool {
+        self.policy.ttft_stream_gap_ms > 0.0
+            && self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+                r.phase == RequestPhase::Decode
+                    && r.accounting.last_output_ns.is_some()
+                    && self.eligible(r)
+            })
+    }
+
+    pub(super) fn prefill_requires_terminal_completion_bounded(
         &self,
         request: &LiveRequest,
         cut: Option<usize>,
-        age_price: f64,
+        bounded: bool,
     ) -> bool {
-        if age_price > 0.0 {
+        if bounded {
             self.prefill_must_complete_terminally_from(
                 request,
                 Self::prefill_cursor(request),
@@ -3431,6 +3446,17 @@ impl RequestScheduler {
         self.finish_early(handle, true)
     }
 
+    fn clear_stream_gap_flush_if_no_prefill(&mut self) {
+        if self.stream_gap_flushed
+            && !self
+                .slots
+                .iter()
+                .any(|s| s.request.as_ref().is_some_and(|r| r.phase == RequestPhase::Prefill))
+        {
+            self.stream_gap_flushed = false;
+        }
+    }
+
     /// Ends a decoding request before its output limit. As a finished request does, it
     /// returns its unused reservation and retains its state in a terminal checkpoint when
     /// KV backing allows; a preempted request is readmitted by the runtime.
@@ -3439,6 +3465,8 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
         request.phase = RequestPhase::Finishing;
+        self.clear_stream_gap_flush_if_no_prefill();
+        let request = self.request_mut(handle)?;
         let unused = if request.pending == 0 {
             std::mem::take(&mut request.reserved_pages)
         } else {
@@ -5137,6 +5165,14 @@ impl RequestScheduler {
             }
         }
         self.note_ttft_round(step);
+        if plan.stream_gap_flush {
+            self.stream_gap_flushed = true;
+        } else if step.kind.is_prefill()
+            || step.mixed.as_ref().is_some_and(|m| m.prefill_row.is_some())
+        {
+            self.stream_gap_flushed = false;
+        }
+        self.clear_stream_gap_flush_if_no_prefill();
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
@@ -5744,6 +5780,7 @@ impl RequestScheduler {
             });
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
+        self.clear_stream_gap_flush_if_no_prefill();
         self.observe_service(fence, &participants, &useful_tokens, timing);
         self.refill_reservations()?;
         Ok(generated)
@@ -6141,6 +6178,7 @@ impl RequestScheduler {
             }
         }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
+        self.clear_stream_gap_flush_if_no_prefill();
         if request.prefix.is_some() || request.phase == RequestPhase::Inbound {
             self.bump_prefix_topology();
         }
@@ -6706,6 +6744,7 @@ mod tail_balance_tests {
             origin: PlanOrigin::Ordinary,
             selected_cost: SelectedCost::default(),
             cold_seed_prefill: false,
+            stream_gap_flush: false,
         };
         let f_dec = Fence(seq);
         sched.commit(&dec_a, f_dec).unwrap();
@@ -6735,6 +6774,7 @@ mod tail_balance_tests {
             origin: PlanOrigin::Ordinary,
             selected_cost: SelectedCost::default(),
             cold_seed_prefill: false,
+            stream_gap_flush: false,
         };
         assert!(sched.plan_requires_feedback(&snap_b));
         assert!(
@@ -6767,6 +6807,7 @@ mod tail_balance_tests {
             origin: PlanOrigin::Ordinary,
             selected_cost: SelectedCost::default(),
             cold_seed_prefill: false,
+            stream_gap_flush: false,
         };
         assert!(
             sched.plan_requires_empty_queue(&snap_a),

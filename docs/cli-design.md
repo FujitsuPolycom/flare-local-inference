@@ -266,7 +266,8 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Scheduler controls.** `--scheduler-policy balanced|throughput|interactive`
   (`[server] scheduler_policy`, default `balanced`) preserves token-service
   fairness; `interactive` uses `balanced` coefficients with a `50 ms`
-  first-token wait target (`ttft_target_ms = 50`). Internal scheduler utility,
+  first-token wait target (`ttft_target_ms = 50`) and a `500 ms` active-stream
+  gap bound (`ttft_stream_gap_ms = 500`). Internal scheduler utility,
   TTFT, and prefill-merge coefficients live in code and
   `scripts/scheduling_sim/` rather than CLI flags. `[server]
   scheduler_checkpoint_extra_work_fraction` (default `0.05`, finite `[0,1]`)

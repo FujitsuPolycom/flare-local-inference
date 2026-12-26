@@ -42,6 +42,7 @@ JSON timings (`[{"name", "duration_ms", "prefill_capacity", "decode_capacity", "
 | Operations and resources | `Init`, `Restore`, `Vision`, `Snapshot`, two-stage lookahead, terminal retirement, `TERMINAL_PREFILL`, admission/preemption, cache pages, `B/D/W/P` packed rounds | Pure prefill, decode, and mixed graphs only; no prerequisites, terminal retirement, cache capacity, or packed GPU allocation |
 | Waiting-cost model | Excluded-only waiting (`sigma_i = (K - b) * T / b`) | `utility.py` matches excluded-only waiting; `oracle.py` and `continuation.py` charge all live decoders during every graph |
 | Rate history | Entropy-dual service-weighted prices only (`ServicePrice`) | `--rate-history` selects `service`, `exponential`, or `cumulative` |
+| TTFT guard and stream-gap bound | `PolicyConfig` supports `ttft_target_ms`, `ttft_stream_gap_ms` (on both TTFT-forced and ordinary prefill/`MIXED` paths), `ttft_max_chunk`, `ttft_decode_interleave`, and `ttft_order` (`policy.rs`) | `UtilityConfig` models `ttft_stream_gap_ms` on ordinary prefill/`MIXED` selection (`utility.py`); does not model `ttft_target_ms`, `ttft_max_chunk`, `ttft_decode_interleave`, or `ttft_order` |
 
 ## Rate utility, stationary optimality, and rate histories
 
