@@ -181,7 +181,9 @@ exits all ranks before GPU loading.
 
 With paired peer agents, `flare run CORE --hosts PEER1,PEER2,...` runs rank zero locally and
 starts ordered peers using each agent's installed executable (default rendezvous toward the
-first peer on TCP 29800; local rank zero owns process lifetime and forwards peer output). See
+first peer on TCP 29800, preserving rank zero's numeric `%scope_id` for derived link-local IPv6
+addresses; if interface indices differ across hosts, pass an explicit routable `--rendezvous`;
+local rank zero owns process lifetime and forwards peer output). See
 [agent setup and pairing](orbit.md#agent-setup-and-pairing) and [Orbit](orbit.md) for agent
 installation, pairing, cluster setup, persistent groups, detached launches, and updates.
 

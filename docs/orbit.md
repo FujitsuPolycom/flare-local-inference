@@ -318,8 +318,9 @@ core descriptor under `"package"` for wire compatibility (`export`, `length`, `f
 `rendezvous_token` is populated only on `RUN` grants sent to serving group members—never on
 `TRANSFER`, `FETCH`, or `stage_only` grants—so external non-member source nodes never receive
 the serving secret. On multi-host `RUN`, agents validate that `Grant.rendezvous` names a
-concrete host/IP and nonzero port (rejecting wildcard binds such as `0.0.0.0`, `[::]`, or
-`[::ffff:0.0.0.0]`), pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
+concrete host/IP (including bracketed IPv6 with an optional numeric `%scope_id`) and nonzero
+port, rejecting wildcard binds (`0.0.0.0`, `[::]`, `[::ffff:0.0.0.0]`, and zoned wildcards) and
+leading-`-` hosts, pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
 every rank when the grant carries an envelope digest. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
 groups). Controllers re-sign before each transfer phase and before `RUN`; on peer `TRANSFER`
 `GRANT_EXPIRED`, the controller reconnects, re-pins binaries and staged files, and resumes

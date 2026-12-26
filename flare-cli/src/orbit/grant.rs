@@ -119,7 +119,8 @@ pub struct Grant {
     #[serde(rename = "package")]
     pub core: Core,
     pub members: Vec<Member>,
-    /// Rank zero's rendezvous address as peers reach it, `IP:PORT`.
+    /// Rank zero's rendezvous address as peers reach it (`HOST:PORT`, `[IPv6]:PORT`, or
+    /// `[fe80::1%SCOPE]:PORT` with a numeric scope ID).
     pub rendezvous: String,
     /// Serving options every rank loads with.
     pub serving: Vec<String>,
@@ -181,6 +182,76 @@ impl Grant {
     pub fn primary(&self) -> &str {
         &self.core.files[0]
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RendezvousAddress {
+    Concrete,
+    Wildcard { port: u16 },
+}
+
+/// Validate a `HOST:PORT` rendezvous address and classify whether its host is a wildcard.
+///
+/// Rejects missing, zero, or non-digit ports; empty, leading-`-`, whitespace, or control-character
+/// hosts; unbracketed IPv6; malformed brackets; non-IPv6 bracketed hosts; non-numeric or
+/// out-of-range `%zone` scopes; and zoned wildcard addresses.
+pub(crate) fn parse_rendezvous_address(address: &str) -> Result<RendezvousAddress, Failure> {
+    let (host, port_str) = address
+        .rsplit_once(':')
+        .ok_or("rendezvous requires HOST:PORT")?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("rendezvous port must be a valid TCP port".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "rendezvous port must be a valid TCP port")?;
+    if port == 0 {
+        return Err("rendezvous port must be nonzero".into());
+    }
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("rendezvous host is invalid".into());
+    }
+    let wildcard = if host.starts_with('[') || host.ends_with(']') {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid bracketed rendezvous host")?;
+        let (ip, has_zone) = match inner.split_once('%') {
+            Some((_, zone))
+                if zone.is_empty()
+                    || !zone.bytes().all(|b| b.is_ascii_digit())
+                    || zone.parse::<u32>().is_err() =>
+            {
+                return Err("invalid bracketed rendezvous host".into());
+            }
+            Some((ip, _)) => (ip, true),
+            None => (inner, false),
+        };
+        let v6: std::net::Ipv6Addr = ip
+            .parse()
+            .map_err(|_| "invalid bracketed rendezvous host")?;
+        let wildcard =
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified());
+        if wildcard && has_zone {
+            return Err("wildcard rendezvous host must not include a zone".into());
+        }
+        wildcard
+    } else {
+        if host.contains(['[', ']', ':']) {
+            return Err("invalid rendezvous host; IPv6 addresses must be bracketed".into());
+        }
+        host.parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|v4| v4.is_unspecified())
+    };
+    Ok(if wildcard {
+        RendezvousAddress::Wildcard { port }
+    } else {
+        RendezvousAddress::Concrete
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
