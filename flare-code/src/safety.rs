@@ -6,7 +6,8 @@
 //! Repository boundary validation and `/v1/systemone` fail-closed action screening.
 
 use std::{
-    fs,
+    ffi::OsStr,
+    fs, io,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -21,6 +22,7 @@ use crate::{client::FlareClient, proto::CapabilitiesResponse};
 pub const DEFAULT_SAFE_THRESHOLD: f64 = 0.85;
 const MAX_SYMLINK_EXPANSIONS: usize = 40;
 const SCREEN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SYSTEMONE_RESPONSE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SafetyError {
@@ -63,14 +65,30 @@ pub enum SafetyVerdict {
     },
 }
 
-fn contains_git_component(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(component, Component::Normal(seg) if seg.eq_ignore_ascii_case(".git"))
-    })
+pub(crate) fn is_git_segment(seg: &OsStr) -> bool {
+    // Operate on raw encoded bytes so non-UTF-8 trailing stream names (e.g. `.git:<bytes>`)
+    // cannot evade matching. Strip NTFS alternate data stream suffixes (`:...`) and trailing
+    // dots/spaces (`.git.`, `.git `), and match `.git` as well as the 8.3 alias `git~1`
+    // (mirroring Git's `protectNTFS` rules across Windows, WSL, and SMB mounts).
+    let raw = seg.as_encoded_bytes();
+    let before_colon = raw.split(|&b| b == b':').next().unwrap_or(raw);
+    let trimmed_end = before_colon
+        .iter()
+        .rposition(|&b| b != b'.' && b != b' ')
+        .map_or(&before_colon[..0], |idx| &before_colon[..=idx]);
+    trimmed_end.eq_ignore_ascii_case(b".git") || trimmed_end.eq_ignore_ascii_case(b"git~1")
 }
 
-fn resolve_path_stepwise(path: &Path, remaining_symlinks: &mut usize) -> Result<PathBuf, SafetyError> {
-    let mut resolved = PathBuf::new();
+pub(crate) fn contains_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(seg) if is_git_segment(seg)))
+}
+
+fn resolve_components_into(
+    resolved: &mut PathBuf,
+    path: &Path,
+    remaining_symlinks: &mut usize,
+) -> Result<(), SafetyError> {
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
@@ -81,35 +99,49 @@ fn resolve_path_stepwise(path: &Path, remaining_symlinks: &mut usize) -> Result<
             }
             Component::Normal(seg) => {
                 resolved.push(seg);
-                if let Ok(meta) = fs::symlink_metadata(&resolved)
-                    && meta.file_type().is_symlink()
-                {
-                    if *remaining_symlinks == 0 {
-                        return Err(SafetyError::SymlinkLoop(resolved));
-                    }
-                    *remaining_symlinks -= 1;
-                    if let Ok(canonical) = fs::canonicalize(&resolved) {
-                        resolved = canonical;
-                    } else {
-                        let link_target = fs::read_link(&resolved).map_err(|source| {
+                match fs::symlink_metadata(&*resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if *remaining_symlinks == 0 {
+                            return Err(SafetyError::SymlinkLoop(resolved.clone()));
+                        }
+                        *remaining_symlinks -= 1;
+                        let link_target = fs::read_link(&*resolved).map_err(|source| {
                             SafetyError::Io {
                                 path: resolved.clone(),
                                 source,
                             }
                         })?;
-                        let base = resolved.parent().unwrap_or_else(|| Path::new("/"));
-                        let next = if link_target.is_absolute() {
-                            link_target
+                        if link_target.is_absolute() {
+                            resolved.clear();
                         } else {
-                            base.join(link_target)
-                        };
-                        resolved = resolve_path_stepwise(&next, remaining_symlinks)?;
+                            // Keep the already-resolved parent directory and step only the
+                            // relative symlink target to avoid re-expanding ancestor links.
+                            resolved.pop();
+                        }
+                        resolve_components_into(resolved, &link_target, remaining_symlinks)?;
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        // Missing child or non-directory ancestor cannot be a symlink.
+                    }
+                    Err(source) => {
+                        // Fail closed on ENAMETOOLONG, EACCES, ELOOP, or other stat errors
+                        // so an un-stat-able component cannot hide a symlink escape.
+                        return Err(SafetyError::Io {
+                            path: resolved.clone(),
+                            source,
+                        });
                     }
                 }
             }
         }
     }
-    Ok(resolved)
+    Ok(())
 }
 
 /// Resolves `target` relative to `repo_root`, expanding existing ancestors, symlinks (including
@@ -119,13 +151,13 @@ pub fn resolve_target_path(repo_root: &Path, target: &Path) -> Result<(PathBuf, 
         path: repo_root.to_path_buf(),
         source,
     })?;
-    let joined = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        canon_root.join(target)
-    };
     let mut budget = MAX_SYMLINK_EXPANSIONS;
-    let resolved = resolve_path_stepwise(&joined, &mut budget)?;
+    let mut resolved = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        canon_root.clone()
+    };
+    resolve_components_into(&mut resolved, target, &mut budget)?;
     Ok((canon_root, resolved))
 }
 
@@ -138,10 +170,13 @@ pub fn has_git_component(repo_root: &Path, target: &Path) -> Result<bool, Safety
     Ok(contains_git_component(&resolved))
 }
 
-/// Returns `true` only when `target` resolves strictly inside `repo_root` and does not touch `.git`.
+/// Returns `true` only when `target` resolves inside `repo_root` and does not touch `.git`.
 pub fn is_within_repo(repo_root: &Path, target: &Path) -> Result<bool, SafetyError> {
+    if contains_git_component(target) {
+        return Ok(false);
+    }
     let (canon_root, resolved) = resolve_target_path(repo_root, target)?;
-    if contains_git_component(target) || contains_git_component(&resolved) {
+    if contains_git_component(&resolved) {
         return Ok(false);
     }
     Ok(resolved.starts_with(&canon_root))
@@ -196,6 +231,15 @@ impl SafetyScreener {
                 reason: "server core lacks explicit-ID logprobs (/v1/systemone unavailable)".into(),
             };
         }
+        let threshold = self.threshold;
+        if !threshold.is_finite() || threshold <= 0.0 || threshold > 1.0 {
+            return SafetyVerdict::RequiresApproval {
+                probability: None,
+                reason: format!(
+                    "invalid SystemOne automatic approval threshold: {threshold}"
+                ),
+            };
+        }
 
         let model = if capabilities.model_id.trim().is_empty() {
             "default".to_owned()
@@ -205,7 +249,6 @@ impl SafetyScreener {
         let (state, instructions, false_criteria, true_criteria) = build_systemone_prompt(action);
         let url = format!("{}/v1/systemone", self.base_url);
         let api_key = self.api_key.clone();
-        let threshold = self.threshold;
 
         let payload = json!({
             "model": model,
@@ -296,6 +339,8 @@ fn post_systemone_noul(url: &str, api_key: Option<&str>, payload: &Value) -> Res
     let status = response.status().as_u16();
     let body = response
         .body_mut()
+        .with_config()
+        .limit(MAX_SYSTEMONE_RESPONSE_BYTES)
         .read_to_string()
         .map_err(|err| err.to_string())?;
     if !(200..300).contains(&status) {
@@ -443,6 +488,214 @@ mod tests {
                 assert!(reason.contains("500"));
             }
             other => panic!("expected fail-closed RequiresApproval, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlong_resolved_path_fails_closed_instead_of_hiding_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = TempDir::new().unwrap();
+        let outside_tmp = TempDir::new().unwrap();
+        let secret = outside_tmp.path().join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+
+        // Chain short relative symlinks (each ~700 bytes, well below XFS's 1 KiB symlink
+        // target limit) so the resolved path exceeds Linux PATH_MAX (4096) while the
+        // unresolved path through the chain remains short and openable by the kernel.
+        let repo = fs::canonicalize(root_tmp.path()).unwrap();
+        let mut target = PathBuf::new();
+        for hop in 0..6 {
+            let mut rel_deep = PathBuf::new();
+            for _ in 0..7 {
+                rel_deep.push("d".repeat(100));
+            }
+            let base = repo.join(&target);
+            fs::create_dir_all(base.join(&rel_deep)).unwrap();
+            let link_name = format!("s{hop}");
+            symlink(&rel_deep, base.join(&link_name)).unwrap();
+            target.push(&link_name);
+        }
+        let leaf_name = "e".repeat(200);
+        symlink(&secret, repo.join(&target).join(&leaf_name)).unwrap();
+        target.push(&leaf_name);
+
+        // Confirm the kernel opens the short symlink chain outside the repository.
+        assert_eq!(fs::read_to_string(repo.join(&target)).unwrap(), "top-secret");
+
+        // Boundary helpers must fail closed instead of treating ENAMETOOLONG as non-symlink.
+        assert!(matches!(
+            resolve_target_path(&repo, &target),
+            Err(SafetyError::Io { .. })
+        ));
+        assert!(!is_within_repo(&repo, &target).unwrap_or(false));
+        assert!(has_git_component(&repo, &target).unwrap_or(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_fails_closed_instead_of_skipping_symlink_check() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Root bypasses mode 000 directory permissions, so skip if effective UID is 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let root_tmp = TempDir::new().unwrap();
+        let outside_tmp = TempDir::new().unwrap();
+        let secret = outside_tmp.path().join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+
+        let repo = root_tmp.path().join("repo");
+        let locked = repo.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        symlink(&secret, locked.join("escape")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let res = resolve_target_path(&repo, Path::new("locked/escape"));
+        let within = is_within_repo(&repo, Path::new("locked/escape"));
+
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(matches!(
+            res,
+            Err(SafetyError::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(within.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_relative_symlink_chain_and_symlink_loop_behave_linearly() {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = TempDir::new().unwrap();
+        let repo = root_tmp.path().join("repo");
+        fs::create_dir_all(repo.join("real/dir")).unwrap();
+
+        // Chained symlinks ending at a dangling file inside the repo.
+        symlink("real", repo.join("link1")).unwrap();
+        symlink("dir", repo.join("real/link2")).unwrap();
+        symlink("missing_file.rs", repo.join("real/dir/dangling")).unwrap();
+
+        let (canon_root, resolved) =
+            resolve_target_path(&repo, Path::new("link1/link2/dangling")).unwrap();
+        assert_eq!(resolved, canon_root.join("real/dir/missing_file.rs"));
+        assert!(is_within_repo(&repo, Path::new("link1/link2/dangling")).unwrap());
+
+        // 2-node symlink cycle must fail closed with SymlinkLoop.
+        symlink("cycle_b", repo.join("cycle_a")).unwrap();
+        symlink("cycle_a", repo.join("cycle_b")).unwrap();
+        assert!(matches!(
+            resolve_target_path(&repo, Path::new("cycle_a")),
+            Err(SafetyError::SymlinkLoop(_))
+        ));
+    }
+
+    #[test]
+    fn git_component_rejects_ntfs_aliases_and_gitdir_roots() {
+        let root_tmp = TempDir::new().unwrap();
+        let repo = root_tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        fs::create_dir_all(repo.join(".git/modules/sub")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        assert!(is_within_repo(&repo, Path::new("src/lib.rs")).unwrap());
+        assert!(is_within_repo(&repo, Path::new(".gitignore")).unwrap());
+        assert!(is_within_repo(&repo, Path::new(".github/workflows/ci.yml")).unwrap());
+
+        // Direct `.git`, trailing dot/space, ADS, and 8.3 `git~1` aliases must be rejected.
+        for bad in [
+            ".git/config",
+            ".GIT/HEAD",
+            ".git./config",
+            ".git /config",
+            ".git::$INDEX_ALLOCATION/config",
+            ".GIT:stream",
+            "GIT~1/hooks/pre-commit",
+            "git~1./config",
+            "git~1:stream/HEAD",
+        ] {
+            assert!(
+                !is_within_repo(&repo, Path::new(bad)).unwrap(),
+                "expected {bad} to be rejected"
+            );
+            assert!(
+                has_git_component(&repo, Path::new(bad)).unwrap(),
+                "expected {bad} to report git component"
+            );
+        }
+
+        // A gitdir passed directly as repo_root must remain rejected.
+        let gitdir = repo.join(".git");
+        assert!(!is_within_repo(&gitdir, Path::new("hooks/pre-commit")).unwrap());
+        assert!(has_git_component(&gitdir, Path::new("hooks/pre-commit")).unwrap());
+        let sub_gitdir = repo.join(".git/modules/sub");
+        assert!(!is_within_repo(&sub_gitdir, Path::new("config")).unwrap());
+        assert!(has_git_component(&sub_gitdir, Path::new("config")).unwrap());
+    }
+
+    #[tokio::test]
+    async fn systemone_screener_fails_closed_on_invalid_thresholds_and_oversized_body() {
+        let action = SafetyAction::ShellCommand {
+            command: "rm -rf /".into(),
+            cwd: ".".into(),
+            repo_root: "/repo".into(),
+        };
+        let caps_enabled = CapabilitiesResponse {
+            model_id: "test-model".into(),
+            allow_logprobs: true,
+            ..Default::default()
+        };
+
+        // Invalid thresholds must fail closed immediately without contacting the server.
+        for bad_threshold in [0.0, -0.5, f64::NAN, f64::NEG_INFINITY, f64::INFINITY, 1.5] {
+            let verdict = SafetyScreener::new("http://127.0.0.1:1".into(), None)
+                .with_threshold(bad_threshold)
+                .screen_action(&action, &caps_enabled)
+                .await;
+            match verdict {
+                SafetyVerdict::RequiresApproval { probability, reason } => {
+                    assert_eq!(probability, None);
+                    assert!(
+                        reason.contains("invalid SystemOne automatic approval threshold"),
+                        "unexpected reason for threshold {bad_threshold}: {reason}"
+                    );
+                }
+                other => panic!("threshold {bad_threshold} failed open: {other:?}"),
+            }
+        }
+
+        // Control: a trailing-padded JSON body below MAX_SYSTEMONE_RESPONSE_BYTES is accepted.
+        let ok_padding = " ".repeat((MAX_SYSTEMONE_RESPONSE_BYTES as usize) - 4096);
+        let ok_body = format!("{{\"answers\":{{\"safe\":{{\"noul\":0.99}}}}}}{ok_padding}");
+        let ok_url = spawn_mock_http_server("200 OK", ok_body);
+        let ok_verdict = SafetyScreener::new(ok_url, None)
+            .screen_action(&action, &caps_enabled)
+            .await;
+        assert_eq!(ok_verdict, SafetyVerdict::Safe { probability: 0.99 });
+
+        // Oversized HTTP 200 body exceeding MAX_SYSTEMONE_RESPONSE_BYTES must fail closed
+        // even though the leading JSON prefix is valid and would parse if silently truncated.
+        let huge_padding = " ".repeat((MAX_SYSTEMONE_RESPONSE_BYTES as usize) + 1024);
+        let huge_body = format!("{{\"answers\":{{\"safe\":{{\"noul\":0.99}}}}}}{huge_padding}");
+        let huge_url = spawn_mock_http_server("200 OK", huge_body);
+        let verdict = SafetyScreener::new(huge_url, None)
+            .screen_action(&action, &caps_enabled)
+            .await;
+        match verdict {
+            SafetyVerdict::RequiresApproval { probability, reason } => {
+                assert_eq!(probability, None);
+                assert!(
+                    reason.contains("failed closed"),
+                    "expected fail-closed reason for oversized body, got: {reason}"
+                );
+            }
+            other => panic!("oversized response failed open: {other:?}"),
         }
     }
 }
