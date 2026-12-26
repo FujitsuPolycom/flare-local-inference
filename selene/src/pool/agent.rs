@@ -387,6 +387,10 @@ impl Xfer {
 }
 
 struct Agent {
+    /// Background workers are declared before mapped regions and record stores
+    /// so normal drops (including unwinds) join them before releasing any mapping.
+    worker: Option<HostFiller>,
+    query_worker: Option<QueryWorker>,
     page_tokens: u64,
     address: PoolAddress,
     ca: Option<PathBuf>,
@@ -430,8 +434,6 @@ struct Agent {
     /// Deferred cache clear requested once all host transfers finish (executed via
     /// `try_lock` so the agent event loop never blocks behind `QueryWorker` disk I/O).
     clear_records_cache: bool,
-    worker: Option<HostFiller>,
-    query_worker: Option<QueryWorker>,
 }
 
 struct QueryJob {
@@ -519,6 +521,18 @@ impl QueryWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    fn abandon(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.jobs.take();
+        self.thread.take();
+    }
+}
+
+impl Drop for QueryWorker {
+    fn drop(&mut self) {
+        self.join();
     }
 }
 
@@ -686,8 +700,11 @@ impl Agent {
         if let Some(worker) = &mut self.worker {
             worker.join();
         }
-        if let Some(records) = &self.records {
-            records.lock().unwrap().clear_cache();
+        if !self.quarantined
+            && let Some(records) = &self.records
+            && let Ok(mut guard) = records.lock()
+        {
+            guard.clear_cache();
         }
         self.clear_records_cache = false;
         self.send_rank_or_fail(Msg::Close);
@@ -1378,7 +1395,16 @@ impl Agent {
             owner: FillOwner::Export(xfer),
             window: spec.index,
             work: Box::new(move || {
-                let mut records = records.lock().unwrap();
+                let window_len = usize::try_from(spec.length)
+                    .ok()
+                    .filter(|&len| len <= isize::MAX as usize)
+                    .ok_or_else(|| Error::new("agent window length exceeds address space"))?;
+                if window_len > 0 && address == 0 {
+                    return Err(Error::new("agent window address is null"));
+                }
+                let mut records = records
+                    .lock()
+                    .map_err(|_| Error::new("rank record store lock poisoned"))?;
                 if let Some(manifest) = &packed_manifest {
                     let mut read_packed = |bytes: &mut [u8]| {
                         let written = if put {
@@ -1395,10 +1421,14 @@ impl Agent {
                         Ok(())
                     };
                     if scatter.is_some() {
-                        let mine_len = crate::shared::packed::owner_leg_bytes(
+                        let mine_len = usize::try_from(crate::shared::packed::owner_leg_bytes(
                             manifest,
                             Some(rank as u32),
-                        )? as usize;
+                        )?)
+                        .map_err(|_| Error::new("packed leg length exceeds address space"))?;
+                        if mine_len > window_len {
+                            return Err(Error::new("packed leg length exceeds agent window"));
+                        }
                         if mine_len > 0 {
                             let mut local = vec![0u8; mine_len];
                             read_packed(&mut local)?;
@@ -1409,15 +1439,15 @@ impl Agent {
                                     manifest,
                                     rank as u32,
                                     address as *mut u8,
-                                    spec.length as usize,
+                                    window_len,
                                     &local,
                                 )?;
                             }
                         }
-                    } else if spec.length > 0 {
-                        // SAFETY: the transfer retains its staging slot until this read completes.
+                    } else if window_len > 0 {
+                        // SAFETY: the transfer retains its privately owned staging slot until this read completes.
                         let dst = unsafe {
-                            std::slice::from_raw_parts_mut(address as *mut u8, spec.length as usize)
+                            std::slice::from_raw_parts_mut(address as *mut u8, window_len)
                         };
                         read_packed(dst)?;
                     }
@@ -1426,10 +1456,6 @@ impl Agent {
                         row: None,
                     });
                 }
-                // The transfer retains its window or staging slot until this read completes.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(address as *mut u8, spec.length as usize)
-                };
                 let mut read = |bytes: &mut [u8]| {
                     if put {
                         records.fill(key, first, spec.page_count, spec.row, bytes)
@@ -1439,13 +1465,53 @@ impl Agent {
                 };
                 match scatter {
                     Some((layout, rank)) => {
-                        let mut packed =
-                            vec![0; layout.slice_bytes(rank, spec.page_count, spec.row) as usize];
+                        let expected_window = layout
+                            .checked_window_bytes(spec.page_count, spec.row)
+                            .ok_or_else(|| Error::new("agent window byte length overflow"))?;
+                        if expected_window != spec.length {
+                            return Err(Error::new("agent window length disagrees with layout"));
+                        }
+                        let slice_len = layout
+                            .checked_slice_bytes(rank, spec.page_count, spec.row)
+                            .and_then(|len| usize::try_from(len).ok())
+                            .ok_or_else(|| Error::new("agent slice length overflows"))?;
+                        if slice_len > window_len {
+                            return Err(Error::new("agent slice length exceeds window"));
+                        }
+                        let mut packed = vec![0u8; slice_len];
                         let sums = read(&mut packed)?;
-                        layout.scatter(rank, dst, spec.page_count, spec.row, &packed)?;
+                        let dst = if window_len == 0 {
+                            std::ptr::NonNull::<u8>::dangling().as_ptr()
+                        } else {
+                            address as *mut u8
+                        };
+                        // SAFETY: the transfer retains the shared window until fenced, `dst` is
+                        // valid for `window_len` bytes (dangling only when `window_len == 0`), and
+                        // `scatter_disjoint` writes only this rank's disjoint slices without
+                        // forming a mutable reference over other ranks' concurrently written regions.
+                        unsafe {
+                            layout.scatter_disjoint(
+                                rank,
+                                dst,
+                                window_len,
+                                spec.page_count,
+                                spec.row,
+                                &packed,
+                            )?;
+                        }
                         Ok(sums)
                     }
-                    None => read(dst),
+                    None => {
+                        if window_len == 0 {
+                            return read(&mut []);
+                        }
+                        // SAFETY: the transfer retains its privately owned staging slot until this
+                        // read completes, `address` is non-null, and `window_len <= isize::MAX`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(address as *mut u8, window_len)
+                        };
+                        read(dst)
+                    }
                 }
             }),
         };
@@ -2072,9 +2138,15 @@ impl Agent {
             self.clear_records_cache = false;
             return;
         };
-        if let Ok(mut guard) = records.try_lock() {
-            guard.clear_cache();
-            self.clear_records_cache = false;
+        match records.try_lock() {
+            Ok(mut guard) => {
+                guard.clear_cache();
+                self.clear_records_cache = false;
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                self.clear_records_cache = false;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
 
@@ -2134,6 +2206,12 @@ impl Agent {
             return;
         }
         self.quarantined = true;
+        if let Some(worker) = self.worker.as_mut() {
+            worker.abandon();
+        }
+        if let Some(query_worker) = self.query_worker.as_mut() {
+            query_worker.abandon();
+        }
         self.jobs.clear();
         self.pending.clear();
         let ids: Vec<u64> = self.xfers.keys().copied().collect();
@@ -3589,6 +3667,8 @@ mod tests {
         let (copier, _gpu) = SimulatedGpu::shared(&[g]).unwrap();
         let wake = Arc::new(Notify::new());
         Agent {
+            worker: None,
+            query_worker: None,
             page_tokens: 64,
             address: PoolAddress::Unix(PathBuf::from("/dev/null")),
             ca: None,
@@ -3626,8 +3706,6 @@ mod tests {
             closing: false,
             records: None,
             clear_records_cache: false,
-            worker: None,
-            query_worker: None,
         }
     }
 
@@ -3866,5 +3944,655 @@ mod tests {
             events[1],
             Incoming::Message(Msg::Disabled { ref reason }) if reason.contains("quarantined")
         ));
+    }
+
+    #[test]
+    fn agent_raw_shared_window_disjoint_scatter_poison_recovery_and_drop_order() {
+        use super::super::shm::Region;
+        use std::sync::{Barrier, Weak, mpsc as std_mpsc};
+
+        let layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    },
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    },
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            })
+            .unwrap(),
+        );
+        let regions = Arc::new(Regions {
+            arena: Region::heap(65536),
+            staging: Region::heap(65536),
+        });
+        let registrar: Arc<dyn HostRegistrar + Send + Sync> = Arc::new(NoopRegistrar);
+        let staging = Arc::new(Staging::new(registrar.as_ref(), 0, 2, 32768).unwrap());
+
+        let k_ok = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0x11; 16],
+        };
+        let k_panic = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0x22; 16],
+        };
+        let k_after = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0x33; 16],
+        };
+        let barrier = Arc::new(Barrier::new(2));
+
+        struct ScriptedRecords {
+            k_ok: PrefixKey,
+            k_panic: PrefixKey,
+            barrier: Arc<Barrier>,
+            r1_p0: Vec<u8>,
+            r1_p1: Vec<u8>,
+            r1_row: Vec<u8>,
+            gate: Option<(std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>)>,
+            weak: Option<Weak<Regions>>,
+            observed_alive: Option<std_mpsc::SyncSender<bool>>,
+        }
+
+        impl RankRecords for ScriptedRecords {
+            fn read(
+                &mut self,
+                key: PrefixKey,
+                _first_page: u32,
+                page_count: u32,
+                row: bool,
+                dst: &mut [u8],
+            ) -> Result<Checksums> {
+                if let Some((started_tx, gate_rx)) = self.gate.take() {
+                    started_tx.send(()).unwrap();
+                    let _ = gate_rx.recv();
+                    if let (Some(weak), Some(obs_tx)) = (&self.weak, self.observed_alive.take()) {
+                        obs_tx.send(weak.upgrade().is_some()).unwrap();
+                    }
+                    dst.fill(0x77);
+                    return Ok(Checksums {
+                        pages: vec![crate::record::checksum(&dst[..4096]); page_count as usize],
+                        row: row.then(|| crate::record::checksum(&dst[..4096])),
+                    });
+                }
+                if key == self.k_panic {
+                    panic!("simulated rank record reader panic");
+                }
+                assert_eq!(key, self.k_ok);
+                // Synchronize with rank 0's concurrent disjoint scatter on the same window.
+                self.barrier.wait();
+                assert_eq!(page_count, 2);
+                assert!(row);
+                dst[..4096].copy_from_slice(&self.r1_p0);
+                dst[4096..8192].copy_from_slice(&self.r1_p1);
+                dst[8192..12288].copy_from_slice(&self.r1_row);
+                Ok(Checksums {
+                    pages: vec![
+                        crate::record::checksum(&self.r1_p0),
+                        crate::record::checksum(&self.r1_p1),
+                    ],
+                    row: Some(crate::record::checksum(&self.r1_row)),
+                })
+            }
+
+            fn fill(
+                &mut self,
+                key: PrefixKey,
+                first_page: u32,
+                page_count: u32,
+                row: bool,
+                dst: &mut [u8],
+            ) -> Result<Checksums> {
+                self.read(key, first_page, page_count, row, dst)
+            }
+        }
+
+        let r0_p0 = vec![0xA1u8; 4096];
+        let r0_p1 = vec![0xA2u8; 4096];
+        let r0_row = vec![0xA3u8; 4096];
+        let r1_p0 = vec![0xB1u8; 4096];
+        let r1_p1 = vec![0xB2u8; 4096];
+        let r1_row = vec![0xB3u8; 4096];
+
+        let (mut zero, end) = memory_links();
+        let (att_tx, _att_rx) = mpsc::channel(32);
+        let wake = Arc::new(Notify::new());
+        let (copier, _gpu) = SimulatedGpu::shared(&[geometry(64, &[("k", 4096)], 4096)]).unwrap();
+
+        let records = ScriptedRecords {
+            k_ok,
+            k_panic,
+            barrier: Arc::clone(&barrier),
+            r1_p0: r1_p0.clone(),
+            r1_p1: r1_p1.clone(),
+            r1_row: r1_row.clone(),
+            gate: None,
+            weak: None,
+            observed_alive: None,
+        };
+
+        let mut agent = Agent {
+            worker: None,
+            query_worker: None,
+            page_tokens: 64,
+            address: PoolAddress::Unix(PathBuf::from("/tmp/selene-agent-unused.sock")),
+            ca: None,
+            client_identity: None,
+            auth_token: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: Arc::clone(&layout),
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 1,
+            copier,
+            registrar: Arc::clone(&registrar),
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: Some((wire::SharedMemory::default(), Arc::clone(&regions))),
+            wake: Arc::clone(&wake),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Ready)),
+            end,
+            agent_nonce: [2; 16],
+            bound: None,
+            att: Some(Att {
+                incarnation: 1,
+                generation: 1,
+                mode: wire::RankMode::RankShared,
+                regions: Some(Arc::clone(&regions)),
+                tx: att_tx,
+            }),
+            staging: Some(Arc::clone(&staging)),
+            net_events: net::Events::new(wake),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: Some(Arc::new(Mutex::new(Box::new(records)))),
+            clear_records_cache: false,
+        };
+
+        // 1. Concurrent raw shared-window disjoint scatter from rank 0 and peer rank 1
+        //    (`Agent::read_window` with `slot=None`) into the exact same shared staging window.
+        let win_len = layout.window_bytes(2, true);
+        let win_addr = regions.staging.address(0, win_len).unwrap();
+        let spec = wire::WindowSpec {
+            packed: None,
+            index: 0,
+            region: wire::Region::Staging as i32,
+            offset: 0,
+            length: win_len,
+            record: 0,
+            first_page: 0,
+            page_count: 2,
+            row: true,
+        };
+
+        let r0_layout = Arc::clone(&layout);
+        let r0_barrier = Arc::clone(&barrier);
+        let r0_packed = [r0_p0.as_slice(), r0_p1.as_slice(), r0_row.as_slice()].concat();
+        let r0_thread = std::thread::spawn(move || {
+            r0_barrier.wait();
+            // SAFETY: `win_addr` points to `win_len` bytes retained by `regions`, and rank 0's
+            // slices are disjoint from peer rank 1's concurrently written slices.
+            unsafe {
+                r0_layout
+                    .scatter_disjoint(
+                        0,
+                        win_addr as *mut u8,
+                        win_len as usize,
+                        2,
+                        true,
+                        &r0_packed,
+                    )
+                    .unwrap();
+            }
+        });
+
+        agent.on_open(rank::Open {
+            xfer: 1,
+            manager_incarnation: 1,
+            generation: 1,
+            out: true,
+            kind: wire::rank_fence::Kind::Export as i32,
+            fence_id: 1,
+            records: vec![wire::Record {
+                packed: None,
+                key: Some(codec::key_to(k_ok)),
+                first_page: 0,
+                pages: 2,
+                row: true,
+            }],
+            pages: Vec::new(),
+            has_slot: false,
+            slot: 0,
+            channel: None,
+            page_bytes: 8192,
+            row_bytes: 8192,
+            host: true,
+            chain_first: 0,
+        });
+        agent.on_window(rank::Window {
+            xfer: 1,
+            spec: Some(spec.clone()),
+            sums: None,
+        });
+
+        r0_thread.join().unwrap();
+
+        let mut r1_done = false;
+        for _ in 0..200 {
+            agent.events();
+            let mut got = Vec::new();
+            zero.poll_rank(&mut got);
+            for item in got {
+                if let Incoming::Message(Msg::WindowDone {
+                    xfer: 1,
+                    index: 0,
+                    ok,
+                    ..
+                }) = item
+                {
+                    assert!(ok, "rank 1 disjoint raw window fill must succeed");
+                    r1_done = true;
+                }
+            }
+            if r1_done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(r1_done, "rank 1 window fill did not complete");
+
+        let shared_bytes = regions.staging.bytes(0, win_len).unwrap();
+        assert_eq!(&shared_bytes[0..4096], r0_p0.as_slice());
+        assert_eq!(&shared_bytes[4096..8192], r1_p0.as_slice());
+        assert_eq!(&shared_bytes[8192..12288], r0_p1.as_slice());
+        assert_eq!(&shared_bytes[12288..16384], r1_p1.as_slice());
+        assert_eq!(&shared_bytes[16384..20480], r0_row.as_slice());
+        assert_eq!(&shared_bytes[20480..24576], r1_row.as_slice());
+
+        // 2. A panicking rank-record read poisons the records mutex; the worker stays alive,
+        //    an independent subsequent transfer returns a clean poison error, and agent.finish()
+        //    completes without panicking and sends Msg::Close.
+        for (xfer_id, key) in [(2u64, k_panic), (3u64, k_after)] {
+            agent.on_open(rank::Open {
+                xfer: xfer_id,
+                manager_incarnation: 1,
+                generation: 1,
+                out: true,
+                kind: wire::rank_fence::Kind::Export as i32,
+                fence_id: xfer_id,
+                records: vec![wire::Record {
+                    packed: None,
+                    key: Some(codec::key_to(key)),
+                    first_page: 0,
+                    pages: 2,
+                    row: true,
+                }],
+                pages: Vec::new(),
+                has_slot: false,
+                slot: 0,
+                channel: None,
+                page_bytes: 8192,
+                row_bytes: 8192,
+                host: true,
+                chain_first: 0,
+            });
+            agent.on_window(rank::Window {
+                xfer: xfer_id,
+                spec: Some(spec.clone()),
+                sums: None,
+            });
+            let mut failed_err = None;
+            for _ in 0..200 {
+                agent.events();
+                let mut got = Vec::new();
+                zero.poll_rank(&mut got);
+                for item in got {
+                    if let Incoming::Message(Msg::Done {
+                        xfer, ok, error, ..
+                    }) = item
+                        && xfer == xfer_id
+                    {
+                        assert!(!ok);
+                        failed_err = Some(error);
+                    }
+                }
+                if failed_err.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let err = failed_err.expect("transfer must fail cleanly");
+            if xfer_id == 3 {
+                assert!(
+                    err.contains("poisoned"),
+                    "subsequent transfer should report poisoned store, got: {err}"
+                );
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(agent.finish());
+        let mut saw_close = false;
+        let mut got = Vec::new();
+        zero.poll_rank(&mut got);
+        for item in got {
+            if matches!(item, Incoming::Message(Msg::Close)) {
+                saw_close = true;
+            }
+        }
+        assert!(
+            saw_close,
+            "agent.finish() must send Msg::Close even when records mutex is poisoned"
+        );
+        drop(agent);
+
+        // 3. Normal Agent drop joins an in-flight host worker before unmapping `Regions`.
+        let regions2 = Arc::new(Regions {
+            arena: Region::heap(65536),
+            staging: Region::heap(65536),
+        });
+        let weak_regions = Arc::downgrade(&regions2);
+        let (started_tx, started_rx) = std_mpsc::sync_channel::<()>(1);
+        let (gate_tx, gate_rx) = std_mpsc::sync_channel::<()>(1);
+        let (obs_tx, obs_rx) = std_mpsc::sync_channel::<bool>(1);
+
+        let (_zero2, end2) = memory_links();
+        let (att_tx2, _att_rx2) = mpsc::channel(32);
+        let wake2 = Arc::new(Notify::new());
+        let (copier2, _gpu2) = SimulatedGpu::shared(&[geometry(64, &[("k", 4096)], 4096)]).unwrap();
+        let gated_records = ScriptedRecords {
+            k_ok,
+            k_panic,
+            barrier: Arc::new(Barrier::new(1)),
+            r1_p0,
+            r1_p1,
+            r1_row,
+            gate: Some((started_tx, gate_rx)),
+            weak: Some(Weak::clone(&weak_regions)),
+            observed_alive: Some(obs_tx),
+        };
+        let mut agent2 = Agent {
+            worker: None,
+            query_worker: None,
+            page_tokens: 64,
+            address: PoolAddress::Unix(PathBuf::from("/tmp/selene-agent-unused2.sock")),
+            ca: None,
+            client_identity: None,
+            auth_token: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: Arc::clone(&layout),
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 1,
+            copier: copier2,
+            registrar,
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: Some((wire::SharedMemory::default(), Arc::clone(&regions2))),
+            wake: Arc::clone(&wake2),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Ready)),
+            end: end2,
+            agent_nonce: [3; 16],
+            bound: None,
+            att: Some(Att {
+                incarnation: 1,
+                generation: 1,
+                mode: wire::RankMode::RankShared,
+                regions: Some(regions2),
+                tx: att_tx2,
+            }),
+            staging: Some(Arc::clone(&staging)),
+            net_events: net::Events::new(wake2),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: Some(Arc::new(Mutex::new(Box::new(gated_records)))),
+            clear_records_cache: false,
+        };
+        agent2.on_open(rank::Open {
+            xfer: 1,
+            manager_incarnation: 1,
+            generation: 1,
+            out: true,
+            kind: wire::rank_fence::Kind::Export as i32,
+            fence_id: 1,
+            records: vec![wire::Record {
+                packed: None,
+                key: Some(codec::key_to(k_ok)),
+                first_page: 0,
+                pages: 1,
+                row: false,
+            }],
+            pages: Vec::new(),
+            has_slot: false,
+            slot: 0,
+            channel: None,
+            page_bytes: 8192,
+            row_bytes: 8192,
+            host: true,
+            chain_first: 0,
+        });
+        agent2.on_window(rank::Window {
+            xfer: 1,
+            spec: Some(wire::WindowSpec {
+                packed: None,
+                index: 0,
+                region: wire::Region::Staging as i32,
+                offset: 0,
+                length: layout.window_bytes(1, false),
+                record: 0,
+                first_page: 0,
+                page_count: 1,
+                row: false,
+            }),
+            sums: None,
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent worker must start gated read");
+
+        let (drop_tx, drop_rx) = std_mpsc::sync_channel::<()>(1);
+        let dropper = std::thread::spawn(move || {
+            drop(agent2);
+            drop_tx.send(()).unwrap();
+        });
+        assert!(matches!(
+            drop_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std_mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            weak_regions.upgrade().is_some(),
+            "Agent regions mapping dropped before worker joined"
+        );
+        gate_tx.send(()).unwrap();
+        assert!(
+            obs_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("gated read must report regions liveness"),
+            "Agent regions must stay alive until worker finishes"
+        );
+        drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Agent drop must complete after worker finishes");
+        dropper.join().unwrap();
+        assert!(weak_regions.upgrade().is_none());
+
+        // 4. Quarantined Agent::finish() must not hang on `worker.join()` or `records.lock()`
+        //    while an abandoned host read is still gated holding `records`.
+        let regions3 = Arc::new(Regions {
+            arena: Region::heap(65536),
+            staging: Region::heap(65536),
+        });
+        let weak_regions3 = Arc::downgrade(&regions3);
+        let (started3_tx, started3_rx) = std_mpsc::sync_channel::<()>(1);
+        let (gate3_tx, gate3_rx) = std_mpsc::sync_channel::<()>(1);
+        let (obs3_tx, obs3_rx) = std_mpsc::sync_channel::<bool>(1);
+        let (mut zero3, end3) = memory_links();
+        let (att_tx3, _att_rx3) = mpsc::channel(32);
+        let wake3 = Arc::new(Notify::new());
+        let (copier3, _gpu3) = SimulatedGpu::shared(&[geometry(64, &[("k", 4096)], 4096)]).unwrap();
+        let gated_records3 = ScriptedRecords {
+            k_ok,
+            k_panic,
+            barrier: Arc::new(Barrier::new(1)),
+            r1_p0: vec![0xB1; 4096],
+            r1_p1: vec![0xB2; 4096],
+            r1_row: vec![0xB3; 4096],
+            gate: Some((started3_tx, gate3_rx)),
+            weak: Some(Weak::clone(&weak_regions3)),
+            observed_alive: Some(obs3_tx),
+        };
+        let mut agent3 = Agent {
+            worker: None,
+            query_worker: None,
+            page_tokens: 64,
+            address: PoolAddress::Unix(PathBuf::from("/tmp/selene-agent-unused3.sock")),
+            ca: None,
+            client_identity: None,
+            auth_token: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: Arc::clone(&layout),
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 1,
+            copier: copier3,
+            registrar: Arc::new(NoopRegistrar),
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: Some((wire::SharedMemory::default(), Arc::clone(&regions3))),
+            wake: Arc::clone(&wake3),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Ready)),
+            end: end3,
+            agent_nonce: [4; 16],
+            bound: None,
+            att: Some(Att {
+                incarnation: 1,
+                generation: 1,
+                mode: wire::RankMode::RankShared,
+                regions: Some(regions3),
+                tx: att_tx3,
+            }),
+            staging: Some(staging),
+            net_events: net::Events::new(wake3),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: Some(Arc::new(Mutex::new(Box::new(gated_records3)))),
+            clear_records_cache: false,
+        };
+        agent3.on_open(rank::Open {
+            xfer: 1,
+            manager_incarnation: 1,
+            generation: 1,
+            out: true,
+            kind: wire::rank_fence::Kind::Export as i32,
+            fence_id: 1,
+            records: vec![wire::Record {
+                packed: None,
+                key: Some(codec::key_to(k_ok)),
+                first_page: 0,
+                pages: 1,
+                row: false,
+            }],
+            pages: Vec::new(),
+            has_slot: false,
+            slot: 0,
+            channel: None,
+            page_bytes: 8192,
+            row_bytes: 8192,
+            host: true,
+            chain_first: 0,
+        });
+        agent3.on_window(rank::Window {
+            xfer: 1,
+            spec: Some(wire::WindowSpec {
+                packed: None,
+                index: 0,
+                region: wire::Region::Staging as i32,
+                offset: 0,
+                length: layout.window_bytes(1, false),
+                record: 0,
+                first_page: 0,
+                page_count: 1,
+                row: false,
+            }),
+            sums: None,
+        });
+        started3_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent3 worker must start gated read");
+        let (fin_tx, fin_rx) = std_mpsc::sync_channel::<()>(1);
+        let finisher = std::thread::spawn(move || {
+            agent3.quarantine();
+            let rt3 = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt3.block_on(agent3.finish());
+            drop(agent3);
+            fin_tx.send(()).unwrap();
+        });
+        fin_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "quarantined Agent::finish and drop must not block on gated worker or records mutex",
+        );
+        finisher.join().unwrap();
+        let mut saw_close3 = false;
+        let mut got3 = Vec::new();
+        zero3.poll_rank(&mut got3);
+        for item in got3 {
+            if matches!(item, Incoming::Message(Msg::Close)) {
+                saw_close3 = true;
+            }
+        }
+        assert!(
+            saw_close3,
+            "quarantined Agent::finish must still send Msg::Close"
+        );
+        assert!(weak_regions3.upgrade().is_some());
+        gate3_tx.send(()).unwrap();
+        assert!(
+            obs3_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("abandoned agent3 read should finish once released")
+        );
     }
 }

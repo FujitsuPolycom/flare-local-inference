@@ -325,10 +325,14 @@ async fn idle_until_stop(engine: &mut Engine, link: &Link) {
 
 /// Close: stop submitting, drain, release, and say Goodbye if a session is open.
 async fn shutdown(engine: &mut Engine, link: &Link) -> Result<()> {
+    shutdown_with_timeout(engine, link, CLOSE_TIMEOUT).await
+}
+
+async fn shutdown_with_timeout(engine: &mut Engine, link: &Link, timeout: Duration) -> Result<()> {
     let _ = link;
     let started = Instant::now();
     engine.begin_close(Instant::now());
-    while !engine.quiet() && started.elapsed() < CLOSE_TIMEOUT && !engine.quarantined() {
+    while !engine.quiet() && started.elapsed() < timeout && !engine.quarantined() {
         engine.tick(Instant::now());
         tokio::time::sleep(BUSY_TICK).await;
     }
@@ -1381,5 +1385,283 @@ mod tests {
                 "transient TLS failure must retry"
             );
         }
+    }
+
+    #[test]
+    fn shutdown_returns_quarantine_error_and_drops_engine_while_host_fill_is_gated() {
+        use super::super::{
+            announce::Announcer,
+            engine::Settings,
+            exporter::{Checksums, PutBytes},
+            shared::{Command, PutRequest, PutSource, Shared},
+            shm::Region,
+        };
+        use crate::{
+            CaptureRole, PrefixKey, Registration,
+            shared::{Geometry, RankPlanes, Scope},
+        };
+        use std::sync::{Weak, mpsc as std_mpsc};
+
+        struct NoReg;
+        impl crate::HostRegistrar for NoReg {
+            fn register(&self, _: usize, _: usize, _: usize) -> Result<Box<dyn Registration>> {
+                Err("not used".into())
+            }
+            fn map_split(&self, _: &[(usize, i32, usize)]) -> Result<Box<dyn crate::SplitMapping>> {
+                Err("not used".into())
+            }
+        }
+
+        struct GatedPut {
+            started: Option<std_mpsc::SyncSender<()>>,
+            gate: Option<std_mpsc::Receiver<()>>,
+            weak: Weak<Regions>,
+            observed: Option<std_mpsc::SyncSender<bool>>,
+        }
+
+        impl PutBytes for GatedPut {
+            fn fill(
+                &mut self,
+                _first_page: u64,
+                page_count: u32,
+                row: bool,
+                dst: &mut [u8],
+            ) -> Result<Checksums> {
+                if let Some(tx) = self.started.take() {
+                    tx.send(()).unwrap();
+                }
+                if let Some(rx) = self.gate.take() {
+                    let _ = rx.recv();
+                }
+                let alive = self.weak.upgrade().is_some();
+                if alive {
+                    dst.fill(0x42);
+                }
+                if let Some(tx) = self.observed.take() {
+                    tx.send(alive).unwrap();
+                }
+                Ok(Checksums {
+                    pages: vec![0; page_count as usize],
+                    row: row.then_some(0),
+                })
+            }
+        }
+
+        let wake = Arc::new(Notify::new());
+        let shared = Shared::new(Arc::clone(&wake));
+        let announce = Announcer::new(Arc::clone(&wake));
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared(&[crate::testing::geometry(
+            64,
+            &[("kv", 4096)],
+            4096,
+        )])
+        .unwrap();
+        let st = Arc::new(Settings {
+            pool_name: None,
+            gpu_uuids: vec![[7; 16]],
+            instance_id: [3; 16],
+            nonce: [4; 16],
+            scope: Scope {
+                model_identity: [1; 32],
+                layout_fingerprint: [2; 16],
+                geometry: Geometry {
+                    page_tokens: 64,
+                    ranks: vec![RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    }],
+                    page_record_bytes: 4096,
+                    row_record_bytes: 4096,
+                },
+            },
+            scope_id: [5; 32],
+            export_slots: 2,
+            claim_slots: 2,
+            context: 0,
+            rank_secret: None,
+        });
+        let mut engine = Engine::new(st, shared, announce, copier, Arc::new(NoReg));
+        let regions = Arc::new(Regions {
+            arena: Region::heap(65536),
+            staging: Region::heap(65536),
+        });
+        let weak = Arc::downgrade(&regions);
+        let now = Instant::now();
+        let header = Some(wire::Header {
+            manager_incarnation: 1,
+            session_incarnation: 1,
+        });
+        engine.session_opened(
+            1,
+            &wire::SessionOpened {
+                codec: None,
+                status: wire::OpenStatus::OpenOk as i32,
+                session_incarnation: 1,
+                scope_id: vec![5; 32],
+                export_slots: 2,
+                readiness: Some(wire::ReadinessInfo {
+                    state: wire::ReadinessState::Ready as i32,
+                }),
+            },
+            super::super::limits::wire_defaults(),
+            Some(regions),
+        );
+        for _ in 0..4 {
+            engine.pump(now);
+            let _ = engine.take_out();
+        }
+        engine
+            .handle(
+                now,
+                wire::ServerMessage {
+                    header: header.clone(),
+                    m: Some(In::ResyncAck(wire::ResyncAck {})),
+                },
+            )
+            .unwrap();
+        let _ = engine.take_out();
+
+        let (started_tx, started_rx) = std_mpsc::sync_channel::<()>(1);
+        let (gate_tx, gate_rx) = std_mpsc::sync_channel::<()>(1);
+        let (obs_tx, obs_rx) = std_mpsc::sync_channel::<bool>(1);
+        let key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [9; 16],
+        };
+        engine.command(
+            now,
+            Command::Put {
+                id: 1,
+                request: PutRequest {
+                    key,
+                    parent: None,
+                    ancestor_keys: Vec::new(),
+                    bucket: [0; 16],
+                    chain_pages: 1,
+                    tail_pages: 1,
+                    capture_role: CaptureRole::Endpoint,
+                    child_paths: 0,
+                    descendant_row: false,
+                    next_child: None,
+                    row: false,
+                    packed: None,
+                    source: PutSource::Host(Box::new(GatedPut {
+                        started: Some(started_tx),
+                        gate: Some(gate_rx),
+                        weak: Weak::clone(&weak),
+                        observed: Some(obs_tx),
+                    })),
+                },
+            },
+        );
+        let _ = engine.take_out();
+        let expected_record_bytes = crate::record::Header::new(
+            &engine.st.scope.record_geometry(),
+            [1; 32],
+            [2; 16],
+            key,
+            None,
+            [0; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+        .length(false);
+        engine
+            .handle(
+                now,
+                wire::ServerMessage {
+                    header: header.clone(),
+                    m: Some(In::PutAccept(wire::PutAccept {
+                        put_id: 1,
+                        first_page: 0,
+                        record_bytes: expected_record_bytes,
+                        capture_role: CaptureRole::Endpoint as i32,
+                        ..Default::default()
+                    })),
+                },
+            )
+            .unwrap();
+        engine
+            .handle(
+                now,
+                wire::ServerMessage {
+                    header,
+                    m: Some(In::PutGrant(wire::PutGrant {
+                        put_id: 1,
+                        window: Some(wire::WindowSpec {
+                            index: 0,
+                            region: wire::Region::Staging as i32,
+                            offset: 0,
+                            length: 4096,
+                            record: 0,
+                            first_page: 0,
+                            page_count: 1,
+                            row: false,
+                            packed: None,
+                        }),
+                    })),
+                },
+            )
+            .unwrap();
+        engine.pump(now);
+
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host fill worker must enter gated put read");
+        assert!(!engine.quiet());
+
+        let link = Link {
+            address: PoolAddress::Unix(std::path::PathBuf::from("/tmp/selene-unused-close.sock")),
+            ca: None,
+            client_identity: None,
+            auth_token: None,
+            roots: net::Roots::System,
+            wake,
+            stop: Arc::new(AtomicBool::new(true)),
+            startup: Arc::new(Startup::new()),
+            approve: None,
+        };
+
+        // Run timeout, quarantine, error return, and engine drop under one watchdog while
+        // the host fill remains gated.
+        let (done_tx, done_rx) = std_mpsc::sync_channel::<(Result<()>, bool)>(1);
+        let closer = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let res = rt.block_on(shutdown_with_timeout(
+                &mut engine,
+                &link,
+                Duration::from_millis(30),
+            ));
+            let quarantined = engine.quarantined();
+            drop(engine);
+            done_tx.send((res, quarantined)).unwrap();
+        });
+
+        let (close_res, quarantined) = done_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "shutdown + engine drop must return quarantine error without hanging on gated fill",
+        );
+        closer.join().unwrap();
+        assert!(quarantined, "shutdown timeout must quarantine the engine");
+        let err = close_res.unwrap_err().to_string();
+        assert!(
+            err.contains("could not drain"),
+            "expected quarantine drain error, got: {err}"
+        );
+        assert!(
+            weak.upgrade().is_some(),
+            "quarantined shutdown must retain mapping for the still-gated worker"
+        );
+
+        gate_tx.send(()).unwrap();
+        assert!(
+            obs_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("abandoned worker should finish once released"),
+            "abandoned worker must observe retained mapping"
+        );
     }
 }

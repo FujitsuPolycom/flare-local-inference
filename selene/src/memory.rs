@@ -4073,16 +4073,21 @@ impl MemoryStore {
             if let Some(mut notice) = notice
                 && let Some(node) = self.core.index.node(&done.owner).filter(|n| n.ready)
             {
-                notice.row = node.row;
-                a.sums.insert(
-                    done.owner,
-                    Arc::new(done.result.expect("hashing pinned slots cannot fail")),
-                );
-                a.view
-                    .announce(&notice, parent_of(&notice.key, notice.parent));
-                self.core.update_clean_slots(&done.owner, |core| {
-                    core.announced.insert(done.owner);
-                });
+                match done.result {
+                    Ok(sums) => {
+                        notice.row = node.row;
+                        a.sums.insert(done.owner, Arc::new(sums));
+                        a.view
+                            .announce(&notice, parent_of(&notice.key, notice.parent));
+                        self.core.update_clean_slots(&done.owner, |core| {
+                            core.announced.insert(done.owner);
+                        });
+                    }
+                    Err(_) => {
+                        // Suppress the failed announcement; pin release and any
+                        // queued rehash proceed below.
+                    }
+                }
             }
             let _ = self.core.unpin_record(&done.owner);
             if let Some(next) = pending_rehash {
@@ -9525,6 +9530,152 @@ mod tests {
         poll_until(&mut store, deadline, |e| {
             matches!(e, StoreEvent::Fetched { key, result: Ok(_), .. } if *key == child.key)
         });
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn flush_announcements_handles_failed_hash_unpins_preserves_rehash_and_continues() {
+        let (mut store, _) = announced_store(12, 0, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Store and ready record A without announcing yet, then inject a failed hash job
+        // alongside a pending rehash notice to verify error handling does not panic, releases
+        // the pin once, suppresses the failed announcement, and re-submits the pending rehash.
+        let chain_a = history(2 * PT, 71);
+        let cp_a = published(&chain_a, PT, None, 0, 0);
+        store_and_announce(&mut store, &[&cp_a]);
+        assert!(store.core.announced.contains(&cp_a.key));
+
+        // Reset announcement state on A to simulate a failed hash completion with a queued rehash.
+        store.core.announced.remove(&cp_a.key);
+        let failed_notice = {
+            let a = store.announce.as_mut().unwrap();
+            a.sums.remove(&cp_a.key);
+            NodeNotice {
+                key: cp_a.key,
+                parent: None,
+                bucket: cp_a.bucket,
+                tail_pages: 1,
+                row: true,
+                event: NodeEvent::Ready,
+            }
+        };
+        store.core.pin_record(&cp_a.key).unwrap();
+        assert_eq!(store.core.index.node(&cp_a.key).unwrap().pins(), 1);
+        {
+            let a = store.announce.as_mut().unwrap();
+            a.hashing.insert(
+                cp_a.key,
+                HashingState {
+                    in_flight: 1,
+                    notice: Some(failed_notice.clone()),
+                    rehash: Some(failed_notice),
+                },
+            );
+            assert!(a.hasher.submit(crate::pool::engine::hostfill::FillJob {
+                owner: cp_a.key,
+                window: 0,
+                work: Box::new(|| Err(Error::new("simulated hash failure"))),
+            }));
+        }
+
+        // Wait for the failed hash job to be consumed and trigger the preserved rehash.
+        let mut flushed_error = false;
+        while Instant::now() < deadline {
+            store.flush_announcements(&|_, parent| parent, &|_| None);
+            if !store.core.announced.contains(&cp_a.key)
+                && store
+                    .announce
+                    .as_ref()
+                    .unwrap()
+                    .hashing
+                    .get(&cp_a.key)
+                    .is_some_and(|s| s.in_flight == 1 && s.rehash.is_none())
+            {
+                flushed_error = true;
+                break;
+            }
+            if store.core.announced.contains(&cp_a.key) {
+                // Rehash already finished on a fast tick.
+                flushed_error = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            flushed_error,
+            "failed hash must be consumed without panicking and preserve pending rehash"
+        );
+        // Wait for the preserved rehash of A to complete and release its pin cleanly.
+        while !store.core.announced.contains(&cp_a.key) {
+            assert!(Instant::now() < deadline, "rehash of A did not complete");
+            store.flush_announcements(&|_, parent| parent, &|_| None);
+            std::thread::yield_now();
+        }
+        assert_eq!(store.core.index.node(&cp_a.key).unwrap().pins(), 0);
+
+        // Also verify a failed hash with no pending rehash suppresses announcement and leaves pins == 0.
+        store.core.announced.remove(&cp_a.key);
+        store.announce.as_mut().unwrap().sums.remove(&cp_a.key);
+        store.core.pin_record(&cp_a.key).unwrap();
+        {
+            let a = store.announce.as_mut().unwrap();
+            a.hashing.insert(
+                cp_a.key,
+                HashingState {
+                    in_flight: 1,
+                    notice: Some(NodeNotice {
+                        key: cp_a.key,
+                        parent: None,
+                        bucket: cp_a.bucket,
+                        tail_pages: 1,
+                        row: true,
+                        event: NodeEvent::Ready,
+                    }),
+                    rehash: None,
+                },
+            );
+            assert!(a.hasher.submit(crate::pool::engine::hostfill::FillJob {
+                owner: cp_a.key,
+                window: 0,
+                work: Box::new(|| Err(Error::new("simulated hash failure without rehash"))),
+            }));
+        }
+        while store
+            .announce
+            .as_ref()
+            .unwrap()
+            .hashing
+            .contains_key(&cp_a.key)
+        {
+            assert!(Instant::now() < deadline, "failed hash was not drained");
+            store.flush_announcements(&|_, parent| parent, &|_| None);
+            std::thread::yield_now();
+        }
+        assert!(!store.core.announced.contains(&cp_a.key));
+        assert!(
+            !store
+                .announce
+                .as_ref()
+                .unwrap()
+                .sums
+                .contains_key(&cp_a.key)
+        );
+        assert_eq!(store.core.index.node(&cp_a.key).unwrap().pins(), 0);
+
+        // A healthy subsequent record B still hashes and announces cleanly.
+        let chain_b = history(2 * PT, 72);
+        let cp_b = published(&chain_b, PT, None, 2, 1);
+        store_and_announce(&mut store, &[&cp_b]);
+        assert!(store.core.announced.contains(&cp_b.key));
+        assert!(
+            store
+                .announce
+                .as_ref()
+                .unwrap()
+                .sums
+                .contains_key(&cp_b.key)
+        );
         store.close().unwrap();
     }
 }

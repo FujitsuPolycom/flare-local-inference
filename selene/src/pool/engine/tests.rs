@@ -4853,3 +4853,153 @@ fn direct_gpu_put_copies_only_unheld_tail_pages_with_exact_checksums() {
         }] if *p == parent
     ));
 }
+
+#[test]
+fn engine_drop_joins_in_flight_host_fill_before_unmapping_regions() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+    assert!(weak.upgrade().is_some());
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (alive_tx, alive_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Put(1),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `regions` is still alive because Engine drops `filler` before `draining`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x5A, 4096);
+                }
+            }
+            alive_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fill worker must start");
+
+    let engine = rig.engine;
+    let (drop_done_tx, drop_done_rx) = mpsc::sync_channel::<()>(1);
+    let dropper = std::thread::spawn(move || {
+        drop(engine);
+        drop_done_tx.send(()).unwrap();
+    });
+
+    // While the fill is gated, Engine::drop must remain blocked in filler.join() and
+    // the regions mapping must still be alive.
+    assert!(matches!(
+        drop_done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        weak.upgrade().is_some(),
+        "regions mapping dropped before host fill worker joined"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        alive_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fill job must report mapping liveness"),
+        "regions mapping must remain mapped until the fill job finishes"
+    );
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Engine::drop must complete once fill finishes");
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "regions mapping must be released once Engine finishes dropping"
+    );
+}
+
+#[test]
+fn quarantined_engine_drop_exits_while_host_fill_is_still_gated() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Put(2),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `quarantine()` retained `regions` via `std::mem::forget`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x3C, 4096);
+                }
+            }
+            done_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fill worker must start");
+
+    // Quarantining and dropping the engine must return promptly without waiting on the gated fill.
+    let mut engine = rig.engine;
+    let (drop_tx, drop_rx) = mpsc::sync_channel::<bool>(1);
+    let dropper = std::thread::spawn(move || {
+        engine.quarantine();
+        let quarantined = engine.quarantined();
+        drop(engine);
+        drop_tx.send(quarantined).unwrap();
+    });
+    let quarantined = drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("quarantine + Engine::drop must not hang on a gated host fill");
+    assert!(quarantined);
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined mapping must stay retained for the abandoned fill thread"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("abandoned fill should finish once gate releases"),
+        "abandoned fill must still observe retained mapping"
+    );
+}

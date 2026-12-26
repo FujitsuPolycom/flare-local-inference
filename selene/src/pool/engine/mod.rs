@@ -136,6 +136,10 @@ pub(crate) enum Ended {
 }
 
 pub(crate) struct Engine {
+    /// Background workers are declared before mapped regions and pins so normal
+    /// drops (including unwinds) join them before releasing any mapping.
+    filler: Option<hostfill::HostFiller>,
+    meta_worker: Option<hostfill::MetaWorker>,
     pub(crate) st: Arc<Settings>,
     pub(crate) shared: Arc<Shared>,
     announce: Announcer,
@@ -160,8 +164,6 @@ pub(crate) struct Engine {
     quarantined: bool,
     drain_started: Option<Instant>,
     pub(crate) closing: bool,
-    filler: Option<hostfill::HostFiller>,
-    meta_worker: Option<hostfill::MetaWorker>,
     /// The registered slots windows of a session without shared memory pass through.
     pub(crate) net: Option<Arc<Staging>>,
     pub(crate) net_events: Arc<net::Events>,
@@ -564,6 +566,12 @@ impl Engine {
         }
         self.quarantined = true;
         self.shared.set_quarantined();
+        if let Some(filler) = self.filler.as_mut() {
+            filler.abandon();
+        }
+        if let Some(meta_worker) = self.meta_worker.as_mut() {
+            meta_worker.abandon();
+        }
         for regions in self.draining.drain(..) {
             std::mem::forget(regions);
         }

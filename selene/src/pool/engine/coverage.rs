@@ -841,4 +841,20 @@ mod tests {
         assert!(row_cov.complete());
         assert_eq!(row_cov.windows, u64::from(u32::MAX) + 1);
     }
+
+    #[test]
+    fn accept_rejects_raw_length_overflow() {
+        let mut cov = Coverage::new(vec![record(0, 1u32 << 31, false)]);
+        let spec = wire::WindowSpec {
+            index: 0,
+            record: 0,
+            first_page: 0,
+            page_count: 1u32 << 31,
+            row: false,
+            length: 0,
+            ..Default::default()
+        };
+        let err = cov.accept(&spec, 1u64 << 33, ROW).unwrap_err();
+        assert!(err.contains("overflow"), "unexpected error: {err}");
+    }
 }

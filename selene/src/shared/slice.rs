@@ -125,11 +125,6 @@ impl SliceLayout {
             .ok_or_else(|| Error::new("no such rank"))
     }
 
-    fn checked_window_bytes(&self, pages: u32, row: bool) -> Option<u64> {
-        let page_bytes = u64::from(pages).checked_mul(self.page_record)?;
-        page_bytes.checked_add(if row { self.row_record } else { 0 })
-    }
-
     fn checked_slice_bytes_for(rank: &RankSlice, pages: u32, row: bool) -> Option<u64> {
         let page_bytes = u64::from(pages).checked_mul(rank.page_len)?;
         page_bytes.checked_add(if row { rank.row_len } else { 0 })
@@ -147,28 +142,50 @@ impl SliceLayout {
             .checked_add(rank.row_offset)
     }
 
+    /// Checked bytes of a whole window of `pages` page records and the row if `row`.
+    pub fn checked_window_bytes(&self, pages: u32, row: bool) -> Option<u64> {
+        u64::from(pages)
+            .checked_mul(self.page_record)?
+            .checked_add(if row { self.row_record } else { 0 })
+    }
+
     /// Bytes of a whole window of `pages` page records and the row if `row`.
     pub fn window_bytes(&self, pages: u32, row: bool) -> u64 {
         self.checked_window_bytes(pages, row)
             .expect("window byte length overflow")
     }
 
+    /// Checked bytes of one rank's slices of such a window, packed back to back.
+    pub fn checked_slice_bytes(&self, rank: usize, pages: u32, row: bool) -> Option<u64> {
+        Self::checked_slice_bytes_for(self.ranks.get(rank)?, pages, row)
+    }
+
     /// Bytes of one rank's slices of such a window, packed back to back (its pages in order,
     /// then its row): the length of that rank's data-channel shape.
     pub fn slice_bytes(&self, rank: usize, pages: u32, row: bool) -> u64 {
-        Self::checked_slice_bytes_for(&self.ranks[rank], pages, row)
+        self.checked_slice_bytes(rank, pages, row)
             .expect("slice byte length overflow")
+    }
+
+    /// Checked offset inside the window of rank `rank`'s slice of page `page`.
+    pub fn checked_page_at(&self, rank: usize, page: u32) -> Option<u64> {
+        self.checked_page_at_for(self.ranks.get(rank)?, page)
     }
 
     /// Offset inside the window of rank `rank`'s slice of page `page`.
     pub fn page_at(&self, rank: usize, page: u32) -> u64 {
-        self.checked_page_at_for(&self.ranks[rank], page)
+        self.checked_page_at(rank, page)
             .expect("page slice offset overflow")
+    }
+
+    /// Checked offset inside a window of `pages` pages of rank `rank`'s slice of the row.
+    pub fn checked_row_at(&self, rank: usize, pages: u32) -> Option<u64> {
+        self.checked_row_at_for(self.ranks.get(rank)?, pages)
     }
 
     /// Offset inside a window of `pages` pages of rank `rank`'s slice of the row.
     pub fn row_at(&self, rank: usize, pages: u32) -> u64 {
-        self.checked_row_at_for(&self.ranks[rank], pages)
+        self.checked_row_at(rank, pages)
             .expect("row slice offset overflow")
     }
 
@@ -176,8 +193,10 @@ impl SliceLayout {
         let r = self.rank_checked(rank)?;
         let expected = self
             .checked_window_bytes(pages, row)
-            .and_then(|bytes| usize::try_from(bytes).ok());
-        if expected != Some(window) {
+            .ok_or_else(|| Error::new("a window's length overflows"))?;
+        let expected =
+            usize::try_from(expected).map_err(|_| Error::new("a window's length overflows"))?;
+        if expected != window {
             return Err(Error::new("a window's length does not fit its pages"));
         }
         Ok(r)
@@ -191,8 +210,9 @@ impl SliceLayout {
         mismatch_msg: &'static str,
     ) -> Result<()> {
         let expected = Self::checked_slice_bytes_for(rank, pages, row)
-            .and_then(|bytes| usize::try_from(bytes).ok());
-        if expected != Some(packed) {
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| Error::new("a packed slice's length overflows"))?;
+        if expected != packed {
             return Err(Error::new(mismatch_msg));
         }
         Ok(())
@@ -309,6 +329,10 @@ impl SliceLayout {
         if window_len > isize::MAX as usize {
             return Err(Error::new("shared window length exceeds isize::MAX"));
         }
+        let page_len = usize::try_from(r.page_len)
+            .map_err(|_| Error::new("a page slice's length exceeds address space"))?;
+        let row_len = usize::try_from(r.row_len)
+            .map_err(|_| Error::new("a row slice's length exceeds address space"))?;
         let window_start = window.addr();
         let Some(window_end) = window_start.checked_add(window_len) else {
             return Err(Error::new("shared window address range overflow"));
@@ -317,9 +341,16 @@ impl SliceLayout {
         let packed_end = packed_start.saturating_add(packed.len());
         if packed_start < window_end && window_start < packed_end {
             for page in 0..pages {
-                let to = self.page_at(rank, page) as usize;
+                let to = self
+                    .checked_page_at_for(r, page)
+                    .and_then(|off| usize::try_from(off).ok())
+                    .filter(|&off| {
+                        off.checked_add(page_len)
+                            .is_some_and(|end| end <= window_len)
+                    })
+                    .ok_or_else(|| Error::new("a page slice offset exceeds window bounds"))?;
                 let dst_start = window_start + to;
-                let dst_end = dst_start + r.page_len as usize;
+                let dst_end = dst_start + page_len;
                 if packed_start < dst_end && dst_start < packed_end {
                     return Err(Error::new(
                         "packed slice overlaps rank destination in shared window",
@@ -327,9 +358,16 @@ impl SliceLayout {
                 }
             }
             if row {
-                let to = self.row_at(rank, pages) as usize;
+                let to = self
+                    .checked_row_at_for(r, pages)
+                    .and_then(|off| usize::try_from(off).ok())
+                    .filter(|&off| {
+                        off.checked_add(row_len)
+                            .is_some_and(|end| end <= window_len)
+                    })
+                    .ok_or_else(|| Error::new("a row slice offset exceeds window bounds"))?;
                 let dst_start = window_start + to;
-                let dst_end = dst_start + r.row_len as usize;
+                let dst_end = dst_start + row_len;
                 if packed_start < dst_end && dst_start < packed_end {
                     return Err(Error::new(
                         "packed slice overlaps rank destination in shared window",
@@ -339,23 +377,35 @@ impl SliceLayout {
         }
         let mut at = 0usize;
         for page in 0..pages {
-            let to = self.page_at(rank, page) as usize;
-            let len = r.page_len as usize;
-            // SAFETY: `check` and `check_slice` verified all offsets and lengths fit
-            // inside `window_len <= isize::MAX` and `packed.len()` without overflow,
-            // `window` is non-null, `packed` does not overlap rank `rank`'s destination
-            // slices, and rank `rank`'s slices are disjoint from other ranks' slices.
+            let to = self
+                .checked_page_at_for(r, page)
+                .and_then(|off| usize::try_from(off).ok())
+                .filter(|&off| {
+                    off.checked_add(page_len)
+                        .is_some_and(|end| end <= window_len)
+                })
+                .ok_or_else(|| Error::new("a page slice offset exceeds window bounds"))?;
+            // SAFETY: `check`, `check_slice`, and the bounds check above verified
+            // `[to..to + page_len]` lies inside `window_len <= isize::MAX` and `packed.len()`
+            // without overflow, `window` is non-null, `packed` does not overlap rank `rank`'s
+            // destination slices, and rank `rank`'s slices are disjoint from other ranks' slices.
             unsafe {
-                std::ptr::copy_nonoverlapping(packed.as_ptr().add(at), window.add(to), len);
+                std::ptr::copy_nonoverlapping(packed.as_ptr().add(at), window.add(to), page_len);
             }
-            at += len;
+            at += page_len;
         }
         if row {
-            let to = self.row_at(rank, pages) as usize;
-            let len = r.row_len as usize;
+            let to = self
+                .checked_row_at_for(r, pages)
+                .and_then(|off| usize::try_from(off).ok())
+                .filter(|&off| {
+                    off.checked_add(row_len)
+                        .is_some_and(|end| end <= window_len)
+                })
+                .ok_or_else(|| Error::new("a row slice offset exceeds window bounds"))?;
             // SAFETY: as above.
             unsafe {
-                std::ptr::copy_nonoverlapping(packed.as_ptr().add(at), window.add(to), len);
+                std::ptr::copy_nonoverlapping(packed.as_ptr().add(at), window.add(to), row_len);
             }
         }
         Ok(())
@@ -913,5 +963,55 @@ mod tests {
             wrap_err.to_string().contains("address range overflow"),
             "{wrap_err}"
         );
+    }
+
+    #[test]
+    fn checked_arithmetic_and_scatter_disjoint_reject_overflow_and_null() {
+        let huge = Geometry {
+            page_tokens: 64,
+            ranks: vec![
+                RankPlanes {
+                    plane_bytes: vec![1u64 << 32],
+                    row_bytes: 4096,
+                },
+                RankPlanes {
+                    plane_bytes: vec![1u64 << 32],
+                    row_bytes: 4096,
+                },
+            ],
+            page_record_bytes: 1u64 << 33,
+            row_record_bytes: 8192,
+        };
+        let huge_layout = SliceLayout::new(&huge).unwrap();
+        // 2^31 * 2^33 == 2^64 overflows u64 (would wrap to 0 without checked arithmetic).
+        assert_eq!(huge_layout.checked_window_bytes(1u32 << 31, false), None);
+        assert_eq!(
+            huge_layout.checked_window_bytes((1u32 << 31) - 1, true),
+            Some(u64::MAX - (1u64 << 33) + 1 + 8192)
+        );
+        assert_eq!(
+            huge_layout.checked_slice_bytes(0, 1u32 << 31, false),
+            Some(1u64 << 63)
+        );
+        assert_eq!(huge_layout.checked_page_at(0, 1u32 << 31), None);
+        assert_eq!(huge_layout.checked_row_at(0, 1u32 << 31), None);
+
+        // Even with window_len = 0 matching the wrapped u64 result, scatter_disjoint must
+        // fail closed on overflow before touching any pointer.
+        let mut scratch = [0xAAu8; 16];
+        let err = unsafe {
+            huge_layout.scatter_disjoint(0, scratch.as_mut_ptr(), 0, 1u32 << 31, false, &[])
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("overflow"));
+        assert_eq!(scratch, [0xAAu8; 16]);
+
+        let layout = SliceLayout::new(&geometry(2)).unwrap();
+        let len = layout.window_bytes(1, false) as usize;
+        let packed = vec![0x5Au8; layout.slice_bytes(0, 1, false) as usize];
+        let null_err =
+            unsafe { layout.scatter_disjoint(0, std::ptr::null_mut(), len, 1, false, &packed) }
+                .unwrap_err();
+        assert!(null_err.to_string().contains("null"));
     }
 }
