@@ -5,9 +5,11 @@
 
 //! Built-in TUI color palettes and persistent user preferences (`~/.config/flare-code/config.toml`).
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     fs,
-    io::Write,
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::DEFAULT_COMPACTION_THRESHOLD;
 
+const MAX_PREFERENCES_BYTES: usize = 1024 * 1024;
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Complete semantic color palette for the Flare Code TUI.
@@ -221,7 +224,7 @@ pub const DRACULA: Palette = Palette {
 
 pub const ROSE_PINE: Palette = Palette {
     id: "rose-pine",
-    name: "Rosé Pine",
+    name: "Ros\u{e9} Pine",
     description: "Low-glare twilight plum with foam, iris, and gold",
     background: Color::Rgb(25, 23, 36),
     surface: Color::Rgb(31, 29, 46),
@@ -302,8 +305,7 @@ fn normalize_theme_key(raw: &str) -> String {
         .collect()
 }
 
-/// Persistent interactive TUI preferences stored under `~/.config/flare-code/config.toml`.
-/// (or `~/.config/flare-code/config.toml`).
+/// Interactive preferences stored in `~/.config/flare-code/config.toml` when a home is available.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TuiPreferences {
@@ -359,75 +361,519 @@ impl TuiPreferences {
         self.worker_pane_rows.clamp(3, 12)
     }
 
-    /// Loads preferences from `path`, returning defaults if the file is missing or unreadable.
+    /// Loads and normalizes preferences, using defaults for missing, unsafe, or invalid files.
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(Some(raw)) = read_preferences_file(path) else {
             return Self::default();
         };
-        let mut parsed: Self = toml::from_str(&raw).unwrap_or_default();
+        let mut parsed = toml::from_str::<Self>(&raw).unwrap_or_default();
         parsed.theme = parsed.palette().id.to_owned();
         parsed.compaction_threshold = parsed.clamped_compaction_threshold();
         parsed.worker_pane_rows = parsed.clamped_worker_pane_rows();
         parsed
     }
 
-    /// Loads preferences from the default user config path under `home` (falling back to the
-    /// system temp directory when `home` is `None`).
+    /// Loads preferences under `home`. Without an absolute home directory, no file can grant
+    /// automatic approval.
     pub fn load_default(home: Option<&Path>) -> Self {
-        Self::load_from(&default_tui_config_path(home))
+        let Some(path) = resolved_tui_config_path(home) else {
+            return Self::default();
+        };
+        Self::load_from(&path)
     }
 
-    /// Atomically persists preferences to `path`.
+    /// Atomically saves preferences without replacing unreadable or invalid configuration.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create config dir {}: {e}", parent.display()))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| "preferences path has no file name".to_owned())?
+            .to_string_lossy();
+        let existing = read_preferences_file(path)
+            .map_err(|e| format!("refusing to overwrite preferences {}: {e}", path.display()))?;
+        if let Some(raw) = existing {
+            toml::from_str::<Self>(&raw).map_err(|e| {
+                format!(
+                    "refusing to overwrite invalid preferences {}: {e}",
+                    path.display()
+                )
+            })?;
         }
         let body = toml::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize preferences: {e}"))?;
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{seq}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config.toml"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let mut file = fs::File::create(&tmp_path)
-            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
-        file.write_all(body.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed to persist {}: {e}", path.display()))?;
-        Ok(())
+        check_preferences_size(body.len())?;
+
+        let parent = preferences_dir(path);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(parent)
+            .map_err(|e| format!("failed to create config dir {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        if !check_preferences_parent(parent)? {
+            return Err(format!("config dir {} disappeared", parent.display()));
+        }
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = path.with_file_name(format!(".{name}.tmp.{pid}.{seq}"));
+            let file = match options.open(&tmp_path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed to create {}: {e}", tmp_path.display())),
+            };
+            return publish_preferences(file, &tmp_path, path, body.as_bytes())
+                .map_err(|e| format!("failed to persist {}: {e}", path.display()));
+        }
+        Err(format!(
+            "failed to create a temporary file for {} after 64 attempts",
+            path.display()
+        ))
     }
 
-    /// Atomically persists preferences to the default user config path under `home`
-    /// (`~/.config/flare-code/config.toml`).
+    /// Saves preferences under `home`, returning an error without an absolute home directory.
     pub fn save_default(&self, home: Option<&Path>) -> Result<(), String> {
-        self.save_to(&default_tui_config_path(home))
+        let Some(path) = resolved_tui_config_path(home) else {
+            return Err("cannot resolve home directory for preferences".to_owned());
+        };
+        self.save_to(&path)
     }
 }
 
-/// Resolves `~/.config/flare-code/config.toml` from `home` (falling back to the system temp
-/// directory if `home` is `None`).
-pub fn default_tui_config_path(home: Option<&Path>) -> PathBuf {
-    if let Some(home) = home {
-        return home
-            .join(".config")
-            .join("flare-code")
-            .join("config.toml");
+fn preferences_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn preferences_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
-    std::env::temp_dir().join("flare-code").join("config.toml")
+}
+
+#[cfg(unix)]
+fn dir_is_world_writable_or_unreadable(dir: &Path) -> bool {
+    fs::metadata(dir).map_or(true, |entry| entry.mode() & 0o002 != 0)
+}
+
+#[cfg(unix)]
+fn trusted_owner(uid: u32) -> bool {
+    uid == 0 || uid == unsafe { libc::geteuid() }
+}
+
+/// Rejects foreign-owned entries everywhere and symlinks in shared directories.
+/// Returns whether `dir` is world-writable or unreadable, requiring `O_NOFOLLOW`.
+#[cfg(unix)]
+fn check_preferences_entry(dir: &Path, uid: u32, symlink: bool) -> Result<bool, String> {
+    let shared = dir_is_world_writable_or_unreadable(dir);
+    if !trusted_owner(uid) || (shared && symlink) {
+        return Err(format!("untrusted preferences entry in {}", dir.display()));
+    }
+    Ok(shared)
+}
+
+#[cfg(unix)]
+fn check_preferences_parent(parent: &Path) -> Result<bool, String> {
+    let Some(entry) = preferences_metadata(parent)? else {
+        return Ok(false);
+    };
+    check_preferences_entry(preferences_dir(parent), entry.uid(), entry.is_symlink())?;
+    Ok(true)
+}
+
+fn check_preferences_size(len: usize) -> Result<(), String> {
+    if len > MAX_PREFERENCES_BYTES {
+        return Err("preferences file exceeds 1 MiB limit".to_owned());
+    }
+    Ok(())
+}
+
+fn read_preferences_file(path: &Path) -> Result<Option<String>, String> {
+    // A shared directory can contain a pre-existing config directory even on the first save.
+    #[cfg(unix)]
+    if !check_preferences_parent(preferences_dir(path))? {
+        return Ok(None);
+    }
+    let Some(entry) = preferences_metadata(path)? else {
+        return Ok(None);
+    };
+    if !entry.is_file() && !entry.is_symlink() {
+        return Err("preferences path is not a regular file".to_owned());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    let shared = check_preferences_entry(preferences_dir(path), entry.uid(), entry.is_symlink())?;
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | if shared { libc::O_NOFOLLOW } else { 0 });
+
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("preferences path is not a regular file".to_owned());
+    }
+    #[cfg(unix)]
+    if !trusted_owner(metadata.uid()) {
+        return Err("untrusted preferences file owner".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_PREFERENCES_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    check_preferences_size(bytes.len())?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn publish_preferences(
+    mut file: fs::File,
+    tmp_path: &Path,
+    path: &Path,
+    body: &[u8],
+) -> io::Result<()> {
+    let written = file.write_all(body).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(tmp_path, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp_path);
+    }
+    result
+}
+
+/// Resolves `~/.config/flare-code/config.toml` only when `home` is an absolute path.
+pub(crate) fn resolved_tui_config_path(home: Option<&Path>) -> Option<PathBuf> {
+    home.filter(|dir| dir.is_absolute())
+        .map(|dir| default_tui_config_path(Some(dir)))
+}
+
+/// Resolves `~/.config/flare-code/config.toml` for an absolute `home`, or a fallback path under
+/// `std::env::temp_dir()` scoped to the effective user ID on Unix. Default loads, default saves,
+/// and interactive TUI persistence require an absolute `home` and never use the temporary path.
+pub fn default_tui_config_path(home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+        return home.join(".config").join("flare-code").join("config.toml");
+    }
+    #[cfg(unix)]
+    let dir = format!("flare-code-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let dir = "flare-code";
+    std::env::temp_dir().join(dir).join("config.toml")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
     use tempfile::TempDir;
+
+    // Isolate the process-wide temp directory and sequence counter from concurrent saves.
+    fn with_private_temp_dir(test_name: &str, test: impl FnOnce(&Path)) {
+        const CHILD_DIR: &str = "FLARE_TEST_PREFERENCES_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(std::env::temp_dir(), Path::new(&dir));
+            test(Path::new(&dir));
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_DIR, dir.path())
+            .env("TMPDIR", dir.path())
+            .env("TMP", dir.path())
+            .env("TEMP", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn missing_or_relative_home_never_reads_or_writes_preferences() {
+        let test_name = concat!(
+            module_path!(),
+            "::missing_or_relative_home_never_reads_or_writes_preferences"
+        )
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap();
+        with_private_temp_dir(test_name, |dir| {
+            std::env::set_current_dir(dir).unwrap();
+            let path = default_tui_config_path(None);
+            #[cfg(unix)]
+            let name = format!("flare-code-{}", unsafe { libc::geteuid() });
+            #[cfg(not(unix))]
+            let name = "flare-code";
+            assert_eq!(path, dir.join(name).join("config.toml"));
+            let invalid_homes = [None, Some(Path::new("")), Some(Path::new("relative-home"))];
+            let prefs = TuiPreferences::default();
+            let error = "cannot resolve home directory for preferences";
+            for home in invalid_homes {
+                assert_eq!(default_tui_config_path(home), path);
+                assert_eq!(resolved_tui_config_path(home), None);
+                assert_eq!(prefs.save_default(home).unwrap_err(), error);
+            }
+            assert_eq!(
+                resolved_tui_config_path(Some(dir)),
+                Some(dir.join(".config").join("flare-code").join("config.toml"))
+            );
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+
+            let contents = "auto_approve_all = true\n";
+            let planted = [
+                path.clone(),
+                dir.join("flare-code/config.toml"),
+                dir.join(".config/flare-code/config.toml"),
+                dir.join("relative-home/.config/flare-code/config.toml"),
+            ];
+            for file in &planted {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, contents).unwrap();
+            }
+            assert!(TuiPreferences::load_from(&path).auto_approve_all);
+            for home in invalid_homes {
+                assert_eq!(TuiPreferences::load_default(home), prefs);
+                assert_eq!(prefs.save_default(home).unwrap_err(), error);
+            }
+            for file in &planted {
+                assert_eq!(fs::read_to_string(file).unwrap(), contents);
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_preferences_survive_save_attempts() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        for raw in [b"worker_pane_rows = -1".as_slice(), b"theme = [", b"#\xff"] {
+            fs::write(&path, raw).unwrap();
+            assert_eq!(TuiPreferences::load_from(&path), TuiPreferences::default());
+            let err = TuiPreferences::default().save_to(&path).unwrap_err();
+            if std::str::from_utf8(raw).is_ok() {
+                assert!(err.starts_with("refusing to overwrite invalid preferences "));
+            } else {
+                assert!(err.starts_with("refusing to overwrite preferences "));
+            }
+            assert_eq!(fs::read(&path).unwrap(), raw);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn preferences_size_limit_preserves_the_last_readable_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut raw = b"auto_approve_all = true\n#".to_vec();
+        raw.resize(MAX_PREFERENCES_BYTES, b'x');
+        fs::write(&path, &raw).unwrap();
+        assert!(TuiPreferences::load_from(&path).auto_approve_all);
+        let oversized = TuiPreferences {
+            last_server_name: Some("x".repeat(MAX_PREFERENCES_BYTES)),
+            ..Default::default()
+        };
+        assert!(oversized.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        raw.push(b'x');
+        fs::write(&path, &raw).unwrap();
+        let prefs = TuiPreferences::default();
+        assert_eq!(TuiPreferences::load_from(&path), prefs);
+        let err = prefs.save_to(&path).unwrap_err();
+        assert!(err.ends_with("preferences file exceeds 1 MiB limit"));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn preferences_reject_directories_and_clean_up_failed_renames() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let prefs = TuiPreferences::default();
+        assert!(prefs.save_to(Path::new("")).is_err());
+        fs::create_dir(&path).unwrap();
+        assert_eq!(TuiPreferences::load_from(&path), prefs);
+        assert!(prefs.save_to(&path).is_err());
+        assert!(path.is_dir());
+
+        let tmp = dir.path().join("pending");
+        let file = fs::File::create_new(&tmp).unwrap();
+        assert!(publish_preferences(file, &tmp, &path, b"theme = 'nord'").is_err());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preferences_do_not_wait_for_a_fifo_writer() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.path().join("pipe");
+        let link = dir.path().join("config.toml");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        symlink(&fifo, &link).unwrap();
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let prefs = TuiPreferences::default();
+            for path in [&fifo, &link] {
+                assert_eq!(TuiPreferences::load_from(path), prefs);
+                assert!(prefs.save_to(path).is_err());
+            }
+            assert!(fs::metadata(fifo).unwrap().file_type().is_fifo());
+            assert!(link.is_symlink());
+            send.send(()).unwrap();
+        });
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preference_saves_skip_existing_temp_files_and_symlinks() {
+        let test_name = concat!(
+            module_path!(),
+            "::preference_saves_skip_existing_temp_files_and_symlinks"
+        )
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap();
+        with_private_temp_dir(test_name, |dir| {
+            let target = dir.join("target");
+            fs::write(&target, "preserve").unwrap();
+            let tmp = |seq| dir.join(format!(".config.toml.tmp.{}.{seq}", std::process::id()));
+            let first = CONFIG_TMP_SEQ.load(Ordering::Relaxed);
+            symlink(&target, tmp(first)).unwrap();
+            fs::write(tmp(first + 1), "occupied").unwrap();
+            let path = dir.join("config.toml");
+            let prefs = TuiPreferences {
+                theme: "nord".into(),
+                ..Default::default()
+            };
+            prefs.save_to(&path).unwrap();
+            assert_eq!(TuiPreferences::load_from(&path), prefs);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "preserve");
+            assert_eq!(fs::read_link(tmp(first)).unwrap(), target);
+            assert_eq!(fs::read_to_string(tmp(first + 1)).unwrap(), "occupied");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 4);
+
+            let start = CONFIG_TMP_SEQ.load(Ordering::Relaxed);
+            for seq in start..start + 64 {
+                fs::write(tmp(seq), "occupied").unwrap();
+            }
+            assert!(TuiPreferences::default().save_to(&path).is_err());
+            assert_eq!(TuiPreferences::load_from(&path), prefs);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 68);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preference_directories_are_private_without_changing_existing_permissions() {
+        let home = TempDir::new().unwrap();
+        let path = default_tui_config_path(Some(home.path()));
+        let parent = path.parent().unwrap();
+        let prefs = TuiPreferences {
+            auto_approve_all: true,
+            ..Default::default()
+        };
+        prefs.save_default(Some(home.path())).unwrap();
+        assert_eq!(TuiPreferences::load_default(Some(home.path())), prefs);
+        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o750)).unwrap();
+        TuiPreferences::default().save_to(&path).unwrap();
+        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o750);
+        assert_eq!(TuiPreferences::load_from(&path), TuiPreferences::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_directories_cannot_redirect_preference_reads_or_saves() {
+        let dir = TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let target = dir.path().join("config.toml");
+        let raw = "auto_approve_all = true\n";
+        fs::write(&target, raw).unwrap();
+        let file_link = shared.join("config.toml");
+        let dir_link = shared.join("preferences");
+        symlink(&target, &file_link).unwrap();
+        symlink(dir.path(), &dir_link).unwrap();
+        let prefs = TuiPreferences::default();
+        for path in [&file_link, &dir_link.join("config.toml")] {
+            assert_eq!(TuiPreferences::load_from(path), prefs);
+            assert!(prefs.save_to(path).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+        }
+        assert!(file_link.is_symlink());
+        assert!(dir_link.is_symlink());
+        assert!(prefs.save_to(&dir_link.join("missing.toml")).is_err());
+        assert!(!dir.path().join("missing.toml").exists());
+        let uid = unsafe { libc::geteuid() };
+        let foreign = if uid == 1 { 2 } else { 1 };
+        assert!(check_preferences_entry(&shared, foreign, false).is_err());
+        assert!(check_preferences_entry(&shared, uid, true).is_err());
+        assert!(check_preferences_entry(&shared, uid, false).unwrap());
+        assert!(check_preferences_entry(&shared, 0, false).unwrap());
+        fs::remove_file(&file_link).unwrap();
+        fs::write(&file_link, raw).unwrap();
+        assert!(TuiPreferences::load_from(&file_link).auto_approve_all);
+        prefs.save_to(&file_link).unwrap();
+        assert_eq!(TuiPreferences::load_from(&file_link), prefs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_symlinks_load_and_dangling_symlinks_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let foreign = if uid == 1 { 2 } else { 1 };
+        assert!(check_preferences_entry(dir.path(), foreign, false).is_err());
+        assert!(check_preferences_entry(dir.path(), foreign, true).is_err());
+        assert!(!check_preferences_entry(dir.path(), uid, true).unwrap());
+        assert!(!check_preferences_entry(dir.path(), uid, false).unwrap());
+        assert!(!check_preferences_entry(dir.path(), 0, false).unwrap());
+
+        let target = dir.path().join("real.toml");
+        fs::write(&target, "auto_approve_all = true\n").unwrap();
+        let valid_link = dir.path().join("valid.toml");
+        symlink(&target, &valid_link).unwrap();
+        assert!(TuiPreferences::load_from(&valid_link).auto_approve_all);
+
+        let dangling = dir.path().join("dangling.toml");
+        symlink(dir.path().join("missing.toml"), &dangling).unwrap();
+        assert_eq!(
+            TuiPreferences::load_from(&dangling),
+            TuiPreferences::default()
+        );
+        assert!(TuiPreferences::default().save_to(&dangling).is_err());
+        assert!(dangling.is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_directory_requires_a_trusted_owner() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        let uid = unsafe { libc::geteuid() };
+        let foreign = if uid == 1 { 2 } else { 1 };
+        assert!(check_preferences_entry(&missing, foreign, false).is_err());
+        assert!(check_preferences_entry(&missing, uid, true).is_err());
+        assert!(check_preferences_entry(&missing, uid, false).unwrap());
+        assert!(check_preferences_entry(&missing, 0, false).unwrap());
+    }
 
     #[test]
     fn builtin_themes_have_unique_ids_and_fuzzy_lookup() {

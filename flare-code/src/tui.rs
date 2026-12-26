@@ -47,7 +47,7 @@ use crate::{
     safety::{SafetyAction, SafetyVerdict},
     session_store::{SessionRecord, SessionSummary, StoredMessage, now_unix_ms},
     theme::{
-        BUILTIN_THEMES, FLARE_DARK, Palette, TuiPreferences, default_tui_config_path, theme_index,
+        BUILTIN_THEMES, FLARE_DARK, Palette, TuiPreferences, resolved_tui_config_path, theme_index,
     },
 };
 
@@ -946,6 +946,12 @@ impl TuiState {
             return Ok(());
         };
         self.snapshot_preferences().save_to(path)
+    }
+
+    fn persist_preferences_or_note(&mut self) {
+        if let Err(err) = self.persist_preferences() {
+            self.push_system_note(format!("Failed to save config: {err}"), true);
+        }
     }
 
     /// Adopts the capabilities of the server this TUI is now connected to.
@@ -4851,7 +4857,7 @@ pub async fn run_tui(
     state.compaction_threshold = session.compaction_threshold();
     state.load_agents_md = session.load_agents_md();
     state.reasoning_effort = session.reasoning_effort().map(str::to_owned);
-    state.preferences_path = Some(default_tui_config_path(home_dir.as_deref()));
+    state.preferences_path = resolved_tui_config_path(home_dir.as_deref());
     // Pre-seed the baseline transcript window before frame 1 so `take_commit` never eagerly
     // flushes rows that still fit inside the live region on startup.
     state.transcript_window_rows = live_rows.saturating_sub(4).max(3) as usize;
@@ -5285,7 +5291,7 @@ pub async fn run_tui(
                     state.last_server_url = Some(url.clone());
                     state.last_server_name = (!name.is_empty()).then_some(name.clone());
                     state.last_server_model = Some(state.model_id.clone());
-                    let _ = state.persist_preferences();
+                    state.persist_preferences_or_note();
                     let label = if name.is_empty() {
                         url
                     } else {
@@ -6154,7 +6160,7 @@ fn handle_panel_key_event(
                                 (cur + n - 1) % n
                             };
                             state.palette = BUILTIN_THEMES[next];
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         1 => {
                             state.allow_session = !state.allow_session;
@@ -6163,15 +6169,15 @@ fn handle_panel_key_event(
                                 compaction_threshold: state.compaction_threshold,
                                 load_agents_md: state.load_agents_md,
                             });
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         2 => {
                             state.thinking_expanded = !state.thinking_expanded;
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         3 => {
                             state.show_telemetry = !state.show_telemetry;
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         4 => {
                             const PRESETS: [usize; 3] = [4, 7, 10];
@@ -6185,7 +6191,7 @@ fn handle_panel_key_event(
                                 (cur + PRESETS.len() - 1) % PRESETS.len()
                             };
                             state.worker_pane_rows = PRESETS[next];
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         5 => {
                             let pct = (state.compaction_threshold * 100.0).round() as i32;
@@ -6200,7 +6206,7 @@ fn handle_panel_key_event(
                                 compaction_threshold: state.compaction_threshold,
                                 load_agents_md: state.load_agents_md,
                             });
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         6 => {
                             state.load_agents_md = !state.load_agents_md;
@@ -6209,7 +6215,7 @@ fn handle_panel_key_event(
                                 compaction_threshold: state.compaction_threshold,
                                 load_agents_md: state.load_agents_md,
                             });
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         _ => {}
                     }
@@ -9268,6 +9274,62 @@ mod tests {
             &mut should_quit,
         );
         assert!(state.active_panel.is_none());
+    }
+
+    #[test]
+    fn tui_preferences_path_requires_absolute_home_and_config_toggles_report_save_errors() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        assert_eq!(resolved_tui_config_path(None), None);
+        assert_eq!(resolved_tui_config_path(Some(Path::new(""))), None);
+        assert_eq!(
+            resolved_tui_config_path(Some(Path::new("relative-home"))),
+            None
+        );
+        assert_eq!(
+            resolved_tui_config_path(Some(dir.path())),
+            Some(
+                dir.path()
+                    .join(".config")
+                    .join("flare-code")
+                    .join("config.toml")
+            )
+        );
+
+        let mut state = sample_state();
+        state.preferences_path = resolved_tui_config_path(Some(Path::new("relative-home")));
+        assert!(state.preferences_path.is_none());
+        state.persist_preferences_or_note();
+        assert!(state.transcript.is_empty());
+
+        let invalid_path = dir.path().join("config.toml");
+        std::fs::write(&invalid_path, "not valid toml = [\n").unwrap();
+        state.preferences_path = Some(invalid_path.clone());
+        state.active_panel = Some(ActivePanel::Config(ConfigPanelState { selected: 1 }));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel: Option<watch::Sender<bool>> = None;
+        let mut should_quit = false;
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(state.allow_session);
+        assert_eq!(
+            std::fs::read_to_string(&invalid_path).unwrap(),
+            "not valid toml = [\n"
+        );
+        assert!(state.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::SystemNote { text, is_warning: true }
+                if text.starts_with("Failed to save config:")
+        )));
     }
 
     #[test]
