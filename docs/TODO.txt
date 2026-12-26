@@ -421,3 +421,15 @@
     CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
     Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
     conversion latency measurements are recorded.
+
+[ ] Audit and fence remaining discrete-Linux PCIe Relaxed Ordering D2H
+    completion paths outside `GraphExecutor`:
+    `helios/src/offload/transfer.rs`,
+    `helios/src/offload/transfer/gpu_codec.rs`, and
+    `helios/src/runtime_core/sleep.rs` (`launch_tuning_graph` 4-byte status
+    D2H followed by `cuEventQuery`). Also consolidate
+    `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing between
+    `helios/src/execution/transport.rs` and `flare-cli/src/doctor.rs` into one
+    shared parser after `#1215` and `#1436` land. Close when those remaining
+    discrete-Linux D2H paths are fenced or proven safe under `RO=1` and the
+    params parser lives in a single shared module.
