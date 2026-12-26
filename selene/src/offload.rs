@@ -292,32 +292,72 @@ const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 /// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
-/// Parse a byte count with an optional binary K, M, G, or T suffix, with or
-/// without a trailing `B` or `iB`, as the Ignition configuration does.
+/// Parse an integer byte count with an optional `B` or a binary size in `K`, `M`, `G`, or `T`.
+/// Binary units accept a trailing `B` or `iB` and decimal values, rounded down to whole bytes.
+/// Suffixes ignore ASCII case. Positive sizes below one byte are invalid.
 pub fn parse_size(text: &str) -> std::result::Result<u64, String> {
+    parse_size_inner(text, false)
+}
+
+/// Parse a size as in [`parse_size`], requiring a unit to distinguish sizes from bare fractions.
+pub fn parse_size_with_unit(text: &str) -> std::result::Result<u64, String> {
+    parse_size_inner(text, true)
+}
+
+fn parse_size_inner(text: &str, require_unit: bool) -> std::result::Result<u64, String> {
     let text = text.trim();
-    let digits = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(text.len());
-    let (number, suffix) = text.split_at(digits);
-    let suffix = suffix.trim().to_ascii_uppercase();
-    let shift = match suffix.as_str() {
-        "" => 0,
-        "K" | "KB" | "KIB" => 10,
-        "M" | "MB" | "MIB" => 20,
-        "G" | "GB" | "GIB" => 30,
-        "T" | "TB" | "TIB" => 40,
-        _ => return Err(invalid_size(text)),
+    let (num, suffix) = text.split_at(end);
+    let (int_part, frac_part) = num.split_once('.').unwrap_or((num, ""));
+    if (int_part.is_empty() && frac_part.is_empty()) || frac_part.contains('.') {
+        return Err(invalid_size(text));
+    }
+
+    let shift = if let Some((&unit, tail)) = suffix.trim().as_bytes().split_first() {
+        if !tail.is_empty() && !tail.eq_ignore_ascii_case(b"B") && !tail.eq_ignore_ascii_case(b"iB")
+        {
+            return Err(invalid_size(text));
+        }
+        match unit.to_ascii_uppercase() {
+            b'B' if tail.is_empty() => 0,
+            b'K' => 10,
+            b'M' => 20,
+            b'G' => 30,
+            b'T' => 40,
+            _ => return Err(invalid_size(text)),
+        }
+    } else if require_unit {
+        return Err(invalid_size(text));
+    } else {
+        0
     };
-    if number.is_empty() || number.chars().filter(|c| *c == '.').count() > 1 {
+    if shift == 0 && num.contains('.') {
         return Err(invalid_size(text));
     }
-    let value: f64 = number.parse().map_err(|_| invalid_size(text))?;
-    let bytes = value * (1u64 << shift) as f64;
-    if !bytes.is_finite() || bytes < 0.0 || bytes >= u64::MAX as f64 {
+    let int_val = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse::<u128>().map_err(|_| invalid_size(text))?
+    };
+    if int_val > u128::from(u64::MAX) >> shift {
         return Err(invalid_size(text));
     }
-    Ok(bytes as u64)
+    let int_bytes = int_val << shift;
+
+    // Multiply from right to left. Only the carry reaches the whole-byte column.
+    let scale = 1u64 << shift;
+    let mut carry = 0u64;
+    for b in frac_part.bytes().rev() {
+        let v = u64::from(b - b'0') * scale + carry;
+        carry = v / 10;
+    }
+    let bytes = u64::try_from(int_bytes + u128::from(carry)).map_err(|_| invalid_size(text))?;
+    if bytes == 0 && num.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(invalid_size(text));
+    }
+    Ok(bytes)
 }
 
 /// Parse on, off, or a positive shutdown persistence duration.
@@ -347,7 +387,9 @@ pub fn parse_max_age(text: &str) -> std::result::Result<Duration, String> {
 }
 
 fn invalid_size(text: &str) -> String {
-    format!("size {text:?} must be a number with an optional K, M, G, or T suffix, such as \"16G\"")
+    format!(
+        "size {text:?} must be a number with an optional B, K, M, G, or T suffix, such as \"16G\""
+    )
 }
 
 /// Settings after defaults are applied and the record directory is resolved.

@@ -511,10 +511,18 @@ overrides both `[memory] limit` and `[memory] reserve`.
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,
 scratch, state, caches); `-30g` leaves `30 GiB` free at startup; `0.8` budgets
 80% of CUDA-visible total memory (not free memory; other processes still limit
-supply). Size suffixes parse as binary units (`K`/`M`/`G`/`T`, including `GB`
-and `GiB`); occupied/reserve forms require a suffix, bare fractions must lie in
-`(0, 1]`, and zero/negative-fraction/nonfinite/overflow values are rejected.
-Both `--memory-limit -30g` and `--memory-limit=-30g` work.
+supply). Occupied sizes must be positive. Both occupied sizes and reserves
+require a suffix, with no space after `-`. Bare fractions must lie in `(0, 1]`.
+Both `--memory-limit -30g` and `--memory-limit=-30g` work. The separate
+`[memory] reserve` setting also accepts an integer byte count without a suffix.
+
+`B` denotes whole bytes. `K`, `M`, `G`, and `T` denote successive powers of
+1024 and accept an optional `B` or `iB`. These larger units allow decimals
+with digits on either or both sides of the point (`.5kB`, `1.mIb`). Sizes
+round down to whole bytes. A positive size below one byte, a decimal point
+in a byte count with `B` or no suffix, or a result outside the unsigned 64-bit
+range is invalid. Suffixes and the keywords `greedy`, `auto`, `memory`,
+`context`, and `concurrency` are ASCII case-insensitive.
 
 A numeric `--memory-limit`, numeric `[memory] limit`, or configured `[memory]
 reserve` replaces the workstation ceiling, default serving reserve, `64 MiB`

@@ -209,12 +209,22 @@ def test_invalid_files_are_usage_errors(tmp_path, text, message):
 @pytest.mark.parametrize("text, expected", [
     ("0", 0), ("4096", 4096), ("16G", 16 << 30), ("16g", 16 << 30), ("1.5G", 3 << 29), ("512M", 512 << 20),
     ("8 GiB", 8 << 30), ("2T", 2 << 40), ("64K", 64 << 10),
+    ("0B", 0), ("0G", 0), ("0.0G", 0), ("1B", 1), ("1073741827B", (1 << 30) + 3),
+    ("18446744073709551615B", (1 << 64) - 1), ("9007199254740993", (1 << 53) + 1),
+    ("18446744073709551615", (1 << 64) - 1), (".5kB", 512), ("1.mIb", 1 << 20),
+    ("0.99999999999999999999TiB", (1 << 40) - 1), ("17179869183.99999999GiB", (1 << 64) - 11),
+    ("0" * 5000 + "1G", 1 << 30), ("\u00a01G\u00a0", 1 << 30), ("1\u2003G", 1 << 30),
 ])
 def test_sizes_use_binary_units(text, expected):
     assert parse_size(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "G", "-1G", "16X", "1e3"])
+@pytest.mark.parametrize("text", [
+    "", "G", "B", "-1G", "16X", "1e3", "1BiB", "1.2.3G", "16 GB extra", "\u0661G", "1\u212aB",
+    "1\x1cG", "\x1d1B", "1B\x1e", "\x1f1G",
+    "0.0001K", "0.9", "1.5", "0.0", "0.5B", "1.0B", "1.5B", ".", ".G",
+    "18446744073709551616", "18446744073709551616B", "17179869184GiB",
+])
 def test_malformed_sizes_are_usage_errors(text):
     with pytest.raises(UsageError):
         parse_size(text)
@@ -266,8 +276,83 @@ def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, 
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
 
 
+@pytest.mark.parametrize("key", ["limit", "pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", [
+    "1B", "1073741827B", "-1073741827B", "18446744073709551615B", "17179869183.99999999GiB",
+    ".5kB", "1.mIb", " -8G ",
+])
+def test_memory_limits_accept_sizes_and_reserves(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("key", ["limit", "pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", [
+    "- 8G", "0.0001K", "-0.0001K", "0.5B", "1.0B", "1.5B", "-0.5B", "+30G", "-+30G", "-0.0",
+    "1BiB", "17179869184GiB", "18446744073709551616B",
+])
+def test_memory_limits_reject_invalid_sizes_and_reserves(tmp_path, key, value):
+    with pytest.raises(UsageError, match=f"memory {key}"):
+        load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("1B", 1), ("18446744073709551615B", (1 << 64) - 1), ("9007199254740993", (1 << 53) + 1),
+])
+def test_memory_reserve_preserves_exact_bytes(tmp_path, value, expected):
+    config = load(tmp_path, f'[memory]\nreserve = "{value}"\n')
+    assert config.reserve_bytes == expected
+
+
+@pytest.mark.parametrize("value", ["0.0001K", "0.9", "1.5", "0.5B", "1.5B", "17179869184GiB"])
+def test_memory_reserve_rejects_invalid_sizes(tmp_path, value):
+    with pytest.raises(UsageError, match="memory size"):
+        load(tmp_path, f'[memory]\nreserve = "{value}"\n')
+
+
+@pytest.mark.parametrize("key, value", [
+    ("limit", "GREEDY"),
+    ("kv_cache_limit", "AUTO"), ("kv_cache_limit", "MEMORY"), ("kv_cache_limit", " Context "),
+    ("kv_cache_limit", "ConCURRENCY"), ("kv_cache_limit", "18446744073709551615"),
+    ("kv_cache_limit", "0" * 5000 + "1"),
+])
+def test_memory_limits_accept_named_modes_and_token_counts(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("value", [
+    "0", "18446744073709551616", "-1", "1k", "0" * 5000, "9" * 5000, "AUTO\\u001c", "\\u001d1",
+])
+def test_kv_cache_limit_rejects_invalid_token_counts(tmp_path, value):
+    with pytest.raises(UsageError, match="memory kv_cache_limit"):
+        load(tmp_path, f'[memory]\nkv_cache_limit = "{value}"\n')
+
+
+@pytest.mark.parametrize("section, key, literal, pattern", [
+    ("memory", "limit", "\\u001fGREEDY", "memory limit"),
+    ("memory", "limit", "1\\u001cG", "memory limit"),
+    ("memory", "limit", "\\u001c", "memory limit"),
+    ("memory", "reserve", "\\u001c", "memory size"),
+    ("memory", "kv_cache_limit", "\\u001d", "memory kv_cache_limit"),
+    ("memory", "kv_cache_extend", "\\u001e", "memory kv_cache_extend"),
+    ("memory", "pool_vram", "\\u001d1B", "memory pool_vram"),
+    ("memory", "pool_vram", "\\u001f", "memory pool_vram"),
+    ("memory", "pool_ram", "1B\\u001e", "memory pool_ram"),
+    ("memory", "pool_ram", "\\u001c", "memory pool_ram"),
+    ("prefix_cache", "memory", "\\u001c", "prefix_cache memory"),
+    ("prefix_cache", "disk_limit", "\\u001d", "prefix_cache disk_limit"),
+    ("prefix_cache", "background_batch_bytes", "\\u001e", "prefix_cache background_batch_bytes"),
+])
+def test_memory_limits_reject_ascii_control_separators(tmp_path, section, key, literal, pattern):
+    with pytest.raises(UsageError, match=pattern):
+        load(tmp_path, f'[{section}]\n{key} = "{literal}"\n')
+
+
 @pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
-@pytest.mark.parametrize("value", ["", "  ", "0", "0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K"])
+@pytest.mark.parametrize("value", [
+    "", "  ", "0", "0G", "0.0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K",
+])
 def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
     config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
     assert config.get(f"memory.{key}") == Setting(value, "[memory]")
@@ -287,13 +372,16 @@ def test_pool_memory_limits_require_string_values(tmp_path, key, literal):
         load(tmp_path, f"[memory]\n{key} = {literal}\n")
 
 
-@pytest.mark.parametrize("value", ["", "  ", "off", "OFF", "auto", "ram", "512k", "2M", "250000"])
+@pytest.mark.parametrize("value", ["", "  ", "off", "OFF", "auto", "ram", "512k", "2M", "250000", "0" * 5000 + "1k"])
 def test_kv_cache_extend_accepts_valid_values(tmp_path, value):
     config = load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
     assert config.get("memory.kv_cache_extend") == Setting(value, "[memory]")
 
 
-@pytest.mark.parametrize("value", ["0", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"])
+@pytest.mark.parametrize("value", [
+    "0", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M",
+    "0" * 5000, "9" * 5000, "9" * 5000 + "M",
+])
 def test_kv_cache_extend_rejects_invalid_values(tmp_path, value):
     with pytest.raises(UsageError, match="memory kv_cache_extend"):
         load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')

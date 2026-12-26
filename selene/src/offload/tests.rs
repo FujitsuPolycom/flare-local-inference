@@ -349,14 +349,61 @@ fn zero_disk_limit_does_not_lock_or_scan_existing_records() {
 
 #[test]
 fn sizes_parse_binary_suffixes_like_the_ignition_configuration() {
-    assert_eq!(parse_size("16G").unwrap(), 16 << 30);
-    assert_eq!(parse_size("1.5 GiB").unwrap(), 3 << 29);
-    assert_eq!(parse_size("512m").unwrap(), 512 << 20);
-    assert_eq!(parse_size("2TB").unwrap(), 2 << 40);
-    assert_eq!(parse_size("4096").unwrap(), 4096);
-    assert_eq!(parse_size("0").unwrap(), 0);
-    for text in ["", "G", "16X", "1.2.3G", "-1G", "16 GB extra"] {
+    for (text, expected) in [
+        ("0", 0),
+        ("4096", 4096),
+        ("9007199254740993", (1 << 53) + 1),
+        ("18446744073709551615", u64::MAX),
+    ] {
+        assert_eq!(parse_size(text), Ok(expected), "{text:?}");
+        assert!(parse_size_with_unit(text).is_err(), "{text:?}");
+    }
+    for (text, expected) in [
+        ("0B", 0),
+        ("0G", 0),
+        ("0.0G", 0),
+        ("1B", 1),
+        ("1073741827B", (1 << 30) + 3),
+        ("18446744073709551615B", u64::MAX),
+        ("16G", 16 << 30),
+        ("12 GiB", 12 << 30),
+        ("1.5 GiB", 3 << 29),
+        ("512m", 512 << 20),
+        ("2TB", 2 << 40),
+        (".5kB", 512),
+        ("1.mIb", 1 << 20),
+        ("0.99999999999999999999TiB", (1 << 40) - 1),
+        ("17179869183.99999999GiB", u64::MAX - 10),
+    ] {
+        assert_eq!(parse_size(text), Ok(expected), "{text:?}");
+        assert_eq!(parse_size_with_unit(text), Ok(expected), "{text:?}");
+    }
+    for text in [
+        "",
+        "G",
+        "B",
+        "16X",
+        "1BiB",
+        "1.2.3G",
+        "-1G",
+        "16 GB extra",
+        "\u{0661}G",
+        "1\u{212a}B",
+        "0.0001K",
+        "0.9",
+        "1.5",
+        "0.0",
+        "0.5B",
+        "1.0B",
+        "1.5B",
+        ".",
+        ".G",
+        "18446744073709551616",
+        "18446744073709551616B",
+        "17179869184GiB",
+    ] {
         assert!(parse_size(text).is_err(), "{text:?}");
+        assert!(parse_size_with_unit(text).is_err(), "{text:?}");
     }
 }
 

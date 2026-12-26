@@ -83,20 +83,87 @@ _BUILT_IN = {
     "roce.traffic_class": 0,
     "updates.auto": True,
 }
-_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|B)?)?", re.IGNORECASE)
+
+
+_PY_ONLY_SPACE = frozenset("\x1c\x1d\x1e\x1f")
+
+
+def _is_rust_space(ch: str) -> bool:
+    return ch.isspace() and ch not in _PY_ONLY_SPACE
+
+
+def _trim_rust(text: str) -> str:
+    start = 0
+    end = len(text)
+    while start < end and _is_rust_space(text[start]):
+        start += 1
+    while end > start and _is_rust_space(text[end - 1]):
+        end -= 1
+    return text[start:end]
+
+
+def _parse_size(text: str, what: str = "memory size", *, require_unit: bool = False) -> int:
+    def invalid() -> UsageError:
+        return UsageError(
+            f'{what} {text!r} must be a number with an optional B, K, M, G, or T suffix, such as "16G"'
+        )
+
+    value = _trim_rust(text)
+    end = 0
+    for ch in value:
+        if ch != "." and not (ch.isascii() and ch.isdigit()):
+            break
+        end += 1
+    num, suffix = value[:end], _trim_rust(value[end:])
+    int_part, _, frac_part = num.partition(".")
+    if (not int_part and not frac_part) or "." in frac_part:
+        raise invalid()
+    if not suffix.isascii() or (require_unit and not suffix):
+        raise invalid()
+    match suffix.upper():
+        case "" | "B":
+            shift = 0
+        case "K" | "KB" | "KIB":
+            shift = 10
+        case "M" | "MB" | "MIB":
+            shift = 20
+        case "G" | "GB" | "GIB":
+            shift = 30
+        case "T" | "TB" | "TIB":
+            shift = 40
+        case _:
+            raise invalid()
+    if shift == 0 and "." in num:
+        raise invalid()
+
+    # A u64 has at most 20 significant digits, regardless of leading zeros.
+    int_part = int_part.lstrip("0")
+    if len(int_part) > 20:
+        raise invalid()
+    int_val = int(int_part) if int_part else 0
+    if int_val > ((1 << 64) - 1) >> shift:
+        raise invalid()
+    int_bytes = int_val << shift
+
+    # Multiply from right to left. Only the carry reaches the whole-byte column.
+    scale = 1 << shift
+    carry = 0
+    for ch in reversed(frac_part):
+        carry = ((ord(ch) - 48) * scale + carry) // 10
+    nbytes = int_bytes + carry
+    if nbytes >= (1 << 64) or (nbytes == 0 and any("1" <= ch <= "9" for ch in num)):
+        raise invalid()
+    return nbytes
 
 
 def parse_size(text: str, what: str = "memory size") -> int:
-    """Parse a byte count with an optional binary K, M, G, or T suffix."""
-    match = _SIZE.fullmatch(text.strip())
-    if match is None:
-        raise UsageError(f'{what} {text!r} must be a number with an optional K, M, G, or T suffix, such as "16G"')
-    return int(float(match[1]) * (1 << 10 * " KMGT".index((match[2] or " ").upper())))
+    """Parse integer bytes with an optional B or a binary K, M, G, or T size rounded down to bytes."""
+    return _parse_size(text, what, require_unit=False)
 
 
 def _validate_pool_memory_limit(text: str, what: str) -> None:
     """Validate a `[memory] pool_vram` or `pool_ram` limit matching `PoolMemoryLimit`."""
-    value = text.strip()
+    value = _trim_rust(text)
     if not value or value == "0":
         return
     message = (
@@ -105,15 +172,15 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
     )
     reserve = value.startswith("-")
     number = value[1:] if reserve else value
+    if reserve and (not number or _is_rust_space(number[0])):
+        raise UsageError(message)
     if any(ch.isascii() and ch.isalpha() for ch in number):
         try:
-            nbytes = parse_size(number, what)
-        except (UsageError, OverflowError) as error:
+            _parse_size(number, what, require_unit=True)
+        except UsageError as error:
             raise UsageError(message) from error
-        if nbytes >= (1 << 64):
-            raise UsageError(message)
         return
-    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+    if reserve or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
         raise UsageError(message)
     try:
         fraction = float(number)
@@ -125,8 +192,8 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
 
 def _validate_memory_limit(text: str, what: str) -> None:
     """Validate `[memory] limit` matching `MemoryLimit`."""
-    value = text.strip()
-    if not value or value == "greedy":
+    value = _trim_rust(text)
+    if not value or (value.isascii() and value.lower() == "greedy"):
         return
     message = (
         f"{what} {text!r} must be greedy, a positive size (30G), a reserve (-30G), "
@@ -134,15 +201,17 @@ def _validate_memory_limit(text: str, what: str) -> None:
     )
     reserve = value.startswith("-")
     number = value[1:] if reserve else value
+    if reserve and (not number or _is_rust_space(number[0])):
+        raise UsageError(message)
     if any(ch.isascii() and ch.isalpha() for ch in number):
         try:
-            nbytes = parse_size(number, what)
-        except (UsageError, OverflowError) as error:
+            nbytes = _parse_size(number, what, require_unit=True)
+        except UsageError as error:
             raise UsageError(message) from error
-        if nbytes >= (1 << 64) or (nbytes == 0 and not reserve):
+        if nbytes == 0 and not reserve:
             raise UsageError(message)
         return
-    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+    if reserve or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
         raise UsageError(message)
     try:
         fraction = float(number)
@@ -154,12 +223,12 @@ def _validate_memory_limit(text: str, what: str) -> None:
 
 def _validate_kv_cache_limit(text: str, what: str) -> None:
     """Validate `[memory] kv_cache_limit` matching `KvCacheLimit`."""
-    value = text.strip()
-    if not value or value in ("auto", "memory", "context", "concurrency"):
+    value = _trim_rust(text)
+    if not value or (value.isascii() and value.lower() in ("auto", "memory", "context", "concurrency")):
         return
     if value.isascii() and value.isdigit():
-        count = int(value)
-        if 1 <= count < (1 << 64):
+        digits = value.lstrip("0")
+        if digits and len(digits) <= 20 and int(digits) < (1 << 64):
             return
     raise UsageError(
         f"{what} {text!r} must be auto, memory, context, concurrency, or a positive token count"
@@ -229,10 +298,10 @@ def _validate_browser_origin(text: str, what: str) -> None:
 
 def _validate_kv_cache_extend(text: str, what: str) -> None:
     """Validate `[memory] kv_cache_extend` matching `KvCacheExtend`."""
-    value = text.strip()
+    value = _trim_rust(text)
     if not value:
         return
-    lower = value.lower()
+    lower = value.lower() if value.isascii() else ""
     if lower in ("off", "auto", "ram"):
         return
     message = (
@@ -249,7 +318,10 @@ def _validate_kv_cache_extend(text: str, what: str) -> None:
         raise UsageError(message)
     if not digits or not all(ch.isascii() and ch.isdigit() for ch in digits):
         raise UsageError(message)
-    count = int(digits) * mult
+    digits_norm = digits.lstrip("0")
+    if not digits_norm or len(digits_norm) > 20:
+        raise UsageError(message)
+    count = int(digits_norm) * mult
     if count <= 0 or count >= (1 << 64):
         raise UsageError(message)
 
@@ -296,7 +368,7 @@ class Configuration:
                 raise UsageError(f"{resolved}: api_key and api_key_file in [server] are mutually exclusive")
         memory_tbl = values.get("memory", {})
         if isinstance(memory_tbl, dict):
-            if str(memory_tbl.get("reserve", "")).strip() and str(memory_tbl.get("limit", "")).strip():
+            if _trim_rust(str(memory_tbl.get("reserve", ""))) and _trim_rust(str(memory_tbl.get("limit", ""))):
                 raise UsageError(f"{resolved}: limit and reserve in [memory] are mutually exclusive")
         prefix_tbl = values.get("prefix_cache", {})
         if isinstance(prefix_tbl, dict):
@@ -321,29 +393,24 @@ class Configuration:
                 )
         parse_size(configuration.get("memory.reserve").value)
         mem_limit = configuration.get("memory.limit").value
-        if mem_limit.strip():
+        if _trim_rust(mem_limit):
             _validate_memory_limit(mem_limit, "memory limit")
         kv_limit = configuration.get("memory.kv_cache_limit").value
-        if kv_limit.strip():
+        if _trim_rust(kv_limit):
             _validate_kv_cache_limit(kv_limit, "memory kv_cache_limit")
         for key in ("memory.pool_vram", "memory.pool_ram"):
             value = configuration.get(key).value
-            if value.strip():
+            if _trim_rust(value):
                 _validate_pool_memory_limit(value, key.replace(".", " "))
         kv_extend = configuration.get("memory.kv_cache_extend").value
-        if kv_extend.strip():
+        if _trim_rust(kv_extend):
             _validate_kv_cache_extend(kv_extend, "memory kv_cache_extend")
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
-            if configuration.get(key).value:
+            if _trim_rust(configuration.get(key).value):
                 parse_size(configuration.get(key).value, key.replace(".", " "))
         background_batch = configuration.get("prefix_cache.background_batch_bytes").value
-        if background_batch.strip():
-            try:
-                batch_bytes = parse_size(background_batch, "prefix_cache background_batch_bytes")
-            except OverflowError as error:
-                raise UsageError(
-                    f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
-                ) from error
+        if _trim_rust(background_batch):
+            batch_bytes = parse_size(background_batch, "prefix_cache background_batch_bytes")
             if not (1 << 20) <= batch_bytes <= (16 << 20):
                 raise UsageError(
                     f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
