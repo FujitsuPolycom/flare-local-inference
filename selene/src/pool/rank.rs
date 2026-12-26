@@ -109,7 +109,9 @@ pub(crate) enum Msg {
 /// Rank 0's links, in peer-rank order.
 pub type RankSet = Vec<Link>;
 
-fn encode(message: Msg) -> Vec<u8> {
+pub(crate) const MAX_RANK_PAYLOAD: usize = 8 << 20;
+
+fn encode(message: Msg) -> Result<Vec<u8>> {
     let tag = match &message {
         Msg::Hello { .. } => 12,
         Msg::Bind { .. } => 13,
@@ -170,17 +172,21 @@ fn encode(message: Msg) -> Vec<u8> {
         }
         Msg::Close => {}
         Msg::Open(o) => {
+            let record_count = u32::try_from(o.records.len())
+                .map_err(|_| Error::new("open record count exceeds wire limit"))?;
+            let page_count = u32::try_from(o.pages.len())
+                .map_err(|_| Error::new("open page count exceeds wire limit"))?;
             w.u64(o.xfer)
                 .u64(o.manager_incarnation)
                 .u64(o.generation)
                 .u8(o.out as u8)
                 .u32(o.kind as u32)
                 .u64(o.fence_id);
-            w.u32(o.records.len() as u32);
+            w.u32(record_count);
             for record in o.records {
                 w.blob(&record.encode_to_vec());
             }
-            w.u32(o.pages.len() as u32);
+            w.u32(page_count);
             for page in o.pages {
                 w.u32(page);
             }
@@ -200,7 +206,7 @@ fn encode(message: Msg) -> Vec<u8> {
             if let Some(spec) = o.spec {
                 w.blob(&spec.encode_to_vec());
             }
-            write_sums(&mut w, o.sums);
+            write_sums(&mut w, o.sums)?;
         }
         Msg::WindowDone {
             xfer,
@@ -212,7 +218,7 @@ fn encode(message: Msg) -> Vec<u8> {
         } => {
             let excluded_wait_nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
             w.u64(xfer).u32(index).u8(ok as u8).text(&error);
-            write_sums(&mut w, sums);
+            write_sums(&mut w, sums)?;
             w.u64(excluded_wait_nanos);
         }
         Msg::Done {
@@ -230,7 +236,9 @@ fn encode(message: Msg) -> Vec<u8> {
                 .u64(excluded_wait_nanos);
         }
         Msg::PackedQuery { query, records } => {
-            w.u64(query).u32(records.len() as u32);
+            let record_count = u32::try_from(records.len())
+                .map_err(|_| Error::new("packed query record count exceeds wire limit"))?;
+            w.u64(query).u32(record_count);
             for record in records {
                 w.blob(&record.encode_to_vec());
             }
@@ -241,8 +249,10 @@ fn encode(message: Msg) -> Vec<u8> {
             error,
             entries,
         } => {
+            let entry_count = u32::try_from(entries.len())
+                .map_err(|_| Error::new("packed reply entry count exceeds wire limit"))?;
             w.u64(query).u8(ok as u8).text(&error);
-            w.u32(entries.len() as u32);
+            w.u32(entry_count);
             for (packed, offer) in entries {
                 w.u8(packed as u8).u8(offer.is_some() as u8);
                 if let Some(offer) = offer {
@@ -251,13 +261,19 @@ fn encode(message: Msg) -> Vec<u8> {
             }
         }
     }
-    w.finish()
+    let frame = w.finish();
+    if frame.len().saturating_sub(5) > MAX_RANK_PAYLOAD {
+        return Err(Error::new("a rank link frame is too large"));
+    }
+    Ok(frame)
 }
 
-fn write_sums(w: &mut Writer, sums: Option<SliceSums>) {
+fn write_sums(w: &mut Writer, sums: Option<SliceSums>) -> Result<()> {
     w.u8(sums.is_some() as u8);
     if let Some(sums) = sums {
-        w.u32(sums.pages.len() as u32);
+        let page_count = u32::try_from(sums.pages.len())
+            .map_err(|_| Error::new("slice checksum count exceeds wire limit"))?;
+        w.u32(page_count);
         for sum in sums.pages {
             w.u64(sum);
         }
@@ -266,6 +282,7 @@ fn write_sums(w: &mut Writer, sums: Option<SliceSums>) {
             w.u64(row);
         }
     }
+    Ok(())
 }
 
 fn read_sums(r: &mut Reader<'_>) -> Result<Option<SliceSums>> {
@@ -279,7 +296,7 @@ fn read_sums(r: &mut Reader<'_>) -> Result<Option<SliceSums>> {
 }
 
 fn decode(tag: u8, bytes: &[u8]) -> Result<Msg> {
-    if bytes.len() > 8 << 20 {
+    if bytes.len() > MAX_RANK_PAYLOAD {
         return Err(Error::new("a rank link frame is too large"));
     }
     let mut r = Reader(bytes);
@@ -374,9 +391,8 @@ fn decode(tag: u8, bytes: &[u8]) -> Result<Msg> {
             let count = r.count(4)?;
             let mut records = Vec::with_capacity(count);
             for _ in 0..count {
-                records.push(
-                    wire::Record::decode(r.blob()?).map_err(|e| Error::new(e.to_string()))?,
-                );
+                records
+                    .push(wire::Record::decode(r.blob()?).map_err(|e| Error::new(e.to_string()))?);
             }
             Msg::PackedQuery { query, records }
         }
@@ -418,8 +434,12 @@ pub(crate) enum Incoming {
 }
 
 impl Link {
+    #[must_use]
     pub(crate) fn send_rank(&mut self, message: Msg) -> bool {
-        self.enqueue(&encode(message)).is_ok()
+        let Ok(frame) = encode(message) else {
+            return false;
+        };
+        self.enqueue(&frame).is_ok()
     }
 
     pub(crate) fn poll_rank(&mut self, out: &mut Vec<Incoming>) {
@@ -636,7 +656,7 @@ mod tests {
             Msg::Close,
         ];
         for message in messages {
-            let frame = encode(message.clone());
+            let frame = encode(message.clone()).unwrap();
             let tag = frame[0];
             let payload = &frame[5..];
             let decoded = decode(tag, payload).unwrap();
@@ -656,7 +676,8 @@ mod tests {
             error: String::new(),
             sums: None,
             excluded_wait: Duration::ZERO,
-        });
+        })
+        .unwrap();
         bad[5 + 8 + 4] = 2;
         assert!(decode(bad[0], &bad[5..]).is_err());
         let mut bad = encode(Msg::Hello {
@@ -664,7 +685,8 @@ mod tests {
             world: 2,
             rank0_nonce: vec![],
             layout: vec![],
-        });
+        })
+        .unwrap();
         bad[5 + 8..5 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(bad[0], &bad[5..]).is_err());
     }
@@ -711,7 +733,7 @@ mod tests {
                 excluded_wait: Duration::MAX,
             },
         ] {
-            let frame = encode(message);
+            let frame = encode(message).unwrap();
             let payload = &frame[5..];
             // Stripping the 8-byte excluded_wait trailer or adding 1 trailing byte must fail.
             assert!(decode(frame[0], &payload[..payload.len() - 8]).is_err());
@@ -735,5 +757,36 @@ mod tests {
         assert!(matches!(wait(&mut a, 1).as_slice(), [Incoming::Closed(_)]));
         assert!(a.failed());
         assert!(!a.send_rank(Msg::Close));
+    }
+
+    #[test]
+    fn oversized_outbound_and_inbound_rank_frames_are_rejected_symmetrically() {
+        let (mut a, mut b) = memory_links();
+        let exact_payload = MAX_RANK_PAYLOAD - 4;
+        let ok_msg = Msg::Disabled {
+            reason: "x".repeat(exact_payload),
+        };
+        let exact_frame = encode(ok_msg.clone()).unwrap();
+        assert_eq!(exact_frame.len() - 5, MAX_RANK_PAYLOAD);
+        assert_eq!(decode(exact_frame[0], &exact_frame[5..]).unwrap(), ok_msg);
+
+        // Inbound payload 1 byte over MAX_RANK_PAYLOAD is rejected by decode.
+        let mut oversized_payload = vec![0u8; MAX_RANK_PAYLOAD + 1];
+        oversized_payload[..4].copy_from_slice(&(exact_payload as u32 + 1).to_le_bytes());
+        assert!(decode(23, &oversized_payload).is_err());
+
+        // Outbound payload 1 byte over MAX_RANK_PAYLOAD is rejected without breaking the link.
+        let too_large = Msg::Disabled {
+            reason: "x".repeat(exact_payload + 1),
+        };
+        assert!(encode(too_large.clone()).is_err());
+        assert!(!a.send_rank(too_large));
+        assert!(!a.failed());
+        // Link remains usable for valid frames after rejecting an oversized outbound message.
+        assert!(a.send_rank(Msg::Cancel { xfer: 77 }));
+        assert!(matches!(
+            wait(&mut b, 1).as_slice(),
+            [Incoming::Message(Msg::Cancel { xfer: 77 })]
+        ));
     }
 }

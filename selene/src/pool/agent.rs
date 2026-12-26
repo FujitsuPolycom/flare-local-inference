@@ -541,12 +541,61 @@ fn run(mut agent: Agent) -> Result<()> {
     })
 }
 
+fn parse_attached_mode(mode: i32) -> std::result::Result<wire::RankMode, String> {
+    match wire::RankMode::try_from(mode) {
+        Ok(mode @ (wire::RankMode::RankShared | wire::RankMode::RankChannel)) => Ok(mode),
+        _ => Err(format!(
+            "the manager gave an unsupported attachment mode ({mode})"
+        )),
+    }
+}
+
 impl Agent {
+    fn send_rank_or_fail(&mut self, message: Msg) {
+        if !self.end.send_rank(message) && !self.end.failed() {
+            self.end
+                .fail(Error::new("rank link frame exceeds size limit"));
+        }
+    }
+
+    fn send_packed_reply(
+        &mut self,
+        query: u64,
+        result: Result<Vec<(bool, Option<wire::PackedOffer>)>>,
+    ) {
+        match result {
+            Ok(entries) => {
+                if !self.end.send_rank(Msg::PackedReply {
+                    query,
+                    ok: true,
+                    error: String::new(),
+                    entries,
+                }) && !self.end.failed()
+                {
+                    self.send_rank_or_fail(Msg::PackedReply {
+                        query,
+                        ok: false,
+                        error: "packed reply exceeds rank link frame limit".into(),
+                        entries: Vec::new(),
+                    });
+                }
+            }
+            Err(error) => {
+                self.send_rank_or_fail(Msg::PackedReply {
+                    query,
+                    ok: false,
+                    error: error.to_string(),
+                    entries: Vec::new(),
+                });
+            }
+        }
+    }
+
     fn set_status(&mut self, status: PoolStatus) {
         if let PoolStatus::Disabled(reason) = &status {
             self.startup.fail(reason.clone());
             // All ranks use the pool or none do: rank 0 hears it.
-            self.end.send_rank(Msg::Disabled {
+            self.send_rank_or_fail(Msg::Disabled {
                 reason: reason.clone(),
             });
         }
@@ -607,7 +656,7 @@ impl Agent {
                 return Err(Error::new("the rank agent could not drain its transfers"));
             }
             if self.att.take().is_some() {
-                self.end.send_rank(Msg::Detached {
+                self.send_rank_or_fail(Msg::Detached {
                     reason: "the manager attachment ended".into(),
                 });
             }
@@ -641,7 +690,7 @@ impl Agent {
             records.lock().unwrap().clear_cache();
         }
         self.clear_records_cache = false;
-        self.end.send_rank(Msg::Close);
+        self.send_rank_or_fail(Msg::Close);
         tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = self.end.drain_outgoing(CLOSE_TIMEOUT);
         self.end.fail(Error::new("rank agent closed"));
@@ -668,7 +717,7 @@ impl Agent {
 
     /// The link handshake with rank 0: our hello, theirs, then the secret.
     async fn greet(&mut self) -> bool {
-        self.end.send_rank(Msg::AgentHello {
+        self.send_rank_or_fail(Msg::AgentHello {
             rank: self.rank as u32,
             world: self.world as u32,
             agent_nonce: self.agent_nonce.to_vec(),
@@ -892,7 +941,10 @@ impl Agent {
                 return Attempt::Disabled(format!("the manager refused the attach ({other:?})"));
             }
         }
-        let mode = wire::RankMode::try_from(attached.mode).unwrap_or(wire::RankMode::Unspecified);
+        let mode = match parse_attached_mode(attached.mode) {
+            Ok(mode) => mode,
+            Err(why) => return Attempt::Disabled(why),
+        };
         let regions = match (mode, &self.shared) {
             (wire::RankMode::RankShared, Some((_, regions))) => Some(regions.clone()),
             (wire::RankMode::RankShared, None) => {
@@ -918,7 +970,7 @@ impl Agent {
         self.set_status(PoolStatus::Ready);
         self.startup.opened();
         self.deliver_owed();
-        self.end.send_rank(Msg::Attached {
+        self.send_rank_or_fail(Msg::Attached {
             manager_incarnation: hello.manager_incarnation,
             generation: attached.generation,
             mode: mode as i32,
@@ -1053,7 +1105,7 @@ impl Agent {
     }
 
     fn reject(&mut self, xfer: u64, why: &str) {
-        self.end.send_rank(Msg::Done {
+        self.send_rank_or_fail(Msg::Done {
             xfer,
             ok: false,
             error: why.into(),
@@ -1451,7 +1503,7 @@ impl Agent {
 
     fn on_packed_query(&mut self, query: u64, records: Vec<wire::Record>) {
         let Some(store) = self.records.clone() else {
-            self.end.send_rank(Msg::PackedReply {
+            self.send_rank_or_fail(Msg::PackedReply {
                 query,
                 ok: false,
                 error: "this agent has no record files to inspect".into(),
@@ -1463,7 +1515,7 @@ impl Agent {
             match QueryWorker::start(self.wake.clone()) {
                 Ok(worker) => self.query_worker = Some(worker),
                 Err(error) => {
-                    self.end.send_rank(Msg::PackedReply {
+                    self.send_rank_or_fail(Msg::PackedReply {
                         query,
                         ok: false,
                         error: error.to_string(),
@@ -1478,7 +1530,7 @@ impl Agent {
             .as_ref()
             .is_some_and(|w| w.submit(QueryJob { query, records, store }));
         if !submitted {
-            self.end.send_rank(Msg::PackedReply {
+            self.send_rank_or_fail(Msg::PackedReply {
                 query,
                 ok: false,
                 error: "the packed query queue is full or stopped".into(),
@@ -1494,24 +1546,7 @@ impl Agent {
         }
         let query_done = !done.is_empty();
         for QueryDone { query, result } in done {
-            match result {
-                Ok(entries) => {
-                    self.end.send_rank(Msg::PackedReply {
-                        query,
-                        ok: true,
-                        error: String::new(),
-                        entries,
-                    });
-                }
-                Err(error) => {
-                    self.end.send_rank(Msg::PackedReply {
-                        query,
-                        ok: false,
-                        error: error.to_string(),
-                        entries: Vec::new(),
-                    });
-                }
-            }
+            self.send_packed_reply(query, result);
         }
         if query_done {
             self.try_clear_records_cache();
@@ -1832,7 +1867,7 @@ impl Agent {
         }
         match (shared, out) {
             (true, false) => {
-                self.end.send_rank(Msg::WindowDone {
+                self.send_rank_or_fail(Msg::WindowDone {
                     xfer,
                     index,
                     ok: true,
@@ -1868,7 +1903,7 @@ impl Agent {
                         Err(why) => return self.fail(xfer, why.to_string()),
                     }
                 };
-                self.end.send_rank(Msg::WindowDone {
+                self.send_rank_or_fail(Msg::WindowDone {
                     xfer,
                     index,
                     ok: true,
@@ -2015,7 +2050,7 @@ impl Agent {
         } else {
             Duration::ZERO
         };
-        self.end.send_rank(Msg::Done {
+        self.send_rank_or_fail(Msg::Done {
             xfer,
             ok,
             error,
@@ -2104,7 +2139,7 @@ impl Agent {
         let ids: Vec<u64> = self.xfers.keys().copied().collect();
         for xfer in ids {
             if let Some(run) = self.xfers.remove(&xfer) {
-                self.end.send_rank(Msg::Done {
+                self.send_rank_or_fail(Msg::Done {
                     xfer,
                     ok: false,
                     error: "the agent could not drain".into(),
@@ -3531,5 +3566,305 @@ mod tests {
             w.join();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn minimal_test_agent(end: crate::shard::Link) -> Agent {
+        let g = geometry(64, &[("kv", 4096)], 4096);
+        let slice_layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            })
+            .unwrap(),
+        );
+        let registrar = Arc::new(NoopRegistrar);
+        let (copier, _gpu) = SimulatedGpu::shared(&[g]).unwrap();
+        let wake = Arc::new(Notify::new());
+        Agent {
+            page_tokens: 64,
+            address: PoolAddress::Unix(PathBuf::from("/dev/null")),
+            ca: None,
+            client_identity: None,
+            auth_token: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: slice_layout,
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 0,
+            copier,
+            registrar,
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: None,
+            wake: wake.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Connecting)),
+            end,
+            agent_nonce: [1; 16],
+            bound: None,
+            att: None,
+            staging: None,
+            net_events: net::Events::new(wake),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: None,
+            clear_records_cache: false,
+            worker: None,
+            query_worker: None,
+        }
+    }
+
+    fn wait_incoming_n(link: &mut crate::shard::Link, expected: usize) -> Vec<Incoming> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        while got.len() < expected && Instant::now() < deadline {
+            link.poll_rank(&mut got);
+            if got.len() < expected {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            got.len(),
+            expected,
+            "expected {expected} rank link event(s)"
+        );
+        got
+    }
+
+    fn wait_incoming(link: &mut crate::shard::Link) -> Incoming {
+        wait_incoming_n(link, 1).into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn oversized_packed_reply_falls_back_to_compact_error_on_live_link() {
+        let (mut zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+
+        // Each offer is a production-valid PackedOffer within MAX_UNITS (16,384) and
+        // MAX_DIRECTORY (2 MiB), while the combined 12-record reply exceeds MAX_RANK_PAYLOAD.
+        let tail = 16_000u32;
+        let single_offer = wire::PackedOffer {
+            first_page: 0,
+            units: (0..u64::from(tail))
+                .map(|page| wire::PackedUnit {
+                    kind: wire::packed_unit::Kind::Page as i32,
+                    logical_index: page,
+                    stored_rank: 0,
+                    representation: wire::packed_unit::Representation::Packet as i32,
+                    profile: vec![1u8; 32],
+                    original_length: 4096,
+                    stored_length: 2048,
+                    replicas: Vec::new(),
+                    stored_crc: 1,
+                    original_crc: 2,
+                    raw_xxh3: 0,
+                })
+                .collect(),
+        };
+        let rank_sizes = [crate::record::RankSizes {
+            planes: vec![4096],
+            row_bytes: 4096,
+        }];
+        crate::shared::packed::Layout::new(single_offer.clone(), &rank_sizes, 0, tail)
+            .expect("each individual PackedOffer must satisfy packed::Layout::new");
+        let offer_len = prost::Message::encoded_len(&single_offer);
+        assert!(
+            offer_len <= crate::shared::packed::MAX_DIRECTORY,
+            "each individual PackedOffer should stay within MAX_DIRECTORY"
+        );
+        assert!(
+            offer_len * 12 > rank::MAX_RANK_PAYLOAD,
+            "combined 12-record reply should exceed MAX_RANK_PAYLOAD"
+        );
+        let oversized_entries = vec![(true, Some(single_offer)); 12];
+        agent.send_packed_reply(42, Ok(oversized_entries));
+        assert!(
+            !agent.end.failed(),
+            "oversized packed reply should fall back to compact error without breaking the link"
+        );
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::PackedReply {
+                query: 42,
+                ok: false,
+                ref error,
+                ref entries,
+            }) if error == "packed reply exceeds rank link frame limit" && entries.is_empty()
+        ));
+
+        // Link stays healthy for subsequent replies.
+        agent.send_packed_reply(43, Ok(Vec::new()));
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::PackedReply {
+                query: 43,
+                ok: true,
+                ref error,
+                ref entries,
+            }) if error.is_empty() && entries.is_empty()
+        ));
+
+        // Ordinary error replies still deliver over the link.
+        agent.send_packed_reply(44, Err(Error::new("record read failed")));
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::PackedReply {
+                query: 44,
+                ok: false,
+                ref error,
+                ref entries,
+            }) if error == "record read failed" && entries.is_empty()
+        ));
+
+        // Oversized error replies fail the link instead of dropping silently.
+        agent.send_packed_reply(45, Err(Error::new("e".repeat(rank::MAX_RANK_PAYLOAD + 1))));
+        assert!(agent.end.failed());
+        assert!(matches!(wait_incoming(&mut zero), Incoming::Closed(_)));
+    }
+
+    #[test]
+    fn oversized_non_packed_rank_frame_fails_link_instead_of_dropping() {
+        let (mut zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+
+        agent.send_rank_or_fail(Msg::Done {
+            xfer: 7,
+            ok: false,
+            error: "x".repeat(rank::MAX_RANK_PAYLOAD + 1),
+            quarantined: false,
+            excluded_wait: Duration::ZERO,
+        });
+        assert!(agent.end.failed());
+        assert!(matches!(wait_incoming(&mut zero), Incoming::Closed(_)));
+
+        // Already-failed links preserve their original transport error on both helpers.
+        let (_zero2, mut end2) = memory_links();
+        end2.fail(Error::new("transport boom"));
+        let mut failed_agent = minimal_test_agent(end2);
+        failed_agent.send_packed_reply(99, Ok(Vec::new()));
+        failed_agent.send_rank_or_fail(Msg::Done {
+            xfer: 8,
+            ok: false,
+            error: "x".repeat(rank::MAX_RANK_PAYLOAD + 1),
+            quarantined: false,
+            excluded_wait: Duration::ZERO,
+        });
+        assert!(
+            failed_agent
+                .end
+                .fail(Error::new("probe"))
+                .to_string()
+                .contains("transport boom")
+        );
+    }
+
+    #[test]
+    fn parse_attached_mode_rejects_unspecified_and_unknown_modes() {
+        assert_eq!(
+            parse_attached_mode(wire::RankMode::RankShared as i32),
+            Ok(wire::RankMode::RankShared)
+        );
+        assert_eq!(
+            parse_attached_mode(wire::RankMode::RankChannel as i32),
+            Ok(wire::RankMode::RankChannel)
+        );
+        let unspec = parse_attached_mode(wire::RankMode::Unspecified as i32).unwrap_err();
+        assert!(unspec.contains("unsupported attachment mode"));
+        let unknown = parse_attached_mode(99).unwrap_err();
+        assert!(unknown.contains("unsupported attachment mode"));
+    }
+
+    #[test]
+    fn agent_control_send_paths_emit_rank_messages() {
+        let (mut zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+
+        agent.set_status(PoolStatus::Disabled("disabled by test".into()));
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::Disabled { ref reason }) if reason == "disabled by test"
+        ));
+
+        agent.reject(17, "bad open");
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::Done {
+                xfer: 17,
+                ok: false,
+                ref error,
+                quarantined: false,
+                ..
+            }) if error == "bad open"
+        ));
+
+        agent.on_packed_query(55, Vec::new());
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::PackedReply {
+                query: 55,
+                ok: false,
+                ref error,
+                ref entries,
+            }) if error == "this agent has no record files to inspect" && entries.is_empty()
+        ));
+
+        agent.xfers.insert(
+            91,
+            Xfer {
+                host: false,
+                records: Vec::new(),
+                chain_first: 0,
+                out: true,
+                kind: wire::rank_fence::Kind::Export as i32,
+                fence_id: 1,
+                coverage: Coverage::new(Vec::new()),
+                pages: Vec::new(),
+                slot: None,
+                shared: false,
+                channel: None,
+                channel_open: false,
+                ended: false,
+                windows: BTreeMap::new(),
+                jobs_outstanding: 0,
+                failed: None,
+                cancelled: false,
+                page_bytes: 4096,
+                row_bytes: 4096,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
+            },
+        );
+        agent.quarantine();
+        assert!(agent.quarantined);
+        let events = wait_incoming_n(&mut zero, 2);
+        assert!(matches!(
+            events[0],
+            Incoming::Message(Msg::Done {
+                xfer: 91,
+                ok: false,
+                quarantined: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            events[1],
+            Incoming::Message(Msg::Disabled { ref reason }) if reason.contains("quarantined")
+        ));
     }
 }
