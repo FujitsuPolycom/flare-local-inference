@@ -1417,10 +1417,26 @@ pub fn capture_git_tree_oid(repo_root: &Path) -> Option<String> {
     let check = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--git-path",
+            "index",
+        ])
         .output()
         .ok()?;
-    if !check.status.success() || String::from_utf8_lossy(&check.stdout).trim() != "true" {
+    if !check.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&check.stdout).ok()?;
+    let mut lines = stdout.lines();
+    if lines.next()? != "true" {
+        return None;
+    }
+    let toplevel = PathBuf::from(lines.next()?);
+    let index = repo_root.join(lines.next()?);
+    if lines.next().is_some() {
         return None;
     }
 
@@ -1432,24 +1448,82 @@ pub fn capture_git_tree_oid(repo_root: &Path) -> Option<String> {
     ));
     let _guard = TempIndexGuard(tmp_index.clone());
 
-    let add_out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .env("GIT_INDEX_FILE", &tmp_index)
-        .args(["add", "-A"])
-        .output()
-        .ok()?;
-    if !add_out.status.success() {
-        return None;
+    let private_git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["-c", "core.sparseCheckout=false"])
+            .args(args)
+            .output()
+            .ok()
+    };
+    // Seed entries without stat caches or assume-unchanged/skip-worktree flags so `git add -A`
+    // rehashes every tracked-but-ignored file on disk without reading stale index state or
+    // touching the repository's real index.
+    if index.try_exists().ok()? {
+        let ls_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["ls-files", "-s", "-z", "--full-name", ":/"])
+            .output()
+            .ok()?;
+        if !ls_out.status.success() {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let mut seed_input = Vec::new();
+        for record in ls_out.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let tab = record.iter().position(|&b| b == b'\t')?;
+            let header = std::str::from_utf8(&record[..tab]).ok()?;
+            let mut parts = header.split_ascii_whitespace();
+            let mode = parts.next()?;
+            let oid = parts.next()?;
+            let path_bytes = &record[tab + 1..];
+            let path_str = std::str::from_utf8(path_bytes).ok()?;
+            if !seen.insert(path_str) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(toplevel.join(path_str)) else {
+                continue;
+            };
+            if mode == "160000" && !meta.is_dir() {
+                continue;
+            }
+            seed_input.extend_from_slice(mode.as_bytes());
+            seed_input.push(b' ');
+            seed_input.extend_from_slice(oid.as_bytes());
+            seed_input.extend_from_slice(b" 0\t");
+            seed_input.extend_from_slice(path_bytes);
+            seed_input.push(0);
+        }
+        if !seed_input.is_empty()
+            && !run_git_with_stdin(
+                repo_root,
+                &tmp_index,
+                &["-c", "core.sparseCheckout=false", "update-index", "-z", "--index-info"],
+                &seed_input,
+            )
+            .ok()?
+            .success()
+        {
+            return None;
+        }
+    } else if !private_git(&["read-tree", "HEAD"])?.status.success() {
+        // Only an unborn HEAD permits starting with an empty index.
+        let head = private_git(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        if head.status.code() != Some(1) {
+            return None;
+        }
     }
 
-    let tree_out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .env("GIT_INDEX_FILE", &tmp_index)
-        .arg("write-tree")
-        .output()
-        .ok()?;
+    if !private_git(&["add", "-A"])?.status.success() {
+        return None;
+    }
+    let tree_out = private_git(&["write-tree"])?;
     if !tree_out.status.success() {
         return None;
     }
@@ -1460,6 +1534,31 @@ pub fn capture_git_tree_oid(repo_root: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+fn run_git_with_stdin(
+    repo_root: &Path,
+    tmp_index: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)
+    } else {
+        Ok(())
+    };
+    let status = child.wait();
+    write_res?;
+    status
 }
 
 fn is_valid_git_oid(oid: &str) -> bool {
@@ -1504,6 +1603,14 @@ fn prune_empty_parent_dirs(repo_root: &Path, start_dir: Option<&Path>) {
     }
 }
 
+fn has_git_marker(dir: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(dir.join(".git")) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn collect_visible_workspace_files(repo_root: &Path) -> Vec<String> {
     let mut files = BTreeSet::new();
     let mut builder = WalkBuilder::new(repo_root);
@@ -1520,8 +1627,8 @@ fn collect_visible_workspace_files(repo_root: &Path) -> Vec<String> {
             if name == ".git" {
                 return false;
             }
-            if name == "target" && entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return false;
+            if entry.depth() > 0 && entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                return name != "target" && matches!(has_git_marker(entry.path()), Ok(false));
             }
             true
         });
@@ -1562,13 +1669,102 @@ fn collect_visible_workspace_files(repo_root: &Path) -> Vec<String> {
     files.into_iter().collect()
 }
 
-/// Atomically restores workspace files under `repo_root` to match `target_oid` using a private
-/// temporary `GIT_INDEX_FILE`.
+enum CollisionBlocker {
+    NestedGitRepo,
+    ProtectedTargetDir,
+}
+
+fn dir_collision_blocker(dir: &Path) -> std::io::Result<Option<CollisionBlocker>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.eq_ignore_ascii_case(".git") {
+            return Ok(Some(CollisionBlocker::NestedGitRepo));
+        }
+        if entry.file_type()?.is_dir() {
+            if name == "target" {
+                return Ok(Some(CollisionBlocker::ProtectedTargetDir));
+            }
+            if let Some(blocker) = dir_collision_blocker(&entry.path())? {
+                return Ok(Some(blocker));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn colliding_directories(
+    repo_root: &Path,
+    target_blob_paths: &BTreeSet<String>,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let mut dirs = Vec::new();
+    for rel in target_blob_paths {
+        // Forced checkout replaces file and symlink ancestors. Never follow them during cleanup.
+        let mut path = repo_root.to_path_buf();
+        let mut parts = Path::new(rel).iter().peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(source) => return Err(StoreError::Io { path, source }),
+            }
+            let collision = parts.peek().is_none();
+            if collision && (is_protected_workspace_path(rel) || part == "target") {
+                return Err(StoreError::Git(format!(
+                    "cannot replace protected directory {rel:?}"
+                )));
+            }
+            if collision {
+                match dir_collision_blocker(&path).map_err(|source| StoreError::Io {
+                    path: path.clone(),
+                    source,
+                })? {
+                    Some(CollisionBlocker::NestedGitRepo) => {
+                        return Err(StoreError::Git(format!(
+                            "restoring {rel:?} would modify a nested Git repository"
+                        )));
+                    }
+                    Some(CollisionBlocker::ProtectedTargetDir) => {
+                        return Err(StoreError::Git(format!(
+                            "cannot replace protected directory {rel:?}"
+                        )));
+                    }
+                    None => {
+                        dirs.push(path);
+                        break;
+                    }
+                }
+            }
+            if has_git_marker(&path).map_err(|source| StoreError::Io {
+                path: path.clone(),
+                source,
+            })? {
+                return Err(StoreError::Git(format!(
+                    "restoring {rel:?} would modify a nested Git repository"
+                )));
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+fn is_under_any_prefix(rel: &str, prefixes: &BTreeSet<String>) -> bool {
+    prefixes.contains(rel)
+        || prefixes
+            .iter()
+            .any(|p| rel.starts_with(p.as_str()) && rel.as_bytes().get(p.len()) == Some(&b'/'))
+}
+
+/// Restores the working tree from `target_oid` without modifying the repository's index.
 ///
-/// Files present in `target_oid` are checked out forcibly, non-ignored workspace files created
-/// after `target_oid` are removed (pruning empty parent directories), `.git/` and ignored build
-/// directories such as `target/` remain untouched, and the repository's real `.git/index` is
-/// never modified.
+/// Files present in `target_oid` are checked out forcibly and non-ignored workspace files absent
+/// from `target_oid` are removed (pruning empty parent directories). A directory blocking a
+/// snapshot file is removed with its ignored contents. A nested Git repository or protected path
+/// blocking a snapshot file aborts the restore before any workspace files are removed. Other
+/// nested repositories, gitlink directories, ignored files, and `target` directories are excluded
+/// from removal.
 pub fn restore_git_tree_oid(repo_root: &Path, target_oid: &str) -> Result<(), SessionStoreError> {
     if !is_valid_git_oid(target_oid) {
         return Err(StoreError::Git(format!("invalid git tree OID {target_oid:?}")));
@@ -1602,7 +1798,7 @@ pub fn restore_git_tree_oid(repo_root: &Path, target_oid: &str) -> Result<(), Se
     let ls_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", "--name-only", target_oid])
+        .args(["ls-tree", "-r", "-z", target_oid])
         .output()
         .map_err(|err| StoreError::Git(format!("git ls-tree failed: {err}")))?;
     if !ls_out.status.success() {
@@ -1612,33 +1808,29 @@ pub fn restore_git_tree_oid(repo_root: &Path, target_oid: &str) -> Result<(), Se
         )));
     }
 
-    let mut target_files = BTreeSet::new();
-    for entry in ls_out.stdout.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(entry).replace('\\', "/");
-        if !rel.is_empty() {
-            target_files.insert(rel);
+    let listing = std::str::from_utf8(&ls_out.stdout)
+        .map_err(|_| StoreError::Git("git ls-tree returned a non-UTF-8 path".into()))?;
+    let mut target_paths = BTreeSet::new();
+    let mut target_blob_paths = BTreeSet::new();
+    let mut target_gitlink_paths = BTreeSet::new();
+    for entry in listing.split_terminator('\0') {
+        let (header, rel) = entry
+            .split_once('\t')
+            .ok_or_else(|| StoreError::Git("invalid git ls-tree record".into()))?;
+        target_paths.insert(rel.to_owned());
+        match header.split_ascii_whitespace().nth(1) {
+            Some("blob") => {
+                target_blob_paths.insert(rel.to_owned());
+            }
+            Some("commit") => {
+                target_gitlink_paths.insert(rel.to_owned());
+            }
+            _ => {}
         }
     }
 
-    // Remove non-ignored workspace files that do not exist in target_oid before checkout so
-    // directory/file type replacements cannot collide, while never touching .git/ or target/.
-    let current_files = collect_visible_workspace_files(repo_root);
-    for rel in current_files {
-        if target_files.contains(&rel) || is_protected_workspace_path(&rel) {
-            continue;
-        }
-        let abs = repo_root.join(&rel);
-        match fs::remove_file(&abs) {
-            Ok(()) => prune_empty_parent_dirs(repo_root, abs.parent()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(StoreError::Io { path: abs, source });
-            }
-        }
-    }
+    // Validate collisions and populate the private index before removing any workspace files.
+    let colliding = colliding_directories(repo_root, &target_blob_paths)?;
 
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_index = std::env::temp_dir().join(format!(
@@ -1652,7 +1844,7 @@ pub fn restore_git_tree_oid(repo_root: &Path, target_oid: &str) -> Result<(), Se
         .arg("-C")
         .arg(repo_root)
         .env("GIT_INDEX_FILE", &tmp_index)
-        .args(["read-tree", target_oid])
+        .args(["-c", "core.sparseCheckout=false", "read-tree", target_oid])
         .output()
         .map_err(|err| StoreError::Git(format!("git read-tree failed: {err}")))?;
     if !read_out.status.success() {
@@ -1662,12 +1854,67 @@ pub fn restore_git_tree_oid(repo_root: &Path, target_oid: &str) -> Result<(), Se
         )));
     }
 
-    if !target_files.is_empty() {
+    // Strip gitlinks from the private index before checkout so restore never replaces a file at
+    // a gitlink path with an empty directory or writes inside an enclosing nested repository.
+    if !target_gitlink_paths.is_empty() {
+        let mut remove_input = Vec::new();
+        for rel in &target_gitlink_paths {
+            remove_input.extend_from_slice(rel.as_bytes());
+            remove_input.push(0);
+        }
+        let status = run_git_with_stdin(
+            repo_root,
+            &tmp_index,
+            &[
+                "-c",
+                "core.sparseCheckout=false",
+                "update-index",
+                "--force-remove",
+                "-z",
+                "--stdin",
+            ],
+            &remove_input,
+        )
+        .map_err(|err| StoreError::Git(format!("git update-index failed: {err}")))?;
+        if !status.success() {
+            return Err(StoreError::Git(
+                "git update-index --force-remove failed for gitlink entries".into(),
+            ));
+        }
+    }
+
+    for path in colliding {
+        fs::remove_dir_all(&path).map_err(|source| StoreError::Io { path, source })?;
+    }
+    for rel in collect_visible_workspace_files(repo_root) {
+        if target_paths.contains(&rel)
+            || is_protected_workspace_path(&rel)
+            || is_under_any_prefix(&rel, &target_gitlink_paths)
+        {
+            continue;
+        }
+        let abs = repo_root.join(&rel);
+        match fs::remove_file(&abs) {
+            Ok(()) => prune_empty_parent_dirs(repo_root, abs.parent()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(StoreError::Io { path: abs, source });
+            }
+        }
+    }
+
+    if !target_blob_paths.is_empty() {
         let checkout_out = Command::new("git")
             .arg("-C")
             .arg(repo_root)
             .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["checkout-index", "-a", "-f"])
+            .args([
+                "-c",
+                "core.sparseCheckout=false",
+                "checkout-index",
+                "-a",
+                "-f",
+            ])
             .output()
             .map_err(|err| StoreError::Git(format!("git checkout-index failed: {err}")))?;
         if !checkout_out.status.success() {
@@ -2400,29 +2647,527 @@ mod tests {
         assert!(store.repo_dir().join("sess-legacy.transcript.1.jsonl").exists());
     }
 
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn git_repo() -> TempDir {
+        let repo = TempDir::new().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        repo
+    }
+
+    fn commit_files(root: &Path, files: &[(&str, &str)]) {
+        for (name, contents) in files {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        git(root, &["add", "-f", "."]);
+        git(root, &["commit", "-q", "-m", "initial"]);
+    }
+
+    #[test]
+    fn capture_and_restore_preserve_tracked_but_ignored_files() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(
+            root,
+            &[
+                (".gitignore", "ignored.lock\nstaged.env\n"),
+                ("ignored.lock", "v1\n"),
+            ],
+        );
+        let lock = root.join("ignored.lock");
+        let staged = root.join("staged.env");
+        fs::write(&staged, "s1\n").unwrap();
+        git(root, &["add", "-f", "staged.env"]);
+        let index = root.join(".git/index");
+        let before = fs::read(&index).unwrap();
+
+        let oid = capture_git_tree_oid(root).unwrap();
+        assert_eq!(git(root, &["show", &format!("{oid}:ignored.lock")]), "v1\n");
+        assert_eq!(git(root, &["show", &format!("{oid}:staged.env")]), "s1\n");
+        fs::write(&lock, "v2\n").unwrap();
+        assert_ne!(capture_git_tree_oid(root).unwrap(), oid);
+        assert_eq!(fs::read(&index).unwrap(), before);
+
+        fs::remove_file(&staged).unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "v1\n");
+        assert_eq!(fs::read_to_string(staged).unwrap(), "s1\n");
+        fs::remove_file(&lock).unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert_eq!(fs::read_to_string(lock).unwrap(), "v1\n");
+        assert_eq!(fs::read(index).unwrap(), before);
+    }
+
+    #[test]
+    fn capture_preserves_unmerged_index_stages_for_present_and_deleted_files() {
+        let repo = git_repo();
+        let root = repo.path();
+        let tree = |contents: &str| {
+            fs::write(root.join("present"), contents).unwrap();
+            fs::write(root.join("deleted"), contents).unwrap();
+            git(root, &["add", "-A"]);
+            git(root, &["write-tree"])
+        };
+        let base = tree("base");
+        let theirs = tree("theirs");
+        let ours = tree("ours");
+        git(
+            root,
+            &["read-tree", "-m", base.trim(), ours.trim(), theirs.trim()],
+        );
+        let unmerged = git(root, &["ls-files", "--unmerged"]);
+        assert_eq!(unmerged.lines().count(), 6);
+        let index = root.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        fs::write(root.join("present"), "working tree").unwrap();
+        fs::remove_file(root.join("deleted")).unwrap();
+
+        let oid = capture_git_tree_oid(root).unwrap();
+        assert_eq!(
+            git(root, &["ls-tree", "-r", "--name-only", &oid]),
+            "present\n"
+        );
+        assert_eq!(
+            git(root, &["show", &format!("{oid}:present")]),
+            "working tree"
+        );
+        assert_eq!(fs::read(index).unwrap(), before);
+    }
+
+    #[test]
+    fn capture_uses_head_for_ignored_files_when_the_index_is_missing() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(
+            root,
+            &[(".gitignore", "ignored.lock\n"), ("ignored.lock", "v1\n")],
+        );
+        let index = root.join(".git/index");
+        fs::remove_file(&index).unwrap();
+        fs::write(root.join("ignored.lock"), "v2\n").unwrap();
+        let oid = capture_git_tree_oid(root).unwrap();
+        assert_eq!(git(root, &["show", &format!("{oid}:ignored.lock")]), "v2\n");
+        assert!(!index.exists());
+    }
+
+    #[test]
+    fn capture_and_restore_work_with_an_unborn_head() {
+        let repo = git_repo();
+        let root = repo.path();
+        let file = root.join("untracked.txt");
+        fs::write(&file, "before").unwrap();
+        let oid = capture_git_tree_oid(root).unwrap();
+        fs::write(&file, "after").unwrap();
+        fs::write(root.join("created.txt"), "extra").unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "before");
+        assert!(!root.join("created.txt").exists());
+        assert!(!root.join(".git/index").exists());
+    }
+
+    #[test]
+    fn restore_git_tree_oid_preserves_nested_git_repos_and_submodules() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(root, &[("parent.txt", "before")]);
+        git(root, &["init", "-q", "vendor/nested"]);
+        let nested = root.join("vendor/nested");
+        commit_files(&nested, &[("a.txt", "committed")]);
+        fs::write(nested.join("uncommitted.txt"), "uncommitted").unwrap();
+        // A linked worktree has a .git file, as does an initialized submodule.
+        git(
+            &nested,
+            &["worktree", "add", "-q", "--detach", "../sub", "HEAD"],
+        );
+        let sub = root.join("vendor/sub");
+        let git_file = fs::read(sub.join(".git")).unwrap();
+        fs::write(sub.join("sub.txt"), "submodule work").unwrap();
+
+        let oid = capture_git_tree_oid(root).unwrap();
+        fs::write(root.join("parent.txt"), "after").unwrap();
+        fs::write(root.join("created.txt"), "extra").unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("parent.txt")).unwrap(),
+            "before"
+        );
+        assert!(!root.join("created.txt").exists());
+        assert!(nested.join(".git").is_dir());
+        assert_eq!(
+            fs::read_to_string(nested.join("a.txt")).unwrap(),
+            "committed"
+        );
+        assert_eq!(
+            fs::read_to_string(nested.join("uncommitted.txt")).unwrap(),
+            "uncommitted"
+        );
+        assert_eq!(fs::read(sub.join(".git")).unwrap(), git_file);
+        assert_eq!(fs::read_to_string(sub.join("a.txt")).unwrap(), "committed");
+        assert_eq!(
+            fs::read_to_string(sub.join("sub.txt")).unwrap(),
+            "submodule work"
+        );
+    }
+
+    #[test]
+    fn restore_git_tree_oid_replaces_colliding_directory_with_tracked_file() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(
+            root,
+            &[
+                ("foo", "file-v1\n"),
+                ("other.txt", "v1\n"),
+                (".gitignore", "*.log\n"),
+            ],
+        );
+        let index = root.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let oid = capture_git_tree_oid(root).unwrap();
+        let foo = root.join("foo");
+        let other = root.join("other.txt");
+        for with_ignored_file in [false, true] {
+            fs::remove_file(&foo).unwrap();
+            fs::create_dir(&foo).unwrap();
+            if with_ignored_file {
+                fs::write(foo.join("scratch.log"), "scratch").unwrap();
+            }
+            fs::write(&other, "v2\n").unwrap();
+            restore_git_tree_oid(root, &oid).unwrap();
+            assert!(foo.is_file());
+            assert_eq!(fs::read_to_string(&foo).unwrap(), "file-v1\n");
+            assert_eq!(fs::read_to_string(&other).unwrap(), "v1\n");
+            assert_eq!(fs::read(&index).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn restore_git_tree_oid_refuses_to_delete_nested_git_repo_replacing_tracked_file() {
+        for nested in ["foo", "foo/inner"] {
+            let repo = git_repo();
+            let root = repo.path();
+            commit_files(
+                root,
+                &[("a", "file"), ("foo", "file-v1\n"), ("other.txt", "v1\n")],
+            );
+            let oid = capture_git_tree_oid(root).unwrap();
+            fs::remove_file(root.join("a")).unwrap();
+            fs::create_dir(root.join("a")).unwrap();
+            fs::remove_file(root.join("foo")).unwrap();
+            git(root, &["init", "-q", nested]);
+            let work = root.join(nested).join("work.txt");
+            fs::write(&work, "work").unwrap();
+            fs::write(root.join("created.txt"), "extra").unwrap();
+            fs::write(root.join("other.txt"), "v2\n").unwrap();
+
+            assert!(matches!(
+                restore_git_tree_oid(root, &oid),
+                Err(StoreError::Git(msg)) if msg.contains("nested Git repository")
+            ));
+            assert!(root.join("a").is_dir());
+            assert!(root.join(nested).join(".git").is_dir());
+            assert_eq!(fs::read_to_string(work).unwrap(), "work");
+            assert_eq!(
+                fs::read_to_string(root.join("created.txt")).unwrap(),
+                "extra"
+            );
+            assert_eq!(fs::read_to_string(root.join("other.txt")).unwrap(), "v2\n");
+        }
+    }
+
+    #[test]
+    fn restore_refuses_to_overwrite_a_tracked_path_inside_a_nested_worktree() {
+        let repo = git_repo();
+        let root = repo.path();
+        fs::create_dir(root.join("target")).unwrap();
+        commit_files(
+            root,
+            &[(".gitignore", "target/\n"), ("target/file", "parent")],
+        );
+        let oid = capture_git_tree_oid(root).unwrap();
+        git(root, &["init", "-q", "target"]);
+        let file = root.join("target/file");
+        fs::write(&file, "nested").unwrap();
+        fs::write(root.join("created.txt"), "extra").unwrap();
+
+        assert!(matches!(
+            restore_git_tree_oid(root, &oid),
+            Err(StoreError::Git(msg)) if msg.contains("nested Git repository")
+        ));
+        assert_eq!(fs::read_to_string(file).unwrap(), "nested");
+        assert_eq!(
+            fs::read_to_string(root.join("created.txt")).unwrap(),
+            "extra"
+        );
+    }
+
+    #[test]
+    fn capture_sees_assume_unchanged_skip_worktree_and_same_size_rewrites() {
+        let repo = git_repo();
+        let root = repo.path();
+        git(root, &["config", "core.trustctime", "false"]);
+        commit_files(
+            root,
+            &[
+                (".gitignore", "ignored.lock\n"),
+                ("ignored.lock", "v1\n"),
+                ("assumed.txt", "a1\n"),
+                ("skipped.txt", "s1\n"),
+            ],
+        );
+        git(root, &["update-index", "--assume-unchanged", "assumed.txt"]);
+        git(root, &["update-index", "--skip-worktree", "skipped.txt"]);
+
+        let index = root.join(".git/index");
+        let before_index = fs::read(&index).unwrap();
+        let oid1 = capture_git_tree_oid(root).unwrap();
+
+        // Rewrite same-size contents on all three paths.
+        fs::write(root.join("ignored.lock"), "v2\n").unwrap();
+        fs::write(root.join("assumed.txt"), "a2\n").unwrap();
+        fs::write(root.join("skipped.txt"), "s2\n").unwrap();
+        let oid2 = capture_git_tree_oid(root).unwrap();
+
+        assert_ne!(oid1, oid2);
+        assert_eq!(git(root, &["show", &format!("{oid2}:ignored.lock")]), "v2\n");
+        assert_eq!(git(root, &["show", &format!("{oid2}:assumed.txt")]), "a2\n");
+        assert_eq!(git(root, &["show", &format!("{oid2}:skipped.txt")]), "s2\n");
+        assert_eq!(fs::read(&index).unwrap(), before_index);
+    }
+
+    #[test]
+    fn capture_and_restore_handle_sparse_checkout_local_edits() {
+        let repo = git_repo();
+        let root = repo.path();
+        fs::create_dir_all(root.join("in_cone")).unwrap();
+        fs::create_dir_all(root.join("out_cone")).unwrap();
+        commit_files(
+            root,
+            &[("in_cone/a.txt", "in-v1\n"), ("out_cone/b.txt", "old-out\n")],
+        );
+        git(root, &["sparse-checkout", "init", "--cone"]);
+        git(root, &["sparse-checkout", "set", "in_cone"]);
+
+        // Recreate an out-of-cone tracked file on disk with a local edit.
+        fs::create_dir_all(root.join("out_cone")).unwrap();
+        fs::write(root.join("out_cone/b.txt"), "modified-user-edit\n").unwrap();
+        let index = root.join(".git/index");
+        let before_index = fs::read(&index).unwrap();
+
+        let oid = capture_git_tree_oid(root).unwrap();
+        assert_eq!(
+            git(root, &["show", &format!("{oid}:out_cone/b.txt")]),
+            "modified-user-edit\n"
+        );
+        assert_eq!(
+            git(root, &["show", &format!("{oid}:in_cone/a.txt")]),
+            "in-v1\n"
+        );
+
+        fs::write(root.join("out_cone/b.txt"), "later-edit\n").unwrap();
+        fs::write(root.join("in_cone/a.txt"), "in-v2\n").unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("out_cone/b.txt")).unwrap(),
+            "modified-user-edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("in_cone/a.txt")).unwrap(),
+            "in-v1\n"
+        );
+        assert_eq!(fs::read(&index).unwrap(), before_index);
+    }
+
+    #[test]
+    fn capture_and_restore_preserve_plain_files_under_a_gitlink_without_git_marker() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(root, &[("parent.txt", "v1")]);
+        let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},vendor/sub"),
+            ],
+        );
+
+        // Populate vendor/sub with plain files and no .git marker before capture.
+        fs::create_dir_all(root.join("vendor/sub")).unwrap();
+        fs::write(root.join("vendor/sub/keep.txt"), "keep-me").unwrap();
+        let tree_oid = capture_git_tree_oid(root).unwrap();
+        let listing = git(root, &["ls-tree", "-r", &tree_oid]);
+        assert!(listing.contains(&format!("160000 commit {head}\tvendor/sub")));
+        assert!(!listing.contains("vendor/sub/keep.txt"));
+
+        fs::write(root.join("parent.txt"), "v2").unwrap();
+        fs::write(root.join("extra.txt"), "remove-me").unwrap();
+
+        restore_git_tree_oid(root, &tree_oid).unwrap();
+        assert_eq!(fs::read_to_string(root.join("parent.txt")).unwrap(), "v1");
+        assert!(!root.join("extra.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("vendor/sub/keep.txt")).unwrap(),
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn restore_does_not_mutate_gitlink_paths_or_write_into_nested_repo() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(root, &[("parent.txt", "v1")]);
+        let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},vendor/sub"),
+            ],
+        );
+        fs::create_dir_all(root.join("vendor/sub")).unwrap();
+        let tree_oid = capture_git_tree_oid(root).unwrap();
+
+        // Replace gitlink directory with a regular file: restore must not delete it or make an empty dir.
+        fs::remove_dir_all(root.join("vendor/sub")).unwrap();
+        fs::write(root.join("vendor/sub"), "user-file").unwrap();
+        fs::write(root.join("parent.txt"), "v2").unwrap();
+        restore_git_tree_oid(root, &tree_oid).unwrap();
+        assert!(root.join("vendor/sub").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("vendor/sub")).unwrap(),
+            "user-file"
+        );
+        assert_eq!(fs::read_to_string(root.join("parent.txt")).unwrap(), "v1");
+
+        // Replace vendor/ with a nested Git repository: restore must not create vendor/sub inside it.
+        fs::remove_dir_all(root.join("vendor")).unwrap();
+        git(root, &["init", "-q", "vendor"]);
+        fs::write(root.join("vendor/work.txt"), "nested-work").unwrap();
+        fs::write(root.join("parent.txt"), "v3").unwrap();
+        restore_git_tree_oid(root, &tree_oid).unwrap();
+        assert!(!root.join("vendor/sub").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("vendor/work.txt")).unwrap(),
+            "nested-work"
+        );
+        assert_eq!(fs::read_to_string(root.join("parent.txt")).unwrap(), "v1");
+    }
+
+    #[test]
+    fn restore_refuses_to_replace_protected_target_directory() {
+        let repo = git_repo();
+        let root = repo.path();
+        commit_files(
+            root,
+            &[("target", "file-v1\n"), ("foo", "foo-v1\n"), ("other.txt", "v1\n")],
+        );
+        let oid = capture_git_tree_oid(root).unwrap();
+
+        // Top-level colliding target directory.
+        fs::remove_file(root.join("target")).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        fs::write(root.join("target/artifact.bin"), "keep").unwrap();
+        fs::write(root.join("created.txt"), "extra").unwrap();
+
+        assert!(matches!(
+            restore_git_tree_oid(root, &oid),
+            Err(StoreError::Git(msg)) if msg.contains("protected directory")
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("target/artifact.bin")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("created.txt")).unwrap(),
+            "extra"
+        );
+
+        // Nested target directory inside a colliding directory.
+        fs::remove_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target"), "file-v1\n").unwrap();
+        fs::remove_file(root.join("foo")).unwrap();
+        fs::create_dir_all(root.join("foo/target")).unwrap();
+        fs::write(root.join("foo/target/artifact.bin"), "keep-nested").unwrap();
+
+        assert!(matches!(
+            restore_git_tree_oid(root, &oid),
+            Err(StoreError::Git(msg)) if msg.contains("protected directory")
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("foo/target/artifact.bin")).unwrap(),
+            "keep-nested"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("created.txt")).unwrap(),
+            "extra"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_replaces_ignored_file_and_symlink_ancestors_without_following_links() {
+        let repo = git_repo();
+        let root = repo.path();
+        let foo = root.join("foo");
+        fs::create_dir(&foo).unwrap();
+        commit_files(
+            root,
+            &[(".gitignore", "foo\n*.log\n"), ("foo/bar.txt", "saved")],
+        );
+        let oid = capture_git_tree_oid(root).unwrap();
+        fs::write(root.join("keep.log"), "ignored").unwrap();
+        fs::remove_dir_all(&foo).unwrap();
+        fs::write(&foo, "blocker").unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert_eq!(fs::read_to_string(foo.join("bar.txt")).unwrap(), "saved");
+
+        let outside = TempDir::new().unwrap();
+        let external = outside.path().join("bar.txt");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("keep"), "external").unwrap();
+        fs::remove_dir_all(&foo).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &foo).unwrap();
+        restore_git_tree_oid(root, &oid).unwrap();
+        assert!(!foo.is_symlink());
+        assert_eq!(fs::read_to_string(foo.join("bar.txt")).unwrap(), "saved");
+        assert_eq!(
+            fs::read_to_string(external.join("keep")).unwrap(),
+            "external"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("keep.log")).unwrap(),
+            "ignored"
+        );
+    }
+
     #[test]
     fn capture_git_tree_oid_preserves_real_git_index_bytes() {
-        let repo = TempDir::new().unwrap();
-        let run_git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(args)
-                .status()
-                .expect("run git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.name", "Test"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        fs::write(repo.path().join("tracked.txt"), "v1\n").unwrap();
-        run_git(&["add", "tracked.txt"]);
-        run_git(&["commit", "-q", "-m", "initial"]);
+        let repo = git_repo();
+        commit_files(repo.path(), &[("tracked.txt", "v1\n")]);
 
         // Stage one partial edit in the real index, and also leave an untracked file on disk.
         fs::write(repo.path().join("tracked.txt"), "v2-staged\n").unwrap();
-        run_git(&["add", "tracked.txt"]);
+        git(repo.path(), &["add", "tracked.txt"]);
         fs::write(repo.path().join("untracked.txt"), "dirty-worktree\n").unwrap();
 
         let index_path = repo.path().join(".git/index");
@@ -2441,29 +3186,19 @@ mod tests {
 
     #[test]
     fn restore_git_tree_oid_rolls_back_edits_deletes_new_files_and_preserves_index_and_target() {
-        let repo = TempDir::new().unwrap();
-        let run_git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(args)
-                .status()
-                .expect("run git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.name", "Test"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        fs::write(repo.path().join(".gitignore"), "target/\n").unwrap();
+        let repo = git_repo();
         fs::create_dir_all(repo.path().join("src")).unwrap();
-        fs::write(repo.path().join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-        run_git(&["add", ".gitignore", "src/lib.rs"]);
-        run_git(&["commit", "-q", "-m", "initial"]);
+        commit_files(
+            repo.path(),
+            &[
+                (".gitignore", "target/\n"),
+                ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+            ],
+        );
 
         // Leave a staged change in real .git/index and an ignored build artifact in target/.
         fs::write(repo.path().join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
-        run_git(&["add", "src/lib.rs"]);
+        git(repo.path(), &["add", "src/lib.rs"]);
         fs::create_dir_all(repo.path().join("target/release")).unwrap();
         fs::write(repo.path().join("target/release/keep.bin"), b"artifact-v1").unwrap();
 
