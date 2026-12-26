@@ -58,16 +58,26 @@ enum PollOutcome {
     Error(String),
 }
 
+fn strip_control_chars(mut text: String) -> String {
+    text.retain(|c| !c.is_control());
+    text
+}
+
 pub(crate) fn endpoint_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let host_and_path = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
-    if host_and_path.ends_with("/v1/worker") {
-        trimmed.to_owned()
+    let trimmed = base_url.trim();
+    let without_fragment = trimmed.split_once('#').map_or(trimmed, |(before, _)| before);
+    let (path, query) =
+        without_fragment.split_at(without_fragment.find('?').unwrap_or(without_fragment.len()));
+    let path = path.trim_end_matches('/');
+    let host_and_path = path.split_once("://").map_or(path, |(_, rest)| rest);
+    let suffix = if host_and_path.ends_with("/v1/worker") {
+        ""
     } else if host_and_path.ends_with("/v1") {
-        format!("{trimmed}/worker")
+        "/worker"
     } else {
-        format!("{trimmed}/v1/worker")
-    }
+        "/v1/worker"
+    };
+    format!("{path}{suffix}{query}")
 }
 
 fn http_client(timeout_secs: u64) -> ureq::Agent {
@@ -79,15 +89,49 @@ fn http_client(timeout_secs: u64) -> ureq::Agent {
 
 fn poll_endpoint(client: &ureq::Agent, endpoint: &str) -> PollOutcome {
     match client.get(endpoint).call() {
+        Ok(response) if !response.status().is_success() => {
+            PollOutcome::Error(format!("HTTP {}", response.status()))
+        }
         Ok(mut response) => match response.body_mut().read_to_string() {
             Ok(body) => match serde_json::from_str::<WorkerTelemetryResponse>(&body) {
-                Ok(parsed) => PollOutcome::Snapshot(parsed),
-                Err(error) => PollOutcome::Error(format!("invalid JSON: {error}")),
+                Ok(mut parsed) => {
+                    parsed.name = strip_control_chars(parsed.name);
+                    PollOutcome::Snapshot(parsed)
+                }
+                Err(error) => {
+                    PollOutcome::Error(strip_control_chars(format!("invalid JSON: {error}")))
+                }
             },
-            Err(error) => PollOutcome::Error(error.to_string()),
+            Err(error) => PollOutcome::Error(strip_control_chars(error.to_string())),
         },
         Err(ureq::Error::StatusCode(404)) => PollOutcome::NoWorker,
-        Err(error) => PollOutcome::Error(error.to_string()),
+        Err(error) => PollOutcome::Error(strip_control_chars(error.to_string())),
+    }
+}
+
+/// Runs `poll` once `interval` has passed since the previous poll completed, anchoring
+/// `last_poll` and the returned sample timestamp to request completion.
+fn poll_if_due<T>(
+    last_poll: &mut Option<Instant>,
+    interval: Duration,
+    poll: impl FnOnce() -> T,
+) -> Option<(Instant, T)> {
+    if last_poll.is_some_and(|prev| prev.elapsed() < interval) {
+        return None;
+    }
+    let outcome = poll();
+    let completed = Instant::now();
+    *last_poll = Some(completed);
+    Some((completed, outcome))
+}
+
+fn poll_wait(last_poll: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    const MAX_EVENT_WAIT: Duration = Duration::from_millis(60);
+    match last_poll {
+        Some(prev) => interval
+            .saturating_sub(now.saturating_duration_since(prev))
+            .min(MAX_EVENT_WAIT),
+        None => MAX_EVENT_WAIT,
     }
 }
 
@@ -109,15 +153,19 @@ fn draw(
         PollStatus::Connecting => ("● CONNECTING".into(), CYAN),
         PollStatus::Live { .. } => ("● LIVE".into(), GREEN),
         PollStatus::NoWorker => ("● NO WORKER".into(), GOLD),
-        PollStatus::Error(err) => (format!("● RECONNECTING ({err})"), GOLD),
+        PollStatus::Error(err) => (
+            format!("\u{25cf} RECONNECTING ({})", strip_control_chars(err.clone())),
+            GOLD,
+        ),
     };
     let uptime_str = match status {
-        PollStatus::Live { uptime_secs } => {
+        PollStatus::Live { uptime_secs } if (0.0..u64::MAX as f64).contains(uptime_secs) => {
             let up = *uptime_secs as u64;
             format!("  up {:02}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)
         }
         _ => String::new(),
     };
+    let display_url = strip_control_chars(base_url.to_owned());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -131,7 +179,7 @@ fn draw(
             Span::styled(badge, Style::default().fg(badge_color)),
             Span::styled(
                 format!(
-                    "    {:02}:{:02}:{:02}{uptime_str}    {base_url}    [q] Quit",
+                    "    {:02}:{:02}:{:02}{uptime_str}    {display_url}    [q] Quit",
                     age / 3600,
                     age / 60 % 60,
                     age % 60,
@@ -151,7 +199,7 @@ fn draw(
                     Style::default().fg(GOLD),
                 )),
                 Line::from(Span::styled(
-                    format!(" Endpoint: {}", endpoint_url(base_url)),
+                    format!(" Endpoint: {}", strip_control_chars(endpoint_url(base_url))),
                     Style::default().fg(MUTED),
                 )),
             ]),
@@ -164,7 +212,7 @@ fn draw(
 }
 
 pub fn run(args: ParallaxArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let base_url = args.url.trim().trim_end_matches('/').to_owned();
+    let base_url = args.url.trim().to_owned();
     let endpoint = endpoint_url(&base_url);
     let client = http_client(3);
 
@@ -220,30 +268,33 @@ pub fn run(args: ParallaxArgs) -> Result<(), Box<dyn std::error::Error>> {
         if crate::STOP.load(Ordering::Relaxed) {
             break;
         }
-        let now = Instant::now();
-        if last_poll.is_none_or(|prev| now.duration_since(prev) >= poll_interval) {
-            match poll_endpoint(&client, &endpoint) {
+        if let Some((sampled_at, outcome)) =
+            poll_if_due(&mut last_poll, poll_interval, || {
+                poll_endpoint(&client, &endpoint)
+            })
+        {
+            match outcome {
                 PollOutcome::Snapshot(response) => {
                     status = PollStatus::Live {
                         uptime_secs: response.uptime_secs,
                     };
-                    view.sample(now, Some(response.snapshot()));
+                    view.sample(sampled_at, Some(response.snapshot()));
                 }
                 PollOutcome::NoWorker => {
                     status = PollStatus::NoWorker;
-                    view.sample(now, None);
+                    view.sample(sampled_at, None);
                 }
                 PollOutcome::Error(error) => {
                     status = PollStatus::Error(error);
                 }
             }
-            last_poll = Some(now);
         }
 
-        let elapsed = now.saturating_duration_since(start);
+        let elapsed = start.elapsed();
         terminal.draw(|frame| draw(frame, &base_url, elapsed, &status, &view))?;
 
-        if event::poll(Duration::from_millis(60))? {
+        let wait = poll_wait(last_poll, Instant::now(), poll_interval);
+        if event::poll(wait)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Release {
                     continue;
@@ -408,5 +459,181 @@ mod tests {
         assert_eq!(poll_endpoint(&client, &url), PollOutcome::Snapshot(payload));
         assert_eq!(poll_endpoint(&client, &url), PollOutcome::NoWorker);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn endpoint_url_preserves_query_and_strips_fragment() {
+        for (input, expected) in [
+            ("http://h:8000?k=a", "http://h:8000/v1/worker?k=a"),
+            ("http://h:8000/v1?k=a", "http://h:8000/v1/worker?k=a"),
+            ("http://h:8000/v1/?k=a/", "http://h:8000/v1/worker?k=a/"),
+            (
+                "http://h:8000/v1/worker/?k=a#top",
+                "http://h:8000/v1/worker?k=a",
+            ),
+            ("http://h:8000/#top", "http://h:8000/v1/worker"),
+            (
+                "http://h:8000?next=http://x/v1",
+                "http://h:8000/v1/worker?next=http://x/v1",
+            ),
+        ] {
+            assert_eq!(endpoint_url(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn poll_endpoint_handles_non_success_status_and_strips_remote_control_chars() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut payload = serde_json::to_value(WorkerTelemetryResponse {
+            name: "mover\u{1b}]0;title\u{7}\u{9b}2J".into(),
+            worker_sm_count: 8,
+            state: WorkerState::Running,
+            counters: vec![0; 8],
+            uptime_secs: 1.0,
+            timestamp_ms: 0,
+        })
+        .unwrap();
+        let ok_body = payload.to_string();
+        payload["state"] = "\u{1b}[2J".into();
+        let bad_json_body = payload.to_string();
+
+        let responses = [
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_json_body.len(),
+                bad_json_body
+            ),
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_owned(),
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response_bytes in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.len() >= 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                stream.write_all(response_bytes.as_bytes()).unwrap();
+            }
+        });
+
+        let client = http_client(2);
+        let url = endpoint_url(&format!("http://{addr}"));
+
+        let PollOutcome::Snapshot(snapshot) = poll_endpoint(&client, &url) else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(snapshot.name, "mover]0;title2J");
+
+        let PollOutcome::Error(json_err) = poll_endpoint(&client, &url) else {
+            panic!("expected JSON decode error");
+        };
+        assert!(json_err.contains("invalid JSON"), "got: {json_err}");
+        assert!(!json_err.chars().any(char::is_control), "got: {json_err:?}");
+
+        let PollOutcome::Error(not_mod_err) = poll_endpoint(&client, &url) else {
+            panic!("expected 304 HTTP error");
+        };
+        assert!(not_mod_err.contains("304"), "got: {not_mod_err}");
+        assert!(!not_mod_err.contains("invalid JSON"), "got: {not_mod_err}");
+
+        let PollOutcome::Error(server_err) = poll_endpoint(&client, &url) else {
+            panic!("expected 500 HTTP error");
+        };
+        assert!(server_err.contains("500"), "got: {server_err}");
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn monitor_omits_invalid_uptime_and_sanitizes_header_controls() {
+        let view = WorkerView::new(Instant::now());
+        for uptime_secs in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30] {
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        "http://localhost",
+                        Duration::ZERO,
+                        &PollStatus::Live { uptime_secs },
+                        &view,
+                    )
+                })
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(text.contains("LIVE"));
+            assert!(!text.contains("  up "), "unexpected uptime for {uptime_secs}");
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    "http://localhost\n\x1b[2J",
+                    Duration::ZERO,
+                    &PollStatus::Error("bad\n\x1b[31merr".into()),
+                    &view,
+                )
+            })
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("RECONNECTING (bad[31merr)"));
+        assert!(!text.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn poll_scheduling_anchors_to_completion_and_bounds_event_wait() {
+        let delay = Duration::from_millis(20);
+        let interval = Duration::from_secs(3600);
+        let mut last_poll = None;
+        let started = Instant::now();
+
+        let (sampled_at, ()) =
+            poll_if_due(&mut last_poll, interval, || std::thread::sleep(delay)).unwrap();
+        assert!(sampled_at >= started + delay);
+        assert_eq!(last_poll, Some(sampled_at));
+        assert!(poll_if_due(&mut last_poll, interval, || ()).is_none());
+
+        let base = Instant::now();
+        let interval = Duration::from_millis(500);
+        for (elapsed_ms, expected_ms) in [
+            (0, 60),
+            (60, 60),
+            (450, 50),
+            (499, 1),
+            (500, 0),
+            (600, 0),
+        ] {
+            assert_eq!(
+                poll_wait(Some(base), base + Duration::from_millis(elapsed_ms), interval),
+                Duration::from_millis(expected_ms),
+            );
+        }
+        assert_eq!(poll_wait(None, base, interval), Duration::from_millis(60));
     }
 }
