@@ -41,10 +41,23 @@ pub struct Entry {
 /// Where an entry lives, as a lookup finds it.
 pub type EntryRef = (SourceId, Key, Tier);
 
+type BucketEntry = (Key, SourceId, Tier);
+
+fn bucket_floor(consumed_tokens: u64) -> BucketEntry {
+    (
+        Key {
+            consumed_tokens,
+            digest: [0; 16],
+        },
+        SourceId::Instance([0; 16]),
+        Tier::Gpu,
+    )
+}
+
 #[derive(Default)]
 pub struct ScopeIndex {
     sources: HashMap<SourceId, HashMap<(Key, Tier), Entry>>,
-    buckets: HashMap<Bucket, BTreeSet<EntryRef>>,
+    buckets: HashMap<Bucket, BTreeSet<BucketEntry>>,
     entries: usize,
 }
 
@@ -55,7 +68,8 @@ impl ScopeIndex {
 
     /// Number of entries announced by instance sources (excluding `SourceId::Manager`).
     pub fn instance_len(&self) -> usize {
-        self.entries - self.source_len(SourceId::Manager)
+        self.entries
+            .saturating_sub(self.source_len(SourceId::Manager))
     }
 
     pub fn source_len(&self, source: SourceId) -> usize {
@@ -73,7 +87,7 @@ impl ScopeIndex {
         if let Some(existing) = set.get(&slot) {
             if existing.bucket != entry.bucket {
                 if let Some(bucket) = self.buckets.get_mut(&existing.bucket) {
-                    bucket.remove(&(source, slot.0, slot.1));
+                    bucket.remove(&(slot.0, source, slot.1));
                     if bucket.is_empty() {
                         self.buckets.remove(&existing.bucket);
                     }
@@ -85,7 +99,7 @@ impl ScopeIndex {
         self.buckets
             .entry(entry.bucket)
             .or_default()
-            .insert((source, slot.0, slot.1));
+            .insert((slot.0, source, slot.1));
         set.insert(slot, entry);
     }
 
@@ -125,14 +139,40 @@ impl ScopeIndex {
         }
     }
 
-    /// The entries whose bucket is `bucket`, in a stable order.
-    pub fn in_bucket(&self, bucket: &Bucket) -> impl Iterator<Item = EntryRef> + '_ {
-        self.buckets.get(bucket).into_iter().flatten().copied()
+    /// The entries whose bucket is `bucket`, ordered by `(key, source, tier)`.
+    #[cfg(test)]
+    pub fn in_bucket(&self, bucket: &Bucket) -> impl DoubleEndedIterator<Item = EntryRef> + '_ {
+        self.buckets
+            .get(bucket)
+            .into_iter()
+            .flatten()
+            .map(|&(key, source, tier)| (source, key, tier))
+    }
+
+    /// The entries in `bucket` with `min_tokens <= key.consumed_tokens < before_tokens`,
+    /// ordered by `(key, source, tier)`.
+    pub fn in_bucket_tokens(
+        &self,
+        bucket: &Bucket,
+        min_tokens: u64,
+        before_tokens: u64,
+    ) -> impl DoubleEndedIterator<Item = EntryRef> + '_ {
+        let range = if min_tokens < before_tokens {
+            self.buckets
+                .get(bucket)
+                .map(|entries| entries.range(bucket_floor(min_tokens)..bucket_floor(before_tokens)))
+        } else {
+            None
+        };
+        range
+            .into_iter()
+            .flatten()
+            .map(|&(key, source, tier)| (source, key, tier))
     }
 
     fn drop_bucket(&mut self, source: SourceId, entry: &Entry) {
         if let Some(bucket) = self.buckets.get_mut(&entry.bucket) {
-            bucket.remove(&(source, entry.key, entry.tier));
+            bucket.remove(&(entry.key, source, entry.tier));
             if bucket.is_empty() {
                 self.buckets.remove(&entry.bucket);
             }
@@ -173,9 +213,33 @@ pub fn walk_chain(
     start_page: u64,
     max_nodes: usize,
 ) -> Option<ChainWalk> {
-    if page_tokens == 0 || max_nodes == 0 {
+    let mut budget = max_nodes;
+    walk_chain_budgeted(
+        index,
+        source,
+        endpoint,
+        page_tokens,
+        start_page,
+        max_nodes,
+        &mut budget,
+    )
+}
+
+/// Like [`walk_chain`], while debiting every visited entry (including omitted
+/// zero-page ancestors and failed walks) from `step_budget`.
+pub fn walk_chain_budgeted(
+    index: &ScopeIndex,
+    source: SourceId,
+    endpoint: &Entry,
+    page_tokens: u64,
+    start_page: u64,
+    max_nodes: usize,
+    step_budget: &mut usize,
+) -> Option<ChainWalk> {
+    if page_tokens == 0 || max_nodes == 0 || *step_budget == 0 {
         return None;
     }
+    *step_budget -= 1;
     let end_of = |key: Key| key.consumed_tokens / page_tokens;
     let mut nodes = vec![ChainStep {
         packed: endpoint.packed,
@@ -197,9 +261,11 @@ pub fn walk_chain(
         if parent_key.consumed_tokens == 0
             || parent_key.consumed_tokens >= current.key.consumed_tokens
             || steps >= max_nodes
+            || *step_budget == 0
         {
             return None;
         }
+        *step_budget -= 1;
         let parent = index.get(source, parent_key, endpoint.tier).or_else(|| {
             // The manager reads a chain record by record from its own memory or disk.
             if source != SourceId::Manager {
@@ -430,5 +496,100 @@ mod tests {
         index.upsert(SOURCE, tip.clone());
         assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 3).is_none());
         assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 4).is_some());
+    }
+
+    #[test]
+    fn walk_chain_budgeted_debits_zero_page_ancestors_and_failed_walks() {
+        let mut index = ScopeIndex::default();
+        // Zero-page intermediate ancestor is omitted from `walk.nodes` but still debited.
+        index.upsert(SOURCE, entry(128, 0, None, 2, Tier::Dram));
+        index.upsert(SOURCE, entry(150, 1, Some((128, 0)), 0, Tier::Dram));
+        let tip = entry(256, 2, Some((150, 1)), 2, Tier::Dram);
+        index.upsert(SOURCE, tip.clone());
+
+        let mut budget = 10;
+        let walk = walk_chain_budgeted(&index, SOURCE, &tip, 64, 0, 100, &mut budget).unwrap();
+        assert_eq!(walk.nodes.len(), 2);
+        assert_eq!(budget, 7, "endpoint + zero-page ancestor + root = 3 steps");
+
+        // A failed walk whose root is missing still debits every step attempted.
+        let broken_mid = entry(256, 10, Some((128, 99)), 2, Tier::Dram);
+        let broken_tip = entry(384, 11, Some((256, 10)), 2, Tier::Dram);
+        index.upsert(SOURCE, broken_mid);
+        index.upsert(SOURCE, broken_tip.clone());
+        let mut fail_budget = 10;
+        assert!(
+            walk_chain_budgeted(&index, SOURCE, &broken_tip, 64, 0, 100, &mut fail_budget)
+                .is_none()
+        );
+        assert_eq!(
+            fail_budget, 7,
+            "broken_tip + broken_mid + missing root lookup = 3 steps debited"
+        );
+
+        // Exhausting the shared budget stops further walks cleanly.
+        let mut tight_budget = 2;
+        assert!(walk_chain_budgeted(&index, SOURCE, &tip, 64, 0, 100, &mut tight_budget).is_none());
+        assert_eq!(tight_budget, 0);
+
+        // Zero page_tokens, zero max_nodes, or zero initial step_budget return None immediately.
+        let mut zero_arg_budget = 10;
+        assert!(
+            walk_chain_budgeted(&index, SOURCE, &tip, 0, 0, 100, &mut zero_arg_budget).is_none()
+        );
+        assert_eq!(zero_arg_budget, 10);
+        assert!(
+            walk_chain_budgeted(&index, SOURCE, &tip, 64, 0, 0, &mut zero_arg_budget).is_none()
+        );
+        assert_eq!(zero_arg_budget, 10);
+        let mut exhausted_budget = 0;
+        assert!(
+            walk_chain_budgeted(&index, SOURCE, &tip, 64, 0, 100, &mut exhausted_budget).is_none()
+        );
+        assert_eq!(exhausted_budget, 0);
+    }
+
+    #[test]
+    fn in_bucket_tokens_slices_bounds_and_orders_tokens_across_sources() {
+        let mut index = ScopeIndex::default();
+        let min_src = SourceId::Instance([0; 16]);
+        let mid_src = SourceId::Instance([5; 16]);
+        let bucket = [9; 16];
+
+        assert_eq!(index.instance_len(), 0);
+        index.upsert(SourceId::Manager, entry(64, 0xFF, None, 1, Tier::Nvme));
+        assert_eq!(index.instance_len(), 0);
+        index.upsert(min_src, entry(63, 0xFF, None, 1, Tier::Nvme));
+        assert_eq!(index.instance_len(), 1);
+        index.upsert(min_src, entry(64, 0x00, None, 1, Tier::Gpu));
+        assert_eq!(index.instance_len(), 2);
+        index.upsert(mid_src, entry(128, 0x01, None, 2, Tier::Dram));
+        index.upsert(SourceId::Manager, entry(128, 0x02, None, 2, Tier::Dram));
+        index.upsert(min_src, entry(192, 0x00, None, 3, Tier::Gpu));
+        assert_eq!(index.instance_len(), 4);
+        assert_eq!(index.len(), 6);
+
+        let found: Vec<(SourceId, u64, u8, Tier)> = index
+            .in_bucket_tokens(&bucket, 64, 192)
+            .rev()
+            .map(|(src, key, tier)| (src, key.consumed_tokens, key.digest[0], tier))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (SourceId::Manager, 128, 0x02, Tier::Dram),
+                (mid_src, 128, 0x01, Tier::Dram),
+                (SourceId::Manager, 64, 0xFF, Tier::Nvme),
+                (min_src, 64, 0x00, Tier::Gpu),
+            ]
+        );
+        assert!(index.in_bucket_tokens(&bucket, 0, 0).next().is_none());
+        assert!(index.in_bucket_tokens(&bucket, 128, 64).next().is_none());
+        assert!(
+            index
+                .in_bucket_tokens(&bucket, u64::MAX, u64::MAX)
+                .next()
+                .is_none()
+        );
     }
 }

@@ -1175,6 +1175,7 @@ impl Core {
         }
         self.session_claims_lost(sid, &session);
         self.puts_lost(&session);
+        self.lookup_queue.retain(|queued| queued.sid != sid);
         if session.ranks.is_some() && is_current && self.reconnecting != Some(proc_key) {
             self.rank0_lost(session.instance, session.nonce);
         }

@@ -123,12 +123,17 @@ candidate endpoint `E`:
    qualify); order by longest match, fixed copy level, then stable source ID, capped at
    `max_candidates` and `max_chain_nodes`.
 
-Replies are `LOOKUP_OK`, `LOOKUP_NOT_READY` (`retry_after_ms`), `LOOKUP_OVERLOADED` (immediate
-when `max_concurrent_lookups` wait), or `LOOKUP_INVALID`. Any non-OK reply, timeout, or session
-loss yields no pool candidates. On `LOOKUP_OK`, the client verifies every node with
-`history.key_at` and drops mismatches. Lookup reserves no export slot (transient `SOURCE_LIMIT`
-retries within the restore deadline); pending host writes are not announced as ready, though a
-GPU holding may be offered while its host copy runs.
+Replies are `LOOKUP_OK`, `LOOKUP_NOT_READY` (`retry_after_ms`), `LOOKUP_OVERLOADED`
+(`retry_after_ms`; returned immediately when `max_concurrent_lookups` wait, or during queued
+processing when lookup work bounds `SCAN_BUDGET` or `WALK_STEP_BUDGET` end a scan with no
+selected candidates; if at least one candidate was already selected before hitting a work
+bound, `LOOKUP_OK` returns the selected candidates), or `LOOKUP_INVALID`. Any non-OK reply
+immediately completes the affected lookup without pool candidates and pauses new lookups across
+all histories for `max(retry_after_ms, 100)` milliseconds. Timeouts and session loss also yield
+no pool candidates. On `LOOKUP_OK`, the client verifies every node with `history.key_at` and
+drops mismatches. Lookup reserves no export slot (transient `SOURCE_LIMIT` retries within the
+restore deadline); pending host writes are not announced as ready, though a GPU holding may be
+offered while its host copy runs.
 
 ## 5. The claim state machine
 
@@ -364,9 +369,10 @@ quarantine. Holds protect against eviction only, never source death.
 
 ### 8.5 Session loss summary
 
-Source session loss closes unanswered `Requested` exports (no windows issued). Shared-memory
-pinned exports keep drain/quarantine rules; channel-source exports end with the session because
-manager handler exit fences their windows. Terminal claims keep their original reason.
+Source session loss closes unanswered `Requested` exports (no windows issued) and purges any
+queued lookups belonging to the ended or superseded session. Shared-memory pinned exports keep
+drain/quarantine rules; channel-source exports end with the session because manager handler
+exit fences their windows. Terminal claims keep their original reason.
 
 | Event | Claims as requester | Claims as source | Entries | Windows |
 |---|---|---|---|---|
@@ -499,9 +505,11 @@ writer                          manager
 ## 12. Manager implementation notes
 
 `selene-manager` embeds `store::Store` in-process (pool protocol is the sole wire service).
-Queued lookups drain up to 64 per pass on idle and on the 10 ms tick (bursts past
-`max_concurrent_lookups` answer `LOOKUP_OVERLOADED` at once). Remote sessions open pid-0 store
-connections; `DATA_CHANNEL` without `--listen` fails `INVALID_CLAIM` / `PutRefused{INVALID}`.
+Queued lookups drain up to 64 per pass on idle and on the 10 ms tick; bursts past
+`max_concurrent_lookups` and work-bound empty scans answer `LOOKUP_OVERLOADED` with
+`retry_after_ms = 50`, and session loss purges queued lookups for the ended session. Remote
+sessions open pid-0 store connections; `DATA_CHANNEL` without `--listen` fails `INVALID_CLAIM`
+/ `PutRefused{INVALID}`.
 Only committed NVMe records and shared-region files (`generation`, `holders`) persist across
 restart. See [`README.md#network-and-rdma`](README.md#network-and-rdma) for listeners, TLS, and
 RDMA.
