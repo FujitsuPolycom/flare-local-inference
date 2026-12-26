@@ -19,12 +19,12 @@ use flate2::Crc;
 #[cfg(any(windows, test))]
 use flate2::read::DeflateDecoder;
 #[cfg(any(unix, test))]
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(unix, test))]
 use crate::release::{
-    BoundedReader, c_str_field, discard_exact, parse_pax_records, parse_tar_octal,
+    BoundedReader, c_str_field, discard_exact, drain_to_eof, parse_pax_records, parse_tar_octal,
     read_full_block, validate_elf_header, verify_tar_checksum,
 };
 pub use crate::release::{
@@ -630,7 +630,7 @@ pub fn extract_tgz_to_dir(
 ) -> Result<(), Failure> {
     fs::create_dir_all(dest_dir)?;
     let mut decoder = BoundedReader {
-        inner: GzDecoder::new(archive),
+        inner: MultiGzDecoder::new(archive),
         read: 0,
         limit: MAX_EXPANDED_ARCHIVE_BYTES,
     };
@@ -790,6 +790,7 @@ pub fn extract_tgz_to_dir(
     }
     let header_bytes = read_file_prefix(&cli_path, 64)?;
     validate_elf_header(&header_bytes, expected_arch)?;
+    drain_to_eof(&mut decoder)?;
     Ok(())
 }
 

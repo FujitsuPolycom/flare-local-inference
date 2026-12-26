@@ -162,10 +162,22 @@ fn parse_pax_decimal(field: &[u8], what: &str) -> Result<u64, Failure> {
         .map_err(|e| format!("invalid PAX {what} {text:?}: {e}").into())
 }
 
-/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), extracting
-/// `path` and `size` overrides when present. Fails closed on malformed records.
+/// Parsed PAX extended-header update for a keyword (`path` or `size`).
+///
+/// Per POSIX.1-2001 `pax`, a zero-length value (`<len> <key>=\n`) deletes any prior override.
 #[cfg(any(unix, test))]
-pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PaxValue<T> {
+    Set(T),
+    Clear,
+}
+
+/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), returning
+/// `Set` / `Clear` updates for `path` and `size` when present. Fails closed on malformed records.
+#[cfg(any(unix, test))]
+pub(crate) fn parse_pax_record_updates(
+    data: &[u8],
+) -> Result<(Option<PaxValue<String>>, Option<PaxValue<u64>>), Failure> {
     let mut path = None;
     let mut size = None;
     let mut offset = 0usize;
@@ -194,17 +206,42 @@ pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u
         let value = &kv[eq + 1..];
         if key == b"path" {
             if value.is_empty() {
-                return Err("invalid PAX path: empty value".into());
+                path = Some(PaxValue::Clear);
+            } else {
+                let text = std::str::from_utf8(value)
+                    .map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
+                path = Some(PaxValue::Set(text.to_owned()));
             }
-            let text =
-                std::str::from_utf8(value).map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
-            path = Some(text.to_owned());
         } else if key == b"size" {
-            size = Some(parse_pax_decimal(value, "size")?);
+            if value.is_empty() {
+                size = Some(PaxValue::Clear);
+            } else {
+                size = Some(PaxValue::Set(parse_pax_decimal(value, "size")?));
+            }
         }
         offset += record_len;
     }
     Ok((path, size))
+}
+
+/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), extracting
+/// `path` and `size` overrides when present. Fails closed on malformed records and empty
+/// `path=` / `size=` deletion records (callers supporting POSIX deletion semantics use
+/// [`parse_pax_record_updates`]).
+#[cfg(any(unix, test))]
+pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
+    let (path, size) = parse_pax_record_updates(data)?;
+    let path_val = match path {
+        Some(PaxValue::Set(p)) => Some(p),
+        Some(PaxValue::Clear) => return Err("invalid PAX path: empty value".into()),
+        None => None,
+    };
+    let size_val = match size {
+        Some(PaxValue::Set(s)) => Some(s),
+        Some(PaxValue::Clear) => return Err("invalid PAX size: empty value".into()),
+        None => None,
+    };
+    Ok((path_val, size_val))
 }
 
 fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -233,6 +270,18 @@ pub(crate) fn read_full_block(
         read += n;
     }
     Ok(true)
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn tar_padded_size(size: u64) -> Result<u64, Failure> {
+    Ok(size.checked_add(511).ok_or("tar entry size overflow")? / 512 * 512)
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn drain_to_eof(reader: &mut impl Read) -> Result<(), Failure> {
+    let mut scratch = [0u8; 8192];
+    while read_retry(reader, &mut scratch)? != 0 {}
+    Ok(())
 }
 
 #[cfg(any(unix, test))]
@@ -576,6 +625,30 @@ mod tests {
             parse_pax_records(b"12 path=a=b\n16 custom=empty\n9 size=1\n").unwrap(),
             (Some("a=b".to_owned()), Some(1))
         );
+        for bad in [
+            &b"7 path\n"[..],
+            b"3 \n",
+            b"5 =a\n",
+            b"+11 path=a\n",
+            b"11 size=+1\n",
+        ] {
+            assert!(
+                parse_pax_record_updates(bad).is_err(),
+                "expected update error for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert_eq!(
+            parse_pax_record_updates(b"8 path=\n8 size=\n").unwrap(),
+            (Some(PaxValue::Clear), Some(PaxValue::Clear))
+        );
+        assert_eq!(
+            parse_pax_record_updates(b"12 path=a=b\n9 size=1\n").unwrap(),
+            (
+                Some(PaxValue::Set("a=b".to_owned())),
+                Some(PaxValue::Set(1))
+            )
+        );
     }
 
     #[test]
@@ -600,6 +673,10 @@ mod tests {
         let mut short = &b"short"[..];
         assert!(discard_exact(&mut short, 1u64 << 32).is_err());
         assert!(short.is_empty());
+
+        let mut remaining = &b"trailing-bytes"[..];
+        drain_to_eof(&mut InterruptOnce::new(&mut remaining)).unwrap();
+        assert!(remaining.is_empty());
     }
 
     #[test]
