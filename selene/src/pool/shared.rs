@@ -241,6 +241,10 @@ pub(crate) struct Shared {
     /// No lookups start before this instant after a refusal or timeout.
     paused_until: Mutex<Option<Instant>>,
     quarantined: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    on_status_event_lock: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    #[cfg(test)]
+    on_lookup_registered: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl Shared {
@@ -256,6 +260,10 @@ impl Shared {
             lookup_grace: Mutex::new(super::lookup::LOOKUP_GRACE),
             paused_until: Mutex::new(None),
             quarantined: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_status_event_lock: Mutex::new(None),
+            #[cfg(test)]
+            on_lookup_registered: Mutex::new(None),
         })
     }
 
@@ -268,10 +276,13 @@ impl Shared {
         let mut held = self.status.lock().unwrap();
         if *held != status {
             *held = status.clone();
-            drop(held);
             let mut events = self.events.lock().unwrap();
             events.retain(|e| !matches!(e, PoolEvent::Status(_)));
             events.push_back(PoolEvent::Status(status));
+            #[cfg(test)]
+            if let Some(hook) = self.on_status_event_lock.lock().unwrap().as_mut() {
+                hook();
+            }
             self.event_ready.notify_all();
         }
     }
@@ -350,7 +361,8 @@ impl Shared {
     }
 
     pub(crate) fn pause_lookups(&self, until: Instant) {
-        *self.paused_until.lock().unwrap() = Some(until);
+        let mut paused = self.paused_until.lock().unwrap();
+        *paused = Some(paused.map_or(until, |existing| existing.max(until)));
     }
 
     /// Start one wire lookup for this ticket. The ticket
@@ -365,23 +377,23 @@ impl Shared {
         if boundaries.is_empty() {
             return LookupTicket::none();
         }
-        if self.status() != PoolStatus::Ready
-            || self
-                .paused_until
-                .lock()
-                .unwrap()
-                .is_some_and(|until| now < until)
-        {
+        let status = self.status.lock().unwrap();
+        if *status != PoolStatus::Ready {
+            return LookupTicket::none();
+        }
+        let paused = self.paused_until.lock().unwrap();
+        if paused.is_some_and(|until| now < until) {
             return LookupTicket::none();
         }
         let inner = TicketInner::new(LookupState::Pending);
         let mut registry = self.registry.lock().unwrap();
-        let limit = self.max_lookups.load(Ordering::Relaxed).max(1) as usize;
+        let limit = self.max_lookups.load(Ordering::Relaxed) as usize;
         if registry.entries.len() >= limit {
             return LookupTicket::none();
         }
-        registry.next_wire += 1;
-        let wire = registry.next_wire;
+        let Some(wire) = registry.next_wire.checked_add(1) else {
+            return LookupTicket::none();
+        };
         if !self.push_command(
             Command::Lookup(LookupSend {
                 id: wire,
@@ -393,8 +405,15 @@ impl Shared {
         ) {
             return LookupTicket::none();
         }
+        registry.next_wire = wire;
         registry.entries.insert(wire, inner.clone());
+        #[cfg(test)]
+        if let Some(hook) = self.on_lookup_registered.lock().unwrap().as_mut() {
+            hook();
+        }
         drop(registry);
+        drop(paused);
+        drop(status);
         let shared = self.clone();
         LookupTicket::new(
             inner,
@@ -428,16 +447,16 @@ impl Shared {
 
     /// Every lookup still waiting ends with no answer.
     pub(crate) fn fail_lookups(&self) {
-        let wires: Vec<u64> = self
+        let tickets: Vec<Arc<TicketInner>> = self
             .registry
             .lock()
             .unwrap()
             .entries
-            .keys()
-            .copied()
+            .drain()
+            .map(|(_, ticket)| ticket)
             .collect();
-        for wire in wires {
-            self.complete_lookup(wire, None);
+        for ticket in tickets {
+            ticket.set(LookupState::None);
         }
     }
 
@@ -605,5 +624,175 @@ mod tests {
         assert!(shared.wait_events(Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_millis(500));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn zero_max_lookups_and_empty_boundaries_admit_nothing() {
+        let shared = Shared::new(Arc::new(Notify::new()));
+        shared.set_status(PoolStatus::Ready);
+        assert!(matches!(lookup(&shared, 1).state(), LookupState::None));
+        assert_eq!(shared.live_lookups(), 0);
+        assert!(shared.take_commands().is_empty());
+
+        shared.set_max_lookups(4);
+        let empty = shared.begin_lookup(Instant::now(), Vec::new(), 64, 0);
+        assert!(matches!(empty.state(), LookupState::None));
+        assert_eq!(shared.live_lookups(), 0);
+        assert!(shared.take_commands().is_empty());
+    }
+
+    #[test]
+    fn pause_lookups_keeps_longer_deadline_and_allows_at_exact_expiry() {
+        let shared = ready();
+        let base = Instant::now();
+        let long = base + Duration::from_secs(10);
+        let short = base + Duration::from_secs(1);
+
+        shared.pause_lookups(long);
+        shared.pause_lookups(short);
+
+        let mid = shared.begin_lookup(base + Duration::from_secs(5), vec![key(0), key(1)], 128, 0);
+        assert!(matches!(mid.state(), LookupState::None));
+        assert!(shared.take_commands().is_empty());
+
+        let exact = shared.begin_lookup(long, vec![key(0), key(1)], 128, 0);
+        assert!(matches!(exact.state(), LookupState::Pending));
+        assert_eq!(shared.live_lookups(), 1);
+        assert_eq!(shared.take_commands().len(), 1);
+        drop(exact);
+        let _ = shared.take_commands();
+
+        let longer = base + Duration::from_secs(20);
+        shared.pause_lookups(longer);
+        let still_paused =
+            shared.begin_lookup(base + Duration::from_secs(15), vec![key(0), key(2)], 192, 0);
+        assert!(matches!(still_paused.state(), LookupState::None));
+        assert!(shared.take_commands().is_empty());
+    }
+
+    #[test]
+    fn wire_id_exhaustion_and_full_command_queue_refuse_without_advancing_wire_id() {
+        let shared = ready();
+        for i in 0..COMMAND_BOUND {
+            assert!(shared.push_command(Command::PutCancel(i as u64), false));
+        }
+        let refused_full = lookup(&shared, 1);
+        assert!(matches!(refused_full.state(), LookupState::None));
+        assert_eq!(shared.live_lookups(), 0);
+        assert_eq!(shared.registry.lock().unwrap().next_wire, 0);
+        assert_eq!(shared.take_commands().len(), COMMAND_BOUND);
+
+        let first_after_drain = lookup(&shared, 1);
+        assert!(matches!(first_after_drain.state(), LookupState::Pending));
+        assert_eq!(shared.registry.lock().unwrap().next_wire, 1);
+        let commands = shared.take_commands();
+        assert!(matches!(commands.as_slice(), [Command::Lookup(sent)] if sent.id == 1));
+        drop(first_after_drain);
+        let _ = shared.take_commands();
+
+        shared.registry.lock().unwrap().next_wire = u64::MAX - 1;
+        let last_valid = lookup(&shared, 2);
+        assert!(matches!(last_valid.state(), LookupState::Pending));
+        assert_eq!(shared.registry.lock().unwrap().next_wire, u64::MAX);
+        let commands = shared.take_commands();
+        assert!(matches!(commands.as_slice(), [Command::Lookup(sent)] if sent.id == u64::MAX));
+        drop(last_valid);
+        let _ = shared.take_commands();
+
+        let refused_max = lookup(&shared, 3);
+        assert!(matches!(refused_max.state(), LookupState::None));
+        assert_eq!(shared.live_lookups(), 0);
+        assert_eq!(shared.registry.lock().unwrap().next_wire, u64::MAX);
+        assert!(shared.take_commands().is_empty());
+    }
+
+    #[test]
+    fn fail_lookups_drains_all_pending_tickets() {
+        let shared = ready();
+        let a = lookup(&shared, 1);
+        let b = lookup(&shared, 2);
+        let commands = shared.take_commands();
+        let Command::Lookup(first) = &commands[0] else {
+            panic!("expected a lookup")
+        };
+        assert_eq!(shared.live_lookups(), 2);
+        shared.fail_lookups();
+        assert_eq!(shared.live_lookups(), 0);
+        assert!(matches!(a.state(), LookupState::None));
+        assert!(matches!(b.state(), LookupState::None));
+
+        shared.complete_lookup(first.id, Some(Vec::new()));
+        assert_eq!(shared.live_lookups(), 0);
+        assert!(matches!(a.state(), LookupState::None));
+    }
+
+    #[test]
+    fn set_status_holds_status_lock_until_event_is_queued() {
+        use std::sync::{TryLockError, atomic::AtomicBool};
+
+        let shared = ready();
+        let mut drained = Vec::new();
+        shared.drain_events(&mut drained);
+
+        let observed = Arc::new(AtomicBool::new(false));
+        let hook_shared = Arc::clone(&shared);
+        let hook_observed = Arc::clone(&observed);
+        *shared.on_status_event_lock.lock().unwrap() = Some(Box::new(move || {
+            assert!(
+                matches!(hook_shared.status.try_lock(), Err(TryLockError::WouldBlock)),
+                "set_status must hold status lock after pushing status event"
+            );
+            hook_observed.store(true, Ordering::SeqCst);
+        }));
+
+        shared.set_status(PoolStatus::NotReady);
+        assert!(observed.load(Ordering::SeqCst));
+        *shared.on_status_event_lock.lock().unwrap() = None;
+
+        drained.clear();
+        shared.drain_events(&mut drained);
+        assert_eq!(shared.status(), PoolStatus::NotReady);
+        assert!(matches!(
+            drained.as_slice(),
+            [PoolEvent::Status(PoolStatus::NotReady)]
+        ));
+    }
+
+    #[test]
+    fn begin_lookup_holds_status_lock_across_registry_insertion() {
+        use std::sync::{TryLockError, atomic::AtomicBool};
+
+        let shared = ready();
+        let observed = Arc::new(AtomicBool::new(false));
+        let hook_shared = Arc::clone(&shared);
+        let hook_observed = Arc::clone(&observed);
+        *shared.on_lookup_registered.lock().unwrap() = Some(Box::new(move || {
+            assert!(
+                matches!(hook_shared.status.try_lock(), Err(TryLockError::WouldBlock)),
+                "begin_lookup must hold status lock through registry insertion"
+            );
+            assert!(
+                matches!(
+                    hook_shared.paused_until.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ),
+                "begin_lookup must hold paused_until lock through registry insertion"
+            );
+            assert!(
+                matches!(
+                    hook_shared.registry.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ),
+                "begin_lookup must hold registry lock through registry insertion"
+            );
+            hook_observed.store(true, Ordering::SeqCst);
+        }));
+
+        let ticket = lookup(&shared, 1);
+        assert!(observed.load(Ordering::SeqCst));
+        *shared.on_lookup_registered.lock().unwrap() = None;
+
+        assert!(matches!(ticket.state(), LookupState::Pending));
+        assert_eq!(shared.live_lookups(), 1);
     }
 }

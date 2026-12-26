@@ -41,8 +41,15 @@ impl Plane {
     }
 
     pub fn unit_address(&self, index: u64) -> u64 {
-        self.address + index * self.unit_bytes
+        index
+            .checked_mul(self.unit_bytes)
+            .and_then(|offset| self.address.checked_add(offset))
+            .expect("plane unit address overflow")
     }
+}
+
+fn fits_address_space(plane: &Plane, capacity: u64) -> bool {
+    u128::from(plane.address) + u128::from(capacity) * u128::from(plane.unit_bytes) <= (1u128 << 64)
 }
 
 /// Prepared transform for a byte interval within a named physical allocation.
@@ -85,12 +92,18 @@ impl CacheGeometry {
 
     /// Bytes a page occupies on the GPU across every plane.
     pub fn page_bytes(&self) -> u64 {
-        self.planes.iter().map(|plane| plane.unit_bytes).sum()
+        self.planes
+            .iter()
+            .try_fold(0u64, |sum, plane| sum.checked_add(plane.unit_bytes))
+            .expect("cache geometry page byte length overflow")
     }
 
     /// Bytes a page occupies inside a record.
     pub fn page_record_bytes(&self) -> u64 {
-        self.planes.iter().map(Plane::padded_bytes).sum()
+        self.planes
+            .iter()
+            .try_fold(0u64, |sum, plane| sum.checked_add(plane.padded_bytes()))
+            .expect("cache geometry page record byte length overflow")
     }
 
     pub fn row_record_bytes(&self) -> u64 {
@@ -122,10 +135,23 @@ impl CacheGeometry {
                 "cache geometry requires nonempty planes and capacities",
             ));
         }
-        if padded_bytes(self.row.unit_bytes).is_none()
-            || self.planes.iter().any(|p| padded_bytes(p.unit_bytes).is_none())
-        {
+        if padded_bytes(self.row.unit_bytes).is_none() {
             return Err(invalid("cache geometry plane padded byte length overflow"));
+        }
+        self.planes
+            .iter()
+            .try_fold(0u64, |sum, plane| {
+                let padded = padded_bytes(plane.unit_bytes)?;
+                sum.checked_add(padded)
+            })
+            .ok_or_else(|| invalid("cache geometry plane padded byte length overflow"))?;
+        if !fits_address_space(&self.row, self.row_capacity)
+            || self
+                .planes
+                .iter()
+                .any(|plane| !fits_address_space(plane, self.page_capacity))
+        {
+            return Err(invalid("cache geometry plane address range overflow"));
         }
         Ok(())
     }
@@ -216,13 +242,21 @@ impl Layout {
 
     pub fn row_slots(&self) -> usize {
         (0..self.ranks.len())
-            .map(|rank| self.row_share(rank).div_ceil(self.page_share(rank)) as usize)
+            .map(|rank| {
+                usize::try_from(self.row_share(rank).div_ceil(self.page_share(rank)))
+                    .expect("row slot count overflow")
+            })
             .max()
             .unwrap()
     }
 
     pub fn record_slots(&self, pages: usize, row: bool) -> usize {
-        pages + usize::from(row) * self.row_slots()
+        if !row {
+            return pages;
+        }
+        pages
+            .checked_add(self.row_slots())
+            .expect("record slot count overflow")
     }
 
     /// Bytes a record with `pages` tail pages and a row occupies.
@@ -232,7 +266,10 @@ impl Layout {
 
     /// Bytes a record with `pages` tail pages and an optional continuation row occupies.
     pub fn record_bytes_for(&self, pages: u64, row: bool) -> u64 {
-        pages * self.page_record_bytes + if row { self.row_record_bytes } else { 0 }
+        pages
+            .checked_mul(self.page_record_bytes)
+            .and_then(|bytes| bytes.checked_add(if row { self.row_record_bytes } else { 0 }))
+            .expect("record byte length overflow")
     }
 }
 
@@ -352,5 +389,183 @@ mod tests {
         let mut zero = a;
         zero.row.unit_bytes = 0;
         assert!(Layout::new(&[zero]).is_err());
+    }
+
+    fn custom_geometry(
+        planes: &[(&str, u64, u64)],
+        page_capacity: u64,
+        row_address: u64,
+        row_bytes: u64,
+        row_capacity: u64,
+    ) -> CacheGeometry {
+        CacheGeometry {
+            page_tokens: 64,
+            page_capacity,
+            row_capacity,
+            row: Plane {
+                name: "state".into(),
+                address: row_address,
+                unit_bytes: row_bytes,
+            },
+            planes: planes
+                .iter()
+                .map(|(name, address, unit_bytes)| Plane {
+                    name: (*name).into(),
+                    address: *address,
+                    unit_bytes: *unit_bytes,
+                })
+                .collect(),
+            snapshot_pages: Vec::new(),
+            codec_fields: Vec::new(),
+            placement: Default::default(),
+        }
+    }
+
+    #[test]
+    fn validate_checks_aggregate_padded_page_bytes_and_address_space_bounds() {
+        let raw_overflow =
+            custom_geometry(&[("a", 0, 1u64 << 63), ("b", 0, 1u64 << 63)], 1, 0, 4096, 1);
+        assert!(raw_overflow.validate().is_err());
+
+        let pad_overflow = custom_geometry(
+            &[("a", 0, 1u64 << 63), ("b", 0, (1u64 << 63) - 1)],
+            1,
+            0,
+            4096,
+            1,
+        );
+        assert_eq!(pad_overflow.page_bytes(), u64::MAX);
+        assert!(pad_overflow.validate().is_err());
+
+        let full_from_zero = custom_geometry(&[("k", 0, 4096)], 1u64 << 52, 0, 4096, 1u64 << 52);
+        full_from_zero.validate().unwrap();
+
+        let exact_plane_end =
+            custom_geometry(&[("k", u64::MAX - 4095, 4096)], 1, u64::MAX - 4095, 4096, 1);
+        exact_plane_end.validate().unwrap();
+        assert_eq!(exact_plane_end.planes[0].unit_address(0), u64::MAX - 4095);
+
+        let mut plane_addr_overflow = exact_plane_end.clone();
+        plane_addr_overflow.page_capacity = 2;
+        assert!(plane_addr_overflow.validate().is_err());
+
+        let mut plane_byte_overflow = exact_plane_end.clone();
+        plane_byte_overflow.planes[0].address = u64::MAX - 4094;
+        assert!(plane_byte_overflow.validate().is_err());
+
+        let mut row_addr_overflow = exact_plane_end.clone();
+        row_addr_overflow.row_capacity = 2;
+        assert!(row_addr_overflow.validate().is_err());
+
+        let mut row_byte_overflow = exact_plane_end;
+        row_byte_overflow.row.address = u64::MAX - 4094;
+        assert!(row_byte_overflow.validate().is_err());
+    }
+
+    #[test]
+    fn unit_address_computes_exact_offset() {
+        let plane = Plane {
+            name: "k".into(),
+            address: 0x1000,
+            unit_bytes: 4096,
+        };
+        assert_eq!(plane.unit_address(0), 0x1000);
+        assert_eq!(plane.unit_address(3), 0x1000 + 3 * 4096);
+    }
+
+    #[test]
+    #[should_panic(expected = "plane unit address overflow")]
+    fn unit_address_panics_on_mul_overflow() {
+        let plane = Plane {
+            name: "k".into(),
+            address: 0,
+            unit_bytes: 4096,
+        };
+        let _ = plane.unit_address((u64::MAX / 4096) + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "plane unit address overflow")]
+    fn unit_address_panics_on_add_overflow() {
+        let plane = Plane {
+            name: "k".into(),
+            address: u64::MAX - 4095,
+            unit_bytes: 4096,
+        };
+        let _ = plane.unit_address(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cache geometry page byte length overflow")]
+    fn page_bytes_panics_on_overflow() {
+        let g = custom_geometry(&[("a", 0, 1u64 << 63), ("b", 0, 1u64 << 63)], 1, 0, 4096, 1);
+        let _ = g.page_bytes();
+    }
+
+    #[test]
+    #[should_panic(expected = "cache geometry page record byte length overflow")]
+    fn page_record_bytes_panics_on_overflow() {
+        let g = custom_geometry(
+            &[("a", 0, 1u64 << 63), ("b", 0, (1u64 << 63) - 1)],
+            1,
+            0,
+            4096,
+            1,
+        );
+        let _ = g.page_record_bytes();
+    }
+
+    #[test]
+    fn record_slots_and_record_bytes_for_boundaries() {
+        let g = geometry(64, &[("k", 4096)], 4096);
+        let layout = Layout::new(&[g]).unwrap();
+        assert_eq!(layout.row_slots(), 1);
+        assert_eq!(layout.record_slots(5, false), 5);
+        assert_eq!(layout.record_slots(usize::MAX, false), usize::MAX);
+        assert_eq!(layout.record_slots(5, true), 6);
+        assert_eq!(layout.record_slots(usize::MAX - 1, true), usize::MAX);
+        assert_eq!(layout.record_bytes_for(3, false), 3 * 4096);
+        assert_eq!(layout.record_bytes_for(3, true), 4 * 4096);
+        assert_eq!(
+            layout.record_bytes_for((1u64 << 52) - 1, false),
+            u64::MAX - 4095
+        );
+        assert_eq!(
+            layout.record_bytes_for((1u64 << 52) - 2, true),
+            u64::MAX - 4095
+        );
+
+        let multi = [
+            geometry(64, &[("k", 4096)], 4096),
+            geometry(64, &[("k", 8192)], 20_000),
+        ];
+        let multi_layout = Layout::new(&multi).unwrap();
+        assert_eq!(multi_layout.row_slots(), 3);
+        assert_eq!(multi_layout.record_slots(4, true), 7);
+        assert_eq!(multi_layout.record_slots(usize::MAX - 3, true), usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "record slot count overflow")]
+    fn record_slots_panics_on_overflow() {
+        let g = geometry(64, &[("k", 4096)], 4096);
+        let layout = Layout::new(&[g]).unwrap();
+        let _ = layout.record_slots(usize::MAX, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "record byte length overflow")]
+    fn record_bytes_for_panics_on_mul_overflow() {
+        let g = geometry(64, &[("k", 4096)], 4096);
+        let layout = Layout::new(&[g]).unwrap();
+        let _ = layout.record_bytes_for(1u64 << 52, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "record byte length overflow")]
+    fn record_bytes_for_panics_on_add_overflow() {
+        let g = geometry(64, &[("k", 4096)], 4096);
+        let layout = Layout::new(&[g]).unwrap();
+        let _ = layout.record_bytes_for((1u64 << 52) - 1, true);
     }
 }
