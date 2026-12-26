@@ -184,20 +184,37 @@ impl Engine {
     /// The worker pinned the checkpoint and describes its chain.
     pub(crate) fn on_export_pinned(&mut self, export: ExportId, chain: ExportChain) {
         let last = chain.nodes.len().saturating_sub(1);
-        let records: Vec<ExpectedRecord> = chain
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                let first = if index == 0 { chain.skip_pages } else { 0 };
-                ExpectedRecord {
-                    key: node.key,
-                    first_page: first,
-                    pages: (node.pages.len() as u32).saturating_sub(first),
-                    row: index == last && chain.row.is_some(),
+        let mut records = Vec::with_capacity(chain.nodes.len());
+        for (index, node) in chain.nodes.iter().enumerate() {
+            let first = if index == 0 { chain.skip_pages } else { 0 };
+            let Some(pages) = u32::try_from(node.pages.len())
+                .ok()
+                .and_then(|len| len.checked_sub(first))
+            else {
+                let id = export.0;
+                match self.source.exports.get(&id).map(|run| &run.phase) {
+                    None => {
+                        self.event(PoolEvent::ExportEnded { export });
+                    }
+                    Some(Phase::AtWorker) => {
+                        if let Some(run) = self.source.exports.remove(&id)
+                            && !run.answered
+                        {
+                            self.pin_refused(id, wire::ClaimReason::ChainGap);
+                        }
+                        self.event(PoolEvent::ExportEnded { export });
+                    }
+                    Some(Phase::GatheringPacked(_) | Phase::Pinned) => {}
                 }
-            })
-            .collect();
+                return;
+            };
+            records.push(ExpectedRecord {
+                key: node.key,
+                first_page: first,
+                pages,
+                row: index == last && chain.row.is_some(),
+            });
+        }
         let row = chain.row.is_some();
         let packed = vec![None; records.len()];
         self.pinned(export, records, packed, row, Pin::Gpu(chain));
@@ -301,11 +318,43 @@ impl Engine {
         );
     }
 
+    fn end_export_gather(&mut self, id: u64, refusal: Option<wire::ClaimReason>) {
+        let Some(run) = self.source.exports.get_mut(&id) else {
+            return;
+        };
+        let Phase::GatheringPacked(gather) = &mut run.phase else {
+            return;
+        };
+        let query = gather.core.query;
+        let local_pending = gather.core.local_pending;
+        let should_refuse = !run.answered && refusal.is_some();
+        if should_refuse {
+            run.answered = true;
+        }
+        if local_pending {
+            run.failed = true;
+        }
+        if let Some(ranks) = &mut self.ranks {
+            ranks.finish_query(query);
+        }
+        if should_refuse && let Some(why) = refusal {
+            self.pin_refused(id, why);
+        }
+        if !local_pending {
+            self.source.exports.remove(&id);
+        }
+    }
+
     fn fail_export_gather(&mut self, id: u64, query: u64) {
         if let Some(ranks) = &mut self.ranks {
             ranks.finish_query(query);
         }
-        if let Some(run) = self.source.exports.remove(&id)
+        if matches!(
+            self.source.exports.get(&id).map(|run| &run.phase),
+            Some(Phase::GatheringPacked(_))
+        ) {
+            self.end_export_gather(id, Some(wire::ClaimReason::ChainGap));
+        } else if let Some(run) = self.source.exports.remove(&id)
             && !run.answered
         {
             self.pin_refused(id, wire::ClaimReason::ChainGap);
@@ -366,6 +415,11 @@ impl Engine {
                 }),
             };
             if !self.submit_meta_job(job) {
+                if let Some(run) = self.source.exports.get_mut(&id)
+                    && let Phase::GatheringPacked(gather) = &mut run.phase
+                {
+                    gather.core.local_pending = false;
+                }
                 return self.fail_export_gather(id, query);
             }
             return;
@@ -382,9 +436,6 @@ impl Engine {
         let Some(run) = self.source.exports.get_mut(&id) else {
             return;
         };
-        if run.cancelled || run.lost || run.answered {
-            return;
-        }
         let Phase::GatheringPacked(gather) = &mut run.phase else {
             return;
         };
@@ -392,6 +443,10 @@ impl Engine {
             return;
         }
         gather.core.local_pending = false;
+        if run.cancelled || run.lost || run.failed || run.answered {
+            self.source.exports.remove(&id);
+            return;
+        }
         match result {
             Ok(offers) => gather.core.apply_rank0_literals(offers),
             Err(_) => return self.fail_export_gather(id, query),
@@ -425,6 +480,9 @@ impl Engine {
             if !gather.core.record_is_packed(i, world) {
                 merged.push(None);
                 continue;
+            }
+            if geometry.page_tokens == 0 {
+                return self.fail_export_gather(id, query);
             }
             let Some(first_page) = (rec.key.consumed_tokens / geometry.page_tokens)
                 .checked_sub(u64::from(rec.pages))
@@ -482,23 +540,38 @@ impl Engine {
             return;
         }
         let (page_bytes, row_bytes) = (self.st.page_record_bytes(), self.st.row_record_bytes());
-        let total: u64 = expected.iter().map(|r| u64::from(r.pages)).sum();
+        let total = expected
+            .iter()
+            .try_fold(0u64, |acc, r| acc.checked_add(u64::from(r.pages)));
         let any_packed = packed.iter().any(Option::is_some);
-        let bytes: u64 = expected
+        let bytes = expected
             .iter()
             .zip(&packed)
-            .map(|(r, offer)| match offer {
-                Some(offer) => offer.units.iter().map(|u| u.stored_length).sum(),
-                None => u64::from(r.pages) * page_bytes + if r.row { row_bytes } else { 0 },
-            })
-            .sum();
-        let valid = !expected.is_empty() && row == run.want_row;
+            .try_fold(0u64, |acc, (r, offer)| {
+                let rec_bytes = match offer {
+                    Some(offer) => offer
+                        .units
+                        .iter()
+                        .try_fold(0u64, |u_acc, u| u_acc.checked_add(u.stored_length))?,
+                    None => u64::from(r.pages)
+                        .checked_mul(page_bytes)?
+                        .checked_add(if r.row { row_bytes } else { 0 })?,
+                };
+                acc.checked_add(rec_bytes)
+            });
+        let valid = !expected.is_empty() && row == run.want_row && total.is_some();
         // A GPU export always has its staging reserved; a host export with none
-        // reserved streams.
-        let over = if matches!(pin, Pin::Gpu(_)) {
-            bytes > run.reserved
-        } else {
-            run.reserved != 0 && bytes > run.reserved
+        // reserved streams. Overflowing byte totals are treated as exceeding
+        // any reservation budget.
+        let over = match bytes {
+            None => true,
+            Some(bytes) => {
+                if matches!(pin, Pin::Gpu(_)) {
+                    bytes > run.reserved
+                } else {
+                    run.reserved != 0 && bytes > run.reserved
+                }
+            }
         };
         if run.cancelled || run.lost || run.answered || !valid || over {
             let (answered, cancelled) = (run.answered, run.cancelled);
@@ -515,11 +588,17 @@ impl Engine {
             }
             return release(self, pin);
         }
+        let total = total.expect("validated");
         let mut coverage = Coverage::new(expected.clone());
         coverage.outbound = true;
         coverage.channel_rank = (run.reference.is_some() && self.ranks.is_some()).then_some(0);
         if any_packed {
             let geometry = &self.st.scope.geometry;
+            if geometry.page_tokens == 0 {
+                self.source.exports.remove(&id);
+                self.pin_refused(id, wire::ClaimReason::ChainGap);
+                return release(self, pin);
+            }
             let ranks: Vec<_> = geometry
                 .ranks
                 .iter()
@@ -661,16 +740,8 @@ impl Engine {
                     self.pin_refused(id, wire::ClaimReason::Cancelled);
                 }
             }
-            Phase::GatheringPacked(ref gather) => {
-                let query = gather.core.query;
-                if let Some(ranks) = &mut self.ranks {
-                    ranks.finish_query(query);
-                }
-                if let Some(run) = self.source.exports.remove(&id)
-                    && !run.answered
-                {
-                    self.pin_refused(id, wire::ClaimReason::Cancelled);
-                }
+            Phase::GatheringPacked(_) => {
+                self.end_export_gather(id, Some(wire::ClaimReason::Cancelled));
             }
             Phase::Pinned => self.drive_export(id),
         }
@@ -761,15 +832,45 @@ impl Engine {
             self.fill_failed(id, spec.index);
             return false;
         };
-        if let Some(slot) = slot {
-            assert!(run.out.slots.insert(spec.index, slot).is_none());
+        if run.windows.contains_key(&spec.index)
+            || (slot.is_some() && run.out.slots.contains_key(&spec.index))
+        {
+            run.failed = true;
+            self.fill_failed(id, spec.index);
+            return false;
         }
         let record = spec.record as usize;
         let first = spec.first_page as usize;
         let count = spec.page_count as usize;
         match run.pin.as_ref().expect("pinned") {
             Pin::Gpu(chain) => {
-                let node = &chain.nodes[record];
+                let Some(node) = chain.nodes.get(record) else {
+                    run.failed = true;
+                    self.fill_failed(id, spec.index);
+                    return false;
+                };
+                let Some(page_bytes_usize) = usize::try_from(page_bytes).ok() else {
+                    run.failed = true;
+                    self.fill_failed(id, spec.index);
+                    return false;
+                };
+                let Some(row_address) = count
+                    .checked_mul(page_bytes_usize)
+                    .and_then(|offset| address.checked_add(offset))
+                else {
+                    run.failed = true;
+                    self.fill_failed(id, spec.index);
+                    return false;
+                };
+                if first
+                    .checked_add(count)
+                    .is_none_or(|end| end > node.pages.len())
+                    || (spec.row && chain.row.is_none())
+                {
+                    run.failed = true;
+                    self.fill_failed(id, spec.index);
+                    return false;
+                }
                 let jobs = super::super::agent::jobs_of(
                     Direction::Out,
                     spec.index,
@@ -777,10 +878,21 @@ impl Engine {
                     spec.row,
                     |i| node.pages[first + i],
                     chain.row,
-                    |i| address + i * page_bytes as usize,
-                    address + count * page_bytes as usize,
+                    |i| address + i * page_bytes_usize,
+                    row_address,
                 );
-                run.out.jobs_outstanding += jobs.len() as u32;
+                let Some(new_outstanding) = u32::try_from(jobs.len())
+                    .ok()
+                    .and_then(|n| run.out.jobs_outstanding.checked_add(n))
+                else {
+                    run.failed = true;
+                    self.fill_failed(id, spec.index);
+                    return false;
+                };
+                if let Some(slot) = slot {
+                    run.out.slots.insert(spec.index, slot);
+                }
+                run.out.jobs_outstanding = new_outstanding;
                 run.windows.insert(spec.index, spec.clone());
                 let sent = run.out.fan_out(self.ranks.as_mut(), spec.clone());
                 run.failed |= sent.is_err();
@@ -797,6 +909,9 @@ impl Engine {
             Pin::Host(pin) => {
                 let pin = pin.clone();
                 let is_packed = spec.packed.is_some();
+                if let Some(slot) = slot {
+                    run.out.slots.insert(spec.index, slot);
+                }
                 run.windows.insert(spec.index, spec.clone());
                 let first_page = if spec.page_count == 0 && spec.row {
                     record_end.unwrap_or(spec.first_page)
@@ -833,15 +948,18 @@ impl Engine {
                         }
                     }),
                 );
-                run.failed |= run.out.fan_out(self.ranks.as_mut(), spec.clone()).is_err();
                 if !self.submit_fill(job) {
                     let run = self.source.exports.get_mut(&id).expect("present");
-                    run.out.jobs_outstanding -= 1;
+                    run.out.jobs_outstanding = run.out.jobs_outstanding.saturating_sub(1);
                     run.out.host_filling.remove(&spec.index);
+                    run.windows.remove(&spec.index);
+                    run.out.slots.remove(&spec.index);
                     run.failed = true;
                     self.fill_failed(id, spec.index);
-                    return true;
+                    return false;
                 }
+                let run = self.source.exports.get_mut(&id).expect("present");
+                run.failed |= run.out.fan_out(self.ranks.as_mut(), spec.clone()).is_err();
             }
         }
         true
@@ -876,17 +994,22 @@ impl Engine {
         run.out.jobs_outstanding = run.out.jobs_outstanding.saturating_sub(1);
         let spec = run.windows.get(&window).cloned();
         let failed_before = run.failed;
+        let stopped = run.cancelled || run.lost;
         match (result, spec) {
             (Ok(()), Some(spec)) => {
                 if self.window_still_running(export, window) {
                     return;
                 }
-                if !failed_before {
+                if stopped {
+                    if let Some(run) = self.source.exports.get_mut(&export) {
+                        run.windows.remove(&window);
+                    }
+                } else if !failed_before {
                     self.fill_done(export, spec, None);
                 }
             }
             (Err(_), _) | (_, None) => {
-                if !failed_before {
+                if !failed_before && !stopped {
                     if let Some(run) = self.source.exports.get_mut(&export) {
                         run.failed = true;
                     }
@@ -908,6 +1031,15 @@ impl Engine {
         let Some(run) = self.source.exports.get_mut(&export) else {
             return;
         };
+        if run.cancelled || run.lost {
+            if !self.window_still_running(export, index)
+                && let Some(run) = self.source.exports.get_mut(&export)
+            {
+                run.windows.remove(&index);
+                run.out.host_sums.remove(&index);
+            }
+            return;
+        }
         if run.failed {
             self.fill_failed(export, index);
         } else if let Some(spec) = run.windows.get(&index).cloned() {
@@ -940,14 +1072,28 @@ impl Engine {
     /// The window's bytes are in place: tell the manager, with the persisted
     /// checksums for a host source and fresh ones for a GPU source.
     fn fill_done(&mut self, export: u64, spec: wire::WindowSpec, persisted: Option<Checksums>) {
-        let on_channel = self
-            .source
-            .exports
-            .get(&export)
-            .is_some_and(|run| run.reference.is_some());
+        let Some(run) = self.source.exports.get(&export) else {
+            return;
+        };
+        if run.failed || run.cancelled || run.lost {
+            return;
+        }
+        let on_channel = run.reference.is_some();
         let sums = persisted
             .map(Ok)
-            .unwrap_or_else(|| self.window_sums(spec.clone(), on_channel));
+            .unwrap_or_else(|| self.window_sums(spec.clone(), on_channel))
+            .and_then(|sums| {
+                if spec.packed.is_none()
+                    && (sums.pages.len() != spec.page_count as usize
+                        || sums.row.is_some() != spec.row)
+                {
+                    Err(crate::Error::new(
+                        "an export window's checksums are missing",
+                    ))
+                } else {
+                    Ok(sums)
+                }
+            });
         let result = sums.and_then(|sums| {
             let run = self.source.exports.get_mut(&export).expect("present");
             run.windows.remove(&spec.index);
@@ -1080,15 +1226,14 @@ impl Engine {
         for (id, query) in late {
             // The manager has given up; the worker's late answer is discarded
             // and its pin, if any, released.
-            if let Some(query) = query {
-                if let Some(ranks) = &mut self.ranks {
-                    ranks.finish_query(query);
+            if query.is_some() {
+                self.end_export_gather(id, Some(wire::ClaimReason::SourceBusy));
+            } else {
+                if let Some(run) = self.source.exports.get_mut(&id) {
+                    run.answered = true;
                 }
-                self.source.exports.remove(&id);
-            } else if let Some(run) = self.source.exports.get_mut(&id) {
-                run.answered = true;
+                self.pin_refused(id, wire::ClaimReason::SourceBusy);
             }
-            self.pin_refused(id, wire::ClaimReason::SourceBusy);
         }
     }
 
@@ -1107,12 +1252,8 @@ impl Engine {
                     self.shared.withdraw_export(ExportId(id));
                     self.source.exports.remove(&id);
                 }
-                Phase::GatheringPacked(gather) => {
-                    let query = gather.core.query;
-                    if let Some(ranks) = &mut self.ranks {
-                        ranks.finish_query(query);
-                    }
-                    self.source.exports.remove(&id);
+                Phase::GatheringPacked(_) => {
+                    self.end_export_gather(id, None);
                 }
                 Phase::Pinned => {
                     self.drive_export(id);
@@ -1145,5 +1286,521 @@ impl Engine {
         }
         // The pins stay: their copies may still be reading the pages.
         std::mem::forget(std::mem::take(&mut self.source.exports));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ExportNode, PageId, StateSlotId,
+        pool::{
+            HostChain, HostRecord,
+            engine::tests::{PAGE, ROW, Rig, export_request, key},
+            shared::Command,
+            wire::server_message::M as In,
+        },
+    };
+
+    struct OverflowPackedPin {
+        chain: HostChain,
+        offer: wire::PackedOffer,
+    }
+
+    impl HostPin for OverflowPackedPin {
+        fn chain(&self) -> &HostChain {
+            &self.chain
+        }
+
+        fn packed_offer_for(&self, index: usize) -> Option<wire::PackedOffer> {
+            (index == 0).then(|| self.offer.clone())
+        }
+
+        fn read(&mut self, _window: &HostWindow, _dst: &mut [u8]) -> crate::Result<Checksums> {
+            unreachable!()
+        }
+    }
+
+    struct MissingRowExportPin {
+        chain: HostChain,
+    }
+
+    impl HostPin for MissingRowExportPin {
+        fn chain(&self) -> &HostChain {
+            &self.chain
+        }
+
+        fn read(&mut self, window: &HostWindow, dst: &mut [u8]) -> crate::Result<Checksums> {
+            dst.fill(0x3c);
+            Ok(Checksums {
+                pages: vec![0x22; window.page_count as usize],
+                row: None,
+            })
+        }
+    }
+
+    fn insert_gathering_export(rig: &mut Rig, id: u64, query: u64, local_pending: bool) {
+        let _ = rig.send(export_request(id, 1 << 20));
+        rig.events();
+        let mut core = PackedGather::new(query, 2, vec![(false, None)]);
+        core.pending.clear();
+        core.local_pending = local_pending;
+        let run = rig.engine.source.exports.get_mut(&id).expect("present");
+        run.phase = Phase::GatheringPacked(GatherExport {
+            core,
+            expected: vec![ExpectedRecord {
+                key: key(64, 1),
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            row: true,
+        });
+    }
+
+    #[test]
+    fn pinned_rejects_invalid_skip_pages_and_preserves_active_export_on_duplicate_pin() {
+        let mut rig = Rig::new();
+        rig.open();
+
+        // 1. skip_pages > node.pages.len() during AtWorker refuses ChainGap and releases GPU pin.
+        let _ = rig.send(export_request(11, 1 << 20));
+        rig.events();
+        let out = rig.command(Command::ExportPinned {
+            export: ExportId(11),
+            chain: ExportChain {
+                nodes: vec![ExportNode {
+                    key: key(64, 1),
+                    pages: vec![PageId(1)],
+                }],
+                skip_pages: 5,
+                row: Some(StateSlotId(0)),
+            },
+        });
+        assert!(out.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::PinAck(p))
+                if p.export_id == 11
+                    && p.result == wire::PinResult::Refused as i32
+                    && p.refusal == wire::ClaimReason::ChainGap as i32
+        )));
+        assert_eq!(
+            rig.events()
+                .iter()
+                .filter(
+                    |e| matches!(e, PoolEvent::ExportEnded { export } if *export == ExportId(11))
+                )
+                .count(),
+            1
+        );
+        assert!(!rig.engine.source.exports.contains_key(&11));
+
+        // 2. Duplicate ExportPinned (valid or invalid skip_pages) while an active GPU fill is
+        //    in flight must neither remove the export nor prematurely release its GPU pin.
+        let _ = rig.send(export_request(12, 1 << 20));
+        rig.events();
+        let valid_chain = ExportChain {
+            nodes: vec![ExportNode {
+                key: key(64, 1),
+                pages: vec![PageId(1)],
+            }],
+            skip_pages: 0,
+            row: Some(StateSlotId(0)),
+        };
+        let _ = rig.command(Command::ExportPinned {
+            export: ExportId(12),
+            chain: valid_chain.clone(),
+        });
+        rig.copier
+            .lock()
+            .unwrap()
+            .gpu_pages
+            .insert(1, vec![0xaa; PAGE as usize]);
+        rig.copier
+            .lock()
+            .unwrap()
+            .gpu_rows
+            .insert(0, vec![0xbb; ROW as usize]);
+        let _ = rig.send(In::ExportFill(wire::ExportFill {
+            export_id: 12,
+            windows: vec![wire::WindowSpec {
+                packed: None,
+                index: 0,
+                region: wire::Region::Staging as i32,
+                offset: 0,
+                length: PAGE + ROW,
+                record: 0,
+                first_page: 0,
+                page_count: 1,
+                row: true,
+            }],
+        }));
+        rig.events();
+
+        // Both a duplicate valid pin and a duplicate invalid-skip_pages pin are ignored.
+        let _ = rig.command(Command::ExportPinned {
+            export: ExportId(12),
+            chain: valid_chain,
+        });
+        let _ = rig.command(Command::ExportPinned {
+            export: ExportId(12),
+            chain: ExportChain {
+                nodes: vec![ExportNode {
+                    key: key(64, 1),
+                    pages: vec![PageId(1)],
+                }],
+                skip_pages: 99,
+                row: Some(StateSlotId(0)),
+            },
+        });
+        assert!(
+            rig.events().is_empty(),
+            "duplicate pin while active must not emit ExportEnded before drain"
+        );
+        assert!(rig.engine.source.exports.contains_key(&12));
+
+        // Completing the in-flight D2H finishes the export and releases the GPU pin once.
+        let out = rig.drain_copies();
+        assert!(out.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::ExportEnd(e))
+                if e.export_id == 12
+                    && e.status == wire::ExportEndStatus::ExportComplete as i32
+                    && e.fence == wire::FenceOutcome::Drained as i32
+        )));
+        assert_eq!(
+            rig.events()
+                .iter()
+                .filter(
+                    |e| matches!(e, PoolEvent::ExportEnded { export } if *export == ExportId(12))
+                )
+                .count(),
+            1
+        );
+        assert!(!rig.engine.source.exports.contains_key(&12));
+    }
+
+    #[test]
+    fn pinned_rejects_overflowing_packed_and_unpacked_byte_totals() {
+        let mut rig = Rig::new();
+        rig.open();
+        rig.engine.sess.as_mut().unwrap().codec = Some(wire::CodecCaps::default());
+
+        // 1. Packed unit stored_length sum overflowing u64::MAX must refuse NoWindows, not wrap.
+        let _ = rig.send(export_request(21, 1024));
+        rig.events();
+        let pin = OverflowPackedPin {
+            chain: HostChain {
+                records: vec![HostRecord {
+                    key: key(64, 1),
+                    first_page: 0,
+                    pages: 1,
+                    row: true,
+                }],
+                total_pages: 1,
+                row: true,
+            },
+            offer: wire::PackedOffer {
+                first_page: 0,
+                units: vec![
+                    wire::PackedUnit {
+                        stored_length: u64::MAX,
+                        ..Default::default()
+                    },
+                    wire::PackedUnit {
+                        stored_length: 1,
+                        ..Default::default()
+                    },
+                ],
+            },
+        };
+        let out = rig.command(Command::HostPinned {
+            export: ExportId(21),
+            pin: Box::new(pin),
+        });
+        assert!(out.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::PinAck(p))
+                if p.export_id == 21
+                    && p.result == wire::PinResult::Refused as i32
+                    && p.refusal == wire::ClaimReason::NoWindows as i32
+        )));
+        assert!(!rig.engine.source.exports.contains_key(&21));
+
+        // 2. Streaming host export (reserved=0) with overflowing packed byte total refuses NoWindows.
+        let pin2 = MissingRowExportPin {
+            chain: HostChain {
+                records: vec![HostRecord {
+                    key: key(64, 1),
+                    first_page: 0,
+                    pages: 1,
+                    row: true,
+                }],
+                total_pages: 1,
+                row: true,
+            },
+        };
+        let mut overflow_offer = wire::PackedOffer {
+            first_page: 0,
+            units: vec![
+                wire::PackedUnit {
+                    stored_length: u64::MAX,
+                    ..Default::default()
+                },
+                wire::PackedUnit {
+                    stored_length: 2,
+                    ..Default::default()
+                },
+            ],
+        };
+        let _ = rig.send(export_request(23, 0));
+        rig.events();
+        rig.engine.pinned(
+            ExportId(23),
+            vec![ExpectedRecord {
+                key: key(64, 1),
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            vec![Some(std::mem::take(&mut overflow_offer))],
+            true,
+            Pin::Host(Arc::new(Mutex::new(Box::new(pin2)))),
+        );
+        let out2 = rig.engine.take_out();
+        assert!(out2.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::PinAck(p))
+                if p.export_id == 23
+                    && p.result == wire::PinResult::Refused as i32
+                    && p.refusal == wire::ClaimReason::NoWindows as i32
+        )));
+        assert!(!rig.engine.source.exports.contains_key(&23));
+
+        // 3. Unpacked pages * page_bytes overflow must refuse NoWindows rather than wrap.
+        let mut huge_st = (*rig.engine.st).clone();
+        huge_st.scope.geometry.page_record_bytes = u64::MAX / 2;
+        rig.engine.st = Arc::new(huge_st);
+        let _ = rig.send(export_request(24, 1024));
+        rig.events();
+        let pin3 = MissingRowExportPin {
+            chain: HostChain {
+                records: vec![HostRecord {
+                    key: key(192, 3),
+                    first_page: 0,
+                    pages: 3,
+                    row: true,
+                }],
+                total_pages: 3,
+                row: true,
+            },
+        };
+        rig.engine.pinned(
+            ExportId(24),
+            vec![ExpectedRecord {
+                key: key(192, 3),
+                first_page: 0,
+                pages: 3,
+                row: true,
+            }],
+            vec![None],
+            true,
+            Pin::Host(Arc::new(Mutex::new(Box::new(pin3)))),
+        );
+        let out3 = rig.engine.take_out();
+        assert!(out3.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::PinAck(p))
+                if p.export_id == 24
+                    && p.result == wire::PinResult::Refused as i32
+                    && p.refusal == wire::ClaimReason::NoWindows as i32
+        )));
+        assert!(!rig.engine.source.exports.contains_key(&24));
+    }
+
+    #[test]
+    fn export_gather_cancel_timeout_and_session_loss_wait_for_meta_job_drain() {
+        let mut rig = Rig::new();
+        rig.open();
+
+        // 1. Cancel during pending MetaJob emits PinAck(Cancelled) once and waits for drain.
+        insert_gathering_export(&mut rig, 31, 701, true);
+        let out = rig.send(In::ExportCancel(wire::ExportCancel {
+            export_id: 31,
+            reason: 0,
+        }));
+        assert_eq!(
+            out.iter()
+                .filter(|m| matches!(
+                    &m.m,
+                    Some(Out::PinAck(p))
+                        if p.export_id == 31
+                            && p.refusal == wire::ClaimReason::Cancelled as i32
+                ))
+                .count(),
+            1
+        );
+        assert!(rig.engine.source.exports.contains_key(&31));
+        assert!(rig.engine.source.busy());
+
+        // Duplicate ExportCancel while waiting on MetaJob must not double-emit PinAck or ExportEnd.
+        let dup = rig.send(In::ExportCancel(wire::ExportCancel {
+            export_id: 31,
+            reason: 0,
+        }));
+        assert!(
+            dup.is_empty(),
+            "duplicate cancel must be silent while draining"
+        );
+
+        // Stale query is ignored; matching MetaJob completion cleans up the export.
+        rig.engine.on_export_meta_done(31, 999, Ok(Vec::new()));
+        assert!(rig.engine.source.busy());
+        rig.engine.on_export_meta_done(31, 701, Ok(Vec::new()));
+        assert!(!rig.engine.source.exports.contains_key(&31));
+        assert!(!rig.engine.source.busy());
+
+        // 2. Deadline expiry during pending MetaJob emits PinAck(SourceBusy) once and waits.
+        insert_gathering_export(&mut rig, 32, 702, true);
+        let out = rig.tick(Duration::from_secs(60));
+        assert_eq!(
+            out.iter()
+                .filter(|m| matches!(
+                    &m.m,
+                    Some(Out::PinAck(p))
+                        if p.export_id == 32
+                            && p.refusal == wire::ClaimReason::SourceBusy as i32
+                ))
+                .count(),
+            1
+        );
+        assert!(rig.engine.source.exports.contains_key(&32));
+        assert!(rig.engine.source.busy());
+        rig.engine.on_export_meta_done(32, 702, Ok(Vec::new()));
+        assert!(!rig.engine.source.exports.contains_key(&32));
+        assert!(!rig.engine.source.busy());
+
+        // 3. Session loss during pending MetaJob waits for MetaJob drain before clearing busy.
+        insert_gathering_export(&mut rig, 33, 703, true);
+        rig.engine.source_lost();
+        assert!(rig.engine.take_out().is_empty());
+        assert!(rig.engine.source.exports.contains_key(&33));
+        assert!(rig.engine.source.busy());
+        rig.engine.on_export_meta_done(33, 703, Ok(Vec::new()));
+        assert!(!rig.engine.source.exports.contains_key(&33));
+        assert!(!rig.engine.source.busy());
+    }
+
+    #[test]
+    fn cancelled_export_suppresses_window_filled_and_missing_row_checksum_fails() {
+        let mut rig = Rig::new();
+        rig.open();
+
+        // 1. GPU export cancelled while D2H is in flight must not emit WindowFilled on drain.
+        let _ = rig.send(export_request(41, 1 << 20));
+        rig.events();
+        let _ = rig.command(Command::ExportPinned {
+            export: ExportId(41),
+            chain: ExportChain {
+                nodes: vec![ExportNode {
+                    key: key(64, 1),
+                    pages: vec![PageId(1)],
+                }],
+                skip_pages: 0,
+                row: Some(StateSlotId(0)),
+            },
+        });
+        rig.copier
+            .lock()
+            .unwrap()
+            .gpu_pages
+            .insert(1, vec![0xaa; PAGE as usize]);
+        rig.copier
+            .lock()
+            .unwrap()
+            .gpu_rows
+            .insert(0, vec![0xbb; ROW as usize]);
+        let _ = rig.send(In::ExportFill(wire::ExportFill {
+            export_id: 41,
+            windows: vec![wire::WindowSpec {
+                packed: None,
+                index: 0,
+                region: wire::Region::Staging as i32,
+                offset: 0,
+                length: PAGE + ROW,
+                record: 0,
+                first_page: 0,
+                page_count: 1,
+                row: true,
+            }],
+        }));
+        let _ = rig.send(In::ExportCancel(wire::ExportCancel {
+            export_id: 41,
+            reason: 0,
+        }));
+        let out = rig.drain_copies();
+        assert!(
+            !out.iter()
+                .any(|m| matches!(m.m, Some(Out::WindowFilled(_)))),
+            "cancelled export must not emit WindowFilled after D2H drains"
+        );
+        assert!(out.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::ExportEnd(e))
+                if e.export_id == 41
+                    && e.status == wire::ExportEndStatus::ExportReleased as i32
+                    && e.fence == wire::FenceOutcome::Drained as i32
+        )));
+
+        // 2. Host export omitting row checksum for a row-bearing window fails with FillFailed.
+        let _ = rig.send(export_request(42, 1 << 20));
+        rig.events();
+        let _ = rig.command(Command::HostPinned {
+            export: ExportId(42),
+            pin: Box::new(MissingRowExportPin {
+                chain: HostChain {
+                    records: vec![HostRecord {
+                        key: key(64, 2),
+                        first_page: 0,
+                        pages: 1,
+                        row: true,
+                    }],
+                    total_pages: 1,
+                    row: true,
+                },
+            }),
+        });
+        let _ = rig.send(In::ExportFill(wire::ExportFill {
+            export_id: 42,
+            windows: vec![wire::WindowSpec {
+                packed: None,
+                index: 0,
+                region: wire::Region::Staging as i32,
+                offset: 0,
+                length: PAGE + ROW,
+                record: 0,
+                first_page: 0,
+                page_count: 1,
+                row: true,
+            }],
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut all_out = Vec::new();
+        while rig.engine.source.exports.contains_key(&42) && Instant::now() < deadline {
+            rig.engine.pump(rig.now);
+            all_out.extend(rig.engine.take_out());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!rig.engine.source.exports.contains_key(&42));
+        assert!(all_out.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::WindowFilled(w))
+                if w.export_id == 42 && w.status == wire::FillStatus::FillFailed as i32
+        )));
+        assert!(all_out.iter().any(|m| matches!(
+            &m.m,
+            Some(Out::ExportEnd(e))
+                if e.export_id == 42 && e.status == wire::ExportEndStatus::ExportFailed as i32
+        )));
     }
 }
