@@ -2222,7 +2222,7 @@ impl NativeModel {
             // Reservations cover all ranks and must exist before parallel mapping.
             if overlap_host_alloc {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes));
-                model.ranks[0].reserve(&cores[0])?;
+                model.ranks[0].reserve_for(cores)?;
                 model.parallel(cores, files, |rank, core, _| {
                     rank.allocate_device(core, &phase)
                 })?;
@@ -2242,7 +2242,7 @@ impl NativeModel {
                 ));
             } else {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
-                model.ranks[0].reserve(&cores[0])?;
+                model.ranks[0].reserve_for(cores)?;
                 model.parallel(cores, files, |rank, core, _| {
                     rank.allocate(core, &phase)
                 })?;
