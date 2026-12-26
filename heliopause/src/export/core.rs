@@ -879,6 +879,7 @@ fn publish_payload_with_fd_limits(
                         cache_root.as_ref(),
                         &mut leases,
                         root_atom_dir,
+                        no_weights,
                     )
                 })
                 .transpose()?
@@ -1267,12 +1268,84 @@ fn materialize_pieces(
     materialize_pieces_to_file(pieces, nbytes, file, path)
 }
 
+/// Streams concatenated file slices sequentially while holding at most one
+/// open file handle at a time.
+struct PiecesReader<'a> {
+    pieces: &'a [FileSource],
+    index: usize,
+    current: Option<std::io::Take<File>>,
+}
+
+impl<'a> PiecesReader<'a> {
+    fn new(pieces: &'a [FileSource]) -> Self {
+        Self {
+            pieces,
+            index: 0,
+            current: None,
+        }
+    }
+}
+
+impl std::io::Read for PiecesReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Seek as _;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(cur) = self.current.as_mut() {
+                let n = match cur.read(buf) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Err(err),
+                    Err(err) => {
+                        self.current = None;
+                        self.index = self.pieces.len();
+                        return Err(err);
+                    }
+                };
+                if n > 0 {
+                    return Ok(n);
+                }
+                if cur.limit() != 0 {
+                    self.current = None;
+                    self.index = self.pieces.len();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "payload source piece truncated before declared length",
+                    ));
+                }
+                self.current = None;
+            }
+            let Some(piece) = self.pieces.get(self.index) else {
+                return Ok(0);
+            };
+            self.index += 1;
+            if piece.nbytes == 0 {
+                continue;
+            }
+            let mut file = match File::open(&piece.path) {
+                Ok(file) => file,
+                Err(err) => {
+                    self.index = self.pieces.len();
+                    return Err(err);
+                }
+            };
+            if let Err(err) = file.seek(std::io::SeekFrom::Start(piece.offset)) {
+                self.index = self.pieces.len();
+                return Err(err);
+            }
+            self.current = Some(file.take(piece.nbytes));
+        }
+    }
+}
+
 fn resolve_payload_source(
     payload: &[FilePart],
     span: &wire::Span,
     staging: &Path,
     name: &str,
     cache: Option<(&helios_core::core::cache::Root, &LeaseMap)>,
+    allow_cache_insert: bool,
 ) -> Result<ResolvedPlane> {
     use helios_core::core::{container::Slice, export::pin_file};
     let pieces = locate(payload, span)?;
@@ -1291,12 +1364,27 @@ fn resolve_payload_source(
         {
             return Ok(((id, span.nbytes, existing.slice().clone()), None));
         }
-        if let Some(object) = root.payload(id)?
-            && object.length() == span.nbytes
-        {
-            let slice = object.slice().clone();
-            return Ok(((id, span.nbytes, slice), Some(object)));
+        if let Some(object) = root.payload(id)? {
+            if object.length() == span.nbytes {
+                let slice = object.slice().clone();
+                return Ok(((id, span.nbytes, slice), Some(object)));
+            }
+            if !allow_cache_insert {
+                return Err(invalid(format!(
+                    "object {id} holds {} bytes, expected {} ({name})",
+                    object.length(),
+                    span.nbytes,
+                )));
+            }
         }
+        if !allow_cache_insert {
+            return Err(invalid(format!(
+                "no-weights export is missing cached payload {id} ({name})"
+            )));
+        }
+        let object = root.insert_payload(id, span.nbytes, PiecesReader::new(&pieces))?;
+        let slice = object.slice().clone();
+        return Ok(((id, span.nbytes, slice), Some(object)));
     }
     let (id, nbytes, path) = materialize_pieces(&pieces, span.nbytes, staging, name)?;
     Ok(((id, nbytes, pin_file(&path, nbytes)?), None))
@@ -1315,6 +1403,7 @@ fn payload_source(
         staging,
         name,
         cache.as_ref().map(|(root, leases)| (*root, &**leases)),
+        true,
     )?;
     let source = match (cache, opened) {
         (Some((_, leases)), Some(object)) => {
@@ -1797,7 +1886,7 @@ fn core_engram(
     leases: &mut LeaseMap,
 ) -> Result<helios_core::core::schema::wire::Engram> {
     core_engram_with_atoms(
-        engram, payload, staging, deployment, installed, cache, leases, None,
+        engram, payload, staging, deployment, installed, cache, leases, None, false,
     )
 }
 
@@ -1811,6 +1900,7 @@ fn core_engram_with_atoms(
     cache: Option<&helios_core::core::cache::Root>,
     leases: &mut LeaseMap,
     atom_dir: Option<&Path>,
+    no_weights: bool,
 ) -> Result<helios_core::core::schema::wire::Engram> {
     use helios_core::core::schema::wire as pwire;
 
@@ -1964,6 +2054,7 @@ fn core_engram_with_atoms(
                 staging,
                 &job.staging_name,
                 cache.map(|root| (root, existing_leases)),
+                !no_weights,
             )?;
             Ok(((id, nbytes, slice.into()), opened))
         },
@@ -4868,6 +4959,378 @@ mod payload_export_tests {
     }
 
     #[test]
+    fn payload_source_streams_fragmented_range_directly_into_cache_without_staging() {
+        use helios_core::core::{PayloadId, cache::Root};
+        let base = tempfile::tempdir().unwrap();
+        let first = base.path().join("first.bin");
+        let second = base.path().join("second.bin");
+        let third = base.path().join("third.bin");
+        fs::write(&first, b"xxabcdyy").unwrap();
+        fs::write(&second, b"zefghzz").unwrap();
+        fs::write(&third, b"0123ijk45").unwrap();
+        let parts = [
+            FilePart {
+                offset: 100,
+                source: FileSource {
+                    path: first,
+                    offset: 2,
+                    nbytes: 4,
+                },
+            },
+            FilePart {
+                offset: 104,
+                source: FileSource {
+                    path: second,
+                    offset: 1,
+                    nbytes: 4,
+                },
+            },
+            FilePart {
+                offset: 108,
+                source: FileSource {
+                    path: third,
+                    offset: 4,
+                    nbytes: 3,
+                },
+            },
+        ];
+        let span = wire::Span {
+            offset: 102,
+            nbytes: 9,
+            ..Default::default()
+        };
+        let root = Root::open(base.path().join("cache")).unwrap();
+        let staging = base.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let expected = b"cdefghijk";
+        let expected_id = PayloadId::of(expected);
+        assert!(root.payload(expected_id).unwrap().is_none());
+
+        let mut leases = BTreeMap::new();
+        let (id, nbytes, source) = payload_source(
+            &parts,
+            &span,
+            &staging,
+            "joined",
+            Some((&root, &mut leases)),
+        )
+        .unwrap();
+        assert_eq!(id, expected_id);
+        assert_eq!(nbytes, expected.len() as u64);
+        assert_eq!(
+            fs::read_dir(&staging).unwrap().count(),
+            0,
+            "direct-to-cache streaming must leave export staging empty"
+        );
+        assert!(leases.contains_key(&expected_id));
+
+        let mut bytes = [0u8; 9];
+        source.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, expected);
+
+        let cached = root
+            .payload(expected_id)
+            .unwrap()
+            .expect("payload must be installed in core_cache");
+        assert_eq!(cached.length(), expected.len() as u64);
+        let mut cached_bytes = [0u8; 9];
+        cached.slice().read_at(0, &mut cached_bytes).unwrap();
+        assert_eq!(&cached_bytes, expected);
+    }
+
+    #[test]
+    fn resolve_payload_source_reuses_existing_lease_and_cached_blob_without_rewriting() {
+        use helios_core::core::{PayloadId, cache::Root};
+        let base = tempfile::tempdir().unwrap();
+        let first = base.path().join("first.bin");
+        let second = base.path().join("second.bin");
+        fs::write(&first, b"xxabcdyy").unwrap();
+        fs::write(&second, b"zefghzz").unwrap();
+        let parts = [
+            FilePart {
+                offset: 100,
+                source: FileSource {
+                    path: first,
+                    offset: 2,
+                    nbytes: 4,
+                },
+            },
+            FilePart {
+                offset: 104,
+                source: FileSource {
+                    path: second,
+                    offset: 1,
+                    nbytes: 4,
+                },
+            },
+        ];
+        let span = wire::Span {
+            offset: 102,
+            nbytes: 4,
+            ..Default::default()
+        };
+        let root = Root::open(base.path().join("cache")).unwrap();
+        let staging = base.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let expected_id = PayloadId::of(b"cdef");
+
+        let mut leases = BTreeMap::new();
+        let ((id1, nbytes1, slice1), opened1) = resolve_payload_source(
+            &parts,
+            &span,
+            &staging,
+            "joined",
+            Some((&root, &leases)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(id1, expected_id);
+        assert_eq!(nbytes1, 4);
+        let object1 = opened1.expect("initial miss must insert and return a cache lease");
+        let blob_path = object1.path().to_path_buf();
+        #[cfg(unix)]
+        let initial_file_id = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&blob_path).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let mut bytes = [0u8; 4];
+        slice1.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"cdef");
+        leases.insert(id1, object1);
+
+        // Repeat with populated leases: must hit existing_leases without opening or rewriting.
+        let ((id2, nbytes2, slice2), opened2) = resolve_payload_source(
+            &parts,
+            &span,
+            &staging,
+            "joined",
+            Some((&root, &leases)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(id2, expected_id);
+        assert_eq!(nbytes2, 4);
+        assert!(opened2.is_none(), "existing lease hit must not reopen or rewrite");
+        slice2.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"cdef");
+
+        // Repeat with empty leases: must hit root.payload(id) without rewriting the blob.
+        let empty_leases = BTreeMap::new();
+        let ((id3, nbytes3, slice3), opened3) = resolve_payload_source(
+            &parts,
+            &span,
+            &staging,
+            "joined",
+            Some((&root, &empty_leases)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(id3, expected_id);
+        assert_eq!(nbytes3, 4);
+        let object3 = opened3.expect("cache hit with empty leases must return a lease");
+        assert_eq!(object3.path(), blob_path.as_path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&blob_path).unwrap();
+            assert_eq!((meta.dev(), meta.ino()), initial_file_id);
+        }
+        slice3.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"cdef");
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pieces_reader_rejects_truncated_source_piece_with_unexpected_eof() {
+        use std::io::Read as _;
+        let base = tempfile::tempdir().unwrap();
+        let truncated = base.path().join("truncated.bin");
+        let tail = base.path().join("tail.bin");
+        fs::write(&truncated, b"abcd").unwrap();
+        fs::write(&tail, b"efgh").unwrap();
+
+        let pieces = [
+            FileSource {
+                path: truncated.clone(),
+                offset: 0,
+                nbytes: 8,
+            },
+            FileSource {
+                path: tail.clone(),
+                offset: 0,
+                nbytes: 4,
+            },
+        ];
+        let mut reader = PiecesReader::new(&pieces);
+        let mut out = Vec::new();
+        let err = reader
+            .read_to_end(&mut out)
+            .expect_err("truncated source piece must fail with UnexpectedEof");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            out, b"abcd",
+            "reader must not silently advance to the next piece after truncation"
+        );
+        // Sticky error: subsequent reads must return EOF rather than advancing to piece 1.
+        let mut after_eof = [0u8; 8];
+        assert_eq!(
+            reader.read(&mut after_eof).unwrap(),
+            0,
+            "reader must stay terminated after UnexpectedEof"
+        );
+
+        // Terminal open error is also sticky and must not advance to a later piece.
+        let missing_first = [
+            FileSource {
+                path: base.path().join("missing.bin"),
+                offset: 0,
+                nbytes: 4,
+            },
+            FileSource {
+                path: tail.clone(),
+                offset: 0,
+                nbytes: 4,
+            },
+        ];
+        let mut missing_reader = PiecesReader::new(&missing_first);
+        let open_err = missing_reader
+            .read(&mut after_eof)
+            .expect_err("missing piece must fail");
+        assert_eq!(open_err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            missing_reader.read(&mut after_eof).unwrap(),
+            0,
+            "reader must stay terminated after File::open error"
+        );
+
+        // Zero-length buffer reads (initial and mid-piece) return Ok(0) without triggering
+        // UnexpectedEof, and a zero-byte piece is skipped without opening its path.
+        let intact = [
+            FileSource {
+                path: truncated,
+                offset: 0,
+                nbytes: 4,
+            },
+            FileSource {
+                path: base.path().join("never-opened-zero-piece.bin"),
+                offset: 0,
+                nbytes: 0,
+            },
+            FileSource {
+                path: tail,
+                offset: 0,
+                nbytes: 4,
+            },
+        ];
+        let mut reader = PiecesReader::new(&intact);
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut prefix = [0u8; 2];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"ab");
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut exact = prefix.to_vec();
+        reader.read_to_end(&mut exact).unwrap();
+        assert_eq!(exact, b"abcdefgh");
+    }
+
+    #[test]
+    fn resolve_payload_source_rejects_uncached_fragmented_range_when_insert_disallowed() {
+        use helios_core::core::{PayloadId, cache::Root};
+        let base = tempfile::tempdir().unwrap();
+        let first = base.path().join("first.bin");
+        let second = base.path().join("second.bin");
+        fs::write(&first, b"xxabcdyy").unwrap();
+        fs::write(&second, b"zefghzz").unwrap();
+        let parts = [
+            FilePart {
+                offset: 100,
+                source: FileSource {
+                    path: first,
+                    offset: 2,
+                    nbytes: 4,
+                },
+            },
+            FilePart {
+                offset: 104,
+                source: FileSource {
+                    path: second,
+                    offset: 1,
+                    nbytes: 4,
+                },
+            },
+        ];
+        let span = wire::Span {
+            offset: 102,
+            nbytes: 4,
+            ..Default::default()
+        };
+        let root = Root::open(base.path().join("cache")).unwrap();
+        let staging = base.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let leases = BTreeMap::new();
+        let expected_id = PayloadId::of(b"cdef");
+
+        let err = match resolve_payload_source(
+            &parts,
+            &span,
+            &staging,
+            "engram-0-w.payload",
+            Some((&root, &leases)),
+            false,
+        ) {
+            Ok(_) => panic!("no-weights export must reject uncached multi-piece payloads"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("no-weights export is missing cached payload"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            root.payload(expected_id).unwrap().is_none(),
+            "rejected no-weights lookup must not populate core_cache"
+        );
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+        // When a cached blob under the same id has a mismatched length, --no-weights must
+        // fail closed with an explicit length-mismatch diagnostic rather than reporting missing.
+        let wrong_bytes = b"12345678";
+        let wrong_id = PayloadId::of(wrong_bytes);
+        let wrong_object = root
+            .insert_payload(
+                wrong_id,
+                wrong_bytes.len() as u64,
+                std::io::Cursor::new(wrong_bytes),
+            )
+            .unwrap();
+        let mismatched_blob = root.path().join("blobs").join(expected_id.file_name());
+        fs::copy(wrong_object.path(), &mismatched_blob).unwrap();
+        drop(wrong_object);
+
+        let mismatch_err = match resolve_payload_source(
+            &parts,
+            &span,
+            &staging,
+            "engram-0-w.payload",
+            Some((&root, &leases)),
+            false,
+        ) {
+            Ok(_) => panic!("no-weights export must reject cached payload with mismatched length"),
+            Err(err) => err,
+        };
+        let mismatch_text = mismatch_err.to_string();
+        assert!(
+            mismatch_text.contains(&format!("object {expected_id} holds 8 bytes, expected 4")),
+            "unexpected length-mismatch error: {mismatch_text}"
+        );
+        assert!(
+            !mismatch_text.contains("missing cached payload"),
+            "length mismatch must not be reported as missing: {mismatch_text}"
+        );
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
     fn preflight_export_fds_counts_multi_file_engram_leases() {
         let mut rank0 = empty_rank(Some("gb202"));
         let dummy = PathBuf::from("shard.safetensors");
@@ -5758,19 +6221,11 @@ mod payload_export_tests {
         .unwrap();
 
         assert_eq!(installed.len(), 14);
-        assert_eq!(leases.len(), 3);
+        assert_eq!(leases.len(), 13);
         assert!(leases.contains_key(&shared_scales_id));
         assert!(leases.contains_key(&dup_scales_id));
         assert!(leases.contains_key(&bf16_shard_id));
-        assert!(!assembly.join("engram-0-s.payload").exists());
-        assert!(!assembly.join("engram-1-shard-0-s.payload").exists());
-        assert!(!assembly.join("engram-1-shard-1-s.payload").exists());
-        assert!(!assembly.join("engram-2-shard-0-w.payload").exists());
-        assert!(assembly.join("engram-0-w.payload").exists());
-        assert!(assembly.join("engram-1-shard-2-s.payload").exists());
-        assert!(assembly.join("engram-1-shard-3-s.payload").exists());
-        assert!(assembly.join("engram-2-shard-1-w.payload").exists());
-        assert!(assembly.join("engram-2-shard-3-w.payload").exists());
+        assert_eq!(fs::read_dir(&assembly).unwrap().count(), 0);
         assert!(std::sync::Arc::ptr_eq(
             installed[3].source.as_slice().unwrap().file(),
             installed[5].source.as_slice().unwrap().file()
@@ -8487,6 +8942,7 @@ mod lcm_pipeline_tests {
             None,
             &mut leases1,
             Some(&atom_dir),
+            false,
         )?;
         assert_eq!(inst1.len(), 1);
         assert_eq!(inst1[0].id, expected_id);
@@ -8513,6 +8969,7 @@ mod lcm_pipeline_tests {
             None,
             &mut leases2,
             Some(&atom_dir),
+            false,
         )?;
         assert_eq!(inst2.len(), 1);
         assert_eq!(inst2[0].id, expected_id);
