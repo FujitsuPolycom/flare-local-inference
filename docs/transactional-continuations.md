@@ -205,7 +205,8 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   workers), user cancellation, `LoopGuard` within-turn repetition recovery
   (detecting 40+ char consecutive repeats x4, 12..39 char alphanumeric repeats
   x8 across reasoning, text, and streaming tool arguments, 16-word n-gram
-  cycles repeated 5 times, and low-novelty reasoning loops, falling back to a
+  cycles with at least 4 distinct ASCII-lowercased alphanumeric characters
+  repeated 5 times, and low-novelty reasoning loops, falling back to a
   user nudge whenever `strict_tools`, an `AnswerConstraint`, or the DeepSeek
   encoder forbids `continue_final_message`), cross-round identical and
   short-cycle tool-call detection (nudging on the 3rd match and ending cleanly

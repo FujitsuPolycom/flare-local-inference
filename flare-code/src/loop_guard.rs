@@ -23,7 +23,7 @@ pub const MIN_NGRAM_WORDS: usize = 16;
 /// window required to trigger detection.
 pub const MIN_NGRAM_REPEATS: usize = 5;
 /// Minimum distinct lowercased alphanumeric characters required in a repeated period before
-/// standard prose/short-phrase substring thresholds apply. Prevents pixel-art fills (`..KGGGG..`)
+/// substring or n-gram thresholds apply. Prevents pixel-art fills (`..KGGGG..`)
 /// and zero-padding from tripping prose repetition rules.
 const MIN_PERIOD_DISTINCT_ALNUM: usize = 4;
 /// Minimum consecutive repeats required for `write`/`edit` file-content tool arguments when the
@@ -45,6 +45,9 @@ const FILE_LOW_DIVERSITY_RUNAWAY_CHARS: usize = 3072;
 const SUBSTRING_WINDOW_CHARS: usize = 4096;
 /// Maximum recent characters scanned for consecutive substring repetition in `write`/`edit` args.
 const FILE_SUBSTRING_WINDOW_CHARS: usize = 8192;
+/// Maximum normalized byte length compared byte-for-byte on hash match; longer words rely on
+/// their dual 64-bit hashes and normalized byte length to keep scans bounded.
+const MAX_EXACT_COMPARE_BYTES: usize = 256;
 /// Maximum recent words scanned for n-gram cycles per update.
 const NGRAM_WINDOW_WORDS: usize = 400;
 /// Maximum unique-to-total word ratio across the span of a candidate n-gram cycle. Productive
@@ -134,7 +137,13 @@ impl NgramScratch {
         }
     }
 
-    fn count_unique_words(&mut self, words: &VecDeque<WordSpan>, start: usize, end: usize) -> usize {
+    fn count_unique_words(
+        &mut self,
+        buf: &str,
+        words: &VecDeque<WordSpan>,
+        start: usize,
+        end: usize,
+    ) -> usize {
         if self.novelty_table.len() != NOVELTY_TABLE_SIZE {
             self.novelty_table.resize(NOVELTY_TABLE_SIZE, u16::MAX);
         } else {
@@ -144,7 +153,7 @@ impl NgramScratch {
         let mut unique = 0usize;
         for idx in start..end {
             let word = &words[idx];
-            let mut slot = (word.hash as usize) & mask;
+            let mut slot = (word.key.hash1 as usize) & mask;
             loop {
                 let existing = self.novelty_table[slot];
                 if existing == u16::MAX {
@@ -153,7 +162,7 @@ impl NgramScratch {
                     break;
                 }
                 let prev = &words[existing as usize];
-                if prev.hash == word.hash && prev.norm == word.norm {
+                if words_equal(buf, prev, word) {
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -163,83 +172,147 @@ impl NgramScratch {
     }
 }
 
+/// Incremental single-pass state for an unfinished whitespace-delimited word.
+#[derive(Clone, Copy, Debug)]
+struct ActiveWord {
+    byte_start: usize,
+    has_core: bool,
+    norm_start: usize,
+    norm_end: usize,
+    run_h1: u64,
+    run_h2: u64,
+    comm_h1: u64,
+    comm_h2: u64,
+    alnum: [char; MIN_PERIOD_DISTINCT_ALNUM],
+    alnum_count: u8,
+}
+
+impl ActiveWord {
+    fn new(byte_start: usize) -> Self {
+        Self {
+            byte_start,
+            has_core: false,
+            norm_start: byte_start,
+            norm_end: byte_start,
+            run_h1: FNV1A64_OFFSET,
+            run_h2: ALT_HASH64_SEED,
+            comm_h1: FNV1A64_OFFSET,
+            comm_h2: ALT_HASH64_SEED,
+            alnum: ['\0'; MIN_PERIOD_DISTINCT_ALNUM],
+            alnum_count: 0,
+        }
+    }
+
+    fn push_char(&mut self, byte_pos: usize, ch: char) {
+        let ch_end = byte_pos + ch.len_utf8();
+        let mut enc = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut enc).as_bytes();
+        if is_word_core(ch) {
+            if !self.has_core {
+                self.has_core = true;
+                self.norm_start = byte_pos;
+                self.run_h1 = FNV1A64_OFFSET;
+                self.run_h2 = ALT_HASH64_SEED;
+            }
+            for &b in bytes {
+                hash_step(&mut self.run_h1, &mut self.run_h2, b);
+            }
+            self.comm_h1 = self.run_h1;
+            self.comm_h2 = self.run_h2;
+            self.norm_end = ch_end;
+            if ch.is_alphanumeric() && (self.alnum_count as usize) < MIN_PERIOD_DISTINCT_ALNUM {
+                let lower = ch.to_ascii_lowercase();
+                let count = self.alnum_count as usize;
+                if !self.alnum[..count].contains(&lower) {
+                    self.alnum[count] = lower;
+                    self.alnum_count += 1;
+                }
+            }
+        } else {
+            for &b in bytes {
+                hash_step(&mut self.run_h1, &mut self.run_h2, b);
+            }
+            if !self.has_core {
+                self.comm_h1 = self.run_h1;
+                self.comm_h2 = self.run_h2;
+                self.norm_end = ch_end;
+            }
+        }
+    }
+
+    fn finish(self) -> WordSpan {
+        WordSpan {
+            byte_start: self.byte_start,
+            norm_start: self.norm_start,
+            norm_end: self.norm_end,
+            key: WordKey {
+                hash1: self.comm_h1,
+                hash2: self.comm_h2,
+                norm_len: self.norm_end - self.norm_start,
+            },
+            alnum: self.alnum,
+            alnum_count: self.alnum_count,
+        }
+    }
+}
+
 /// Per-stream incremental buffer and bounded word ring so streaming checks stay O(W) per scan
 /// without rescanning or re-tokenizing from byte 0.
 #[derive(Clone, Debug, Default)]
 struct StreamTracker {
     buf: String,
     words: VecDeque<WordSpan>,
-    /// Byte offset where the trailing unfinished word begins (or `buf.len()` after whitespace).
-    tail_scan_byte: usize,
-    /// Whether the final entry in `words` was a partial word without trailing whitespace yet.
-    has_trailing_partial_word: bool,
+    /// In-progress whitespace-delimited word accumulated incrementally without rescanning.
+    active_word: Option<ActiveWord>,
     /// `buf.len()` at the previous substring Z-array scan (`0` before the first scan).
     last_substring_scan_len: usize,
     /// Monotonic count of completed words observed across the stream.
     completed_words: usize,
     /// `completed_words` snapshot at the previous word-window scan (`0` before the first scan).
     last_word_scan_at: usize,
+    #[cfg(test)]
+    scanned_bytes: usize,
 }
 
 impl StreamTracker {
     fn clear(&mut self) {
         self.buf.clear();
         self.words.clear();
-        self.tail_scan_byte = 0;
-        self.has_trailing_partial_word = false;
+        self.active_word = None;
         self.last_substring_scan_len = 0;
         self.completed_words = 0;
         self.last_word_scan_at = 0;
+        #[cfg(test)]
+        {
+            self.scanned_bytes = 0;
+        }
     }
 
     /// Appends `delta`, incrementally updates the bounded word ring, and returns
     /// `(run_substring_scan, run_word_scans)` throttled by byte and word strides.
     fn push(&mut self, delta: &str) -> (bool, bool) {
+        let base = self.buf.len();
         self.buf.push_str(delta);
 
-        if self.has_trailing_partial_word {
-            self.words.pop_back();
-            self.has_trailing_partial_word = false;
-        }
-
-        let scan_start = self.tail_scan_byte.min(self.buf.len());
-        let mut i = scan_start;
-        let len = self.buf.len();
-
-        while i < len {
-            while i < len && self.buf[i..].chars().next().is_some_and(char::is_whitespace) {
-                i += self.buf[i..].chars().next().unwrap().len_utf8();
+        for (rel, ch) in delta.char_indices() {
+            #[cfg(test)]
+            {
+                self.scanned_bytes += ch.len_utf8();
             }
-            if i >= len {
-                self.tail_scan_byte = len;
-                break;
-            }
-            let word_start = i;
-            while i < len && self.buf[i..].chars().next().is_some_and(|c| !c.is_whitespace()) {
-                i += self.buf[i..].chars().next().unwrap().len_utf8();
-            }
-            let token = &self.buf[word_start..i];
-            let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-            let norm = if trimmed.is_empty() {
-                token.to_ascii_lowercase()
+            let byte_pos = base + rel;
+            if ch.is_whitespace() {
+                if let Some(active) = self.active_word.take() {
+                    if self.words.len() >= NGRAM_WINDOW_WORDS {
+                        self.words.pop_front();
+                    }
+                    self.words.push_back(active.finish());
+                    self.completed_words = self.completed_words.saturating_add(1);
+                }
             } else {
-                trimmed.to_ascii_lowercase()
-            };
-            let hash = fnv1a64(norm.as_bytes());
-            if self.words.len() >= NGRAM_WINDOW_WORDS {
-                self.words.pop_front();
-            }
-            self.words.push_back(WordSpan {
-                byte_start: word_start,
-                norm,
-                hash,
-            });
-            if i < len {
-                self.completed_words = self.completed_words.saturating_add(1);
-                self.tail_scan_byte = i;
-            } else {
-                self.tail_scan_byte = word_start;
-                self.has_trailing_partial_word = true;
+                let active = self
+                    .active_word
+                    .get_or_insert_with(|| ActiveWord::new(byte_pos));
+                active.push_char(byte_pos, ch);
             }
         }
 
@@ -259,8 +332,7 @@ impl StreamTracker {
                 && self.words.len() >= LOW_NOVELTY_WINDOW_WORDS);
         let run_word_scans = eligible_for_words
             && (self.last_word_scan_at == 0
-                || self.completed_words.saturating_sub(self.last_word_scan_at)
-                    >= WORD_SCAN_STRIDE);
+                || self.completed_words.saturating_sub(self.last_word_scan_at) >= WORD_SCAN_STRIDE);
         if run_word_scans {
             self.last_word_scan_at = self.completed_words.max(1);
         }
@@ -420,7 +492,7 @@ fn detect_loop(
 
     if run_word_scans {
         if let Some((occurrences, prefix_end)) =
-            detect_ngram_cycle(&tracker.words, ngram_scratch)
+            detect_ngram_cycle(buf, &tracker.words, ngram_scratch)
         {
             let prefix = buf[..prefix_end].trim_end().to_owned();
             return Some(LoopDetection {
@@ -435,8 +507,9 @@ fn detect_loop(
 
         if in_reasoning
             && let Some(prefix_end) =
-                detect_low_novelty_reasoning(&tracker.words, buf.len(), ngram_scratch)
+                detect_low_novelty_reasoning(buf, &tracker.words, ngram_scratch)
         {
+            let prefix_end = extend_low_novelty_start(buf, prefix_end, &tracker.words);
             let prefix = buf[..prefix_end].trim_end().to_owned();
             return Some(LoopDetection {
                 in_reasoning: true,
@@ -634,14 +707,14 @@ fn detect_low_diversity_runaway(
     None
 }
 
-fn has_min_distinct_alnum(slice: &[(usize, char)], min_distinct: usize) -> bool {
+fn has_min_distinct_alnum(chars: impl Iterator<Item = char>, min_distinct: usize) -> bool {
     if min_distinct == 0 {
         return true;
     }
     let mut seen = ['\0'; MIN_PERIOD_DISTINCT_ALNUM];
     let target = min_distinct.min(MIN_PERIOD_DISTINCT_ALNUM);
     let mut count = 0usize;
-    for &(_, ch) in slice {
+    for ch in chars {
         if !ch.is_alphanumeric() {
             continue;
         }
@@ -687,7 +760,8 @@ fn scan_consecutive_period_range_z(
         }
         // Ignore pure punctuation/whitespace dividers and low-diversity fills below the diversity
         // threshold (e.g. `========`, `....GGGGGGGG....`, or `0, 0, 0, 0,`).
-        if !has_min_distinct_alnum(&tail_chars[n - period..n], min_distinct_alnum) {
+        let chars = tail_chars[n - period..n].iter().map(|&(_, ch)| ch);
+        if !has_min_distinct_alnum(chars, min_distinct_alnum) {
             continue;
         }
 
@@ -712,40 +786,76 @@ fn scan_consecutive_period_range_z(
     None
 }
 
-#[derive(Clone, Debug)]
+const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const ALT_HASH64_SEED: u64 = 0x517c_c1b7_2722_0a95;
+const ALT_HASH64_MULT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WordKey {
+    hash1: u64,
+    hash2: u64,
+    norm_len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct WordSpan {
     byte_start: usize,
-    norm: String,
-    hash: u64,
+    norm_start: usize,
+    norm_end: usize,
+    key: WordKey,
+    alnum: [char; MIN_PERIOD_DISTINCT_ALNUM],
+    alnum_count: u8,
 }
 
 #[inline]
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+fn is_word_core(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn normalized_slice(token: &str) -> &str {
+    let trimmed = token.trim_matches(|c: char| !is_word_core(c));
+    if trimmed.is_empty() { token } else { trimmed }
 }
 
 #[inline]
-fn ngrams_equal(words: &VecDeque<WordSpan>, a: usize, b: usize) -> bool {
+fn hash_step(h1: &mut u64, h2: &mut u64, byte: u8) {
+    let b = u64::from(byte.to_ascii_lowercase());
+    *h1 ^= b;
+    *h1 = h1.wrapping_mul(FNV1A64_PRIME);
+    *h2 = (*h2 ^ b).wrapping_mul(ALT_HASH64_MULT).rotate_left(13);
+}
+
+#[inline]
+fn words_equal(buf: &str, a: &WordSpan, b: &WordSpan) -> bool {
+    a.key == b.key
+        && (a.key.norm_len > MAX_EXACT_COMPARE_BYTES
+            || buf[a.norm_start..a.norm_end].eq_ignore_ascii_case(&buf[b.norm_start..b.norm_end]))
+}
+
+#[inline]
+fn ngrams_equal(buf: &str, words: &VecDeque<WordSpan>, a: usize, b: usize) -> bool {
     for offset in 0..MIN_NGRAM_WORDS {
-        if words[a + offset].hash != words[b + offset].hash
-            || words[a + offset].norm != words[b + offset].norm
-        {
+        if !words_equal(buf, &words[a + offset], &words[b + offset]) {
             return false;
         }
     }
     true
 }
 
-/// Detects any `MIN_NGRAM_WORDS`-word sequence occurring at least `MIN_NGRAM_REPEATS`
-/// non-overlapping times in the recent word window whose spanned region exhibits low lexical
-/// novelty (`unique / total < NGRAM_SPAN_MAX_NOVELTY_RATIO`), separating true reasoning/text
-/// cycles from productive code-shaped boilerplate across distinct structs or test cases.
+fn ngram_has_min_distinct_alnum(words: &VecDeque<WordSpan>, start: usize) -> bool {
+    let chars = words
+        .range(start..start + MIN_NGRAM_WORDS)
+        .flat_map(|word| word.alnum[..word.alnum_count as usize].iter().copied());
+    has_min_distinct_alnum(chars, MIN_PERIOD_DISTINCT_ALNUM)
+}
+
+/// Detects `MIN_NGRAM_REPEATS` non-overlapping copies of a `MIN_NGRAM_WORDS`-word sequence.
+/// The sequence must contain at least `MIN_PERIOD_DISTINCT_ALNUM` distinct alphanumeric characters
+/// and the repeats must span low-novelty text to distinguish loops from fills and shared code
+/// boilerplate.
 fn detect_ngram_cycle(
+    buf: &str,
     words: &VecDeque<WordSpan>,
     scratch: &mut NgramScratch,
 ) -> Option<(usize, usize)> {
@@ -759,17 +869,20 @@ fn detect_ngram_cycle(
     for word in words.iter().take(MIN_NGRAM_WORDS) {
         rolling_hash = rolling_hash
             .wrapping_mul(ROLLING_HASH_BASE)
-            .wrapping_add(word.hash);
+            .wrapping_add(word.key.hash1);
     }
 
     let max_start = words.len() - MIN_NGRAM_WORDS;
     for start in 0..=max_start {
         if start > 0 {
-            let outgoing = words[start - 1].hash.wrapping_mul(ROLLING_HASH_HIGH_POW);
+            let outgoing = words[start - 1]
+                .key
+                .hash1
+                .wrapping_mul(ROLLING_HASH_HIGH_POW);
             rolling_hash = rolling_hash
                 .wrapping_sub(outgoing)
                 .wrapping_mul(ROLLING_HASH_BASE)
-                .wrapping_add(words[start + MIN_NGRAM_WORDS - 1].hash);
+                .wrapping_add(words[start + MIN_NGRAM_WORDS - 1].key.hash1);
         }
 
         let bucket = (rolling_hash as usize) & bucket_mask;
@@ -777,7 +890,8 @@ fn detect_ngram_cycle(
         let mut matched_idx = u16::MAX;
         while group_idx != u16::MAX {
             let group = &scratch.groups[group_idx as usize];
-            if group.hash == rolling_hash && ngrams_equal(words, group.first_start as usize, start)
+            if group.hash == rolling_hash
+                && ngrams_equal(buf, words, group.first_start as usize, start)
             {
                 matched_idx = group_idx;
                 break;
@@ -819,10 +933,12 @@ fn detect_ngram_cycle(
             }
         };
 
-        if let Some(first_word_idx) = candidate_span {
+        if let Some(first_word_idx) = candidate_span
+            && ngram_has_min_distinct_alnum(words, start)
+        {
             let span_end = start + MIN_NGRAM_WORDS;
             let span_len = span_end - first_word_idx;
-            let unique = scratch.count_unique_words(words, first_word_idx, span_end);
+            let unique = scratch.count_unique_words(buf, words, first_word_idx, span_end);
             let novelty = unique as f64 / span_len as f64;
             if novelty < NGRAM_SPAN_MAX_NOVELTY_RATIO {
                 return Some((MIN_NGRAM_REPEATS, words[first_word_idx].byte_start));
@@ -835,21 +951,221 @@ fn detect_ngram_cycle(
 
 /// Flags excessively long reasoning whose recent word window exhibits very low lexical novelty.
 fn detect_low_novelty_reasoning(
+    buf: &str,
     words: &VecDeque<WordSpan>,
-    total_bytes: usize,
     scratch: &mut NgramScratch,
 ) -> Option<usize> {
-    if total_bytes < LOW_NOVELTY_MIN_CHARS || words.len() < LOW_NOVELTY_WINDOW_WORDS {
+    if buf.len() < LOW_NOVELTY_MIN_CHARS || words.len() < LOW_NOVELTY_WINDOW_WORDS {
         return None;
     }
     let start_idx = words.len() - LOW_NOVELTY_WINDOW_WORDS;
-    let unique = scratch.count_unique_words(words, start_idx, words.len());
+    let unique = scratch.count_unique_words(buf, words, start_idx, words.len());
     let ratio = unique as f64 / LOW_NOVELTY_WINDOW_WORDS as f64;
     if ratio < LOW_NOVELTY_MAX_RATIO {
         Some(words[start_idx].byte_start)
     } else {
         None
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NormalizedWord<'a>(&'a str);
+
+impl PartialEq for NormalizedWord<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for NormalizedWord<'_> {}
+
+impl std::hash::Hash for NormalizedWord<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+        state.write_u8(0xff);
+    }
+}
+
+fn is_line_break_char(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+fn line_break_count(gap: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = gap.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            count += 1;
+        } else if is_line_break_char(ch) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn token_is_at_line_start(buf: &str, token_start: usize) -> bool {
+    let before = buf[..token_start]
+        .trim_end_matches(|ch: char| ch.is_whitespace() && !is_line_break_char(ch));
+    before.is_empty() || before.chars().next_back().is_some_and(is_line_break_char)
+}
+
+fn is_dotted_abbreviation(token: &str, at_line_start: bool) -> bool {
+    const ABBREVIATIONS: &[&str] = &[
+        "e.g.", "i.e.", "etc.", "vs.", "fig.", "dr.", "mr.", "mrs.", "ms.", "prof.", "st.", "no.",
+        "approx.", "cf.", "inc.",
+    ];
+    let core = token.trim_start_matches(|c: char| {
+        matches!(
+            c,
+            '(' | '[' | '{' | '"' | '\'' | '`' | '*' | '_' | '\u{201c}' | '\u{2018}' | '\u{00ab}'
+        )
+    });
+    if ABBREVIATIONS
+        .iter()
+        .any(|abbr| core.eq_ignore_ascii_case(abbr))
+    {
+        return true;
+    }
+    let Some(stem) = core.strip_suffix('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return true;
+    }
+    if at_line_start && stem.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    stem.contains('.')
+        && stem
+            .split('.')
+            .all(|part| part.chars().count() == 1 && part.chars().all(char::is_alphabetic))
+}
+
+fn ends_sentence(raw: &str, at_line_start: bool) -> bool {
+    let core = raw.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            ')' | ']' | '}' | '"' | '\'' | '`' | '*' | '_' | '\u{201d}' | '\u{2019}' | '\u{00bb}'
+        )
+    });
+    let Some(last) = core.chars().next_back() else {
+        return false;
+    };
+    match last {
+        '!' | '?' | '\u{3002}' | '\u{ff01}' | '\u{ff1f}' => true,
+        '.' => !core.ends_with("..") && !is_dotted_abbreviation(core, at_line_start),
+        _ => false,
+    }
+}
+
+fn has_wrapped_sentence_end(tail: &str) -> bool {
+    let mut at_line_start = false;
+    let mut seen_line_break = false;
+    let mut prev_end = 0usize;
+    for token in tail.split_whitespace().take(64) {
+        let tok_start = token.as_ptr() as usize - tail.as_ptr() as usize;
+        let gap = &tail[prev_end..tok_start];
+        let breaks = line_break_count(gap);
+        if breaks >= 2 {
+            return false;
+        }
+        if breaks == 1 {
+            at_line_start = true;
+            seen_line_break = true;
+        }
+        let token_at_line_start = at_line_start;
+        if at_line_start {
+            let starts_lower = token
+                .chars()
+                .find(|c| c.is_alphabetic())
+                .is_some_and(char::is_lowercase);
+            if !starts_lower {
+                return false;
+            }
+            at_line_start = false;
+        }
+        if ends_sentence(token, token_at_line_start) {
+            return seen_line_break;
+        }
+        prev_end = tok_start + token.len();
+    }
+    false
+}
+
+/// Excludes contiguous repeated loop vocabulary before the detection window while preserving
+/// completed clean sentences and lines.
+fn extend_low_novelty_start(buf: &str, start: usize, words: &VecDeque<WordSpan>) -> usize {
+    let mut counts: HashMap<NormalizedWord<'_>, usize> = HashMap::new();
+    for word in words.range(words.len() - LOW_NOVELTY_WINDOW_WORDS..) {
+        *counts
+            .entry(NormalizedWord(&buf[word.norm_start..word.norm_end]))
+            .or_insert(0) += 1;
+    }
+    let mut next_token_start = start;
+    let mut next_token_starts_lowercase = buf[start..]
+        .split_whitespace()
+        .next()
+        .and_then(|token| token.chars().find(|c| c.is_alphabetic()))
+        .is_some_and(char::is_lowercase);
+    let mut boundary: Option<usize> = None;
+    let mut boundary_from_sentence = false;
+    let mut found_clean = false;
+
+    for token in buf[..start].split_whitespace().rev() {
+        let token_start = token.as_ptr() as usize - buf.as_ptr() as usize;
+        let token_end = token_start + token.len();
+        let gap_after = &buf[token_end..next_token_start];
+        let at_line_start = token_is_at_line_start(buf, token_start);
+        let sentence_end = ends_sentence(token, at_line_start);
+        let breaks = line_break_count(gap_after);
+        let line_break = breaks > 0;
+        let paragraph_break = breaks >= 2;
+        // Do not let a soft line wrap before a lowercase continuation split a wrapped sentence
+        // (for example, `Deploy the migration\nonly after backup\nverification.`). Paragraph
+        // breaks (blank lines) remain unconditional boundaries.
+        let wrapped_sentence_break = line_break
+            && !paragraph_break
+            && !sentence_end
+            && next_token_starts_lowercase
+            && (boundary_from_sentence
+                || (boundary.is_none() && has_wrapped_sentence_end(&buf[token_end..])));
+        let is_boundary =
+            sentence_end || paragraph_break || (line_break && !wrapped_sentence_break);
+
+        if !found_clean {
+            if is_boundary {
+                boundary = Some(token_end);
+                boundary_from_sentence = sentence_end;
+            }
+            let is_loop_word = counts
+                .get(&NormalizedWord(normalized_slice(token)))
+                .copied()
+                .unwrap_or(0)
+                >= 2;
+            if !is_loop_word {
+                if let Some(end) = boundary {
+                    return end;
+                }
+                // The clean word sits inside an incomplete sentence/line straddling `start`;
+                // walk back to the preceding completed boundary rather than returning a fragment.
+                found_clean = true;
+            }
+        } else if sentence_end || paragraph_break || (line_break && !next_token_starts_lowercase) {
+            return token_end;
+        }
+
+        next_token_starts_lowercase = token
+            .chars()
+            .find(|c| c.is_alphabetic())
+            .is_some_and(char::is_lowercase);
+        next_token_start = token_start;
+    }
+    0
 }
 
 fn tail_start_byte(s: &str, max_chars: usize) -> usize {
@@ -925,6 +1241,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_matrix_and_spaced_dividers_do_not_trip_ngram_guard() {
+        for fill in [
+            "[0, 0, 0, 0, 0, 0, 0, 0, 0],\n".repeat(9),
+            "- ".repeat(96),
+            "| --- ".repeat(48),
+            "a B c A ".repeat(24),
+        ] {
+            let mut guard = LoopGuard::new();
+            assert!(guard.push_text(&fill).is_none());
+            assert!(guard.push_reasoning(&fill).is_none());
+        }
+
+        let runaway = "0 ".repeat(LOW_DIVERSITY_RUNAWAY_CHARS / 2);
+        let cycle = "we need to test the code and see if it can read the file on disk";
+        let mut prose = String::new();
+        for i in 0..MIN_NGRAM_REPEATS {
+            prose.push_str(cycle);
+            prose.push_str(&format!(" {i} "));
+        }
+        for push in [LoopGuard::push_text, LoopGuard::push_reasoning] {
+            let hit = push(&mut LoopGuard::new(), &runaway).unwrap();
+            assert!(hit.reason.contains("substring"));
+            let hit = push(&mut LoopGuard::new(), &prose).unwrap();
+            assert!(hit.reason.contains("n-gram"));
+        }
+    }
+
+    #[test]
     fn parallel_test_case_planning_does_not_false_positive_ngram_guard() {
         let mut guard = LoopGuard::new();
         let template = "create a temp SessionStore and call prune_old_sessions with exclude_session_id and assert remaining";
@@ -980,6 +1324,31 @@ mod tests {
             .push_reasoning(&text)
             .expect("low-novelty excessive reasoning must trigger");
         assert!(detected.in_reasoning);
+    }
+
+    #[test]
+    fn low_novelty_prefix_excludes_preceding_loop_tokens() {
+        let prefix = "Verified the parser accepts \u{03bb} identifiers.\n";
+        let mut text = String::from(prefix);
+        text.push_str("(WAIT!)\t");
+        let words = [
+            "wait", "hmm", "check", "again", "maybe", "line", "next", "recheck",
+        ];
+        let mut state = 1u32;
+        let mut inserted_stray = false;
+        while text.len() < LOW_NOVELTY_MIN_CHARS {
+            if !inserted_stray && text.len() + 256 >= LOW_NOVELTY_MIN_CHARS {
+                // One occurrence inside the final window must not trim the matching clean word.
+                text.push_str("identifiers ");
+                inserted_stray = true;
+            }
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text.push_str(words[(state >> 29) as usize]);
+            text.push(' ');
+        }
+        let hit = LoopGuard::new().push_reasoning(&text).unwrap();
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, prefix.trim_end());
     }
 
     #[test]
@@ -1090,6 +1459,342 @@ mod tests {
         for _ in 0..500 {
             assert!(divider_guard.push_text("========").is_none());
         }
+    }
+
+    #[test]
+    fn unbroken_whitespace_free_token_scans_linearly_as_one_logical_word() {
+        for delta in ["========", "=\u{1d11e}\u{1d11e}"] {
+            let mut guard = LoopGuard::new();
+            for _ in 0..2048 {
+                assert!(guard.push_text(delta).is_none());
+                assert_eq!(guard.text.scanned_bytes, guard.text.buf.len());
+                assert!(guard.text.active_word.is_some());
+                assert!(guard.text.words.is_empty());
+                assert_eq!(guard.text.completed_words, 0);
+            }
+            assert!(guard.push_text(" ").is_none());
+            assert_eq!(guard.text.scanned_bytes, guard.text.buf.len());
+            assert!(guard.text.active_word.is_none());
+            assert_eq!(guard.text.words.len(), 1);
+            assert_eq!(guard.text.completed_words, 1);
+        }
+
+        // A single long punctuation token stays one logical word and does not fabricate a
+        // 300-word low-novelty window.
+        let text = format!(
+            "Checked the parser.\n{}",
+            "=".repeat(MAX_EXACT_COMPARE_BYTES * (LOW_NOVELTY_WINDOW_WORDS + 10))
+        );
+        assert!(LoopGuard::new().push_reasoning(&text).is_none());
+    }
+
+    #[test]
+    fn long_urls_with_shared_prefix_preserve_logical_word_identity() {
+        let boilerplate = "This test completed successfully and wrote its detailed diagnostic report for inspection at the URL";
+        assert_eq!(boilerplate.split_whitespace().count(), 15);
+        let shared_prefix = format!(
+            "https://reports.example.test/{}/artifacts/",
+            "segment/".repeat(28)
+        );
+        assert!(shared_prefix.len() >= MAX_EXACT_COMPARE_BYTES);
+
+        // Five lines with distinct suffixes after a shared 256+ byte URL prefix must not trip.
+        let mut guard = LoopGuard::new();
+        for idx in 1..=5 {
+            let line = format!("{boilerplate} {shared_prefix}case-{idx}\n");
+            assert!(
+                guard.push_text(&line).is_none(),
+                "distinct URL suffix case-{idx} must not cancel a healthy report"
+            );
+        }
+
+        // An unfinished 5th URL temporarily matching an earlier URL before its suffix arrives
+        // must not trigger prematurely either (distinct line labels avoid exact substring repeats).
+        let mut partial_guard = LoopGuard::new();
+        for label in ["alpha", "beta", "gamma", "delta"] {
+            let line = format!("({label}) {boilerplate} {shared_prefix}case-1\n");
+            assert!(partial_guard.push_text(&line).is_none());
+        }
+        assert!(
+            partial_guard
+                .push_text(&format!("(epsilon) {boilerplate} {shared_prefix}case-1"))
+                .is_none()
+        );
+        assert!(partial_guard.push_text("0\n").is_none());
+
+        // Positive control: five identical long URLs with distinct separators defeating exact
+        // substring repetition still trigger n-gram cycle detection.
+        let mut cycle_guard = LoopGuard::new();
+        let mut hit = None;
+        for label in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+            let line = format!("{boilerplate} {shared_prefix}case-1 ({label})\n");
+            if let Some(det) = cycle_guard.push_text(&line) {
+                hit = Some(det);
+                break;
+            }
+        }
+        let det = hit.expect("five identical long-URL lines must still trigger n-gram detection");
+        assert!(det.reason.contains("n-gram"));
+    }
+
+    #[test]
+    fn streamed_word_normalization_matches_whole_token_across_arbitrary_splits() {
+        let samples = [
+            "(WAIT!)",
+            "...abc!!!",
+            "a...b!!!",
+            "===",
+            "___",
+            "!!_!!",
+            "FOO-Bar",
+            "caf\u{00e9}",
+            "\u{03bb}_id",
+            "https://example.test/a/b/c?x=1&y=2#frag.",
+        ];
+        for token in samples {
+            let mut whole = StreamTracker::default();
+            whole.push(token);
+            whole.push(" ");
+            let expected = whole.words.pop_back().expect("whole token completed");
+            assert_eq!(
+                &whole.buf[expected.norm_start..expected.norm_end],
+                normalized_slice(token)
+            );
+
+            // Independent whole-token hash oracle against `normalized_slice`.
+            let norm = normalized_slice(token);
+            let mut oracle_h1 = FNV1A64_OFFSET;
+            let mut oracle_h2 = ALT_HASH64_SEED;
+            for &b in norm.as_bytes() {
+                hash_step(&mut oracle_h1, &mut oracle_h2, b);
+            }
+            assert_eq!(expected.key.hash1, oracle_h1);
+            assert_eq!(expected.key.hash2, oracle_h2);
+            assert_eq!(expected.key.norm_len, norm.len());
+
+            // Stream the same token one UTF-8 scalar at a time and verify identical identity.
+            let mut streamed = StreamTracker::default();
+            for ch in token.chars() {
+                let mut buf = [0u8; 4];
+                streamed.push(ch.encode_utf8(&mut buf));
+            }
+            assert!(streamed.words.is_empty());
+            streamed.push("\n");
+            let actual = streamed.words.pop_back().expect("streamed token completed");
+            assert_eq!(actual.byte_start, expected.byte_start);
+            assert_eq!(actual.norm_start, expected.norm_start);
+            assert_eq!(actual.norm_end, expected.norm_end);
+            assert_eq!(actual.key, expected.key);
+            assert_eq!(actual.alnum_count, expected.alnum_count);
+            assert_eq!(
+                &actual.alnum[..actual.alnum_count as usize],
+                &expected.alnum[..expected.alnum_count as usize]
+            );
+        }
+
+        // Verify `words_equal` across case/punctuation equivalence and the 255/256/257-byte
+        // exact-compare boundary.
+        for len in [
+            MAX_EXACT_COMPARE_BYTES - 1,
+            MAX_EXACT_COMPARE_BYTES,
+            MAX_EXACT_COMPARE_BYTES + 1,
+        ] {
+            let base = "a".repeat(len - 1);
+            let mut tracker = StreamTracker::default();
+            tracker.push(&format!("({base}x!) {base}X {base}y "));
+            assert_eq!(tracker.words.len(), 3);
+            assert!(words_equal(
+                &tracker.buf,
+                &tracker.words[0],
+                &tracker.words[1]
+            ));
+            assert!(!words_equal(
+                &tracker.buf,
+                &tracker.words[0],
+                &tracker.words[2]
+            ));
+        }
+
+        // Resetting mid-token must not leak active-word state into the next turn.
+        let mut guard = LoopGuard::new();
+        assert!(guard.push_text("unfinished_token").is_none());
+        assert!(guard.text.active_word.is_some());
+        guard.reset();
+        assert!(guard.text.active_word.is_none());
+        assert!(guard.push_text("fresh ").is_none());
+        assert_eq!(guard.text.words.len(), 1);
+        let span = guard.text.words[0];
+        assert_eq!(&guard.text.buf[span.norm_start..span.norm_end], "fresh");
+    }
+
+    #[test]
+    fn low_novelty_prefix_preserves_completed_sentences_and_lines() {
+        let loop_words = [
+            "only",
+            "after",
+            "backup",
+            "verification",
+            "wait",
+            "check",
+            "again",
+            "hmm",
+        ];
+        let build_loop = |prefix: &str, sep: &str| {
+            let mut text = format!("{prefix}{sep}");
+            let mut state = 1u32;
+            while text.len() < LOW_NOVELTY_MIN_CHARS {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.push_str(loop_words[(state >> 29) as usize]);
+                text.push(' ');
+            }
+            text
+        };
+
+        // 1. Conditional instruction ending in repeated loop vocabulary followed by newline.
+        let conditional = "I verified that the original rows were restored in the dry run. Deploy only after backup verification.";
+        let hit = LoopGuard::new()
+            .push_reasoning(&build_loop(conditional, "\n"))
+            .expect("low-novelty loop must trigger");
+        assert!(hit.in_reasoning);
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, conditional);
+
+        // 2. Same conditional instruction followed by a space on the same line.
+        let hit = LoopGuard::new()
+            .push_reasoning(&build_loop(conditional, " "))
+            .expect("low-novelty loop must trigger");
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, conditional);
+
+        // 3. Completed clean line without terminal punctuation before newline.
+        let unterminated_line = "Step 2: deploy only after backup verification";
+        let hit = LoopGuard::new()
+            .push_reasoning(&build_loop(unterminated_line, "\n"))
+            .expect("low-novelty loop must trigger");
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, unterminated_line);
+
+        // 4. Dotted abbreviations (bare and parenthesized) inside a clean sentence must not
+        // truncate it.
+        for with_abbr in [
+            "Check e.g. only after backup verification.",
+            "I verified that the original rows were restored in the dry run. Deploy once safe (i.e. only after backup verification).",
+        ] {
+            let hit = LoopGuard::new()
+                .push_reasoning(&build_loop(with_abbr, "\n"))
+                .expect("low-novelty loop must trigger");
+            assert!(hit.reason.contains("low-novelty"));
+            assert_eq!(hit.pre_loop_prefix, with_abbr);
+        }
+
+        // 4b. Hard-wrapped sentences (single or multi-wrap) whose lowercase continuation lines
+        // hold loop vocabulary must survive intact.
+        for wrapped in [
+            "I verified that the original rows were restored in the dry run. Deploy the migration\nonly after backup verification.",
+            "I verified that the original rows were restored in the dry run. Deploy the migration\nonly after backup\nverification.",
+        ] {
+            let hit = LoopGuard::new()
+                .push_reasoning(&build_loop(wrapped, "\n"))
+                .expect("low-novelty loop must trigger");
+            assert!(hit.reason.contains("low-novelty"));
+            assert_eq!(hit.pre_loop_prefix, wrapped);
+        }
+
+        // 4c. Sentence-final numbers and dotted versions end sentences, whereas line-start
+        // numbered-list markers (`1.`) do not split the list item.
+        for version_case in [
+            "Snapshot verified. Restore the database to version 2.",
+            "Snapshot verified. Upgrade to 1.2.",
+            "1. only after backup verification.",
+        ] {
+            let hit = LoopGuard::new()
+                .push_reasoning(&build_loop(version_case, " "))
+                .expect("low-novelty loop must trigger");
+            assert!(hit.reason.contains("low-novelty"));
+            assert_eq!(hit.pre_loop_prefix, version_case);
+        }
+
+        // 4d. Paragraph breaks (blank lines) remain hard boundaries even when followed by a
+        // lowercase loop sentence or a lowercase straddling line.
+        let para_prefix = "Step 2: deploy only after backup verification";
+        let para_loop = format!("{para_prefix}\n\nwait check again. {}", build_loop("", ""));
+        let hit = LoopGuard::new()
+            .push_reasoning(&para_loop)
+            .expect("paragraph-separated low-novelty loop must trigger");
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, para_prefix);
+
+        // 5. Punctuated multi-line loop sentences are still stripped after a clean sentence.
+        let clean = "Confirmed the snapshot checksum matches.";
+        let mut punctuated = format!("{clean}\nWait, check again. Hmm, only after backup.\n");
+        let mut state = 7u32;
+        while punctuated.len() < LOW_NOVELTY_MIN_CHARS {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            punctuated.push_str(loop_words[(state >> 29) as usize]);
+            if state & 31 == 0 {
+                punctuated.push_str(".\n");
+            } else if state & 7 == 0 {
+                punctuated.push_str(". ");
+            } else {
+                punctuated.push(' ');
+            }
+        }
+        let hit = LoopGuard::new()
+            .push_reasoning(&punctuated)
+            .expect("punctuated low-novelty loop must trigger");
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, clean);
+
+        // 6. Detection window straddling a conditional sentence (single-line, wrapped with loop
+        // tail, or wrapped with clean continuation) must never return a truncated instruction.
+        let mut long_clean = String::new();
+        for i in 0..400 {
+            long_clean.push_str(&format!(
+                "Verified migration step {i} against archive snapshot_{i}. "
+            ));
+        }
+        let prior_complete = long_clean.trim_end().to_owned();
+        for (straddling_sentence, tail_words_in_window) in [
+            ("Deploy only after backup verification.\n", 3usize),
+            ("Deploy the migration\nonly after backup verification.\n", 3),
+            ("Deploy the migration\nonly after backup verification.\n", 4),
+            (
+                "Deploy the migration\nonly after backup\nverification.\n",
+                1,
+            ),
+            (
+                "Deploy the migration\nonly after the operator confirms backup verification.\n",
+                2,
+            ),
+        ] {
+            let mut straddle = format!("{long_clean}{straddling_sentence}");
+            let mut state = 3u32;
+            for _ in 0..(LOW_NOVELTY_WINDOW_WORDS - tail_words_in_window) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                straddle.push_str(loop_words[(state >> 29) as usize]);
+                straddle.push(' ');
+            }
+            let hit = LoopGuard::new()
+                .push_reasoning(&straddle)
+                .expect("straddling low-novelty loop must trigger");
+            assert!(hit.reason.contains("low-novelty"));
+            assert_eq!(hit.pre_loop_prefix, prior_complete);
+        }
+
+        // 6b. Paragraph break before a lowercase straddling line preserves the preceding paragraph.
+        let para_prior = format!("{long_clean}\nDeployment prohibited");
+        let mut para_straddle = format!("{para_prior}\n\nreview pending only after backup ");
+        let mut state = 3u32;
+        for _ in 0..(LOW_NOVELTY_WINDOW_WORDS - 3) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            para_straddle.push_str(loop_words[(state >> 29) as usize]);
+            para_straddle.push(' ');
+        }
+        let hit = LoopGuard::new()
+            .push_reasoning(&para_straddle)
+            .expect("paragraph-straddling low-novelty loop must trigger");
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, para_prior);
     }
 
     #[test]
