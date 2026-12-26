@@ -1063,8 +1063,8 @@ impl Server {
             let grammar = if capabilities.produces(crate::model::Modality::Text) {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-                Some(Arc::new(crate::grammar::GrammarCompiler::new(
-                    frontend.tokenizer(),
+                Some(Arc::new(crate::grammar::GrammarCompiler::from_normalized(
+                    frontend.shared_tokenizer(),
                     model.contract.vocabulary,
                     &model.eos_token_ids,
                     &delimiters,
@@ -1072,6 +1072,11 @@ impl Server {
             } else {
                 None
             };
+            // Return the temporary vocabulary and trie-building pages before
+            // the executor pins its input and completion frames.
+            if grammar.is_some() {
+                flare_eos::trim_host_heap();
+            }
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,
