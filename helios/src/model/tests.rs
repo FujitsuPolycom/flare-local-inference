@@ -34,6 +34,7 @@ pub(super) fn config() -> ModelConfig {
         prepared_sequence_tokens: 2048,
         contract: super::testing::metadata(),
         identity: [1; 32],
+        prefix_cache_identity: None,
         model_id: "qwen38".into(),
         limits: SchedulerLimits {
             request_slots: 4,

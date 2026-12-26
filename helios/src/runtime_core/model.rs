@@ -813,6 +813,7 @@ impl LoadCatalog {
         }
         server_config["assets"] = assets.into();
         let prepared_active = options.select(&mut cores, &mut server_config)?;
+        apply_prefix_cache_identity(&mut server_config, &options.prefix_cache)?;
         let catalog = Self {
             core_envelope_digest,
             cores,
@@ -3884,19 +3885,32 @@ impl Drop for NativeModel {
     }
 }
 
+/// Apply an explicit prefix-cache identity override to the serving configuration
+/// without mutating the core's native `identity` field.
+pub(super) fn apply_prefix_cache_identity(
+    server_config: &mut serde_json::Value,
+    prefix_cache: &crate::offload::PrefixCacheOffload,
+) -> Result<()> {
+    prefix_cache
+        .validate_identity_override()
+        .map_err(|error| invalid(error.to_string()))?;
+    if let Some(identity) = prefix_cache.identity_override.as_deref() {
+        let normalized = crate::offload::parse_identity_override(identity)
+            .map_err(|error| invalid(error.to_string()))?;
+        server_config["prefix_cache_identity"] = normalized.into();
+    }
+    Ok(())
+}
+
 /// Namespace host records by model and the continuation state maintained by selected graphs.
 pub(super) fn offload_identity(config: &serde_json::Value) -> Result<[u8; 32]> {
-    let text = config["identity"]
-        .as_str()
+    let text = config
+        .get("prefix_cache_identity")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| config["identity"].as_str())
         .ok_or_else(|| invalid("model core lacks an identity"))?;
-    if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid("model identity must be 64 hexadecimal characters"));
-    }
-    let mut digest = [0u8; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-            .map_err(|_| invalid("model identity must be hexadecimal"))?;
-    }
+    let digest = crate::offload::decode_identity_hex(text, "model identity")
+        .map_err(|error| invalid(error.to_string()))?;
     let widths = config["speculative_widths"]
         .as_array()
         .ok_or_else(|| invalid("selected speculative_widths must be an array"))?;
@@ -4205,6 +4219,7 @@ mod tests {
                 drain_on_shutdown: Default::default(),
                 max_age: std::time::Duration::ZERO,
                 pool: None,
+                identity_override: None,
             },
         ] {
             let options = LoadOptions {

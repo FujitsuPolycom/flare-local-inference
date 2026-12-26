@@ -3190,6 +3190,7 @@ pub(crate) mod tests {
             prepared_sequence_tokens: 256,
             contract: crate::model::testing::metadata(),
             identity: [1; 32],
+            prefix_cache_identity: None,
             model_id: "omni-test-core".into(),
             limits: SchedulerLimits {
                 request_slots: max_active.next_power_of_two(),

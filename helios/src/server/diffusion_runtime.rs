@@ -3716,6 +3716,7 @@ pub(crate) mod tests {
             audio_input: Default::default(),
             },
             identity: [0x42; 32],
+            prefix_cache_identity: None,
             model_id: "org/test-diffusion".into(),
             limits: SchedulerLimits {
                 request_slots: slots,

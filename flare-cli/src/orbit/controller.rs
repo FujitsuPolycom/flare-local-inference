@@ -4516,14 +4516,16 @@ const POOL_CREDENTIAL_FLAGS: &[&str] = &[
     "--prefix-cache-pool-cert",
     "--prefix-cache-pool-key",
     "--prefix-cache-pool-token-file",
+    "--prefix-cache-identity",
 ];
 
 /// Merge the saved rank arguments and CLI overrides before parsing them for placement or launch.
 fn group_serving(spec: Option<&GroupSpec>, overrides: &[String]) -> Vec<String> {
     let mut serving = spec.map_or_else(Vec::new, |s| s.serving.clone());
-    // Saved pool credentials belong to the saved pool endpoint: when the caller overrides
-    // `--prefix-cache-pool` to a different address, drop every saved pool credential so no
-    // CA, client certificate/key, or bearer token can be sent to the new manager.
+    // Saved pool credentials and pool-scoped identity override belong to the saved pool
+    // endpoint: when the caller overrides `--prefix-cache-pool` to a different address,
+    // drop every saved pool-scoped flag so no CA, client certificate/key, bearer token,
+    // or stale identity override leaks to the new manager.
     let saved_pool = last_option_value(&serving, "--prefix-cache-pool").map(str::to_owned);
     if let Some(new_pool) = last_option_value(overrides, "--prefix-cache-pool")
         && saved_pool.as_deref() != Some(new_pool)
@@ -5005,6 +5007,11 @@ fn merge_launch_serving_into_run_args(
         parsed_run.serving.deployment = run_args.serving.deployment.clone();
     }
     run_args.serving = parsed_run.serving;
+    run_args
+        .load_options()
+        .prefix_cache
+        .validate_identity_override()
+        .map_err(|err| Failure::from(err.to_string()))?;
     Ok(())
 }
 
@@ -13939,11 +13946,14 @@ mod tests {
                 "/etc/selene/pool-a-client.key".to_owned(),
                 "--prefix-cache-pool-token-file".to_owned(),
                 "/etc/selene/pool-a.token".to_owned(),
+                "--prefix-cache-identity".to_owned(),
+                "aa".repeat(32),
             ],
             ..Default::default()
         };
 
-        // 1. Address-only override must strip every saved pool credential (CA, mTLS, token).
+        // 1. Address-only override must strip every saved pool credential (CA, mTLS, token)
+        //    and saved pool identity override.
         let address_only = group_serving(
             Some(&spec),
             &[
@@ -13959,6 +13969,7 @@ mod tests {
         assert_eq!(pool_b.cert, None);
         assert_eq!(pool_b.key, None);
         assert_eq!(pool_b.token_file, None);
+        assert_eq!(run_b.load_options().prefix_cache.identity_override, None);
         assert!(!address_only.iter().any(|w| w.contains("pool-a")));
 
         // 2. Address override with explicit new credentials applies only the new credentials.
@@ -14004,6 +14015,63 @@ mod tests {
             pool_a.token_file.as_deref(),
             Some(Path::new("/etc/selene/pool-a.token"))
         );
+        assert_eq!(
+            run_a.load_options().prefix_cache.identity_override.as_deref(),
+            Some("aa".repeat(32).as_str())
+        );
+
+        // 4. `=`-form --prefix-cache-identity override on the same saved pool replaces saved
+        //    identity (normalized to lowercase) and preserves saved pool credentials.
+        let eq_upper = "CC".repeat(32);
+        let eq_lower = "cc".repeat(32);
+        let eq_override = group_serving(
+            Some(&spec),
+            &[format!("--prefix-cache-identity={eq_upper}")],
+        );
+        let mut run_eq = crate::cli::Run::orbit_defaults();
+        merge_launch_serving_into_run_args(&mut run_eq, &eq_override).unwrap();
+        assert_eq!(
+            run_eq.load_options().prefix_cache.identity_override.as_deref(),
+            Some(eq_lower.as_str())
+        );
+        assert_eq!(
+            run_eq.load_options().prefix_cache.pool.unwrap().token_file.as_deref(),
+            Some(Path::new("/etc/selene/pool-a.token"))
+        );
+
+        // 5. CLI --prefix-cache-identity combined with a saved group that has --prefix-cache-pool
+        //    (without a saved identity) works cleanly; a saved group without any pool fails fast.
+        let saved_pool_only = GroupSpec {
+            serving: vec![
+                "--prefix-cache-pool".to_owned(),
+                "tls:pool-a.internal:9200".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let merged_saved_pool = group_serving(
+            Some(&saved_pool_only),
+            &["--prefix-cache-identity".to_owned(), eq_upper.clone()],
+        );
+        let mut run_saved_pool = crate::cli::Run::orbit_defaults();
+        merge_launch_serving_into_run_args(&mut run_saved_pool, &merged_saved_pool).unwrap();
+        assert_eq!(
+            run_saved_pool.load_options().prefix_cache.identity_override.as_deref(),
+            Some(eq_lower.as_str())
+        );
+
+        let no_pool_spec = GroupSpec {
+            serving: vec!["--memory-limit=40G".to_owned()],
+            ..Default::default()
+        };
+        let merged_no_pool = group_serving(
+            Some(&no_pool_spec),
+            &["--prefix-cache-identity".to_owned(), eq_upper],
+        );
+        let mut run_no_pool = crate::cli::Run::orbit_defaults();
+        let err = merge_launch_serving_into_run_args(&mut run_no_pool, &merged_no_pool)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--prefix-cache-identity requires --prefix-cache-pool"), "{err}");
     }
 
     #[test]

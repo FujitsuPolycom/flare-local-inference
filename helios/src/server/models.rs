@@ -544,6 +544,7 @@ mod tests {
                 ..crate::model::testing::metadata()
             },
             identity: [0; 32],
+            prefix_cache_identity: None,
             model_id: "organization/model".into(),
             limits: SchedulerLimits {
                 request_slots: 4,
@@ -808,6 +809,13 @@ mod tests {
             original,
             ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
         );
+        // Overriding only the prefix-cache identity must not change Ollama discovery digest.
+        model.prefix_cache_identity = Some([0xAB; 32]);
+        assert_eq!(
+            original,
+            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
+        );
+        model.prefix_cache_identity = None;
         model.limits.max_sequence_tokens /= 2;
         let reduced = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
         assert_ne!(original, reduced);

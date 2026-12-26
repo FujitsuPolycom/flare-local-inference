@@ -67,6 +67,27 @@ impl std::fmt::Display for KvCompression {
     }
 }
 
+/// Validate and normalize a 64-character ASCII hexadecimal model identity to lowercase.
+pub fn parse_identity_override(value: &str) -> Result<String> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("prefix-cache-identity must be 64 hexadecimal characters".into());
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// Decode a 64-character ASCII hexadecimal model identity into its 32-byte digest.
+pub fn decode_identity_hex(value: &str, label: &str) -> Result<[u8; 32]> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("{label} must be 64 hexadecimal characters").into());
+    }
+    let mut digest = [0u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| format!("{label} must be hexadecimal"))?;
+    }
+    Ok(digest)
+}
+
 /// Offload settings as the command line and configuration file supply them.
 /// `None` selects the default: no memory store and no disk store until the
 /// isolation measurements in `docs/prefix-cache-offload.md` enable derived
@@ -87,6 +108,9 @@ pub struct PrefixCacheOffload {
     pub max_age: Duration,
     /// Pool manager through which this instance shares prefix checkpoints.
     pub pool: Option<PoolOptions>,
+    /// Optional 64-hex model identity override for prefix-cache keys and pool scope
+    /// (requires `pool.is_some()`).
+    pub identity_override: Option<String>,
 }
 
 impl PrefixCacheOffload {
@@ -96,6 +120,16 @@ impl PrefixCacheOffload {
                 "--lossless-kv-compression requires an offload tier (--prefix-cache-memory, --prefix-cache-disk, or --prefix-cache-pool)"
                     .into(),
             );
+        }
+        Ok(())
+    }
+
+    pub fn validate_identity_override(&self) -> Result<()> {
+        if let Some(identity) = self.identity_override.as_deref() {
+            if self.pool.is_none() {
+                return Err("--prefix-cache-identity requires --prefix-cache-pool".into());
+            }
+            parse_identity_override(identity)?;
         }
         Ok(())
     }
@@ -716,6 +750,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         ..
     } = inputs;
     options.validate_compression()?;
+    options.validate_identity_override()?;
     if !options.enabled() {
         return Ok(Preparation::None("disabled".to_owned()));
     }

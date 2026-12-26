@@ -407,7 +407,15 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   paired `--prefix-cache-pool-cert FILE` / `--prefix-cache-pool-key FILE`
   (`[prefix_cache] pool_cert`, `pool_key`, mTLS, requires `tls:`), and
   `--prefix-cache-pool-token-file FILE` (`[prefix_cache] pool_token_file`,
-  bearer token, requires a network pool address).
+  bearer token, requires a network pool address), and
+  `--prefix-cache-identity HEX64` (CLI-only; requires a configured pool via
+  `--prefix-cache-pool`, `[prefix_cache] pool`, or a saved Orbit group;
+  overrides the 64-character hex model identity hashed into prefix-cache keys
+  and pool scope so compatible exports can share a pool. Weight, quantization,
+  and tokenizer equivalence are operator-asserted—Selene enforces only layout
+  fingerprint, canonical geometry, codec profile, and continuation-state mode;
+  when `--prefix-cache-disk` is also enabled, local disk records are stored
+  under the overridden identity's subdirectory `<disk>/<override_offload_id[..8]>-<fingerprint>/`).
   `--prefix-cache-background-batch-bytes` (`1M..=16M`, default `4M`) stays
   hidden until auto-derivation is qualified. Derived automatic host prefix-cache
   defaults (centralized `~/.cache/flare/prefix-cache`, discrete single-host warm

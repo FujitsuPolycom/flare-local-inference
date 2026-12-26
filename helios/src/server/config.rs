@@ -283,19 +283,19 @@ impl Bootstrap {
                 (sampling_defaults, sampling_ranges)
             };
 
-        if identity.len() != 64 || !identity.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("model identity must be 64 hexadecimal characters".into());
-        }
-        let mut digest = [0u8; 32];
-        for (index, byte) in digest.iter_mut().enumerate() {
-            *byte =
-                u8::from_str_radix(&identity[index * 2..index * 2 + 2], 16).map_err(|error| {
-                    crate::ExecutionError::Manifest(crate::Failure::caused_by(
-                        error.to_string(),
-                        error,
-                    ))
-                })?;
-        }
+        let digest = crate::offload::decode_identity_hex(identity, "model identity")
+            .map_err(|error| error.to_string())?;
+        let prefix_cache_identity = object
+            .get("prefix_cache_identity")
+            .filter(|value| !value.is_null())
+            .map(|value| -> Result<[u8; 32]> {
+                let text = value
+                    .as_str()
+                    .ok_or("server configuration prefix_cache_identity must be a string")?;
+                crate::offload::decode_identity_hex(text, "prefix cache identity")
+                    .map_err(|error| error.to_string().into())
+            })
+            .transpose()?;
         let diffusion_only = contract.is_diffusion_only();
         let prepared_sequence_tokens = usize::try_from(integer("max_sequence_tokens", None)?)
             .map_err(|_| "prepared context extent overflow")?;
@@ -307,6 +307,7 @@ impl Bootstrap {
             contract,
             model_id: text("model_id")?.into(),
             identity: digest,
+            prefix_cache_identity,
             limits: SchedulerLimits {
                 request_slots: manifest.max_active.next_power_of_two(),
                 max_active: usize::try_from(integer(
@@ -2918,5 +2919,146 @@ mod tests {
             .video_feature_token = None;
         assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
         assert_eq!(proc.cached_glm_markers(), Some(cached));
+    }
+
+    #[test]
+    fn prefix_cache_identity_override_aligns_prefix_keys_without_changing_model_identity() {
+        use crate::model::contract::GraphOperation;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-prefix-id-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokenizer_path = dir.join("tokenizer.json");
+        let tokenizer_bytes = br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"d":3},"unk_token":"a"}}"#;
+        std::fs::write(&tokenizer_path, tokenizer_bytes).unwrap();
+        let tokenizer_asset = json!({
+            "path": tokenizer_path.to_string_lossy(),
+            "sha256": format!("{:x}", Sha256::digest(tokenizer_bytes)),
+        });
+        let template_path = dir.join("chat_template.jinja");
+        let template_bytes = b"{% mark %}{{ messages[0].content }}";
+        std::fs::write(&template_path, template_bytes).unwrap();
+        let template_asset = json!({
+            "path": template_path.to_string_lossy(),
+            "sha256": format!("{:x}", Sha256::digest(template_bytes)),
+        });
+
+        let mut model = crate::model::ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 2048,
+            contract: crate::model::testing::metadata(),
+            identity: [0x11; 32],
+            prefix_cache_identity: None,
+            model_id: "prefix-id-test".into(),
+            limits: SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: 64,
+                snapshots: 40,
+            },
+            eos_token_ids: vec![0],
+            sampling_ranges: Default::default(),
+            sampling_defaults: crate::model::SamplingParameters::default(),
+            max_new_tokens: 256,
+            speculative_widths: Vec::new(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            device_pages: None,
+        };
+        model.contract.graphs.retain(|graph| {
+            graph.kind != GraphOperation::Speculative
+                && graph.graph.split('-').nth(1) == Some("1")
+        });
+        let mut manifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        crate::model::catalog::validate(&model, &manifest).unwrap();
+
+        let base = |native_hex: String, override_val: Option<Value>| {
+            let mut value = json!({
+                "identity": native_hex,
+                "model_id": "prefix-id-test",
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+            });
+            if let Some(ov) = override_val {
+                value["prefix_cache_identity"] = ov;
+            }
+            value
+        };
+
+        let core_a_native = Bootstrap::load(&base("11".repeat(32), None).to_string(), &manifest).unwrap();
+        let core_b_native = Bootstrap::load(&base("ab".repeat(32), None).to_string(), &manifest).unwrap();
+        let core_a_overridden = Bootstrap::load(
+            &base("11".repeat(32), Some(json!("AB".repeat(32)))).to_string(),
+            &manifest,
+        )
+        .unwrap();
+
+        // Native signed identity stays intact on core A while prefix_cache_identity aligns to core B.
+        assert_eq!(core_a_overridden.model.identity, [0x11; 32]);
+        assert_eq!(core_a_overridden.model.prefix_cache_identity(), [0xAB; 32]);
+        assert_eq!(core_b_native.model.prefix_cache_identity(), [0xAB; 32]);
+
+        // PrefixHistory & PrefixCheckpointCache keys align byte-for-byte between overridden
+        // core A and core B, while remaining distinct from un-overridden core A.
+        let tokens: Vec<u32> = (0..130).map(|i| (i % 4) as u32).collect();
+        let page_tokens = core_b_native.model.contract.cache.page_tokens;
+        let history_for = |id: [u8; 32]| {
+            let mut h = crate::cache::PrefixHistory::new(id);
+            h.append(&tokens, &[]).unwrap();
+            h
+        };
+        let hist_a_native = history_for(core_a_native.model.prefix_cache_identity());
+        let hist_a_ov = history_for(core_a_overridden.model.prefix_cache_identity());
+        let hist_b = history_for(core_b_native.model.prefix_cache_identity());
+        assert_eq!(
+            hist_a_ov.key_at(tokens.len() as u64),
+            hist_b.key_at(tokens.len() as u64)
+        );
+        assert_eq!(hist_a_ov.aligned_boundaries(), hist_b.aligned_boundaries());
+        assert_ne!(
+            hist_a_native.key_at(tokens.len() as u64),
+            hist_b.key_at(tokens.len() as u64)
+        );
+
+        let cache_b = crate::cache::PrefixCheckpointCache::new(
+            core_b_native.model.prefix_cache_identity(),
+            core_b_native.model.limits.pages,
+            core_b_native.model.limits.snapshots,
+            page_tokens,
+        )
+        .unwrap();
+        assert!(cache_b.lookup(&hist_a_ov).is_ok());
+        assert!(cache_b.lookup(&hist_a_native).is_err());
+
+        // Malformed prefix_cache_identity values fail closed.
+        for bad in [json!("short"), json!("zz".repeat(32)), json!(42)] {
+            assert!(
+                Bootstrap::load(&base("11".repeat(32), Some(bad)).to_string(), &manifest).is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

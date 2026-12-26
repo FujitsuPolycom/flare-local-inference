@@ -108,6 +108,10 @@ pub fn run(
     json: bool,
     matches: &clap::ArgMatches,
 ) -> Result<()> {
+    args.load_options()
+        .prefix_cache
+        .validate_identity_override()
+        .map_err(|e| e.to_string())?;
     if !args.gpus.is_empty() {
         environment::configure(&args.gpus)?;
     }
@@ -717,6 +721,28 @@ mod tests {
                 .unwrap()
                 .contains("/private/cache")
         );
+        assert_eq!(sources["prefix_cache_identity"], "default");
+        assert_eq!(prefix.identity_override, None);
+
+        // --prefix-cache-identity reports CLI source, serializes in JSON, renders in display,
+        // and works when the pool comes from config.toml.
+        let upper = "DF93B045FE7C55D2B93368FF5EAE4D46D21582F60764AB538D43B653EFE2B4E1";
+        let lower = upper.to_ascii_lowercase();
+        let pool_config =
+            Configuration::parse("[prefix_cache]\npool='10.0.0.5:7000'").unwrap();
+        let (pool_args, pool_matches) = arguments(
+            dir,
+            &core,
+            &profile,
+            &pool_config,
+            &["--prefix-cache-identity", upper],
+        );
+        let pool_sources = settings::sources(&pool_args, &pool_config, &pool_matches);
+        assert_eq!(pool_sources["prefix_cache_pool"], "config");
+        assert_eq!(pool_sources["prefix_cache_identity"], "cli");
+        let pool_prefix = PrefixCache::from(&pool_args.load_options());
+        assert_eq!(pool_prefix.identity_override.as_deref(), Some(lower.as_str()));
+        assert!(serde_json::to_string(&pool_prefix).unwrap().contains(&lower));
     }
 
     #[test]

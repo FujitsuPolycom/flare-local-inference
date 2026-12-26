@@ -497,7 +497,7 @@ impl Drop for GenerationAbortGuard {
     }
 }
 
-fn build_continuation_prefix_history(
+pub(super) fn build_continuation_prefix_history(
     model: &runtime::ModelRuntime,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
@@ -517,7 +517,7 @@ fn build_continuation_prefix_history(
         .map(|parameter| (parameter.name.as_str(), resolved[parameter.name.as_str()]));
     let effective_salt = runtime::escape_raw_cache_salt(cache_salt);
     let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
-        model.config().identity,
+        model.config().prefix_cache_identity(),
         parameter_values,
         effective_salt.as_deref(),
     );

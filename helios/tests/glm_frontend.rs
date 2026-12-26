@@ -68,6 +68,7 @@ fn checkpoint_template_tokenization_requests_and_message_boundaries_match_transf
         prepared_sequence_tokens: 1048576,
         contract: support::contract("glm53"),
         identity: [9; 32],
+        prefix_cache_identity: None,
         model_id: "glm53".into(),
         limits: SchedulerLimits {
             request_slots: 4,
@@ -337,6 +338,7 @@ fn synthetic_glm_config(
         prepared_sequence_tokens: 4096,
         contract: support::contract("glm53"),
         identity: [7; 32],
+        prefix_cache_identity: None,
         model_id: "glm54".into(),
         limits: SchedulerLimits {
             request_slots: 4,
