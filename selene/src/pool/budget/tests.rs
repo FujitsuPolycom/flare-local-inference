@@ -77,3 +77,36 @@ fn remote_staging_and_shared_memory_use_the_same_budget() {
     assert_eq!(missing_observation.kind(), ErrorKind::Other);
     assert!(missing_observation.to_string().contains("no memory observation"));
 }
+
+#[test]
+fn approve_rejects_overflowing_integrated_device_charge() {
+    let huge = vec![PlannedRegion {
+        name: "arena",
+        bytes: u64::MAX,
+    }];
+    let budget = Budget {
+        host: Ok(u64::MAX),
+        devices: vec![(u64::MAX, true)],
+    };
+    let err = budget.approve(&huge).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(err.to_string().contains("overflow"));
+
+    // Exact boundary without overflow succeeds; exceeding u64::MAX by 1 fails closed.
+    let single = Budget {
+        host: Ok(u64::MAX),
+        devices: vec![(u64::MAX, true), (10, false)],
+    };
+    assert_eq!(
+        single.checked_charges(100, u64::MAX - 100).unwrap(),
+        vec![u64::MAX, u64::MAX - 100]
+    );
+    assert!(single.checked_charges(100, u64::MAX - 99).is_err());
+
+    // Discrete GPUs do not add host share and approve exact device budgets.
+    let discrete = Budget {
+        host: Ok(u64::MAX),
+        devices: vec![(u64::MAX.div_ceil(512), false)],
+    };
+    assert!(discrete.approve(&huge).is_ok());
+}

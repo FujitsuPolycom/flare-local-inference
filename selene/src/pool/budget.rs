@@ -40,6 +40,23 @@ impl Budget {
             .collect()
     }
 
+    fn checked_charges(&self, host: u64, device: u64) -> std::result::Result<Vec<u64>, String> {
+        let integrated = self.devices.iter().filter(|(_, shared)| *shared).count() as u64;
+        self.devices
+            .iter()
+            .map(|(_, shared)| {
+                let share = if *shared {
+                    host.div_ceil(integrated)
+                } else {
+                    0
+                };
+                device
+                    .checked_add(share)
+                    .ok_or_else(|| "pool device charge overflow".to_string())
+            })
+            .collect()
+    }
+
     pub(super) fn approve(&self, plan: &[PlannedRegion]) -> Result<()> {
         let (host, device) = Self::costs(plan.iter().map(|region| region.bytes))
             .map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
@@ -53,12 +70,10 @@ impl Budget {
                 available_host
             )));
         }
-        for (rank, ((available, _), required)) in self
-            .devices
-            .iter()
-            .zip(self.charges(host, device))
-            .enumerate()
-        {
+        let charges = self
+            .checked_charges(host, device)
+            .map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
+        for (rank, ((available, _), required)) in self.devices.iter().zip(charges).enumerate() {
             if required > *available {
                 return Err(Error::new(ErrorKind::OutOfMemory, format!(
                     "needs {host} host bytes and {device} device bytes per GPU; GPU {rank} needs {required} bytes including shared host memory, but its budget has {available} bytes left"

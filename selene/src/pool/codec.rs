@@ -131,6 +131,8 @@ impl Sources {
     pub(crate) fn candidate(&mut self, wire: &wire::Candidate) -> Option<PoolCandidate> {
         let level = level_from(wire.level).filter(|level| *level != Level::ThisGpu)?;
         let tier = tier_from(wire.tier)?;
+        let key = key_from(wire.key.as_ref()?)?;
+        let skip_pages = usize::try_from(wire.skip_pages).ok()?;
         let source = wire.source.as_ref()?;
         let source = SourceRef {
             instance: source.instance_id.clone(),
@@ -142,17 +144,18 @@ impl Sources {
             .map(|node| {
                 Some(plan::ChainNode {
                     key: key_from(node.key.as_ref()?)?,
-                    tail_pages: node.tail_pages as usize,
+                    tail_pages: usize::try_from(node.tail_pages).ok()?,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
+        let source_id = self.id(&source, tier)?;
         Some(PoolCandidate {
             plan: plan::Candidate {
                 level,
-                source: self.id(&source, tier)?,
-                key: key_from(wire.key.as_ref()?)?,
+                source: source_id,
+                key,
                 begin_tokens: wire.begin_tokens,
-                skip_pages: wire.skip_pages as usize,
+                skip_pages,
                 nodes,
             },
             source,
@@ -165,15 +168,47 @@ impl Sources {
 mod tests {
     use super::*;
 
+    fn valid_wire_candidate(instance: u8, session: u64) -> wire::Candidate {
+        let k = PrefixKey {
+            consumed_tokens: 64,
+            digest: [instance; 16],
+        };
+        wire::Candidate {
+            level: wire::Level::HostDram as i32,
+            tier: wire::Tier::Dram as i32,
+            source: Some(wire::SourceRef {
+                instance_id: vec![instance],
+                session_incarnation: session,
+            }),
+            key: Some(key_to(k)),
+            begin_tokens: 0,
+            pages: 1,
+            bytes: 0,
+            row: false,
+            skip_pages: 0,
+            nodes: vec![wire::ChainNode {
+                key: Some(key_to(k)),
+                tail_pages: 1,
+                row: false,
+            }],
+        }
+    }
+
     #[test]
     fn source_bookkeeping_is_bounded_without_reusing_outstanding_ids() {
         let mut sources = Sources::default();
-        let first = SourceRef { instance: vec![1], session_incarnation: 1 };
+        let first = SourceRef {
+            instance: vec![1],
+            session_incarnation: 1,
+        };
         let retained = sources.id(&first, Tier::Dram).unwrap();
         assert_eq!(sources.id(&first, Tier::Dram), Some(retained));
         for session in 2..1024 {
             sources.begin_reply();
-            let source = SourceRef { instance: vec![1], session_incarnation: session };
+            let source = SourceRef {
+                instance: vec![1],
+                session_incarnation: session,
+            };
             let id = sources.id(&source, Tier::Dram).unwrap();
             assert_ne!(id, retained);
             assert_eq!(sources.id(&source, Tier::Dram), Some(id));
@@ -182,5 +217,51 @@ mod tests {
         sources.begin_reply();
         assert_ne!(sources.id(&first, Tier::Dram), Some(retained));
         assert_eq!(retained, plan::SourceId(1));
+    }
+
+    #[test]
+    fn malformed_candidate_does_not_allocate_source_id_or_advance_counter() {
+        let mut sources = Sources::default();
+
+        // Missing endpoint key must not insert into `ids` or increment `next`.
+        let mut missing_key = valid_wire_candidate(1, 1);
+        missing_key.key = None;
+        assert!(sources.candidate(&missing_key).is_none());
+        assert!(sources.ids.is_empty());
+        assert_eq!(sources.next, 0);
+
+        // Bad endpoint key digest length must not allocate a source ID.
+        let mut bad_key = valid_wire_candidate(2, 1);
+        bad_key.key = Some(wire::PrefixKey {
+            consumed_tokens: 64,
+            digest: vec![1, 2, 3],
+        });
+        assert!(sources.candidate(&bad_key).is_none());
+        assert!(sources.ids.is_empty());
+        assert_eq!(sources.next, 0);
+
+        // Missing or malformed chain-node key must not allocate a source ID.
+        let mut missing_node_key = valid_wire_candidate(3, 1);
+        missing_node_key.nodes[0].key = None;
+        assert!(sources.candidate(&missing_node_key).is_none());
+        assert!(sources.ids.is_empty());
+        assert_eq!(sources.next, 0);
+
+        // Disallowed level or unspecified tier must not allocate a source ID.
+        let mut local_gpu = valid_wire_candidate(4, 1);
+        local_gpu.level = wire::Level::ThisGpu as i32;
+        assert!(sources.candidate(&local_gpu).is_none());
+        let mut bad_tier = valid_wire_candidate(5, 1);
+        bad_tier.tier = wire::Tier::Unspecified as i32;
+        assert!(sources.candidate(&bad_tier).is_none());
+        assert!(sources.ids.is_empty());
+        assert_eq!(sources.next, 0);
+
+        // First valid candidate after rejected ones still receives SourceId(1).
+        let first_valid = valid_wire_candidate(6, 1);
+        let decoded = sources.candidate(&first_valid).unwrap();
+        assert_eq!(decoded.plan.source, plan::SourceId(1));
+        assert_eq!(sources.next, 1);
+        assert_eq!(sources.ids.len(), 1);
     }
 }

@@ -91,7 +91,7 @@ impl State {
     }
 
     fn push(&mut self, notice: Notice) {
-        if !self.active {
+        if !self.active || self.overflowed {
             return;
         }
         if self.queue.len() >= QUEUE_BOUND {
@@ -136,9 +136,28 @@ impl Announcer {
 
     /// A holding moved down the cascade: `from` is removed before `to` is added
     /// so an at-capacity index admits `to` in the freed slot without overflowing.
+    /// Same-tier updates and upward moves emit `Saved` / `Evicted` notices so the
+    /// wire protocol's strictly-downward `Spilled` invariant is preserved.
     pub fn spilled(&self, to: IndexEntry, from: Tier) {
         let mut state = self.state.lock().unwrap();
         let key = to.key;
+        if to.tier <= from {
+            let removed = to.tier < from && state.remove(key, from);
+            let added = state.upsert(&to);
+            if removed {
+                state.push(Notice::Evicted {
+                    key,
+                    tier: from,
+                    heir: None,
+                });
+            }
+            if added {
+                state.push(Notice::Saved(to));
+            }
+            drop(state);
+            self.wake.notify_one();
+            return;
+        }
         let removed = state.remove(key, from);
         let added = state.upsert(&to);
         if added {
@@ -487,5 +506,143 @@ mod tests {
         assert_eq!(notices.len(), 2);
         // The entry was in the snapshot and its eviction arrives after it.
         assert_eq!(before.entries.len(), 1);
+    }
+
+    #[test]
+    fn post_overflow_mutations_stay_held_until_snapshot_clears_overflow() {
+        // 1. After queue overflow, subsequent mutations must not leak into take_batch
+        //    before snapshot() resets overflowed.
+        let a = announcer();
+        a.begin_session();
+        for n in 0..=QUEUE_BOUND as u64 {
+            a.saved(entry(n, Tier::Gpu, 1));
+        }
+        assert!(a.overflowed());
+        a.saved(entry(QUEUE_BOUND as u64 + 1, Tier::Dram, 1));
+        a.evicted(key(0), Tier::Gpu, None);
+        assert!(a.overflowed());
+        assert!(a.take_batch(10).is_none());
+        let snap = a.snapshot();
+        assert!(!a.overflowed());
+        assert_eq!(snap.entries.len(), QUEUE_BOUND + 1);
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.key == key(QUEUE_BOUND as u64 + 1))
+        );
+        assert!(snap.entries.iter().all(|e| e.key != key(0)));
+
+        // After snapshot clears overflowed, incremental notices resume normally.
+        a.saved(entry(QUEUE_BOUND as u64 + 2, Tier::Nvme, 1));
+        assert_eq!(drain(&a).len(), 1);
+
+        // 2. After forget_gpu(), subsequent mutations stay held until snapshot().
+        a.forget_gpu();
+        assert!(a.overflowed());
+        a.saved(entry(QUEUE_BOUND as u64 + 3, Tier::Dram, 1));
+        assert!(a.take_batch(10).is_none());
+        let snap = a.snapshot();
+        assert!(!a.overflowed());
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.key == key(QUEUE_BOUND as u64 + 3))
+        );
+
+        // 3. After mid-session set_max_entries shrink, subsequent mutations stay held.
+        a.set_max_entries(2);
+        assert!(a.overflowed());
+        a.evicted(key(QUEUE_BOUND as u64 + 3), Tier::Dram, None);
+        assert!(a.take_batch(10).is_none());
+        let snap = a.snapshot();
+        assert!(!a.overflowed());
+        assert!(snap.entries.len() <= 2);
+    }
+
+    #[test]
+    fn spilled_never_emits_protocol_invalid_same_tier_or_upward_spill_notice() {
+        let a = announcer();
+        a.begin_session();
+
+        // Downward cascade (Gpu -> Dram) emits Notice::Spilled.
+        a.saved(entry(1, Tier::Gpu, 1));
+        let _ = drain(&a);
+        let dram1 = entry(1, Tier::Dram, 2);
+        a.spilled(dram1.clone(), Tier::Gpu);
+        assert_eq!(
+            drain(&a),
+            vec![Notice::Spilled {
+                to: dram1,
+                from_tier: Tier::Gpu,
+            }]
+        );
+
+        // Same-tier update (Dram -> Dram) updates in place and emits Notice::Saved.
+        let mut dram1_updated = entry(1, Tier::Dram, 3);
+        dram1_updated.bytes = 8192;
+        a.spilled(dram1_updated.clone(), Tier::Dram);
+        assert_eq!(drain(&a), vec![Notice::Saved(dram1_updated.clone())]);
+        assert_eq!(a.snapshot().entries, vec![dram1_updated]);
+
+        // Upward move (Nvme -> Dram) emits Evicted(Nvme) + Saved(Dram), never Spilled.
+        a.saved(entry(2, Tier::Nvme, 1));
+        let _ = drain(&a);
+        let dram2 = entry(2, Tier::Dram, 2);
+        a.spilled(dram2.clone(), Tier::Nvme);
+        assert_eq!(
+            drain(&a),
+            vec![
+                Notice::Evicted {
+                    key: key(2),
+                    tier: Tier::Nvme,
+                    heir: None,
+                },
+                Notice::Saved(dram2.clone()),
+            ]
+        );
+        let snap = a.snapshot();
+        assert!(snap.entries.iter().any(|e| e == &dram2));
+        assert!(
+            snap.entries
+                .iter()
+                .all(|e| !(e.key == key(2) && e.tier == Tier::Nvme))
+        );
+
+        // Upward move of an untracked `from` tier emits only Saved, not Evicted.
+        let dram_untracked = entry(9, Tier::Dram, 1);
+        a.spilled(dram_untracked.clone(), Tier::Nvme);
+        assert_eq!(drain(&a), vec![Notice::Saved(dram_untracked)]);
+
+        // At-capacity upward move removes the old tier first so the destination fits.
+        let capped = announcer();
+        capped.set_max_entries(1);
+        capped.begin_session();
+        let nvme3 = entry(3, Tier::Nvme, 1);
+        let dram3 = entry(3, Tier::Dram, 2);
+        capped.saved(nvme3);
+        let _ = drain(&capped);
+        capped.spilled(dram3.clone(), Tier::Nvme);
+        assert_eq!(
+            drain(&capped),
+            vec![
+                Notice::Evicted {
+                    key: key(3),
+                    tier: Tier::Nvme,
+                    heir: None,
+                },
+                Notice::Saved(dram3.clone()),
+            ]
+        );
+        assert_eq!(capped.snapshot().entries, vec![dram3]);
+
+        // With max_entries == 0, spilling untracked entries in any direction emits nothing.
+        let empty = announcer();
+        empty.set_max_entries(0);
+        empty.begin_session();
+        empty.spilled(entry(4, Tier::Dram, 2), Tier::Gpu);
+        empty.spilled(entry(4, Tier::Dram, 2), Tier::Dram);
+        empty.spilled(entry(4, Tier::Dram, 2), Tier::Nvme);
+        assert!(empty.take_batch(10).is_none());
+        assert!(empty.is_empty());
     }
 }
