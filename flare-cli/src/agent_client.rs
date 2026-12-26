@@ -19,6 +19,35 @@ use crate::orbit::{
 use serde_json::{Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+const MAX_PAIR_RECONCILE_ATTEMPTS: usize = 8;
+
+fn record_write_error(first: &mut Option<std::io::Error>, result: std::io::Result<()>) {
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+        && first.is_none()
+    {
+        *first = Some(error);
+    }
+}
+
+fn parse_controllers_reply(bytes: &[u8], expected_min: u64) -> Result<u64, Failure> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid CONTROLLERS reply: {e}"))?;
+    let revision = value
+        .as_object()
+        .and_then(|map| map.get("revision"))
+        .and_then(Value::as_u64)
+        .ok_or("invalid CONTROLLERS reply: expected JSON object with u64 revision")?;
+    if revision < expected_min {
+        return Err(format!(
+            "node acknowledged controller set revision {revision}, older than sent revision {expected_min}"
+        )
+        .into());
+    }
+    Ok(revision)
+}
+
 /// The controlling machine's identity and orbit file.
 pub struct Client {
     pub(crate) key: Key,
@@ -88,7 +117,9 @@ impl Client {
         node: &Node,
         timeout: std::time::Duration,
     ) -> Result<(Session, Hello), Failure> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or("agent connection timeout exceeds supported range")?;
         let (session, hello) = self.handshake_with_timeout(&node.address, Some(deadline))?;
         let expected = node.key()?;
         if session.remote() != expected {
@@ -194,8 +225,7 @@ impl Client {
         let reply = session
             .expect(frame::OK)
             .map_err(|e| format!("controller set revision {ours} refused: {e}"))?;
-        let reply: Value = serde_json::from_slice(&reply)?;
-        Ok(reply["revision"].as_u64().unwrap_or(ours))
+        parse_controllers_reply(&reply, ours)
     }
 
     // ---- pairing and the controller set --------------------------------------------------------
@@ -269,16 +299,43 @@ impl Client {
         discovered: &[flare::mdns::DiscoveredAgent],
         accept_mdns: bool,
         interactive: bool,
+        confirm: impl FnMut(&str, &str, &str) -> Result<bool, Failure>,
+    ) -> Result<(), Failure> {
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        self.pair_with_discovered_and_confirm_with_writers(
+            hosts,
+            code,
+            discovered,
+            accept_mdns,
+            interactive,
+            confirm,
+            &mut out,
+            &mut err,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pair_with_discovered_and_confirm_with_writers(
+        &mut self,
+        hosts: &[String],
+        code: Option<&str>,
+        discovered: &[flare::mdns::DiscoveredAgent],
+        accept_mdns: bool,
+        interactive: bool,
         mut confirm: impl FnMut(&str, &str, &str) -> Result<bool, Failure>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
     ) -> Result<(), Failure> {
         let code_key = code.map(join_key);
         let mut cached_record = None;
         let mut failed = Vec::new();
+        let mut write_error = None;
         for host in hosts {
             let target = match crate::orbit::phase2::resolve_pair_target(host, discovered) {
                 Ok(target) => target,
                 Err(error) => {
-                    eprintln!("{host}: {error}");
+                    record_write_error(&mut write_error, writeln!(err, "{host}: {error}"));
                     failed.push(format!("{host}: {error}"));
                     continue;
                 }
@@ -291,7 +348,7 @@ impl Client {
                          pass --code <CODE>, pair by explicit IP:PORT, or pass --accept-mdns",
                         crate::orbit::phase2::sanitize_terminal(display_name)
                     );
-                    eprintln!("{host}: {error}");
+                    record_write_error(&mut write_error, writeln!(err, "{host}: {error}"));
                     failed.push(format!("{host}: {error}"));
                     continue;
                 }
@@ -300,12 +357,12 @@ impl Client {
                     Ok(true) => {}
                     Ok(false) => {
                         let error = "mDNS pairing without a join code aborted by user";
-                        eprintln!("{host}: {error}");
+                        record_write_error(&mut write_error, writeln!(err, "{host}: {error}"));
                         failed.push(format!("{host}: {error}"));
                         continue;
                     }
                     Err(error) => {
-                        eprintln!("{host}: {error}");
+                        record_write_error(&mut write_error, writeln!(err, "{host}: {error}"));
                         failed.push(format!("{host}: {error}"));
                         continue;
                     }
@@ -321,18 +378,25 @@ impl Client {
                 code_key.as_ref(),
                 target.expected_fingerprint.as_deref(),
             ) {
-                Ok(node) => println!(
-                    "paired {}  fingerprint {}  address {}",
-                    node.name, node.fingerprint, node.address
+                Ok(node) => record_write_error(
+                    &mut write_error,
+                    writeln!(
+                        out,
+                        "paired {}  fingerprint {}  address {}",
+                        node.name, node.fingerprint, node.address
+                    ),
                 ),
                 Err(error) => {
-                    eprintln!("{host}: {error}");
+                    record_write_error(&mut write_error, writeln!(err, "{host}: {error}"));
                     failed.push(format!("{host}: {error}"));
                 }
             }
         }
         if !failed.is_empty() {
             return Err(format!("pairing failed for {}", failed.join(", ")).into());
+        }
+        if let Some(error) = write_error {
+            return Err(format!("pairing succeeded, but output failed: {error}").into());
         }
         Ok(())
     }
@@ -343,6 +407,17 @@ impl Client {
         record: &Signed,
         code_key: Option<&[u8; 32]>,
         expected_fingerprint: Option<&str>,
+    ) -> Result<Node, Failure> {
+        self.pair_one_checked_with_hook(address, record, code_key, expected_fingerprint, |_| {})
+    }
+
+    fn pair_one_checked_with_hook(
+        &mut self,
+        address: &str,
+        record: &Signed,
+        code_key: Option<&[u8; 32]>,
+        expected_fingerprint: Option<&str>,
+        mut before_lock: impl FnMut(usize),
     ) -> Result<Node, Failure> {
         let (mut session, hello) = self.handshake(address)?;
         let key = session.remote();
@@ -402,35 +477,87 @@ impl Client {
             public_key: key.to_hex(),
             address: address.to_owned(),
         };
-        let on_disk = Orbit::load(&self.orbit_path)?;
-        if let Some(latest) = &on_disk.controllers {
-            let sent_set: ControllerSet = record.verify(|_| true)?;
-            let latest_set: ControllerSet = latest.verify(|_| true)?;
-            if latest_set.revision > sent_set.revision
-                || (latest_set.revision == sent_set.revision && latest_set.keys != sent_set.keys)
-            {
-                let _ = session.request(frame::CONTROLLERS, &serde_json::to_value(latest)?)?;
+        let mut synced_record = record.clone();
+        let mut synced_set: ControllerSet = synced_record.verify(|_| true)?;
+        for attempt in 0..=MAX_PAIR_RECONCILE_ATTEMPTS {
+            before_lock(attempt);
+            let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
+            let mut on_disk = Orbit::load(&self.orbit_path)?;
+            if let Some(latest) = &on_disk.controllers {
+                let latest_set: ControllerSet = latest.verify(|_| true)?;
+                if latest_set.revision < synced_set.revision {
+                    return Err(format!(
+                        "orbit file controller set regressed from revision {} to {} during pairing; \
+                         node {} is already paired on the remote host at revision {} but was not saved to orbit.toml; \
+                         run `flare agent reset` on that host before re-pairing",
+                        synced_set.revision,
+                        latest_set.revision,
+                        node.name,
+                        synced_set.revision
+                    )
+                    .into());
+                }
+                if latest_set.revision == synced_set.revision && latest_set.keys != synced_set.keys
+                {
+                    return Err(format!(
+                        "orbit file controller set at revision {} disagrees with the keys paired onto {}; \
+                         the remote host is already paired at revision {} and was not saved to orbit.toml; \
+                         run `flare agent reset` on that host before re-pairing",
+                        synced_set.revision, node.name, synced_set.revision
+                    )
+                    .into());
+                }
+                if latest_set.revision > synced_set.revision {
+                    if attempt == MAX_PAIR_RECONCILE_ATTEMPTS {
+                        return Err(format!(
+                            "controller set changed repeatedly during pairing; \
+                             node {} is already paired on the remote host at revision {} but was not saved to orbit.toml; \
+                             run `flare agent reset` on that host before re-pairing",
+                            node.name, synced_set.revision
+                        )
+                        .into());
+                    }
+                    // Never hold the file lock over the network. Recheck before saving the node.
+                    let latest = latest.clone();
+                    drop(lock);
+                    let reply = session
+                        .request(frame::CONTROLLERS, &serde_json::to_value(&latest)?)
+                        .map_err(|error| {
+                            format!(
+                                "{error}; node {} is already paired on the remote host (last confirmed revision {}) and was not saved to orbit.toml; run `flare agent reset` on that host before re-pairing",
+                                node.name, synced_set.revision
+                            )
+                        })?;
+                    parse_controllers_reply(&reply, latest_set.revision).map_err(|error| {
+                        format!(
+                            "{error}; node {} is already paired on the remote host (last confirmed revision {}) and was not saved to orbit.toml; run `flare agent reset` on that host before re-pairing",
+                            node.name, synced_set.revision
+                        )
+                    })?;
+                    synced_record = latest;
+                    synced_set = latest_set;
+                    continue;
+                }
             }
+            if let Some(known) = on_disk
+                .node
+                .iter()
+                .find(|n| n.name == node.name && n.public_key != node.public_key)
+            {
+                return Err(format!(
+                    "the orbit file records another node named {} (fingerprint {}); remove it with `flare orbit forget {}` before pairing this host",
+                    known.name, known.fingerprint, known.name
+                )
+                .into());
+            }
+            if on_disk.controllers.is_none() {
+                on_disk.controllers = Some(synced_record);
+            }
+            on_disk.upsert(node.clone());
+            self.save_locked(on_disk, &lock)?;
+            return Ok(node);
         }
-        let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
-        let mut on_disk = Orbit::load(&self.orbit_path)?;
-        if let Some(known) = on_disk
-            .node
-            .iter()
-            .find(|n| n.name == node.name && n.public_key != node.public_key)
-        {
-            return Err(format!(
-                "the orbit file records another node named {} (fingerprint {}); remove it with `flare orbit forget {}` before pairing this host",
-                known.name, known.fingerprint, known.name
-            )
-            .into());
-        }
-        if on_disk.controllers.is_none() {
-            on_disk.controllers = self.orbit.controllers.clone();
-        }
-        on_disk.upsert(node.clone());
-        self.save_locked(on_disk, &lock)?;
-        Ok(node)
+        unreachable!("bounded reconciliation loop returns inside the loop")
     }
 
     /// The orbit file's controller-set record, created at revision 1 with this controller alone
@@ -529,6 +656,15 @@ impl Client {
         &mut self,
         change: impl FnOnce(&mut Vec<ControllerKey>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
+        self.advance_with_writers(change, &mut std::io::stdout(), &mut std::io::stderr())
+    }
+
+    fn advance_with_writers(
+        &mut self,
+        change: impl FnOnce(&mut Vec<ControllerKey>) -> Result<(), Failure>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<(), Failure> {
         let next = {
             let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
             let mut on_disk = if self.orbit_path.exists() {
@@ -542,39 +678,71 @@ impl Client {
             if !set.contains(&self.key.public()) {
                 return Err(self.not_a_member());
             }
-            let mut keys = set.keys.clone();
+            let mut keys = set.keys;
             change(&mut keys)?;
             if keys.is_empty() {
                 return Err("the controller set must keep at least one controller".into());
             }
             let next = ControllerSet {
-                revision: set.revision + 1,
+                revision: set
+                    .revision
+                    .checked_add(1)
+                    .filter(|&next| next < u64::MAX)
+                    .ok_or("controller set revision exhausted")?,
                 keys,
             };
             on_disk.controllers = Some(Signed::sign(&self.key, &next)?);
             self.save_locked(on_disk, &lock)?;
             next
         };
-        println!("controller set revision {}:", next.revision);
+        let mut write_error = None;
+        record_write_error(
+            &mut write_error,
+            writeln!(out, "controller set revision {}:", next.revision),
+        );
         for key in &next.keys {
             let fingerprint = PublicKey::from_hex(&key.public_key)?.fingerprint();
-            println!("  {fingerprint}  {}", key.name);
+            record_write_error(
+                &mut write_error,
+                writeln!(out, "  {fingerprint}  {}", key.name),
+            );
         }
-        self.distribute();
+        self.distribute_with_writers(out, err, &mut write_error);
+        if let Some(error) = write_error {
+            return Err(format!(
+                "controller set saved and distribution attempted, but output failed: {error}"
+            )
+            .into());
+        }
         Ok(())
     }
 
     /// Bring every node in the orbit file to the orbit file's controller-set revision, reporting
     /// nodes that cannot be reached; those receive it when any controller next connects.
-    pub(crate) fn distribute(&self) {
-        let nodes = &self.orbit.node;
-        let results = nodes.iter().map(|node| self.node_session(node));
-        for (node, result) in nodes.iter().zip(results) {
-            match result {
+    fn distribute_with_writers(
+        &self,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+        write_error: &mut Option<std::io::Error>,
+    ) {
+        for node in &self.orbit.node {
+            match self.node_session(node) {
                 Ok((_, hello)) => {
-                    println!("  {}: revision {}", node.name, hello.controllers_revision)
+                    record_write_error(
+                        write_error,
+                        writeln!(
+                            out,
+                            "  {}: revision {}",
+                            node.name, hello.controllers_revision
+                        ),
+                    );
                 }
-                Err(error) => eprintln!("  {}: not updated: {error}", node.name),
+                Err(error) => {
+                    record_write_error(
+                        write_error,
+                        writeln!(err, "  {}: not updated: {error}", node.name),
+                    );
+                }
             }
         }
     }
@@ -596,14 +764,25 @@ impl Client {
         let mut result = Vec::new();
         for host in hosts {
             let address = with_port(host);
-            let node = self
+            let mut matches = self
                 .orbit
                 .node
                 .iter()
-                .find(|n| n.name == *host || n.address == address)
-                .ok_or_else(|| {
-                    format!("agent {host} is not paired; use flare agent pair {host}")
-                })?;
+                .filter(|n| n.name == *host || n.address == address);
+            let node = matches.next().ok_or_else(|| {
+                format!("agent {host} is not paired; use flare agent pair {host}")
+            })?;
+            if matches.clone().any(|n| n.public_key != node.public_key) {
+                let mut names = vec![node.name.as_str()];
+                names.extend(matches.map(|n| n.name.as_str()));
+                names.sort_unstable();
+                names.dedup();
+                return Err(format!(
+                    "agent {host} is ambiguous; it matches multiple paired nodes ({})",
+                    names.join(", ")
+                )
+                .into());
+            }
             if result
                 .iter()
                 .any(|n: &Node| n.public_key == node.public_key)
@@ -719,6 +898,425 @@ mod tests {
             }
         });
         (addr, connects)
+    }
+
+    fn test_client(root: &Path) -> Client {
+        Client::open(
+            Some(&root.join("orbit.toml")),
+            Some(&root.join("controller.key")),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn advance_rejects_u64_max_revision_without_mutating_state_and_allows_u64_max_minus_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut client = test_client(temp.path());
+        let mut set: ControllerSet = client.ensure_record().unwrap().verify(|_| true).unwrap();
+        set.revision = u64::MAX - 2;
+        client.orbit.controllers = Some(Signed::sign(&client.key, &set).unwrap());
+        client.save().unwrap();
+
+        client.advance(|_| Ok(())).unwrap();
+        assert_eq!(client.revision().unwrap(), u64::MAX - 1);
+        let before = Orbit::load(&client.orbit_path).unwrap();
+        assert_eq!(client.orbit, before);
+
+        let error = client
+            .advance(|keys| {
+                keys[0].name = "renamed".into();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("revision exhausted"), "{error}");
+        assert_eq!(client.orbit, before);
+        assert_eq!(Orbit::load(&client.orbit_path).unwrap(), before);
+    }
+
+    #[test]
+    fn node_session_readonly_with_timeout_rejects_oversized_and_zero_timeouts() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let client = test_client(temp.path());
+        let (address, connects) = spawn_sentinel_listener();
+        let mut peer = node("sentinel");
+        peer.address = address.to_string();
+        for (timeout, message) in [
+            (
+                Duration::MAX,
+                "agent connection timeout exceeds supported range",
+            ),
+            (Duration::ZERO, "timed out connecting to flare agent"),
+        ] {
+            let error = client
+                .node_session_readonly_with_timeout(&peer, timeout)
+                .err()
+                .expect("invalid timeout must not establish a session");
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(connects.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn parse_controllers_reply_rejects_malformed_payloads_and_accepts_valid_revision() {
+        for payload in [
+            "{}",
+            r#"{"revision": null}"#,
+            r#"{"revision": "invalid"}"#,
+            r#"{"revision": -1}"#,
+            r#"{"revision": 1.5}"#,
+            r#"{"revision": 18446744073709551616}"#,
+            "[7]",
+            "[]",
+            "not JSON",
+        ] {
+            let error = parse_controllers_reply(payload.as_bytes(), 1).unwrap_err();
+            assert!(
+                error.to_string().starts_with("invalid CONTROLLERS reply:"),
+                "{payload}: {error}"
+            );
+        }
+        let stale = parse_controllers_reply(br#"{"revision": 6}"#, 7).unwrap_err();
+        assert!(
+            stale.to_string().contains("older than sent revision 7"),
+            "{stale}"
+        );
+        assert_eq!(
+            parse_controllers_reply(br#"{"revision": 7}"#, 7).unwrap(),
+            7
+        );
+        assert_eq!(
+            parse_controllers_reply(br#"{"revision": 8}"#, 7).unwrap(),
+            8
+        );
+    }
+
+    #[test]
+    fn advance_and_distribute_continue_to_all_nodes_when_writers_fail() {
+        use std::io;
+
+        struct FailingWriter {
+            kind: io::ErrorKind,
+            called: bool,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.called = true;
+                Err(io::Error::new(self.kind, "simulated write failure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(self.kind, "simulated flush failure"))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut client = test_client(temp.path());
+        let agents = [
+            spawn_test_agent(temp.path(), "first", None),
+            spawn_test_agent(temp.path(), "second", None),
+        ];
+        let record = client.pairing_record().unwrap();
+        for agent in &agents {
+            client
+                .pair_one_checked(&agent.address, &record, None, None)
+                .unwrap();
+            let (_, hello) = client.node_session_readonly(agent).unwrap();
+            assert_eq!(hello.controllers_revision, 1);
+        }
+
+        // Exercise the error writer between two successful updates.
+        let (address, _) = spawn_sentinel_listener();
+        let mut unreachable = node("unreachable");
+        unreachable.address = address.to_string();
+        client.orbit.node.insert(1, unreachable);
+        client.save().unwrap();
+        let mut out = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+            called: false,
+        };
+        let mut err = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+            called: false,
+        };
+        client
+            .advance_with_writers(|_| Ok(()), &mut out, &mut err)
+            .unwrap();
+        assert!(out.called && err.called);
+        for agent in &agents {
+            let (_, hello) = client.node_session_readonly(agent).unwrap();
+            assert_eq!(hello.controllers_revision, 2, "{}", agent.name);
+        }
+
+        // Non-BrokenPipe output errors still finish distribution before surfacing an error.
+        let mut out = FailingWriter {
+            kind: io::ErrorKind::PermissionDenied,
+            called: false,
+        };
+        let mut err = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+            called: false,
+        };
+        let write_err = client
+            .advance_with_writers(|_| Ok(()), &mut out, &mut err)
+            .unwrap_err();
+        assert!(out.called && err.called);
+        assert!(
+            write_err.to_string().contains("output failed"),
+            "{write_err}"
+        );
+        for agent in &agents {
+            let (_, hello) = client.node_session_readonly(agent).unwrap();
+            assert_eq!(hello.controllers_revision, 3, "{}", agent.name);
+        }
+
+        // Pairing output follows the same rules: ignore BrokenPipe, finish all hosts on other I/O
+        // errors, and prefer pairing errors over output errors.
+        let pair_dir = tempfile::tempdir().unwrap();
+        let mut pair_client = test_client(pair_dir.path());
+        let first = spawn_test_agent(pair_dir.path(), "pair-first", None);
+        let second = spawn_test_agent(pair_dir.path(), "pair-second", None);
+        let third = spawn_test_agent(pair_dir.path(), "pair-third", None);
+        let fourth = spawn_test_agent(pair_dir.path(), "pair-fourth", None);
+        let mut out = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+            called: false,
+        };
+        let mut err = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+            called: false,
+        };
+        pair_client
+            .pair_with_discovered_and_confirm_with_writers(
+                &[first.address.clone(), second.address.clone()],
+                None,
+                &[],
+                false,
+                false,
+                |_, _, _| Ok(false),
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert!(out.called);
+        let saved = Orbit::load(&pair_client.orbit_path).unwrap();
+        assert_eq!(saved.node(&first.name), Some(&first));
+        assert_eq!(saved.node(&second.name), Some(&second));
+
+        let mut out = FailingWriter {
+            kind: io::ErrorKind::PermissionDenied,
+            called: false,
+        };
+        let mut err = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+            called: false,
+        };
+        let pair_write_err = pair_client
+            .pair_with_discovered_and_confirm_with_writers(
+                &[third.address.clone(), fourth.address.clone()],
+                None,
+                &[],
+                false,
+                false,
+                |_, _, _| Ok(false),
+                &mut out,
+                &mut err,
+            )
+            .unwrap_err();
+        assert!(out.called);
+        assert!(
+            pair_write_err.to_string().contains("output failed"),
+            "{pair_write_err}"
+        );
+        let saved = Orbit::load(&pair_client.orbit_path).unwrap();
+        assert_eq!(saved.node(&third.name), Some(&third));
+        assert_eq!(saved.node(&fourth.name), Some(&fourth));
+
+        let mut out = FailingWriter {
+            kind: io::ErrorKind::PermissionDenied,
+            called: false,
+        };
+        let mut err = FailingWriter {
+            kind: io::ErrorKind::PermissionDenied,
+            called: false,
+        };
+        let pair_err = pair_client
+            .pair_with_discovered_and_confirm_with_writers(
+                &["missing-host".to_owned()],
+                None,
+                &[],
+                false,
+                false,
+                |_, _, _| Ok(false),
+                &mut out,
+                &mut err,
+            )
+            .unwrap_err();
+        assert!(err.called);
+        assert!(
+            pair_err.to_string().contains("pairing failed for"),
+            "{pair_err}"
+        );
+    }
+
+    #[test]
+    fn pair_one_checked_reconciles_concurrent_controller_advance_before_saving() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = spawn_test_agent(temp.path(), "agent", None);
+        let mut client = test_client(temp.path());
+        let record = client.pairing_record().unwrap();
+        let mut writer = test_client(temp.path());
+        let paired = client
+            .pair_one_checked_with_hook(&agent.address, &record, None, None, |attempt| {
+                if attempt == 0 {
+                    writer.advance(|_| Ok(())).unwrap();
+                    assert!(writer.orbit.node.is_empty());
+                }
+            })
+            .unwrap();
+
+        let saved = Orbit::load(&client.orbit_path).unwrap();
+        assert_eq!(saved.node(&agent.name), Some(&agent));
+        assert_eq!(saved.controller_set().unwrap().unwrap().revision, 2);
+        let (_, hello) = client.node_session_readonly(&paired).unwrap();
+        assert_eq!(hello.controllers_revision, 2);
+    }
+
+    #[test]
+    fn pair_one_checked_does_not_save_a_node_when_reconciliation_never_settles() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = spawn_test_agent(temp.path(), "agent", None);
+        let mut client = test_client(temp.path());
+        let record = client.pairing_record().unwrap();
+        let mut writer = test_client(temp.path());
+        let error = client
+            .pair_one_checked_with_hook(&agent.address, &record, None, None, |_| {
+                writer.advance(|_| Ok(())).unwrap();
+            })
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("changed repeatedly during pairing"),
+            "{error}"
+        );
+        assert!(error.contains("flare agent reset"), "{error}");
+        assert_eq!(
+            writer.revision().unwrap(),
+            2 + MAX_PAIR_RECONCILE_ATTEMPTS as u64
+        );
+        // The final attempt must fail before sending a CONTROLLERS update without a recheck.
+        let (_, hello) = client.node_session_readonly(&agent).unwrap();
+        assert_eq!(
+            hello.controllers_revision,
+            1 + MAX_PAIR_RECONCILE_ATTEMPTS as u64
+        );
+        assert!(client.orbit.node.is_empty());
+        assert!(Orbit::load(&client.orbit_path).unwrap().node.is_empty());
+    }
+
+    #[test]
+    fn pair_one_checked_settles_on_final_locked_check_and_rejects_same_revision_conflict() {
+        // Advancing MAX_PAIR_RECONCILE_ATTEMPTS times still saves on the final locked recheck.
+        let temp = tempfile::tempdir().unwrap();
+        let agent = spawn_test_agent(temp.path(), "agent", None);
+        let mut client = test_client(temp.path());
+        let record = client.pairing_record().unwrap();
+        let mut writer = test_client(temp.path());
+        let paired = client
+            .pair_one_checked_with_hook(&agent.address, &record, None, None, |attempt| {
+                if attempt < MAX_PAIR_RECONCILE_ATTEMPTS {
+                    writer.advance(|_| Ok(())).unwrap();
+                }
+            })
+            .unwrap();
+        let expected_rev = 1 + MAX_PAIR_RECONCILE_ATTEMPTS as u64;
+        let saved = Orbit::load(&client.orbit_path).unwrap();
+        assert_eq!(saved.node(&agent.name), Some(&agent));
+        assert_eq!(
+            saved.controller_set().unwrap().unwrap().revision,
+            expected_rev
+        );
+        let (_, hello) = client.node_session_readonly(&paired).unwrap();
+        assert_eq!(hello.controllers_revision, expected_rev);
+
+        // Equal revision with different keys fails locally without sending a doomed CONTROLLERS frame.
+        let conflict_dir = tempfile::tempdir().unwrap();
+        let conflict_agent = spawn_test_agent(conflict_dir.path(), "conflict", None);
+        let mut conflict_client = test_client(conflict_dir.path());
+        let conflict_record = conflict_client.pairing_record().unwrap();
+        let orbit_path = conflict_client.orbit_path.clone();
+        let mut forked_set: ControllerSet = conflict_record.verify(|_| true).unwrap();
+        forked_set.keys[0].name = "forked".into();
+        let mut forked_orbit = Orbit::load(&orbit_path).unwrap();
+        forked_orbit.controllers = Some(Signed::sign(&conflict_client.key, &forked_set).unwrap());
+        let error = conflict_client
+            .pair_one_checked_with_hook(
+                &conflict_agent.address,
+                &conflict_record,
+                None,
+                None,
+                |attempt| {
+                    if attempt == 0 {
+                        forked_orbit.save(&orbit_path).unwrap();
+                    }
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disagrees with the keys paired"), "{error}");
+        assert!(error.contains("flare agent reset"), "{error}");
+        assert!(Orbit::load(&orbit_path).unwrap().node.is_empty());
+    }
+
+    #[test]
+    fn pair_one_checked_rejects_regressed_on_disk_controller_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = spawn_test_agent(temp.path(), "agent", None);
+        let mut client = test_client(temp.path());
+        client.ensure_record().unwrap();
+        let rev1_orbit = Orbit::load(&client.orbit_path).unwrap();
+        client.advance(|_| Ok(())).unwrap();
+        let rev2_record = client.pairing_record().unwrap();
+        let orbit_path = client.orbit_path.clone();
+        let error = client
+            .pair_one_checked_with_hook(&agent.address, &rev2_record, None, None, |attempt| {
+                if attempt == 0 {
+                    rev1_orbit.save(&orbit_path).unwrap();
+                }
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("regressed"), "{error}");
+        assert!(error.contains("flare agent reset"), "{error}");
+        assert!(Orbit::load(&client.orbit_path).unwrap().node.is_empty());
+    }
+
+    #[test]
+    fn peers_rejects_ambiguous_selectors_regardless_of_orbit_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut client = test_client(temp.path());
+        let hosts = ["alpha".to_owned()];
+        let mut by_address = node("bravo");
+        by_address.address = with_port("alpha");
+        client.orbit.node = vec![node("alpha"), by_address];
+        let error = client.peers(&hosts).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "agent alpha is ambiguous; it matches multiple paired nodes (alpha, bravo)"
+        );
+        client.orbit.node.reverse();
+        assert_eq!(client.peers(&hosts).unwrap_err().to_string(), error);
+
+        client.orbit.node[1].address = with_port("alpha");
+        let error = client.peers(&[with_port("alpha")]).unwrap_err();
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+
+        client.orbit.node.remove(0);
+        assert_eq!(client.peers(&hosts).unwrap(), client.orbit.node);
     }
 
     #[test]
