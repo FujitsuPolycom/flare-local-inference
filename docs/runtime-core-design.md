@@ -338,9 +338,10 @@ addresses under three NVIDIA driver behaviors (characterized on driver
   `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE`)
   immediately below and above each merged recorded fixed interval (device
   reservations page-aligned outward, and fixed `Memory::MappedHost` ranges
-  aligned outward to at least 2 MiB for standard Linux CUDA VMM granules, since
-  `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`) before
-  loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
+  aligned outward to at least 32 MiB—covering both standard 2 MiB native Linux
+  CUDA VMM granules and WSL2's 32 MiB internal host-VMM reservation blocks,
+  since `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`)
+  before loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
   (observed on CUDA 13.2 / driver 620.85.02), OS VMAs already mapped during
   `cuInit(0)` are excluded from subsequent `cuMemAddressReserve` calls even
   after `munmap`; bracketing only the exterior edges avoids mapping the
