@@ -219,6 +219,11 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
             args.server.wake_on_request_from_config,
             "auto",
         ),
+        (
+            "vision_endpoint",
+            args.server.vision_endpoint_from_config,
+            "default",
+        ),
     ] {
         let opposite = match id {
             "wake_on_request" => Some("no_wake_on_request"),

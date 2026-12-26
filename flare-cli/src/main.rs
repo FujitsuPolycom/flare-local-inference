@@ -715,6 +715,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(name) = args.server.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
+    if let Some(endpoint) = &args.server.vision_endpoint {
+        config["vision_endpoint"] = endpoint.clone().into();
+    }
     if !core_parameter_defaults.is_empty() {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }

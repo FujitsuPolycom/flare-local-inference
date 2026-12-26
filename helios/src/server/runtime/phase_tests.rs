@@ -7457,6 +7457,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
         receiver: Some(res_rx),
         stop: Arc::new(AtomicBool::new(false)),
         undrained: Arc::new(AtomicBool::new(false)),
+        sidecar_abort: None,
         thread: None,
     });
     // Simulate a job currently in flight on the background thread (prepared_image is None).
@@ -7518,6 +7519,7 @@ fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_co
             receiver: Some(res_rx),
             stop: Arc::new(AtomicBool::new(false)),
             undrained: Arc::new(AtomicBool::new(false)),
+            sidecar_abort: None,
             thread: None,
         });
         worker.preparing_image = Some(handle);
@@ -7655,6 +7657,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
             receiver: Some(res_rx),
             stop: Arc::new(AtomicBool::new(false)),
             undrained: Arc::new(AtomicBool::new(false)),
+            sidecar_abort: None,
             thread: None,
         });
         worker.preparing_image = Some(handle);
@@ -7721,6 +7724,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
             receiver: Some(res_rx),
             stop: Arc::new(AtomicBool::new(false)),
             undrained: Arc::new(AtomicBool::new(false)),
+            sidecar_abort: None,
             thread: None,
         });
         worker.preparing_image = Some(handle);
@@ -7796,6 +7800,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
             receiver: Some(res_rx),
             stop: Arc::new(AtomicBool::new(false)),
             undrained: Arc::new(AtomicBool::new(false)),
+            sidecar_abort: None,
             thread: None,
         });
         worker.preparing_image = Some(handle);

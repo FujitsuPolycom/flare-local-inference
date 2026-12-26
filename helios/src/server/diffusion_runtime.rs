@@ -2532,6 +2532,13 @@ impl DiffusionRuntime {
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
     ) -> std::result::Result<PreparedDiffusionStartup, super::StartFailure> {
         crate::model::catalog::validate(&config, manifest)?;
+        if crate::model::offloaded_vision_hidden_dim(&config, manifest)?.is_some() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "diffusion-only cores do not support offloaded vision feature graphs",
+            )
+            .into());
+        }
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());

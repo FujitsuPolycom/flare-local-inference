@@ -24,10 +24,14 @@ impl ProcessedImages {
             .append(&mut images.interpolation_indices);
         self.interpolation_weights
             .append(&mut images.interpolation_weights);
+        debug_assert!(
+            self.precomputed_features.is_none() && images.precomputed_features.is_none(),
+            "ProcessedImages::append is only supported for local pixel-mode batches"
+        );
     }
 
     pub fn encoded_len(&self) -> Result<usize> {
-        [
+        let base = [
             (self.geometry.len(), 56usize),
             (self.pixel_values.len(), 4),
             (self.position_ids.len(), 16),
@@ -40,8 +44,15 @@ impl ProcessedImages {
             count
                 .checked_mul(width)
                 .and_then(|bytes| total.checked_add(bytes))
-                .ok_or_else(|| "prepared image serialized extent overflows".into())
-        })
+                .ok_or_else(|| crate::Error::from("prepared image serialized extent overflows"))
+        })?;
+        match &self.precomputed_features {
+            None => Ok(base),
+            Some(features) => base
+                .checked_add(8)
+                .and_then(|total| total.checked_add(features.len()))
+                .ok_or_else(|| "prepared image serialized extent overflows".into()),
+        }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -51,7 +62,11 @@ impl ProcessedImages {
     }
 
     fn write_encoded(&self, mut write: impl FnMut(&[u8])) {
-        write(b"FLAREIMG\x01");
+        if self.precomputed_features.is_some() {
+            write(b"FLAREIMG\x02");
+        } else {
+            write(b"FLAREIMG\x01");
+        }
         let count = |write: &mut dyn FnMut(&[u8]), n: usize| write(&(n as u64).to_le_bytes());
         count(&mut write, self.geometry.len());
         for g in &self.geometry {
@@ -82,13 +97,19 @@ impl ProcessedImages {
         for n in &self.cu_seqlens {
             write(&n.to_le_bytes());
         }
+        if let Some(features) = &self.precomputed_features {
+            count(&mut write, features.len());
+            write(features);
+        }
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader(bytes);
-        if reader.take(9)? != b"FLAREIMG\x01" {
-            return Err("invalid prepared image record version".into());
-        }
+        let has_precomputed = match reader.take(9)? {
+            b"FLAREIMG\x01" => false,
+            b"FLAREIMG\x02" => true,
+            _ => return Err("invalid prepared image record version".into()),
+        };
         let count = reader.count(56)?;
         let mut geometry = Vec::with_capacity(count);
         for _ in 0..count {
@@ -142,6 +163,15 @@ impl ProcessedImages {
         for _ in 0..count {
             cu_seqlens.push(i32::from_le_bytes(reader.take(4)?.try_into().unwrap()));
         }
+        let precomputed_features = if has_precomputed {
+            let count = reader.count(1)?;
+            if count > super::vision_sidecar::MAX_RESPONSE_BYTES {
+                return Err("precomputed vision feature record exceeds size cap".into());
+            }
+            Some(reader.take(count)?.to_vec())
+        } else {
+            None
+        };
         if !reader.0.is_empty() {
             return Err("trailing prepared image record bytes".into());
         }
@@ -152,6 +182,7 @@ impl ProcessedImages {
             interpolation_indices,
             interpolation_weights,
             cu_seqlens,
+            precomputed_features,
         })
     }
 }

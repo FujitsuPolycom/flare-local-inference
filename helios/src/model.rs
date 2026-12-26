@@ -30,6 +30,8 @@ pub use capabilities::{
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
+#[cfg(feature = "server")]
+pub(crate) use packing::offloaded_vision_hidden_dim;
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
 #[cfg(feature = "server")]

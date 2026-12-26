@@ -990,6 +990,16 @@ pub struct OrbitRun {
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
 
+    /// External vision encoder sidecar endpoint (`tcp://host[:port]` or `host[:port]`, default port 29868)
+    /// on rank zero for cores prepared with `--offload-vision` [default: server.vision_endpoint].
+    #[arg(
+        long,
+        value_name = "ENDPOINT",
+        value_parser = flare_helios::server::parse_vision_endpoint,
+        help_heading = "Serving options"
+    )]
+    pub vision_endpoint: Option<String>,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -1075,6 +1085,9 @@ impl OrbitRun {
         } else if self.no_wake_on_request {
             options.push("--no-wake-on-request".into());
         }
+        if let Some(endpoint) = &self.vision_endpoint {
+            options.extend(["--vision-endpoint".into(), endpoint.clone()]);
+        }
         options.extend(self.scheduler.options());
         options
     }
@@ -1093,6 +1106,8 @@ impl OrbitRun {
                 sleep_on_idle_level: self.sleep_on_idle_level,
                 wake_on_request: self.wake_on_request,
                 no_wake_on_request: self.no_wake_on_request,
+                vision_endpoint: self.vision_endpoint.clone(),
+                vision_endpoint_from_config: false,
                 sleep_on_idle_from_config: false,
                 wake_on_request_from_config: false,
                 config_memory_limit: self.config_memory_limit,
@@ -1209,6 +1224,20 @@ pub struct ServerOptions {
     /// Disable automatic wake-on-request, overriding --sleep-on-idle and [server] wake_on_request = true.
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
+
+    /// External vision encoder sidecar endpoint (`tcp://host[:port]` or `host[:port]`, default port 29868)
+    /// for cores prepared with `--offload-vision` [default: server.vision_endpoint].
+    #[arg(
+        long,
+        value_name = "ENDPOINT",
+        value_parser = flare_helios::server::parse_vision_endpoint,
+        help_heading = "Serving options"
+    )]
+    pub vision_endpoint: Option<String>,
+
+    /// Whether `vision_endpoint` originated from host `config.toml` rather than the CLI.
+    #[arg(skip)]
+    pub vision_endpoint_from_config: bool,
 
     /// Whether `sleep_on_idle` originated from host `config.toml` rather than the CLI.
     #[arg(skip)]
@@ -1804,6 +1833,8 @@ impl Run {
                 scheduler_policy: "balanced".to_owned(),
                 wake_on_request: false,
                 no_wake_on_request: false,
+                vision_endpoint: None,
+                vision_endpoint_from_config: false,
                 sleep_on_idle_from_config: false,
                 wake_on_request_from_config: false,
                 sleep_on_idle: None,
