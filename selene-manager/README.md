@@ -132,10 +132,12 @@ outside `--memory` accounting.
   restore reads metadata for non-arena records in the chain, needing up to ~16 MiB of staging at
   the 2,048-record reroot depth. Normal windows and metadata reads wait for a release when
   staging is full; only a single block exceeding total staging fails `NO_WINDOWS`.
-- **Keep `--nvme` larger than `--memory`.** `--nvme` bounds rounded arena extents, padded disk
-  files, expected disk sizes of unfinished puts, and two-window staging holds of streamed puts.
-  Because DRAM eviction requires NVMe durability, a full `--nvme` budget blocks DRAM eviction
-  (`BUDGET`), and any record exceeding `--nvme` fails `OVERSIZE`.
+- **Keep `--nvme` larger than `--memory`.** `--nvme` bounds on-disk record files, in-flight
+  writebacks, expected disk sizes of unfinished streamed puts, and two-window staging holds of
+  streamed puts; RAM-only arena records (and buddy allocator rounding) are bounded by `--memory`
+  and enter `--nvme` accounting only when written back to disk. Any single record exceeding
+  `--nvme` fails `OVERSIZE`, and a linked record whose ancestor chain exceeds `--nvme` fails
+  `BUDGET`.
 - **NIC aggregate bottleneck.** Every cross-host copy passes through the manager's staging and
   data listener, so the manager host's NIC bounds aggregate cross-host bandwidth across all
   instances and ranks in both directions. Multi-process instances multiply concurrent transfers
@@ -288,10 +290,11 @@ back to the previous store snapshot on timeout. Canonical series definitions liv
 
 Non-obvious metric semantics:
 
-- `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (rounded arena
-  extents, padded files, expected disk lengths of unfinished puts, and staging holds of
-  unfinished streamed puts) and excludes claim/export windows. `selene_staging_allocated_bytes`
-  tracks all staging in use (claim/export windows plus streamed-put holds) bounded by `--staging`.
+- `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (on-disk files,
+  in-flight writebacks, expected disk lengths of unfinished streamed puts, and staging holds of
+  unfinished streamed puts) and excludes RAM-only arena records, buddy padding, and claim/export
+  windows. `selene_staging_allocated_bytes` tracks all staging in use (claim/export windows plus
+  streamed-put holds) bounded by `--staging`.
 - `selene_shutdown_unflushed_records` and `selene_shutdown_unflushed_bytes` (rooted managers
   only) report missing writes and arena bytes from the preceding shutdown. Startup reads and
   deletes `last-shutdown`, so the gauges are absent on first start or after a crash and `0`
