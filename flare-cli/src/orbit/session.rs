@@ -133,12 +133,33 @@ fn io_error(context: &str, error: io::Error) -> Failure {
     format!("{context}: {error}").into()
 }
 
+fn deadline_after(timeout: Duration) -> Result<Instant, Failure> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "session timeout overflows clock".into())
+}
+
 fn remaining_until(deadline: Instant, context: &str) -> Result<Duration, Failure> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    remaining_until_from(Instant::now(), deadline, context)
+}
+
+fn remaining_until_from(
+    now: Instant,
+    deadline: Instant,
+    context: &str,
+) -> Result<Duration, Failure> {
+    let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() {
         return Err(format!("{context}: deadline exceeded").into());
     }
     Ok(remaining)
+}
+
+fn attempt_budget(remaining: Duration, attempts_left: usize) -> Duration {
+    let divisor = u32::try_from(attempts_left).unwrap_or(u32::MAX).max(1);
+    (remaining / divisor)
+        .max(Duration::from_nanos(1))
+        .min(remaining)
 }
 
 fn read_exact_deadline(
@@ -165,7 +186,12 @@ fn read_exact_deadline(
             }
             Ok(n) => read += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(format!("{context}: deadline exceeded").into());
             }
             Err(e) => return Err(io_error(context, e)),
@@ -198,7 +224,12 @@ fn write_all_deadline(
             }
             Ok(n) => written += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(format!("{context}: deadline exceeded").into());
             }
             Err(e) => return Err(io_error(context, e)),
@@ -212,10 +243,11 @@ fn write_record(
     ciphertext: &[u8],
     deadline: Option<Instant>,
 ) -> Result<(), Failure> {
-    debug_assert!(ciphertext.len() <= RECORD_LIMIT);
+    let length = u16::try_from(ciphertext.len())
+        .map_err(|_| Failure::from("session record exceeds maximum length"))?;
     write_all_deadline(
         stream,
-        &(ciphertext.len() as u16).to_be_bytes(),
+        &length.to_be_bytes(),
         deadline,
         "session write failed",
     )?;
@@ -333,10 +365,10 @@ impl Session {
         key: &Key,
         timeout: Duration,
     ) -> Result<Self, Failure> {
-        let deadline = Instant::now() + timeout;
-        let stream = Self::connect_tcp(address, timeout)?;
-        let handshake_timeout = remaining_until(deadline, "handshake timed out")?;
-        Self::initiate_with_timeout(stream, key, handshake_timeout)
+        let deadline = deadline_after(timeout)?;
+        let stream = Self::connect_tcp(address, deadline)?;
+        let _ = remaining_until(deadline, "handshake timed out")?;
+        Self::initiate_with_deadline(stream, key, deadline)
     }
 
     fn connect_with_timeouts(
@@ -345,20 +377,59 @@ impl Session {
         connect_timeout: Duration,
         handshake_timeout: Duration,
     ) -> Result<Self, Failure> {
-        let stream = Self::connect_tcp(address, connect_timeout)?;
+        let connect_deadline = deadline_after(connect_timeout)?;
+        let stream = Self::connect_tcp(address, connect_deadline)?;
         Self::initiate_with_timeout(stream, key, handshake_timeout)
     }
 
-    fn connect_tcp(address: &str, timeout: Duration) -> Result<TcpStream, Failure> {
-        TcpStream::connect_timeout(
-            &address
-                .to_socket_addrs()
-                .map_err(|e| format!("cannot resolve {address}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("cannot resolve {address}"))?,
-            timeout,
+    fn connect_tcp(address: &str, deadline: Instant) -> Result<TcpStream, Failure> {
+        let addrs: Vec<SocketAddr> = address
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve {address}: {e}"))?
+            .collect();
+        Self::connect_addrs(&addrs, address, deadline)
+    }
+
+    fn connect_addrs(
+        addrs: &[SocketAddr],
+        address: &str,
+        deadline: Instant,
+    ) -> Result<TcpStream, Failure> {
+        Self::connect_addrs_with(
+            addrs,
+            address,
+            deadline,
+            Instant::now,
+            TcpStream::connect_timeout,
         )
-        .map_err(|e| format!("cannot reach flare agent at {address}: {e}").into())
+    }
+
+    fn connect_addrs_with<N, F>(
+        addrs: &[SocketAddr],
+        address: &str,
+        deadline: Instant,
+        mut now: N,
+        mut connect: F,
+    ) -> Result<TcpStream, Failure>
+    where
+        N: FnMut() -> Instant,
+        F: FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+    {
+        if addrs.is_empty() {
+            return Err(format!("cannot resolve {address}").into());
+        }
+        let context = format!("cannot reach flare agent at {address}");
+        let mut last_error = None;
+        for (idx, &addr) in addrs.iter().enumerate() {
+            let remaining = remaining_until_from(now(), deadline, &context)?;
+            let budget = attempt_budget(remaining, addrs.len() - idx);
+            match connect(&addr, budget) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let error = last_error.expect("non-empty address list attempted");
+        Err(format!("{context}: {error}").into())
     }
 
     pub fn initiate(stream: TcpStream, key: &Key) -> Result<Self, Failure> {
@@ -366,12 +437,21 @@ impl Session {
     }
 
     fn initiate_with_timeout(
-        mut stream: TcpStream,
+        stream: TcpStream,
         key: &Key,
         timeout: Duration,
     ) -> Result<Self, Failure> {
+        let deadline = deadline_after(timeout)?;
+        Self::initiate_with_deadline(stream, key, deadline)
+    }
+
+    fn initiate_with_deadline(
+        mut stream: TcpStream,
+        key: &Key,
+        deadline: Instant,
+    ) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
-        let deadline = Some(Instant::now() + timeout);
+        let deadline = Some(deadline);
         let rng = ring::rand::SystemRandom::new();
         let ephemeral = EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| "no entropy")?;
         let mine = ephemeral
@@ -432,7 +512,7 @@ impl Session {
         timeout: Duration,
     ) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
-        let deadline = Some(Instant::now() + timeout);
+        let deadline = Some(deadline_after(timeout)?);
         // Read the 8-byte magic first so short non-Orbit LAN probes fail immediately instead of
         // waiting for the full 44-byte ClientHello.
         let mut magic = [0u8; MAGIC.len()];
@@ -549,16 +629,21 @@ impl Session {
 
     /// Write a complete frame.
     pub fn write_frame(&mut self, tag: u8, body: &[u8]) -> Result<(), Failure> {
-        let mut first = Vec::with_capacity(HEADER_LEN + body.len().min(RECORD_PLAINTEXT));
+        if self.incomplete_write {
+            return Err("session stream corrupted by prior incomplete write".into());
+        }
+        let split = body.len().min(RECORD_PLAINTEXT - HEADER_LEN);
+        let mut first = Vec::with_capacity(HEADER_LEN + split);
         first.push(tag);
         first.extend((body.len() as u64).to_le_bytes());
-        let split = body.len().min(RECORD_PLAINTEXT - HEADER_LEN);
         first.extend(&body[..split]);
+        self.incomplete_write = true;
         self.write_plain(&first)?;
         for chunk in body[split..].chunks(RECORD_PLAINTEXT) {
             self.write_plain(chunk)?;
         }
         self.stream.flush()?;
+        self.incomplete_write = false;
         Ok(())
     }
 
@@ -569,13 +654,16 @@ impl Session {
         length: u64,
         source: &mut dyn Read,
     ) -> Result<(), Failure> {
+        if self.incomplete_write {
+            return Err("session stream corrupted by prior incomplete write".into());
+        }
         let mut buffer = vec![0u8; RECORD_PLAINTEXT];
         buffer[0] = tag;
         buffer[1..HEADER_LEN].copy_from_slice(&length.to_le_bytes());
         let mut remaining = length;
         let mut offset = HEADER_LEN;
         loop {
-            let want = (buffer.len() - offset).min(remaining as usize);
+            let want = ((buffer.len() - offset) as u64).min(remaining) as usize;
             if want > 0 {
                 source
                     .read_exact(&mut buffer[offset..offset + want])
@@ -618,6 +706,9 @@ impl Session {
         while self.remaining > 0 {
             let raw = read_record(&mut self.stream, self.auth_deadline)?;
             let record = self.receive.open(raw)?;
+            if record.is_empty() {
+                return Err("empty frame body record".into());
+            }
             self.remaining = self
                 .remaining
                 .checked_sub(record.len() as u64)
@@ -643,6 +734,13 @@ impl Session {
         }
         let mut body = Vec::with_capacity(length.min(READ_BODY_INITIAL_CAP) as usize);
         self.body().read_to_end(&mut body)?;
+        if body.len() as u64 != length {
+            return Err(format!(
+                "frame body length mismatch: read {} bytes, expected {length}",
+                body.len()
+            )
+            .into());
+        }
         Ok(body)
     }
 
@@ -705,8 +803,11 @@ impl Session {
 
     pub fn error(&mut self, message: &str) -> Result<(), Failure> {
         if self.incomplete_write {
-            self.stream.shutdown(std::net::Shutdown::Both)?;
-            return Ok(());
+            match self.stream.shutdown(std::net::Shutdown::Both) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
         }
         self.write_frame(frame::ERROR, message.as_bytes())
     }
@@ -729,6 +830,9 @@ impl Read for OwnedBody {
 
 impl Read for Body<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         let session = &mut *self.session;
         if session.pending.is_empty() {
             if session.remaining == 0 {
@@ -737,6 +841,9 @@ impl Read for Body<'_> {
             let record = read_record(&mut session.stream, session.auth_deadline)
                 .and_then(|record| session.receive.open(record))
                 .map_err(|e| io::Error::other(e.to_string()))?;
+            if record.is_empty() {
+                return Err(io::Error::other("empty frame body record"));
+            }
             if record.len() as u64 > session.remaining {
                 return Err(io::Error::other("frame body exceeds its declared length"));
             }
@@ -965,7 +1072,8 @@ mod tests {
             .unwrap();
             session.read_header().err().unwrap().to_string()
         });
-        let client = Session::connect(&address.to_string(), &Key::from_seed(&[13; 32]).unwrap()).unwrap();
+        let client =
+            Session::connect(&address.to_string(), &Key::from_seed(&[13; 32]).unwrap()).unwrap();
         let mut raw = client.try_clone_stream().unwrap();
         let record = [0x01u8; 32];
         let mut framed = Vec::with_capacity(2 + record.len());
@@ -1054,5 +1162,311 @@ mod tests {
             "connect_with_timeout exceeded single budget: {elapsed:?}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn empty_continuation_record_is_rejected_by_body_read_and_skip_body() {
+        // 1. Body::read and read_body must reject a 0-byte continuation record instead of
+        // returning premature Ok(0) EOF.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut first = Vec::with_capacity(HEADER_LEN + 10);
+        first.push(frame::OK);
+        first.extend_from_slice(&100u64.to_le_bytes());
+        first.extend_from_slice(&[b'a'; 10]);
+        let r1 = client.send.seal(&first).unwrap();
+        let r_empty = client.send.seal(b"").unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        write_record(&mut raw, &r_empty, None).unwrap();
+
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::OK, 100));
+        // Drain the 10 pending bytes so pending is empty while remaining > 0.
+        let mut head = [0u8; 10];
+        server.body().read_exact(&mut head).unwrap();
+        assert_eq!(&head, &[b'a'; 10]);
+        // Zero-length buffer read with empty pending and unread continuation must return Ok(0)
+        // without consuming the wire record.
+        assert_eq!(server.body().read(&mut []).unwrap(), 0);
+        // The next non-empty read hits the authenticated 0-byte continuation record and fails.
+        let err = server
+            .read_body(length, FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty frame body record"), "{err}");
+
+        // 2. skip_body (via read_header) must reject a 0-byte continuation record instead of
+        // spinning forever with remaining > 0.
+        let (mut client2, mut server2) = pair();
+        let mut raw2 = client2.try_clone_stream().unwrap();
+        let r1 = client2.send.seal(&first).unwrap();
+        let r_empty = client2.send.seal(b"").unwrap();
+        write_record(&mut raw2, &r1, None).unwrap();
+        write_record(&mut raw2, &r_empty, None).unwrap();
+
+        assert_eq!(server2.read_header().unwrap(), (frame::OK, 100));
+        let err = server2.read_header().unwrap_err().to_string();
+        assert!(err.contains("empty frame body record"), "{err}");
+    }
+
+    #[test]
+    fn failed_write_frame_marks_stream_incomplete_and_rejects_further_writes() {
+        let (mut client, mut server) = pair();
+        // Clear the responder's 30 s auth_deadline before arming a short write timeout and
+        // shrink socket buffers so write_frame fails deterministically after sending initial records.
+        server.clear_timeouts().unwrap();
+        socket2::SockRef::from(&server.stream)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(&client.stream)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        server
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let payload = vec![0x5Au8; 16 << 20];
+        let writer = thread::spawn(move || {
+            let err = server.write_frame(frame::OK, &payload).unwrap_err();
+            assert!(
+                server.incomplete_write,
+                "failed write_frame must mark stream incomplete"
+            );
+            let follow_up = server
+                .write_frame(frame::OK, b"after-failure")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                follow_up.contains("corrupted by prior incomplete write"),
+                "{follow_up}"
+            );
+            let follow_up_from = server
+                .write_frame_from(frame::OK, 3, &mut b"abc".as_slice())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                follow_up_from.contains("corrupted by prior incomplete write"),
+                "{follow_up_from}"
+            );
+            // error() must actively shut down the socket while `server` stays alive (not rely on Drop).
+            server.error(&err.to_string()).unwrap();
+            let _ = err_tx.send(());
+            let _ = done_rx.recv();
+            drop(server);
+        });
+
+        fn is_eof_error(msg: &str) -> bool {
+            msg.contains("failed to fill whole buffer")
+                || msg.contains("unexpected end of file")
+                || msg.contains("early eof")
+        }
+
+        match client.read_header() {
+            Ok((tag, length)) => {
+                assert_eq!((tag, length), (frame::OK, (16 << 20) as u64));
+                err_rx.recv().unwrap();
+                let mut received = Vec::new();
+                let read_err = client.body().read_to_end(&mut received).unwrap_err();
+                let read_err_msg = read_err.to_string();
+                assert!(
+                    is_eof_error(&read_err_msg),
+                    "expected shutdown EOF before server drop, got: {read_err_msg}"
+                );
+                assert!(!received.is_empty());
+                assert!(received.iter().all(|b| *b == 0x5A));
+            }
+            Err(header_err) => {
+                err_rx.recv().unwrap();
+                let header_err_msg = header_err.to_string();
+                assert!(
+                    is_eof_error(&header_err_msg),
+                    "expected shutdown EOF during first record before server drop, got: {header_err_msg}"
+                );
+            }
+        }
+        let _ = done_tx.send(());
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn connect_addrs_reserves_budget_when_first_address_times_out() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let stalled_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_ne!(stalled_addr, live_addr);
+
+        let clock = std::cell::Cell::new(Instant::now());
+        let deadline = clock.get() + Duration::from_secs(10);
+        let mut observed_budgets = Vec::new();
+        let stream = Session::connect_addrs_with(
+            &[stalled_addr, live_addr],
+            "dual-stack:0",
+            deadline,
+            || clock.get(),
+            |addr, budget| {
+                observed_budgets.push((*addr, budget));
+                if *addr == stalled_addr {
+                    // Simulate a silently-dropping address consuming its full allotted share.
+                    clock.set(clock.get() + budget);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
+                } else {
+                    TcpStream::connect_timeout(addr, budget)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        let (_accepted, _) = live.accept().unwrap();
+        assert_eq!(
+            observed_budgets,
+            vec![
+                (stalled_addr, Duration::from_secs(5)),
+                (live_addr, Duration::from_secs(5)),
+            ]
+        );
+
+        // Three-address sequence: first consumes its 1/3 share, second fails fast, third gets
+        // the remaining budget and connects.
+        let clock3 = std::cell::Cell::new(Instant::now());
+        let deadline3 = clock3.get() + Duration::from_secs(9);
+        let refused_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let mut observed3 = Vec::new();
+        let stream3 = Session::connect_addrs_with(
+            &[stalled_addr, refused_addr, live_addr],
+            "triple:0",
+            deadline3,
+            || clock3.get(),
+            |addr, budget| {
+                observed3.push((*addr, budget));
+                if *addr == stalled_addr {
+                    clock3.set(clock3.get() + budget);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
+                } else if *addr == refused_addr {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "connection refused",
+                    ))
+                } else {
+                    TcpStream::connect_timeout(addr, budget)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(stream3.peer_addr().unwrap(), live_addr);
+        let (_accepted, _) = live.accept().unwrap();
+        assert_eq!(
+            observed3,
+            vec![
+                (stalled_addr, Duration::from_secs(3)),
+                (refused_addr, Duration::from_secs(3)),
+                (live_addr, Duration::from_secs(6)),
+            ]
+        );
+
+        // Never produce a zero timeout when remaining time is non-zero.
+        assert_eq!(
+            attempt_budget(Duration::from_nanos(1), 4),
+            Duration::from_nanos(1)
+        );
+        assert_eq!(
+            attempt_budget(Duration::from_secs(10), 1),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            attempt_budget(Duration::from_secs(10), 2),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn connect_addrs_falls_back_past_refused_address_within_deadline() {
+        // Bind the live listener first so the closed listener gets a distinct port that `live`
+        // cannot reuse.
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_addr = closed.local_addr().unwrap();
+        assert_ne!(refused_addr, live_addr);
+        drop(closed);
+
+        let deadline = deadline_after(Duration::from_secs(2)).unwrap();
+        let stream =
+            Session::connect_addrs(&[refused_addr, live_addr], "example:0", deadline).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        let (_accepted, _) = live.accept().unwrap();
+
+        assert!(
+            Session::connect_addrs(&[], "empty:0", deadline)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot resolve")
+        );
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        assert!(
+            Session::connect_addrs(&[live_addr], "expired:0", expired)
+                .unwrap_err()
+                .to_string()
+                .contains("deadline exceeded")
+        );
+    }
+
+    #[test]
+    fn overflowing_timeouts_and_oversized_records_fail_without_panicking() {
+        let key = Key::from_seed(&[21; 32]).unwrap();
+        assert!(
+            deadline_after(Duration::MAX)
+                .unwrap_err()
+                .to_string()
+                .contains("overflows clock")
+        );
+        assert!(
+            Session::connect_with_timeout("127.0.0.1:1", &key, Duration::MAX)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("overflows clock")
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client_stream = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+
+        let oversized = vec![0u8; RECORD_LIMIT + 1];
+        assert!(
+            write_record(&mut server_stream, &oversized, None)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds maximum length")
+        );
+        assert!(
+            Session::accept_with_timeout(server_stream, &key, Duration::MAX)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("overflows clock")
+        );
+    }
+
+    #[test]
+    fn read_body_rejects_length_mismatch_after_partial_body_read() {
+        let (mut client, mut server) = pair();
+        client.write_frame(frame::OK, b"0123456789").unwrap();
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::OK, 10));
+        let mut head = [0u8; 3];
+        server.body().read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"012");
+        let err = server
+            .read_body(length, FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("length mismatch"), "{err}");
     }
 }
