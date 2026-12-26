@@ -1365,6 +1365,18 @@ impl RequestScheduler {
                 snapshots: need_snapshots,
             });
         }
+        let Some((id, freeable_snap)) = self.select_page_pressure_victim_cached(prefix_state) else {
+            return EvictionReport::default();
+        };
+        self.retire_pressure_victim_cached(id, freeable_snap, prefix_state)
+    }
+
+    /// Selects the single lowest-priority eviction victim under snapshot-aliased or
+    /// shared-host writable page pressure without mutating cache state.
+    fn select_page_pressure_victim_cached(
+        &mut self,
+        prefix_state: &mut Option<bool>,
+    ) -> Option<(CheckpointId, Option<usize>)> {
         let has_prefix = if self.snapshot_pages.is_empty() {
             *prefix_state = Some(false);
             false
@@ -1375,7 +1387,7 @@ impl RequestScheduler {
                     let evictable_count =
                         self.cache.evictable_snapshots(None, false, None).count();
                     if evictable_count == 0 {
-                        return EvictionReport::default();
+                        return None;
                     }
                     let retiring: BTreeSet<SnapshotId> =
                         if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
@@ -1411,7 +1423,7 @@ impl RequestScheduler {
         let writable_page_limit = self.writable_page_limit() as u32;
         let freeable_prefix =
             has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
-        let Some((id, _)) = self.cache.eviction_candidate_with_priority(
+        let (id, _) = self.cache.eviction_candidate_with_priority(
             None,
             false,
             None,
@@ -1426,9 +1438,7 @@ impl RequestScheduler {
                     spends_protected_budget,
                 )
             },
-        ) else {
-            return EvictionReport::default();
-        };
+        )?;
         let freeable_snap = self.cache.checkpoint(id).ok().map(|node| {
             freeable_snapshot_pages_for(
                 &self.snapshot_pages,
@@ -1437,6 +1447,48 @@ impl RequestScheduler {
                 node.snapshot(),
             )
         });
+        Some((id, freeable_snap))
+    }
+
+    /// Selects the single lowest-priority eviction victim for writable page reclamation
+    /// across both snapshot-aliased / shared-host and plain paged-KV pools, reusing the
+    /// exact demand-path ranking without mutating cache state.
+    fn select_writable_pressure_victim_cached(
+        &mut self,
+        prefix_state: &mut Option<bool>,
+    ) -> Option<(CheckpointId, Option<usize>)> {
+        if !self.snapshot_pages.is_empty() || self.has_shared_host_kv() {
+            return self.select_page_pressure_victim_cached(prefix_state);
+        }
+        *prefix_state = None;
+        let writable_page_limit = self.writable_page_limit() as u32;
+        let (id, _) = self.cache.eviction_candidate_with_priority(
+            None,
+            false,
+            None,
+            |node, role_preserving, spends_protected_budget| {
+                let can_free_page = (node.child_count() == 0
+                    && node
+                        .tail_pages()
+                        .iter()
+                        .any(|p| p.0 < writable_page_limit))
+                    || node.snapshot_backing_pages() > 0;
+                (
+                    !can_free_page,
+                    spends_protected_budget,
+                    self.cache.gdsf_priority(node, role_preserving, None),
+                )
+            },
+        )?;
+        Some((id, None))
+    }
+
+    fn retire_pressure_victim_cached(
+        &mut self,
+        id: CheckpointId,
+        freeable_snap: Option<usize>,
+        prefix_state: &mut Option<bool>,
+    ) -> EvictionReport {
         // Retiring a leaf whose parent drops from 2 -> 1 children can make the parent newly
         // evictable, shrinking the set of blocked snapshot owners.
         if self.cache.checkpoint(id).is_ok_and(|node| {
@@ -1458,6 +1510,139 @@ impl RequestScheduler {
         report.retired.push(retired);
         self.record_evictions(&report);
         report
+    }
+
+    /// Returns `(direct_writable_pages, can_eventually_free_writable)` for a candidate
+    /// selected by `select_writable_pressure_victim_cached`.
+    fn proactive_victim_writable_impact(
+        &self,
+        victim: CheckpointId,
+        freeable_snap: Option<usize>,
+    ) -> (usize, bool) {
+        let Ok(node) = self.cache.checkpoint(victim) else {
+            return (0, false);
+        };
+        let writable_limit = self.writable_page_limit() as u32;
+        let node_has_writable = |cp: &crate::cache::Checkpoint| {
+            cp.tail_pages().iter().any(|p| p.0 < writable_limit)
+                || freeable_snapshot_pages_for(
+                    &self.snapshot_pages,
+                    None,
+                    writable_limit,
+                    cp.snapshot(),
+                ) > 0
+        };
+        let writable_tail = if node.child_count() == 0 {
+            node.tail_pages()
+                .iter()
+                .filter(|p| p.0 < writable_limit)
+                .count()
+        } else {
+            0
+        };
+        let snap_pages = freeable_snap.unwrap_or_else(|| {
+            freeable_snapshot_pages_for(&self.snapshot_pages, None, writable_limit, node.snapshot())
+        });
+        let direct_writable = writable_tail.saturating_add(snap_pages);
+        if direct_writable > 0 {
+            return (direct_writable, true);
+        }
+        // A zero-tail leaf (for example, a short output suffix above a prompt anchor) frees
+        // zero pages directly, but retiring it exposes its parent chain so a later step can
+        // reclaim writable pages. Check that an ancestor actually holds writable backing so
+        // shared host-VMM topologies do not evict pure read-only host chains.
+        if node.child_count() == 0 {
+            let mut cur = node.parent();
+            while let Some(anc_id) = cur {
+                let Ok(anc) = self.cache.checkpoint(anc_id) else {
+                    break;
+                };
+                if node_has_writable(anc) {
+                    return (0, true);
+                }
+                cur = anc.parent();
+            }
+            return (0, false);
+        }
+        // An unpinned single-child compaction transfers its pages to its sole unpinned child
+        // (for example, `Endpoint -> Endpoint` above a zero-tail leaf) so the next step can
+        // release those writable pages. Never compact an ancestor of a pinned active request
+        // or a pure read-only host-VMM chain when reclaiming writable pages.
+        if node.pin_count() == 0 {
+            if node_has_writable(node)
+                || node
+                    .only_child()
+                    .and_then(|child_id| self.cache.checkpoint(child_id).ok())
+                    .is_some_and(node_has_writable)
+            {
+                return (0, true);
+            }
+            let mut cur = node.parent();
+            while let Some(anc_id) = cur {
+                let Ok(anc) = self.cache.checkpoint(anc_id) else {
+                    break;
+                };
+                if node_has_writable(anc) {
+                    return (0, true);
+                }
+                cur = anc.parent();
+            }
+        }
+        (0, false)
+    }
+
+    /// Proactively retires a bounded batch (at most `PROACTIVE_RECLAIM_MAX_CHECKPOINTS`) of
+    /// the coldest unpinned prefix checkpoints when projected free writable pages (free plus
+    /// pending GPU retirement) drop below the geometry-derived low watermark, stopping once
+    /// projected free writable pages reach `target_free`.
+    ///
+    /// Guards:
+    /// - Recomputes `pending_page_count()` after every retirement so fenced retirements never
+    ///   overshoot or wipe the prefix cache before in-flight GPU frames complete.
+    /// - Stops when at most one ready leaf remains so single-session conversations stay intact.
+    /// - Stops rather than retiring a victim releasing more than half of the writable pool
+    ///   (and never skips over a cold victim to evict a warmer one).
+    /// - Stops rather than retiring pure read-only host-VMM chains under `has_shared_host_kv()`.
+    ///
+    /// Returns the number of checkpoints retired in this call.
+    pub fn reclaim_proactive_writable_pages(&mut self) -> Result<usize> {
+        let (low_watermark, target_free) = self.proactive_reclaim_watermarks();
+        if low_watermark == 0 {
+            return Ok(0);
+        }
+        let mut projected_free = self.pending_page_count();
+        if projected_free >= low_watermark {
+            return Ok(0);
+        }
+        let max_victim_pages = self.writable_page_limit() / 2;
+        let mut prefix_state: Option<bool> = None;
+        let mut retired_count = 0usize;
+        for _ in 0..PROACTIVE_RECLAIM_MAX_CHECKPOINTS {
+            if projected_free >= target_free || !self.cache.has_multiple_ready_leaves() {
+                break;
+            }
+            let Some((victim, freeable_snap)) =
+                self.select_writable_pressure_victim_cached(&mut prefix_state)
+            else {
+                break;
+            };
+            let (victim_writable_pages, can_eventually_free_writable) =
+                self.proactive_victim_writable_impact(victim, freeable_snap);
+            if victim_writable_pages > max_victim_pages || !can_eventually_free_writable {
+                break;
+            }
+            let report =
+                self.retire_pressure_victim_cached(victim, freeable_snap, &mut prefix_state);
+            self.stats.snapshot_evictions += report.retired.len() as u64;
+            let update = self.cache.advance_completed(self.completed)?;
+            if !update.published.is_empty() {
+                prefix_state = None;
+            }
+            self.apply_completion(update);
+            retired_count += report.retired.len();
+            projected_free = self.pending_page_count();
+        }
+        Ok(retired_count)
     }
 
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
@@ -4568,5 +4753,419 @@ mod tests {
             "direct scheduler.evict must filter by writable_page_limit on shared host-VMM"
         );
         assert!(s.cache.checkpoint(host_cold).is_ok());
+    }
+
+    fn scheduler_with_geometry(
+        max_active: usize,
+        pages: u32,
+        snapshots: u32,
+        max_sequence_tokens: usize,
+        prefill_chunk_size: usize,
+    ) -> RequestScheduler {
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                max_active,
+                request_slots: max_active,
+                max_sequence_tokens,
+                prefill_chunk_size,
+                pages,
+                snapshots,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities {
+                    feature_slots: 0,
+                    features_per_request: 0,
+                    max_images: 0,
+                    patches_per_feature: 0,
+                    patch_capacities: Vec::new(),
+                    patch_features: 0,
+                },
+                draft_pages_per_request: 0,
+                completion_inputs: Vec::new(),
+                async_grammar_graphs: Vec::new(),
+                speculative_allocations: Vec::new(),
+                state_rows_per_request: None,
+                core_parameters: Vec::new(),
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&[prefill_chunk_size]).unwrap();
+        s
+    }
+
+    #[test]
+    fn proactive_reclaim_watermarks_scale_from_geometry_and_cap_pool_fraction() {
+        // Ultra-tiny pool (< 20 pages): disabled so tiny test pools stay untouched.
+        let tiny = scheduler_with_geometry(2, 16, 8, 256, 64);
+        assert_eq!(tiny.proactive_reclaim_watermarks(), (0, 0));
+
+        // Tight single-GPU pool (128K KV = 2,048 pages, 128K max_seq): capped at [5%, 6.25%],
+        // preserving at least 93.75% of VRAM instead of discarding 20%.
+        let tight = scheduler_with_geometry(8, 2_048, 256, 131_072, 8_192);
+        assert_eq!(tight.proactive_reclaim_watermarks(), (102, 128));
+
+        // Medium bounded-KV pool (1M KV = 16,384 pages, 256K max_seq, 64 slots):
+        // capped at [819, 1024] pages (5%..6.25%), covering 32K probes and 4x8K bursts.
+        let medium = scheduler_with_geometry(64, 16_384, 256, 262_144, 16_384);
+        assert_eq!(medium.proactive_reclaim_watermarks(), (819, 1_024));
+
+        // Large TP4 pool (21.3M KV = 333,368 pages, 256K max_seq = 4,096 pages, 32 slots):
+        // sized to one full-context admission + decode burst (4,128 pages = 1.24% of pool)
+        // plus one prefill-chunk + decode hysteresis band (4,416 pages = 1.32% of pool),
+        // preserving 98.7% of the prefix cache instead of throwing away 20% (66,673 pages).
+        let large = scheduler_with_geometry(32, 333_368, 1_024, 262_144, 16_384);
+        assert_eq!(large.proactive_reclaim_watermarks(), (4_128, 4_416));
+    }
+
+    #[test]
+    fn proactive_reclaim_counts_pending_retirement_and_never_overshoots() {
+        use crate::cache::RetentionRole;
+
+        // 100 writable pages -> watermarks (5, 6). Fill all 100 pages with 10 completed
+        // 10-page sessions whose last-use fence (Fence(2)) has not yet completed (completed=0).
+        let mut s = scheduler_with_geometry(4, 100, 16, 1_024, 256);
+        assert_eq!(s.proactive_reclaim_watermarks(), (5, 6));
+        let mut ids = Vec::new();
+        for idx in 0..10u32 {
+            s.reserve_snapshot_id(SnapshotId(idx));
+            let pages: Vec<PageId> = (idx * 10..(idx + 1) * 10).map(PageId).collect();
+            for &p in &pages {
+                assert!(s.remove_free_page(p));
+            }
+            let id = publish_at(
+                &mut s,
+                &history_fill(idx + 1, 640),
+                None,
+                640,
+                pages,
+                SnapshotId(idx),
+                RetentionRole::Anchor,
+                u64::from(idx + 1),
+            );
+            s.cache.mark_used(id, Fence(2)).unwrap();
+            ids.push(id);
+        }
+        assert_eq!(s.free_writable_page_count(), 0);
+        assert_eq!(s.proactive_reclaim_writable_pages(), 6);
+
+        // Pass 1: retires exactly ONE 10-page coldest checkpoint (ids[0]) into pending
+        // retirement. Free pages are still 0 because Fence(2) has not drained, but
+        // pending_page_count() is now 10 >= target_free (6).
+        assert_eq!(s.reclaim_proactive_writable_pages().unwrap(), 1);
+        assert_eq!(s.free_writable_page_count(), 0);
+        assert_eq!(s.pending_page_count(), 10);
+        assert_eq!(s.proactive_reclaim_writable_pages(), 0);
+        assert!(s.cache.checkpoint(ids[0]).is_err());
+        for &surviving in &ids[1..] {
+            assert!(s.cache.checkpoint(surviving).is_ok());
+        }
+
+        // Pass 2..5 before Fence(2) completes: MUST retire ZERO additional checkpoints
+        // (regression check against uncounted pending-retirement cache-wipe overshoot).
+        for _ in 0..4 {
+            assert_eq!(s.reclaim_proactive_writable_pages().unwrap(), 0);
+        }
+        assert_eq!(s.cache.stats().published_checkpoints, 9);
+
+        // Once Fence(2) completes, the 10 retired pages land cleanly in free_pages.
+        s.advance_retirement(Fence(2)).unwrap();
+        assert_eq!(s.free_writable_page_count(), 10);
+        assert_eq!(s.proactive_reclaim_writable_pages(), 0);
+    }
+
+    #[test]
+    fn proactive_reclaim_evicts_coldest_first_preserves_reused_and_handles_shared_aliases() {
+        use crate::cache::RetentionRole;
+
+        // 1. Pure paged-KV: coldest un-reused session is evicted first while an older
+        //    cross-request reused session (#665) and the newest sessions stay cached.
+        let mut s = scheduler_with_geometry(4, 100, 16, 1_024, 256);
+        let mut ids = Vec::new();
+        for idx in 0..10u32 {
+            s.reserve_snapshot_id(SnapshotId(idx));
+            let pages: Vec<PageId> = (idx * 10..(idx + 1) * 10).map(PageId).collect();
+            for &p in &pages {
+                assert!(s.remove_free_page(p));
+            }
+            let id = publish_at(
+                &mut s,
+                &history_fill(100 + idx, 640),
+                None,
+                640,
+                pages,
+                SnapshotId(idx),
+                RetentionRole::Anchor,
+                u64::from(idx + 1),
+            );
+            ids.push(id);
+        }
+        // Mark the oldest session (ids[0]) as cross-request reused (4x GDSF priority).
+        s.cache.touch_hit(ids[0], 11).unwrap();
+        assert_eq!(s.reclaim_proactive_writable_pages().unwrap(), 1);
+        assert!(
+            s.cache.checkpoint(ids[0]).is_ok(),
+            "older cross-request reused session must survive ahead of un-reused cold sessions"
+        );
+        assert!(
+            s.cache.checkpoint(ids[1]).is_err(),
+            "coldest un-reused session must be evicted first"
+        );
+        for &recent in &ids[2..] {
+            assert!(
+                s.cache.checkpoint(recent).is_ok(),
+                "recent sessions must remain intact"
+            );
+        }
+        assert_eq!(s.free_writable_page_count(), 10);
+
+        // 2. Snapshot-aliased hybrid layout where older snapshots are packed onto shared
+        //    alias ranges (`page_snapshot_refs >= 2`) while the newest session sits alone on
+        //    a fresh alias range (`page_snapshot_refs == 1`). Proactive reclamation must use
+        //    `fill_freeable_page_prefix` and evict the COLDEST session rather than the newest
+        //    one (regression against single-owner `page_snapshot_refs == 1` filtering).
+        let mut aliased = scheduler_with_geometry(4, 100, 10, 1_024, 256);
+        // Snapshots 0..8 share 4 alias ranges in pairs (refs == 2 when full);
+        // snapshots 8..10 sit on their own exclusive alias ranges (refs == 1).
+        aliased
+            .share_snapshot_pages(&[
+                90..92,
+                90..92,
+                92..94,
+                92..94,
+                94..96,
+                94..96,
+                96..98,
+                96..98,
+                98..99,
+                99..100,
+            ])
+            .unwrap();
+        let mut anchors = Vec::new();
+        let mut terminals = Vec::new();
+        // 5 sessions: each has an 18-page Anchor (0..90 = 5 * 18) and a 0-tail-page Terminal.
+        for sess in 0..5u32 {
+            let a_snap = SnapshotId(sess * 2);
+            let t_snap = SnapshotId(sess * 2 + 1);
+            aliased.reserve_snapshot_id(a_snap);
+            aliased.reserve_snapshot_id(t_snap);
+            let pages: Vec<PageId> = (sess * 18..(sess + 1) * 18).map(PageId).collect();
+            for &p in &pages {
+                assert!(aliased.remove_free_page(p));
+            }
+            let hist = history_fill(200 + sess, 1_168);
+            let a_id = publish_at(
+                &mut aliased,
+                &hist,
+                None,
+                1_152,
+                pages,
+                a_snap,
+                RetentionRole::Anchor,
+                u64::from(sess * 2 + 1),
+            );
+            let t_id = publish_at(
+                &mut aliased,
+                &hist,
+                Some(a_id),
+                1_168,
+                Vec::new(),
+                t_snap,
+                RetentionRole::Endpoint,
+                u64::from(sess * 2 + 2),
+            );
+            anchors.push(a_id);
+            terminals.push(t_id);
+        }
+        assert_eq!(aliased.free_writable_page_count(), 0);
+        // Reclaim proactively: must NOT evict the newest session's anchor (anchors[4]).
+        let mut total_retired = 0usize;
+        while aliased.proactive_reclaim_writable_pages() > 0 {
+            let n = aliased.reclaim_proactive_writable_pages().unwrap();
+            assert!(n > 0);
+            total_retired += n;
+        }
+        assert!(total_retired > 0);
+        assert!(aliased.free_writable_page_count() >= 5);
+        assert!(
+            aliased.cache.checkpoint(anchors[4]).is_ok(),
+            "newest session's prompt anchor must remain cached even when sitting on an exclusive alias page"
+        );
+        assert!(
+            aliased.cache.checkpoint(anchors[3]).is_ok(),
+            "second-newest session's prompt anchor must remain cached"
+        );
+        assert!(
+            aliased.cache.checkpoint(terminals[0]).is_err(),
+            "oldest session's terminal checkpoint must be evicted first"
+        );
+    }
+
+    #[test]
+    fn proactive_reclaim_protects_single_session_and_oversized_cold_victim() {
+        use crate::cache::RetentionRole;
+
+        // 1. Single multi-turn conversation occupying 98% of a tight 100-page pool (only 1 leaf):
+        //    proactive reclamation must retire ZERO checkpoints so the sole session stays cached.
+        let mut single = scheduler_with_geometry(4, 100, 8, 6_400, 256);
+        single.reserve_snapshot_id(SnapshotId(0));
+        single.reserve_snapshot_id(SnapshotId(1));
+        let p1: Vec<PageId> = (0..90).map(PageId).collect();
+        let p2: Vec<PageId> = (90..98).map(PageId).collect();
+        for &p in p1.iter().chain(&p2) {
+            assert!(single.remove_free_page(p));
+        }
+        let hist = history_fill(301, 98 * 64);
+        let turn1 = publish_at(
+            &mut single,
+            &hist,
+            None,
+            90 * 64,
+            p1,
+            SnapshotId(0),
+            RetentionRole::Anchor,
+            1,
+        );
+        let turn2 = publish_at(
+            &mut single,
+            &hist,
+            Some(turn1),
+            98 * 64,
+            p2,
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        assert_eq!(single.free_writable_page_count(), 2);
+        assert_eq!(single.reclaim_proactive_writable_pages().unwrap(), 0);
+        assert!(single.cache.checkpoint(turn1).is_ok());
+        assert!(single.cache.checkpoint(turn2).is_ok());
+
+        // 2. Two sessions where the colder victim holds >50% of the pool (60 of 100 pages) and
+        //    the warmer session holds 38 pages: proactive reclamation must STOP rather than
+        //    wiping >50% of the pool OR skipping the cold victim to evict the warmer session.
+        let mut oversized = scheduler_with_geometry(4, 100, 8, 6_400, 256);
+        oversized.reserve_snapshot_id(SnapshotId(0));
+        oversized.reserve_snapshot_id(SnapshotId(1));
+        let cold_pages: Vec<PageId> = (0..60).map(PageId).collect();
+        let warm_pages: Vec<PageId> = (60..98).map(PageId).collect();
+        for &p in cold_pages.iter().chain(&warm_pages) {
+            assert!(oversized.remove_free_page(p));
+        }
+        let cold_id = publish_at(
+            &mut oversized,
+            &history_fill(401, 60 * 64),
+            None,
+            60 * 64,
+            cold_pages,
+            SnapshotId(0),
+            RetentionRole::Anchor,
+            1,
+        );
+        let warm_id = publish_at(
+            &mut oversized,
+            &history_fill(402, 38 * 64),
+            None,
+            38 * 64,
+            warm_pages,
+            SnapshotId(1),
+            RetentionRole::Anchor,
+            2,
+        );
+        assert_eq!(oversized.free_writable_page_count(), 2);
+        assert_eq!(oversized.reclaim_proactive_writable_pages().unwrap(), 0);
+        assert!(oversized.cache.checkpoint(cold_id).is_ok());
+        assert!(
+            oversized.cache.checkpoint(warm_id).is_ok(),
+            "must never skip past an oversized cold victim to evict a warmer session"
+        );
+    }
+
+    #[test]
+    fn proactive_reclaim_handles_endpoint_chains_and_skips_readonly_shared_host_kv() {
+        use crate::cache::RetentionRole;
+
+        // 1. Pure paged-KV `Endpoint -> Endpoint` chains with 0-tail leaves still reclaim
+        //    writable pages via role-preserving compaction followed by leaf retirement.
+        let mut ep = scheduler_with_geometry(4, 100, 16, 1_024, 256);
+        let mut sessions = Vec::new();
+        for idx in 0..5u32 {
+            let p_snap = SnapshotId(idx * 2);
+            let c_snap = SnapshotId(idx * 2 + 1);
+            ep.reserve_snapshot_id(p_snap);
+            ep.reserve_snapshot_id(c_snap);
+            let pages: Vec<PageId> = (idx * 20..(idx + 1) * 20).map(PageId).collect();
+            for &p in &pages {
+                assert!(ep.remove_free_page(p));
+            }
+            let hist = history_fill(500 + idx, 20 * 64 + 16);
+            let parent = publish_at(
+                &mut ep,
+                &hist,
+                None,
+                20 * 64,
+                pages,
+                p_snap,
+                RetentionRole::Endpoint,
+                u64::from(idx * 2 + 1),
+            );
+            let child = publish_at(
+                &mut ep,
+                &hist,
+                Some(parent),
+                20 * 64 + 16,
+                Vec::new(),
+                c_snap,
+                RetentionRole::Endpoint,
+                u64::from(idx * 2 + 2),
+            );
+            sessions.push((parent, child));
+        }
+        assert_eq!(ep.free_writable_page_count(), 0);
+        assert!(ep.reclaim_proactive_writable_pages().unwrap() >= 2);
+        assert_eq!(ep.free_writable_page_count(), 20);
+        assert!(ep.cache.checkpoint(sessions[4].1).is_ok());
+
+        // 2. Shared host-VMM (`has_shared_host_kv()`): writable range is 0..40 (watermarks
+        //    (2, 2)), host range is 40..80. If only read-only host checkpoints are unpinned
+        //    (all writable pages are held externally or pinned), proactive reclamation must
+        //    stop and retire ZERO host-tier checkpoints.
+        let mut shared = scheduler_with_geometry(4, 80, 16, 512, 128);
+        shared.set_device_pages(40);
+        shared.set_shared_host_kv(true);
+        assert_eq!(shared.proactive_reclaim_watermarks(), (2, 2));
+        for page in 0..40u32 {
+            assert!(shared.remove_free_page(PageId(page)));
+        }
+        let mut host_ids = Vec::new();
+        for idx in 0..2u32 {
+            shared.reserve_snapshot_id(SnapshotId(idx));
+            let pages: Vec<PageId> = (40 + idx * 10..40 + (idx + 1) * 10).map(PageId).collect();
+            for &p in &pages {
+                assert!(shared.remove_free_page(p));
+            }
+            let id = publish_at(
+                &mut shared,
+                &history_fill(600 + idx, 640),
+                None,
+                640,
+                pages,
+                SnapshotId(idx),
+                RetentionRole::Anchor,
+                u64::from(idx + 1),
+            );
+            host_ids.push(id);
+        }
+        assert_eq!(shared.free_writable_page_count(), 0);
+        assert_eq!(shared.reclaim_proactive_writable_pages().unwrap(), 0);
+        for id in host_ids {
+            assert!(
+                shared.cache.checkpoint(id).is_ok(),
+                "proactive writable reclamation must never evict read-only host-VMM checkpoints"
+            );
+        }
     }
 }

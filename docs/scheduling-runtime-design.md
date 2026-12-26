@@ -624,6 +624,38 @@ pool end at that length. Image and conditioned requests retain reconstructible
 sources and re-plan image work from the restored endpoint
 ([multimodal identity](gpu-prefix-cache.md#multimodal-identity)).
 
+### Proactive writable-page reclamation
+
+Between requests and after completions, the worker loop maintains bounded free
+writable KV headroom automatically without configuration knobs
+(`RequestScheduler::proactive_reclaim_watermarks`,
+`proactive_reclaim_writable_pages`, `reclaim_proactive_writable_pages`, and
+`Worker::maybe_reclaim_proactive_writable_pages`). Headroom targets one
+full-context admission (`ceil(max_sequence_tokens / page_tokens) +
+draft_pages`) plus one decode-growth round across `max_active` concurrent slots
+as the low watermark, with a hysteresis band of one prefill chunk plus one
+decode-growth round up to the target free level. Both bounds cap at
+`writable_page_limit() / 20` (5%) and `writable_page_limit() / 16` (6.25%) so
+tight-VRAM pools keep at least 93.75% of cache capacity while large multi-GPU
+pools hold only bounded full-context headroom rather than discarding a flat
+20% slice; pools smaller than 20 writable pages leave proactive reclamation
+inactive.
+
+Proactive reclamation compares projected free writable pages
+(`pending_page_count()`, counting both currently free writable pages and
+writable pages already scheduled for fenced retirement) against the watermarks
+after every retirement so in-flight GPU fences never trigger cache-wiping
+overshoot. Each worker iteration retires at most 4 checkpoints using the shared
+demand-path victim ranking (`select_writable_pressure_victim_cached`), stops
+once at most one ready leaf remains (preserving single-session multi-turn
+conversations), stops rather than retiring a victim releasing more than half of
+the writable pool (without skipping past a cold victim to evict a warmer one),
+and skips pure read-only host-VMM chains under `has_shared_host_kv()`. On
+two-tier host-VMM pools, proactive reclamation yields to non-destructive
+device-to-host demotion (`maybe_start_proactive_demotion`) while demotion is in
+flight or has eligible candidates, and latches `proactive_reclaim_exhausted`
+when no candidate can be retired until the worker loop observes progress.
+
 ### Online KV tiering at admission
 
 When host-backed CUDA VMM extends the KV pool beyond device VRAM

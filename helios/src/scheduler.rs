@@ -91,6 +91,13 @@ const PROACTIVE_DEMOTION_LOW_WATERMARK_DEN: usize = 10;
 const PROACTIVE_DEMOTION_TARGET_DEN: usize = 5;
 /// Maximum pages scheduled per proactive background demotion ticket.
 pub const PROACTIVE_DEMOTION_MAX_PAGES: usize = 256;
+/// Maximum pool-fraction denominator (5% = 1/20) for proactive reclamation low watermark.
+const PROACTIVE_RECLAIM_LOW_CAP_DEN: usize = 20;
+/// Maximum pool-fraction denominator (6.25% = 1/16) for proactive reclamation target headroom.
+const PROACTIVE_RECLAIM_TARGET_CAP_DEN: usize = 16;
+/// Maximum checkpoints proactively retired in one worker loop iteration so proactive
+/// maintenance stays bounded on the synchronous serving loop.
+const PROACTIVE_RECLAIM_MAX_CHECKPOINTS: usize = 4;
 /// Maximum host-tier compactions and leaf evictions performed during one demotion call so
 /// synchronous admission and background demotion never stall the worker loop over thousands of
 /// small entries.
@@ -2493,6 +2500,54 @@ impl RequestScheduler {
         target_free
             .saturating_sub(self.free_device_pages)
             .min(PROACTIVE_DEMOTION_MAX_PAGES)
+    }
+
+    /// Returns `(low_watermark, target_free)` in writable KV pages for automatic proactive
+    /// snapshot reclamation.
+    ///
+    /// Headroom is sized to hold one full-context admission
+    /// (`ceil(max_sequence_tokens / page_tokens) + draft_pages`) plus one decode-growth round
+    /// across `max_active` concurrent slots, with a hysteresis band of one prefill chunk plus
+    /// one decode-growth round (`target_free`). Both bounds are capped at `writable_cap / 20`
+    /// (5%) and `writable_cap / 16` (6.25%) so tight-VRAM pools keep at least 93.75% of
+    /// cache capacity while large multi-GPU pools hold only bounded full-context headroom
+    /// rather than a flat fraction of the pool. Pools smaller than 20 writable pages return
+    /// `(0, 0)`.
+    pub fn proactive_reclaim_watermarks(&self) -> (usize, usize) {
+        let writable_cap = self.writable_page_limit();
+        let low_cap = writable_cap / PROACTIVE_RECLAIM_LOW_CAP_DEN;
+        if low_cap == 0 {
+            return (0, 0);
+        }
+        let target_cap = (writable_cap / PROACTIVE_RECLAIM_TARGET_CAP_DEN).max(low_cap);
+        let page_tokens = self.capabilities.page_tokens;
+        let one_max_admission = self
+            .limits
+            .max_sequence_tokens
+            .div_ceil(page_tokens)
+            .saturating_add(self.draft_pages());
+        let decode_burst = self.limits.max_active;
+        let chunk_pages = self.limits.prefill_chunk_size.div_ceil(page_tokens);
+        let low = one_max_admission.saturating_add(decode_burst).min(low_cap);
+        let hysteresis = chunk_pages.saturating_add(decode_burst).max(1);
+        let target = low.saturating_add(hysteresis).min(target_cap).max(low);
+        (low, target)
+    }
+
+    /// Returns the projected writable-page deficit to reclaim proactively when projected free
+    /// writable pages (currently free plus already pending GPU retirement) fall below the
+    /// geometry-derived low watermark. Counting pending retirement prevents overshoot while
+    /// retirement fences are still in flight.
+    pub fn proactive_reclaim_writable_pages(&self) -> usize {
+        let (low_watermark, target_free) = self.proactive_reclaim_watermarks();
+        if low_watermark == 0 {
+            return 0;
+        }
+        let projected_free = self.pending_page_count();
+        if projected_free >= low_watermark {
+            return 0;
+        }
+        target_free.saturating_sub(projected_free)
     }
     /// Rolls back a planned inter-tier migration on copy error. Destination pages are returned
     /// to `free_pages` only when the caller confirms the GPU stream drained cleanly.

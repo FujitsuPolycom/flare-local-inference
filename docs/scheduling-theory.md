@@ -24,6 +24,7 @@ modeled as one execution resource.
 | `analysis.py` | Offline exact references: `fair_allocation`, `prefill_completion_ms`, `conditional_remaining`, `output_age_area` |
 | `oracle.py`, `continuation.py`, `oracle_sweep.py` | Finite-episode backward DP oracle, rollout improvement, `SerialReference`, and 11-workload sweep CLI |
 | `timing.py`, `learning_policy.py`, `learning_run.py`, `learning_scenarios.py`, `learning_analysis.py`, `learning.py` | Synthetic timing-learning estimators, exploration/refresh policies (including `retained-refresh`), scenario suite, paired bootstrap gates, and CLI |
+| `reclamation.py` | Fenced KV-pool simulator contrasting demand-driven, uncounted-pending, and geometry-derived pending-aware proactive snapshot reclamation |
 
 The 21 workloads in `workloads.py::workloads()` cover solo and concurrent
 prefills, prompt tails (`64` and `576` tokens), low/high/heterogeneous
