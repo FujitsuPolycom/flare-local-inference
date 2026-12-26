@@ -44,6 +44,12 @@ const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// without making forward progress before aborting the connection.
 pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum time each HTTP connection has to drain after shutdown starts.
+/// The outer HTTP drain timeout in `helios/src/server.rs` is derived from this
+/// constant so `serve_http` finishes bounding active connections before the
+/// outer timeout aborts the server task.
+pub(super) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+
 #[cfg(target_os = "linux")]
 const TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 30;
 #[cfg(target_os = "linux")]
@@ -265,6 +271,7 @@ pub(super) struct HttpListener {
     log_to_stderr: bool,
     connections: Arc<Semaphore>,
     write_timeout: Duration,
+    shutdown_grace: Duration,
     header_read_timeout: Duration,
     http2_keep_alive_interval: Duration,
     http2_keep_alive_timeout: Duration,
@@ -300,6 +307,7 @@ impl HttpListener {
             log_to_stderr,
             connections: Arc::new(Semaphore::new(max_connections.max(1))),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             header_read_timeout,
             http2_keep_alive_interval: HTTP2_KEEP_ALIVE_INTERVAL,
             http2_keep_alive_timeout: HTTP2_KEEP_ALIVE_TIMEOUT,
@@ -309,6 +317,12 @@ impl HttpListener {
     #[cfg(test)]
     pub(super) fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
         self.write_timeout = write_timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_shutdown_grace(mut self, shutdown_grace: Duration) -> Self {
+        self.shutdown_grace = shutdown_grace;
         self
     }
 
@@ -376,15 +390,15 @@ impl Listener for HttpListener {
 }
 
 /// Replays bytes already read during bounded HTTP/1.1 vs HTTP/2 protocol detection
-/// before delegating subsequent reads and all writes to the underlying `TrackedStream`.
-struct PrefixedStream {
+/// before delegating subsequent reads and all writes to the underlying stream.
+struct PrefixedStream<S = TrackedStream> {
     prefix: [u8; H2_PREFACE.len()],
     offset: usize,
     len: usize,
-    inner: TrackedStream,
+    inner: S,
 }
 
-impl AsyncRead for PrefixedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -401,7 +415,7 @@ impl AsyncRead for PrefixedStream {
     }
 }
 
-impl AsyncWrite for PrefixedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -434,16 +448,20 @@ impl AsyncWrite for PrefixedStream {
 /// Reads initial bytes up to the 24-byte HTTP/2 prior-knowledge preface within `timeout`
 /// so 0-byte or partial-preface stalled sockets cannot bypass `header_read_timeout` while
 /// `hyper_util::server::conn::auto` waits to detect HTTP/1.1 vs HTTP/2.
-async fn read_protocol_preface(
-    mut stream: TrackedStream,
+async fn read_protocol_preface<S: AsyncRead + Unpin>(
+    mut stream: S,
     timeout: Duration,
     close_rx: &mut watch::Receiver<()>,
-) -> Option<PrefixedStream> {
+) -> Option<PrefixedStream<S>> {
+    if close_rx.has_changed().unwrap_or(true) {
+        return None;
+    }
     let mut prefix = [0u8; H2_PREFACE.len()];
     let mut len = 0usize;
     let deadline = tokio::time::Instant::now() + timeout;
     while len < H2_PREFACE.len() {
         let read = tokio::select! {
+            biased;
             _ = close_rx.changed() => return None,
             _ = tokio::time::sleep_until(deadline) => return None,
             result = stream.read(&mut prefix[len..]) => result,
@@ -467,12 +485,13 @@ async fn read_protocol_preface(
     })
 }
 
-/// Serves an Axum `Router` over `HttpListener` with automatic HTTP/1.1 and HTTP/2
-/// multiplexing (supporting single-port REST, SSE, WebSocket upgrades, and gRPC).
+/// Serves HTTP/1.1 and HTTP/2 on one port for REST, SSE, WebSocket upgrades and gRPC.
+/// Deadlines bound protocol detection, HTTP/1.1 header reads and HTTP/2 PING responses.
 ///
-/// Enforces bounded initial protocol detection and HTTP/1.1 `header_read_timeout`
-/// (covering Slowloris headers and idle keep-alive intervals), plus HTTP/2 PING
-/// keep-alive deadlines so unresponsive HTTP/2 peers release connection permits.
+/// Shutdown closes the listening socket before notifying HTTP connection tasks. Each
+/// task stops protocol detection or gives its HTTP connection up to `shutdown_grace`
+/// to finish in-flight requests before dropping the connection and its permit; upgraded
+/// WebSocket tasks run independently after the HTTP upgrade completes.
 pub(super) async fn serve_http<F>(
     mut listener: HttpListener,
     router: Router,
@@ -484,6 +503,7 @@ where
     let (close_tx, close_rx) = watch::channel(());
     let mut shutdown = std::pin::pin!(shutdown);
     let header_read_timeout = listener.header_read_timeout;
+    let shutdown_grace = listener.shutdown_grace;
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -495,9 +515,9 @@ where
         .keep_alive_interval(listener.http2_keep_alive_interval)
         .keep_alive_timeout(listener.http2_keep_alive_timeout);
     loop {
-        let stream = tokio::select! {
+        let (stream, _) = tokio::select! {
             _ = &mut shutdown => break,
-            accepted = listener.accept() => accepted.0,
+            accepted = listener.accept() => accepted,
         };
         let builder = builder.clone();
         let router = router.clone();
@@ -515,11 +535,12 @@ where
                 _ = conn.as_mut() => {}
                 _ = close_rx.changed() => {
                     conn.as_mut().graceful_shutdown();
-                    let _ = conn.as_mut().await;
+                    let _ = tokio::time::timeout(shutdown_grace, conn.as_mut()).await;
                 }
             }
         });
     }
+    drop(listener);
     drop(close_rx);
     let _ = close_tx.send(());
     close_tx.closed().await;
@@ -791,6 +812,10 @@ mod tests {
         Router::new()
             .route("/health", get(|| async { "ok" }))
             .route(
+                "/upload",
+                post(|body: axum::body::Bytes| async move { body }),
+            )
+            .route(
                 "/sse",
                 get(|| async {
                     let s = stream::once(async {
@@ -824,6 +849,216 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("200 OK") && text.contains("ok"), "{text}");
+    }
+
+    async fn start_upload(client: &mut TcpStream, length: usize) {
+        let headers = format!(
+            "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\
+              Expect: 100-continue\r\n\r\n"
+        );
+        client.write_all(headers.as_bytes()).await.unwrap();
+        // Hyper sends 100 Continue when the handler starts reading the body.
+        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut response = [0; CONTINUE.len()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, CONTINUE);
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_listener_while_in_flight_upload_finishes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            let listener = HttpListener::new(tcp).with_shutdown_grace(Duration::from_secs(30));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let (draining_tx, draining_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_http(listener, test_router(), async {
+                shutdown_rx.await.unwrap();
+                // On the single-thread runtime, serve_http drops the listener before yielding.
+                draining_tx.send(()).unwrap();
+            }));
+
+            let mut client = TcpStream::connect(address).await.unwrap();
+            start_upload(&mut client, 4).await;
+            shutdown_tx.send(()).unwrap();
+            draining_rx.await.unwrap();
+            let error = TcpStream::connect(address).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            assert!(!server.is_finished());
+            let _replacement = TcpListener::bind(address).await.unwrap();
+            assert!(!server.is_finished());
+
+            client.write_all(b"done").await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.ends_with("\r\n\r\ndone"), "{response}");
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("shutdown must release the listening socket and drain the upload");
+    }
+
+    async fn assert_bounded_shutdown(open: impl AsyncFnOnce(&mut TcpStream)) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            let listener = HttpListener::with_limits(tcp, false, 1)
+                .with_shutdown_grace(Duration::from_millis(100));
+            let connections = listener.connections.clone();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_http(listener, test_router(), async {
+                shutdown_rx.await.unwrap();
+            }));
+
+            let mut client = TcpStream::connect(address).await.unwrap();
+            open(&mut client).await;
+            assert_eq!(connections.available_permits(), 0);
+            shutdown_tx.send(()).unwrap();
+            server.await.unwrap().unwrap();
+            assert_eq!(connections.available_permits(), 1);
+            tokio::io::copy(&mut client, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("shutdown must close the active connection and return its permit");
+    }
+
+    #[tokio::test]
+    async fn shutdown_bounds_open_sse_stream() {
+        assert_bounded_shutdown(async |client| {
+            client
+                .write_all(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut status = [0; 17];
+            client.read_exact(&mut status).await.unwrap();
+            assert_eq!(&status, b"HTTP/1.1 200 OK\r\n");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_bounds_stalled_request_body() {
+        assert_bounded_shutdown(async |client| {
+            start_upload(client, 1_000_000).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_bounds_active_http2_stream() {
+        assert_bounded_shutdown(async |client| {
+            client.write_all(H2_PREFACE).await.unwrap();
+            client
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            // HEADERS on stream 1 with END_HEADERS and END_STREAM. HPACK encodes
+            // :method GET, :scheme http, :authority localhost and :path /sse.
+            client
+                .write_all(
+                    b"\x00\x00\x13\x01\x05\x00\x00\x00\x01\
+                      \x82\x86\x01\x09localhost\x04\x04/sse",
+                )
+                .await
+                .unwrap();
+            loop {
+                let mut header = [0; 9];
+                client.read_exact(&mut header).await.unwrap();
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                if header[3] == 0 {
+                    // The first DATA frame proves the SSE stream is active.
+                    assert_eq!(&header[5..], &[0, 0, 0, 1]);
+                    assert_eq!(header[4] & 1, 0);
+                    assert!(len > 0);
+                    break;
+                }
+                let mut payload = (&mut *client).take(u64::from(len));
+                tokio::io::copy(&mut payload, &mut tokio::io::sink())
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_buffered_preface_before_protocol_detection() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = HttpListener::with_limits(tcp, false, 1);
+        for _ in 0..16 {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let (stream, _) = listener.accept().await;
+            client.write_all(H2_PREFACE).await.unwrap();
+            assert_eq!(stream.inner.peek(&mut [0; 1]).await.unwrap(), 1);
+            let (close_tx, mut close_rx) = watch::channel(());
+            close_tx.send(()).unwrap();
+            assert!(
+                read_protocol_preface(stream, HEADER_READ_TIMEOUT, &mut close_rx)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_wins_biased_select_after_partial_preface_read() {
+        struct StagedPrefaceStream {
+            first_sent: bool,
+            rest_sent: bool,
+            release_rest: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl AsyncRead for StagedPrefaceStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.first_sent {
+                    self.first_sent = true;
+                    buf.put_slice(&H2_PREFACE[..4]);
+                    return Poll::Ready(Ok(()));
+                }
+                if !self.release_rest.load(std::sync::atomic::Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                if !self.rest_sent {
+                    self.rest_sent = true;
+                    buf.put_slice(&H2_PREFACE[4..]);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for _ in 0..16 {
+            let release_rest = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stream = StagedPrefaceStream {
+                first_sent: false,
+                rest_sent: false,
+                release_rest: release_rest.clone(),
+            };
+            let (close_tx, mut close_rx) = watch::channel(());
+            let mut preface = std::pin::pin!(read_protocol_preface(
+                stream,
+                HEADER_READ_TIMEOUT,
+                &mut close_rx,
+            ));
+            assert!(
+                futures_util::poll!(preface.as_mut()).is_pending(),
+                "partial HTTP/2 preface must advance past the entry guard and park in select"
+            );
+            // Make both the remaining preface bytes and shutdown ready before the next poll.
+            release_rest.store(true, std::sync::atomic::Ordering::Release);
+            close_tx.send(()).unwrap();
+            assert!(
+                preface.await.is_none(),
+                "shutdown must preempt a ready socket read after partial preface progress"
+            );
+        }
     }
 
     #[tokio::test]

@@ -186,7 +186,12 @@ The single-port listener multiplexes HTTP/1.1 (with WebSocket upgrades) and
 HTTP/2 prior knowledge (including gRPC `ContinuationService`) with a `15 s`
 initial protocol-detection and HTTP/1.1 header-read / idle keep-alive timeout,
 and HTTP/2 server keep-alive PINGs every `30 s` with a `15 s` acknowledgment
-timeout (`helios/src/server/listener.rs`).
+timeout (`helios/src/server/listener.rs`). On shutdown, `serve_http` closes the
+listening socket before notifying active connections, closes connections still
+in protocol detection without a response, and grants each active HTTP connection
+a `4 s` grace period (within the server's `5 s` HTTP drain timeout) before
+dropping the connection and releasing its permit; upgraded WebSocket tasks run
+independently and observe the server shutdown signal.
 
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 bounded to `max_body_bytes` (default `32 MiB`) encoded and decoded, with a 60 s

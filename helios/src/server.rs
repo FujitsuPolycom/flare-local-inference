@@ -656,7 +656,15 @@ pub(super) fn check_browser_origin_headers(
     Ok(())
 }
 
+fn publish_shutdown(shutdown_tx: &watch::Sender<bool>) {
+    shutdown_tx.send_replace(true);
+}
+
 impl HttpState {
+    pub(super) fn signal_shutdown(&self) {
+        publish_shutdown(&self.shutdown_tx);
+    }
+
     fn touch_activity(&self) {
         let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         self.last_activity_ms.fetch_max(now_ms, Ordering::AcqRel);
@@ -1194,9 +1202,14 @@ impl Server {
                     }
                     shutdown_state.frontend_slots.close();
                     shutdown_state.ingress_slots.close();
-                    let _ = shutdown_state.shutdown_tx.send(true);
+                    shutdown_state.signal_shutdown();
                     let _ = drain_tx.send(());
-                    match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
+                    match tokio::time::timeout(
+                        listener::DEFAULT_SHUTDOWN_GRACE + Duration::from_secs(1),
+                        &mut serving,
+                    )
+                    .await
+                    {
                         Ok(result) => result
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error)))),
@@ -1387,7 +1400,7 @@ impl Server {
             // Closing retains admitted permits but permanently prevents resume,
             // before the HTTP worker can observe its shutdown signal.
             self.state.ingress_slots.close();
-            let _ = self.state.shutdown_tx.send(true);
+            self.state.signal_shutdown();
         }
         if let Some(stop) = control.stop.take() {
             let _ = stop.send(());
@@ -3322,5 +3335,20 @@ mod observation_tests {
             );
             assert!(seen.insert(id), "duplicate random id generated");
         }
+    }
+
+    #[test]
+    fn publish_shutdown_retains_signal_for_late_subscribers() {
+        let (shutdown_tx, _) = watch::channel(false);
+        publish_shutdown(&shutdown_tx);
+        assert!(
+            *shutdown_tx.borrow(),
+            "shutdown signal must remain true when no receivers exist at publication time"
+        );
+        let late_rx = shutdown_tx.subscribe();
+        assert!(
+            *late_rx.borrow(),
+            "a first subscriber created after shutdown publication must observe true immediately"
+        );
     }
 }

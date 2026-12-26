@@ -2060,3 +2060,36 @@ async fn websocket_upgrade_enforces_origin_and_generates_random_response_ids() {
         server_task.abort();
     }
 }
+
+#[tokio::test]
+async fn websocket_upgrade_after_zero_receiver_shutdown_receives_close_frame() {
+    let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+    let state = ws_test_state(sender, None);
+    let app = router(state.clone(), &[], state.max_body_bytes);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Publish shutdown while no WebSocket receiver is subscribed yet.
+    assert_eq!(state.shutdown_tx.receiver_count(), 0);
+    state.signal_shutdown();
+    assert!(*state.shutdown_tx.borrow());
+
+    let (mut ws, resp) = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .expect("WebSocket upgrade should complete before serve_socket closes it");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("late WebSocket subscriber must close immediately after shutdown");
+    assert!(
+        matches!(next, Some(Ok(WsMessage::Close(_)))),
+        "expected Close frame after shutdown, got {next:?}"
+    );
+
+    server_task.abort();
+}

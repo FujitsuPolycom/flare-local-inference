@@ -46,7 +46,8 @@ without NASM on `PATH`, libjpeg-turbo builds without SIMD).
 
 During export, Ctrl-C and SIGTERM terminate Ignition directly, bypassing Python
 finalizers and CUDA graph destruction. During `flare run`, shutdown stops
-admission, grants active responses a five-second HTTP grace period, drains
+admission, closes the listening socket, grants active HTTP connections a
+four-second grace period within a five-second HTTP drain timeout, drains
 native execution, and exits `0`; unexpected runtime failure exits `1`. Failed
 CUDA drains retain prepared resources until process exit; worker recovery is
 unsupported.
