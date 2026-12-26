@@ -22,7 +22,7 @@ const PARALLEL_BYTES: usize = 512 * 1024;
 const MAX_THREADS: usize = 8;
 
 /// What to check and what to produce for one window.
-pub struct PassJob {
+pub(super) struct PassJob {
     pub regions: Arc<LocalRegions>,
     pub region: Region,
     pub offset: u64,
@@ -50,10 +50,37 @@ pub enum PassError {
     Io(String),
 }
 
+fn checked_window_bytes(
+    layout: &SliceLayout,
+    pages: u32,
+    row: bool,
+) -> Result<(usize, usize, usize), PassError> {
+    let page_bytes_u64 = u64::from(pages)
+        .checked_mul(layout.page_record_bytes())
+        .ok_or_else(|| PassError::Io("window byte length overflow".into()))?;
+    let row_bytes_u64 = if row { layout.row_record_bytes() } else { 0 };
+    let total_u64 = page_bytes_u64
+        .checked_add(row_bytes_u64)
+        .ok_or_else(|| PassError::Io("window byte length overflow".into()))?;
+    let page_bytes = usize::try_from(page_bytes_u64)
+        .map_err(|_| PassError::Io("window page byte length exceeds address space".into()))?;
+    let row_bytes = usize::try_from(row_bytes_u64)
+        .map_err(|_| PassError::Io("window row byte length exceeds address space".into()))?;
+    let total = usize::try_from(total_u64)
+        .map_err(|_| PassError::Io("window byte length exceeds address space".into()))?;
+    Ok((page_bytes, row_bytes, total))
+}
+
 fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
     let layout = &*job.layout;
     let pages = job.pages as usize;
     let world = layout.world();
+    let (page_bytes, row_bytes, expected_len) = checked_window_bytes(layout, job.pages, job.row)?;
+    if window.len() != expected_len {
+        return Err(PassError::Io(
+            "window byte length disagrees with slice layout".into(),
+        ));
+    }
     if let Some(stated) = &job.stated_slices {
         let ok = stated.len() == world
             && stated
@@ -80,14 +107,12 @@ fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
             .min(MAX_THREADS)
             .min(pages)
     };
+    let record = usize::try_from(layout.page_record_bytes())
+        .map_err(|_| PassError::Io("page record length exceeds address space".into()))?;
     // Per page: (whole, per-rank slice sums).
     let per_page = |page: u32| -> (u64, Vec<u64>) {
-        let whole = {
-            let record = layout.page_record_bytes() as usize;
-            flare_selene::shared::record::checksum(
-                &window[page as usize * record..(page as usize + 1) * record],
-            )
-        };
+        let start = page as usize * record;
+        let whole = flare_selene::shared::record::checksum(&window[start..start + record]);
         let slices = (0..world)
             .map(|r| layout.page_sum(r, window, page))
             .collect();
@@ -98,25 +123,53 @@ fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
         results.extend((0..job.pages).map(per_page));
     } else {
         let chunk = pages.div_ceil(threads);
+        enum ChunkWork<'s> {
+            Thread(thread::ScopedJoinHandle<'s, Vec<(u64, Vec<u64>)>>),
+            Inline(Vec<(u64, Vec<u64>)>),
+        }
         let mut parts: Vec<Vec<(u64, Vec<u64>)>> = Vec::new();
+        let mut join_err: Option<PassError> = None;
         thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|t| {
-                    let (from, to) = (t * chunk, ((t + 1) * chunk).min(pages));
-                    let per_page = &per_page;
-                    scope.spawn(move || (from as u32..to as u32).map(per_page).collect::<Vec<_>>())
-                })
-                .collect();
-            for handle in handles {
-                parts.push(handle.join().expect("a hashing thread panicked"));
+            let mut work = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let from = (t * chunk).min(pages);
+                let to = from.saturating_add(chunk).min(pages);
+                if from >= to {
+                    break;
+                }
+                let per_page = &per_page;
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    (from as u32..to as u32).map(per_page).collect()
+                }) {
+                    Ok(handle) => work.push(ChunkWork::Thread(handle)),
+                    Err(_) => {
+                        work.push(ChunkWork::Inline(
+                            (from as u32..to as u32).map(per_page).collect(),
+                        ));
+                    }
+                }
+            }
+            for item in work {
+                match item {
+                    ChunkWork::Thread(handle) => match handle.join() {
+                        Ok(part) => parts.push(part),
+                        Err(_) => {
+                            if join_err.is_none() {
+                                join_err = Some(PassError::Io("a hashing thread panicked".into()));
+                            }
+                        }
+                    },
+                    ChunkWork::Inline(part) => parts.push(part),
+                }
             }
         });
+        if let Some(err) = join_err {
+            return Err(err);
+        }
         results.extend(parts.into_iter().flatten());
     }
     let row_whole = job.row.then(|| {
-        flare_selene::shared::record::checksum(
-            &window[pages * layout.page_record_bytes() as usize..],
-        )
+        flare_selene::shared::record::checksum(&window[page_bytes..page_bytes + row_bytes])
     });
     let row_slices: Vec<u64> = if job.row {
         (0..world)
@@ -168,12 +221,20 @@ fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
 }
 
 /// Run the pass. Blocks: call it from a blocking thread.
-pub fn run(job: PassJob) -> Result<PassOut, PassError> {
-    let length = job.layout.window_bytes(job.pages, job.row);
-    // SAFETY: the pool retains this window unchanged until the pass completes.
-    let window = unsafe { job.regions.bytes_read(job.region, job.offset, length) }
+pub(super) fn run(job: PassJob) -> Result<PassOut, PassError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let (_, _, length) = checked_window_bytes(&job.layout, job.pages, job.row)?;
+        // SAFETY: the pool retains this window unchanged until the pass completes.
+        let window = unsafe {
+            job.regions
+                .bytes_read(job.region, job.offset, length as u64)
+        }
         .map_err(|error| PassError::Io(error.to_string()))?;
-    compute(&job, window)
+        compute(&job, window)
+    })) {
+        Ok(result) => result,
+        Err(_) => Err(PassError::Io("the assembly pass panicked".into())),
+    }
 }
 
 #[cfg(test)]
@@ -381,5 +442,73 @@ mod tests {
         for (rank, got) in slices.iter().enumerate() {
             assert_eq!(*got, f.layout.slice_sums(rank, &window, 64, true).unwrap());
         }
+    }
+
+    #[test]
+    fn window_length_overflow_and_slice_length_mismatch_return_io_error_without_panicking() {
+        let regions = Arc::new(LocalRegions::new(
+            Arena::new(1 << 20).unwrap(),
+            Arena::new(1 << 20).unwrap(),
+        ));
+        // Choose a 4096-aligned size (`1 << 62`) with an out-of-region offset (`64 << 20`) so
+        // wrapping u64 arithmetic produces `0` bytes and hits LocalRegions::range() with a
+        // non-overflow range error, proving checked_window_bytes rejects both multiplication
+        // (`4 * 2^62 == 0 mod 2^64`) and addition (`3 * 2^62 + 2^62 == 0`) before memory access.
+        let large_page = 1u64 << 62;
+        let large_layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![RankPlanes {
+                    plane_bytes: vec![large_page],
+                    row_bytes: large_page,
+                }],
+                page_record_bytes: large_page,
+                row_record_bytes: large_page,
+            })
+            .unwrap(),
+        );
+        // Multiplying pages * page_record_bytes overflows u64 before bytes_read.
+        let mul_overflow_job = PassJob {
+            regions: regions.clone(),
+            region: Region::Staging,
+            offset: 64 << 20,
+            pages: 4,
+            row: false,
+            layout: large_layout.clone(),
+            stated_slices: None,
+            stated_whole: None,
+        };
+        match run(mul_overflow_job) {
+            Err(PassError::Io(msg)) => assert!(msg.contains("overflow"), "{msg}"),
+            other => panic!("expected overflow Io error, got {other:?}"),
+        }
+
+        // Adding page_bytes + row_bytes overflows u64 before bytes_read.
+        let add_overflow_job = PassJob {
+            regions: regions.clone(),
+            region: Region::Staging,
+            offset: 64 << 20,
+            pages: 3,
+            row: true,
+            layout: large_layout,
+            stated_slices: None,
+            stated_whole: None,
+        };
+        match run(add_overflow_job) {
+            Err(PassError::Io(msg)) => assert!(msg.contains("overflow"), "{msg}"),
+            other => panic!("expected overflow Io error, got {other:?}"),
+        }
+
+        // Direct compute() rejects truncated and oversized slices instead of panicking.
+        let f = Fixture::new(2, 2, true);
+        let job = f.job();
+        let window = f.window();
+        assert!(matches!(
+            compute(&job, &window[..window.len() - 1]),
+            Err(PassError::Io(_))
+        ));
+        let mut oversized = window;
+        oversized.push(0);
+        assert!(matches!(compute(&job, &oversized), Err(PassError::Io(_))));
     }
 }
