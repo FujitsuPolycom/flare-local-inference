@@ -189,8 +189,8 @@ pub struct ControllerKey {
     pub public_key: String,
 }
 
-/// The set of controllers a node obeys, at a revision. Revision 1 is created by pairing; each
-/// later revision is signed by a key present in the revision before it.
+/// The controllers a node obeys. Pairing adopts the orbit's revision; each update must be
+/// signed by a member of the stored set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerSet {
     pub revision: u64,
@@ -198,6 +198,14 @@ pub struct ControllerSet {
 }
 
 impl ControllerSet {
+    pub(super) fn validate_revision(&self) -> Result<(), Failure> {
+        match self.revision {
+            0 => Err("controller set revision must be at least 1".into()),
+            u64::MAX => Err("controller set revision must be less than u64::MAX".into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn contains(&self, key: &PublicKey) -> bool {
         let hex = key.to_hex();
         self.keys.iter().any(|k| k.public_key == hex)
@@ -221,6 +229,7 @@ pub fn verify_controller_set(
         None => record.verify(|_| true)?,
         Some(stored) => record.verify(|signer| stored.contains(signer))?,
     };
+    set.validate_revision()?;
     if set.keys.is_empty() {
         return Err("a controller set must list at least one key".into());
     }
@@ -358,6 +367,37 @@ mod tests {
                 .member(&Key::from_seed(&[3; 32]).unwrap().public())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn controller_revisions_exclude_unpaired_and_exhausted_values() {
+        let signer = Key::from_seed(&[1; 32]).unwrap();
+        let set = |revision| ControllerSet {
+            revision,
+            keys: vec![ControllerKey {
+                name: "controller".into(),
+                public_key: signer.public().to_hex(),
+            }],
+        };
+        for revision in [1, 3, u64::MAX - 1] {
+            let first = set(revision);
+            let record = Signed::sign(&signer, &first).unwrap();
+            assert_eq!(verify_controller_set(&record, None).unwrap(), first);
+        }
+        let stored = set(1);
+        for (revision, message) in [
+            (0, "controller set revision must be at least 1"),
+            (
+                u64::MAX,
+                "controller set revision must be less than u64::MAX",
+            ),
+        ] {
+            let record = Signed::sign(&signer, &set(revision)).unwrap();
+            for previous in [None, Some(&stored)] {
+                let error = verify_controller_set(&record, previous).unwrap_err();
+                assert_eq!(error.to_string(), message);
+            }
+        }
     }
 
     #[test]

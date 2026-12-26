@@ -2830,7 +2830,7 @@ fn session(
                 let _controllers_guard = agent.controllers_lock.lock().unwrap();
                 agent
                     .dir
-                    .apply_controllers(&record)
+                    .update_controllers(&record)
                     .map(|set| json!({"revision": set.revision}).to_string().into_bytes())
             }
             frame::HAVE => {
@@ -3020,7 +3020,8 @@ fn pair(
     request: &Value,
 ) -> Result<Vec<u8>, Failure> {
     let _controllers_guard = agent.controllers_lock.lock().unwrap();
-    if agent.dir.controllers()?.is_some() {
+    let mut state = agent.dir.lock_state()?;
+    if state.controllers()?.is_some() {
         return Err("this node is paired; add controllers with `flare orbit controllers add` or run `flare agent reset` on it".into());
     }
     let record: Signed = serde_json::from_value(request["controllers"].clone())
@@ -3034,15 +3035,15 @@ fn pair(
         "fingerprint": agent.key.public().fingerprint(),
     });
     let hash = *session.handshake_hash();
-    match (agent.dir.join_code()?, request["proof"].as_str()) {
+    match (state.join_code()?, request["proof"].as_str()) {
         (Some(code), Some(proof)) => {
             let expected = hmac_sha256(&code.key, &[b"controller".as_slice(), &hash].concat());
             if !super::constant_time_equal(&super::unhex(proof)?, &expected) {
                 return Err("join code proof rejected".into());
             }
-            let set = agent.dir.apply_controllers(&record)?;
-            agent.dir.consume_join_code()?;
-            agent.dir.clear_accept_first()?;
+            let set = state.apply_controllers(&record)?;
+            state.consume_join_code()?;
+            state.clear_accept_first()?;
             reply["proof"] = hex(&hmac_sha256(
                 &code.key,
                 &[b"node".as_slice(), &hash].concat(),
@@ -3051,10 +3052,10 @@ fn pair(
             reply["revision"] = set.revision.into();
         }
         (Some(_), None) => return Err("this node requires its join code".into()),
-        (None, _) if agent.dir.accept_first() => {
-            let set = agent.dir.apply_controllers(&record)?;
-            agent.dir.clear_accept_first()?;
-            agent.dir.consume_join_code()?;
+        (None, _) if state.accept_first() => {
+            let set = state.apply_controllers(&record)?;
+            state.clear_accept_first()?;
+            state.consume_join_code()?;
             reply["revision"] = set.revision.into();
         }
         (None, _) => {
@@ -6608,8 +6609,9 @@ fn prepare_pairing(
         return Err("--accept-first and --join-code cannot be used together".into());
     }
     if accept_first {
-        dir.consume_join_code()?;
-        dir.set_accept_first()?;
+        let mut state = dir.lock_state()?;
+        state.consume_join_code()?;
+        state.set_accept_first()?;
         Ok(None)
     } else {
         let code = match join_code {
@@ -6619,8 +6621,9 @@ fn prepare_pairing(
         if code.len() < 16 {
             return Err("a join code needs at least 16 characters".into());
         }
-        dir.clear_accept_first()?;
-        dir.set_join_code(&code, 24 * 3600)?;
+        let mut state = dir.lock_state()?;
+        state.clear_accept_first()?;
+        state.set_join_code(&code, 24 * 3600)?;
         Ok(Some(code))
     }
 }

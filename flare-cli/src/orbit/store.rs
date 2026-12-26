@@ -31,10 +31,27 @@ pub struct AgentDir {
     pub root: PathBuf,
 }
 
+/// Exclusive access to the node's controller set and pairing credentials.
+pub struct AgentStateGuard<'a> {
+    dir: &'a AgentDir,
+    _lock: OrbitFileLock,
+}
+
 /// An active join code: the HMAC key both sides derive from it, and when it stops working.
+#[derive(PartialEq, Eq)]
 pub struct JoinCode {
     pub key: [u8; 32],
     pub expires: u64,
+}
+
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
 /// Atomically create a secret file with mode `0600` before writing any bytes, eliminating any
@@ -45,15 +62,11 @@ pub(crate) fn atomic_write_private(
     protect_parent: bool,
 ) -> Result<(), Failure> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let parent = path.parent().ok_or("secret path has no parent directory")?;
     if protect_parent {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        ensure_private_dir(parent)?;
     } else {
         fs::create_dir_all(parent)?;
     }
@@ -89,6 +102,27 @@ fn remove_if_exists(path: &Path) -> Result<(), Failure> {
     }
 }
 
+fn stored_controller_set(record: &Signed) -> Result<ControllerSet, Failure> {
+    // A controller can sign its own removal, so the stored list need not include the signer.
+    let set: ControllerSet = record.verify(|_| true)?;
+    set.validate_revision()?;
+    Ok(set)
+}
+
+fn read_controllers(root: &Path) -> Result<Option<(Signed, ControllerSet)>, Failure> {
+    let path = root.join("controllers.toml");
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let record: Signed =
+                toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+            let set = stored_controller_set(&record)?;
+            Ok(Some((record, set)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display()).into()),
+    }
+}
+
 impl AgentDir {
     pub fn default_root() -> PathBuf {
         home().join(".config/flare/agent")
@@ -102,56 +136,111 @@ impl AgentDir {
         Key::load_or_create(&self.root.join("node.key"))
     }
 
-    fn private_write(&self, path: &Path, text: &str) -> Result<(), Failure> {
-        atomic_write_private(path, text.as_bytes(), true)
+    /// Take the controller mutex first when both locks are needed. Use only the guard for
+    /// mutations until it drops: a second file lock would wait for the first one.
+    pub fn lock_state(&self) -> Result<AgentStateGuard<'_>, Failure> {
+        ensure_private_dir(&self.root)?;
+        Ok(AgentStateGuard {
+            dir: self,
+            _lock: OrbitFileLock::acquire_suffix(&self.root.join(".state"), ".lock")?,
+        })
     }
 
-    /// The stored controller-set record and its verified set, or None on an unpaired node.
+    /// An atomic snapshot of the signed record and its verified set, or None on an unpaired node.
     pub fn controllers(&self) -> Result<Option<(Signed, ControllerSet)>, Failure> {
-        let path = self.root.join("controllers.toml");
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let record: Signed = toml::from_str(&text)
-                    .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-                // The stored record was verified when written; its signer is its own witness.
-                let set: ControllerSet = record.verify(|_| true)?;
-                Ok(Some((record, set)))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("cannot read {}: {error}", path.display()).into()),
-        }
+        read_controllers(&self.root)
     }
 
-    /// Apply a controller-set record: the first on an unpaired node, or a later revision signed
-    /// by a current member.
-    pub fn apply_controllers(&self, record: &Signed) -> Result<ControllerSet, Failure> {
-        let stored = self.controllers()?;
-        let set = verify_controller_set(record, stored.as_ref().map(|(_, set)| set))?;
-        self.private_write(
-            &self.root.join("controllers.toml"),
-            &toml::to_string(record)?,
-        )?;
-        Ok(set)
+    /// Advance the controller set of an already-paired node. Only `pair` may write a first record.
+    pub fn update_controllers(&self, record: &Signed) -> Result<ControllerSet, Failure> {
+        let mut state = self.lock_state()?;
+        if state.controllers()?.is_none() {
+            return Err("this node is not paired".into());
+        }
+        state.apply_controllers(record)
     }
 
     pub fn reset(&self) -> Result<(), Failure> {
-        for name in ["controllers.toml", "join-code", "accept-first"] {
-            remove_if_exists(&self.root.join(name))?;
+        if !self.root.try_exists()? {
+            return Ok(());
         }
-        Ok(())
+        self.lock_state()?.reset()
+    }
+}
+
+#[cfg(test)]
+impl AgentDir {
+    pub fn apply_controllers(&self, record: &Signed) -> Result<ControllerSet, Failure> {
+        self.lock_state()?.apply_controllers(record)
     }
 
-    /// Install `code` (as typed) as the active join code for `seconds`.
     pub fn set_join_code(&self, code: &str, seconds: u64) -> Result<(), Failure> {
-        let key = join_key(code);
-        self.private_write(
-            &self.root.join("join-code"),
-            &format!("{} {}\n", hex(&key), now() + seconds),
-        )
+        self.lock_state()?.set_join_code(code, seconds)
     }
 
     pub fn join_code(&self) -> Result<Option<JoinCode>, Failure> {
-        let path = self.root.join("join-code");
+        if !self.root.join("join-code").try_exists()? {
+            return Ok(None);
+        }
+        self.lock_state()?.join_code()
+    }
+
+    pub fn consume_join_code(&self) -> Result<(), Failure> {
+        if !self.root.join("join-code").try_exists()? {
+            return Ok(());
+        }
+        self.lock_state()?.consume_join_code()
+    }
+
+    pub fn set_accept_first(&self) -> Result<(), Failure> {
+        self.lock_state()?.set_accept_first()
+    }
+
+    pub fn accept_first(&self) -> bool {
+        self.root.join("accept-first").is_file()
+    }
+
+    pub fn clear_accept_first(&self) -> Result<(), Failure> {
+        if !self.root.join("accept-first").try_exists()? {
+            return Ok(());
+        }
+        self.lock_state()?.clear_accept_first()
+    }
+}
+
+impl AgentStateGuard<'_> {
+    fn private_write(&self, name: &str, text: &str) -> Result<(), Failure> {
+        atomic_write_private(&self.dir.root.join(name), text.as_bytes(), false)
+    }
+
+    pub fn controllers(&self) -> Result<Option<(Signed, ControllerSet)>, Failure> {
+        self.dir.controllers()
+    }
+
+    pub fn apply_controllers(&mut self, record: &Signed) -> Result<ControllerSet, Failure> {
+        let stored = self.controllers()?;
+        let set = verify_controller_set(record, stored.as_ref().map(|(_, set)| set))?;
+        self.private_write("controllers.toml", &toml::to_string(record)?)?;
+        Ok(set)
+    }
+
+    pub fn reset(&mut self) -> Result<(), Failure> {
+        self.clear_accept_first()?;
+        self.consume_join_code()?;
+        remove_if_exists(&self.dir.root.join("controllers.toml"))
+    }
+
+    /// Install `code` (as typed) as the active join code for `seconds`.
+    pub fn set_join_code(&mut self, code: &str, seconds: u64) -> Result<(), Failure> {
+        let expires = now().saturating_add(seconds);
+        self.private_write(
+            "join-code",
+            &format!("{} {expires}\n", hex(&join_key(code))),
+        )
+    }
+
+    fn read_join_code(&self) -> Result<Option<JoinCode>, Failure> {
+        let path = self.dir.root.join("join-code");
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -161,32 +250,36 @@ impl AgentDir {
         let (Some(key), Some(expires)) = (parts.next(), parts.next()) else {
             return Err(format!("invalid join code file {}", path.display()).into());
         };
-        let code = JoinCode {
+        Ok(Some(JoinCode {
             key: super::unhex32(key)?,
             expires: expires.parse()?,
-        };
-        if now() > code.expires {
-            remove_if_exists(&path)?;
+        }))
+    }
+
+    pub fn join_code(&mut self) -> Result<Option<JoinCode>, Failure> {
+        let code = self.read_join_code()?;
+        if code.as_ref().is_some_and(|code| now() > code.expires) {
             self.clear_accept_first()?;
+            self.consume_join_code()?;
             return Ok(None);
         }
-        Ok(Some(code))
+        Ok(code)
     }
 
-    pub fn consume_join_code(&self) -> Result<(), Failure> {
-        remove_if_exists(&self.root.join("join-code"))
+    pub fn consume_join_code(&mut self) -> Result<(), Failure> {
+        remove_if_exists(&self.dir.root.join("join-code"))
     }
 
-    pub fn set_accept_first(&self) -> Result<(), Failure> {
-        self.private_write(&self.root.join("accept-first"), "")
+    pub fn set_accept_first(&mut self) -> Result<(), Failure> {
+        self.private_write("accept-first", "")
     }
 
     pub fn accept_first(&self) -> bool {
-        self.root.join("accept-first").is_file()
+        self.dir.root.join("accept-first").is_file()
     }
 
-    pub fn clear_accept_first(&self) -> Result<(), Failure> {
-        remove_if_exists(&self.root.join("accept-first"))
+    pub fn clear_accept_first(&mut self) -> Result<(), Failure> {
+        remove_if_exists(&self.dir.root.join("accept-first"))
     }
 }
 
@@ -353,13 +446,15 @@ impl Orbit {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Failure> {
+        // A rotation must not publish a revision the agents cannot accept.
+        self.controller_set()?;
         atomic_write_private(path, toml::to_string(self)?.as_bytes(), false)
     }
 
     pub fn controller_set(&self) -> Result<Option<ControllerSet>, Failure> {
         self.controllers
             .as_ref()
-            .map(|record| record.verify(|_| true))
+            .map(stored_controller_set)
             .transpose()
     }
 
@@ -429,7 +524,7 @@ impl Orbit {
     }
 }
 
-/// Advisory exclusive sidecar lock guarding read-modify-write transactions on `orbit.toml`.
+/// Advisory exclusive sidecar lock for agent state and orbit file transactions.
 pub(crate) struct OrbitFileLock {
     _file: std::fs::File,
 }
@@ -478,16 +573,20 @@ impl OrbitFileLock {
             if first_attempt {
                 first_attempt = false;
             } else if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(format!(
-                    "interrupted while waiting for lock {}",
-                    lock_path.display()
-                )
-                .into());
+                return Err(
+                    format!("interrupted while waiting for lock {}", lock_path.display()).into(),
+                );
             }
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
             ) {
+                #[cfg(test)]
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    && let Some(waiting) = tests::LOCK_CONTENDED.take()
+                {
+                    waiting.send(()).unwrap();
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
@@ -499,6 +598,177 @@ impl OrbitFileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orbit::grant::ControllerKey;
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    thread_local! {
+        pub(super) static LOCK_CONTENDED: std::cell::Cell<Option<mpsc::Sender<()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn signed_set(signer: &Key, revision: u64, members: &[&Key]) -> Signed {
+        let keys = members
+            .iter()
+            .map(|key| ControllerKey {
+                name: key.public().fingerprint(),
+                public_key: key.public().to_hex(),
+            })
+            .collect();
+        Signed::sign(signer, &ControllerSet { revision, keys }).unwrap()
+    }
+
+    #[test]
+    fn competing_controller_updates_preserve_the_winning_revision_and_membership() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let a = Key::from_seed(&[1; 32]).unwrap();
+        let b = Key::from_seed(&[2; 32]).unwrap();
+        let initial = signed_set(&a, 1, &[&a, &b]);
+        let retain = signed_set(&a, 2, &[&a, &b]);
+        let revoke = signed_set(&a, 2, &[&a]);
+        let race = |left: &Signed, right: &Signed| {
+            let start = Barrier::new(2);
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    start.wait();
+                    dir.apply_controllers(left)
+                });
+                start.wait();
+                let result = dir.apply_controllers(right);
+                (worker.join().unwrap(), result)
+            })
+        };
+
+        dir.apply_controllers(&initial).unwrap();
+        let (left, right) = race(&retain, &revoke);
+        let (winner, loser_err) = match (left, right) {
+            (Ok(winner), Err(err)) | (Err(err), Ok(winner)) => (winner, err),
+            (left, right) => panic!("expected one winner and one loser, got {left:?} and {right:?}"),
+        };
+        assert!(loser_err.to_string().contains("does not exceed"));
+        assert_eq!(dir.controllers().unwrap().unwrap().1, winner);
+
+        dir.reset().unwrap();
+        dir.apply_controllers(&initial).unwrap();
+        let revision3 = signed_set(&a, 3, &[&a]);
+        let (lower, higher) = race(&retain, &revision3);
+        if let Err(error) = lower {
+            assert!(error.to_string().contains("does not exceed"));
+        }
+        assert_eq!(higher.unwrap().revision, 3);
+        let (record, stored) = dir.controllers().unwrap().unwrap();
+        assert_eq!(record, revision3);
+        assert!(!stored.contains(&b.public()));
+        let revoked_err = dir
+            .update_controllers(&signed_set(&b, 4, &[&a, &b]))
+            .unwrap_err();
+        assert!(revoked_err.to_string().contains("not authorized"));
+    }
+
+    #[test]
+    fn controller_updates_and_reset_wait_for_the_agent_state_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let a = Key::from_seed(&[1; 32]).unwrap();
+        let b = Key::from_seed(&[2; 32]).unwrap();
+        dir.apply_controllers(&signed_set(&a, 1, &[&a, &b]))
+            .unwrap();
+        let pending = signed_set(&b, 3, &[&b]);
+        let post_reset = signed_set(&a, 2, &[&a]);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let mut state = dir.lock_state().unwrap();
+            let update = scope.spawn(|| {
+                LOCK_CONTENDED.set(Some(tx.clone()));
+                dir.update_controllers(&pending)
+            });
+            // Wait for flock to report contention, not just for the worker to start.
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state.apply_controllers(&signed_set(&a, 2, &[&a])).unwrap();
+            drop(state);
+            let error = update.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("not authorized"));
+
+            let mut state = dir.lock_state().unwrap();
+            let reset = scope.spawn(|| {
+                LOCK_CONTENDED.set(Some(tx.clone()));
+                dir.reset().unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state.set_accept_first().unwrap();
+            state.set_join_code("ABCD-EFGH-IJKL-MNOP", 60).unwrap();
+            assert_eq!(state.controllers().unwrap().unwrap().1.revision, 2);
+            drop(state);
+            reset.join().unwrap();
+
+            // An update queued behind a reset must fail instead of re-pairing the node.
+            dir.apply_controllers(&signed_set(&a, 1, &[&a])).unwrap();
+            let mut state = dir.lock_state().unwrap();
+            let queued_update = scope.spawn(|| {
+                LOCK_CONTENDED.set(Some(tx.clone()));
+                dir.update_controllers(&post_reset)
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state.reset().unwrap();
+            drop(state);
+            let error = queued_update.join().unwrap().unwrap_err();
+            assert_eq!(error.to_string(), "this node is not paired");
+        });
+        assert!(dir.controllers().unwrap().is_none());
+        assert!(dir.join_code().unwrap().is_none());
+        assert!(!dir.accept_first());
+    }
+
+    #[test]
+    fn rotation_cannot_persist_the_reserved_maximum_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("orbit.toml");
+        let a = Key::from_seed(&[1; 32]).unwrap();
+        let b = Key::from_seed(&[2; 32]).unwrap();
+        let orbit = Orbit {
+            controllers: Some(signed_set(&a, u64::MAX - 1, &[&a, &b])),
+            ..Orbit::default()
+        };
+        orbit.save(&path).unwrap();
+        let mut client = crate::agent_client::Client::new(a, orbit.clone(), path.clone());
+        let error = client.controllers_remove(&b.public().to_hex()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "controller set revision must be less than u64::MAX"
+        );
+        assert_eq!(Orbit::load(&path).unwrap(), orbit);
+    }
+
+    #[test]
+    fn absent_agent_state_is_not_created_by_reads_or_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        assert!(dir.controllers().unwrap().is_none());
+        assert!(dir.join_code().unwrap().is_none());
+        assert!(!dir.accept_first());
+        dir.reset().unwrap();
+        dir.consume_join_code().unwrap();
+        dir.clear_accept_first().unwrap();
+        assert!(!dir.root.exists());
+
+        let _state = dir.lock_state().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.root), 0o700);
+        assert_eq!(mode(&dir.root.join(".state.lock")), 0o600);
+    }
+
+    #[test]
+    fn join_code_lifetime_saturates_instead_of_overflowing() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let code = "ABCD-EFGH-IJKL-MNOP";
+        dir.set_join_code(code, u64::MAX).unwrap();
+        let stored = dir.join_code().unwrap().unwrap();
+        assert_eq!(stored.key, join_key(code));
+        assert_eq!(stored.expires, u64::MAX);
+    }
 
     #[test]
     fn stored_group_core_references_accept_the_legacy_field() {
@@ -523,9 +793,12 @@ mod tests {
         let dir = AgentDir::new(temp.path().join("agent"));
         dir.set_join_code(&code, 60).unwrap();
         assert_eq!(dir.join_code().unwrap().unwrap().key, join_key(&code));
-        dir.set_join_code(&code, 0).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        dir.set_accept_first().unwrap();
+        let path = dir.root.join("join-code");
+        fs::write(&path, format!("{} 0\n", hex(&join_key(&code)))).unwrap();
         assert!(dir.join_code().unwrap().is_none());
+        assert!(!path.exists());
+        assert!(!dir.accept_first());
         assert_eq!(
             fs::metadata(&dir.root).unwrap().permissions().mode() & 0o777,
             0o700
