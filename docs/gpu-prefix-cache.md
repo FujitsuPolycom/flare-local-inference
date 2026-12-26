@@ -244,7 +244,13 @@ within each group by optional-capture protected-budget preference
 snapshot-page counts. On shared read-only host-VMM topologies
 (`has_shared_host_kv()`), writable page-pressure filtering applies to both
 snapshot-aliased and pure paged-KV cores so read-only host-VMM checkpoints are
-not evicted ahead of checkpoints releasing writable device VRAM. When free KV
+not evicted ahead of checkpoints releasing writable device VRAM. Automatic
+proactive writable-page reclamation reuses the same page-pressure victim
+ranking against geometry-derived watermarks (`<= 5%..6.25%` of
+`writable_page_limit()`), counts pending-retirement pages to avoid fence
+overshoot, preserves single-session caches and victims exceeding half the
+writable pool, and yields to non-destructive two-tier demotion while demotion
+is available ([proactive writable-page reclamation](scheduling-runtime-design.md#proactive-writable-page-reclamation)). When free KV
 pages suffice and only a non-conflicting snapshot row is needed, GDSF priority
 runs directly so cost-zero interior compactions and lowest-density victims
 reclaim without displacing hotter high-cost prefixes. Two-tier online VMM

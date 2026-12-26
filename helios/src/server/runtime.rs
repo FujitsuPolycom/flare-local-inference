@@ -3064,6 +3064,10 @@ struct Worker<'a> {
     /// clear it; while it stays set, the spin-wait on in-flight frames skips rescanning the
     /// prefix tree.
     proactive_demotion_exhausted: bool,
+    /// Set when a proactive writable-page reclamation attempt retired zero checkpoints
+    /// (all remaining candidates are pinned, at most one ready leaf remains, or the coldest
+    /// victim exceeds half the writable pool). Cleared whenever `run` observes progress.
+    proactive_reclaim_exhausted: bool,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -3232,6 +3236,7 @@ impl<'a> Worker<'a> {
             next_fanout_group: 0,
             kv_migration: None,
             proactive_demotion_exhausted: false,
+            proactive_reclaim_exhausted: false,
         }
     }
 
@@ -3331,6 +3336,7 @@ impl<'a> Worker<'a> {
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 self.proactive_demotion_exhausted = false;
+                self.proactive_reclaim_exhausted = false;
                 if self.sleep_step(executor)?.is_break() {
                     return Ok(());
                 }
@@ -3339,6 +3345,7 @@ impl<'a> Worker<'a> {
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
                 self.proactive_demotion_exhausted = false;
+                self.proactive_reclaim_exhausted = false;
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
@@ -3362,8 +3369,10 @@ impl<'a> Worker<'a> {
             progress |= self.admit_waiting(Some(executor))?;
             if progress {
                 self.proactive_demotion_exhausted = false;
+                self.proactive_reclaim_exhausted = false;
             }
             progress |= self.maybe_start_proactive_demotion(executor)?;
+            progress |= self.maybe_reclaim_proactive_writable_pages(executor)?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             // Planning can evict host-resident checkpoints, freeing host destination pages.
@@ -3385,6 +3394,7 @@ impl<'a> Worker<'a> {
             }
             if changed_after_demotion_attempt {
                 self.proactive_demotion_exhausted = false;
+                self.proactive_reclaim_exhausted = false;
             }
             if defer_store {
                 progress |= self.service_store()?;
@@ -4569,6 +4579,39 @@ impl<'a> Worker<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Proactively retire a bounded batch of the coldest unpinned prefix checkpoints when
+    /// projected free writable KV headroom falls below the geometry-derived low watermark.
+    /// On two-tier host-VMM pools, yields to non-destructive device-to-host demotion while
+    /// demotion is in flight or still has eligible candidates.
+    fn maybe_reclaim_proactive_writable_pages<E: RuntimeExecutor>(
+        &mut self,
+        executor: &E,
+    ) -> Result<bool> {
+        if self.kv_migration.is_some()
+            || self.proactive_reclaim_exhausted
+            || self.draining_for_sleep
+        {
+            return Ok(false);
+        }
+        if self.scheduler.has_host_kv_tier()
+            && executor.supports_kv_page_migration()
+            && !self.proactive_demotion_exhausted
+            && self.scheduler.proactive_demotion_pages() > 0
+        {
+            return Ok(false);
+        }
+        if self.scheduler.proactive_reclaim_writable_pages() == 0 {
+            return Ok(false);
+        }
+        let retired = self.scheduler.reclaim_proactive_writable_pages()?;
+        if retired == 0 {
+            self.proactive_reclaim_exhausted = true;
+            return Ok(false);
+        }
+        self.flush_store_evictions();
+        Ok(true)
     }
 
     /// Drive non-blocking urgent demotion and prefix-hit promotion for a feasible candidate

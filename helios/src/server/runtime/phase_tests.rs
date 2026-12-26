@@ -23035,3 +23035,178 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
     assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
     assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
 }
+
+#[test]
+fn worker_proactive_reclaim_maintains_headroom_stays_quiet_when_idle_and_yields_to_demotion() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+
+    struct ConfigurableMigrationExecutor {
+        manifest: ExecutionManifest,
+        supports_migration: bool,
+        demotions_started: usize,
+    }
+    impl RuntimeExecutor for ConfigurableMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(500))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            self.supports_migration
+        }
+        fn start_kv_migration(
+            &mut self,
+            _: &[(crate::cache::PageId, crate::cache::PageId)],
+            _: OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            self.demotions_started += 1;
+            Ok(KvMigrationStart::Completed)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            Ok(None)
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let publish_prompt =
+        |worker: &mut Worker<'_>, fence: &mut u64, prompt: Vec<u32>| -> crate::cache::CheckpointId {
+            let h = worker
+                .scheduler
+                .admit(RequestSpec {
+                    prompt,
+                    message_boundaries: vec![],
+                    conditioning: vec![],
+                    max_new_tokens: 0,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    prefill_only: true,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
+                })
+                .unwrap();
+            while let Some(plan) = worker.scheduler.plan() {
+                let f = Fence(*fence);
+                *fence += 1;
+                worker.scheduler.commit(&plan, f).unwrap();
+                let recs = completion(worker, &plan, f.0, None).records;
+                worker
+                    .scheduler
+                    .complete(f, &recs, Default::default())
+                    .unwrap();
+            }
+            worker.scheduler.finish(h).unwrap().unwrap()
+        };
+
+    // 1. Single-tier pool (40 pages, max_seq=256 -> 4 pages, low=2, target=2): fill all 40
+    //    pages with 10 completed 4-page sessions, then run proactive reclamation.
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 40;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let mut exec = ConfigurableMigrationExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        supports_migration: false,
+        demotions_started: 0,
+    };
+    let mut fence = 1u64;
+    let mut published = Vec::new();
+    for i in 0..10u32 {
+        published.push(publish_prompt(&mut worker, &mut fence, vec![10 + i; 256]));
+    }
+    assert_eq!(worker.scheduler.free_writable_page_count(), 0);
+
+    // Proactive reclamation frees headroom ahead of demand and evicts the coldest session first.
+    assert!(worker.maybe_reclaim_proactive_writable_pages(&exec).unwrap());
+    assert!(!worker.proactive_reclaim_exhausted);
+    assert_eq!(worker.scheduler.free_writable_page_count(), 4);
+    assert!(worker.scheduler.cache().checkpoint(published[0]).is_err());
+    assert!(worker.scheduler.cache().checkpoint(published[9]).is_ok());
+
+    // Steady-state idle: subsequent calls do ZERO work and evict nothing further.
+    let evictions_at_steady = worker.scheduler.stats().snapshot_evictions;
+    assert!(!worker.maybe_reclaim_proactive_writable_pages(&exec).unwrap());
+    assert_eq!(worker.scheduler.stats().snapshot_evictions, evictions_at_steady);
+
+    // Fresh arrival finds 4 pages already free and admits immediately with zero evictions.
+    let (incoming, _gen) = fixture.incoming(vec![99; 192], 1);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.stats().snapshot_evictions, evictions_at_steady);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(handle).unwrap();
+    drop(worker);
+
+    // 2. Two-tier host-VMM pool: proactive reclamation yields to non-destructive demotion
+    //    while demotion has eligible candidates, and runs only after demotion is exhausted.
+    let mut two_tier = Fixture::new();
+    two_tier.config.limits.pages = 80;
+    two_tier.config.limits.snapshots = 24;
+    two_tier.config.limits.max_sequence_tokens = 256;
+    let (_tx2, rx2) = mpsc::channel();
+    let mut w2 = two_tier.worker(rx2);
+    w2.scheduler.set_device_pages(40);
+    w2.scheduler.set_shared_host_kv(true);
+    let exec2 = ConfigurableMigrationExecutor {
+        manifest: crate::model::testing::manifest(&two_tier.config),
+        supports_migration: true,
+        demotions_started: 0,
+    };
+    let mut fence2 = 1u64;
+    let mut dev_ids = Vec::new();
+    for i in 0..10u32 {
+        dev_ids.push(publish_prompt(&mut w2, &mut fence2, vec![50 + i; 256]));
+    }
+    assert_eq!(w2.scheduler.free_device_page_count(), 0);
+    // Demotion is not exhausted and has free host pages: destructive reclamation must yield.
+    assert!(
+        !w2.maybe_reclaim_proactive_writable_pages(&exec2).unwrap(),
+        "must yield to non-destructive two-tier demotion before evicting checkpoints"
+    );
+    assert!(!w2.proactive_reclaim_exhausted);
+    assert_eq!(w2.scheduler.stats().snapshot_evictions, 0);
+
+    // Once demotion is marked exhausted (e.g., host VMM full of strictly warmer checkpoints),
+    // proactive reclamation steps in to restore device VRAM headroom.
+    w2.proactive_demotion_exhausted = true;
+    assert!(w2.maybe_reclaim_proactive_writable_pages(&exec2).unwrap());
+    assert_eq!(w2.scheduler.free_device_page_count(), 4);
+    assert!(w2.scheduler.cache().checkpoint(dev_ids[0]).is_err());
+    assert!(w2.scheduler.cache().checkpoint(dev_ids[9]).is_ok());
+}

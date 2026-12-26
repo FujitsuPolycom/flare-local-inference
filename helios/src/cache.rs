@@ -214,6 +214,9 @@ impl Checkpoint {
     pub fn host_restore_ns(&self) -> Option<u64> {
         self.host_restore_ns
     }
+    pub(crate) fn snapshot_backing_pages(&self) -> usize {
+        self.snapshot_backing_pages
+    }
     #[cfg(test)]
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary
@@ -428,6 +431,18 @@ impl PrefixCheckpointCache {
 
     pub(crate) fn has_pins(&self) -> bool {
         self.direct_pinned_checkpoints != 0
+    }
+
+    /// Whether the cache holds at least two ready leaf checkpoints (distinct active or
+    /// completed conversation tails). Proactive reclamation stops once at most one ready
+    /// leaf remains so a single-session conversation is never evicted while idle.
+    pub(crate) fn has_multiple_ready_leaves(&self) -> bool {
+        self.nodes
+            .values()
+            .filter(|node| node.ready && node.child_count == 0)
+            .take(2)
+            .count()
+            >= 2
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
