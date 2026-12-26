@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -141,6 +141,15 @@ pub fn default_root() -> PathBuf {
         .join(".cache/flare")
 }
 
+fn retry_interrupted<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 /// File locks protect rank files from concurrent writes and agent eviction.
 /// Lock files live outside the removable core directory, so their inodes stay stable.
 pub struct Lease(File);
@@ -192,25 +201,23 @@ impl Lease {
             .open(locks.join(name))?)
     }
 
-    fn lock(&self, mode: i32) -> Result<(), Failure> {
+    fn lock(&self, mode: i32) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(self.0.as_raw_fd(), mode) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(())
+        retry_interrupted(|| {
+            if unsafe { libc::flock(self.0.as_raw_fd(), mode) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 
     fn evict(directory: &Path) -> Result<Option<Self>, Failure> {
-        use std::os::fd::AsRawFd;
         let lease = Self(Self::open(directory)?);
-        if unsafe { libc::flock(lease.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            return Err(error.into());
+        match lease.lock(libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => Ok(Some(lease)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        Ok(Some(lease))
     }
 }
 
@@ -253,7 +260,11 @@ fn component_valid(part: &str) -> bool {
 
 /// A cache entry path: `bin/NAME` or `cores/DIRECTORY/FILENAME`, with no traversal.
 pub fn entry(cache: &Path, directory: &str, name: &str) -> Result<PathBuf, Failure> {
-    let is_core = matches!(directory, "cores" | "packages");
+    let is_core = match directory {
+        "bin" => false,
+        "cores" | "packages" => true,
+        _ => return Err(format!("invalid cache directory {directory:?}").into()),
+    };
     let components: Vec<_> = name.split('/').collect();
     // Core companions may nest canonical paths; binaries stay a single validated component.
     if (is_core && components.len() < 2)
@@ -326,33 +337,47 @@ pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
     let mut removed = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        let name = path.file_name().and_then(|name| name.to_str());
-        let hidden = name.is_none_or(|name| name.starts_with('.'));
-        let managed = name
-            .is_some_and(|name| flare_helios::core::cache::ROOT_DIRECTORIES.contains(&name));
-        if hidden {
-            if let Some(target) = name.and_then(partial_target_name) {
-                let target_path = directory.join(target);
-                if !pins.contains_key(&target_path)
-                    && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
-                    && let Some(_lease) = Lease::evict(&target_path)?
-                {
-                    fs::remove_file(&path)?;
-                    removed.push(path);
-                }
-            }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
-        }
-        if !managed && !pins.contains_key(&path) {
-            let Some(_lease) = Lease::evict(&path)? else {
+        };
+        let partial = name.starts_with('.');
+        let lease = if partial {
+            let Some(target) = partial_target_name(name) else {
                 continue;
             };
-            if path.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else {
-                fs::remove_file(&path)?;
+            let target_path = directory.join(target);
+            if pins.contains_key(&target_path)
+                || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            {
+                continue;
             }
-            removed.push(path);
+            Lease::evict(&target_path)?
+        } else {
+            if flare_helios::core::cache::ROOT_DIRECTORIES.contains(&name)
+                || pins.contains_key(&path)
+            {
+                continue;
+            }
+            Lease::evict(&path)?
+        };
+        let Some(_lease) = lease else { continue };
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if partial && !meta.is_file() {
+            continue;
+        }
+        let result = if meta.file_type().is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => removed.push(path),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(removed)
@@ -393,7 +418,9 @@ pub(crate) fn is_whole_file(size: u64, ranges: &[(u64, u64)]) -> bool {
         if offset != end {
             return false;
         }
-        let Some(next) = offset.checked_add(count) else { return false };
+        let Some(next) = offset.checked_add(count) else {
+            return false;
+        };
         end = next;
     }
     end == size
@@ -426,14 +453,21 @@ pub fn ranges_from_json(
     listed: Option<&serde_json::Value>,
 ) -> Result<Vec<(u64, u64)>, Failure> {
     let Some(listed) = listed.filter(|r| !r.is_null()) else {
-        return Ok(vec![(0, size)]);
+        return Ok(if size == 0 {
+            Vec::new()
+        } else {
+            vec![(0, size)]
+        });
     };
     let mut ranges = Vec::new();
     for range in listed.as_array().ok_or("ranges must be a list")? {
-        let (Some(offset), Some(nbytes)) = (range[0].as_u64(), range[1].as_u64()) else {
+        if let Some([offset, nbytes]) = range.as_array().map(Vec::as_slice)
+            && let (Some(offset), Some(nbytes)) = (offset.as_u64(), nbytes.as_u64())
+        {
+            ranges.push((offset, nbytes));
+        } else {
             return Err("each range is [offset, bytes]".into());
-        };
-        ranges.push((offset, nbytes));
+        }
     }
     validate_ranges(size, &ranges)?;
     Ok(ranges)
@@ -717,7 +751,10 @@ fn store_partial(
         && (!allow_sparse || is_whole_file(size, ranges)))
     .then(|| blob_name(name))
     .flatten();
-    let mut output = File::create(partial)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(partial)?;
     output.set_len(size)?;
     let mut digest = Sha256::new();
     let mut block = vec![0u8; 16 << 20];
@@ -726,7 +763,7 @@ fn store_partial(
         let mut remaining = nbytes;
         while remaining > 0 {
             let want = remaining.min(block.len() as u64) as usize;
-            let count = source.read(&mut block[..want])?;
+            let count = retry_interrupted(|| source.read(&mut block[..want]))?;
             if count == 0 {
                 return Err(format!("{name}: transfer ended {remaining} bytes early").into());
             }
@@ -743,13 +780,13 @@ fn store_partial(
         if found != name {
             return Err(format!("{name}: received bytes hash to {found}").into());
         }
-        fs::set_permissions(partial, fs::Permissions::from_mode(0o700))?;
+        output.set_permissions(fs::Permissions::from_mode(0o700))?;
     } else if let Some(blob) = content_blob {
         let found = format!("{}.safetensors", hex(&digest.finalize()));
         if found != blob {
             return Err(format!("{name}: payload digest mismatch").into());
         }
-        fs::set_permissions(partial, fs::Permissions::from_mode(0o444))?;
+        output.set_permissions(fs::Permissions::from_mode(0o444))?;
     }
     flare_helios::release_page_cache(&output);
     Ok(())
@@ -777,6 +814,9 @@ impl<'a> RangeReader<'a> {
 impl Read for RangeReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         use std::os::unix::fs::FileExt;
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         while self.remaining == 0 {
             match self.ranges.next() {
                 Some(&(offset, nbytes)) => {
@@ -786,8 +826,8 @@ impl Read for RangeReader<'_> {
                 None => return Ok(0),
             }
         }
-        let want = buffer.len().min(self.remaining as usize);
-        let count = self.file.read_at(&mut buffer[..want], self.position)?;
+        let want = self.remaining.min(buffer.len() as u64) as usize;
+        let count = retry_interrupted(|| self.file.read_at(&mut buffer[..want], self.position))?;
         if count == 0 {
             return Err(std::io::Error::other("file ended inside a requested range"));
         }
@@ -818,10 +858,70 @@ mod tests {
     }
 
     #[test]
+    fn eviction_unlinks_directory_symlinks_and_skips_partial_symlinks() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("cores");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&directory).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("data"), b"keep").unwrap();
+        let link = directory.join("rank");
+        let partial = directory.join(".upload.partial");
+        symlink(&outside, &link).unwrap();
+        symlink(outside.join("data"), &partial).unwrap();
+
+        assert_eq!(evict(&directory, &Pins::default()).unwrap(), [link.clone()]);
+        assert!(!link.is_symlink());
+        assert!(partial.is_symlink());
+        assert_eq!(fs::read(outside.join("data")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn concurrent_evictions_report_each_unit_and_partial_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let mut expected = Vec::new();
+        for i in 0..32 {
+            let unit = directory.join(format!("rank-{i}"));
+            let partial = directory.join(format!(".upload-{i}.partial"));
+            fs::create_dir(&unit).unwrap();
+            fs::write(&partial, b"data").unwrap();
+            expected.extend([unit, partial]);
+        }
+
+        let ready = std::sync::Barrier::new(2);
+        let scan = || {
+            // Separate agents share file leases but not their pin maps.
+            let pins = Pins::default();
+            ready.wait();
+            evict(directory, &pins).unwrap()
+        };
+        let mut removed = std::thread::scope(|scope| {
+            let peer = scope.spawn(scan);
+            let mut removed = scan();
+            removed.extend(peer.join().unwrap());
+            removed
+        });
+        removed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(removed, expected);
+        assert!(expected.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
     fn entries_are_bounded_components() {
         let cache = Path::new("/c");
         assert!(entry(cache, "bin", "flare-00").is_ok());
-        assert!(entry(cache, "cores", "export-1-rank1/model.safetensors").is_ok());
+        for directory in ["cores", "packages"] {
+            assert!(entry(cache, directory, "export-1-rank1/model.safetensors").is_ok());
+        }
+        for directory in ["", "../escape", "/etc", "bin/sub", "other"] {
+            assert_eq!(
+                entry(cache, directory, "flare-00").unwrap_err().to_string(),
+                format!("invalid cache directory {directory:?}")
+            );
+        }
         for name in ["", "../x", "a/b", ".hidden"] {
             assert!(entry(cache, "bin", name).is_err(), "{name}");
         }
@@ -842,6 +942,111 @@ mod tests {
             unit(cache, Path::new("/c/bin/f")),
             PathBuf::from("/c/bin/f")
         );
+    }
+
+    #[test]
+    fn empty_core_files_have_no_default_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let ranges = ranges_from_json(0, None).unwrap();
+        assert!(ranges.is_empty());
+        assert_eq!(
+            ranges_from_json(0, Some(&serde_json::json!(null))).unwrap(),
+            ranges
+        );
+        validate_ranges(0, &ranges).unwrap();
+        assert!(is_whole_file(0, &ranges));
+        let path = store_core(
+            temp.path(),
+            "rank/empty",
+            0,
+            &ranges,
+            false,
+            &mut std::io::empty(),
+        )
+        .unwrap();
+        assert!(fs::read(path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn listed_ranges_require_pairs_of_unsigned_integers() {
+        use serde_json::json;
+        assert_eq!(ranges_from_json(10, None).unwrap(), [(0, 10)]);
+        assert_eq!(
+            ranges_from_json(10, Some(&json!([[2, 4]]))).unwrap(),
+            [(2, 4)]
+        );
+        for listed in [
+            json!([[0]]),
+            json!([[0, 10, 999]]),
+            json!([0]),
+            json!([[0, "10"]]),
+        ] {
+            assert!(ranges_from_json(10, Some(&listed)).is_err(), "{listed}");
+        }
+    }
+
+    #[test]
+    fn stores_resume_after_interrupted_reads() {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                Ok(0)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = b"abcdef";
+        let size = bytes.len() as u64;
+        let binary = binary_name(bytes);
+        let _lease = Lease::write(&temp.path().join("bin").join(&binary)).unwrap();
+        for (kind, name) in [("core", "rank/data"), ("binary", binary.as_str())] {
+            let mut source = bytes[..3].chain(InterruptOnce(true)).chain(&bytes[3..]);
+            let path = store(temp.path(), kind, name, size, &[(0, size)], &mut source).unwrap();
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn partial_writes_refuse_existing_files_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("existing");
+        let link = temp.path().join(".data.partial");
+        fs::write(&file, b"keep").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for path in [&file, &link] {
+            let err = store_partial(
+                path,
+                "core",
+                "rank/data",
+                0,
+                &[],
+                false,
+                &mut std::io::empty(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(fs::read(link).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn empty_reads_preserve_the_requested_ranges() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"0123456789").unwrap();
+        let mut reader = RangeReader::new(&file, &[(1, 3), (7, 2)]);
+        let mut bytes = [0; 5];
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        reader.read_exact(&mut bytes[..1]).unwrap();
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        reader.read_exact(&mut bytes[1..]).unwrap();
+        assert_eq!(&bytes, b"12378");
+        assert_eq!(reader.read(&mut bytes).unwrap(), 0);
     }
 
     #[test]
@@ -1670,7 +1875,10 @@ mod tests {
     #[test]
     fn tensor_parallel_requests_default_deduplicate_and_reject_zero() {
         assert_eq!(requested_tensor_parallel(&[], 2).unwrap(), vec![2]);
-        assert_eq!(requested_tensor_parallel(&[], 0).unwrap(), Vec::<u32>::new());
+        assert_eq!(
+            requested_tensor_parallel(&[], 0).unwrap(),
+            Vec::<u32>::new()
+        );
         assert_eq!(
             requested_tensor_parallel(&[2, 1, 2], 8).unwrap(),
             vec![1, 2]
@@ -1803,7 +2011,10 @@ mod entry_path_tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
             .collect();
-        assert!(leftovers.is_empty(), "leftover partial files: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "leftover partial files: {leftovers:?}"
+        );
 
         // A corrupt existing blob collision must fail closed AND clean up its unique partial file.
         let corrupt_cache = tempfile::tempdir().unwrap();
@@ -1820,7 +2031,10 @@ mod entry_path_tests {
             &mut &bytes[..],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("cached payload digest mismatch"), "{err}");
+        assert!(
+            err.to_string().contains("cached payload digest mismatch"),
+            "{err}"
+        );
         let leaked: Vec<_> = fs::read_dir(corrupt_cache.path().join("cores/rank"))
             .unwrap()
             .filter_map(|e| e.ok())
