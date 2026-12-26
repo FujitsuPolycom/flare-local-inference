@@ -18,7 +18,8 @@ use super::abi::{
     CTRL15_SLOT_CHUNK_PACKS, CTRL15_SLOT_CHUNKS, CTRL15_SLOT_KIND, CTRL15_SLOT_NBYTES,
     HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_GATHER_SHARDS, KIND_ONESHOT,
     KIND_REDUCE_SCATTER, KIND_RING_AG, KIND_RING_RS, KIND_RING_RSAG, KIND_RING2_STEP1,
-    KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, RING2_SIGNAL_STRIDE, ROCE_ABI_VERSION,
+    KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, RING_CHUNK_BYTES, RING_WINDOW,
+    RING2_SIGNAL_STRIDE, ROCE_ABI_VERSION,
     ROCE_ABI_VERSION_V14, ROCE_BLOB_BYTES, ROCE_CTRL_BYTES, ROCE_CTRL_BYTES_V14,
     ROCE_CTRL_BYTES_V15, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS,
     RingDescriptor, RingMailbox, RoceBlob, RoceLayout, RoceSeqAbi, credit_phases,
@@ -70,6 +71,8 @@ struct MockFabricInner {
     /// Optional artificial completion throttling: when true, `poll_cq` releases at most
     /// one completion per call so per-HCA in-flight ceilings are exercised deterministically.
     hold_completions: bool,
+    freeze_completions: bool,
+    poll_cq_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
     inflight_per_hca: HashMap<usize, usize>,
     peak_inflight_per_hca: HashMap<usize, usize>,
     hairpin_inflight_segs: HashMap<usize, usize>,
@@ -106,6 +109,8 @@ impl MockVerbs {
                 current_rank: 0,
                 hairpin_pairs: HashSet::new(),
                 hold_completions,
+                freeze_completions: false,
+                poll_cq_gate: None,
                 inflight_per_hca: HashMap::new(),
                 peak_inflight_per_hca: HashMap::new(),
                 hairpin_inflight_segs: HashMap::new(),
@@ -228,6 +233,16 @@ impl MockVerbs {
             .iter()
             .map(|(&qp_id, q)| (qp_id, q.dest_qp_num, q.local_psn, q.remote_psn))
             .collect()
+    }
+
+    fn set_freeze_completions(&self, freeze: bool) {
+        self.inner.lock().unwrap().freeze_completions = freeze;
+    }
+
+    fn install_poll_cq_gate(&self) -> Arc<(AtomicBool, AtomicBool)> {
+        let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+        self.inner.lock().unwrap().poll_cq_gate = Some(gate.clone());
+        gate
     }
 
     fn zero_byte_signaled_writes(&self) -> usize {
@@ -469,7 +484,17 @@ impl VerbsBackend for MockVerbs {
     }
 
     fn poll_cq(&self, cq: Self::CqHandle, out: &mut [WorkCompletion]) -> Result<usize, i32> {
+        let gate = self.inner.lock().unwrap().poll_cq_gate.clone();
+        if let Some(gate) = gate {
+            gate.0.store(true, Ordering::Release);
+            while !gate.1.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        }
         let mut g = self.inner.lock().unwrap();
+        if g.freeze_completions {
+            return Ok(0);
+        }
         let max_release = if g.hold_completions {
             1.min(out.len())
         } else {
@@ -774,10 +799,26 @@ impl MockCluster {
 
     fn ctrl15_u32(&self, rank: usize, byte_off: usize) -> &AtomicU32 {
         assert_eq!(self.seq_abi, RoceSeqAbi::V15U64);
+        self.ctrl_u32_at(rank, byte_off)
+    }
+
+    fn ctrl_u32_at(&self, rank: usize, byte_off: usize) -> &AtomicU32 {
         unsafe {
             &*(self.regions[rank]
                 .as_ptr()
                 .add(self.layout.ctrl_off as usize + byte_off) as *const AtomicU32)
+        }
+    }
+
+    fn store_ctrl_word(&self, rank: usize, byte_off: usize, val: u64, order: Ordering) {
+        unsafe {
+            let ptr = self.regions[rank]
+                .as_ptr()
+                .add(self.layout.ctrl_off as usize + byte_off);
+            match self.seq_abi {
+                RoceSeqAbi::V14U32 => (&*(ptr as *const AtomicU32)).store(val as u32, order),
+                RoceSeqAbi::V15U64 => (&*(ptr as *const AtomicU64)).store(val, order),
+            }
         }
     }
 
@@ -1714,6 +1755,269 @@ fn pause_and_drain_rejects_ctrl_error_unprocessed_doorbell_and_failed_proxy() {
         let err = cluster.proxies[0].reset_and_resume().unwrap_err();
         assert!(err.contains("pause_and_drain"), "{err}");
         assert!(cluster.proxies[0].failed());
+    }
+}
+
+fn wait_until(cond: impl Fn() -> bool, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(Instant::now() < deadline, "{msg}");
+        std::thread::yield_now();
+    }
+}
+
+fn latch_ctrl_error(
+    cluster: &MockCluster,
+    rank: usize,
+    seq: u64,
+    diag: Option<(u32, u32, u32)>,
+) {
+    let off = cluster.seq_abi.ctrl_offsets();
+    if let Some((peer, hca, kind)) = diag {
+        cluster.ctrl_u32_at(rank, off.error_peer).store(peer, Ordering::Relaxed);
+        cluster.ctrl_u32_at(rank, off.error_hca).store(hca, Ordering::Relaxed);
+        cluster.ctrl_u32_at(rank, off.error_kind).store(kind, Ordering::Relaxed);
+    }
+    cluster.store_ctrl_word(rank, off.error, seq, Ordering::Release);
+}
+
+fn ring_doorbell_for_op(
+    cluster: &MockCluster,
+    rank: usize,
+    seq: u64,
+    kind: u32,
+    nbytes: u32,
+    chunk_packs: u32,
+    chunks: u32,
+) {
+    let slot_off = ((seq & 1) as usize) * 4;
+    let off = cluster.seq_abi.ctrl_offsets();
+    cluster.ctrl_u32_at(rank, off.slot_nbytes + slot_off).store(nbytes, Ordering::Relaxed);
+    cluster.ctrl_u32_at(rank, off.slot_kind + slot_off).store(kind, Ordering::Relaxed);
+    cluster
+        .ctrl_u32_at(rank, off.slot_chunk_packs + slot_off)
+        .store(chunk_packs, Ordering::Relaxed);
+    cluster.ctrl_u32_at(rank, off.slot_chunks + slot_off).store(chunks, Ordering::Relaxed);
+    cluster.store_ctrl_word(rank, off.seq, seq, Ordering::Release);
+}
+
+fn wait_proxy_failed(cluster: &MockCluster, rank: usize) -> String {
+    wait_until(|| cluster.proxies[rank].failed(), &format!("proxy on rank {rank} did not fail"));
+    cluster.proxies[rank].error()
+}
+
+#[test]
+fn ctrl_error_diagnostics_pause_and_drain_v14_and_v15() {
+    let cases: &[(u64, Option<(u32, u32, u32)>, &str)] = &[
+        // Timeout (kind == 0) formats peer and hca without kind.
+        (7, Some((3, 1, 0)), "seq 7 during pause (peer=3, hca=1)"),
+        // Non-zero error kind (e.g. varlen invalid count == 1) appends kind.
+        (9, Some((2, 0, 1)), "seq 9 during pause (peer=2, hca=0, kind=1)"),
+        // Zero-initialized diagnostic words when only CTRL_ERROR is poked still format cleanly.
+        (11, None, "seq 11 during pause (peer=0, hca=0)"),
+    ];
+    for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+        for &(seq, diag, expected) in cases {
+            let cluster =
+                MockCluster::new_with_abi(seq_abi, 2, 2, 4096, 0, 0, None, None, None, false, 0);
+            latch_ctrl_error(&cluster, 0, seq, diag);
+            let err = cluster.proxies[0].pause_and_drain().unwrap_err();
+            assert!(err.contains(expected), "{seq_abi:?} seq={seq}: {err}");
+            assert_eq!(
+                err.contains("kind="),
+                diag.is_some_and(|(_, _, kind)| kind != 0),
+                "{seq_abi:?} seq={seq}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ctrl_error_diagnostics_abandoned_ops_v14_and_v15() {
+    struct AbandonedCase {
+        world: usize,
+        pipe_bytes: u64,
+        varlen_bytes: u64,
+        ring_mode: Option<bool>,
+        op_kind: u32,
+        nbytes: u32,
+        chunk_packs: u32,
+        diag: (u32, u32, u32),
+        expected: &'static str,
+    }
+    let cases = [
+        // 1. Two-shot stalled waiting for chunk readiness aborts with (peer, hca).
+        AbandonedCase {
+            world: 2,
+            pipe_bytes: 8192,
+            varlen_bytes: 0,
+            ring_mode: None,
+            op_kind: KIND_TWOSHOT,
+            nbytes: 4096,
+            chunk_packs: 64,
+            diag: (1, 1, 0),
+            expected: "two-shot op 1 abandoned: kernel timed out at seq 1 (peer=1, hca=1)",
+        },
+        // 2. Ring bidirectional reduce-scatter/all-gather aborts with (peer, hca).
+        AbandonedCase {
+            world: 4,
+            pipe_bytes: 8192,
+            varlen_bytes: 0,
+            ring_mode: Some(false),
+            op_kind: KIND_RING_RSAG,
+            nbytes: 4096,
+            chunk_packs: 16,
+            diag: (3, 1, 0),
+            expected: "ring_bidir op 1 abandoned: kernel timed out at seq 1 (peer=3, hca=1)",
+        },
+        // 3. Variable-length gather aborts with timeout (kind=0) and invalid count (kind=1).
+        AbandonedCase {
+            world: 2,
+            pipe_bytes: 0,
+            varlen_bytes: 4096,
+            ring_mode: None,
+            op_kind: KIND_VARLEN,
+            nbytes: 256,
+            chunk_packs: 8,
+            diag: (1, 0, 0),
+            expected: "variable-length op 1 abandoned: kernel stopped at seq 1 (peer=1, hca=0)",
+        },
+        AbandonedCase {
+            world: 2,
+            pipe_bytes: 0,
+            varlen_bytes: 4096,
+            ring_mode: None,
+            op_kind: KIND_VARLEN,
+            nbytes: 256,
+            chunk_packs: 8,
+            diag: (1, 0, 1),
+            expected: "variable-length op 1 abandoned: kernel stopped at seq 1 (peer=1, hca=0, kind=1)",
+        },
+    ];
+
+    for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+        for case in &cases {
+            let cluster = MockCluster::new_with_abi(
+                seq_abi,
+                case.world,
+                2,
+                4096,
+                case.pipe_bytes,
+                case.varlen_bytes,
+                case.ring_mode,
+                None,
+                None,
+                false,
+                0,
+            );
+            ring_doorbell_for_op(&cluster, 0, 1, case.op_kind, case.nbytes, case.chunk_packs, 2);
+            latch_ctrl_error(&cluster, 0, 1, Some(case.diag));
+            let err = wait_proxy_failed(&cluster, 0);
+            assert!(err.contains(case.expected), "{seq_abi:?}: {err}");
+            assert_eq!(err.contains("kind="), case.diag.2 != 0, "{seq_abi:?}: {err}");
+        }
+
+        // 4. pipe_op_release waiting on stalled RDMA completions aborts with non-zero diagnostics.
+        {
+            let cluster = MockCluster::new_with_abi(
+                seq_abi, 2, 1, 4096, 8192, 0, None, None, None, false, 0,
+            );
+            cluster.fabric.set_freeze_completions(true);
+            let off = seq_abi.ctrl_offsets();
+            cluster.store_ctrl_word(0, off.ready_rs, 1, Ordering::Release);
+            cluster.store_ctrl_word(0, off.ready_ag, 1, Ordering::Release);
+            ring_doorbell_for_op(&cluster, 0, 1, KIND_TWOSHOT, 4096, 128, 1);
+            // Wait until the proxy has posted the chunks and entered pipe_op_release.
+            wait_until(|| cluster.fabric.total_posted_ops() >= 2, "proxy did not post two-shot writes");
+            latch_ctrl_error(&cluster, 0, 1, Some((1, 2, 1)));
+            let err = wait_proxy_failed(&cluster, 0);
+            assert!(
+                err.contains(
+                    "two-shot op 1 abandoned: kernel timed out at seq 1 (peer=1, hca=2, kind=1)"
+                ),
+                "{seq_abi:?}: {err}"
+            );
+        }
+
+        // 5. ring_post_rail blocked on a full RING_WINDOW prioritizes ctrl_error over !running.
+        {
+            let slot_bytes = ((RING_WINDOW + 1) * RING_CHUNK_BYTES) as u64;
+            let cluster = MockCluster::new_with_abi(
+                seq_abi,
+                4,
+                1,
+                slot_bytes,
+                0,
+                0,
+                Some(false),
+                None,
+                None,
+                false,
+                0,
+            );
+            // Stop peers so rank 1 never forwards or returns ring acks to rank 0.
+            for r in 1..4 {
+                cluster.proxies[r].stop();
+            }
+            ring_doorbell_for_op(&cluster, 0, 1, KIND_ONESHOT, slot_bytes as u32, 0, 0);
+            // Each non-empty ring chunk submits a 3-op chain (data, header, bell).
+            wait_until(
+                || cluster.fabric.total_posted_ops() >= RING_WINDOW * 3,
+                "proxy did not fill RING_WINDOW",
+            );
+            // Park rank 0 deterministically inside drain_all() -> poll_cq() in ring_post_rail so
+            // both ctrl_error != 0 and !running are visible on the exact same check_abort() call.
+            let gate = cluster.fabric.install_poll_cq_gate();
+            wait_until(|| gate.0.load(Ordering::Acquire), "proxy did not park inside poll_cq");
+            latch_ctrl_error(&cluster, 0, 1, Some((2, 1, 0)));
+            std::thread::scope(|s| {
+                s.spawn(|| cluster.proxies[0].stop());
+                wait_until(|| !cluster.proxies[0].is_running(), "stop() did not clear running");
+                gate.1.store(true, Ordering::Release);
+            });
+            assert!(cluster.proxies[0].failed(), "{seq_abi:?}: proxy did not fail");
+            let err = cluster.proxies[0].error();
+            assert!(
+                err.contains(
+                    "ring stopped waiting for rank 2 via rank 1: kernel timed out at seq 1 (peer=2, hca=1)"
+                ),
+                "{seq_abi:?}: {err}"
+            );
+            assert!(!err.contains("kind="), "{seq_abi:?}: {err}");
+        }
+
+        // 6. post_striped_paced blocked on hairpin in-flight cap aborts with non-zero diagnostics.
+        {
+            let masks = vec![vec![0, 1], vec![1, 0]];
+            let slot_bytes = 256 * 1024u64;
+            let cluster = MockCluster::new_with_abi(
+                seq_abi,
+                2,
+                1,
+                slot_bytes,
+                0,
+                0,
+                None,
+                Some(&masks),
+                None,
+                false,
+                0,
+            );
+            cluster.fabric.set_freeze_completions(true);
+            ring_doorbell_for_op(&cluster, 0, 1, KIND_ONESHOT, slot_bytes as u32, 0, 0);
+            wait_until(
+                || cluster.fabric.total_posted_ops() >= HAIRPIN_MAX_INFLIGHT_SEGS as usize,
+                "proxy did not hit hairpin pacing cap",
+            );
+            latch_ctrl_error(&cluster, 0, 1, Some((1, 2, 1)));
+            let err = wait_proxy_failed(&cluster, 0);
+            assert!(
+                err.contains(
+                    "RoCE paced write to rank 1 abandoned: kernel timed out at seq 1 (peer=1, hca=2, kind=1)"
+                ),
+                "{seq_abi:?}: {err}"
+            );
+        }
     }
 }
 

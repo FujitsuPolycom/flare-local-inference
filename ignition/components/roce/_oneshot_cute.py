@@ -18,7 +18,7 @@ One launch performs a complete all-reduce for one message:
 3. wait: block 0 spins on ``flag[peer][seq & 1][rail] == seq`` for every peer
    and rail with zero-sleep polling (the peer's proxy writes each flag after
    that rail's payload stripe on the same reliable QP); a wait that exceeds
-   ``spin_limit`` polls records ``seq`` in the control record's error word and
+   ``spin_limit`` microseconds records ``seq`` in the control record's error word and
    GPU-local ``poison_ptr`` so the host raises instead of hanging.  For
    multi-block launches (``grid_x > 1``), block 0 publishes ``ready_ptr = seq``
    in GPU L2 after the wait (including on timeout, after publishing
@@ -544,7 +544,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 10, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 11, cache_key),
     )
 
     def run(
