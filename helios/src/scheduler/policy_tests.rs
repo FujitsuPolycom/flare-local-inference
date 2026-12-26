@@ -16059,3 +16059,65 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
     );
     s.cancel(po).unwrap();
 }
+
+#[test]
+fn partial_terminal_prefill_sibling_does_not_lock_out_prefill_discovery() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 8_192,
+            pages: 1_024,
+            snapshots: 64,
+        },
+        &[2048, 4096, 8192],
+        &[4096, 8192],
+        false,
+        |_| 0,
+        |_| 0,
+    );
+    s.configure_policy(PolicyConfig { decode_age_price: 0.01, ..Default::default() })
+        .unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, 5 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 195 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 8192, 720_400_000);
+
+    // Execute a 2176-token prompt through TerminalPrefill(4096) at partial fill (406.2 ms)
+    // so TerminalPrefill(4096) is measured without a near-full observation while Prefill(4096)
+    // remains unmeasured.
+    let bg = add(&mut s, 1, 2176, 1);
+    initialize(&mut s, bg);
+    let bg_plan = measured_step(&mut s, 406_200_000, 1);
+    assert_eq!(
+        (bg_plan.kind, bg_plan.token_capacity, bg_plan.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 4096, 2176)
+    );
+    s.cancel(bg).unwrap();
+
+    // Admit an active decoder (age_price > 0) and an 8192-token prompt where Prefill(2048),
+    // unmeasured Prefill(4096), and TerminalPrefill(8192) all compete directly.
+    let decoder = add(&mut s, 2, 256, 64);
+    ready(&mut s, &[decoder]);
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    let prompt = add(&mut s, 3, 8192, 16);
+    initialize(&mut s, prompt);
+
+    let (_, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    assert!(age_price > 0.0);
+
+    // With unanchored partial-sibling clamping, Prefill(4096) is priced at the 2K..8K bracket
+    // (370_133_333 ns) instead of 764.6 ms, wins discovery over 2K and 8K, commits, and records
+    // its measured GPU duration on completion.
+    let expected_4k = 195 * MS + (720_400_000 - 195 * MS) * 2048 / 6144;
+    let plan = measured_step(&mut s, 415 * MS, 0);
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens, plan.origin),
+        (GraphKind::Prefill, 4096, 4096, PlanOrigin::Discovery)
+    );
+    assert_eq!(plan.estimated_duration_ns(), expected_4k);
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(415 * MS));
+}
