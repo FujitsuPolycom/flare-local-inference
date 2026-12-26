@@ -26,14 +26,15 @@ use crate::{
     geometry::invalid,
     record,
     shard::{
-        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, Reader, SUMMARY, Writer,
-        agree_with_packed, decode_agreed, decode_summary, encode_agreed, nonce, serve, summary,
+        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, PeerListeners, Reader, SUMMARY, Writer,
+        agree_with_packed, decode_agreed, decode_summary, encode_agreed, nonce, peer_ip_matches,
+        serve, summary,
     },
 };
 use std::{
     collections::HashMap,
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     sync::mpsc::Receiver,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -242,111 +243,6 @@ fn decode_rank_zero_offer(bytes: &[u8]) -> Result<RankZeroOffer<'_>> {
     }
 }
 
-struct PeerListeners {
-    v4: Option<(TcpListener, u16)>,
-    v6: Option<(TcpListener, u16)>,
-}
-
-impl PeerListeners {
-    fn bind(local: &[SocketAddr], pool_listener: Option<TcpListener>) -> Result<Self> {
-        if local.is_empty() {
-            return Err(invalid("a multi-host prefix store needs a peer rank"));
-        }
-        let mut needs_v4 = false;
-        let mut needs_v6 = false;
-        for addr in local {
-            match addr.ip().to_canonical() {
-                IpAddr::V4(_) => needs_v4 = true,
-                IpAddr::V6(_) => needs_v6 = true,
-            }
-        }
-        let mut v4 = None;
-        let mut v6 = None;
-        if let Some(listener) = pool_listener {
-            let bound = listener
-                .local_addr()
-                .map_err(|error| record::io_failure("inspect the prefix record listener", error))?;
-            let bound_ip = bound.ip().to_canonical();
-            match bound_ip {
-                IpAddr::V4(_)
-                    if needs_v4
-                        && (bound_ip.is_unspecified()
-                            || local
-                                .iter()
-                                .filter(|addr| addr.ip().to_canonical().is_ipv4())
-                                .all(|addr| addr.ip().to_canonical() == bound_ip)) =>
-                {
-                    v4 = Some((listener, bound.port()));
-                }
-                IpAddr::V6(_)
-                    if needs_v6
-                        && (bound_ip.is_unspecified()
-                            || local
-                                .iter()
-                                .filter(|addr| addr.ip().to_canonical().is_ipv6())
-                                .all(|addr| addr.ip().to_canonical() == bound_ip)) =>
-                {
-                    v6 = Some((listener, bound.port()));
-                }
-                _ => {}
-            }
-        }
-        if needs_v4 && v4.is_none() {
-            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-                .map_err(|error| record::io_failure("listen for prefix record peers", error))?;
-            let port = listener
-                .local_addr()
-                .map_err(|error| record::io_failure("inspect the prefix record listener", error))?
-                .port();
-            v4 = Some((listener, port));
-        }
-        if needs_v6 && v6.is_none() {
-            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
-                .map_err(|error| record::io_failure("listen for prefix record peers", error))?;
-            let port = listener
-                .local_addr()
-                .map_err(|error| record::io_failure("inspect the prefix record listener", error))?
-                .port();
-            v6 = Some((listener, port));
-        }
-        Ok(Self { v4, v6 })
-    }
-
-    fn advertised_address(&self, peer_local: SocketAddr) -> Result<SocketAddr> {
-        let ip = peer_local.ip().to_canonical();
-        let port = match ip {
-            IpAddr::V4(_) => self
-                .v4
-                .as_ref()
-                .map(|(_, port)| *port)
-                .ok_or_else(|| invalid("missing IPv4 prefix record listener"))?,
-            IpAddr::V6(_) => self
-                .v6
-                .as_ref()
-                .map(|(_, port)| *port)
-                .ok_or_else(|| invalid("missing IPv6 prefix record listener"))?,
-        };
-        Ok(SocketAddr::new(ip, port))
-    }
-
-    fn set_nonblocking(&self) -> Result<()> {
-        for listener in self.listeners() {
-            listener.set_nonblocking(true).map_err(|error| {
-                record::io_failure("configure the prefix record listener", error)
-            })?;
-        }
-        Ok(())
-    }
-
-    fn listeners(&self) -> impl Iterator<Item = &TcpListener> {
-        self.v4
-            .as_ref()
-            .map(|(listener, _)| listener)
-            .into_iter()
-            .chain(self.v6.as_ref().map(|(listener, _)| listener))
-    }
-}
-
 /// Whether this rank serves a disk store its peers can mirror; a memory tier keeps records in
 /// one process's memory, which other hosts cannot reach.
 fn mirrored(prepared: &Prepared) -> Result<bool> {
@@ -384,12 +280,17 @@ pub fn join_rank_zero(
     // from every peer on the interface that peer already uses.
     let remote: Vec<SocketAddr> = addresses.iter().map(|(remote, _)| *remote).collect();
     let local: Vec<SocketAddr> = addresses.iter().map(|(_, local)| *local).collect();
-    let (pool_listener, token) = match pool_listener {
-        Some((listener, token)) => (Some(listener), token),
+    let (pool_listeners, token) = match pool_listener {
+        Some((listeners, token)) => (Some(listeners), token),
         None => (None, nonce()?),
     };
     let listeners = if enabled {
-        Some(PeerListeners::bind(&local, pool_listener)?)
+        Some(PeerListeners::bind(
+            &local,
+            pool_listeners,
+            "a multi-host prefix store needs a peer rank",
+            "prefix record peers",
+        )?)
     } else {
         None
     };
@@ -502,59 +403,15 @@ pub fn join_rank_zero(
         prepared.resolved.disk_limit = prepared.resolved.disk_limit.min(minimum);
         prepared.disk_budget.set_limit(prepared.resolved.disk_limit);
     }
-    let mut links: Vec<Option<Link>> = (1..world).map(|_| None).collect();
-    listeners.set_nonblocking()?;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    while links.iter().any(Option::is_none) {
-        if Instant::now() >= deadline {
-            return Err(invalid(
-                "peer ranks did not connect their prefix record connections",
-            ));
-        }
-        let mut accepted_any = false;
-        for listener in listeners.listeners() {
-            let (stream, address) = match listener.accept() {
-                Ok(pair) => {
-                    accepted_any = true;
-                    pair
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
-                Err(error) => {
-                    return Err(record::io_failure("accept a prefix record peer", error));
-                }
-            };
-            let mut link = Link::new(stream)?;
-            let Ok(hello) = link.expect(HELLO, HANDSHAKE_TIMEOUT) else {
-                continue;
-            };
-            let mut reader = Reader(&hello);
-            let (Ok(offered), Ok(rank), Ok(peer_layout)) =
-                (reader.take(16), reader.u32(), reader.take(16))
-            else {
-                continue;
-            };
-            if reader.end().is_err() {
-                continue;
-            }
-            let rank = rank as usize;
-            if offered != token
-                || !(1..world).contains(&rank)
-                || links[rank - 1].is_some()
-                || address.ip().to_canonical() != remote[rank - 1].ip().to_canonical()
-                || Some(peer_layout) != layout.as_ref().map(|layout| layout.as_slice())
-            {
-                continue;
-            }
-            links[rank - 1] = Some(link);
-            if !links.iter().any(Option::is_none) {
-                break;
-            }
-        }
-        if !accepted_any {
-            std::thread::sleep(IDLE);
-        }
-    }
-    let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    let mut links = accept_disk_links(
+        &listeners,
+        token,
+        world,
+        &remote,
+        layout.as_ref(),
+        CONNECT_TIMEOUT,
+        HANDSHAKE_TIMEOUT,
+    )?;
     let summaries = links
         .iter_mut()
         .map(|link| decode_summary(&link.expect(SUMMARY, REPLY_TIMEOUT)?))
@@ -786,6 +643,98 @@ pub fn join_peer(
     }))
 }
 
+fn accept_disk_links(
+    listeners: &PeerListeners,
+    token: [u8; 16],
+    world: usize,
+    remote: &[SocketAddr],
+    layout: Option<&[u8; 16]>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+) -> Result<Vec<Link>> {
+    let mut links: Vec<Option<Link>> = (1..world).map(|_| None).collect();
+    listeners.set_nonblocking("the prefix record")?;
+    let deadline = Instant::now() + connect_timeout;
+    while links.iter().any(Option::is_none) {
+        let mut accepted_any = false;
+        for listener in listeners.listeners() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            let (stream, address) = match listener.accept() {
+                Ok(pair) => {
+                    accepted_any = true;
+                    pair
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(record::io_failure("accept a prefix record peer", error));
+                }
+            };
+            let Ok(mut link) = Link::new(stream) else {
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            let Ok(hello) = link.expect(HELLO, handshake_timeout.min(remaining)) else {
+                continue;
+            };
+            let mut reader = Reader(&hello);
+            let (Ok(offered), Ok(rank), Ok(peer_layout)) =
+                (reader.take(16), reader.u32(), reader.take(16))
+            else {
+                continue;
+            };
+            let rank = rank as usize;
+            if offered != token
+                || !(1..world).contains(&rank)
+                || links[rank - 1].is_some()
+                || !peer_ip_matches(address.ip(), remote[rank - 1].ip())
+                || Some(peer_layout) != layout.map(|layout| layout.as_slice())
+                || reader.end().is_err()
+            {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            links[rank - 1] = Some(link);
+            if links.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        if !accepted_any && links.iter().any(Option::is_none) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            std::thread::sleep(IDLE.min(remaining));
+        }
+    }
+    Ok(links.into_iter().map(Option::unwrap).collect())
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -795,9 +744,12 @@ mod handshake_tests {
     use crate::{
         CacheGeometry, SharedCopier,
         offload::{self, CopierFactory, KvCompression, PrefixCacheOffload, PrepareInputs},
-        testing::{IdentityRegistrar, SimulatedGpu, geometry},
+        testing::{IdentityRegistrar, SimulatedGpu, geometry, ipv6_loopback_available},
     };
-    use std::sync::{Arc, mpsc};
+    use std::{
+        net::TcpListener,
+        sync::{Arc, mpsc},
+    };
 
     struct DirGuard(std::path::PathBuf);
 
@@ -1180,51 +1132,65 @@ mod handshake_tests {
 
     #[test]
     fn peer_listeners_bind_matching_families_for_mixed_ipv4_and_ipv6_addresses() {
-        assert!(PeerListeners::bind(&[], None).is_err());
+        assert!(
+            PeerListeners::bind(
+                &[],
+                None,
+                "a multi-host prefix store needs a peer rank",
+                "prefix record peers",
+            )
+            .is_err()
+        );
 
         let v4_local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         let mapped_v4_local: SocketAddr = "[::ffff:127.0.0.1]:40001".parse().unwrap();
-        let only_v4 = PeerListeners::bind(&[v4_local, mapped_v4_local], None).unwrap();
-        assert!(only_v4.v4.is_some() && only_v4.v6.is_none());
-        let adv_v4 = only_v4.advertised_address(v4_local).unwrap();
-        let adv_mapped = only_v4.advertised_address(mapped_v4_local).unwrap();
-        assert!(adv_v4.is_ipv4());
-        assert_eq!(adv_v4, adv_mapped);
-        let _c4 = TcpStream::connect_timeout(&adv_v4, Duration::from_secs(2)).unwrap();
-        let _ = accept_within(&only_v4.v4.as_ref().unwrap().0, Duration::from_secs(2));
-
-        // If a reused pool_listener is bound to a specific IPv4 address that does not match every
-        // IPv4 peer's local address, PeerListeners binds a wildcard IPv4 listener instead.
-        let specific_pool = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mismatched = PeerListeners::bind(
-            &[v4_local, "127.0.0.2:40002".parse().unwrap()],
-            Some(specific_pool),
+        let only_v4 = PeerListeners::bind(
+            &[v4_local, mapped_v4_local],
+            None,
+            "a multi-host prefix store needs a peer rank",
+            "prefix record peers",
         )
         .unwrap();
+        assert!(only_v4.v4().is_some() && only_v4.v6().is_none());
         assert!(
-            mismatched
-                .v4
-                .as_ref()
+            only_v4
+                .v4()
                 .unwrap()
-                .0
                 .local_addr()
                 .unwrap()
                 .ip()
                 .is_unspecified()
         );
+        let adv_v4 = only_v4.advertised_address(v4_local).unwrap();
+        let adv_mapped = only_v4.advertised_address(mapped_v4_local).unwrap();
+        assert!(adv_v4.is_ipv4());
+        assert_eq!(adv_v4, adv_mapped);
+        let _c4 = TcpStream::connect_timeout(&adv_v4, Duration::from_secs(2)).unwrap();
+        let _ = accept_within(only_v4.v4().unwrap(), Duration::from_secs(2));
 
         // Exercise mixed IPv4 + native IPv6 in both orders when IPv6 loopback is available.
-        let Ok(probe) = TcpListener::bind("[::1]:0") else {
+        if !ipv6_loopback_available() {
             return;
-        };
-        drop(probe);
+        }
         let v6_local: SocketAddr = "[::1]:40003".parse().unwrap();
         for locals in [[v4_local, v6_local], [v6_local, v4_local]] {
-            let reused_v4 = TcpListener::bind("0.0.0.0:0").unwrap();
-            let reused_port = reused_v4.local_addr().unwrap().port();
-            let listeners = PeerListeners::bind(&locals, Some(reused_v4)).unwrap();
-            assert_eq!(listeners.v4.as_ref().unwrap().1, reused_port);
-            assert!(listeners.v6.is_some());
+            let reused_v4 = PeerListeners::bind(
+                &[v4_local],
+                None,
+                "a multi-host pool needs a peer rank",
+                "pool ranks",
+            )
+            .unwrap();
+            let reused_port = reused_v4.v4_port().unwrap();
+            let listeners = PeerListeners::bind(
+                &locals,
+                Some(reused_v4),
+                "a multi-host prefix store needs a peer rank",
+                "prefix record peers",
+            )
+            .unwrap();
+            assert_eq!(listeners.v4_port(), Some(reused_port));
+            assert!(listeners.v6_port().is_some());
 
             let adv4 = listeners.advertised_address(v4_local).unwrap();
             let adv6 = listeners.advertised_address(v6_local).unwrap();
@@ -1233,17 +1199,16 @@ mod handshake_tests {
 
             let _client4 = TcpStream::connect_timeout(&adv4, Duration::from_secs(2)).unwrap();
             let _client6 = TcpStream::connect_timeout(&adv6, Duration::from_secs(2)).unwrap();
-            let _ = accept_within(&listeners.v4.as_ref().unwrap().0, Duration::from_secs(2));
-            let _ = accept_within(&listeners.v6.as_ref().unwrap().0, Duration::from_secs(2));
+            let _ = accept_within(listeners.v4().unwrap(), Duration::from_secs(2));
+            let _ = accept_within(listeners.v6().unwrap(), Duration::from_secs(2));
         }
     }
 
     #[test]
     fn join_rank_zero_accepts_mixed_ipv4_and_ipv6_peers_and_ignores_trailing_hello_bytes() {
-        let Ok(probe) = TcpListener::bind("[::1]:0") else {
+        if !ipv6_loopback_available() {
             return;
-        };
-        drop(probe);
+        }
 
         let directory =
             DirGuard(crate::testing::test_directory("sharded", "mixed-family-join").unwrap());

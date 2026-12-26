@@ -763,3 +763,81 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
         );
     }
 }
+
+#[test]
+fn accept_disk_links_caps_mixed_family_handshakes_to_remaining_deadline() {
+    let v4: SocketAddr = "127.0.0.1:42501".parse().unwrap();
+    let mut locals = vec![v4];
+    let has_v6 = crate::testing::ipv6_loopback_available();
+    if has_v6 {
+        locals.push("[::1]:42502".parse().unwrap());
+    }
+    let listeners = PeerListeners::bind(&locals, None, "empty", "prefix record peers").unwrap();
+    let silent_v4 = TcpStream::connect_timeout(
+        &SocketAddr::new(v4.ip(), listeners.v4_port().unwrap()),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let silent_v6 = has_v6.then(|| {
+        TcpStream::connect_timeout(
+            &SocketAddr::new(locals[1].ip(), listeners.v6_port().unwrap()),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+    });
+
+    let started = Instant::now();
+    let result = accept_disk_links(
+        &listeners,
+        [9; 16],
+        locals.len() + 1,
+        &locals,
+        Some(&[7; 16]),
+        Duration::from_millis(120),
+        Duration::from_secs(5),
+    );
+    let elapsed = started.elapsed();
+    drop(silent_v4);
+    drop(silent_v6);
+
+    let err = result
+        .err()
+        .expect("silent peers across listeners must fail at rendezvous deadline");
+    assert!(
+        err.to_string()
+            .contains("peer ranks did not connect their prefix record connections"),
+        "{err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "mixed-family disk HELLO waits exceeded rendezvous deadline: {elapsed:?}"
+    );
+
+    if has_v6 {
+        // Also verify timeout capping when only the second (IPv6) listener receives a silent peer.
+        let listeners2 =
+            PeerListeners::bind(&locals, None, "empty", "prefix record peers").unwrap();
+        let silent_v6_only = TcpStream::connect_timeout(
+            &SocketAddr::new(locals[1].ip(), listeners2.v6_port().unwrap()),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let started2 = Instant::now();
+        let res2 = accept_disk_links(
+            &listeners2,
+            [9; 16],
+            locals.len() + 1,
+            &locals,
+            Some(&[7; 16]),
+            Duration::from_millis(120),
+            Duration::from_secs(5),
+        );
+        let elapsed2 = started2.elapsed();
+        drop(silent_v6_only);
+        assert!(res2.is_err());
+        assert!(
+            elapsed2 < Duration::from_secs(1),
+            "second-listener IPv6 disk HELLO wait exceeded rendezvous deadline: {elapsed2:?}"
+        );
+    }
+}

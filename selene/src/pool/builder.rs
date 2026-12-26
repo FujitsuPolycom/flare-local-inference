@@ -74,7 +74,7 @@ pub struct PreparedPool {
     pub agent: Option<RankAgent>,
     pub records: Option<DeferredRecords>,
     pub identity: Identity,
-    listener: Option<(std::net::TcpListener, [u8; 16])>,
+    listener: Option<(crate::shard::PeerListeners, [u8; 16])>,
     peer_count: usize,
     layout: Layout,
     copier: Arc<Mutex<Copier>>,
@@ -276,7 +276,7 @@ impl PreparedPool {
             _ => &[],
         }
     }
-    pub fn take_listener(&mut self) -> Option<(std::net::TcpListener, [u8; 16])> {
+    pub fn take_listener(&mut self) -> Option<(crate::shard::PeerListeners, [u8; 16])> {
         self.listener.take()
     }
     pub(crate) fn peer_count(&self) -> usize {

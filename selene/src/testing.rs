@@ -789,3 +789,43 @@ impl PageCopier for CodecCopier {
         Ok(())
     }
 }
+
+/// Probe whether IPv6 loopback (`[::1]`) is available on this host.
+///
+/// Returns `false` only for expected IPv6-unavailability errors and panics on unexpected socket
+/// failures so broken test environments are not silently masked.
+pub fn ipv6_loopback_available() -> bool {
+    match std::net::TcpListener::bind("[::1]:0") {
+        Ok(probe) => {
+            drop(probe);
+            true
+        }
+        Err(error) if is_ipv6_unavailable(&error) => false,
+        Err(error) => panic!("unexpected error probing IPv6 loopback: {error}"),
+    }
+}
+
+fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        // WSAEPROTONOSUPPORT, WSAEAFNOSUPPORT, WSAEADDRNOTAVAIL
+        Some(10043 | 10047 | 10049)
+    ) {
+        return true;
+    }
+    false
+}

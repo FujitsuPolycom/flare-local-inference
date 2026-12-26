@@ -14,7 +14,7 @@ use crate::{
 use std::{
     collections::HashMap,
     io::{ErrorKind, Read, Write},
-    net::{Shutdown, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -1770,6 +1770,112 @@ pub fn decode_agreed(payload: &[u8]) -> Result<HashMap<PrefixKey, bool>> {
 pub fn nonce() -> Result<[u8; 16]> {
     crate::shared::identity::random_bytes()
         .map_err(|error| record::io_failure("read a prefix record token", error))
+}
+
+/// Compare an accepted peer address against its expected rendezvous address after canonicalizing
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4.
+pub(crate) fn peer_ip_matches(accepted: IpAddr, expected: IpAddr) -> bool {
+    accepted.to_canonical() == expected.to_canonical()
+}
+
+/// Family-matched TCP listeners shared across multi-host pool rendezvous and sharded disk join.
+///
+/// Binds at most one IPv4 (`0.0.0.0:0`) and one IPv6 (`[::]:0`) wildcard listener according to
+/// the canonical peer address families present, without relying on dual-stack socket options.
+pub struct PeerListeners {
+    v4: Option<(TcpListener, u16)>,
+    v6: Option<(TcpListener, u16)>,
+}
+
+impl PeerListeners {
+    pub(crate) fn bind(
+        local: &[SocketAddr],
+        existing: Option<Self>,
+        empty_message: &str,
+        context: &str,
+    ) -> Result<Self> {
+        if local.is_empty() {
+            return Err(invalid(empty_message));
+        }
+        let mut needs_v4 = false;
+        let mut needs_v6 = false;
+        for addr in local {
+            match addr.ip().to_canonical() {
+                IpAddr::V4(_) => needs_v4 = true,
+                IpAddr::V6(_) => needs_v6 = true,
+            }
+        }
+        let (prev_v4, prev_v6) = existing.map_or((None, None), |prev| (prev.v4, prev.v6));
+        let mut v4 = if needs_v4 { prev_v4 } else { None };
+        let mut v6 = if needs_v6 { prev_v6 } else { None };
+        if needs_v4 && v4.is_none() {
+            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                .map_err(|error| record::io_failure(&format!("listen for {context}"), error))?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| record::io_failure(&format!("inspect {context} listener"), error))?
+                .port();
+            v4 = Some((listener, port));
+        }
+        if needs_v6 && v6.is_none() {
+            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+                .map_err(|error| record::io_failure(&format!("listen for {context}"), error))?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| record::io_failure(&format!("inspect {context} listener"), error))?
+                .port();
+            v6 = Some((listener, port));
+        }
+        Ok(Self { v4, v6 })
+    }
+
+    pub fn v4_port(&self) -> Option<u16> {
+        self.v4.as_ref().map(|(_, port)| *port)
+    }
+
+    pub fn v6_port(&self) -> Option<u16> {
+        self.v6.as_ref().map(|(_, port)| *port)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v4(&self) -> Option<&TcpListener> {
+        self.v4.as_ref().map(|(listener, _)| listener)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v6(&self) -> Option<&TcpListener> {
+        self.v6.as_ref().map(|(listener, _)| listener)
+    }
+
+    pub(crate) fn advertised_address(&self, local: SocketAddr) -> Result<SocketAddr> {
+        let ip = local.ip().to_canonical();
+        let port = match ip {
+            IpAddr::V4(_) => self
+                .v4_port()
+                .ok_or_else(|| invalid("missing IPv4 peer listener"))?,
+            IpAddr::V6(_) => self
+                .v6_port()
+                .ok_or_else(|| invalid("missing IPv6 peer listener"))?,
+        };
+        Ok(SocketAddr::new(ip, port))
+    }
+
+    pub(crate) fn set_nonblocking(&self, context: &str) -> Result<()> {
+        for listener in self.listeners() {
+            listener.set_nonblocking(true).map_err(|error| {
+                record::io_failure(&format!("configure {context} listener"), error)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn listeners(&self) -> impl Iterator<Item = &TcpListener> {
+        self.v4
+            .as_ref()
+            .map(|(listener, _)| listener)
+            .into_iter()
+            .chain(self.v6.as_ref().map(|(listener, _)| listener))
+    }
 }
 
 #[cfg(test)]

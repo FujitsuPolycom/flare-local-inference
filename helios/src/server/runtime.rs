@@ -9591,7 +9591,7 @@ mod tests {
             world: 2,
             gpu_uuid: [2; 16],
         };
-        let records = vec![offer0.encode(), offer1.encode()];
+        let records = vec![offer0.encode().unwrap(), offer1.encode().unwrap()];
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let peer_records = records.clone();
         let peer_peers_handle = std::thread::spawn(move || {
