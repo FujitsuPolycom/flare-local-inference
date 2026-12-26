@@ -5136,7 +5136,7 @@ impl RequestScheduler {
                 self.cache.mark_used(prefix, fence)?;
             }
         }
-        self.note_ttft_round(step);
+        self.note_ttft_round(step, origin);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);

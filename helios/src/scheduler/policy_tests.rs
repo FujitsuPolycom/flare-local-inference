@@ -16059,3 +16059,325 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
     );
     s.cancel(po).unwrap();
 }
+
+#[test]
+fn ttft_interleave_survives_refresh_probe_and_serves_full_cohort() {
+    // Reproduces a stale batch=1 speculative timing refresh firing during ttft_interleave == 1
+    // with 8 active decoders: the 1-of-8 probe must not consume the interleave round, so the
+    // next step runs an ordinary 8-decoder round before the overdue prompt forces another chunk.
+    let freshen_non_b1 = |sched: &mut RequestScheduler, batches: &[usize]| {
+        for &batch in batches {
+            for width in [1, 2, 4, 8] {
+                set_cost(sched, GraphKind::Speculative, batch, width, 4 * MS);
+            }
+            set_cost(sched, GraphKind::Decode, batch, 1, 4 * MS);
+        }
+        set_cost(sched, GraphKind::Decode, 1, 1, 4 * MS);
+        for cap in [64, 128, 256, 512] {
+            set_cost(sched, GraphKind::Prefill, 1, cap, 20 * MS);
+        }
+        set_cost(sched, GraphKind::Init, 1, 1, MS);
+        set_cost(sched, GraphKind::Snapshot, 1, 1, MS);
+    };
+
+    let mut s = engine(16, true);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    let decoders: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 512)).collect();
+    ready(&mut s, &decoders);
+
+    // Advance past estimate_ttl_ns so batch=1 speculative becomes stale, then freshen every other
+    // graph shape so only batch=1 speculative is stale.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 100 * MS)
+        .unwrap();
+    let overdue = add(&mut s, 99, 2048, 64);
+    initialize(&mut s, overdue);
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    freshen_non_b1(&mut s, &[2, 4, 6, 8, 12, 16]);
+
+    // Confirm Speculative(batch=1, width=2) is stale while non-b1 shapes are fresh.
+    let stale_key = cost::Key {
+        kind: GraphKind::Speculative,
+        batch: 1,
+        tokens: 2,
+        drafts: 1,
+        prefill: 0,
+        packed: 2,
+    };
+    assert!(!s.costs.is_fresh(stale_key));
+
+    // Step 1: TTFT guard forces the overdue prompt's prefill chunk and refills ttft_interleave.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let forced1 = step(&mut s, 0);
+    assert_eq!(forced1.origin, PlanOrigin::Ordinary);
+    assert!(forced1.kind.is_prefill());
+    assert_eq!(forced1.lanes.len(), 1);
+    assert_eq!(forced1.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // Step 2: Funded timing refresh picks a stale batch=1 speculative probe (1 of 8 decoders).
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = step(&mut s, 0);
+    assert!(
+        matches!(probe.origin, PlanOrigin::RefreshStart(_)),
+        "expected RefreshStart probe, got {:?}",
+        probe.origin
+    );
+    assert_eq!(probe.batch_capacity, 1);
+    assert_eq!(probe.lanes.len(), 1);
+    assert_eq!(
+        s.ttft_interleave, 1,
+        "RefreshStart probe must not consume ttft_interleave"
+    );
+
+    // Step 3: Next step must be an ordinary full-cohort speculative round serving all 8 decoders.
+    let interleave = step(&mut s, 0);
+    assert_eq!(interleave.origin, PlanOrigin::Ordinary);
+    assert_eq!(interleave.kind, GraphKind::Speculative);
+    assert_eq!(
+        interleave.lanes.len(),
+        8,
+        "waiting decoders must get their full-cohort interleave round after RefreshStart"
+    );
+    assert_eq!(s.ttft_interleave, 0);
+
+    // Step 4: Now that ttft_interleave is spent, the TTFT guard forces the next prefill chunk.
+    let forced2 = step(&mut s, 0);
+    assert_eq!(forced2.origin, PlanOrigin::Ordinary);
+    assert!(forced2.kind.is_prefill());
+    assert_eq!(forced2.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // TtftOrder::Shortest: RefreshStart preserves both ttft_interleave and ttft_owe_oldest.
+    let mut shortest = engine(8, true);
+    shortest
+        .configure_policy(PolicyConfig {
+            ttft_order: TtftOrder::Shortest,
+            ..PolicyConfig::interactive()
+        })
+        .unwrap();
+    let decs: Vec<_> = (1..=4).map(|id| add(&mut shortest, id, 64, 512)).collect();
+    ready(&mut shortest, &decs);
+    let long_oldest = add(&mut shortest, 10, 4096, 64);
+    initialize(&mut shortest, long_oldest);
+    shortest.advance_to(shortest.now_ns + 10 * MS).unwrap();
+    let short_newer = add(&mut shortest, 11, 1024, 64);
+    initialize(&mut shortest, short_newer);
+    shortest
+        .advance_to(shortest.now_ns + shortest.policy.estimate_ttl_ns + 100 * MS)
+        .unwrap();
+    freshen_non_b1(&mut shortest, &[2, 4, 6, 8]);
+
+    let first_short = step(&mut shortest, 0);
+    assert!(first_short.kind.is_prefill());
+    assert_eq!(first_short.lanes[0].request, short_newer);
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(shortest.ttft_owe_oldest);
+
+    shortest.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let short_probe = step(&mut shortest, 0);
+    assert!(matches!(short_probe.origin, PlanOrigin::RefreshStart(_)));
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(shortest.ttft_owe_oldest);
+
+    let short_decode = step(&mut shortest, 0);
+    assert_eq!(short_decode.origin, PlanOrigin::Ordinary);
+    assert_eq!(short_decode.kind, GraphKind::Speculative);
+    assert_eq!(short_decode.lanes.len(), 4);
+    assert_eq!(shortest.ttft_interleave, 0);
+    assert!(shortest.ttft_owe_oldest);
+
+    let owed_oldest = step(&mut shortest, 0);
+    assert!(owed_oldest.kind.is_prefill());
+    assert_eq!(owed_oldest.lanes[0].request, long_oldest);
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(!shortest.ttft_owe_oldest);
+}
+
+#[test]
+fn ttft_interleave_preserved_by_acceptance_probe_and_discovery() {
+    // Subcase A: AcceptanceStart probe during ttft_interleave == 1 must not consume the
+    // interleave round.
+    let mut s = engine(4, true);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    let d1 = add(&mut s, 1, 64, 512);
+    let d2 = add(&mut s, 2, 64, 512);
+    ready(&mut s, &[d1, d2]);
+    // Make width=1 fast enough to win ordinary selection while width=8 is a valid optimistic
+    // acceptance probe candidate.
+    for batch in [1, 2, 4] {
+        set_cost(&mut s, GraphKind::Speculative, batch, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 2, 4 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 4, 6 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 8, 8 * MS);
+    }
+    for cap in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 200 * MS);
+    }
+    // Drive low observed acceptance on d1/d2 so width=1 wins ordinary selection, while keeping
+    // low weight so Hoeffding UCB makes a wider acceptance probe attractive.
+    for &h in &[d1, d2] {
+        let r = s.request_mut(h).unwrap();
+        let generated = r.generated_tokens;
+        r.acceptance.observe(generated, 7, 0, true, None);
+    }
+
+    let overdue = add(&mut s, 3, 2048, 64);
+    initialize(&mut s, overdue);
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+
+    let forced1 = step(&mut s, 0);
+    assert!(forced1.kind.is_prefill());
+    assert_eq!(forced1.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // Fund acceptance learning only (not timing refresh).
+    s.refresh.credit_ns = 0.0;
+    s.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = step(&mut s, 0);
+    assert!(
+        matches!(probe.origin, PlanOrigin::AcceptanceStart(_)),
+        "expected AcceptanceStart probe, got {:?} ({:?} w={})",
+        probe.origin,
+        probe.kind,
+        probe.token_capacity
+    );
+    assert_eq!(
+        s.ttft_interleave, 1,
+        "AcceptanceStart probe must not consume ttft_interleave"
+    );
+
+    // Next step is an ordinary decode round that consumes ttft_interleave (1 -> 0).
+    let ordinary_dec = step(&mut s, 0);
+    assert_eq!(ordinary_dec.origin, PlanOrigin::Ordinary);
+    assert_eq!(ordinary_dec.kind, GraphKind::Speculative);
+    assert_eq!(s.ttft_interleave, 0);
+
+    // Subcase B: Discovery on another request (including an unmeasured Decode shape and a
+    // non-overdue Init step) does not consume ttft_interleave, whereas Discovery on a Prefill
+    // chunk of the overdue request itself still refills ttft_interleave.
+    let mut disc = cold_engine(4, false);
+    disc.configure_policy(PolicyConfig::interactive()).unwrap();
+    set_cost(&mut disc, GraphKind::Decode, 1, 1, 2 * MS);
+    set_cost(&mut disc, GraphKind::Snapshot, 1, 1, MS);
+    let dec2 = add(&mut disc, 1, 64, 512);
+    {
+        let r = disc.request_mut(dec2).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+    }
+    let overdue2 = add(&mut disc, 2, 2048, 64);
+    {
+        let r = disc.request_mut(overdue2).unwrap();
+        r.phase = RequestPhase::Prefill;
+    }
+    disc.advance_to(disc.now_ns + 100 * MS).unwrap();
+
+    // Prefill is unmeasured while Decode(1) is measured: overdue2's first prefill chunk runs as
+    // PlanOrigin::Discovery (cold-seed prefill) and MUST still refill ttft_interleave = 1.
+    let disc_overdue = measured_step(&mut disc, 20 * MS, 0);
+    assert_eq!(disc_overdue.origin, PlanOrigin::Discovery);
+    assert!(disc_overdue.kind.is_prefill());
+    assert_eq!(disc_overdue.lanes[0].request, overdue2);
+    assert_eq!(
+        disc.ttft_interleave, 1,
+        "Discovery prefill chunk of the overdue request must refill ttft_interleave"
+    );
+
+    // Admit another prompt while Init(1) is unmeasured: next plan runs PlanOrigin::Discovery on
+    // other2's Init, which must NOT consume ttft_interleave (would decrement under Ordinary or
+    // under a !origin.is_probe() guard).
+    let other2 = add(&mut disc, 3, 256, 64);
+    let disc_other = measured_step(&mut disc, MS, 0);
+    assert_eq!(disc_other.origin, PlanOrigin::Discovery);
+    assert_eq!(disc_other.kind, GraphKind::Init);
+    assert_eq!(disc_other.lanes[0].request, other2);
+    assert_eq!(
+        disc.ttft_interleave, 1,
+        "Discovery on another request must not consume ttft_interleave"
+    );
+
+    // Next step is an ordinary round excluding overdue2, which decrements ttft_interleave 1 -> 0.
+    let after_disc = measured_step(&mut disc, 2 * MS, 0);
+    assert_eq!(after_disc.origin, PlanOrigin::Ordinary);
+    assert!(after_disc.lanes.iter().all(|l| l.request != overdue2));
+    assert_eq!(disc.ttft_interleave, 0);
+}
+
+#[test]
+fn ttft_interleave_ordinary_non_overdue_steps_decrement_even_without_age_price() {
+    // Under both interactive (decode_age_price > 0) and throughput + ttft_target_ms
+    // (decode_age_price == 0.0), ordinary steps excluding the overdue request—including another
+    // prompt's Prefill while decoders wait—decrement ttft_interleave so the overdue prompt
+    // retains a strict round bound and is never starved.
+    for (label, policy) in [
+        ("interactive", PolicyConfig::interactive()),
+        (
+            "throughput+ttft",
+            PolicyConfig {
+                ttft_target_ms: 50.0,
+                ..PolicyConfig::throughput()
+            },
+        ),
+    ] {
+        let mut s = engine(4, false);
+        s.configure_policy(policy).unwrap();
+        let d1 = add(&mut s, 1, 64, 512);
+        let d2 = add(&mut s, 2, 64, 512);
+        ready(&mut s, &[d1, d2]);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 40 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 40 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 2 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 256, 2 * MS);
+
+        let overdue = add(&mut s, 10, 2048, 64);
+        initialize(&mut s, overdue);
+        s.advance_to(s.now_ns + 100 * MS).unwrap();
+        let now = s.now_ns;
+        for &h in &[d1, d2] {
+            s.request_mut(h).unwrap().accounting.last_output_ns = Some(now);
+        }
+        let other = add(&mut s, 11, 2048, 64);
+        initialize(&mut s, other);
+
+        // Step 1: TTFT guard forces overdue's chunk -> ttft_interleave = 1.
+        let forced1 = step(&mut s, 0);
+        assert_eq!(forced1.origin, PlanOrigin::Ordinary);
+        assert!(forced1.kind.is_prefill());
+        assert_eq!(forced1.lanes[0].request, overdue);
+        assert_eq!(s.ttft_interleave, 1, "{label}");
+
+        // Step 2: Ordinary selection picks other's Prefill chunk -> decrements 1 -> 0.
+        let other_prefill = step(&mut s, 0);
+        assert_eq!(other_prefill.origin, PlanOrigin::Ordinary);
+        assert!(other_prefill.kind.is_prefill());
+        assert_eq!(other_prefill.lanes[0].request, other);
+        assert_eq!(
+            s.ttft_interleave, 0,
+            "{label}: ordinary step excluding overdue must decrement ttft_interleave"
+        );
+
+        // Step 3: Strict round bound holds—TTFT guard forces overdue's next chunk immediately.
+        let forced2 = step(&mut s, 0);
+        assert_eq!(forced2.origin, PlanOrigin::Ordinary);
+        assert!(forced2.kind.is_prefill());
+        assert_eq!(forced2.lanes[0].request, overdue);
+        assert_eq!(s.ttft_interleave, 1, "{label}");
+    }
+
+    // Overdue request's own non-chunk lifecycle step (Init) leaves ttft_interleave unchanged.
+    let mut life = engine(4, false);
+    life.configure_policy(PolicyConfig::interactive()).unwrap();
+    let overdue_init = add(&mut life, 20, 2048, 64);
+    life.advance_to(life.now_ns + 100 * MS).unwrap();
+    life.ttft_interleave = 1;
+    let init_plan = life.phase_plan(GraphKind::Init, Some(overdue_init));
+    let f = Fence(life.submitted.0 + 1);
+    life.commit(&init_plan, f).unwrap();
+    assert_eq!(
+        life.ttft_interleave, 1,
+        "overdue request's own Init lifecycle step must leave ttft_interleave unchanged"
+    );
+    complete(&mut life, &init_plan, f, 0, true);
+}
