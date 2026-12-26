@@ -199,7 +199,12 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   constructions and forked workers inherit the guidance with the shared prefix.
   `AGENTS.md` files in subdirectories are not searched because the trunk does
   not know which subdirectories a turn will touch; a worker that needs one reads
-  it with `read`.
+  it with `read`. Disk reads confine symlinks to the Git worktree (or to the
+  owning ancestor directory outside a worktree), reject `.git` components and
+  non-regular files, and on Unix enforce owner/root checks in world-writable or
+  unreadable ancestor directories; `/rewind` resolves every visited level inside
+  the worktree from `target_git_tree_oid` so `expected_fp` matches the restored
+  snapshot rather than the discarded working copy.
 - **Unbounded turn loops and loop guards:** The trunk turn loop and every
   worker loop run until a final assistant answer (or `finish` tool call in
   workers), user cancellation, `LoopGuard` within-turn repetition recovery

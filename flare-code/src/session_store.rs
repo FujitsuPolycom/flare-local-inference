@@ -1561,7 +1561,7 @@ fn run_git_with_stdin(
     status
 }
 
-fn is_valid_git_oid(oid: &str) -> bool {
+pub(crate) fn is_valid_git_oid(oid: &str) -> bool {
     (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
