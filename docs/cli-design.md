@@ -627,9 +627,12 @@ flare run ORG/MODEL@gb202 --filename model.safetensors --gpus 0,1,2,3
 ```
 Repositories hold prepared cores on GPU platform revisions such as `ad102`,
 `ga100` and `gb202`. Auto-detection queries PCI IDs via NVML in a short-lived
-process without initializing CUDA. It falls back to CUDA compute capability for
-`ga10b` and `gb10b`. Select GPUs of one platform or pass `--revision`, which
-also works without GPUs.
+process without initializing CUDA, and treats empty, whitespace, or
+leading-negative `CUDA_VISIBLE_DEVICES` masks as hiding all GPUs. When NVML
+omits PCI or capability data, is unavailable, or reports zero devices,
+detection falls back to CUDA driver compute capability for `ga10b` and
+`gb10b`. Select GPUs of one platform or pass `--revision`, which also works
+without GPUs.
 
 If the Hub returns HTTP 404 for an exact platform name in
 [`PLATFORMS`](../helios/src/core/naming.rs), Flare tries `<platform>-tp<K>`

@@ -26,7 +26,8 @@ pub use deployment_select::{
 };
 mod device_memory;
 pub use device_memory::{
-    DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order, probe_device_memory_class,
+    DeviceCapability, NvmlDeviceIdentity, has_tegra_igpu_device, is_disabled_cuda_visible_devices,
+    nvml_indices_match_cuda_order, probe_device_memory_class,
 };
 pub mod driver;
 mod engram;
