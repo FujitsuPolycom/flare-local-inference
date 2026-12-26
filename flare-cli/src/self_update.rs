@@ -442,25 +442,33 @@ pub fn resolve_latest_tag(release_base_url: &str) -> Result<String, Failure> {
 
 /// Parse a `sha256sum`-formatted `SHA256SUMS` body and return the 32-byte digest for `asset_name`.
 pub fn parse_sha256sums(sums_text: &str, asset_name: &str) -> Result<[u8; 32], Failure> {
+    let mut found: Option<[u8; 32]> = None;
     for line in sums_text.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(hex_digest) = parts.next() else {
+        let Some((hex_digest, tail)) = trimmed.split_once(' ') else {
             continue;
         };
-        let Some(raw_name) = parts.next() else {
-            continue;
-        };
-        let name = raw_name.trim_start_matches('*').trim_start_matches("./");
+        let mut name = tail
+            .strip_prefix(' ')
+            .or_else(|| tail.strip_prefix('*'))
+            .unwrap_or(tail);
+        while let Some(rest) = name.strip_prefix("./") {
+            name = rest;
+        }
         if name == asset_name {
-            return unhex32(hex_digest)
-                .map_err(|e| format!("invalid SHA-256 digest for {asset_name} in SHA256SUMS: {e}").into());
+            if found.is_some() {
+                return Err(format!("duplicate SHA256SUMS entry for {asset_name}").into());
+            }
+            let digest = unhex32(hex_digest).map_err(|e| {
+                format!("invalid SHA-256 digest for {asset_name} in SHA256SUMS: {e}")
+            })?;
+            found = Some(digest);
         }
     }
-    Err(format!("SHA256SUMS does not contain an entry for {asset_name}").into())
+    found.ok_or_else(|| format!("SHA256SUMS does not contain an entry for {asset_name}").into())
 }
 
 fn download_bytes(url: &str, timeout: Duration, https_only: bool, max_bytes: u64) -> Result<Vec<u8>, Failure> {
@@ -529,8 +537,51 @@ pub fn fetch_verified_archive(
     Ok(archive)
 }
 
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_installer_metadata_name(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("install.json")
+        || segment.eq_ignore_ascii_case("update-state.json")
+        || segment.eq_ignore_ascii_case("pending-commit.json")
+}
+
 fn validate_archive_relpath(raw: &str) -> Result<Option<PathBuf>, Failure> {
-    let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+    let mut trimmed = raw;
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let trimmed = trimmed.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "flare" {
         return Ok(None);
     }
@@ -541,21 +592,25 @@ fn validate_archive_relpath(raw: &str) -> Result<Option<PathBuf>, Failure> {
         return Err(format!("invalid archive entry path {raw:?}").into());
     }
     let mut rel = PathBuf::new();
-    for segment in stripped.split('/') {
+    for (idx, segment) in stripped.split('/').enumerate() {
         if segment.is_empty() || matches!(segment, "." | "..") {
             return Err(format!("invalid archive entry path {raw:?}").into());
         }
-        if segment.chars().any(|c| c == '\0' || c < ' ' || c == ':') {
+        if segment.ends_with([' ', '.']) {
+            return Err(format!("invalid trailing space or dot in archive entry path {raw:?}").into());
+        }
+        if segment.chars().any(|c| {
+            c == '\0' || c < ' ' || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        }) {
             return Err(format!("invalid character in archive entry path {raw:?}").into());
         }
+        if is_windows_reserved_device_name(segment) {
+            return Err(format!("reserved Windows device name in archive entry path {raw:?}").into());
+        }
+        if idx == 0 && is_installer_metadata_name(segment) {
+            return Err(format!("archive entry {raw:?} collides with installer metadata").into());
+        }
         rel.push(segment);
-    }
-    if rel.to_str().is_some_and(|s| {
-        s.eq_ignore_ascii_case("install.json")
-            || s.eq_ignore_ascii_case("update-state.json")
-            || s.eq_ignore_ascii_case("pending-commit.json")
-    }) {
-        return Err(format!("archive entry {raw:?} collides with installer metadata").into());
     }
     for comp in rel.components() {
         if !matches!(comp, Component::Normal(_)) {
@@ -594,6 +649,10 @@ pub fn extract_tgz_to_dir(
             break;
         }
         verify_tar_checksum(&header)?;
+        entries += 1;
+        if entries > MAX_ARCHIVE_ENTRIES {
+            return Err("release archive exceeds entry count limit".into());
+        }
         let header_size = parse_tar_octal(&header[124..136])?;
         let typeflag = header[156];
 
@@ -629,29 +688,33 @@ pub fn extract_tgz_to_dir(
             continue;
         }
 
+        if typeflag == b'L' {
+            if header_size > 64 * 1024 {
+                return Err("tar GNU longname entry exceeds 64 KiB".into());
+            }
+            let padded_size = header_size
+                .checked_add(511)
+                .ok_or("tar entry size overflow")?
+                / 512
+                * 512;
+            let mut raw = vec![0u8; header_size as usize];
+            decoder.read_exact(&mut raw)?;
+            discard_exact(&mut decoder, padded_size - header_size)?;
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            raw.truncate(end);
+            gnu_long_name = Some(
+                String::from_utf8(raw)
+                    .map_err(|e| format!("non-UTF-8 tar GNU longname: {e}"))?,
+            );
+            continue;
+        }
+
         let size = pax_size.take().unwrap_or(header_size);
         let padded_size = size
             .checked_add(511)
             .ok_or("tar entry size overflow")?
             / 512
             * 512;
-
-        if typeflag == b'L' {
-            if size > 64 * 1024 {
-                return Err("tar GNU longname entry exceeds 64 KiB".into());
-            }
-            let mut raw = vec![0u8; size as usize];
-            decoder.read_exact(&mut raw)?;
-            discard_exact(&mut decoder, padded_size - size)?;
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            gnu_long_name = Some(String::from_utf8_lossy(&raw[..end]).into_owned());
-            continue;
-        }
-
-        entries += 1;
-        if entries > MAX_ARCHIVE_ENTRIES {
-            return Err("release archive exceeds entry count limit".into());
-        }
 
         let entry_path = if let Some(p) = pax_path.take() {
             let _ = gnu_long_name.take();
@@ -668,49 +731,55 @@ pub fn extract_tgz_to_dir(
             }
         };
 
+        if !matches!(typeflag, b'5' | 0 | b'0') {
+            return Err(format!(
+                "unsupported tar entry type {typeflag:?} for {entry_path:?} in release archive"
+            )
+            .into());
+        }
+        let is_tar_dir =
+            typeflag == b'5' || (matches!(typeflag, 0 | b'0') && size == 0 && entry_path.ends_with('/'));
+
         let Some(rel) = validate_archive_relpath(&entry_path)? else {
+            if !is_tar_dir {
+                return Err(format!(
+                    "unexpected non-directory tar root entry {entry_path:?} in release archive"
+                )
+                .into());
+            }
             discard_exact(&mut decoder, padded_size)?;
             continue;
         };
         let out_path = dest_dir.join(&rel);
 
-        match typeflag {
-            b'5' => {
-                fs::create_dir_all(&out_path)?;
-                discard_exact(&mut decoder, padded_size)?;
+        if is_tar_dir {
+            fs::create_dir_all(&out_path)?;
+            discard_exact(&mut decoder, padded_size)?;
+        } else {
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or("release archive total extracted size overflow")?;
+            if total_bytes > MAX_EXPANDED_ARCHIVE_BYTES {
+                return Err("release archive exceeds maximum extracted size".into());
             }
-            0 | b'0' => {
-                total_bytes = total_bytes
-                    .checked_add(size)
-                    .ok_or("release archive total extracted size overflow")?;
-                if total_bytes > MAX_EXPANDED_ARCHIVE_BYTES {
-                    return Err("release archive exceeds maximum extracted size".into());
-                }
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&out_path)?;
-                copy_exact(&mut decoder, &mut file, size)?;
-                discard_exact(&mut decoder, padded_size - size)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let mode = if rel == Path::new("flare") {
-                        0o755
-                    } else {
-                        0o644
-                    };
-                    fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
-                }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
             }
-            other => {
-                return Err(format!(
-                    "unsupported tar entry type {other:?} for {entry_path:?} in release archive"
-                )
-                .into());
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)?;
+            copy_exact(&mut decoder, &mut file, size)?;
+            discard_exact(&mut decoder, padded_size - size)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if rel == Path::new("flare") {
+                    0o755
+                } else {
+                    0o644
+                };
+                fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
             }
         }
     }
@@ -734,93 +803,158 @@ pub fn extract_zip_to_dir(
 ) -> Result<(), Failure> {
     fs::create_dir_all(dest_dir)?;
     let eocd_pos = find_zip_eocd(archive)?;
-    let total_entries = u16::from_le_bytes([archive[eocd_pos + 10], archive[eocd_pos + 11]]) as usize;
-    let cd_size = u32::from_le_bytes([
+    let disk_num = u16::from_le_bytes([archive[eocd_pos + 4], archive[eocd_pos + 5]]);
+    let cd_disk = u16::from_le_bytes([archive[eocd_pos + 6], archive[eocd_pos + 7]]);
+    let disk_entries = u16::from_le_bytes([archive[eocd_pos + 8], archive[eocd_pos + 9]]);
+    let total_entries_u16 = u16::from_le_bytes([archive[eocd_pos + 10], archive[eocd_pos + 11]]);
+    let cd_size_u32 = u32::from_le_bytes([
         archive[eocd_pos + 12],
         archive[eocd_pos + 13],
         archive[eocd_pos + 14],
         archive[eocd_pos + 15],
-    ]) as usize;
-    let cd_offset = u32::from_le_bytes([
+    ]);
+    let cd_offset_u32 = u32::from_le_bytes([
         archive[eocd_pos + 16],
         archive[eocd_pos + 17],
         archive[eocd_pos + 18],
         archive[eocd_pos + 19],
-    ]) as usize;
+    ]);
+
+    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries_u16 {
+        return Err("multi-disk release zip archives are not supported".into());
+    }
+    if total_entries_u16 == u16::MAX || cd_size_u32 == u32::MAX || cd_offset_u32 == u32::MAX {
+        return Err("ZIP64 release archives are not supported".into());
+    }
+    let total_entries = total_entries_u16 as usize;
+    let cd_size = cd_size_u32 as usize;
+    let cd_offset = cd_offset_u32 as usize;
 
     if total_entries > MAX_ARCHIVE_ENTRIES {
         return Err("release zip archive exceeds entry count limit".into());
     }
     let cd_end = cd_offset
         .checked_add(cd_size)
-        .filter(|&end| end <= eocd_pos)
+        .filter(|&end| end == eocd_pos)
         .ok_or("corrupt zip central directory bounds")?;
 
     let mut pos = cd_offset;
     let mut total_bytes = 0u64;
     for _ in 0..total_entries {
-        if pos + 46 > cd_end || &archive[pos..pos + 4] != b"PK\x01\x02" {
-            return Err("corrupt zip central directory header".into());
-        }
-        let method = u16::from_le_bytes([archive[pos + 10], archive[pos + 11]]);
+        let cd_header = archive
+            .get(pos..cd_end)
+            .and_then(|rest| rest.get(..46))
+            .filter(|hdr| &hdr[..4] == b"PK\x01\x02")
+            .ok_or("corrupt zip central directory header")?;
+        let version_made_by_os = cd_header[5];
+        let cd_flags = u16::from_le_bytes([cd_header[8], cd_header[9]]);
+        let method = u16::from_le_bytes([cd_header[10], cd_header[11]]);
         let expected_crc = u32::from_le_bytes([
-            archive[pos + 16],
-            archive[pos + 17],
-            archive[pos + 18],
-            archive[pos + 19],
+            cd_header[16],
+            cd_header[17],
+            cd_header[18],
+            cd_header[19],
         ]);
-        let comp_size = u32::from_le_bytes([
-            archive[pos + 20],
-            archive[pos + 21],
-            archive[pos + 22],
-            archive[pos + 23],
-        ]) as usize;
-        let uncomp_size = u32::from_le_bytes([
-            archive[pos + 24],
-            archive[pos + 25],
-            archive[pos + 26],
-            archive[pos + 27],
-        ]) as u64;
-        let name_len = u16::from_le_bytes([archive[pos + 28], archive[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([archive[pos + 30], archive[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([archive[pos + 32], archive[pos + 33]]) as usize;
+        let comp_size_u32 = u32::from_le_bytes([
+            cd_header[20],
+            cd_header[21],
+            cd_header[22],
+            cd_header[23],
+        ]);
+        let uncomp_size_u32 = u32::from_le_bytes([
+            cd_header[24],
+            cd_header[25],
+            cd_header[26],
+            cd_header[27],
+        ]);
+        let name_len = u16::from_le_bytes([cd_header[28], cd_header[29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd_header[30], cd_header[31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd_header[32], cd_header[33]]) as usize;
+        let entry_disk_start = u16::from_le_bytes([cd_header[34], cd_header[35]]);
         let ext_attrs = u32::from_le_bytes([
-            archive[pos + 38],
-            archive[pos + 39],
-            archive[pos + 40],
-            archive[pos + 41],
+            cd_header[38],
+            cd_header[39],
+            cd_header[40],
+            cd_header[41],
         ]);
-        let local_offset = u32::from_le_bytes([
-            archive[pos + 42],
-            archive[pos + 43],
-            archive[pos + 44],
-            archive[pos + 45],
-        ]) as usize;
+        let local_offset_u32 = u32::from_le_bytes([
+            cd_header[42],
+            cd_header[43],
+            cd_header[44],
+            cd_header[45],
+        ]);
 
         let name_start = pos + 46;
-        let name_end = name_start + name_len;
-        let next_pos = name_end + extra_len + comment_len;
-        if next_pos > cd_end {
-            return Err("truncated zip central directory entry".into());
-        }
-        let raw_name = std::str::from_utf8(&archive[name_start..name_end])
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or("truncated zip central directory entry")?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|p| p.checked_add(comment_len))
+            .filter(|&p| p <= cd_end)
+            .ok_or("truncated zip central directory entry")?;
+        let raw_name_bytes = &archive[name_start..name_end];
+        let raw_name = std::str::from_utf8(raw_name_bytes)
             .map_err(|e| format!("non-UTF-8 zip entry name: {e}"))?;
         pos = next_pos;
 
-        // Reject Unix symlinks recorded in external attributes.
+        if (cd_flags & 0x0001) != 0 {
+            return Err(format!("encrypted zip entry {raw_name:?} is not supported").into());
+        }
+        if entry_disk_start != 0 {
+            return Err(format!("multi-disk zip entry {raw_name:?} is not supported").into());
+        }
+        if comp_size_u32 == u32::MAX
+            || uncomp_size_u32 == u32::MAX
+            || local_offset_u32 == u32::MAX
+        {
+            return Err(format!("ZIP64 zip entry {raw_name:?} is not supported").into());
+        }
+        let comp_size = comp_size_u32 as usize;
+        let uncomp_size = uncomp_size_u32 as u64;
+        let local_offset = local_offset_u32 as usize;
+
+        let is_dir = raw_name.ends_with('/');
+        // Reject symlinks, special Unix file types, and Windows reparse points.
         let unix_mode = (ext_attrs >> 16) & 0o170000;
         if unix_mode == 0o120000 {
             return Err(format!("refusing symlink entry {raw_name:?} in release zip").into());
         }
+        if matches!(version_made_by_os, 3 | 19) && unix_mode != 0 {
+            let expected_mode = if is_dir { 0o040000 } else { 0o100000 };
+            if unix_mode != expected_mode {
+                return Err(
+                    format!("refusing unsupported file type {unix_mode:#o} for zip entry {raw_name:?}")
+                        .into(),
+                );
+            }
+        }
+        if matches!(version_made_by_os, 0 | 10 | 14) && (ext_attrs & 0x0400) != 0 {
+            return Err(
+                format!("refusing Windows reparse point entry {raw_name:?} in release zip").into(),
+            );
+        }
 
-        let is_dir = raw_name.ends_with('/');
         let Some(rel) = validate_archive_relpath(raw_name)? else {
+            if !is_dir {
+                return Err(format!(
+                    "unexpected non-directory zip root entry {raw_name:?} in release archive"
+                )
+                .into());
+            }
             continue;
         };
         let out_path = dest_dir.join(&rel);
         if is_dir {
             fs::create_dir_all(&out_path)?;
             continue;
+        }
+
+        if method == 0 && comp_size as u64 != uncomp_size {
+            return Err(format!(
+                "stored zip entry {raw_name:?} has inconsistent sizes: compressed {comp_size}, uncompressed {uncomp_size}"
+            )
+            .into());
         }
 
         total_bytes = total_bytes
@@ -830,19 +964,54 @@ pub fn extract_zip_to_dir(
             return Err("release zip exceeds maximum extracted size".into());
         }
 
-        if local_offset + 30 > archive.len() || &archive[local_offset..local_offset + 4] != b"PK\x03\x04" {
-            return Err(format!("corrupt local file header for zip entry {raw_name:?}").into());
+        let local_tail = archive
+            .get(local_offset..)
+            .ok_or_else(|| format!("corrupt local file header for zip entry {raw_name:?}"))?;
+        let local_hdr = local_tail
+            .get(..30)
+            .filter(|hdr| &hdr[..4] == b"PK\x03\x04")
+            .ok_or_else(|| format!("corrupt local file header for zip entry {raw_name:?}"))?;
+        let local_flags = u16::from_le_bytes([local_hdr[6], local_hdr[7]]);
+        let local_method = u16::from_le_bytes([local_hdr[8], local_hdr[9]]);
+        let local_crc = u32::from_le_bytes([local_hdr[14], local_hdr[15], local_hdr[16], local_hdr[17]]);
+        let local_comp = u32::from_le_bytes([local_hdr[18], local_hdr[19], local_hdr[20], local_hdr[21]]);
+        let local_uncomp = u32::from_le_bytes([local_hdr[22], local_hdr[23], local_hdr[24], local_hdr[25]]);
+        let local_name_len = u16::from_le_bytes([local_hdr[26], local_hdr[27]]) as usize;
+        let local_extra_len = u16::from_le_bytes([local_hdr[28], local_hdr[29]]) as usize;
+
+        let local_name = local_tail
+            .get(30..)
+            .and_then(|rest| rest.get(..local_name_len))
+            .ok_or_else(|| format!("truncated local file header for zip entry {raw_name:?}"))?;
+        if local_name != raw_name_bytes
+            || local_method != method
+            || (local_flags & 0x0001) != 0
+            || (local_flags & 0x0008) != (cd_flags & 0x0008)
+        {
+            return Err(format!(
+                "local file header mismatch for zip entry {raw_name:?}"
+            )
+            .into());
         }
-        let local_name_len =
-            u16::from_le_bytes([archive[local_offset + 26], archive[local_offset + 27]]) as usize;
-        let local_extra_len =
-            u16::from_le_bytes([archive[local_offset + 28], archive[local_offset + 29]]) as usize;
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
-        let data_end = data_start
-            .checked_add(comp_size)
-            .filter(|&end| end <= archive.len())
+        if (local_flags & 0x0008) == 0
+            && (local_crc != expected_crc
+                || local_comp != comp_size_u32
+                || local_uncomp != uncomp_size_u32)
+        {
+            return Err(format!(
+                "local file header size or CRC mismatch for zip entry {raw_name:?}"
+            )
+            .into());
+        }
+
+        let data_rel = 30usize
+            .checked_add(local_name_len)
+            .and_then(|p| p.checked_add(local_extra_len))
             .ok_or_else(|| format!("truncated zip data for entry {raw_name:?}"))?;
-        let compressed = &archive[data_start..data_end];
+        let compressed = local_tail
+            .get(data_rel..)
+            .and_then(|rest| rest.get(..comp_size))
+            .ok_or_else(|| format!("truncated zip data for entry {raw_name:?}"))?;
 
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -901,6 +1070,21 @@ pub fn extract_zip_to_dir(
             .into());
         }
     }
+    // Allow an optional PKWARE central-directory digital signature record (0x05054b50).
+    if pos < cd_end
+        && let Some(sig_hdr) = archive.get(pos..cd_end).and_then(|rest| rest.get(..6))
+        && &sig_hdr[..4] == b"PK\x05\x05"
+    {
+        let sig_len = u16::from_le_bytes([sig_hdr[4], sig_hdr[5]]) as usize;
+        pos = pos
+            .checked_add(6)
+            .and_then(|p| p.checked_add(sig_len))
+            .filter(|&p| p <= cd_end)
+            .ok_or("truncated zip central directory signature")?;
+    }
+    if pos != cd_end {
+        return Err("corrupt zip central directory trailing bytes".into());
+    }
 
     let cli_path = dest_dir.join("flare.exe");
     if !cli_path.is_file() {
@@ -955,15 +1139,17 @@ pub fn validate_pe_header(bytes: &[u8], expected_arch: &str) -> Result<(), Failu
         return Err("extracted Windows binary is not a PE executable".into());
     }
     let pe_offset = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
-    if pe_offset + 6 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
-        return Err("extracted Windows binary has an invalid PE header".into());
-    }
+    let pe_hdr = bytes
+        .get(pe_offset..)
+        .and_then(|tail| tail.get(..6))
+        .filter(|hdr| &hdr[..4] == b"PE\0\0")
+        .ok_or("extracted Windows binary has an invalid PE header")?;
     let expected_machine: u16 = match expected_arch {
         "x86_64" => 0x8664,
         "aarch64" => 0xAA64,
         _ => return Err(format!("unsupported Windows architecture {expected_arch:?}").into()),
     };
-    let actual_machine = u16::from_le_bytes([bytes[pe_offset + 4], bytes[pe_offset + 5]]);
+    let actual_machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
     if actual_machine != expected_machine {
         return Err(format!(
             "extracted Windows PE architecture mismatch: expected {expected_arch} (machine={expected_machine:#x}), got {actual_machine:#x}"
@@ -977,7 +1163,7 @@ pub fn validate_pe_header(bytes: &[u8], expected_arch: &str) -> Result<(), Failu
 fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, mut remaining: u64) -> Result<(), Failure> {
     let mut buf = [0u8; 32 * 1024];
     while remaining > 0 {
-        let chunk = (remaining as usize).min(buf.len());
+        let chunk = remaining.min(buf.len() as u64) as usize;
         let n = reader.read(&mut buf[..chunk])?;
         if n == 0 {
             return Err("truncated tar file entry in release archive".into());
@@ -1089,8 +1275,14 @@ where
         replaced_dir = Some(backup);
     }
     if let Err(err) = fs::rename(staged_dir, &target_dir) {
-        if let Some(backup) = replaced_dir {
-            let _ = fs::rename(backup, &target_dir);
+        if let Some(backup) = replaced_dir
+            && let Err(restore_err) = fs::rename(&backup, &target_dir)
+        {
+            return Err(format!(
+                "staging rename failed: {err}; failed restoring previous version from {}: {restore_err}",
+                backup.display()
+            )
+            .into());
         }
         return Err(err.into());
     }
@@ -1111,11 +1303,42 @@ where
                 std::process::id(),
                 random_nonce()
             ));
-            let _ = fs::rename(&target_dir, &failed);
-            let _ = fs::rename(&backup, &target_dir);
-            let _ = fs::remove_dir_all(&failed);
-        } else {
-            let _ = fs::remove_dir_all(&target_dir);
+            let moved_failed = match fs::rename(&target_dir, &failed) {
+                Ok(()) => true,
+                Err(move_err) if move_err.kind() == io::ErrorKind::NotFound => false,
+                Err(move_err) => {
+                    return Err(format!(
+                        "{err}; rollback failed moving {} aside (backup retained at {}): {move_err}",
+                        target_dir.display(),
+                        backup.display()
+                    )
+                    .into());
+                }
+            };
+            if let Err(restore_err) = fs::rename(&backup, &target_dir) {
+                let staged_note = if moved_failed {
+                    format!("staged tree moved to {}", failed.display())
+                } else {
+                    "target directory absent".to_owned()
+                };
+                return Err(format!(
+                    "{err}; rollback failed restoring {} from {} ({staged_note}): {restore_err}",
+                    target_dir.display(),
+                    backup.display()
+                )
+                .into());
+            }
+            if moved_failed {
+                let _ = fs::remove_dir_all(&failed);
+            }
+        } else if let Err(cleanup_err) = fs::remove_dir_all(&target_dir)
+            && cleanup_err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "{err}; rollback failed removing unactivated {}: {cleanup_err}",
+                target_dir.display()
+            )
+            .into());
         }
         return Err(err);
     }
@@ -1126,8 +1349,10 @@ where
         && fs::create_dir_all(parent).is_ok()
     {
         let tmp_bin = parent.join(format!(".flare.link.{}.{}", std::process::id(), random_nonce()));
-        if symlink(install_root.join("current").join("flare"), &tmp_bin).is_ok() {
-            let _ = fs::rename(&tmp_bin, bin_link);
+        if symlink(install_root.join("current").join("flare"), &tmp_bin).is_ok()
+            && fs::rename(&tmp_bin, bin_link).is_err()
+        {
+            let _ = fs::remove_file(&tmp_bin);
         }
     }
 
@@ -1252,6 +1477,7 @@ where
     })();
 
     if let Err(err) = swap_result {
+        let mut rollback_errors = Vec::new();
         for placed in placed_paths.into_iter().rev() {
             if placed.exists() {
                 let removed = if placed.is_dir() {
@@ -1259,7 +1485,7 @@ where
                 } else {
                     fs::remove_file(&placed)
                 };
-                if removed.is_err() {
+                if let Err(remove_err) = removed {
                     let failed = install_root.join(format!(
                         ".{}.{pid}.{nonce}.failed",
                         placed
@@ -1267,24 +1493,72 @@ where
                             .and_then(|n| n.to_str())
                             .unwrap_or("entry")
                     ));
-                    let _ = fs::rename(&placed, &failed);
+                    if let Err(move_err) = fs::rename(&placed, &failed) {
+                        rollback_errors.push(format!(
+                            "removing placed {} failed ({remove_err}; move aside failed: {move_err})",
+                            placed.display()
+                        ));
+                    }
                 }
             }
         }
         for (original, backup) in moved_backups.into_iter().rev() {
-            if backup.exists() {
-                if original.exists() {
-                    let failed = install_root.join(format!(
-                        ".{}.{pid}.{nonce}.failed",
-                        original
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("entry")
-                    ));
-                    let _ = fs::rename(&original, &failed);
-                }
-                let _ = fs::rename(&backup, &original);
+            if !backup.exists() {
+                rollback_errors.push(format!(
+                    "expected rollback backup {} is missing; {} could not be restored",
+                    backup.display(),
+                    original.display()
+                ));
+                continue;
             }
+            let preserve_backup = |src: &Path| -> PathBuf {
+                let mut rec_name = src
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| "backup".into());
+                rec_name.push(".recovery");
+                let recovery = install_root.join(rec_name);
+                if fs::rename(src, &recovery).is_ok() {
+                    recovery
+                } else {
+                    src.to_path_buf()
+                }
+            };
+            let mut moved_aside: Option<PathBuf> = None;
+            if original.exists() {
+                let failed = install_root.join(format!(
+                    ".{}.{pid}.{nonce}.failed",
+                    original
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("entry")
+                ));
+                if let Err(move_err) = fs::rename(&original, &failed) {
+                    let preserved = preserve_backup(&backup);
+                    rollback_errors.push(format!(
+                        "clearing {} before restore failed (backup preserved at {}): {move_err}",
+                        original.display(),
+                        preserved.display()
+                    ));
+                    continue;
+                }
+                moved_aside = Some(failed);
+            }
+            if let Err(restore_err) = fs::rename(&backup, &original) {
+                let preserved = preserve_backup(&backup);
+                let aside_note = match moved_aside {
+                    Some(ref failed) => format!("; displaced entry at {}", failed.display()),
+                    None => String::new(),
+                };
+                rollback_errors.push(format!(
+                    "restoring {} failed (backup preserved at {}{aside_note}): {restore_err}",
+                    original.display(),
+                    preserved.display()
+                ));
+            }
+        }
+        if !rollback_errors.is_empty() {
+            return Err(format!("{err}; rollback errors: {}", rollback_errors.join("; ")).into());
         }
         return Err(err);
     }
@@ -2675,5 +2949,458 @@ mod tests {
         write_json_atomic(&update_state_path(&install_root), &state).unwrap();
         assert!(take_pending_swap_notice_for(&v_new.join("flare"), "0.8.0").is_none());
         assert!(read_update_state(&install_root).pending_swap_notice.is_none());
+    }
+
+    #[test]
+    fn parse_sha256sums_rejects_duplicates_and_trailing_tokens() {
+        let a = "aa".repeat(32);
+        let b = "bb".repeat(32);
+
+        for sep in ["  ", " *", "  ./", " *./", "  ././", " "] {
+            let sums = format!("{a}{sep}flare-linux-amd64.tgz\r\n");
+            assert_eq!(
+                hex(&parse_sha256sums(&sums, "flare-linux-amd64.tgz").unwrap()),
+                a
+            );
+        }
+
+        // Duplicate entries (conflicting or identical) fail closed.
+        for second in [&a, &b] {
+            let dup = format!("{a}  flare-linux-amd64.tgz\n{second}  flare-linux-amd64.tgz\n");
+            let err = parse_sha256sums(&dup, "flare-linux-amd64.tgz")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("duplicate SHA256SUMS entry"), "got: {err}");
+        }
+
+        // Extra trailing tokens and repeated binary markers do not silently match the asset.
+        let trailing = format!("{a}  flare-linux-amd64.tgz extra\n");
+        assert!(parse_sha256sums(&trailing, "flare-linux-amd64.tgz").is_err());
+        let double_star = format!("{a} **flare-linux-amd64.tgz\n");
+        assert!(parse_sha256sums(&double_star, "flare-linux-amd64.tgz").is_err());
+    }
+
+    #[test]
+    fn validate_archive_relpath_enforces_portable_names_and_metadata_guard() {
+        assert_eq!(
+            validate_archive_relpath("flare/licenses/PyTorch.txt").unwrap(),
+            Some(PathBuf::from("licenses/PyTorch.txt"))
+        );
+        assert_eq!(
+            validate_archive_relpath("./flare/v1.0/my file.txt").unwrap(),
+            Some(PathBuf::from("v1.0/my file.txt"))
+        );
+        assert_eq!(
+            validate_archive_relpath("flare/licenses/install.json").unwrap(),
+            Some(PathBuf::from("licenses/install.json"))
+        );
+
+        for bad in [
+            "flare/install.json.",
+            "flare/install.json ",
+            "flare/update-state.json/nested",
+            "flare/PENDING-COMMIT.JSON/x",
+            "flare/CON",
+            "flare/nul.txt",
+            "flare/NUL .txt",
+            "flare/sub/Com1.log",
+            "flare/sub/LPT9",
+            "flare/bad?name",
+            "flare/bad>name",
+            "flare/sub./file",
+        ] {
+            assert!(
+                validate_archive_relpath(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn build_raw_tar_record(name: &str, typeflag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        let copy_len = name_bytes.len().min(100);
+        header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        header[100..107].copy_from_slice(b"0000755");
+        header[108..115].copy_from_slice(b"0000000");
+        header[116..123].copy_from_slice(b"0000000");
+        let size_octal = format!("{:011o}", payload.len());
+        header[124..135].copy_from_slice(size_octal.as_bytes());
+        header[136..147].copy_from_slice(b"00000000000");
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let checksum_octal = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_octal.as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tgz_scopes_pax_size_across_gnu_longname_and_rejects_bad_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let elf = fake_elf("x86_64", b"ok");
+        let file_body = b"exact-longname-payload";
+
+        // PAX size applies to the regular file even when a GNU longname header follows PAX.
+        let size_kv = format!("size={}\n", file_body.len());
+        let mut total = size_kv.len() + 2;
+        while format!("{total} ").len() + size_kv.len() != total {
+            total = format!("{total} ").len() + size_kv.len();
+        }
+        let pax_payload = [format!("{total} ").as_bytes(), size_kv.as_bytes()].concat();
+
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&build_raw_tar_record("flare/", b'5', b""));
+        tar.extend_from_slice(&build_raw_tar_record("flare/flare", b'0', &elf));
+        tar.extend_from_slice(&build_raw_tar_record("PaxHeader", b'x', &pax_payload));
+        tar.extend_from_slice(&build_raw_tar_record(
+            "././@LongLink",
+            b'L',
+            b"flare/notices/long-file.txt\0",
+        ));
+        // Header declares size 0 so only the preserved PAX size supplies the payload length.
+        let mut file_hdr = [0u8; 512];
+        file_hdr[..11].copy_from_slice(b"placeholder");
+        file_hdr[100..107].copy_from_slice(b"0000644");
+        file_hdr[108..115].copy_from_slice(b"0000000");
+        file_hdr[116..123].copy_from_slice(b"0000000");
+        file_hdr[124..135].copy_from_slice(b"00000000000");
+        file_hdr[136..147].copy_from_slice(b"00000000000");
+        file_hdr[148..156].fill(b' ');
+        file_hdr[156] = b'0';
+        file_hdr[257..263].copy_from_slice(b"ustar\0");
+        file_hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = file_hdr.iter().map(|&b| u32::from(b)).sum();
+        file_hdr[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&file_hdr);
+        tar.extend_from_slice(file_body);
+        tar.resize(tar.len() + (512 - file_body.len() % 512), 0);
+        tar.extend_from_slice(&build_raw_tar_record("flare/next.txt", b'0', b"after"));
+        tar.resize(tar.len() + 1024, 0);
+
+        let ok_dest = dir.path().join("pax-longname");
+        extract_tgz_to_dir(&gzip_bytes(&tar), &ok_dest, "x86_64").unwrap();
+        assert_eq!(
+            fs::read(ok_dest.join("notices/long-file.txt")).unwrap(),
+            file_body
+        );
+        assert_eq!(fs::read(ok_dest.join("next.txt")).unwrap(), b"after");
+
+        // Invalid UTF-8 GNU longname fails closed instead of lossy replacement.
+        let mut bad_utf8_tar = Vec::new();
+        bad_utf8_tar.extend_from_slice(&build_raw_tar_record(
+            "././@LongLink",
+            b'L',
+            b"flare/bad-\xff-name\0",
+        ));
+        bad_utf8_tar.extend_from_slice(&build_raw_tar_record("flare/flare", b'0', &elf));
+        bad_utf8_tar.resize(bad_utf8_tar.len() + 1024, 0);
+        let err = extract_tgz_to_dir(&gzip_bytes(&bad_utf8_tar), &dir.path().join("utf8"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-UTF-8 tar GNU longname"), "got: {err}");
+
+        // Legacy V7 directory entry (`flare/` with typeflag 0 and size 0) is accepted.
+        let mut v7_tar = Vec::new();
+        v7_tar.extend_from_slice(&build_raw_tar_record("flare/", 0, b""));
+        v7_tar.extend_from_slice(&build_raw_tar_record("flare/flare", b'0', &elf));
+        v7_tar.resize(v7_tar.len() + 1024, 0);
+        extract_tgz_to_dir(&gzip_bytes(&v7_tar), &dir.path().join("v7-dir"), "x86_64").unwrap();
+        assert_eq!(fs::read(dir.path().join("v7-dir/flare")).unwrap(), elf);
+
+        // Non-directory root entry (`flare` as symlink or regular file) fails closed.
+        for (bad_type, expected_msg) in [
+            (b'2', "unsupported tar entry type"),
+            (b'0', "unexpected non-directory tar root entry"),
+        ] {
+            let mut root_tar = Vec::new();
+            root_tar.extend_from_slice(&build_raw_tar_record("flare", bad_type, b""));
+            root_tar.extend_from_slice(&build_raw_tar_record("flare/flare", b'0', &elf));
+            root_tar.resize(root_tar.len() + 1024, 0);
+            let err = extract_tgz_to_dir(
+                &gzip_bytes(&root_tar),
+                &dir.path().join(format!("root-{bad_type}")),
+                "x86_64",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(expected_msg), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn extract_zip_and_pe_header_enforce_structural_and_consistency_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_pe("x86_64", b"cli-payload");
+
+        // Data-descriptor (bit 3) ZIP entry with zeroed local CRC/sizes succeeds.
+        let mut dd_zip = build_zip(&[("flare/flare.exe", &cli, true)]);
+        let eocd = find_zip_eocd(&dd_zip).unwrap();
+        let cd_off = u32::from_le_bytes([
+            dd_zip[eocd + 16],
+            dd_zip[eocd + 17],
+            dd_zip[eocd + 18],
+            dd_zip[eocd + 19],
+        ]) as usize;
+        // Set bit 3 in both local header and central directory, and zero local CRC/sizes.
+        dd_zip[6..8].copy_from_slice(&0x0008u16.to_le_bytes());
+        dd_zip[14..26].fill(0);
+        dd_zip[cd_off + 8..cd_off + 10].copy_from_slice(&0x0008u16.to_le_bytes());
+        extract_zip_to_dir(&dd_zip, &dir.path().join("dd-ok"), "x86_64").unwrap();
+        assert_eq!(fs::read(dir.path().join("dd-ok/flare.exe")).unwrap(), cli);
+
+        // Multi-disk EOCD fails closed.
+        let mut multidisk = build_zip(&[("flare/flare.exe", &cli, false)]);
+        let md_eocd = find_zip_eocd(&multidisk).unwrap();
+        multidisk[md_eocd + 4..md_eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+        let err = extract_zip_to_dir(&multidisk, &dir.path().join("multidisk"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multi-disk"), "got: {err}");
+
+        // ZIP64 sentinel in EOCD fails closed.
+        let mut zip64 = build_zip(&[("flare/flare.exe", &cli, false)]);
+        let z64_eocd = find_zip_eocd(&zip64).unwrap();
+        zip64[z64_eocd + 12..z64_eocd + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = extract_zip_to_dir(&zip64, &dir.path().join("zip64"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ZIP64"), "got: {err}");
+
+        // Local header filename mismatch fails closed.
+        let mut mismatch = build_zip(&[("flare/flare.exe", &cli, false)]);
+        mismatch[30..35].copy_from_slice(b"other");
+        let err = extract_zip_to_dir(&mismatch, &dir.path().join("mismatch"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local file header mismatch"), "got: {err}");
+
+        // Stored entry with comp_size != uncomp_size fails before creating output file.
+        let mut bad_stored = build_zip(&[("flare/flare.exe", &cli, false)]);
+        let bs_eocd = find_zip_eocd(&bad_stored).unwrap();
+        let bs_cd = u32::from_le_bytes([
+            bad_stored[bs_eocd + 16],
+            bad_stored[bs_eocd + 17],
+            bad_stored[bs_eocd + 18],
+            bad_stored[bs_eocd + 19],
+        ]) as usize;
+        let fake_uncomp = (cli.len() as u32) + 4;
+        bad_stored[bs_cd + 24..bs_cd + 28].copy_from_slice(&fake_uncomp.to_le_bytes());
+        let stored_dest = dir.path().join("bad-stored");
+        let err = extract_zip_to_dir(&bad_stored, &stored_dest, "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inconsistent sizes"), "got: {err}");
+        assert!(!stored_dest.join("flare.exe").exists());
+
+        // Windows reparse point attribute fails closed.
+        let mut reparse = build_zip(&[("flare/flare.exe", &cli, false)]);
+        let rp_eocd = find_zip_eocd(&reparse).unwrap();
+        let rp_cd = u32::from_le_bytes([
+            reparse[rp_eocd + 16],
+            reparse[rp_eocd + 17],
+            reparse[rp_eocd + 18],
+            reparse[rp_eocd + 19],
+        ]) as usize;
+        reparse[rp_cd + 38..rp_cd + 42].copy_from_slice(&0x0400u32.to_le_bytes());
+        let err = extract_zip_to_dir(&reparse, &dir.path().join("reparse"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reparse point"), "got: {err}");
+
+        // Unix-created ZIP with explicit S_IFDIR and S_IFREG succeeds; Unix FIFO fails closed.
+        let mut unix_zip = build_zip(&[("flare/", b"", false), ("flare/flare.exe", &cli, false)]);
+        let ux_eocd = find_zip_eocd(&unix_zip).unwrap();
+        let ux_cd = u32::from_le_bytes([
+            unix_zip[ux_eocd + 16],
+            unix_zip[ux_eocd + 17],
+            unix_zip[ux_eocd + 18],
+            unix_zip[ux_eocd + 19],
+        ]) as usize;
+        // First CD entry (`flare/`): host OS = Unix (3), mode = S_IFDIR | 0755.
+        unix_zip[ux_cd + 5] = 3;
+        unix_zip[ux_cd + 38..ux_cd + 42].copy_from_slice(&((0o040755u32) << 16).to_le_bytes());
+        let second_cd = ux_cd + 46 + "flare/".len();
+        // Second CD entry (`flare/flare.exe`): host OS = Unix (3), mode = S_IFREG | 0755.
+        unix_zip[second_cd + 5] = 3;
+        unix_zip[second_cd + 38..second_cd + 42]
+            .copy_from_slice(&((0o100755u32) << 16).to_le_bytes());
+        extract_zip_to_dir(&unix_zip, &dir.path().join("unix-ok"), "x86_64").unwrap();
+        assert_eq!(fs::read(dir.path().join("unix-ok/flare.exe")).unwrap(), cli);
+
+        // Mutate second entry to Unix FIFO (0o010000) -> fails closed.
+        unix_zip[second_cd + 38..second_cd + 42]
+            .copy_from_slice(&((0o010644u32) << 16).to_le_bytes());
+        let err = extract_zip_to_dir(&unix_zip, &dir.path().join("unix-fifo"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported file type"), "got: {err}");
+
+        // Encrypted ZIP entry (bit 0) fails closed.
+        let mut enc_zip = build_zip(&[("flare/flare.exe", &cli, false)]);
+        let enc_eocd = find_zip_eocd(&enc_zip).unwrap();
+        let enc_cd = u32::from_le_bytes([
+            enc_zip[enc_eocd + 16],
+            enc_zip[enc_eocd + 17],
+            enc_zip[enc_eocd + 18],
+            enc_zip[enc_eocd + 19],
+        ]) as usize;
+        enc_zip[enc_cd + 8..enc_cd + 10].copy_from_slice(&0x0001u16.to_le_bytes());
+        let err = extract_zip_to_dir(&enc_zip, &dir.path().join("encrypted"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("encrypted zip entry"), "got: {err}");
+
+        // Optional PKWARE central-directory digital signature record is accepted; trailing garbage fails.
+        let mut sig_zip = build_zip(&[("flare/flare.exe", &cli, false)]);
+        let sig_eocd = find_zip_eocd(&sig_zip).unwrap();
+        let sig_cd_size = u32::from_le_bytes([
+            sig_zip[sig_eocd + 12],
+            sig_zip[sig_eocd + 13],
+            sig_zip[sig_eocd + 14],
+            sig_zip[sig_eocd + 15],
+        ]);
+        let mut sig_rec = Vec::from(&b"PK\x05\x05"[..]);
+        sig_rec.extend_from_slice(&4u16.to_le_bytes());
+        sig_rec.extend_from_slice(b"SIG!");
+        sig_zip.splice(sig_eocd..sig_eocd, sig_rec.iter().copied());
+        let new_sig_eocd = sig_eocd + sig_rec.len();
+        sig_zip[new_sig_eocd + 12..new_sig_eocd + 16]
+            .copy_from_slice(&(sig_cd_size + sig_rec.len() as u32).to_le_bytes());
+        extract_zip_to_dir(&sig_zip, &dir.path().join("cd-sig-ok"), "x86_64").unwrap();
+        assert_eq!(fs::read(dir.path().join("cd-sig-ok/flare.exe")).unwrap(), cli);
+
+        // Corrupt signature tag -> rejected as central directory trailing bytes.
+        sig_zip[sig_eocd..sig_eocd + 4].copy_from_slice(b"JUNK");
+        let err = extract_zip_to_dir(&sig_zip, &dir.path().join("cd-trailing"), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("trailing bytes"), "got: {err}");
+
+        // Out-of-range PE offset fails closed without arithmetic overflow.
+        let mut bad_pe = vec![0u8; 64];
+        bad_pe[0..2].copy_from_slice(b"MZ");
+        bad_pe[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(validate_pe_header(&bad_pe, "x86_64").is_err());
+
+        // Large remaining size in copy_exact reads available bytes and errors on EOF.
+        let mut reader = &b"x"[..];
+        let mut out = Vec::new();
+        assert!(copy_exact(&mut reader, &mut out, 1u64 << 32).is_err());
+        assert_eq!(out, b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_activation_rollback_reports_restore_failure_and_preserves_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_cur = install_root.join("versions/0.8.0");
+        let staged = install_root.join("versions/.staging-0.8.0");
+        fs::create_dir_all(&v_cur).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(v_cur.join("flare"), b"original-0.8.0").unwrap();
+        fs::write(staged.join("flare"), b"replacement-0.8.0").unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: None,
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "0.8.0".into(),
+            added_to_path: None,
+        };
+
+        let versions_in_hook = install_root.join("versions");
+        let relocated = install_root.join("relocated-backup");
+        let relocated_in_hook = relocated.clone();
+        let err = apply_extracted_unix_with_hook(
+            &install_root,
+            &meta,
+            &staged,
+            "0.8.0",
+            "0.8.0",
+            move |step| {
+                if step == "before_current_rename" {
+                    // Relocate the backup so rollback restoration fails and must report it.
+                    let backup = fs::read_dir(&versions_in_hook)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .find(|e| e.file_name().to_string_lossy().starts_with(".replaced-0.8.0-"))
+                        .unwrap()
+                        .path();
+                    fs::rename(&backup, &relocated_in_hook).unwrap();
+                    return Err("injected activation error".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("injected activation error"), "got: {err}");
+        assert!(err.contains("rollback failed restoring"), "got: {err}");
+        assert!(err.contains(".replaced-0.8.0-"), "got: {err}");
+        assert!(err.contains("staged tree moved to"), "got: {err}");
+        assert_eq!(fs::read(relocated.join("flare")).unwrap(), b"original-0.8.0");
+    }
+
+    #[test]
+    fn windows_rollback_failure_reports_missing_or_preserved_recovery_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Flare");
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(root.join("flare.exe"), b"old-cli").unwrap();
+        fs::write(root.join("flare-app.exe"), b"old-app").unwrap();
+        fs::write(staged.join("flare.exe"), b"new-cli").unwrap();
+        fs::write(staged.join("flare-app.exe"), b"new-app").unwrap();
+
+        let root_in_hook = root.clone();
+        let err = apply_extracted_windows_with_hook(&root, &staged, "0.7.11", move |step| {
+            if step == "backup:1:flare-app.exe" {
+                // Remove the already-created backup to exercise missing-backup rollback reporting.
+                for entry in fs::read_dir(&root_in_hook).unwrap().flatten() {
+                    if entry.file_name().to_string_lossy().ends_with(".old.exe") {
+                        fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+                return Err("injected second backup failure".into());
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("injected second backup failure"), "got: {err}");
+        assert!(err.contains("rollback errors:"), "got: {err}");
+        assert!(err.contains("is missing"), "got: {err}");
+
+        // Recovery-suffixed backups are never swept by startup cleanup_stale_backups_in.
+        let recovery_file = root.join("flare.0.7.11.42.abcd.old.exe.recovery");
+        let stale_file = root.join("flare.0.7.11.42.abcd.old.exe");
+        fs::write(&recovery_file, b"recovery-cli").unwrap();
+        fs::write(&stale_file, b"stale-cli").unwrap();
+        cleanup_stale_backups_in(&root, None);
+        assert!(recovery_file.is_file());
+        assert!(!stale_file.exists());
     }
 }
