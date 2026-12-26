@@ -25,6 +25,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -115,8 +116,11 @@ struct Entry {
 impl Entry {
     fn profile(&self) -> Option<Publisher> {
         let key = self.public_key.as_deref()?;
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let mut public_key = [0u8; 32];
-        for (byte, pair) in public_key.iter_mut().zip(key.as_bytes().chunks(2)) {
+        for (byte, pair) in public_key.iter_mut().zip(key.as_bytes().chunks_exact(2)) {
             *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
         }
         Some(Publisher {
@@ -182,8 +186,7 @@ fn store_path(given: Option<&Path>) -> Result<PathBuf> {
     return Ok(crate::windows::trust_path()?);
     #[cfg(unix)]
     {
-        let home =
-            crate::environment::home_directory().map_err(format_home_directory_error)?;
+        let home = crate::environment::home_directory().map_err(format_home_directory_error)?;
         Ok(home.join(".config/flare/trust.toml"))
     }
 }
@@ -237,6 +240,37 @@ fn load_store(path: &Path) -> Result<Store> {
     }
     Ok(store)
 }
+
+static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn create_temporary(path: &Path, next_nonce: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let nonce = next_nonce.fetch_add(1, Ordering::Relaxed);
+        let mut candidate = path.to_path_buf();
+        candidate
+            .as_mut_os_string()
+            .push(format!(".{pid}.{nonce}.tmp"));
+        #[cfg(windows)]
+        let output = crate::windows::private_file(&candidate, true);
+        #[cfg(unix)]
+        let output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate);
+        match output {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique trust-store temporary file",
+    ))
+}
+
 fn modify(path: &Path, update: impl FnOnce(&mut Store) -> Result<()>) -> Result<()> {
     let parent = path
         .parent()
@@ -249,25 +283,16 @@ fn modify(path: &Path, update: impl FnOnce(&mut Store) -> Result<()>) -> Result<
     let _lock = crate::file_lock::FileLock::exclusive(Path::new(&lock_name))?;
     let mut store = load_store(path)?;
     update(&mut store)?;
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    #[cfg(windows)]
-    let mut output = crate::windows::private_file(&temporary, true)?;
-    #[cfg(unix)]
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let (temporary, mut output) = create_temporary(path, &NEXT_TEMP_NONCE)?;
     let result = (|| -> Result<()> {
         output.write_all(toml::to_string(&store)?.as_bytes())?;
         output.sync_all()?;
         drop(output);
         #[cfg(unix)]
         {
+            let parent_dir = File::open(parent)?;
             fs::rename(&temporary, path)?;
-            File::open(parent)?.sync_all()?;
+            parent_dir.sync_all()?;
         }
         #[cfg(windows)]
         crate::windows::replace(&temporary, path)?;
@@ -351,6 +376,18 @@ pub fn resolve_identity_for_claim(
     hub: &crate::options::HubOptions,
     trust_store: Option<&Path>,
 ) -> Result<ResolvedIdentity> {
+    resolve_identity_for_claim_with(claim, publisher_keys, supplied, trust_store, |c| {
+        identity::resolve(c, hub)
+    })
+}
+
+fn resolve_identity_for_claim_with(
+    claim: CoreClaim,
+    publisher_keys: &[PathBuf],
+    supplied: &[Publisher],
+    trust_store: Option<&Path>,
+    resolve_hub: impl FnOnce(&CoreClaim) -> Result<Resolution>,
+) -> Result<ResolvedIdentity> {
     let path = store_path(trust_store)?;
     let store = load_store(&path)?;
     let remembered = store
@@ -382,12 +419,16 @@ pub fn resolve_identity_for_claim(
     let identity = if claim.development {
         Identity::Development
     } else {
-        match identity::resolve(&claim, hub)? {
+        match resolve_hub(&claim)? {
             Resolution::Verified(profile) => {
+                let fingerprint = profile.fingerprint();
+                profiles.retain(|existing| {
+                    existing.namespace != profile.namespace || existing.fingerprint() != fingerprint
+                });
                 profiles.push(profile);
                 Identity::Verified
             }
-            _ if confirmed_earlier => Identity::Verified,
+            Resolution::Unreachable(_) if confirmed_earlier => Identity::Verified,
             Resolution::Absent => {
                 Identity::Unverified(format!("no publisher.json at {}", claim.official_source))
             }
@@ -456,6 +497,22 @@ pub struct Acceptance {
     pub namespace: String,
 }
 
+const CLAIM_PUBLISHER_CHANGED: &str = "core signer, namespace, or official source changed during review; retry review against a stable core";
+
+fn verify_claim_publisher(
+    claim: &CoreClaim,
+    publisher: &Publisher,
+    official_source: &str,
+) -> Result<()> {
+    if publisher.fingerprint() != claim.signer
+        || publisher.namespace != claim.namespace
+        || official_source != claim.official_source
+    {
+        return Err(CLAIM_PUBLISHER_CHANGED.into());
+    }
+    Ok(())
+}
+
 /// Authenticate signed metadata and disclose identity without accepting terms or reading stdin.
 pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result<Disclosure> {
     use flare_helios::core::{protection, reader};
@@ -481,6 +538,14 @@ pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result
                 .publisher
                 .as_ref()
                 .ok_or("core has no publisher metadata")?;
+            verify_claim_publisher(
+                &resolved.claim,
+                verified.publisher(),
+                &publisher.official_source,
+            )?;
+            if publisher.namespace != resolved.claim.namespace {
+                return Err(CLAIM_PUBLISHER_CHANGED.into());
+            }
             Ok(Disclosure {
                 fingerprint: verified.publisher().fingerprint(),
                 namespace: publisher.namespace.clone(),
@@ -496,6 +561,11 @@ pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result
         }
         CoreFormat::Legacy => {
             let verified = verify_legacy_metadata(root, &resolved.profiles, options.rank)?;
+            verify_claim_publisher(
+                &resolved.claim,
+                &verified.publisher,
+                &verified.official_source,
+            )?;
             Ok(Disclosure {
                 fingerprint: verified.publisher.fingerprint(),
                 namespace: verified.publisher.namespace.clone(),
@@ -582,8 +652,12 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
             None,
         )
     } else {
-        (VerifiedCore::open(root, &resolved.profiles, options.rank)?, None)
+        (
+            VerifiedCore::open(root, &resolved.profiles, options.rank)?,
+            None,
+        )
     };
+    verify_claim_publisher(&resolved.claim, core.publisher(), core.official_source())?;
     let disclosure = Disclosure {
         fingerprint: resolved.claim.signer.clone(),
         namespace: resolved.claim.namespace.clone(),
@@ -620,6 +694,11 @@ impl Review {
         {
             return Err("publisher acceptance must exactly match the authenticated fingerprint and namespace".into());
         }
+        verify_claim_publisher(
+            &self.resolved.claim,
+            self.core.publisher(),
+            self.core.official_source(),
+        )?;
         let publisher = self.core.publisher().clone();
         let authorized = self.core.authorize_with_progress(
             &acceptance.namespace,
@@ -736,6 +815,224 @@ mod tests {
             public_key: [7; 32],
             development: true,
         }
+    }
+
+    fn repository_publisher(name: &str) -> Publisher {
+        Publisher {
+            name: name.into(),
+            namespace: "example".into(),
+            public_key: [7; 32],
+            development: false,
+        }
+    }
+
+    fn repository_claim(publisher: &Publisher) -> CoreClaim {
+        CoreClaim {
+            signer: publisher.fingerprint(),
+            namespace: publisher.namespace.clone(),
+            official_source: "https://huggingface.co/example/model".into(),
+            development: false,
+        }
+    }
+
+    fn remembered_entry(publisher: &Publisher) -> Entry {
+        Entry {
+            fingerprint: publisher.fingerprint(),
+            namespace: publisher.namespace.clone(),
+            public_key: Some(hex(&publisher.public_key)),
+            name: Some(publisher.name.clone()),
+            identity: Some("huggingface.co".into()),
+        }
+    }
+
+    #[test]
+    fn entry_profile_rejects_malformed_public_keys_and_accepts_valid_hex() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.toml");
+        let mut publisher = repository_publisher("Example");
+        publisher.public_key[1] = 0xab;
+        let key = hex(&publisher.public_key);
+        let mut store = Store::default();
+        store.trusted.push(remembered_entry(&publisher));
+        for malformed in [
+            String::new(),
+            "07".into(),
+            "070".into(),
+            format!("{key}00"),
+            format!("+7{}", &key[2..]),
+            format!("{}zz", &key[..62]),
+            format!("{}\u{00e9}", &key[..62]),
+        ] {
+            store.trusted[0].public_key = Some(malformed);
+            assert!(store.trusted[0].profile().is_none());
+            fs::write(&path, toml::to_string(&store).unwrap()).unwrap();
+            assert!(
+                matches!(load_store(&path), Err(error) if error.to_string() == "invalid trust-store entry key")
+            );
+        }
+        for valid in [key.to_ascii_uppercase(), key] {
+            store.trusted[0].public_key = Some(valid);
+            assert_eq!(store.trusted[0].profile().as_ref(), Some(&publisher));
+            fs::write(&path, toml::to_string(&store).unwrap()).unwrap();
+            let loaded = load_store(&path).unwrap();
+            assert_eq!(loaded.trusted[0].profile().as_ref(), Some(&publisher));
+        }
+    }
+
+    #[test]
+    fn modify_succeeds_when_stale_temp_files_exist() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.toml");
+        let pid = std::process::id();
+        let nonce = NEXT_TEMP_NONCE.load(Ordering::Relaxed);
+        let stale = [
+            directory.path().join(format!("trust.toml.{pid}.tmp")),
+            directory
+                .path()
+                .join(format!("trust.toml.{pid}.{nonce}.tmp")),
+        ];
+        for file in &stale {
+            fs::write(file, b"stale").unwrap();
+        }
+        // Force a collision even if another test advances the process counter.
+        let (retry, _) = create_temporary(&path, &AtomicU64::new(nonce)).unwrap();
+        assert!(!stale.contains(&retry));
+        let publisher = development_publisher();
+        import_profile(&publisher, Some(&path)).unwrap();
+        assert_eq!(load_store(&path).unwrap().imported, vec![publisher]);
+        for file in &stale {
+            assert_eq!(fs::read(file).unwrap(), b"stale");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn absent_repository_key_file_degrades_previously_verified_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.toml");
+        let publisher = repository_publisher("Example");
+        modify(&path, |store| {
+            store.trusted.push(remembered_entry(&publisher));
+            Ok(())
+        })
+        .unwrap();
+        let resolve = |resolution| {
+            resolve_identity_for_claim_with(
+                repository_claim(&publisher),
+                &[],
+                &[],
+                Some(&path),
+                |_| Ok(resolution),
+            )
+            .unwrap()
+            .identity
+        };
+        assert!(
+            matches!(resolve(Resolution::Absent), Identity::Unverified(msg) if msg.contains("no publisher.json"))
+        );
+        assert!(matches!(
+            resolve(Resolution::Unreachable("offline".into())),
+            Identity::Verified
+        ));
+    }
+
+    #[test]
+    fn unreachable_repository_stays_unverified_without_prior_hub_confirmation() {
+        let publisher = repository_publisher("Example");
+        for remembered in [
+            None,
+            Some(Entry {
+                identity: Some("profile".into()),
+                ..remembered_entry(&publisher)
+            }),
+            Some(Entry {
+                identity: None,
+                ..remembered_entry(&publisher)
+            }),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("trust.toml");
+            if let Some(entry) = remembered {
+                modify(&path, |store| {
+                    store.trusted.push(entry);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let resolved = resolve_identity_for_claim_with(
+                repository_claim(&publisher),
+                &[],
+                &[],
+                Some(&path),
+                |_| Ok(Resolution::Unreachable("offline".into())),
+            )
+            .unwrap();
+            assert!(
+                matches!(resolved.identity, Identity::Unverified(ref msg) if msg.contains("offline")),
+                "expected Identity::Unverified, got {:?}",
+                resolved.identity
+            );
+        }
+    }
+
+    #[test]
+    fn verified_repository_profile_replaces_stale_imported_display_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.toml");
+        import_profile(&repository_publisher("Old Name"), Some(&path)).unwrap();
+        let mut other_namespace = repository_publisher("Other Namespace");
+        other_namespace.namespace = "example-next".into();
+        import_profile(&other_namespace, Some(&path)).unwrap();
+        let profile = repository_publisher("New Name");
+        let resolved = resolve_identity_for_claim_with(
+            repository_claim(&profile),
+            &[],
+            &[],
+            Some(&path),
+            |_| Ok(Resolution::Verified(profile)),
+        )
+        .unwrap();
+        assert_eq!(resolved.profiles.len(), 2);
+        assert!(
+            resolved
+                .profiles
+                .iter()
+                .any(|p| p.namespace == "example" && p.name == "New Name")
+        );
+        assert!(
+            resolved
+                .profiles
+                .iter()
+                .any(|p| p.namespace == "example-next" && p.name == "Other Namespace")
+        );
+        assert!(matches!(resolved.identity, Identity::Verified));
+    }
+
+    #[test]
+    fn verify_claim_publisher_rejects_mismatched_signer_or_namespace() {
+        let mut publisher = repository_publisher("Example");
+        let claim = repository_claim(&publisher);
+        verify_claim_publisher(&claim, &publisher, &claim.official_source).unwrap();
+        let mut other_key = publisher.clone();
+        other_key.public_key[0] ^= 1;
+        assert!(verify_claim_publisher(&claim, &other_key, &claim.official_source).is_err());
+        assert!(
+            verify_claim_publisher(
+                &claim,
+                &publisher,
+                "https://huggingface.co/example/other-model"
+            )
+            .is_err()
+        );
+        publisher.namespace = "other".into();
+        assert!(verify_claim_publisher(&claim, &publisher, &claim.official_source).is_err());
     }
 
     #[test]
@@ -1001,5 +1298,4 @@ mod windows_tests {
         assert!(load_store(&path).unwrap().trusted.is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
-
 }
