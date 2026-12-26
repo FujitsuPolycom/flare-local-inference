@@ -44,16 +44,81 @@ pub enum Fetched {
 }
 
 pub fn resolve(claim: &CoreClaim, options: &HubOptions) -> Result<Resolution> {
+    if !is_official_repository(claim) {
+        return Err(format!(
+            "core rejected: official source {:?} is not a huggingface.co repository under {:?}",
+            claim.official_source, claim.namespace
+        )
+        .into());
+    }
     if options.offline {
         return Ok(Resolution::Unreachable("not consulted (--offline)".into()));
     }
     let url = profile_url(&claim.official_source);
-    let fetched = fetch(&url, crate::hub::token(options)?.as_deref());
+    let fetched = fetch_with_policy(&url, crate::hub::token(options)?.as_deref(), true);
     classify(claim, &url, fetched)
 }
 
+fn is_official_repository(claim: &CoreClaim) -> bool {
+    if claim.development
+        || claim.namespace.is_empty()
+        || claim.namespace.len() > 96
+        || !claim.namespace.as_bytes()[0].is_ascii_alphanumeric()
+        || !claim
+            .namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let Some(repository) = claim
+        .official_source
+        .strip_prefix("https://huggingface.co/")
+        .and_then(|rest| rest.strip_prefix(claim.namespace.as_str()))
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !repository.is_empty()
+        && repository.len() <= 96
+        && repository.as_bytes()[0].is_ascii_alphanumeric()
+        && repository
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[cfg(test)]
+fn is_loopback_http(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+fn requires_https(url: &str) -> bool {
+    #[cfg(test)]
+    if is_loopback_http(url) {
+        return false;
+    }
+    #[cfg(not(test))]
+    let _ = url;
+    true
+}
+
 pub(crate) fn fetch(url: &str, token: Option<&str>) -> Fetched {
+    fetch_with_policy(url, token, requires_https(url))
+}
+
+fn fetch_with_policy(url: &str, token: Option<&str>, https_only: bool) -> Fetched {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(https_only)
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
@@ -105,7 +170,11 @@ pub fn classify(claim: &CoreClaim, url: &str, fetched: Fetched) -> Result<Resolu
             format!("core rejected: {url} holds an invalid publisher profile: {error}")
         })?;
     }
-    let Some(profile) = profiles.iter().find(|p| p.fingerprint() == claim.signer) else {
+    let mut signer_matches = profiles
+        .iter()
+        .filter(|p| p.fingerprint() == claim.signer)
+        .peekable();
+    let Some(first_for_signer) = signer_matches.peek().copied() else {
         return Err(format!(
             "core rejected: signing key {} is not among the keys {} publishes at {url}; the core was not \
              signed by its claimed publisher, or the key was revoked",
@@ -113,10 +182,25 @@ pub fn classify(claim: &CoreClaim, url: &str, fetched: Fetched) -> Result<Resolu
         )
         .into());
     };
-    if profile.namespace != claim.namespace || profile.development {
+    let mut matching = signer_matches.filter(|p| p.namespace == claim.namespace);
+    let Some(profile) = matching.next() else {
         return Err(format!(
             "core rejected: {url} publishes signing key {} under namespace {}, not the core's {}",
-            claim.signer, profile.namespace, claim.namespace
+            claim.signer, first_for_signer.namespace, claim.namespace
+        )
+        .into());
+    };
+    if matching.any(|other| other != profile) {
+        return Err(format!(
+            "core rejected: {url} publishes conflicting profiles for signing key {} under namespace {}",
+            claim.signer, claim.namespace
+        )
+        .into());
+    }
+    if profile.development {
+        return Err(format!(
+            "core rejected: {url} publishes signing key {} as a development key",
+            claim.signer
         )
         .into());
     }
@@ -236,5 +320,153 @@ mod tests {
     #[test]
     fn the_key_file_is_the_default_branch_root_of_the_official_source() {
         assert_eq!(profile_url("https://huggingface.co/example/model"), URL);
+    }
+
+    #[test]
+    fn a_key_shared_across_namespaces_verifies_in_any_order() {
+        let ours = profile("example", 7);
+        let other = profile("someone-else", 7);
+        for listed in [[ours.clone(), other.clone()], [other, ours.clone()]] {
+            assert_eq!(
+                classify(&claim(&ours.fingerprint()), URL, body(&listed)).unwrap(),
+                Resolution::Verified(ours.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_profiles_for_same_signer_and_namespace_fail_in_either_order() {
+        let first = profile("example", 7);
+        let mut second = profile("example", 7);
+        second.name = "Different Display Name".into();
+        let target = claim(&first.fingerprint());
+
+        assert_eq!(
+            classify(&target, URL, body(&[first.clone(), first.clone()])).unwrap(),
+            Resolution::Verified(first.clone())
+        );
+
+        for listed in [[first.clone(), second.clone()], [second, first]] {
+            let error = classify(&target, URL, body(&listed)).unwrap_err();
+            assert!(
+                error.to_string().contains("conflicting profiles"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_published_development_key_reports_development_key() {
+        let listed = Publisher {
+            name: "Local Development".into(),
+            namespace: "local-development".into(),
+            public_key: [7; 32],
+            development: true,
+        };
+        listed.validate().unwrap();
+        let target = CoreClaim {
+            signer: listed.fingerprint(),
+            namespace: "local-development".into(),
+            official_source: "https://huggingface.co/local-development/model".into(),
+            development: false,
+        };
+        let error = classify(&target, URL, body(&[listed])).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("as a development key"), "{message}");
+        assert!(!message.contains("under namespace"), "{message}");
+    }
+
+    #[test]
+    fn resolve_rejects_non_official_sources_without_consulting_network() {
+        let valid = claim("00");
+        assert!(is_official_repository(&valid));
+
+        let invalid_claims = [
+            CoreClaim {
+                official_source: "http://huggingface.co/example/model".into(),
+                ..valid.clone()
+            },
+            CoreClaim {
+                official_source: "https://attacker.example/example/model".into(),
+                ..valid.clone()
+            },
+            CoreClaim {
+                official_source: "https://huggingface.co/other/model".into(),
+                ..valid.clone()
+            },
+            CoreClaim {
+                official_source: "https://huggingface.co/example/model/".into(),
+                ..valid.clone()
+            },
+            CoreClaim {
+                official_source:
+                    "https://huggingface.co/example/model/resolve/refs%2Fpr%2F1/publisher.json?x="
+                        .into(),
+                ..valid.clone()
+            },
+            CoreClaim {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..valid.clone()
+            },
+            CoreClaim {
+                namespace: "local-development".into(),
+                official_source: "https://huggingface.co/local-development/model".into(),
+                development: true,
+                ..valid.clone()
+            },
+            CoreClaim {
+                namespace: "../evil".into(),
+                official_source: "https://huggingface.co/../evil/model".into(),
+                ..valid
+            },
+        ];
+
+        for invalid in &invalid_claims {
+            assert!(!is_official_repository(invalid), "{invalid:?}");
+            for offline in [false, true] {
+                let options = HubOptions {
+                    offline,
+                    ..HubOptions::default()
+                };
+                let error = resolve(invalid, &options).unwrap_err();
+                assert!(
+                    error.to_string().contains("not a huggingface.co repository"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn https_only_fetch_refuses_cleartext_http_before_connecting() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let local_url = format!("http://{}/publisher.json", server.local_addr().unwrap());
+
+        match fetch_with_policy(&local_url, Some("secret-token"), true) {
+            Fetched::Failed(reason) => {
+                assert!(
+                    reason.to_ascii_lowercase().contains("https"),
+                    "expected https-only rejection, got: {reason}"
+                );
+            }
+            Fetched::Body(_) | Fetched::Status(_) => {
+                panic!("cleartext HTTP must be refused when https_only is enabled");
+            }
+        }
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        assert!(requires_https(
+            "http://huggingface.co/example/model/resolve/main/publisher.json"
+        ));
+        assert!(requires_https(
+            "https://127.0.0.1:8443/publisher.json"
+        ));
+        assert!(!requires_https(&local_url));
     }
 }
