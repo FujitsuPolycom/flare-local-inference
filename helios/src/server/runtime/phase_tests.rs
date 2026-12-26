@@ -149,6 +149,7 @@ impl Fixture {
                 prepared_sequence_tokens: 128,
                 contract: crate::model::testing::metadata(),
                 identity: [23; 32],
+                prefix_cache_identity: None,
                 model_id: "qwen-worker-phases".into(),
                 limits: SchedulerLimits {
                     request_slots: 4,
@@ -181,7 +182,7 @@ impl Fixture {
     fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         let manifest = crate::model::testing::manifest(&self.config);
         let mut scheduler = RequestScheduler::new(
-            self.config.identity,
+            self.config.prefix_cache_identity(),
             self.config.limits,
             crate::model::scheduler_capabilities_with_manifest(&self.config, &manifest).unwrap(),
         ).unwrap();
@@ -22296,6 +22297,374 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
     }
     assert_eq!(decode_reused, Some(64));
     assert!(runtime.close().drained);
+}
+
+fn start_prefill_test_runtime(
+    identity: [u8; 32],
+    prefix_cache_identity: Option<[u8; 32]>,
+) -> ModelRuntime {
+    use crate::execution::{CompletionRecord, FrameCompletion};
+
+    let mut fixture = Fixture::new();
+    fixture.config.identity = identity;
+    fixture.config.prefix_cache_identity = prefix_cache_identity;
+    fixture.config.limits.pages = 32;
+    fixture.config.limits.snapshots = 4;
+    fixture
+        .config
+        .contract
+        .graphs
+        .retain(|g| g.kind != crate::model::contract::GraphOperation::Speculative);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+        graph.handle = idx + 1;
+    }
+    let eos = fixture.config.eos_token_ids[0];
+    let slots_count = fixture.config.limits.request_capacity();
+
+    struct StubExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        pending: VecDeque<FrameCompletion>,
+        slots: Vec<(i64, i64, i64, i64)>,
+        eos: u32,
+    }
+
+    impl RuntimeExecutor for StubExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            self.pending.is_empty()
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence + 1))
+        }
+        fn submit_step(
+            &mut self,
+            graph_index: usize,
+            uploads: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            self.next_fence += 1;
+            let fence = Fence(self.next_fence);
+            let kind = self.manifest.graphs[graph_index].kind;
+            let read_i32 = |name: &str| -> Vec<i32> {
+                uploads
+                    .iter()
+                    .find(|u| u.buffer == name)
+                    .map(|u| {
+                        u.bytes
+                            .chunks_exact(4)
+                            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let read_i64 = |name: &str| -> Vec<i64> {
+                uploads
+                    .iter()
+                    .find(|u| u.buffer == name)
+                    .map(|u| {
+                        u.bytes
+                            .chunks_exact(8)
+                            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut records = vec![CompletionRecord::default(); self.slots.len()];
+            match kind {
+                GraphKind::Init | GraphKind::Restore => {
+                    let slots = read_i32("admission_slots");
+                    let gens = read_i64("admission_generations");
+                    let budgets = read_i64("admission_max_new_tokens");
+                    let consumed_vals = read_i64("state_expected_consumed");
+                    let count = read_i32("admission_count").first().copied().unwrap_or(1) as usize;
+                    for row in 0..count.min(slots.len()) {
+                        let slot = slots[row] as usize;
+                        let generation = gens[row];
+                        let budget = budgets[row];
+                        let consumed = if kind == GraphKind::Restore {
+                            consumed_vals.get(row).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        self.slots[slot] = (generation, consumed, 0, budget);
+                        records[slot] = CompletionRecord {
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: consumed,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            status: if budget > 0 { 1 } else { 2 },
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        };
+                    }
+                }
+                GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::Resume
+                | GraphKind::Decode => {
+                    let slots = read_i32("row_slot_ids");
+                    let gens = read_i64("row_generations");
+                    let lengths = read_i32("query_lengths");
+                    let samples = read_i32("sample_enabled");
+                    let live = read_i32("live_rows").first().copied().unwrap_or(1) as usize;
+                    for row in 0..live.min(slots.len()) {
+                        let slot = slots[row] as usize;
+                        let (_, ref mut consumed, ref mut generated, budget) = self.slots[slot];
+                        if kind.is_prefill() {
+                            *consumed += i64::from(lengths[row]);
+                        } else if kind == GraphKind::Decode {
+                            *consumed += 1;
+                        }
+                        let should_sample = budget > 0
+                            && *generated < budget
+                            && (!kind.is_prefill()
+                                || samples.get(row).copied().unwrap_or(0) != 0);
+                        let (token_id, status) = if should_sample {
+                            *generated += 1;
+                            (i64::from(self.eos), 2)
+                        } else {
+                            (-1, if budget > 0 { 1 } else { 2 })
+                        };
+                        records[slot] = CompletionRecord {
+                            generation: gens[row],
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: *consumed,
+                            generated_tokens: *generated,
+                            token_id,
+                            status,
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        };
+                    }
+                }
+                GraphKind::Snapshot => {
+                    let slots = read_i32("row_slot_ids");
+                    let gens = read_i64("row_generations");
+                    let slot = slots[0] as usize;
+                    let (_, consumed, generated, budget) = self.slots[slot];
+                    records[slot] = CompletionRecord {
+                        generation: gens[0],
+                        submission_sequence: fence.0 as i64,
+                        consumed_tokens: consumed,
+                        generated_tokens: generated,
+                        token_id: -1,
+                        status: if budget > 0 && generated < budget { 1 } else { 2 },
+                        error_code: 0,
+                        reserved: 0,
+                        vector: None,
+                    };
+                }
+                _ => {}
+            }
+            self.pending.push_back(FrameCompletion {
+                fence,
+                graph_index,
+                records: records.into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                timing: Default::default(),
+            });
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(self.pending.pop_front())
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    ModelRuntime::start_with_executor(
+        manifest,
+        fixture.config,
+        8,
+        64,
+        Arc::new(fixture.frontend),
+        crate::scheduler::PolicyConfig::default(),
+        crate::scheduler::DiffusionPolicyConfig::default(),
+        move |manifest| {
+            Ok(StubExecutor {
+                manifest,
+                next_fence: 0,
+                pending: VecDeque::new(),
+                slots: vec![(0, 0, 0, 0); slots_count],
+                eos,
+            })
+        },
+    )
+    .unwrap()
+}
+
+fn plain_test_prompt(tokens: &[u32], max_new_tokens: u32) -> Prompt {
+    Prompt {
+        tokens: tokens.to_vec(),
+        message_boundaries: vec![32],
+        data: PromptData {
+            positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; tokens.len()],
+            ..Default::default()
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning: Vec::new(),
+        sampling: crate::model::SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: false,
+        cache_salt: None,
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: false,
+        cache_write_policy: Default::default(),
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+    }
+}
+
+#[tokio::test]
+async fn model_runtime_uses_prefix_cache_identity_override_for_scheduler_and_eviction() {
+    let native_id = [0x11; 32];
+    let override_id = [0xAB; 32];
+    let runtime = start_prefill_test_runtime(native_id, Some(override_id));
+    let tokens: Vec<u32> = (1..=64).collect();
+
+    let mut prefill = runtime
+        .prefill_anchor(plain_test_prompt(&tokens, 16))
+        .unwrap();
+    while let Some(ev) = prefill.events.recv().await {
+        if matches!(ev, GenerationEvent::Finished { .. }) {
+            break;
+        }
+    }
+
+    // Native identity must NOT match the scheduler's overridden prefix-cache identity.
+    let mut native_history = crate::cache::PrefixHistory::new(native_id);
+    native_history.append(&tokens, &[]).unwrap();
+    assert!(
+        runtime.evict_prefix_branch(vec![native_history], 0).is_err(),
+        "scheduler must reject native core identity when prefix_cache_identity is overridden"
+    );
+
+    // Checkpoint remains resident and reusable.
+    let mut warm = runtime.generate(plain_test_prompt(&tokens, 4)).unwrap();
+    let mut warm_reused = None;
+    while let Some(ev) = warm.events.recv().await {
+        if let GenerationEvent::Finished {
+            reused_prompt_tokens,
+            ..
+        } = ev
+        {
+            warm_reused = Some(reused_prompt_tokens);
+            break;
+        }
+    }
+    assert_eq!(warm_reused, Some(64));
+
+    // Overridden identity matches and evicts the published GPU checkpoint.
+    let mut override_history = crate::cache::PrefixHistory::new(override_id);
+    override_history.append(&tokens, &[]).unwrap();
+    let report = runtime
+        .evict_prefix_branch(vec![override_history], 0)
+        .unwrap();
+    assert!(
+        report.evicted_checkpoints >= 1,
+        "expected overridden identity to evict published checkpoint: {report:?}"
+    );
+
+    let mut cold = runtime.generate(plain_test_prompt(&tokens, 4)).unwrap();
+    let mut cold_reused = None;
+    while let Some(ev) = cold.events.recv().await {
+        if let GenerationEvent::Finished {
+            reused_prompt_tokens,
+            ..
+        } = ev
+        {
+            cold_reused = Some(reused_prompt_tokens);
+            break;
+        }
+    }
+    assert_eq!(cold_reused, Some(0));
+    assert!(runtime.close().drained);
+}
+
+#[tokio::test]
+async fn grpc_continuation_prefix_history_uses_prefix_cache_identity_override() {
+    let native_id = [0x11; 32];
+    let override_id = [0xAB; 32];
+    let tokens: Vec<u32> = (1..=64).collect();
+
+    let runtime = start_prefill_test_runtime(native_id, Some(override_id));
+    let mut prefill = runtime
+        .prefill_anchor(plain_test_prompt(&tokens, 16))
+        .unwrap();
+    while let Some(ev) = prefill.events.recv().await {
+        if matches!(ev, GenerationEvent::Finished { .. }) {
+            break;
+        }
+    }
+
+    let history = crate::server::grpc::build_continuation_prefix_history(
+        &runtime,
+        &Default::default(),
+        None,
+        &tokens,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(runtime.config().identity, native_id);
+    assert_eq!(history.identity(), override_id);
+    assert_ne!(history.identity(), runtime.config().identity);
+    let report = runtime.evict_prefix_branch(vec![history], 0).unwrap();
+    assert!(
+        report.evicted_checkpoints >= 1,
+        "gRPC continuation history must match and evict the overridden scheduler checkpoint"
+    );
+    assert!(runtime.close().drained);
+
+    // Without an override, continuation history uses the core's native identity.
+    let native_runtime = start_prefill_test_runtime(native_id, None);
+    let native_history = crate::server::grpc::build_continuation_prefix_history(
+        &native_runtime,
+        &Default::default(),
+        None,
+        &tokens,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(native_history.identity(), native_id);
+    assert!(native_runtime.close().drained);
 }
 
 #[test]

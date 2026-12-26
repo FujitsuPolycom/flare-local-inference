@@ -59,6 +59,8 @@ pub(super) struct PrefixCache {
     pub disk_limit_bytes: Option<u64>,
     pub pool: bool,
     pub pool_only_capture_buffer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_override: Option<String>,
     pub background_batch_bytes: usize,
     pub compression: String,
     pub drain_on_shutdown: String,
@@ -83,6 +85,7 @@ impl From<&LoadOptions> for PrefixCache {
             disk_limit_bytes: cfg.disk_limit,
             pool: cfg.pool.is_some(),
             pool_only_capture_buffer: cfg.pool_only_uses_capture_buffer(),
+            identity_override: cfg.identity_override.clone(),
             background_batch_bytes: options
                 .prefix_cache_background_batch_bytes
                 .unwrap_or(GATED_BACKGROUND_BATCH_BYTES),
@@ -187,6 +190,7 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
             args.prefix_cache_pool.is_some(),
             "default",
         ),
+        ("prefix_cache_identity", false, "default"),
         (
             "prefix_cache_drain_on_shutdown",
             args.prefix_cache_drain_on_shutdown.is_some(),

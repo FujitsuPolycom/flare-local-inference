@@ -230,6 +230,9 @@ impl Configuration {
                     }
                 }
             }
+            if serving.prefix_cache_identity.is_some() && serving.prefix_cache_pool.is_none() {
+                return Err("--prefix-cache-identity requires --prefix-cache-pool".into());
+            }
             serving.hub.core_cache.get_or_insert(cache);
             serving.hub.hub_cache = Some(hub_cache);
             return Ok(());
@@ -1109,6 +1112,59 @@ embedding_table_storage = "ram"
             run.prefix_cache_pool_token_file.as_deref(),
             Some(Path::new("/home/test/pool.token"))
         );
+
+        // CLI --prefix-cache-identity inherits [prefix_cache] pool and all TLS/token credentials
+        // from config.toml without dropping any configured credential.
+        let upper = "DF93B045FE7C55D2B93368FF5EAE4D46D21582F60764AB538D43B653EFE2B4E1";
+        let lower = upper.to_ascii_lowercase();
+        let (_, with_identity) = configured(
+            text,
+            &["flare", "run", "model", "--prefix-cache-identity", upper],
+            &["recipe"],
+        );
+        assert_eq!(
+            with_identity.load_options().prefix_cache.identity_override.as_deref(),
+            Some(lower.as_str())
+        );
+        assert!(
+            with_identity
+                .load_options()
+                .prefix_cache
+                .validate_identity_override()
+                .is_ok()
+        );
+        assert_eq!(
+            with_identity.prefix_cache_pool.as_deref(),
+            Some("tls:127.0.0.1:9443")
+        );
+        assert_eq!(
+            with_identity.prefix_cache_pool_ca.as_deref(),
+            Some(Path::new("/home/test/ca.pem"))
+        );
+        assert_eq!(
+            with_identity.prefix_cache_pool_cert.as_deref(),
+            Some(Path::new("/home/test/client.pem"))
+        );
+        assert_eq!(
+            with_identity.prefix_cache_pool_key.as_deref(),
+            Some(Path::new("/home/test/client.key"))
+        );
+        assert_eq!(
+            with_identity.prefix_cache_pool_token_file.as_deref(),
+            Some(Path::new("/home/test/pool.token"))
+        );
+
+        // CLI --prefix-cache-identity without any pool in CLI or config.toml fails fast.
+        let no_pool_cfg = Configuration::parse("").unwrap();
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "run", "model", "--prefix-cache-identity", upper])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        let err = no_pool_cfg
+            .apply(&mut parsed, &matches, Path::new("/home/test"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--prefix-cache-identity requires --prefix-cache-pool"), "{err}");
 
         let (_, other_model) = configured(text, &["flare", "run", "model"], &["other"]);
         assert_eq!(other_model.server.served_model_name, None);

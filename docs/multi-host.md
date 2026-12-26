@@ -66,8 +66,8 @@ x86_64 RoCE on RDMA hardware is not qualified (functional Soft-RoCE coverage onl
 separate `rdma` feature enables the Selene prefix-pool data channel.
 
 For multi-host prefix-cache offload, pass identical `--prefix-cache-disk`,
-`--prefix-cache-pool`, and optional `--prefix-cache-background-batch-bytes`
-settings to every rank; `--prefix-cache-memory` is rejected across
+`--prefix-cache-pool`, optional `--prefix-cache-identity`, and optional
+`--prefix-cache-background-batch-bytes` settings to every rank; `--prefix-cache-memory` is rejected across
 hosts, pool and record links use plaintext on rank zero's ephemeral TCP port over the
 cluster fabric, and any rank registration failure aborts startup. See
 [ranks on separate hosts](prefix-cache-offload.md#214-ranks-on-separate-hosts) and

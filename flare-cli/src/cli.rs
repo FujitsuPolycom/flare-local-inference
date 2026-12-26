@@ -1738,6 +1738,18 @@ pub struct CoreOptions {
         help_heading = "Prefix cache options"
     )]
     pub prefix_cache_pool_token_file: Option<PathBuf>,
+
+    /// Override the 64-character hex model identity hashed into prefix-cache keys and pool scope
+    /// so compatible cores (for example identical weights and KV layout across SM120 and SM121)
+    /// can share a Selene prefix-cache pool (requires a configured pool via --prefix-cache-pool,
+    /// [prefix_cache] pool, or a saved Orbit group).
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = parse_prefix_cache_identity,
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_identity: Option<String>,
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
@@ -2013,6 +2025,9 @@ impl ServingOptions {
                 token_file.display().to_string(),
             ]);
         }
+        if let Some(identity) = &self.prefix_cache_identity {
+            options.extend(["--prefix-cache-identity".into(), identity.clone()]);
+        }
         options
     }
 
@@ -2064,11 +2079,16 @@ impl ServingOptions {
                     key: self.prefix_cache_pool_key.clone(),
                     token_file: self.prefix_cache_pool_token_file.clone(),
                 }),
+                identity_override: self.prefix_cache_identity.clone(),
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
         }
     }
+}
+
+fn parse_prefix_cache_identity(value: &str) -> Result<String, String> {
+    flare_helios::offload::parse_identity_override(value).map_err(|e| e.to_string())
 }
 
 pub(crate) fn parse_background_batch_bytes(value: &str) -> Result<usize, String> {
@@ -2759,6 +2779,7 @@ mod tests {
                 drain_on_shutdown: std::time::Duration::ZERO,
                 max_age: std::time::Duration::ZERO,
                 pool: None,
+                identity_override: None,
             }
         );
     }
@@ -3427,6 +3448,125 @@ mod tests {
         assert_eq!(
             peer.load_options().prefix_cache.pool,
             args.load_options().prefix_cache.pool
+        );
+    }
+
+    #[test]
+    fn prefix_cache_identity_validates_hex64_requires_pool_and_reaches_every_rank() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let rejected = |arguments: &[&str]| {
+            let mut all = vec!["flare", "run", "model.safetensors"];
+            all.extend(arguments);
+            Cli::try_parse_from(all).is_err()
+        };
+        let upper = "DF93B045FE7C55D2B93368FF5EAE4D46D21582F60764AB538D43B653EFE2B4E1";
+        let lower = upper.to_ascii_lowercase();
+
+        // Parses standalone at clap level so `[prefix_cache] pool` from config.toml or a saved
+        // Orbit group can supply the pool, while post-merge validation rejects missing pools.
+        let standalone = run(&["flare", "run", "model.safetensors", "--prefix-cache-identity", upper]);
+        assert_eq!(
+            standalone.load_options().prefix_cache.identity_override.as_deref(),
+            Some(lower.as_str())
+        );
+        assert!(
+            standalone
+                .load_options()
+                .prefix_cache
+                .validate_identity_override()
+                .is_err()
+        );
+
+        // Rejected on invalid length or non-hex characters at clap parse time.
+        for bad in [
+            "",
+            "not-hex",
+            &"aa".repeat(31),
+            &"aa".repeat(33),
+            &"gg".repeat(32),
+            "df93b045fe7c55d2b93368ff5eae4d46d21582f60764ab538d43b653efe2b4e!",
+        ] {
+            assert!(rejected(&["--prefix-cache-identity", bad]), "{bad}");
+            assert!(
+                rejected(&[
+                    "--prefix-cache-pool",
+                    "10.0.0.5:7000",
+                    "--prefix-cache-identity",
+                    bad,
+                ]),
+                "{bad}"
+            );
+        }
+
+        // Accepted with --prefix-cache-pool, normalized to lowercase, passes validation,
+        // and forwards to peers.
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-pool",
+            "10.0.0.5:7000",
+            "--prefix-cache-identity",
+            upper,
+        ]);
+        assert!(args.load_options().prefix_cache.validate_identity_override().is_ok());
+        assert_eq!(
+            args.load_options().prefix_cache.identity_override.as_deref(),
+            Some(lower.as_str())
+        );
+        assert_eq!(
+            args.rank_options(),
+            [
+                "--prefix-cache-pool",
+                "10.0.0.5:7000",
+                "--prefix-cache-identity",
+                lower.as_str(),
+            ]
+        );
+        let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+        forwarded.extend(args.rank_options());
+        let Command::Run(peer) = Cli::try_parse_from(forwarded).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(
+            peer.load_options().prefix_cache.identity_override,
+            args.load_options().prefix_cache.identity_override
+        );
+
+        // Forwarded through `flare orbit run` rank_options as well.
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--prefix-cache-pool",
+                "10.0.0.5:7000",
+                "--prefix-cache-identity",
+                upper,
+            ])
+            .unwrap();
+        let parsed = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = parsed.command else {
+            panic!()
+        };
+        let OrbitCommand::Run(orbit_run) = orbit.command else {
+            panic!()
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(
+            orbit_run.rank_options(run_matches),
+            [
+                "--prefix-cache-pool",
+                "10.0.0.5:7000",
+                "--prefix-cache-identity",
+                lower.as_str(),
+            ]
         );
     }
 

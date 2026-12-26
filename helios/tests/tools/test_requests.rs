@@ -75,6 +75,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         contract: flare_helios::frontend::test_support::contract("qwen38"),
         model_id: text["model_id"].as_str().unwrap().into(),
         identity: [0; 32],
+        prefix_cache_identity: None,
         limits: SchedulerLimits {
             request_slots: 4,
             max_active: 4,

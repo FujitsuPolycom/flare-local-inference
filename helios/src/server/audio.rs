@@ -2446,6 +2446,7 @@ mod tests {
             prepared_sequence_tokens: 2048,
             contract: crate::model::testing::metadata(),
             identity: [1; 32],
+            prefix_cache_identity: None,
             model_id: "tts-test".into(),
             limits: crate::scheduler::SchedulerLimits {
                 request_slots: 4,

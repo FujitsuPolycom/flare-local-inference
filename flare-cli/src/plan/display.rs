@@ -168,6 +168,9 @@ impl fmt::Display for Plan {
             if prefix.pool_only_capture_buffer {
                 write!(f, " · private pool capture buffer")?;
             }
+            if let Some(identity) = &prefix.identity_override {
+                write!(f, "\n             identity override {identity}")?;
+            }
         }
         writeln!(f)?;
         for (source, label) in [("cli", "CLI         "), ("config", "Config      ")] {

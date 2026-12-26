@@ -87,6 +87,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
             audio_input: Default::default(),
         },
         identity: [0; 32],
+        prefix_cache_identity: None,
         model_id: String::new(),
         limits: SchedulerLimits {
             request_slots: 1,

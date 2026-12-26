@@ -2035,7 +2035,7 @@ impl ModelRuntime {
                 )
                 .and_then(|capabilities| {
                     let mut scheduler = RequestScheduler::new(
-                        worker_config.identity,
+                        worker_config.prefix_cache_identity(),
                         worker_config.limits,
                         capabilities,
                     )?;

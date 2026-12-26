@@ -415,6 +415,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
     };
+    args.load_options()
+        .prefix_cache
+        .validate_identity_override()
+        .map_err(|e| e.to_string())?;
     #[cfg(windows)]
     if args.rank.is_some()
         || args.rendezvous.is_some()

@@ -194,6 +194,7 @@ pub fn model_config(contract: crate::model::PreparedContract) -> crate::model::M
         contract,
         model_id: "frontend-fixture".into(),
         identity: [0; 32],
+        prefix_cache_identity: None,
         limits: crate::scheduler::SchedulerLimits {
             request_slots: 4,
             max_active: 4,

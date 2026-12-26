@@ -2526,6 +2526,7 @@ mod tests {
             prepared_sequence_tokens: 512,
             contract: contract.clone(),
             identity: [7; 32],
+            prefix_cache_identity: None,
             model_id: "diffusion-test".into(),
             limits: SchedulerLimits {
                 request_slots: 1,

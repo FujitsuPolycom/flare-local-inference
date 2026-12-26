@@ -272,6 +272,7 @@ impl Settings {
                 .transpose()?
                 .unwrap_or_default(),
             pool: prefix_cache_pool,
+            identity_override: None,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let sleep_on_idle = configuration

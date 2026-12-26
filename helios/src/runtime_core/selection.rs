@@ -145,6 +145,7 @@ impl LoadOptions {
     pub(super) fn validate_limits(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
         self.prefix_cache
             .validate_compression()
+            .and_then(|()| self.prefix_cache.validate_identity_override())
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
             .map_err(|error| invalid(error.to_string()))?;
         if self.mtp_verification_token_budget.is_some()
@@ -1670,6 +1671,115 @@ mod tests {
                 adaptive == Some(true)
             );
         }
+    }
+
+    #[test]
+    fn offload_identity_override_aligns_cores_and_preserves_state_separation() {
+        let target_upper = "BB".repeat(32);
+        let target_lower = "bb".repeat(32);
+        let pool_override = |value: &str| crate::offload::PrefixCacheOffload {
+            pool: Some(crate::offload::PoolOptions::new("unix:/run/selene.sock")),
+            identity_override: Some(value.to_owned()),
+            ..Default::default()
+        };
+
+        let mut a_mtp = config();
+        a_mtp["identity"] = "aa".repeat(32).into();
+        LoadOptions::default().select(&mut [core()], &mut a_mtp).unwrap();
+
+        let mut b_mtp = config();
+        b_mtp["identity"] = target_lower.clone().into();
+        LoadOptions::default().select(&mut [core()], &mut b_mtp).unwrap();
+
+        let mut a_ordinary = config();
+        a_ordinary["identity"] = "aa".repeat(32).into();
+        LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut [core()], &mut a_ordinary)
+        .unwrap();
+
+        let mut b_ordinary = config();
+        b_ordinary["identity"] = target_lower.clone().into();
+        LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut [core()], &mut b_ordinary)
+        .unwrap();
+
+        let mut a_copy_core = core();
+        for graph in &mut a_copy_core.execution.as_mut().unwrap().graphs {
+            if graph.kind == "speculative" {
+                graph.draft_source = wire::DraftSource::CopyDraft as i32;
+            }
+        }
+        let mut a_copy = config();
+        a_copy["identity"] = "aa".repeat(32).into();
+        a_copy["speculative_proposal_source"] = "copy".into();
+        LoadOptions::default()
+            .select(std::slice::from_mut(&mut a_copy_core), &mut a_copy)
+            .unwrap();
+
+        let id_b_mtp = super::super::model::offload_identity(&b_mtp).unwrap();
+        let id_b_ordinary = super::super::model::offload_identity(&b_ordinary).unwrap();
+        assert_ne!(id_b_mtp, id_b_ordinary);
+        assert_ne!(super::super::model::offload_identity(&a_mtp).unwrap(), id_b_mtp);
+
+        // `validate_limits` and `apply_prefix_cache_identity` require a pool and valid 64-hex.
+        let no_pool = crate::offload::PrefixCacheOffload {
+            identity_override: Some(target_upper.clone()),
+            ..Default::default()
+        };
+        assert!(LoadOptions { prefix_cache: no_pool.clone(), ..Default::default() }
+            .validate_limits(None)
+            .is_err());
+        assert!(super::super::model::apply_prefix_cache_identity(&mut a_mtp, &no_pool).is_err());
+
+        for bad in ["", "not-hex", &"bb".repeat(31), &"bb".repeat(33), &"zz".repeat(32)] {
+            let bad_pool = pool_override(bad);
+            assert!(
+                super::super::model::apply_prefix_cache_identity(&mut a_mtp, &bad_pool).is_err(),
+                "{bad}"
+            );
+            assert!(
+                LoadOptions { prefix_cache: bad_pool, ..Default::default() }
+                    .validate_limits(None)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+
+        // Applying the override records lowercase `prefix_cache_identity` without mutating
+        // native `identity`, aligns MTP->MTP and ordinary/copy->ordinary, and keeps ordinary
+        // and MTP namespaces distinct.
+        let with_pool = pool_override(&target_upper);
+        assert!(LoadOptions { prefix_cache: with_pool.clone(), ..Default::default() }
+            .validate_limits(None)
+            .is_ok());
+        super::super::model::apply_prefix_cache_identity(&mut a_mtp, &with_pool).unwrap();
+        super::super::model::apply_prefix_cache_identity(&mut a_ordinary, &with_pool).unwrap();
+        super::super::model::apply_prefix_cache_identity(&mut a_copy, &with_pool).unwrap();
+
+        assert_eq!(a_mtp["identity"].as_str(), Some("aa".repeat(32).as_str()));
+        assert_eq!(
+            a_mtp["prefix_cache_identity"].as_str(),
+            Some(target_lower.as_str())
+        );
+        assert_eq!(super::super::model::offload_identity(&a_mtp).unwrap(), id_b_mtp);
+        assert_eq!(
+            super::super::model::offload_identity(&a_ordinary).unwrap(),
+            id_b_ordinary
+        );
+        assert_eq!(
+            super::super::model::offload_identity(&a_copy).unwrap(),
+            id_b_ordinary
+        );
+        assert_ne!(
+            super::super::model::offload_identity(&a_ordinary).unwrap(),
+            id_b_mtp
+        );
     }
 
     #[test]

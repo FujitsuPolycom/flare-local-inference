@@ -780,6 +780,7 @@ impl DeploymentCapabilities {
         if self.page_tokens == 0 {
             if options.prefix_cache.enabled()
                 || options.prefix_cache.compression != crate::offload::KvCompression::Off
+                || options.prefix_cache.identity_override.is_some()
             {
                 return Err(format!(
                     "{}: does not support prefix-cache offload without a KV cache",
@@ -793,6 +794,10 @@ impl DeploymentCapabilities {
                 ));
             }
         }
+        options
+            .prefix_cache
+            .validate_identity_override()
+            .map_err(|err| format!("{}: {err}", self.deployment_id))?;
         if options.prefix_cache.compression != crate::offload::KvCompression::Off {
             options
                 .prefix_cache
@@ -1728,6 +1733,7 @@ fn evaluate_memory(
     options
         .prefix_cache
         .validate_compression()
+        .and_then(|()| options.prefix_cache.validate_identity_override())
         .map_err(|error| invalid(error.to_string()))?;
     if devices.is_empty() {
         return Ok(Feasibility::Feasible);

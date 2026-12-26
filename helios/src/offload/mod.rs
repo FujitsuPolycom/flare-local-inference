@@ -38,7 +38,8 @@ use crate::Result;
 
 pub use flare_selene::offload::{
     KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, PrepareTimings, Prepared,
-    Resolved, Shared, input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
+    Resolved, Shared, decode_identity_hex, input_memory_bytes, parse_drain_on_shutdown,
+    parse_identity_override, parse_max_age, parse_size,
 };
 
 #[derive(Clone, Debug)]

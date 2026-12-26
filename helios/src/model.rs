@@ -128,6 +128,10 @@ pub struct ModelConfig {
     pub prepared_sequence_tokens: usize,
     pub contract: PreparedContract,
     pub identity: [u8; 32],
+    /// Optional explicit prefix-cache identity override (`--prefix-cache-identity`).
+    /// When set, prefix-history and scheduler cache keys use this digest while `identity`
+    /// retains the core's signed identity for discovery metadata.
+    pub prefix_cache_identity: Option<[u8; 32]>,
     pub model_id: String,
     pub limits: SchedulerLimits,
     pub eos_token_ids: Vec<u32>,
@@ -312,6 +316,11 @@ impl ModelConfig {
 
     pub fn has_learned_drafts(&self) -> bool {
         !self.speculative_widths.is_empty()
+    }
+
+    /// Model identity hashed into prefix-history and scheduler cache keys.
+    pub fn prefix_cache_identity(&self) -> [u8; 32] {
+        self.prefix_cache_identity.unwrap_or(self.identity)
     }
 }
 

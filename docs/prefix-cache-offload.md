@@ -201,7 +201,17 @@ The **32-byte storage namespace identity** (`offload_identity` in
 identity with continuation-state mode: ordinary execution (including permanently
 fixed width 1), learned speculation, or copy speculation. Ordinary records never
 load into speculative execution; changes retaining speculation share one
-namespace.
+namespace. Passing `--prefix-cache-identity HEX64` (CLI-only; requires a
+configured pool via `--prefix-cache-pool`, `[prefix_cache] pool`, or a saved
+Orbit group) replaces the 32-byte model identity hashed into both
+`offload_identity` and `PrefixHistory` keys while preserving the core's native
+`identity` for discovery metadata. Weight, quantization, and tokenizer
+equivalence across cores are operator-asserted: Selene validates only the
+layout fingerprint, canonical `CacheGeometry`, codec profile, and
+continuation-state mode. When `--prefix-cache-disk` is also active, local disk
+records are written under `<disk>/<override_offload_id[..8]>-<fingerprint>/`
+(separate from native-identity records, and persisting on disk under that
+subdirectory even if the flag is later removed).
 
 ### 2.2 Store interface
 
