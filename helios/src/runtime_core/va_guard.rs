@@ -19,7 +19,8 @@
 //! `MAP_FIXED_NOREPLACE | MAP_NORESERVE` bookend guards strictly *outside* each merged protected
 //! interval at `[start - page, start)` and `[end, end + page)`:
 //! - Recorded device reservations (page-aligned outward) and fixed `Memory::MappedHost` ranges
-//!   (aligned outward to `max(page, 2 MiB)` for standard 2 MiB Linux CUDA VMM granules; note that
+//!   (aligned outward to `max(page, 32 MiB)` to stay clear of both standard 2 MiB native Linux
+//!   CUDA VMM granules and WSL2's 32 MiB internal host-VMM reservation blocks; note that
 //!   `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`) are never mapped by
 //!   this guard.
 //! - While both exterior boundary pages remain occupied (by `acquire` or an existing mapping), no
@@ -35,11 +36,15 @@ use super::format::Core;
 use super::format::Memory;
 
 /// Host-backed CUDA VMM (`cuMemAddressReserve(host)`) rounds `Memory::MappedHost` spans outward to
-/// `cuMemGetAllocationGranularity` (2 MiB on standard Linux x86_64/arm64 configurations). Because
-/// CUDA cannot be queried before `cuInit(0)`, aligning `MappedHost` spans outward to at least
-/// 2 MiB keeps exterior bookends outside standard 2 MiB `host_vmm` granules.
+/// `cuMemGetAllocationGranularity` (2 MiB on standard native Linux x86_64/arm64 configurations),
+/// while under WSL2 `libcuda` backs host-VMM `cuMemAddressReserve` calls with 32 MiB-aligned
+/// anonymous mappings whose length is rounded up to a multiple of 32 MiB even when
+/// `cuMemGetAllocationGranularity` reports 2 MiB. Because CUDA cannot be queried before
+/// `cuInit(0)`, aligning `MappedHost` spans outward to at least 32 MiB keeps exterior bookends
+/// outside both standard 2 MiB native Linux granules and 32 MiB WSL2 host-VMM blocks while still
+/// bracketing spans far narrower than `cuInit(0)`'s 8.0625 GiB reservation.
 #[cfg(target_os = "linux")]
-const HOST_VMM_BOOKEND_ALIGN: usize = 2 << 20;
+const HOST_VMM_BOOKEND_ALIGN: usize = 32 << 20;
 
 /// Best-effort exterior `PROT_NONE` bookend guards released automatically on `Drop`.
 #[derive(Default)]
@@ -366,7 +371,15 @@ mod tests {
         assert_eq!(checked_mmap_addr(0x10000, 0), None);
         assert_eq!(
             outward_aligned_span(0xc00_0000_1000, 4096, HOST_VMM_BOOKEND_ALIGN),
-            Some((0xc00_0000_0000, 0xc00_0020_0000))
+            Some((0xc00_0000_0000, 0xc00_0200_0000))
+        );
+        assert_eq!(
+            outward_aligned_span(u64::MAX - (16 << 20), 4096, HOST_VMM_BOOKEND_ALIGN),
+            None
+        );
+        assert_eq!(
+            outward_aligned_span(0x1000, 4096, HOST_VMM_BOOKEND_ALIGN),
+            Some((0, 32 << 20))
         );
     }
 
@@ -401,10 +414,227 @@ mod tests {
                 0x800_0000_0000 - 4096,
                 0x800_8000_0000,
                 0xc00_0000_0000 - 4096,
-                0xc00_0020_0000,
+                0xc00_0200_0000,
                 0x7f65_c000_0000 - 4096,
                 0x7f66_0000_0000,
             ]
+        );
+    }
+
+    #[test]
+    fn mapped_host_bookends_clear_32mib_vmm_blocks_across_page_sizes() {
+        const MIB: u64 = 1 << 20;
+        for page in [4096usize, 65536usize] {
+            let page_u64 = page as u64;
+
+            // Single 2 MiB span rounds outward to 32 MiB (clears WSL2 32 MiB host-VMM blocks).
+            let single_2m = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation(
+                    "host-2m",
+                    0xc00_0000_0000,
+                    (2 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[single_2m], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 32 * MIB]
+            );
+
+            // Exact 32 MiB and 64 MiB spans stay tightly bracketed on 32 MiB boundaries.
+            let exact_32m = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation(
+                    "host-32m",
+                    0xc00_0000_0000,
+                    (32 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[exact_32m], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 32 * MIB]
+            );
+            let exact_64m = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation(
+                    "host-64m",
+                    0xc00_0000_0000,
+                    (64 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[exact_64m], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 64 * MIB]
+            );
+
+            // 34 MiB span rounds outward to 64 MiB so no bookend lands inside the second 32 MiB block.
+            let span_34m = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation(
+                    "host-34m",
+                    0xc00_0000_0000,
+                    (34 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[span_34m], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 64 * MIB]
+            );
+
+            // Base misaligned within a 32 MiB block rounds both ends outward to the 32 MiB block.
+            let unaligned_in_block = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation(
+                    "host-offset-2m",
+                    0xc00_0000_0000 + 2 * MIB,
+                    (2 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[unaligned_in_block], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 32 * MIB]
+            );
+
+            // Span straddling a 32 MiB boundary clears both enclosing 32 MiB blocks (64 MiB total).
+            let straddling = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation(
+                    "host-straddle",
+                    0xc00_0000_0000 + 30 * MIB,
+                    (4 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[straddling], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 64 * MIB]
+            );
+
+            // Two spans <32 MiB apart within one 32 MiB block coalesce with no interior bookends.
+            let same_block = empty_core(
+                Vec::new(),
+                vec![
+                    fixed_host_allocation("host-a", 0xc00_0000_0000, (2 * MIB) as usize),
+                    fixed_host_allocation("host-b", 0xc00_0000_0000 + 4 * MIB, (2 * MIB) as usize),
+                ],
+            );
+            assert_eq!(
+                plan_bookends(&[same_block], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 32 * MIB]
+            );
+
+            // Spans in adjacent 32 MiB blocks merge across the shared boundary so span A's upper
+            // bookend never lands inside span B's 32 MiB block.
+            let adjacent_blocks = empty_core(
+                Vec::new(),
+                vec![
+                    fixed_host_allocation("host-a", 0xc00_0000_0000, (2 * MIB) as usize),
+                    fixed_host_allocation("host-b", 0xc00_0000_0000 + 34 * MIB, (2 * MIB) as usize),
+                ],
+            );
+            assert_eq!(
+                plan_bookends(&[adjacent_blocks], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 64 * MIB]
+            );
+
+            // Spans separated by a full empty 32 MiB block keep distinct exterior bookends in the gap.
+            let gapped_blocks = empty_core(
+                Vec::new(),
+                vec![
+                    fixed_host_allocation("host-a", 0xc00_0000_0000, (2 * MIB) as usize),
+                    fixed_host_allocation("host-b", 0xc00_0000_0000 + 64 * MIB, (2 * MIB) as usize),
+                ],
+            );
+            assert_eq!(
+                plan_bookends(&[gapped_blocks], page),
+                vec![
+                    0xc00_0000_0000 - page_u64,
+                    0xc00_0000_0000 + 32 * MIB,
+                    0xc00_0000_0000 + 64 * MIB - page_u64,
+                    0xc00_0000_0000 + 96 * MIB,
+                ]
+            );
+
+            // A device reservation overlapping a MappedHost span's 32 MiB tail merges cleanly
+            // without placing any bookend inside the 32 MiB host block.
+            let mixed_host_and_device = empty_core(
+                vec![Reservation {
+                    address: 0xc00_0000_0000 + 16 * MIB,
+                    nbytes: (64 * MIB) as usize,
+                }],
+                vec![fixed_host_allocation(
+                    "host-near-dev",
+                    0xc00_0000_0000,
+                    (2 * MIB) as usize,
+                )],
+            );
+            assert_eq!(
+                plan_bookends(&[mixed_host_and_device], page),
+                vec![0xc00_0000_0000 - page_u64, 0xc00_0000_0000 + 80 * MIB]
+            );
+
+            // A MappedHost allocation inside [0, 32 MiB) rounds start down to 0 and omits the
+            // lower bookend instead of wrapping below zero.
+            let near_zero = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation("host-low", page_u64, page)],
+            );
+            assert_eq!(plan_bookends(&[near_zero], page), vec![32 * MIB]);
+        }
+    }
+
+    #[test]
+    fn acquire_leaves_full_32mib_mapped_host_block_unmapped() {
+        let _va_lock = VA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let page = crate::os::page_size();
+        const HOST_BLOCK: usize = 32 << 20;
+        let mut verified = false;
+        for _ in 0..VA_RETRY_ATTEMPTS {
+            // Punch a 2 * 32 MiB + page hole aligned to 32 MiB so `target` is 32 MiB aligned
+            // with free space for both exterior bookends (`target - page` and `target + 32 MiB`).
+            let probe = ProbeWindow::new(2 * HOST_BLOCK + page, HOST_BLOCK);
+            let target = probe.hole_start + HOST_BLOCK as u64;
+            if !is_unmapped(target - page as u64, HOST_BLOCK + 2 * page) {
+                continue;
+            }
+            let core = empty_core(
+                Vec::new(),
+                vec![fixed_host_allocation("host-mailbox", target, 2 << 20)],
+            );
+            let guard = acquire(&[core]);
+            let expected = vec![
+                (target - page as u64, page),
+                (target + HOST_BLOCK as u64, page),
+            ];
+            // Must fail directly (not retry) if bookends land inside the 32 MiB host-VMM block.
+            assert!(
+                guard
+                    .bookends
+                    .iter()
+                    .all(|&(addr, _)| addr < target || addr >= target + HOST_BLOCK as u64),
+                "bookend landed inside 32 MiB host-VMM block: {:?}",
+                guard.bookends
+            );
+            if guard.bookends != expected {
+                continue;
+            }
+            // The entire 32 MiB host-VMM block (including the 2 MiB boundary) must remain unmapped.
+            if !is_unmapped(target, HOST_BLOCK) {
+                continue;
+            }
+            assert!(!is_unmapped(target - page as u64, page));
+            assert!(!is_unmapped(target + HOST_BLOCK as u64, page));
+            drop(guard);
+            if !is_unmapped(target - page as u64, page)
+                || !is_unmapped(target + HOST_BLOCK as u64, page)
+            {
+                continue;
+            }
+            verified = true;
+            break;
+        }
+        assert!(
+            verified,
+            "failed to verify 32 MiB MappedHost bookend clearance within retry budget"
         );
     }
 
@@ -554,5 +784,17 @@ mod tests {
             }
         }
         assert!(verified, "failed to stage pre-existing bookend test");
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod non_linux_tests {
+    use super::*;
+
+    #[test]
+    fn acquire_is_zero_sized_noop_off_linux() {
+        assert_eq!(std::mem::size_of::<VaGuard>(), 0);
+        let guard = acquire(&[]);
+        drop(guard);
     }
 }
