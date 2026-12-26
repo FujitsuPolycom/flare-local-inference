@@ -136,20 +136,30 @@ fn read_json<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn reply(value: impl Serialize) -> Result<(), Failure> {
-    println!("{}", serde_json::to_string(&value)?);
-    io::stdout().flush()?;
+fn write_reply(output: &mut impl Write, value: impl Serialize) -> Result<(), Failure> {
+    writeln!(output, "{}", serde_json::to_string(&value)?)?;
+    output.flush()?;
     Ok(())
+}
+
+fn reply(value: impl Serialize) -> Result<(), Failure> {
+    write_reply(&mut io::stdout().lock(), value)
+}
+
+fn wait_for_eof(input: &mut impl Read) {
+    while matches!(input.read(&mut [0; 1]), Err(e) if e.kind() == io::ErrorKind::Interrupted) {}
 }
 
 #[derive(Default)]
 struct Connections {
+    stopped: bool,
     tcp: Vec<TcpStream>,
     local: Vec<UnixStream>,
 }
 
 impl Connections {
-    fn stop(&self) {
+    fn stop(&mut self) {
+        self.stopped = true;
         for socket in &self.tcp {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -157,8 +167,22 @@ impl Connections {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
+
     fn tcp(&mut self, socket: &TcpStream) -> io::Result<()> {
+        if self.stopped {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         self.tcp.push(socket.try_clone()?);
+        Ok(())
+    }
+
+    fn local(&mut self, socket: &UnixStream) -> io::Result<()> {
+        if self.stopped {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.local.push(socket.try_clone()?);
         Ok(())
     }
 }
@@ -311,6 +335,24 @@ fn local(
     })
 }
 
+fn read_topology(input: &mut impl BufRead, config: &Config) -> Result<Topology, Failure> {
+    let endpoints: Vec<Endpoint> = read_json(input)?;
+    if endpoints.len() != config.world {
+        return Err("fabric rank count differs".into());
+    }
+    let ports = endpoints.iter().map(|e| e.port).collect::<Vec<_>>();
+    let records = endpoints.into_iter().map(|e| e.record).collect::<Vec<_>>();
+    Topology::plan_shape(&records, &ports, config.ring, config.chain, false, false)
+}
+
+struct Unlink<'a>(&'a Path);
+
+impl Drop for Unlink<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 pub fn run(path: &Path) -> Result<(), Failure> {
     let mut input = io::BufReader::new(io::stdin());
     let Request { config, devices } = read_json(&mut input)?;
@@ -327,30 +369,36 @@ pub fn run(path: &Path) -> Result<(), Failure> {
     })?;
     let network = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     let local_listener = UnixListener::bind(path)?;
+    let _unlink = Unlink(path);
     reply(Endpoint {
         record,
         port: network.local_addr()?.port(),
     })?;
-    let endpoints: Vec<Endpoint> = read_json(&mut input)?;
-    if endpoints.len() != config.world {
-        return Err("fabric rank count differs".into());
-    }
-    let ports = endpoints.iter().map(|e| e.port).collect::<Vec<_>>();
-    let records = endpoints.into_iter().map(|e| e.record).collect::<Vec<_>>();
-    let topology =
-        Topology::plan_shape(&records, &ports, config.ring, config.chain, false, false)?;
+    let topology = read_topology(&mut input, &config)?;
     network.set_nonblocking(true)?;
     local_listener.set_nonblocking(true)?;
     reply(serde_json::json!({"ready": true}))?;
     let stopping = Arc::new(AtomicBool::new(false));
     let parent_stopped = stopping.clone();
     thread::spawn(move || {
-        let _ = input.read(&mut [0; 1]);
+        wait_for_eof(&mut input);
         parent_stopped.store(true, Ordering::Release);
     });
-    let result = serve(&config, &topology, network, Some(local_listener), &stopping);
-    let _ = std::fs::remove_file(path);
-    result
+    serve(&config, &topology, network, Some(local_listener), &stopping)
+}
+
+fn drain_results(receiver: &mpsc::Receiver<Result<(), Failure>>, error: &mut Option<Failure>) {
+    while let Ok(result) = receiver.try_recv() {
+        if let Err(failure) = result
+            && error.is_none()
+        {
+            *error = Some(failure);
+        }
+    }
+}
+
+fn retry_accept(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
 }
 
 fn serve(
@@ -368,8 +416,8 @@ fn serve(
         let mut error = None;
         let max_workers = config.world * config.streams + 16;
         while !stopping.load(Ordering::Acquire) {
-            if let Ok(Err(failure)) = receiver.try_recv() {
-                error = Some(failure);
+            drain_results(&receiver, &mut error);
+            if error.is_some() {
                 break;
             }
             let mut idx = 0;
@@ -399,7 +447,7 @@ fn serve(
                         }));
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if retry_accept(e.kind()) => {}
                 Err(e) => {
                     error = Some(e.into());
                     break;
@@ -412,12 +460,9 @@ fn serve(
                             error = Some("preparation channel capacity exceeded".into());
                             break;
                         }
-                        match socket.try_clone() {
-                            Ok(copy) => held.lock().unwrap().local.push(copy),
-                            Err(e) => {
-                                error = Some(e.into());
-                                break;
-                            }
+                        if let Err(e) = held.lock().unwrap().local(&socket) {
+                            error = Some(e.into());
+                            break;
                         }
                         let (config, topology, held, slots, sender) =
                             (&config, &topology, &held, &slots, sender.clone());
@@ -425,18 +470,24 @@ fn serve(
                             let _ = sender.send(local(socket, config, topology, held, slots));
                         }));
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if retry_accept(e.kind()) => {}
                     Err(e) => {
                         error = Some(e.into());
                         break;
                     }
                 }
             }
+            #[cfg(test)]
+            tests::wait_for_worker_batch(&workers);
             thread::sleep(Duration::from_millis(10));
         }
+        // Closing the sockets can itself produce worker errors.
+        drain_results(&receiver, &mut error);
         held.lock().unwrap().stop();
         for worker in workers {
-            worker.join().map_err(|_| "preparation relay panicked")?;
+            if worker.join().is_err() && error.is_none() {
+                error = Some("preparation relay panicked".into());
+            }
         }
         error.map_or(Ok(()), Err)
     })
@@ -446,12 +497,272 @@ fn serve(
 mod tests {
     use super::*;
 
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn stopped_connections_reject_and_close_late_sockets() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let (local, mut client) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+
+        let mut held = Connections::default();
+        held.stop();
+        assert_eq!(
+            held.tcp(&tcp).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            held.local(&local).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_header_received_after_stop_cannot_start_a_bridge() {
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let network = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = network.local_addr().unwrap();
+        network.set_nonblocking(true).unwrap();
+        let mut late = TcpStream::connect(address).unwrap();
+        let mut active = TcpStream::connect(address).unwrap();
+        late.set_read_timeout(Some(TIMEOUT)).unwrap();
+        active.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let topology = Topology::plan(
+            &vec![b"a 127.0.0.1/8 -\n".to_vec(); 2],
+            &[address.port(), late.local_addr().unwrap().port()],
+            false,
+        )
+        .unwrap();
+        let config = Config {
+            rank: 0,
+            world: 2,
+            ring: false,
+            chain: false,
+            streams: 2,
+            source_port: source.local_addr().unwrap().port(),
+        };
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(serve(&config, &topology, network, None, &stop));
+        });
+
+        // The second channel proves the first was accepted. Its EOF marks shutdown.
+        let expected = [1, 0, 0, 0, 1, 0, 0, 0];
+        active.write_all(&expected).unwrap();
+        socket2::SockRef::from(&source)
+            .set_read_timeout(Some(TIMEOUT))
+            .unwrap();
+        let (mut upstream, _) = source.accept().unwrap();
+        upstream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut received = [0; 8];
+        upstream.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        stopping.store(true, Ordering::Release);
+        assert_eq!(active.read(&mut [0]).unwrap(), 0);
+        late.write_all(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        result.recv_timeout(TIMEOUT).unwrap().unwrap();
+        assert_eq!(late.read(&mut [0]).unwrap(), 0);
+        source.set_nonblocking(true).unwrap();
+        assert_eq!(
+            source.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn draining_worker_results_keeps_the_first_failure() {
+        let (sender, receiver) = mpsc::channel();
+        for result in [Ok(()), Ok(()), Err("boom".into()), Err("second".into())] {
+            sender.send(result).unwrap();
+        }
+        let mut error = None;
+        drain_results(&receiver, &mut error);
+        assert_eq!(error.as_ref().unwrap().to_string(), "boom");
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        sender.send(Err("later".into())).unwrap();
+        drain_results(&receiver, &mut error);
+        assert_eq!(error.unwrap().to_string(), "boom");
+    }
+
+    thread_local! {
+        static WORKER_BATCH: std::cell::OnceCell<(usize, mpsc::Sender<()>)> = const { std::cell::OnceCell::new() };
+    }
+
+    // Let the clients finish in order while the listener is between polls.
+    pub(super) fn wait_for_worker_batch(workers: &[thread::ScopedJoinHandle<'_, ()>]) {
+        WORKER_BATCH.with(|batch| {
+            if let Some((count, turn)) = batch.get()
+                && workers.len() == *count
+            {
+                for worker in workers {
+                    turn.send(()).unwrap();
+                    let start = std::time::Instant::now();
+                    while !worker.is_finished() {
+                        assert!(start.elapsed() < TIMEOUT);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn shutdown_reports_a_local_failure_queued_behind_completed_channels() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("channels.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let network = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        network.set_nonblocking(true).unwrap();
+        socket2::SockRef::from(&source)
+            .set_read_timeout(Some(TIMEOUT))
+            .unwrap();
+        let topology = Topology::plan(
+            &vec![b"a 127.0.0.1/8 -\n".to_vec(); 2],
+            &[
+                source.local_addr().unwrap().port(),
+                network.local_addr().unwrap().port(),
+            ],
+            false,
+        )
+        .unwrap();
+        let config = Config {
+            rank: 1,
+            world: 2,
+            ring: false,
+            chain: false,
+            streams: 2,
+            source_port: 0,
+        };
+        let mut clients = [(); 3].map(|_| UnixStream::connect(&path).unwrap());
+        let count = clients.len();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let (turn, ready) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            WORKER_BATCH.with(|batch| batch.set((count, turn)).unwrap());
+            serve(&config, &topology, network, Some(listener), &stop)
+        });
+
+        for (stream, client) in clients[..2].iter_mut().enumerate() {
+            ready.recv_timeout(TIMEOUT).unwrap();
+            let expected = [1, 0, 0, 0, stream as u8, 0, 0, 0];
+            client.write_all(&expected).unwrap();
+            let (mut upstream, _) = source.accept().unwrap();
+            upstream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut received = [0; 8];
+            upstream.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected);
+            drop(upstream);
+            client.set_read_timeout(Some(TIMEOUT)).unwrap();
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        }
+        ready.recv_timeout(TIMEOUT).unwrap();
+        stopping.store(true, Ordering::Release);
+        clients[2].write_all(&[0; 8]).unwrap();
+        let failure = worker.join().unwrap().unwrap_err();
+        assert!(failure.to_string().contains("rank and stream slots"));
+    }
+
+    #[test]
+    fn endpoint_errors_unlink_the_bound_socket() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("channels.sock");
+        let config = Config {
+            rank: 1,
+            world: 2,
+            ring: false,
+            chain: false,
+            streams: 1,
+            source_port: 0,
+        };
+        let prepare = |mut input: &[u8]| {
+            let _listener = UnixListener::bind(&path).unwrap();
+            let _unlink = Unlink(&path);
+            assert!(path.exists());
+            read_topology(&mut input, &config)
+        };
+        for line in [
+            &b"{\n"[..],
+            b"[]\n",
+            b"[{\"record\":[],\"port\":0},{\"record\":[],\"port\":0}]\n",
+        ] {
+            assert!(prepare(line).is_err());
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn replies_flush_one_json_line_and_report_broken_pipes() {
+        let ready = serde_json::json!({"ready": true});
+        let mut output = io::BufWriter::new(Vec::new());
+        write_reply(&mut output, &ready).unwrap();
+        assert_eq!(output.get_ref(), b"{\"ready\":true}\n");
+
+        let (mut pipe, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        for failure in [
+            write_reply(&mut pipe, &ready).unwrap_err(),
+            write_reply(&mut io::BufWriter::new(pipe), &ready).unwrap_err(),
+        ] {
+            assert_eq!(
+                failure.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
+    fn parent_watcher_retries_interrupted_reads_before_data_or_eof() {
+        struct Interrupted<'a> {
+            reads: usize,
+            bytes: &'a [u8],
+        }
+        impl Read for Interrupted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads <= 2 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.read(buf)
+            }
+        }
+
+        for bytes in [&b""[..], b"x"] {
+            let mut input = Interrupted { reads: 0, bytes };
+            wait_for_eof(&mut input);
+            assert_eq!(input.reads, 3);
+            assert!(input.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn interrupted_and_nonblocking_accepts_are_retryable() {
+        assert!(retry_accept(io::ErrorKind::Interrupted));
+        assert!(retry_accept(io::ErrorKind::WouldBlock));
+        assert!(!retry_accept(io::ErrorKind::InvalidInput));
+    }
+
     #[test]
     fn a_request_carries_the_preparing_host_device_selection_when_it_names_one() {
         let line = b"{\"rank\":1,\"world\":4,\"ring\":true,\"chain\":false,\"streams\":8,\
             \"source_port\":0,\"devices\":[\"rocep1s0f1\",\"roceP2p1s0f1\"]}\n";
         let Request { config, devices } = read_json(&mut &line[..]).unwrap();
-        assert_eq!((config.rank, config.world, config.ring, config.streams), (1, 4, true, 8));
+        assert_eq!(
+            (config.rank, config.world, config.ring, config.streams),
+            (1, 4, true, 8)
+        );
         assert_eq!(devices, ["rocep1s0f1", "roceP2p1s0f1"]);
         let line = b"{\"rank\":0,\"world\":2,\"ring\":false,\"streams\":1,\"source_port\":9}\n";
         let Request { config, devices } = read_json(&mut &line[..]).unwrap();
