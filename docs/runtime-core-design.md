@@ -58,10 +58,12 @@ resource owners, refusing export if any input is incomplete. Heliopause owns
 CUPTI callbacks, graph introspection, pointer reachability, D2H transfers,
 graph/core serialization, asset materialization, cubin debug stripping and
 kernel pruning, hashing, compression, signing, conversion, rank payload
-channels, and publication. Ordinary export retains each captured CUDA template,
-an instantiated executable, and its external pool and kernel owners until
-native CUDA work drains (retaining them on failed drain). The Python executable
-is not stored in the core; Helios reconstructs and instantiates graphs at load.
+channels, and publication. Ordinary export retains each captured CUDA template
+and its external pool and kernel owners without pinning per-graph `CUgraphExec`
+executables in CUDA driver VRAM (instantiating executables only when
+`instantiation_flags=None` or for diagnostic/tuning replay) until native CUDA
+work drains (retaining them on failed drain). Helios reconstructs and
+instantiates graphs at load.
 
 **Storage and arena layout.** PyTorch's persistent device allocations come from
 one virtual range reserved before model loading through a `MemPool` backed by

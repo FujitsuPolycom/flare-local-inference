@@ -111,6 +111,12 @@ def recorder(monkeypatch):
     monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
     monkeypatch.setattr(ModuleImages, "current", classmethod(lambda cls: SimpleNamespace(native=native)))
     monkeypatch.setattr(runtime_core, "_executable_instantiation_flags", lambda graph: graph.exec_flags)
+    monkeypatch.setattr(runtime_core, "_DEFAULT_INSTANTIATION_FLAGS", {})
+    monkeypatch.setattr(
+        runtime_core,
+        "_default_executable_instantiation_flags",
+        lambda device=None: CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+    )
     return native
 
 
@@ -194,7 +200,7 @@ def test_shared_capture_records_after_all_warmups_without_reinstantiation(monkey
     assert recorder.events == ["record", "record"]
 
 
-def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
+def test_export_retains_template_without_instantiating_and_preserves_flags(monkeypatch, recorder):
     import flare_heliopause
 
     monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
@@ -209,9 +215,9 @@ def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
         | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
     )
     assert returned is graph
-    assert graph.instantiations == 1
+    assert graph.instantiations == 0
     assert graph.template == 11
-    assert graph.executable == 12
+    assert graph.executable == 0
     assert graph._flare_instantiation_flags == expected_combined
     assert _graphs({"decode": graph}) == [
         dict(name="decode", graph=11, instantiate_flags=expected_combined)
@@ -219,27 +225,51 @@ def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
     assert not recorder.templates
     assert recorder.events == []
 
-    no_autofree = Graph(keep_graph=True, exec_flags=0)
+    # Already-instantiated graph reads its live CUgraphExec flags directly instead of cached default.
+    preinstantiated_no_autofree = Graph(keep_graph=True, exec_flags=0)
+    preinstantiated_no_autofree.pools = lambda: [(0, 2)]
+    preinstantiated_no_autofree.capture_end()
+    preinstantiated_no_autofree.instantiate()
+    record_export_graph(preinstantiated_no_autofree, storage, owners=(kernel_owner,))
+    assert preinstantiated_no_autofree.instantiations == 1
+    assert (
+        preinstantiated_no_autofree._flare_instantiation_flags
+        == CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+    assert _graphs({"decode": preinstantiated_no_autofree}) == [
+        dict(name="decode", graph=11, instantiate_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY)
+    ]
+
+    # Uninstantiated graph honors a 0 default probe without instantiating.
+    monkeypatch.setattr(runtime_core, "_default_executable_instantiation_flags", lambda device=None: 0)
+    no_autofree = Graph(keep_graph=True, exec_flags=CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
     no_autofree.pools = lambda: [(0, 2)]
     no_autofree.capture_end()
     record_export_graph(no_autofree, storage, owners=(kernel_owner,))
+    assert no_autofree.instantiations == 0
     assert no_autofree._flare_instantiation_flags == CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
-    assert _graphs({"decode": no_autofree}) == [
-        dict(name="decode", graph=11, instantiate_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY)
-    ]
+    monkeypatch.setattr(
+        runtime_core,
+        "_default_executable_instantiation_flags",
+        lambda device=None: CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+    )
 
     preserved_only = Graph(keep_graph=True, exec_flags=CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
     preserved_only.pools = lambda: [(0, 2)]
     preserved_only.capture_end()
     record_export_graph(preserved_only, storage, owners=(kernel_owner,), instantiation_flags=0)
+    assert preserved_only.instantiations == 0
     assert preserved_only._flare_instantiation_flags == CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
 
+    # Passing instantiation_flags=None clears the override and instantiates for executable export.
     plain = Graph(keep_graph=True)
     plain.pools = lambda: [(0, 2)]
     plain.capture_end()
     record_export_graph(plain, storage, owners=(kernel_owner,))
+    assert plain.instantiations == 0
     assert plain._flare_instantiation_flags == expected_combined
     record_export_graph(plain, storage, owners=(kernel_owner,), instantiation_flags=None)
+    assert plain.instantiations == 1
     assert not hasattr(plain, "_flare_instantiation_flags")
     assert _graphs({"decode": plain}) == [dict(name="decode", graph=11, executable=plain.executable)]
 
@@ -273,9 +303,11 @@ def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
     assert zero_template.instantiations == 0 and not zero_template._retained.objects
     assert not hasattr(zero_template, "_flare_instantiation_flags")
 
+    # Pre-instantiated graph carrying unsupported flags fails closed and clears stale overrides.
     unsupported_exec = Graph(keep_graph=True, exec_flags=2)
     unsupported_exec.pools = lambda: [(0, 2)]
     unsupported_exec.capture_end()
+    unsupported_exec.instantiate()
     unsupported_exec._flare_instantiation_flags = expected_combined
     with pytest.raises(ValueError, match="unsupported CUDA instantiation flags"):
         record_export_graph(unsupported_exec, storage, owners=(kernel_owner,))
@@ -287,6 +319,161 @@ def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
     with pytest.raises(ValueError, match="instantiation flags"):
         record_export_graph(bad, storage, instantiation_flags=2)
     assert bad.instantiations == 0 and not bad._retained.objects
+
+
+def test_default_instantiation_flag_probe_caches_per_device_and_cleans_up(monkeypatch):
+    import ctypes as C
+
+    calls = []
+    probe_state = {
+        "reset_fail": False,
+        "event_destroy_fail": False,
+        "stream_destroy_fail": False,
+        "flags": CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+    }
+
+    class FakeDriver:
+        def call(self, name, *args):
+            calls.append(name)
+            if name == "cuStreamCreate":
+                C.cast(args[0], C.POINTER(C.c_void_p))[0] = 0x1001
+            elif name == "cuEventCreate":
+                C.cast(args[0], C.POINTER(C.c_void_p))[0] = 0x2002
+            elif name == "cuEventDestroy_v2" and probe_state["event_destroy_fail"]:
+                raise RuntimeError("event destroy boom")
+            elif name == "cuStreamDestroy_v2" and probe_state["stream_destroy_fail"]:
+                raise RuntimeError("stream destroy boom")
+
+    class FakeProbeGraph:
+        def __init__(self, keep_graph=False):
+            assert keep_graph is True
+            self.instantiated = False
+            self.reset_called = False
+
+        def instantiate(self):
+            self.instantiated = True
+            calls.append("probe.instantiate")
+
+        def reset(self):
+            self.reset_called = True
+            calls.append("probe.reset")
+            if probe_state["reset_fail"]:
+                raise RuntimeError("probe reset boom")
+
+    @contextmanager
+    def fake_graph_ctx(graph, *, stream, capture_error_mode=None):
+        assert capture_error_mode == "thread_local"
+        assert runtime_core._DEFAULT_INSTANTIATION_FLAGS_LOCK.locked()
+        calls.append("torch.cuda.graph")
+        yield
+
+    def fake_current_stream(dev):
+        calls.append(("current_stream", dev))
+        return SimpleNamespace(cuda_stream=0x9000 + dev)
+
+    monkeypatch.setattr(Graph, "_handles", itertools.count(12), raising=False)
+    monkeypatch.setattr(runtime_core, "_DEFAULT_INSTANTIATION_FLAGS", {})
+    monkeypatch.setattr(runtime_core, "_cuda_driver", lambda: FakeDriver())
+    monkeypatch.setattr(runtime_core, "_executable_instantiation_flags", lambda g: probe_state["flags"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device: SimpleNamespace(cuda_stream=handle, device=device))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeProbeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", fake_graph_ctx)
+
+    first = runtime_core._default_executable_instantiation_flags()
+    second = runtime_core._default_executable_instantiation_flags()
+    assert first == second == CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    assert calls == [
+        ("current_stream", 0),
+        "cuStreamCreate",
+        "cuEventCreate",
+        "torch.cuda.graph",
+        "cuStreamWaitEvent",
+        "probe.instantiate",
+        "probe.reset",
+        "cuEventDestroy_v2",
+        "cuStreamDestroy_v2",
+    ]
+
+    # Separate device ordinal probes independently and caches under its own key.
+    calls.clear()
+    probe_state["flags"] = 0
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert runtime_core._default_executable_instantiation_flags() == 0
+    assert runtime_core._DEFAULT_INSTANTIATION_FLAGS == {
+        0: CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        1: 0,
+    }
+    assert calls[0] == ("current_stream", 1)
+    assert calls.count("probe.reset") == 1
+
+    # record_export_graph probes storage.device instead of current_device() and binds its stream first.
+    calls.clear()
+    probe_state["flags"] = CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    storage = SimpleNamespace(
+        device=3,
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+    )
+    export_graph = Graph(keep_graph=True)
+    export_graph.pools = lambda: [(0, 2)]
+    export_graph.capture_end()
+    record_export_graph(export_graph, storage)
+    assert calls[0] == ("current_stream", 3)
+    assert calls[1] == "cuStreamCreate"
+    assert 3 in runtime_core._DEFAULT_INSTANTIATION_FLAGS
+    assert export_graph._flare_instantiation_flags == (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+
+    # Unsupported flag from driver fails closed, still cleans up, and caches nothing.
+    calls.clear()
+    probe_state["flags"] = 2
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    with pytest.raises(ValueError, match="unsupported CUDA instantiation flags"):
+        runtime_core._default_executable_instantiation_flags()
+    assert 2 not in runtime_core._DEFAULT_INSTANTIATION_FLAGS
+    assert calls[-3:] == ["probe.reset", "cuEventDestroy_v2", "cuStreamDestroy_v2"]
+
+    # If probe.reset() itself fails during error unwind, do not destroy event/stream handles.
+    calls.clear()
+    probe_state["flags"] = 2
+    probe_state["reset_fail"] = True
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 4)
+    with pytest.raises(ValueError, match="unsupported CUDA instantiation flags") as excinfo:
+        runtime_core._default_executable_instantiation_flags()
+    assert any("flag probe graph reset failed" in note for note in excinfo.value.__notes__)
+    assert "cuEventDestroy_v2" not in calls
+    assert "cuStreamDestroy_v2" not in calls
+
+    # Normal-path cleanup failure (pending_error is None): probe.reset() failure propagates,
+    # skips destroying event/stream underneath an un-reset graph, and does not cache the entry.
+    calls.clear()
+    probe_state["flags"] = CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    probe_state["reset_fail"] = True
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
+    with pytest.raises(RuntimeError, match="probe reset boom"):
+        runtime_core._default_executable_instantiation_flags()
+    assert 5 not in runtime_core._DEFAULT_INSTANTIATION_FLAGS
+    assert "cuEventDestroy_v2" not in calls
+    assert "cuStreamDestroy_v2" not in calls
+
+    # Normal-path cleanup failure on destroy: both event and stream destroy run, first error
+    # propagates with the second attached via add_note, and nothing is cached.
+    calls.clear()
+    probe_state["reset_fail"] = False
+    probe_state["event_destroy_fail"] = True
+    probe_state["stream_destroy_fail"] = True
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 6)
+    with pytest.raises(RuntimeError, match="event destroy boom") as excinfo:
+        runtime_core._default_executable_instantiation_flags()
+    assert 6 not in runtime_core._DEFAULT_INSTANTIATION_FLAGS
+    assert calls[-3:] == ["probe.reset", "cuEventDestroy_v2", "cuStreamDestroy_v2"]
+    assert any("flag probe stream destroy failed" in note for note in excinfo.value.__notes__)
 
 
 def test_executable_instantiation_flags_reuses_cached_cuda_driver(monkeypatch):
@@ -366,6 +553,7 @@ def test_capture_forwards_export_sets_node_priority_instantiation_flag(monkeypat
         CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
         | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
     )
+    assert all(g.instantiations == 0 for g in graphs.values())
     assert _graphs(graphs) == [
         dict(name="prefill", graph=11, instantiate_flags=expected_combined),
         dict(name="decode", graph=11, instantiate_flags=expected_combined),
@@ -425,12 +613,34 @@ def test_export_instantiation_failure_retains_owners_until_reset(monkeypatch, re
 
     monkeypatch.setattr(graph, "instantiate", fail_instantiation)
     with pytest.raises(RuntimeError, match="graph instantiation failed"):
-        record_export_graph(graph, storage, owners=(owner,))
+        record_export_graph(graph, storage, owners=(owner,), instantiation_flags=None)
     del owner
     gc.collect()
     assert reference() is not None
     graph.reset()
     assert reference() is None
+
+    # Failure while probing default flags also keeps owners retained until reset and clears stale flags.
+    owner2 = Owner()
+    ref2 = weakref.ref(owner2)
+    graph2 = Graph(keep_graph=True)
+    graph2.pools = lambda: [(0, 2)]
+    graph2.capture_end()
+    graph2._flare_instantiation_flags = CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+
+    def fail_probe(device=None):
+        raise RuntimeError("default flag probe failed")
+
+    monkeypatch.setattr(runtime_core, "_default_executable_instantiation_flags", fail_probe)
+    with pytest.raises(RuntimeError, match="default flag probe failed"):
+        record_export_graph(graph2, storage, owners=(owner2,))
+    assert not hasattr(graph2, "_flare_instantiation_flags")
+    assert graph2.instantiations == 0
+    del owner2
+    gc.collect()
+    assert ref2() is not None
+    graph2.reset()
+    assert ref2() is None
 
 
 def test_export_rejects_unowned_pool_without_destroying_template(monkeypatch, recorder):
@@ -476,6 +686,46 @@ def test_export_resources_accept_recorded_graphs_and_executable_tuners(monkeypat
     recorded.context = 100
     recorded.reset()
     with pytest.raises(ValueError, match="released"):
+        bundle._validate_resources(export_graphs=True)
+
+
+def test_export_resources_accept_uninstantiated_flagged_templates_and_reject_for_replay(monkeypatch, recorder):
+    import flare_heliopause
+    from ignition.preparation.graphs import PreparedGraphBundle
+
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
+    monkeypatch.setattr(torch.cuda, "device", lambda ordinal: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda ordinal: (12, 0))
+
+    serving = Graph(keep_graph=True)
+    serving.capture_end()
+    serving.template = 101
+    serving._flare_instantiation_flags = (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+    tuner = Graph(keep_graph=True)
+    tuner.capture_end()
+    tuner.instantiate()
+
+    bundle = PreparedGraphBundle(device=0, graphs={"decode": serving, "tuner": tuner}, buffers={})
+    assert bundle._validate_resources(export_graphs=True) == (100, [101, tuner.executable], [])
+    # Replay manifest still requires live CUgraphExec handles.
+    with pytest.raises(ValueError, match="must already be instantiated"):
+        bundle._validate_resources(export_graphs=False)
+
+    # Duplicate template handles fail closed.
+    dup = Graph(keep_graph=True)
+    dup.capture_end()
+    dup.template = 101
+    dup._flare_instantiation_flags = serving._flare_instantiation_flags
+    dup_bundle = PreparedGraphBundle(device=0, graphs={"a": serving, "b": dup}, buffers={})
+    with pytest.raises(ValueError, match="unique executable handles"):
+        dup_bundle._validate_resources(export_graphs=True)
+
+    # Released template fails closed even when _flare_instantiation_flags is set.
+    serving.reset()
+    with pytest.raises(ValueError, match="retained CUDA graph template"):
         bundle._validate_resources(export_graphs=True)
 
 

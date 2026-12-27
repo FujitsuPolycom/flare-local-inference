@@ -272,10 +272,13 @@ def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
     overrides before recording). When ``flags`` is an integer bitmask, validates that ``graph``
     retains a live CUDA graph template (rejecting ``RecordedExportGraph`` and post-release
     metadata wrappers) and ORs ``flags`` with any permitted flags already on the instantiated
-    executable so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing ``None`` clears
-    any explicit override.
+    executable (or PyTorch's probed default instantiation flags when ``graph`` retains an
+    uninstantiated template) so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing
+    ``None`` clears any explicit override.
     """
     from .runtime_core import (
+        _default_executable_instantiation_flags,
+        _has_live_executable,
         _validated_executable_instantiation_flags,
         validate_instantiation_flags,
         validate_retained_template,
@@ -287,15 +290,11 @@ def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
         return None
     validate_instantiation_flags(flags)
     validate_retained_template(graph)
-    prior_flags = 0
-    raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
-    if callable(raw_exec):
-        try:
-            has_exec = bool(int(raw_exec()))
-        except RuntimeError:
-            has_exec = False
-        if has_exec:
-            prior_flags = _validated_executable_instantiation_flags(graph)
+    prior_flags = (
+        _validated_executable_instantiation_flags(graph)
+        if _has_live_executable(graph)
+        else _default_executable_instantiation_flags()
+    )
     combined = prior_flags | flags
     graph._flare_instantiation_flags = combined
     return combined

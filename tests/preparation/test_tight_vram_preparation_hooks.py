@@ -480,6 +480,20 @@ def test_graph_instantiation_flags_validation_merge_and_roundtrip(monkeypatch):
     execution.set_graph_instantiation_flags(graph, None)
     assert execution.graph_instantiation_flags(graph) is None
 
+    # Uninstantiated template graphs preserve probed default flags without needing an executable.
+    monkeypatch.setattr(
+        runtime_core,
+        "_default_executable_instantiation_flags",
+        lambda device=None: CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+    )
+    uninstantiated = _FakeGraph(template=4321, executable=0)
+    assert (
+        execution.set_graph_instantiation_flags(uninstantiated, CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY)
+        == (CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY)
+    )
+    assert execution.set_graph_instantiation_flags(uninstantiated, 0) == CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    assert execution.set_graph_instantiation_flags(uninstantiated, None) is None
+
     # Rejects invalid flag bitmasks, bool, RecordedExportGraph, metadata-wrapped, and non-retained templates.
     for bad in (-1, ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS & 0xFF, True):
         with pytest.raises(ValueError):
