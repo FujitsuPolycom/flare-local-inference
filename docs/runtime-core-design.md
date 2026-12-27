@@ -213,9 +213,10 @@ provenance fields (`version`, `recipe`, `source_identity`,
 
 - `DEPLOYMENT`: deployment-local options (capacities, compiler, transport,
   tuning, speculative shapes); ignored by combination and cached-weight reuse.
-- `COMBINE`: shared semantics (`language_model_only`, `mla_compute_mode`,
-  `speculation.vocabulary_parallel_sampling`) that must agree across combined
-  deployments without constraining target-only weight reuse.
+- `COMBINE`: shared semantics (`language_model_only`, `offload_encoder`,
+  `mla_compute_mode`, `speculation.vocabulary_parallel_sampling`) that must
+  agree across combined deployments without constraining target-only weight
+  reuse.
 - `TARGET_WEIGHT`: target weight conversion/packing semantics (`online_mxfp8`,
   resolved `online_mxfp8_scope`, `expert_scale_compression`) that must agree
   for combination and cached-weight reuse.

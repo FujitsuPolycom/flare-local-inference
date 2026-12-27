@@ -120,6 +120,12 @@ impl Configuration {
                     None => {}
                 }
             }
+            if run.vision_endpoint.is_none()
+                && let Some(endpoint) = self.vision_endpoint()?
+            {
+                run.vision_endpoint = Some(endpoint);
+                run.vision_endpoint_from_config = true;
+            }
             if serving.memory_limit.is_none() {
                 run.config_memory_limit = self.memory_limit()?;
             }
@@ -408,6 +414,59 @@ mod tests {
         );
         assert!(!overridden.server.wake_on_request);
         assert!(overridden.server.no_wake_on_request);
+
+        // `[server] vision_endpoint` flows from config.toml, is overridden by CLI `--vision-endpoint`,
+        // and forwards in `flare orbit run` rank-zero options.
+        let vision_text = "[server]\nvision_endpoint = '192.0.2.10:29868'\n";
+        let (_, from_vision_cfg) = configured(vision_text, &args, &[]);
+        assert_eq!(
+            from_vision_cfg.server.vision_endpoint.as_deref(),
+            Some("tcp://192.0.2.10:29868")
+        );
+        assert!(from_vision_cfg.server.vision_endpoint_from_config);
+        let vision_override = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--vision-endpoint",
+            "tcp://192.0.2.20:29999",
+        ];
+        let (_, vision_cli) = configured(vision_text, &vision_override, &[]);
+        assert_eq!(
+            vision_cli.server.vision_endpoint.as_deref(),
+            Some("tcp://192.0.2.20:29999")
+        );
+        assert!(!vision_cli.server.vision_endpoint_from_config);
+        assert!(
+            <cli::Cli as clap::Parser>::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--vision-endpoint",
+                "http://192.0.2.20:29868",
+            ])
+            .is_err()
+        );
+        let orbit_vision = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--vision-endpoint",
+            "192.0.2.10:29868",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_vision_run),
+            ..
+        }) = orbit_vision.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert_eq!(
+            orbit_vision_run.rank_zero_options(),
+            vec!["--vision-endpoint", "tcp://192.0.2.10:29868"]
+        );
 
         let orbit_no_wake = <cli::Cli as clap::Parser>::try_parse_from([
             "flare",

@@ -59,6 +59,8 @@ struct Plan {
     sleep_on_idle_seconds: Option<u64>,
     sleep_on_idle_level: String,
     wake_on_request: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision_endpoint: Option<String>,
     estimates: Option<Estimates>,
 }
 
@@ -343,6 +345,7 @@ fn resolve(
         sleep_on_idle_seconds: sleep.sleep_on_idle.map(|d| d.as_secs()),
         sleep_on_idle_level: sleep_level.to_string(),
         wake_on_request: sleep.wake_on_request,
+        vision_endpoint: args.server.vision_endpoint,
         estimates,
     })
 }
@@ -885,5 +888,65 @@ mod tests {
         assert_eq!(report.ranks[1].occupied_limit_bytes, Some(7 << 30));
         assert!(report.to_string().contains("Rank 0"));
         assert!(report.to_string().contains("7.0 GiB cap"));
+    }
+
+    #[test]
+    fn preview_serializes_displays_and_tracks_vision_endpoint_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile) = signed_core(dir);
+
+        // Default unset omits vision_endpoint from JSON and display output.
+        let empty = Configuration::default();
+        let default_report = plan(
+            arguments(dir, &core, &profile, &empty, &[]),
+            &empty,
+            vec![device([12, 0], false)],
+        )
+        .unwrap();
+        let default_json = serde_json::to_value(&default_report).unwrap();
+        assert!(!default_json.as_object().unwrap().contains_key("vision_endpoint"));
+        assert_eq!(default_json["setting_sources"]["vision_endpoint"], "default");
+        assert!(!default_report.to_string().contains("Vision       "));
+
+        // Configured in [server] reports source "config", normalizes to tcp://, and renders.
+        let configured =
+            Configuration::parse("[server]\nvision_endpoint = '192.0.2.10:29868'\n").unwrap();
+        let config_report = plan(
+            arguments(dir, &core, &profile, &configured, &[]),
+            &configured,
+            vec![device([12, 0], false)],
+        )
+        .unwrap();
+        let config_json = serde_json::to_value(&config_report).unwrap();
+        assert_eq!(config_json["vision_endpoint"], "tcp://192.0.2.10:29868");
+        assert_eq!(config_json["setting_sources"]["vision_endpoint"], "config");
+        assert!(
+            config_report
+                .to_string()
+                .contains("Vision       tcp://192.0.2.10:29868")
+        );
+
+        // CLI flag overrides config and reports source "cli".
+        let cli_report = plan(
+            arguments(
+                dir,
+                &core,
+                &profile,
+                &configured,
+                &["--vision-endpoint", "192.0.2.20"],
+            ),
+            &configured,
+            vec![device([12, 0], false)],
+        )
+        .unwrap();
+        let cli_json = serde_json::to_value(&cli_report).unwrap();
+        assert_eq!(cli_json["vision_endpoint"], "tcp://192.0.2.20:29868");
+        assert_eq!(cli_json["setting_sources"]["vision_endpoint"], "cli");
+        assert!(
+            cli_report
+                .to_string()
+                .contains("Vision       tcp://192.0.2.20:29868")
+        );
     }
 }

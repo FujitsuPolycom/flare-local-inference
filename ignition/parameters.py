@@ -1450,8 +1450,22 @@ class VisionParameters(ParameterGroup):
         scope=ParameterScope.COMBINE,
         help="prepare no vision encoder and reject images; its weights and scratch become KV pages",
     )
+    offload_encoder: bool = param(
+        False,
+        flag="--offload-vision",
+        group="advanced options",
+        enabled_attr="separable_encoder",
+        scope=ParameterScope.COMBINE,
+        help="omit local vision encoder weights and publish externally encoded BF16 image features via --vision-endpoint",
+    )
     # Capability flag declared by recipes whose vision encoder can be omitted at preparation time.
     separable_encoder: bool = False
+    # Per-rank device bytes of vision encoder weights reclaimed when the local encoder is omitted.
+    vision_weights_bytes: int = 0
+
+    def __post_init__(self):
+        if type(self.vision_weights_bytes) is not int or self.vision_weights_bytes < 0:
+            raise ValueError("vision_weights_bytes must be a nonnegative integer")
 
     def effective_image_concurrency(self, max_concurrency: int) -> int:
         if self.language_model_only:
@@ -1488,12 +1502,16 @@ class VisionParameters(ParameterGroup):
     def resolve(self, args: Any, configuration: Any, alias: str,
                 context: ParameterContext) -> VisionParameters:
         resolved = super().resolve(args, configuration, alias, context)
-        if (
-            resolved.language_model_only
-            and resolved.image_concurrency is not None
-            and "--image-concurrency" not in context.explicit_flags
-        ):
-            resolved = replace(resolved, image_concurrency=None)
+        if resolved.language_model_only and resolved.offload_encoder:
+            lm_explicit = "--language-model-only" in context.explicit_flags
+            offload_explicit = "--offload-vision" in context.explicit_flags
+            if offload_explicit and not lm_explicit:
+                resolved = replace(resolved, language_model_only=False)
+            elif lm_explicit and not offload_explicit:
+                resolved = replace(resolved, offload_encoder=False)
+        if resolved.language_model_only:
+            if resolved.image_concurrency is not None and "--image-concurrency" not in context.explicit_flags:
+                resolved = replace(resolved, image_concurrency=None)
         return resolved
 
     def from_manifest(self, values: Mapping[str, Any]) -> VisionParameters:
@@ -1518,6 +1536,10 @@ class VisionParameters(ParameterGroup):
     def validate(self, context: ParameterContext) -> None:
         alias = context.alias
         assert context.root is not None
+        if self.language_model_only and self.offload_encoder:
+            raise UsageError("--language-model-only and --offload-vision cannot both be enabled")
+        if self.offload_encoder and not self.separable_encoder:
+            raise UsageError(f"--offload-vision: {alias} prepares no separable vision encoder")
         if self.language_model_only:
             if not self.separable_encoder:
                 raise UsageError(f"--language-model-only: {alias} prepares no separable vision encoder")
@@ -1527,6 +1549,12 @@ class VisionParameters(ParameterGroup):
         if self.image_concurrency is not None:
             if type(self.image_concurrency) is not int or not 1 <= self.image_concurrency <= context.root.max_concurrency:
                 raise UsageError("--image-concurrency requires a vision model and must be 1 through max concurrency")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (self.language_model_only or self.offload_encoder) and self.vision_weights_bytes > 0:
+            return max(0, weights_bytes - self.vision_weights_bytes)
+        return weights_bytes
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         assert context.root is not None
@@ -1544,7 +1572,10 @@ class VisionParameters(ParameterGroup):
                         options.append(f"--image-concurrency {slots}")
                         break
             if self.separable_encoder and self.image_concurrency is None:
-                candidate = replace(context.root, vision=replace(self, language_model_only=True, image_concurrency=None))
+                candidate = replace(
+                    context.root,
+                    vision=replace(self, language_model_only=True, offload_encoder=False, image_concurrency=None),
+                )
                 if attempt(candidate) is not None:
                     options.append("--language-model-only")
         return options
@@ -1555,6 +1586,10 @@ class VisionParameters(ParameterGroup):
                 raise UsageError(
                     f"{context.recipe.name} benchmark graphs prepare no vision encoder; --image-concurrency does not apply"
                 )
+            if self.offload_encoder or "--offload-vision" in context.explicit_flags:
+                raise UsageError(
+                    f"{context.recipe.name} benchmark graphs prepare no vision encoder; --offload-vision does not apply"
+                )
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         assert context.root is not None
@@ -1563,19 +1598,26 @@ class VisionParameters(ParameterGroup):
         ]
         if self.separable_encoder:
             entries.append(("language_model_only", ParameterScope.COMBINE, bool(self.language_model_only)))
+            if self.offload_encoder:
+                entries.append(("offload_encoder", ParameterScope.COMBINE, True))
         return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         assert context.root is not None
         if self.language_model_only:
             return ["--language-model-only"]
-        return ["--image-concurrency", str(self.effective_image_concurrency(context.root.max_concurrency))]
+        args = ["--image-concurrency", str(self.effective_image_concurrency(context.root.max_concurrency))]
+        if self.offload_encoder:
+            args.append("--offload-vision")
+        return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         concurrency = context.root.max_concurrency if context is not None and context.root is not None else 4
         result: dict[str, Any] = {"image_concurrency": self.effective_image_concurrency(concurrency)}
         if self.separable_encoder:
             result["language_model_only"] = self.language_model_only
+            if self.offload_encoder:
+                result["offload_encoder"] = True
         return result
 
     def status_parts(self, context: ParameterContext) -> list[str]:
@@ -1583,6 +1625,8 @@ class VisionParameters(ParameterGroup):
         parts = [f"images {self.effective_image_concurrency(context.root.max_concurrency)}"]
         if self.language_model_only:
             parts.append("language model only")
+        elif self.offload_encoder:
+            parts.append("offloaded vision")
         return parts
 
 

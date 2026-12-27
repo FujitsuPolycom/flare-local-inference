@@ -632,6 +632,13 @@ impl Bootstrap {
             wake_from_config,
             model.contract.is_diffusion_only(),
         )?;
+        let vision_endpoint = Some(optional_text("vision_endpoint")?)
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|endpoint| {
+                super::parse_vision_endpoint(&endpoint)
+                    .map_err(|msg| crate::Error::admission(crate::AdmissionError::Invalid, msg))
+            })
+            .transpose()?;
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -639,6 +646,7 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            vision_endpoint,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -2918,5 +2926,118 @@ mod tests {
             .video_feature_token = None;
         assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
         assert_eq!(proc.cached_glm_markers(), Some(cached));
+    }
+
+    #[test]
+    fn bootstrap_load_parses_and_validates_vision_endpoint() {
+        use crate::model::contract::GraphOperation;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-bootstrap-vision-ep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..64)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = asset(
+            "tokenizer.json",
+            tokenizer.to_string(false).unwrap().as_bytes(),
+        );
+        let template_asset = asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.prepared_sequence_tokens = 2048;
+        model.limits = SchedulerLimits {
+            request_slots: 1,
+            max_active: 1,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 512,
+            pages: 64,
+            snapshots: 40,
+        };
+        model.eos_token_ids = vec![0];
+        model.contract.graphs.retain(|graph| {
+            graph.kind != GraphOperation::Speculative && graph.graph.split('-').nth(1) == Some("1")
+        });
+        let mut manifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        let base = json!({
+            "identity": "11".repeat(32),
+            "model_id": "bootstrap-vision-ep",
+            "max_sequence_tokens": model.prepared_sequence_tokens,
+            "prefill_chunk_size": model.limits.prefill_chunk_size,
+            "pages": model.limits.pages,
+            "snapshots": model.limits.snapshots,
+            "model_contract": model.contract,
+            "sampling_defaults": model.sampling_defaults,
+            "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+            "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset}
+        });
+
+        // Omitted and blank endpoints normalize to None.
+        assert_eq!(
+            Bootstrap::load(&base.to_string(), &manifest)
+                .unwrap()
+                .server
+                .vision_endpoint,
+            None
+        );
+        for empty in [json!(""), json!("   ")] {
+            let mut cfg = base.clone();
+            cfg["vision_endpoint"] = empty;
+            assert_eq!(
+                Bootstrap::load(&cfg.to_string(), &manifest)
+                    .unwrap()
+                    .server
+                    .vision_endpoint,
+                None
+            );
+        }
+
+        // Valid endpoints trim whitespace, fill default port 29868, and normalize to tcp://.
+        for (raw, expected) in [
+            (" 192.0.2.10:29868 ", "tcp://192.0.2.10:29868"),
+            ("tcp://192.0.2.10", "tcp://192.0.2.10:29868"),
+            ("[::1]:29869", "tcp://[::1]:29869"),
+        ] {
+            let mut cfg = base.clone();
+            cfg["vision_endpoint"] = json!(raw);
+            assert_eq!(
+                Bootstrap::load(&cfg.to_string(), &manifest)
+                    .unwrap()
+                    .server
+                    .vision_endpoint
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+
+        // Invalid scheme and non-string values fail closed.
+        for invalid in [json!("http://192.0.2.10:29868"), json!(null), json!(29868)] {
+            let mut cfg = base.clone();
+            cfg["vision_endpoint"] = invalid;
+            assert!(Bootstrap::load(&cfg.to_string(), &manifest).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

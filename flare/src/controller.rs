@@ -1934,6 +1934,9 @@ fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json:
         config["wake_on_request"] = settings.wake_on_request.into();
         config["wake_on_request_from_config"] = true.into();
     }
+    if let Some(endpoint) = &settings.vision_endpoint {
+        config["vision_endpoint"] = endpoint.clone().into();
+    }
 }
 
 #[cfg(test)]
@@ -4184,5 +4187,18 @@ mod download_root_workflow_tests {
         apply_settings_to_server_config(&empty_settings, &mut empty_json);
         assert!(empty_json.get("sleep_on_idle_seconds").is_none());
         assert!(empty_json.get("wake_on_request").is_none());
+        assert!(empty_json.get("vision_endpoint").is_none());
+
+        let vision_cfg =
+            Configuration::parse("[server]\nvision_endpoint = '192.0.2.10:29868'\n").unwrap();
+        let vision_settings = Settings::resolve(
+            vision_cfg,
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut vision_json = serde_json::json!({});
+        apply_settings_to_server_config(&vision_settings, &mut vision_json);
+        assert_eq!(vision_json["vision_endpoint"], "tcp://192.0.2.10:29868");
     }
 }

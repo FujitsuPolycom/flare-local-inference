@@ -1646,6 +1646,7 @@ fn vision_upload_selects_source_image_independently_of_destination_feature_offse
         interpolation_indices: (0..8).map(|i| [i, i + 1, i + 2, i + 3]).collect(),
         interpolation_weights: vec![[0.25; 4]; 8],
         cu_seqlens: vec![0, 4, 8],
+        precomputed_features: None,
     };
     for (image, destination) in [(0, 0), (1, 1), (1, 0)] {
         let staging = crate::frontend::images::packing::prepare(
@@ -1685,11 +1686,11 @@ fn vision_upload_selects_source_image_independently_of_destination_feature_offse
 #[cfg(feature = "images")]
 #[test]
 fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixels() {
-    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, GraphKind, InputBinding, SamplingMode};
+    use crate::execution::Dtype;
     use crate::frontend::images::{ImageGeometry, ProcessedImages};
     use crate::model::contract::{
         GraphContract, GraphOperation, ImageLayoutKind, ImagePreparationKind, ImageTokenLayout,
-        InputIndexing, PreparedContract, ValueBinding, ValueSource,
+        PreparedContract, ValueSource,
     };
 
     let mut base_config = config();
@@ -1714,15 +1715,6 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
         span: None,
             video_feature_token: None,
         });
-    let scalar_binding = |name: &str, source: ValueSource, tensor: &str| ValueBinding {
-        buffer: name.into(),
-        source,
-        indexing: InputIndexing::Scalar,
-        value_offset: 0,
-        padding: 0,
-        tensor: tensor.into(),
-        parameter: String::new(),
-    };
     contract.graphs.push(GraphContract {
         graph: "vision-1-16".into(),
         kind: GraphOperation::Vision,
@@ -1757,87 +1749,22 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
 
     let build_manifest = |pixel_rows: usize, pixel_width: usize| {
         let mut m = base_manifest.clone();
-        let mut address = m
-            .buffers
-            .iter()
-            .map(|b| (b.address + b.nbytes).next_multiple_of(8))
-            .max()
-            .unwrap_or(0x10000);
-        let mut host = m.input_frame_bytes;
-        let frame_offset = m.graphs[0].input_bindings[0].clone();
-        let seq_offset = m.graphs[0].input_bindings[1].clone();
-        let mut bindings = vec![frame_offset, seq_offset];
-        for (name, dtype, shape) in [
-            ("vision_slot", Dtype::Int64, vec![1]),
-            ("vision_generation", Dtype::Int64, vec![1]),
-            ("vision_feature_slot", Dtype::Int32, vec![1]),
-            ("vision_pixel_values", Dtype::Float32, vec![pixel_rows, pixel_width]),
-            ("vision_position_ids", Dtype::Int64, vec![16, 2]),
-            ("vision_cu_seqlens", Dtype::Int32, vec![2]),
-            ("vision_num_patches", Dtype::Int32, vec![1]),
-            ("vision_num_features", Dtype::Int32, vec![1]),
-            ("vision_feature_offset", Dtype::Int32, vec![1]),
-        ] {
-            if let Some(existing) = m
-                .graphs
-                .iter()
-                .flat_map(|g| &g.input_bindings)
-                .find(|b| b.buffer_name == name)
-                .cloned()
-            {
-                bindings.push(existing);
-                continue;
-            }
-            let nbytes = shape.iter().product::<usize>() * dtype.size();
-            let mut stride = 1;
-            let mut strides: Vec<_> = shape
-                .iter()
-                .rev()
-                .map(|n| {
-                    let s = stride;
-                    stride *= n;
-                    s
-                })
-                .collect();
-            strides.reverse();
-            m.buffers.push(BufferDescriptor {
-                name: name.into(),
-                address,
-                nbytes,
-                dtype,
-                shape,
-                strides,
-            });
-            bindings.push(InputBinding {
-                buffer_name: name.into(),
-                host_offset: host,
-                nbytes,
-            });
-            address += nbytes.next_multiple_of(8);
-            host += nbytes.next_multiple_of(8);
-        }
-        m.input_frame_bytes = host;
-        let next_handle = m.graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
-        m.graphs.push(GraphDescriptor {
-            name: "vision-1-16".into(),
-            kind: GraphKind::Vision,
-            sampling_mode: SamplingMode::General,
-            handle: next_handle,
-            batch_capacity: 1,
-            token_capacity: 16,
-            prefill_capacity: 0,
-            packed_token_capacity: 0,
-            draft_tokens: 0,
-            confidence_width: 0,
-            estimated_duration_ns: 1000,
-            input_bindings: bindings,
-            output_bindings: vec![],
-            tuned_bindings: vec![],
-            grammar_delivery: false,
-        });
-        for (index, graph) in m.graphs.iter_mut().enumerate() {
-            graph.handle = index + 1;
-        }
+        append_vision_graph(
+            &mut m,
+            "vision-1-16",
+            16,
+            &[
+                ("vision_slot", Dtype::Int64, vec![1]),
+                ("vision_generation", Dtype::Int64, vec![1]),
+                ("vision_feature_slot", Dtype::Int32, vec![1]),
+                ("vision_pixel_values", Dtype::Float32, vec![pixel_rows, pixel_width]),
+                ("vision_position_ids", Dtype::Int64, vec![16, 2]),
+                ("vision_cu_seqlens", Dtype::Int32, vec![2]),
+                ("vision_num_patches", Dtype::Int32, vec![1]),
+                ("vision_num_features", Dtype::Int32, vec![1]),
+                ("vision_feature_offset", Dtype::Int32, vec![1]),
+            ],
+        );
         m
     };
 
@@ -1858,6 +1785,7 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
         interpolation_indices: vec![],
         interpolation_weights: vec![],
         cu_seqlens: vec![0, 16],
+        precomputed_features: None,
     };
     let staged = crate::frontend::images::packing::prepare(
         &legacy_config,
@@ -4075,4 +4003,1096 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             "validate_prompt must reject ({max_new}, {plp}, {po})"
         );
     }
+}
+
+#[cfg(feature = "images")]
+fn scalar_binding(name: &str, source: ValueSource, tensor: &str) -> ValueBinding {
+    ValueBinding {
+        buffer: name.into(),
+        source,
+        indexing: InputIndexing::Scalar,
+        value_offset: 0,
+        padding: 0,
+        tensor: tensor.into(),
+        parameter: String::new(),
+    }
+}
+
+#[cfg(feature = "images")]
+fn append_vision_graph(
+    manifest: &mut crate::execution::ExecutionManifest,
+    name: &str,
+    token_capacity: usize,
+    specs: &[(&str, crate::execution::Dtype, Vec<usize>)],
+) {
+    use crate::execution::{
+        BufferDescriptor, GraphDescriptor, GraphKind, InputBinding, SamplingMode,
+    };
+    let mut address = manifest
+        .buffers
+        .iter()
+        .map(|b| (b.address + b.nbytes).next_multiple_of(8))
+        .max()
+        .unwrap_or(0x10000);
+    let mut host = manifest.input_frame_bytes;
+    let frame_offset = manifest.graphs[0].input_bindings[0].clone();
+    let seq_offset = manifest.graphs[0].input_bindings[1].clone();
+    let mut bindings = vec![frame_offset, seq_offset];
+    for (buf_name, dtype, shape) in specs {
+        if let Some(existing) = manifest
+            .graphs
+            .iter()
+            .flat_map(|g| &g.input_bindings)
+            .find(|b| b.buffer_name == *buf_name)
+            .cloned()
+        {
+            bindings.push(existing);
+            continue;
+        }
+        let nbytes = shape.iter().product::<usize>() * dtype.size();
+        let mut stride = 1;
+        let mut strides: Vec<_> = shape
+            .iter()
+            .rev()
+            .map(|n| {
+                let s = stride;
+                stride *= n;
+                s
+            })
+            .collect();
+        strides.reverse();
+        manifest.buffers.push(BufferDescriptor {
+            name: (*buf_name).into(),
+            address,
+            nbytes,
+            dtype: *dtype,
+            shape: shape.clone(),
+            strides,
+        });
+        bindings.push(InputBinding {
+            buffer_name: (*buf_name).into(),
+            host_offset: host,
+            nbytes,
+        });
+        address += nbytes.next_multiple_of(8);
+        host += nbytes.next_multiple_of(8);
+    }
+    manifest.input_frame_bytes = host;
+    manifest.graphs.push(GraphDescriptor {
+        name: name.into(),
+        kind: GraphKind::Vision,
+        sampling_mode: SamplingMode::General,
+        handle: manifest.graphs.len() + 1,
+        batch_capacity: 1,
+        token_capacity,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1000,
+        input_bindings: bindings,
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+        grammar_delivery: false,
+    });
+    for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+}
+
+#[cfg(feature = "images")]
+fn offloaded_vision_contract_and_base() -> (ModelConfig, crate::execution::ExecutionManifest) {
+    use crate::model::contract::{
+        GraphContract, GraphOperation, ImageLayoutKind, ImagePreparationKind, ImageTokenLayout,
+        ValueSource,
+    };
+    let mut cfg = config();
+    cfg.contract
+        .graphs
+        .retain(|g| !matches!(g.kind, GraphOperation::Speculative | GraphOperation::Mixed));
+    let base_manifest = manifest(&cfg);
+    cfg.contract.vision = VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 16,
+        max_images: 2,
+        patches_per_feature: 9,
+        patch_capacities: vec![36],
+        patch_features: 0,
+    };
+    cfg.contract.frontend.image_layout = Some(ImageLayoutKind::DeepseekRowMajor);
+    cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::DeepseekRowMajor);
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 42,
+        span: None,
+        video_feature_token: None,
+    });
+    cfg.contract.graphs.push(GraphContract {
+        graph: "vision36".into(),
+        kind: GraphOperation::Vision,
+        state_rows_per_request: 1,
+        inputs: vec![
+            scalar_binding("vision_slot", ValueSource::RequestSlot, ""),
+            scalar_binding("vision_generation", ValueSource::RequestGeneration, ""),
+            scalar_binding("vision_feature_slot", ValueSource::ImageFeatureSlot, ""),
+            scalar_binding(
+                "vision_feature_values",
+                ValueSource::ImageTensor,
+                "vision_feature_values",
+            ),
+            scalar_binding(
+                "vision_num_features",
+                ValueSource::ImageTensor,
+                "vision_num_features",
+            ),
+            scalar_binding(
+                "vision_feature_offset",
+                ValueSource::ImageTensor,
+                "vision_feature_offset",
+            ),
+        ],
+        state: vec![],
+        outputs: vec![],
+        pending_token: None,
+        draft_cursor: None,
+        tuned_bindings: vec![],
+        embedding_tables: vec![],
+    });
+    (cfg, base_manifest)
+}
+
+#[cfg(all(feature = "images", feature = "server"))]
+#[test]
+fn offloaded_vision_contract_packs_features_and_validates_manifest_invariants() {
+    use crate::execution::Dtype;
+    use crate::frontend::images::{ImageGeometry, ProcessedImages};
+    use crate::model::contract::{
+        GraphContract, GraphOperation, ImageLayoutKind, ImagePreparationKind, ValueSource,
+    };
+
+    let (cfg, base_manifest) = offloaded_vision_contract_and_base();
+    let build_manifest = |feature_dtype: Dtype, feature_shape: Vec<usize>| {
+        let mut m = base_manifest.clone();
+        append_vision_graph(
+            &mut m,
+            "vision36",
+            36,
+            &[
+                ("vision_slot", Dtype::Int32, vec![1]),
+                ("vision_generation", Dtype::Int64, vec![1]),
+                ("vision_feature_slot", Dtype::Int32, vec![1]),
+                ("vision_feature_values", feature_dtype, feature_shape),
+                ("vision_num_features", Dtype::Int32, vec![1]),
+                ("vision_feature_offset", Dtype::Int32, vec![1]),
+            ],
+        );
+        m
+    };
+
+    // Valid [4, 16] BF16 offloaded vision manifest.
+    let valid_manifest = build_manifest(Dtype::Bfloat16, vec![4, 16]);
+    valid_manifest.validate().unwrap();
+    assert_eq!(
+        crate::model::packing::offloaded_vision_hidden_dim(&cfg, &valid_manifest).unwrap(),
+        Some(16)
+    );
+    let mut inputs = Inputs::new(&cfg, &valid_manifest).unwrap();
+    let bf16 = [0x80u8, 0x3F].repeat(4 * 16);
+    let images = ProcessedImages {
+        geometry: vec![ImageGeometry {
+            height: 84,
+            width: 84,
+            grid_thw: [1, 6, 6],
+            patches: 36,
+            tokens: 4,
+        }],
+        precomputed_features: Some(bf16.clone()),
+        ..Default::default()
+    };
+    let req = crate::scheduler::RequestHandle {
+        slot: 0,
+        generation: 1,
+    };
+    inputs
+        .pack_vision_step(36, &cfg, req, 0, &images, 0, 2)
+        .unwrap();
+    let staged = inputs.uploads();
+    assert_eq!(
+        staged
+            .iter()
+            .find(|u| u.buffer == "vision_feature_values")
+            .unwrap()
+            .bytes,
+        bf16.as_slice()
+    );
+
+    // Payload mismatches: wrong width, missing precomputed_features on offloaded core,
+    // and precomputed_features on a local pixel core.
+    let mut wrong_width = images.clone();
+    wrong_width.precomputed_features = Some([0x80u8, 0x3F].repeat(4 * 8));
+    assert!(inputs.pack_vision_step(36, &cfg, req, 0, &wrong_width, 0, 0).is_err());
+    let mut missing_features = images.clone();
+    missing_features.precomputed_features = None;
+    assert!(inputs.pack_vision_step(36, &cfg, req, 0, &missing_features, 0, 0).is_err());
+
+    let mut local_cfg = cfg.clone();
+    local_cfg.contract.graphs.last_mut().unwrap().inputs = vec![
+        scalar_binding("vision_slot", ValueSource::RequestSlot, ""),
+        scalar_binding("vision_generation", ValueSource::RequestGeneration, ""),
+        scalar_binding("vision_feature_slot", ValueSource::ImageFeatureSlot, ""),
+        scalar_binding("vision_pixel_values", ValueSource::ImageTensor, "vision_pixel_values"),
+        scalar_binding("vision_num_features", ValueSource::ImageTensor, "vision_num_features"),
+        scalar_binding("vision_feature_offset", ValueSource::ImageTensor, "vision_feature_offset"),
+    ];
+    let mut local_manifest = base_manifest.clone();
+    append_vision_graph(
+        &mut local_manifest,
+        "vision36",
+        36,
+        &[
+            ("vision_slot", Dtype::Int32, vec![1]),
+            ("vision_generation", Dtype::Int64, vec![1]),
+            ("vision_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_pixel_values", Dtype::Float32, vec![36, 588]),
+            ("vision_num_features", Dtype::Int32, vec![1]),
+            ("vision_feature_offset", Dtype::Int32, vec![1]),
+        ],
+    );
+    let mut local_inputs = Inputs::new(&local_cfg, &local_manifest).unwrap();
+    assert!(
+        local_inputs
+            .pack_vision_step(36, &local_cfg, req, 0, &images, 0, 0)
+            .is_err()
+    );
+
+    // Local pixel Qwen layout rejects vision_num_features.
+    assert!(
+        crate::frontend::images::packing::tensor_layout(
+            ImageLayoutKind::Qwen,
+            &local_cfg.contract.vision,
+            "vision_num_features",
+            36,
+        )
+        .is_err()
+    );
+
+    // Invalid dtype, rank, capacity, zero width, and >10 MiB wire-cap buffer rejections.
+    for (dtype, shape) in [
+        (Dtype::Float32, vec![4, 16]),
+        (Dtype::Bfloat16, vec![64]),
+        (Dtype::Bfloat16, vec![3, 16]),
+        (Dtype::Bfloat16, vec![4, 0]),
+        (Dtype::Bfloat16, vec![512, 16384]),
+    ] {
+        let bad = build_manifest(dtype, shape.clone());
+        assert!(
+            crate::model::packing::offloaded_vision_hidden_dim(&cfg, &bad).is_err(),
+            "expected rejection for ({dtype:?}, {shape:?})"
+        );
+    }
+
+    // Extra pixel-only ImageTensor on an offloaded graph is rejected.
+    let mut extra_cfg = cfg.clone();
+    extra_cfg
+        .contract
+        .graphs
+        .last_mut()
+        .unwrap()
+        .inputs
+        .push(scalar_binding(
+            "vision_position_ids",
+            ValueSource::ImageTensor,
+            "vision_position_ids",
+        ));
+    let mut extra_manifest = base_manifest.clone();
+    append_vision_graph(
+        &mut extra_manifest,
+        "vision36",
+        36,
+        &[
+            ("vision_slot", Dtype::Int32, vec![1]),
+            ("vision_generation", Dtype::Int64, vec![1]),
+            ("vision_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_feature_values", Dtype::Bfloat16, vec![4, 16]),
+            ("vision_position_ids", Dtype::Int64, vec![36, 2]),
+            ("vision_num_features", Dtype::Int32, vec![1]),
+            ("vision_feature_offset", Dtype::Int32, vec![1]),
+        ],
+    );
+    assert!(
+        crate::model::packing::offloaded_vision_hidden_dim(&extra_cfg, &extra_manifest).is_err()
+    );
+
+    // Single-graph mixed pixel + feature binding is rejected.
+    let mut mixed_one_cfg = cfg.clone();
+    mixed_one_cfg
+        .contract
+        .graphs
+        .last_mut()
+        .unwrap()
+        .inputs
+        .push(scalar_binding(
+            "vision_pixel_values",
+            ValueSource::ImageTensor,
+            "vision_pixel_values",
+        ));
+    assert!(
+        crate::model::packing::offloaded_vision_hidden_dim(&mixed_one_cfg, &valid_manifest).is_err()
+    );
+
+    // Multi-graph invariants: differing hidden_dim, cross-graph pixel+feature, and missing binding.
+    let mut two_cfg = cfg.clone();
+    two_cfg.contract.vision.patch_capacities = vec![36, 72];
+    let mut second = two_cfg.contract.graphs.last().unwrap().clone();
+    second.graph = "vision72".into();
+    second.inputs[3].buffer = "vision_feature_values_72".into();
+    two_cfg.contract.graphs.push(second);
+    let mut diff_dim_manifest = valid_manifest.clone();
+    append_vision_graph(
+        &mut diff_dim_manifest,
+        "vision72",
+        72,
+        &[
+            ("vision_slot", Dtype::Int32, vec![1]),
+            ("vision_generation", Dtype::Int64, vec![1]),
+            ("vision_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_feature_values_72", Dtype::Bfloat16, vec![8, 32]),
+            ("vision_num_features", Dtype::Int32, vec![1]),
+            ("vision_feature_offset", Dtype::Int32, vec![1]),
+        ],
+    );
+    assert!(
+        crate::model::packing::offloaded_vision_hidden_dim(&two_cfg, &diff_dim_manifest).is_err()
+    );
+
+    let mut cross_pixel_cfg = cfg.clone();
+    cross_pixel_cfg.contract.vision.patch_capacities = vec![36, 72];
+    cross_pixel_cfg.contract.graphs.push(GraphContract {
+        graph: "vision72".into(),
+        kind: GraphOperation::Vision,
+        state_rows_per_request: 1,
+        inputs: vec![
+            scalar_binding("vision_slot", ValueSource::RequestSlot, ""),
+            scalar_binding("vision_generation", ValueSource::RequestGeneration, ""),
+            scalar_binding("vision_feature_slot", ValueSource::ImageFeatureSlot, ""),
+            scalar_binding("vision_pixel_values", ValueSource::ImageTensor, "vision_pixel_values"),
+        ],
+        state: vec![],
+        outputs: vec![],
+        pending_token: None,
+        draft_cursor: None,
+        tuned_bindings: vec![],
+        embedding_tables: vec![],
+    });
+    let mut cross_manifest = valid_manifest.clone();
+    append_vision_graph(
+        &mut cross_manifest,
+        "vision72",
+        72,
+        &[
+            ("vision_slot", Dtype::Int32, vec![1]),
+            ("vision_generation", Dtype::Int64, vec![1]),
+            ("vision_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_pixel_values", Dtype::Float32, vec![72, 768]),
+        ],
+    );
+    assert!(
+        crate::model::packing::offloaded_vision_hidden_dim(&cross_pixel_cfg, &cross_manifest)
+            .is_err()
+    );
+
+    let mut omit_second_cfg = cross_pixel_cfg;
+    omit_second_cfg.contract.graphs.last_mut().unwrap().inputs.pop();
+    assert!(
+        crate::model::packing::offloaded_vision_hidden_dim(&omit_second_cfg, &cross_manifest)
+            .is_err()
+    );
+
+    // Unsupported preparation profiles and video-enabled contracts fail closed.
+    for profile in [
+        ImagePreparationKind::Radio,
+        ImagePreparationKind::PaddedGrid,
+        ImagePreparationKind::Step,
+    ] {
+        let mut unsupported = cfg.clone();
+        unsupported.contract.frontend.image_preparation = Some(profile);
+        assert!(
+            crate::model::packing::offloaded_vision_hidden_dim(&unsupported, &valid_manifest)
+                .is_err(),
+            "expected rejection for {profile:?}"
+        );
+    }
+    let mut video_cfg = cfg.clone();
+    video_cfg
+        .contract
+        .frontend
+        .image_tokens
+        .as_mut()
+        .unwrap()
+        .video_feature_token = Some(43);
+    assert!(crate::model::packing::offloaded_vision_hidden_dim(&video_cfg, &valid_manifest).is_err());
+
+    // Fail-closed startup: omitting --vision-endpoint on an offloaded core fails immediately.
+    let frontend = std::sync::Arc::new(crate::server::output::tests::frontend(&["a", "b"]));
+    let err = crate::server::ModelRuntime::start_with_executor_and_vision_endpoint(
+        valid_manifest,
+        cfg,
+        4,
+        16,
+        frontend,
+        crate::scheduler::PolicyConfig::default(),
+        crate::scheduler::DiffusionPolicyConfig::default(),
+        None,
+        |_manifest| -> crate::Result<crate::execution::RankExecutor> {
+            unreachable!("startup must fail before creating an executor")
+        },
+    )
+    .err()
+    .expect("offloaded vision core without --vision-endpoint must fail startup");
+    assert!(
+        err.message.to_string().contains("--vision-endpoint"),
+        "{}",
+        err.message
+    );
+}
+
+#[cfg(all(feature = "images", feature = "server"))]
+#[tokio::test]
+async fn offloaded_vision_runtime_uploads_sidecar_features_isolates_failures_and_validates_modes() {
+    use crate::cache::ConditioningEvent;
+    use crate::execution::{
+        CompletionRecord, Dtype, ExecutionManifest, ExecutionTiming, FrameCompletion, GraphKind,
+        TokenVector, Upload,
+    };
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource, PreparedImageInput,
+        RgbImage,
+    };
+    use crate::server::{GenerationEvent, ModelRuntime, Prompt};
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Slot {
+        consumed: i64,
+        generated: i64,
+        max_new_tokens: i64,
+    }
+
+    struct MockVisionExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        pending: VecDeque<FrameCompletion>,
+        slots: Vec<Slot>,
+        vision_uploads: Arc<Mutex<Vec<HashMap<String, Vec<u8>>>>>,
+    }
+
+    impl MockVisionExecutor {
+        fn new(
+            manifest: ExecutionManifest,
+            vision_uploads: Arc<Mutex<Vec<HashMap<String, Vec<u8>>>>>,
+        ) -> Self {
+            let cap = manifest.request_capacity();
+            Self {
+                manifest,
+                next_fence: 1,
+                pending: VecDeque::new(),
+                slots: vec![Slot::default(); cap],
+                vision_uploads,
+            }
+        }
+    }
+
+    impl crate::server::RuntimeExecutor for MockVisionExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            self.pending.is_empty()
+        }
+
+        fn next_fence(&self) -> crate::Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(self.next_fence))
+        }
+
+        fn submit_step(
+            &mut self,
+            graph_index: usize,
+            uploads: &[Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> crate::Result<Option<crate::cache::Fence>> {
+            let fence = crate::cache::Fence(self.next_fence);
+            self.next_fence += 1;
+            let mut map: HashMap<String, Vec<u8>> = HashMap::new();
+            for u in uploads {
+                let buf = self.manifest.buffer(u.buffer)?;
+                let entry = map
+                    .entry(u.buffer.to_owned())
+                    .or_insert_with(|| vec![0u8; buf.nbytes]);
+                entry[u.offset..u.offset + u.bytes.len()].copy_from_slice(u.bytes);
+            }
+            let kind = self.manifest.graphs[graph_index].kind;
+            let cap = self.manifest.request_capacity();
+            let mut records = vec![CompletionRecord::default(); cap];
+            let make_vec = |tok: i64| {
+                let mut tokens = vec![-1; self.manifest.completion_token_capacity];
+                let emitted = if tok >= 0 {
+                    tokens[0] = tok;
+                    1
+                } else {
+                    0
+                };
+                Some(TokenVector {
+                    emitted_count: emitted,
+                    verification_width: 1,
+                    tokens,
+                    ..Default::default()
+                })
+            };
+            match kind {
+                GraphKind::Init | GraphKind::Restore => {
+                    let count =
+                        i32::from_le_bytes(map["admission_count"][..4].try_into().unwrap()) as usize;
+                    for r in 0..count {
+                        let slot = i32::from_le_bytes(
+                            map["admission_slots"][r * 4..r * 4 + 4].try_into().unwrap(),
+                        ) as usize;
+                        let generation = i64::from_le_bytes(
+                            map["admission_generations"][r * 8..r * 8 + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let max_new = i64::from_le_bytes(
+                            map["admission_max_new_tokens"][slot * 8..slot * 8 + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        self.slots[slot] = Slot {
+                            consumed: 0,
+                            generated: 0,
+                            max_new_tokens: max_new,
+                        };
+                        records[slot] = CompletionRecord {
+                            status: 1,
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            token_id: -1,
+                            vector: make_vec(-1),
+                            ..Default::default()
+                        };
+                    }
+                }
+                GraphKind::Vision => {
+                    let slot =
+                        i32::from_le_bytes(map["vision_slot"][..4].try_into().unwrap()) as usize;
+                    let generation =
+                        i64::from_le_bytes(map["vision_generation"][..8].try_into().unwrap());
+                    self.vision_uploads.lock().unwrap().push(map);
+                    let st = &self.slots[slot];
+                    records[slot] = CompletionRecord {
+                        status: 1,
+                        generation,
+                        submission_sequence: fence.0 as i64,
+                        consumed_tokens: st.consumed,
+                        generated_tokens: st.generated,
+                        token_id: -1,
+                        vector: make_vec(-1),
+                        ..Default::default()
+                    };
+                }
+                GraphKind::Prefill | GraphKind::Decode | GraphKind::Resume => {
+                    let live =
+                        i32::from_le_bytes(map["live_rows"][..4].try_into().unwrap()) as usize;
+                    for r in 0..live {
+                        let slot = i32::from_le_bytes(
+                            map["row_slot_ids"][r * 4..r * 4 + 4].try_into().unwrap(),
+                        ) as usize;
+                        let generation = i64::from_le_bytes(
+                            map["row_generations"][r * 8..r * 8 + 8].try_into().unwrap(),
+                        );
+                        let st = &mut self.slots[slot];
+                        let sample = if kind == GraphKind::Prefill {
+                            let qlen = i32::from_le_bytes(
+                                map["query_lengths"][r * 4..r * 4 + 4].try_into().unwrap(),
+                            ) as i64;
+                            st.consumed += qlen;
+                            i32::from_le_bytes(
+                                map["sample_enabled"][r * 4..r * 4 + 4].try_into().unwrap(),
+                            ) != 0
+                        } else {
+                            if kind == GraphKind::Decode {
+                                st.consumed += 1;
+                            }
+                            true
+                        };
+                        let tok = if sample {
+                            st.generated += 1;
+                            1
+                        } else {
+                            -1
+                        };
+                        let finished = sample && st.generated >= st.max_new_tokens;
+                        records[slot] = CompletionRecord {
+                            status: if finished { 2 } else { 1 },
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: st.consumed,
+                            generated_tokens: st.generated,
+                            token_id: tok,
+                            vector: make_vec(tok),
+                            ..Default::default()
+                        };
+                    }
+                }
+                GraphKind::Snapshot => {
+                    let live =
+                        i32::from_le_bytes(map["live_rows"][..4].try_into().unwrap()) as usize;
+                    for r in 0..live {
+                        let slot = i32::from_le_bytes(
+                            map["row_slot_ids"][r * 4..r * 4 + 4].try_into().unwrap(),
+                        ) as usize;
+                        let generation = i64::from_le_bytes(
+                            map["row_generations"][r * 8..r * 8 + 8].try_into().unwrap(),
+                        );
+                        let st = &self.slots[slot];
+                        records[slot] = CompletionRecord {
+                            status: 1,
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: st.consumed,
+                            generated_tokens: st.generated,
+                            token_id: -1,
+                            vector: make_vec(-1),
+                            ..Default::default()
+                        };
+                    }
+                }
+                other => panic!("unexpected graph kind {other:?}"),
+            }
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(1000);
+            self.pending.push_back(FrameCompletion {
+                fence,
+                graph_index,
+                records: records.into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                speculative_survival: None,
+                proposal_confidence: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                timing: ExecutionTiming {
+                    gpu_ns,
+                    wall_ns: 1000,
+                    queued: false,
+                    readiness: None,
+                    grammar_wait_ns: None,
+                },
+            });
+            Ok(Some(fence))
+        }
+
+        fn poll(&mut self) -> crate::Result<Option<FrameCompletion>> {
+            Ok(self.pending.pop_front())
+        }
+
+        fn park(&self) -> bool {
+            false
+        }
+
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+        fn close(&mut self) -> crate::Shutdown {
+            self.pending.clear();
+            crate::Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let make_prompt = |tokens: Vec<u32>,
+                       conditioned_inputs: Vec<PreparedImageInput>,
+                       conditioning: Vec<ConditioningEvent>| Prompt {
+        tokens,
+        message_boundaries: Vec::new(),
+        data: PromptData::default(),
+        conditioned_inputs,
+        conditioning,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 1,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: false,
+        cache_salt: None,
+        cache_write_policy: Default::default(),
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: false,
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+    };
+
+    // (a) End-to-end offloaded image request uploads exact BF16 features from the sidecar.
+    let (mut cfg, base_manifest) = offloaded_vision_contract_and_base();
+    cfg.contract.vision.patch_capacities = vec![900];
+    cfg.contract.vision.features_per_request = 256;
+    cfg.contract.graphs.last_mut().unwrap().graph = "vision900".into();
+    let mut offloaded_manifest = base_manifest.clone();
+    append_vision_graph(
+        &mut offloaded_manifest,
+        "vision900",
+        900,
+        &[
+            ("vision_slot", Dtype::Int32, vec![1]),
+            ("vision_generation", Dtype::Int64, vec![1]),
+            ("vision_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_feature_values", Dtype::Bfloat16, vec![100, 16]),
+            ("vision_num_features", Dtype::Int32, vec![1]),
+            ("vision_feature_offset", Dtype::Int32, vec![1]),
+        ],
+    );
+    let processor = Arc::new(
+        ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits::for_vision(&cfg.contract.vision, cfg.limits.max_sequence_tokens).unwrap(),
+        )
+        .unwrap(),
+    );
+    let rgb = Arc::new(RgbImage::new(84, 84, vec![90u8; 84 * 84 * 3]).unwrap());
+    let desc = processor.describe_image(&rgb).unwrap();
+    let tokens_needed = desc.geometry.tokens;
+    let expected_bf16: Vec<u8> = (0..tokens_needed * 16)
+        .flat_map(|i| {
+            if i % 2 == 0 {
+                [0x80u8, 0x3F]
+            } else {
+                [0x00u8, 0x40]
+            }
+        })
+        .collect();
+    let server_bf16 = expected_bf16.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sidecar_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut hdr = [0u8; 28];
+        stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(&hdr[0..8], b"FLV1REQ\0");
+        let nbytes = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
+        let mut rgb_in = vec![0u8; nbytes];
+        stream.read_exact(&mut rgb_in).unwrap();
+        let mut rsp = Vec::with_capacity(36 + server_bf16.len());
+        rsp.extend_from_slice(b"FLV1RSP\0");
+        rsp.extend_from_slice(&hdr[8..16]);
+        rsp.extend_from_slice(&(tokens_needed as u32).to_le_bytes());
+        rsp.extend_from_slice(&16u32.to_le_bytes());
+        rsp.extend_from_slice(&1u32.to_le_bytes());
+        rsp.extend_from_slice(&0u64.to_le_bytes());
+        rsp.extend_from_slice(&server_bf16);
+        stream.write_all(&rsp).unwrap();
+    });
+
+    let frontend = Arc::new(crate::server::output::tests::frontend(&["a", "b"]));
+    let vision_uploads = Arc::new(Mutex::new(Vec::new()));
+    let uploads_exec = vision_uploads.clone();
+    let runtime = ModelRuntime::start_with_executor_and_vision_endpoint(
+        offloaded_manifest.clone(),
+        cfg.clone(),
+        8,
+        32,
+        frontend.clone(),
+        crate::scheduler::PolicyConfig::default(),
+        crate::scheduler::DiffusionPolicyConfig::default(),
+        Some(format!("tcp://{addr}")),
+        move |m| Ok(MockVisionExecutor::new(m, uploads_exec)),
+    )
+    .unwrap();
+
+    let prepared = PreparedImageInput::new(
+        ImageInput {
+            description: desc.clone(),
+            source: ImageSource::Decoded(rgb.clone()),
+        },
+        1..1 + tokens_needed,
+        0..tokens_needed,
+        processor.clone(),
+    );
+    let mut prompt_tokens = vec![1u32];
+    prompt_tokens.extend(std::iter::repeat_n(42u32, tokens_needed));
+    prompt_tokens.push(1u32);
+    let mut prompt = make_prompt(
+        prompt_tokens,
+        vec![prepared],
+        vec![ConditioningEvent {
+            position: 1,
+            identity: desc.identity,
+        }],
+    );
+    prompt.data.positions = (0..prompt.tokens.len()).map(|i| [i as i64; 3]).collect();
+    prompt.data.vision_token_indices = prompt
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| if t == 42 { (i - 1) as i32 } else { -1 })
+        .collect();
+
+    let mut stream = runtime.generate(prompt).unwrap();
+    let mut saw_finished = false;
+    while let Some(ev) = stream.events.recv().await {
+        match ev {
+            GenerationEvent::Finished { .. } => {
+                saw_finished = true;
+                break;
+            }
+            GenerationEvent::Error(e) => panic!("offloaded vision generation failed: {e}"),
+            _ => {}
+        }
+    }
+    assert!(saw_finished);
+    sidecar_thread.join().unwrap();
+    let recorded = vision_uploads.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        &recorded[0]["vision_feature_values"][..expected_bf16.len()],
+        expected_bf16.as_slice()
+    );
+    assert_eq!(
+        i32::from_le_bytes(recorded[0]["vision_num_features"][..4].try_into().unwrap()),
+        tokens_needed as i32
+    );
+    assert_eq!(
+        i32::from_le_bytes(recorded[0]["vision_feature_offset"][..4].try_into().unwrap()),
+        0
+    );
+    assert!(runtime.close().drained);
+
+    // (b) Sidecar error retires only the image request while a concurrent text request completes.
+    let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    let err_thread = std::thread::spawn(move || {
+        let (mut stream, _) = err_listener.accept().unwrap();
+        let mut hdr = [0u8; 28];
+        stream.read_exact(&mut hdr).unwrap();
+        let nbytes = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
+        let mut rgb_in = vec![0u8; nbytes];
+        let _ = stream.read_exact(&mut rgb_in);
+        let msg = b"encoder failed";
+        let mut rsp = Vec::with_capacity(20 + msg.len());
+        rsp.extend_from_slice(b"FLV1ERR\0");
+        rsp.extend_from_slice(&hdr[8..16]);
+        rsp.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        rsp.extend_from_slice(msg);
+        let _ = stream.write_all(&rsp);
+    });
+    let err_runtime = ModelRuntime::start_with_executor_and_vision_endpoint(
+        offloaded_manifest,
+        cfg,
+        8,
+        32,
+        frontend.clone(),
+        crate::scheduler::PolicyConfig::default(),
+        crate::scheduler::DiffusionPolicyConfig::default(),
+        Some(format!("tcp://{err_addr}")),
+        move |m| Ok(MockVisionExecutor::new(m, Arc::new(Mutex::new(Vec::new())))),
+    )
+    .unwrap();
+    let bad_prepared = PreparedImageInput::new(
+        ImageInput {
+            description: desc.clone(),
+            source: ImageSource::Decoded(rgb),
+        },
+        1..1 + tokens_needed,
+        0..tokens_needed,
+        processor,
+    );
+    let mut bad_tokens = vec![1u32];
+    bad_tokens.extend(std::iter::repeat_n(42u32, tokens_needed));
+    let mut img_prompt = make_prompt(
+        bad_tokens,
+        vec![bad_prepared],
+        vec![ConditioningEvent {
+            position: 1,
+            identity: desc.identity,
+        }],
+    );
+    img_prompt.data.positions = (0..img_prompt.tokens.len()).map(|i| [i as i64; 3]).collect();
+    img_prompt.data.vision_token_indices = img_prompt
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| if t == 42 { (i - 1) as i32 } else { -1 })
+        .collect();
+    let mut text_prompt = make_prompt(vec![1, 1, 1], Vec::new(), Vec::new());
+    text_prompt.data.positions = (0..3).map(|i| [i as i64; 3]).collect();
+    text_prompt.data.vision_token_indices = vec![-1; 3];
+
+    let mut img_gen = err_runtime.generate(img_prompt).unwrap();
+    let mut text_gen = err_runtime.generate(text_prompt).unwrap();
+    let mut img_failed = false;
+    while let Some(ev) = img_gen.events.recv().await {
+        if let GenerationEvent::Error(err) = ev {
+            assert!(err.to_string().contains("encoder failed"), "{err}");
+            img_failed = true;
+            break;
+        }
+    }
+    let mut text_finished = false;
+    while let Some(ev) = text_gen.events.recv().await {
+        match ev {
+            GenerationEvent::Finished { .. } => {
+                text_finished = true;
+                break;
+            }
+            GenerationEvent::Error(e) => panic!("concurrent text request failed: {e}"),
+            _ => {}
+        }
+    }
+    assert!(img_failed && text_finished);
+    assert!(err_runtime.healthy());
+    err_thread.join().unwrap();
+    assert!(err_runtime.close().drained);
+
+    // (c) Non-offloaded core accepts Some(vision_endpoint) cleanly without contacting it.
+    let mut text_cfg = config();
+    text_cfg.contract.graphs.retain(|g| {
+        !matches!(
+            g.kind,
+            crate::model::contract::GraphOperation::Speculative
+                | crate::model::contract::GraphOperation::Mixed
+        )
+    });
+    let mut text_manifest = manifest(&text_cfg);
+    for (idx, g) in text_manifest.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+    let text_runtime = ModelRuntime::start_with_executor_and_vision_endpoint(
+        text_manifest,
+        text_cfg,
+        8,
+        32,
+        frontend,
+        crate::scheduler::PolicyConfig::default(),
+        crate::scheduler::DiffusionPolicyConfig::default(),
+        Some("tcp://127.0.0.1:29868".into()),
+        move |m| Ok(MockVisionExecutor::new(m, Arc::new(Mutex::new(Vec::new())))),
+    )
+    .unwrap();
+    let mut plain = make_prompt(vec![1, 1], Vec::new(), Vec::new());
+    plain.data.positions = vec![[0; 3], [1; 3]];
+    plain.data.vision_token_indices = vec![-1; 2];
+    let mut plain_gen = text_runtime.generate(plain).unwrap();
+    let mut plain_done = false;
+    while let Some(ev) = plain_gen.events.recv().await {
+        match ev {
+            GenerationEvent::Finished { .. } => {
+                plain_done = true;
+                break;
+            }
+            GenerationEvent::Error(e) => panic!("plain text generation failed: {e}"),
+            _ => {}
+        }
+    }
+    assert!(plain_done);
+    assert!(text_runtime.close().drained);
+
+    // (d) Diffusion-only core binding offloaded vision features fails closed at startup.
+    let (mut diff_manifest, mut diff_cfg) =
+        crate::server::test_diffusion_vision_manifest_and_config(1, vec![], 200, 512);
+    diff_cfg
+        .contract
+        .graphs
+        .retain(|g| g.kind != crate::model::contract::GraphOperation::Vision);
+    diff_manifest.graphs.retain(|g| g.kind != GraphKind::Vision);
+    diff_cfg
+        .contract
+        .graphs
+        .push(crate::model::contract::GraphContract {
+            graph: "vision64_offload".into(),
+            kind: crate::model::contract::GraphOperation::Vision,
+            state_rows_per_request: 1,
+            inputs: vec![
+                scalar_binding("vision_offload_slot", ValueSource::RequestSlot, ""),
+                scalar_binding(
+                    "vision_offload_generation",
+                    ValueSource::RequestGeneration,
+                    "",
+                ),
+                scalar_binding(
+                    "vision_offload_feature_slot",
+                    ValueSource::ImageFeatureSlot,
+                    "",
+                ),
+                scalar_binding(
+                    "vision_offload_features",
+                    ValueSource::ImageTensor,
+                    "vision_feature_values",
+                ),
+                scalar_binding(
+                    "vision_offload_num_features",
+                    ValueSource::ImageTensor,
+                    "vision_num_features",
+                ),
+                scalar_binding(
+                    "vision_offload_feature_offset",
+                    ValueSource::ImageTensor,
+                    "vision_feature_offset",
+                ),
+            ],
+            state: vec![],
+            outputs: vec![],
+            pending_token: None,
+            draft_cursor: None,
+            tuned_bindings: vec![],
+            embedding_tables: vec![],
+        });
+    append_vision_graph(
+        &mut diff_manifest,
+        "vision64_offload",
+        64,
+        &[
+            ("vision_offload_slot", Dtype::Int64, vec![1]),
+            ("vision_offload_generation", Dtype::Int64, vec![1]),
+            ("vision_offload_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_offload_features", Dtype::Bfloat16, vec![16, 16]),
+            ("vision_offload_num_features", Dtype::Int32, vec![1]),
+            ("vision_offload_feature_offset", Dtype::Int32, vec![1]),
+        ],
+    );
+    let err = crate::server::DiffusionRuntime::start_with_executor(
+        &diff_manifest,
+        diff_cfg,
+        4,
+        16,
+        crate::scheduler::DiffusionPolicyConfig::default(),
+        || -> crate::Result<crate::server::MockDiffusionExecutor> {
+            unreachable!("diffusion startup must fail before creating an executor")
+        },
+    )
+    .err()
+    .expect("diffusion-only offloaded vision must fail startup");
+    assert!(
+        err.message
+            .to_string()
+            .contains("diffusion-only cores do not support offloaded vision feature graphs"),
+        "{}",
+        err.message
+    );
 }

@@ -459,3 +459,115 @@ def test_recipe_declared_speculative_method_metadata_cli_display_and_planning():
     with pytest.raises(UsageError, match="does not prepare this proposal method"):
         undeclared = replace(params, speculation=replace(spec, method="other-method"))
         undeclared.validate(ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], root=undeclared, defaults=params))
+
+
+def test_offload_vision_parameter_validation_weight_deduction_and_round_trip(monkeypatch):
+    monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
+    alpha, _, plain = _recipes()
+    vision_bytes = 970_506_240
+    offload_alpha = replace(
+        alpha,
+        parameters=replace(
+            alpha.parameters,
+            vision=VisionParameters(separable_encoder=True, vision_weights_bytes=vision_bytes),
+        ),
+    )
+    model = ResolvedModel(offload_alpha, offload_alpha.checkpoints[0])
+    base_weights = offload_alpha.weights_bytes(offload_alpha.checkpoints[0], 1, offload_alpha.parameters)
+
+    # --offload-vision parses, deducts vision_weights_bytes, keeps image concurrency, and round-trips manifest + CLI.
+    args = parse_args(["export", "alpha-1b", "--offload-vision", "--image-concurrency", "2"], recipes=(offload_alpha,))
+    resolved = preparation.resolve_parameters(model, args)
+    assert resolved.vision is not None
+    assert resolved.vision.offload_encoder is True
+    assert resolved.vision.language_model_only is False
+    assert resolved.vision.effective_image_concurrency(resolved.max_concurrency) == 2
+    assert offload_alpha.weights_bytes(offload_alpha.checkpoints[0], 1, resolved) == base_weights - vision_bytes
+
+    plan = planning.plan(offload_alpha, offload_alpha.checkpoints[0], (_gpu(0),), selected=(0,), parameters=resolved)
+    assert plan.offload_vision is True
+    assert plan.language_model_only is False
+    assert plan.image_concurrency == 2
+    assert plan.weights_bytes == base_weights - vision_bytes
+    config = BasePreparationConfig(**common_preparation_kwargs(
+        plan, compile_forwards=False, kernel_cache=None, retain_graphs=True,
+    ))
+    assert config.offload_vision is True
+    assert config.language_model_only is False
+
+    manifest = rebuild_manifest.from_plan(SimpleNamespace(directory=None), plan)
+    encoded = json_format.ParseDict(manifest, proto.PreparationManifest())
+    decoded = proto.PreparationManifest.FromString(encoded.SerializeToString(deterministic=True))
+    by_key = {p.key: p for p in decoded.parameters}
+    assert by_key["offload_encoder"].scope == proto.PREPARATION_PARAMETER_SCOPE_COMBINE
+    assert by_key["offload_encoder"].value.bool_value is True
+    assert "--offload-vision" in manifest["reproduction_args"]
+    reparsed_args = parse_args(manifest["reproduction_args"][1:], recipes=(offload_alpha,))
+    reparsed_params = preparation.resolve_parameters(model, reparsed_args)
+    assert reparsed_params.vision is not None and reparsed_params.vision.offload_encoder is True
+    hydrated = offload_alpha.parameters.from_manifest({"offload_encoder": True, "image_concurrency": 2})
+    assert hydrated.vision is not None and hydrated.vision.offload_encoder is True
+
+    # --language-model-only also deducts vision_weights_bytes and clamps at zero.
+    lm_args = parse_args(["export", "alpha-1b", "--language-model-only"], recipes=(offload_alpha,))
+    lm_resolved = preparation.resolve_parameters(model, lm_args)
+    assert offload_alpha.weights_bytes(offload_alpha.checkpoints[0], 1, lm_resolved) == base_weights - vision_bytes
+    assert lm_resolved.vision.adjust_weights_bytes(100, ParameterContext(recipe=offload_alpha, root=lm_resolved)) == 0
+
+    # --language-model-only and --offload-vision are mutually exclusive.
+    both_args = parse_args(["export", "alpha-1b", "--language-model-only", "--offload-vision"], recipes=(offload_alpha,))
+    with pytest.raises(UsageError, match="--language-model-only and --offload-vision cannot both be enabled"):
+        preparation.resolve_parameters(model, both_args)
+
+    # Recipes without separable_encoder reject direct offload_encoder validation.
+    non_separable = replace(
+        alpha,
+        parameters=replace(alpha.parameters, vision=VisionParameters(separable_encoder=False)),
+    )
+    bad_params = replace(non_separable.parameters, vision=VisionParameters(separable_encoder=False, offload_encoder=True))
+    with pytest.raises(UsageError, match="prepares no separable vision encoder"):
+        bad_params.validate(ParameterContext(recipe=non_separable, checkpoint=non_separable.checkpoints[0], root=bad_params))
+
+    # benchmark_language_model_only recipes reject --offload-vision for ignition bench.
+    bench_recipe = replace(offload_alpha, benchmark_language_model_only=True)
+    offload_only = replace(resolved, vision=replace(resolved.vision, image_concurrency=None))
+    with pytest.raises(UsageError, match="--offload-vision does not apply"):
+        offload_only.validate_for_benchmark(
+            SimpleNamespace(),
+            ParameterContext(recipe=bench_recipe, checkpoint=bench_recipe.checkpoints[0], root=offload_only, command="bench"),
+        )
+
+    # Negative vision_weights_bytes is rejected at construction.
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        VisionParameters(separable_encoder=True, vision_weights_bytes=-1)
+    assert plain.parameters.vision is None
+
+    # to_dict, status_parts, and capacity_relief_options handle offload_encoder cleanly.
+    ctx = ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=resolved)
+    assert resolved.vision.to_dict(ctx)["offload_encoder"] is True
+    assert "offloaded vision" in resolved.vision.status_parts(ctx)
+    default_ctx = ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=offload_alpha.parameters)
+    assert "offload_encoder" not in offload_alpha.parameters.vision.to_dict(default_ctx)
+    offload_default_ic = replace(resolved, vision=replace(resolved.vision, image_concurrency=None))
+    relief = offload_default_ic.vision.capacity_relief_options(
+        lambda candidate: candidate if candidate.vision.language_model_only and not candidate.vision.offload_encoder else None,
+        ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=offload_default_ic),
+    )
+    assert relief == ["--language-model-only"]
+
+    # Rebuild transitions between --offload-vision and --language-model-only clear the inherited mode.
+    to_lm = parse_args(["export", "alpha-1b", "--language-model-only"], recipes=(offload_alpha,))
+    rebuilt_lm = resolved.resolve(
+        to_lm, None, "alpha-1b",
+        ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=resolved, defaults=offload_alpha.parameters, explicit_flags=frozenset({"--language-model-only"})),
+    )
+    rebuilt_lm.validate(ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=rebuilt_lm, defaults=offload_alpha.parameters))
+    assert rebuilt_lm.vision.language_model_only is True and rebuilt_lm.vision.offload_encoder is False
+
+    to_offload = parse_args(["export", "alpha-1b", "--offload-vision"], recipes=(offload_alpha,))
+    rebuilt_offload = rebuilt_lm.resolve(
+        to_offload, None, "alpha-1b",
+        ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=rebuilt_lm, defaults=offload_alpha.parameters, explicit_flags=frozenset({"--offload-vision"})),
+    )
+    rebuilt_offload.validate(ParameterContext(recipe=offload_alpha, checkpoint=offload_alpha.checkpoints[0], root=rebuilt_offload, defaults=offload_alpha.parameters))
+    assert rebuilt_offload.vision.offload_encoder is True and rebuilt_offload.vision.language_model_only is False

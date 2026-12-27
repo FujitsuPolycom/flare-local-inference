@@ -453,6 +453,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "vision_endpoint"): '"tcp://192.0.2.10:29868"',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",
@@ -533,6 +534,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
 
     with pytest.raises(UsageError, match="api_key and api_key_file"):
         load(tmp_path, '[server]\napi_key = "a"\napi_key_file = "/tmp/b"\n')
+    for good_ep in ("", "192.0.2.10:29868", "tcp://192.0.2.10", "tcp://[::1]:29868"):
+        assert load(tmp_path, f'[server]\nvision_endpoint = "{good_ep}"\n').get("server.vision_endpoint").value == good_ep
+    for bad_ep in ("http://192.0.2.10:29868", "tcp://192.0.2.10:0", "tcp://192.0.2.10:29868/extra", "tcp://", "bad host:29868"):
+        with pytest.raises(UsageError, match="vision_endpoint"):
+            load(tmp_path, f'[server]\nvision_endpoint = "{bad_ep}"\n')
     for bad_origin in ('["*"]', '["null"]', '["http://localhost:3000/path"]', '["http://[fe80::1%eth0]:8000"]', '[123]'):
         with pytest.raises(UsageError, match="allowed_origins"):
             load(tmp_path, f'[server]\nallowed_origins = {bad_origin}\n')

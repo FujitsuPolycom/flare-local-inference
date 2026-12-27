@@ -1778,6 +1778,7 @@ impl ModelRuntime {
                 diffusion_policy,
                 log_to_stderr,
                 None,
+                None,
             )
         }
     }
@@ -1794,6 +1795,7 @@ impl ModelRuntime {
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
         log_to_stderr: bool,
         graph_cost_cache: Option<super::GraphCostCacheLocation>,
+        vision_endpoint: Option<String>,
     ) -> std::result::Result<Self, super::StartFailure> {
         #[cfg(all(feature = "runtime-core", target_os = "linux"))]
         let graph_cost_cache = match &peers {
@@ -1835,6 +1837,7 @@ impl ModelRuntime {
             input_store,
             log_to_stderr,
             graph_cost_cache,
+            vision_endpoint,
             move |manifest, worker_metrics| {
                 validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())?;
                 // Open the host prefix store before RankExecutor::new starts any
@@ -1903,6 +1906,36 @@ impl ModelRuntime {
         E: RuntimeExecutor,
         F: FnOnce(ExecutionManifest) -> Result<E> + Send + 'static,
     {
+        Self::start_with_executor_and_vision_endpoint(
+            manifest,
+            config,
+            queue_capacity,
+            event_capacity,
+            frontend,
+            policy,
+            diffusion_policy,
+            None,
+            make_executor,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_executor_and_vision_endpoint<E, F>(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        vision_endpoint: Option<String>,
+        make_executor: F,
+    ) -> std::result::Result<Self, super::StartFailure>
+    where
+        E: RuntimeExecutor,
+        F: FnOnce(ExecutionManifest) -> Result<E> + Send + 'static,
+    {
         Self::start_with_runtime_executor(
             manifest,
             config,
@@ -1917,6 +1950,7 @@ impl ModelRuntime {
             None,
             false,
             None,
+            vision_endpoint,
             move |manifest, _| Ok((make_executor(manifest)?, None)),
         )
     }
@@ -1936,6 +1970,7 @@ impl ModelRuntime {
         input_store: Option<flare_selene::input::InputStore>,
         log_to_stderr: bool,
         graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)>,
+        vision_endpoint: Option<String>,
         make_executor: F,
     ) -> std::result::Result<Self, super::StartFailure>
     where
@@ -1948,8 +1983,34 @@ impl ModelRuntime {
             + 'static,
     {
         #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
-        let _ = (log_to_stderr, graph_cost_cache);
+        let _ = graph_cost_cache;
         crate::model::catalog::validate(&config, &manifest)?;
+        let offloaded_hidden_dim = crate::model::offloaded_vision_hidden_dim(&config, &manifest)?;
+        let vision_sidecar = match (offloaded_hidden_dim, vision_endpoint.as_deref()) {
+            (Some(hidden_dim), Some(endpoint)) => {
+                let client = crate::frontend::images::vision_sidecar::VisionSidecarClient::new(
+                    endpoint,
+                )
+                .map_err(|error| Error::execution(ExecutionError::Manifest, error.to_string()))?;
+                Some((client, hidden_dim))
+            }
+            (Some(_), None) => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "prepared core uses an offloaded vision encoder and requires --vision-endpoint tcp://host:port (or [server] vision_endpoint in config.toml)",
+                )
+                .into());
+            }
+            (None, Some(_)) => {
+                if log_to_stderr {
+                    eprintln!(
+                        "warning: --vision-endpoint is configured, but this core includes a local vision encoder or has no vision encoder; ignoring --vision-endpoint"
+                    );
+                }
+                None
+            }
+            (None, None) => None,
+        };
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
@@ -2221,7 +2282,10 @@ impl ModelRuntime {
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
-                    worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
+                    worker.image_preparation = Some(ImagePreparation::with_sidecar(
+                        worker_input_store,
+                        vision_sidecar,
+                    ));
                 }
                 // Narrow affinity only after RankExecutor, host offload (including the
                 // shared KV-codec and disk threads), and image preparation have started
@@ -2833,15 +2897,29 @@ pub(super) struct ImagePreparation {
     receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
     undrained: Arc<AtomicBool>,
+    sidecar_abort: Option<crate::frontend::images::vision_sidecar::VisionSidecarAbort>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ImagePreparation {
     pub(super) fn new(store: Option<flare_selene::input::InputStore>) -> Self {
+        Self::with_sidecar(store, None)
+    }
+
+    pub(super) fn with_sidecar(
+        store: Option<flare_selene::input::InputStore>,
+        mut vision_sidecar: Option<(
+            crate::frontend::images::vision_sidecar::VisionSidecarClient,
+            usize,
+        )>,
+    ) -> Self {
         let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (results, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let undrained = Arc::new(AtomicBool::new(false));
+        let sidecar_abort = vision_sidecar
+            .as_ref()
+            .map(|(client, _)| client.abort_handle());
         let worker_stop = stop.clone();
         let worker_undrained = undrained.clone();
         let thread = thread::spawn(move || {
@@ -2853,7 +2931,19 @@ impl ImagePreparation {
                     Ok(None)
                 } else {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        image.materialize_cached(store.as_ref()).map(Some)
+                        if let Some((client, hidden_dim)) = vision_sidecar.as_mut() {
+                            image
+                                .materialize_offloaded_cached(
+                                    store.as_ref(),
+                                    *hidden_dim,
+                                    client,
+                                    &worker_stop,
+                                    &cancelled,
+                                )
+                                .map(Some)
+                        } else {
+                            image.materialize_cached(store.as_ref()).map(Some)
+                        }
                     })) {
                         Ok(result) => result,
                         Err(_) => Err(Error::execution(
@@ -2865,6 +2955,9 @@ impl ImagePreparation {
                 if matches!(prepared, Err(Error::Execution(ExecutionError::Drain(_)))) {
                     worker_undrained.store(true, Ordering::Release);
                 }
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if results.send((handle, prepared)).is_err() {
                     break;
                 }
@@ -2875,6 +2968,7 @@ impl ImagePreparation {
             receiver: Some(receiver),
             stop,
             undrained,
+            sidecar_abort,
             thread: Some(thread),
         }
     }
@@ -2904,6 +2998,9 @@ impl ImagePreparation {
 
     pub(super) fn close(&mut self, shutdown: &mut Shutdown) {
         self.stop.store(true, Ordering::Release);
+        if let Some(abort) = &self.sidecar_abort {
+            abort.abort();
+        }
         self.sender.take();
         self.receiver.take();
         if let Some(thread) = self.thread.take()
@@ -2933,6 +3030,9 @@ impl ImagePreparation {
 impl Drop for ImagePreparation {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(abort) = &self.sidecar_abort {
+            abort.abort();
+        }
         self.sender.take();
         self.receiver.take();
         if let Some(thread) = self.thread.take()

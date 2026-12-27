@@ -123,6 +123,9 @@ pub(crate) fn prepare(
         return Err("invalid destination vision feature extent".into());
     }
     i32::try_from(destination_feature_offset).map_err(|_| "vision feature offset exceeds int32")?;
+    if let Some(bf16_bytes) = images.precomputed_features.as_deref() {
+        return precomputed(config, handle, images, image, destination_feature_offset, bf16_bytes);
+    }
     match config.contract.frontend.image_layout
         .ok_or("image layout is not prepared")? {
         ImageLayoutKind::Bracketed => bracketed(config, handle, images, image, destination_feature_offset),
@@ -134,6 +137,56 @@ pub(crate) fn prepare(
         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
     }
+}
+
+fn precomputed(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+    bf16_bytes: &[u8],
+) -> Result<UploadBatch> {
+    if images.geometry.len() != 1 || image != 0 {
+        return Err("precomputed vision features require a single-image batch".into());
+    }
+    let geometry = &images.geometry[0];
+    let capacity = *config
+        .contract
+        .vision
+        .patch_capacities
+        .last()
+        .ok_or("missing vision capacities")?;
+    if geometry.tokens == 0
+        || geometry.patches == 0
+        || geometry.patches > capacity
+        || geometry.tokens > i32::MAX as usize
+        || handle.slot as usize >= config.limits.max_active
+        || handle.generation == 0
+        || handle.generation > i64::MAX as u64
+    {
+        return Err("invalid precomputed vision graph input extent".into());
+    }
+    let min_stride = geometry
+        .tokens
+        .checked_mul(2)
+        .ok_or("precomputed vision feature byte extent overflows")?;
+    if bf16_bytes.is_empty()
+        || bf16_bytes.len() > super::vision_sidecar::MAX_RESPONSE_BYTES
+        || !bf16_bytes.len().is_multiple_of(min_stride)
+        || !super::vision_sidecar::bf16_all_finite(bf16_bytes)
+    {
+        return Err("invalid precomputed vision feature payload".into());
+    }
+    let mut staging = UploadBatch::default();
+    staging.put("vision_feature_values", 0, bf16_bytes.iter().copied());
+    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
+    staging.i32(
+        "vision_feature_offset",
+        0,
+        [destination_feature_offset as i32],
+    );
+    Ok(staging)
 }
 
 fn merged_grid(
@@ -765,6 +818,7 @@ mod tests {
                 interpolation_indices: vec![],
                 interpolation_weights: vec![],
                 cu_seqlens: vec![0, 18],
+                precomputed_features: None,
             };
             let batch = bracketed(&config, handle, &images, 0, 5).unwrap();
             let uploads = batch.uploads();
@@ -1106,6 +1160,7 @@ mod tests {
             interpolation_indices: vec![[0, 1, 2, 3]; patches],
             interpolation_weights: vec![[0.25; 4]; patches],
             cu_seqlens: vec![0, patches as i32],
+            precomputed_features: None,
         };
 
         // Per-pair Qwen video or still image: T=1, H=4, W=4 -> 16 patches, 4 features, cu_seqlens [0, 16].
@@ -1175,6 +1230,7 @@ mod tests {
             interpolation_indices: vec![],
             interpolation_weights: vec![],
             cu_seqlens: vec![0, patches as i32],
+            precomputed_features: None,
         };
 
         let chunk = make_images([1, 4, 4], 16, 4);
@@ -1211,5 +1267,70 @@ mod tests {
                 bad.geometry[0].grid_thw
             );
         }
+    }
+
+    #[test]
+    fn precomputed_features_pack_bf16_tensor_and_reject_invalid_payloads() {
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::DeepseekRowMajor);
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 1024,
+            max_images: 4,
+            patches_per_feature: 9,
+            patch_capacities: vec![9216],
+            patch_features: 0,
+        };
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let bf16 = [0x80u8, 0x3F].repeat(4 * 8); // 4 tokens x 8 hidden BF16
+        let images = ProcessedImages {
+            geometry: vec![ImageGeometry {
+                height: 84,
+                width: 84,
+                grid_thw: [1, 6, 6],
+                patches: 36,
+                tokens: 4,
+            }],
+            precomputed_features: Some(bf16.clone()),
+            ..Default::default()
+        };
+        let batch = prepare(&config, handle, &images, 0, 12).unwrap();
+        let uploads = batch.uploads();
+        let bytes = |name: &str| -> &[u8] {
+            &uploads
+                .iter()
+                .find(|entry| entry.buffer == name)
+                .unwrap_or_else(|| panic!("missing upload {name}"))
+                .bytes
+        };
+        assert_eq!(bytes("vision_feature_values"), bf16.as_slice());
+        assert_eq!(
+            i32::from_le_bytes(bytes("vision_num_features")[..4].try_into().unwrap()),
+            4
+        );
+        assert_eq!(
+            i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap()),
+            12
+        );
+        assert!(uploads.iter().all(|u| u.buffer != "vision_pixel_values"));
+
+        // Non-finite BF16 (NaN) must be rejected.
+        let mut with_nan = images.clone();
+        with_nan.precomputed_features = Some([0xC0u8, 0x7F].repeat(4 * 8));
+        assert!(prepare(&config, handle, &with_nan, 0, 0).is_err());
+
+        // Byte count not divisible by tokens * 2 must be rejected.
+        let mut unaligned = images.clone();
+        unaligned.precomputed_features = Some([0x80u8, 0x3F].repeat(4 * 8 + 1));
+        assert!(prepare(&config, handle, &unaligned, 0, 0).is_err());
+
+        // Empty payload must be rejected.
+        let mut empty = images.clone();
+        empty.precomputed_features = Some(Vec::new());
+        assert!(prepare(&config, handle, &empty, 0, 0).is_err());
     }
 }

@@ -42,6 +42,12 @@ pub use config::Bootstrap;
 #[cfg(feature = "runtime-core")]
 pub(crate) use config::{PreloadedFrontend, preload_frontend};
 pub use dashboard::view;
+#[cfg(test)]
+pub(crate) use diffusion_runtime::tests::{
+    MockDiffusionExecutor, test_diffusion_vision_manifest_and_config,
+};
+#[cfg(test)]
+pub(crate) use runtime::RuntimeExecutor;
 pub use diffusion_runtime::{
     DecodedAudio, DecodedImage, DecodedVideo, DiffusionEvent, DiffusionGeneration,
     DiffusionRequest, DiffusionRuntime,
@@ -171,6 +177,9 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Optional external vision encoder sidecar endpoint (`tcp://host:port` or `host:port`)
+    /// required by cores prepared with `--offload-vision`.
+    pub vision_endpoint: Option<String>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -194,8 +203,17 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            vision_endpoint: None,
         }
     }
+}
+
+/// Validates and normalizes a vision sidecar endpoint (`tcp://host[:port]`, `host[:port]`, or
+/// IPv6 `[::1][:port]`, default port `29868`) into a canonical `tcp://host:port` URI.
+pub fn parse_vision_endpoint(endpoint: &str) -> std::result::Result<String, String> {
+    let normalized = crate::frontend::images::vision_sidecar::parse_endpoint(endpoint)
+        .map_err(|err| err.to_string())?;
+    Ok(format!("tcp://{normalized}"))
 }
 #[derive(Clone)]
 pub(crate) enum ServingRuntime {
@@ -1084,6 +1102,7 @@ impl Server {
                     config.diffusion_scheduling_policy,
                     config.log_to_stderr,
                     graph_cost_cache,
+                    config.vision_endpoint.clone(),
                 )?
             });
             ServingRuntime::Text {

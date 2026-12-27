@@ -36,8 +36,111 @@ struct BoundGraph {
     prefill: usize,
 }
 
+/// Maximum byte extent of a `vision_feature_values` buffer matching the sidecar wire cap (10 MiB).
+const MAX_VISION_FEATURE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Returns the declared feature row width (`hidden_dim`) when the prepared core's `Vision` graphs
+/// bind precomputed `vision_feature_values` tensors instead of raw `vision_pixel_values`.
+pub(crate) fn offloaded_vision_hidden_dim(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+) -> Result<Option<usize>> {
+    let mut vision_graphs = 0usize;
+    let mut offloaded_graphs = 0usize;
+    let mut saw_features: Option<usize> = None;
+    let mut saw_pixels = false;
+    for graph in &manifest.graphs {
+        if graph.kind != GraphKind::Vision {
+            continue;
+        }
+        vision_graphs += 1;
+        let semantics = config.contract.graph(&graph.name)?;
+        let mut graph_features = false;
+        let mut graph_extra_tensors = false;
+        for binding in &semantics.inputs {
+            if binding.source != ValueSource::ImageTensor {
+                continue;
+            }
+            if binding.tensor == "vision_feature_values" {
+                let buffer = manifest.buffer(&binding.buffer)?;
+                let min_features = graph
+                    .token_capacity
+                    .div_ceil(config.contract.vision.patches_per_feature.max(1));
+                let elements = buffer.nbytes / buffer.dtype.size();
+                if buffer.dtype != Dtype::Bfloat16
+                    || buffer.shape.len() != 2
+                    || buffer.shape[0] < min_features
+                    || buffer.shape[1] == 0
+                    || buffer.shape[0].checked_mul(buffer.shape[1]) != Some(elements)
+                    || buffer.nbytes > MAX_VISION_FEATURE_BYTES
+                {
+                    return Err("vision_feature_values buffer shape, dtype, or size is invalid".into());
+                }
+                let hidden = buffer.shape[1];
+                if saw_features.is_some_and(|prev| prev != hidden) {
+                    return Err(
+                        "vision_feature_values hidden dimension differs across vision graphs"
+                            .into(),
+                    );
+                }
+                saw_features = Some(hidden);
+                graph_features = true;
+            } else if binding.tensor == "vision_pixel_values" {
+                saw_pixels = true;
+            } else if !matches!(
+                binding.tensor.as_str(),
+                "vision_num_features" | "vision_feature_offset"
+            ) {
+                graph_extra_tensors = true;
+            }
+        }
+        if graph_features {
+            if graph_extra_tensors {
+                return Err(
+                    "offloaded vision graph may only bind vision_feature_values, vision_num_features, and vision_feature_offset"
+                        .into(),
+                );
+            }
+            offloaded_graphs += 1;
+        }
+    }
+    if saw_features.is_some() {
+        if saw_pixels || offloaded_graphs != vision_graphs {
+            return Err(
+                "vision graphs must consistently bind either vision_pixel_values or vision_feature_values"
+                    .into(),
+            );
+        }
+        if matches!(
+            config.contract.frontend.image_preparation,
+            Some(
+                ImagePreparationKind::Radio
+                    | ImagePreparationKind::PaddedGrid
+                    | ImagePreparationKind::Step
+            )
+        ) {
+            return Err(
+                "offloaded vision does not support Radio, PaddedGrid, or Step image preparation profiles"
+                    .into(),
+            );
+        }
+        if config
+            .contract
+            .frontend
+            .image_tokens
+            .as_ref()
+            .is_some_and(|tokens| tokens.video_feature_token.is_some())
+        {
+            return Err("offloaded vision does not support video-enabled contracts".into());
+        }
+    }
+    Ok(saw_features)
+}
+
 pub struct BoundContract {
     graphs: Vec<Option<BoundGraph>>,
+    #[cfg_attr(not(feature = "images"), allow(dead_code))]
+    offloaded_vision_hidden_dim: Option<usize>,
 }
 
 pub struct Inputs {
@@ -54,6 +157,7 @@ pub struct Inputs {
 impl Inputs {
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
+        let offloaded_hidden = offloaded_vision_hidden_dim(config, manifest)?;
         let graphs = manifest
             .graphs
             .iter()
@@ -82,34 +186,58 @@ impl Inputs {
                                 .frontend
                                 .image_layout
                                 .ok_or("image tensor has no prepared layout")?;
-                            let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
-                                layout,
-                                &config.contract.vision,
-                                &binding.tensor,
-                                graph.token_capacity,
-                            )?;
-                            if buffer.dtype != dtype || elements < minimum {
-                                return Err(
-                                    "image tensor type or extent differs from its layout".into()
-                                );
-                            }
-                            if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2 {
-                                let expected_width =
-                                    crate::frontend::images::packing::pixel_row_width(
+                            if offloaded_hidden.is_some() {
+                                match binding.tensor.as_str() {
+                                    "vision_feature_values" => {}
+                                    "vision_num_features" | "vision_feature_offset" => {
+                                        if buffer.dtype != Dtype::Int32 || elements < 1 {
+                                            return Err(
+                                                "offloaded vision scalar tensor type or extent is invalid"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "offloaded vision graph does not support tensor {}",
+                                            binding.tensor
+                                        )
+                                        .into());
+                                    }
+                                }
+                            } else {
+                                let (dtype, minimum) =
+                                    crate::frontend::images::packing::tensor_layout(
                                         layout,
                                         &config.contract.vision,
+                                        &binding.tensor,
+                                        graph.token_capacity,
                                     )?;
-                                let row_width = buffer.shape[1..]
-                                    .iter()
-                                    .copied()
-                                    .try_fold(1usize, usize::checked_mul);
-                                if buffer.shape[0] < graph.token_capacity
-                                    || row_width != Some(expected_width)
-                                {
+                                if buffer.dtype != dtype || elements < minimum {
                                     return Err(
-                                        "vision_pixel_values buffer shape differs from its row layout"
-                                            .into(),
+                                        "image tensor type or extent differs from its layout".into(),
                                     );
+                                }
+                                if binding.tensor == "vision_pixel_values"
+                                    && buffer.shape.len() >= 2
+                                {
+                                    let expected_width =
+                                        crate::frontend::images::packing::pixel_row_width(
+                                            layout,
+                                            &config.contract.vision,
+                                        )?;
+                                    let row_width = buffer.shape[1..]
+                                        .iter()
+                                        .copied()
+                                        .try_fold(1usize, usize::checked_mul);
+                                    if buffer.shape[0] < graph.token_capacity
+                                        || row_width != Some(expected_width)
+                                    {
+                                        return Err(
+                                            "vision_pixel_values buffer shape differs from its row layout"
+                                                .into(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -369,7 +497,10 @@ impl Inputs {
             .max()
             .unwrap_or(0);
         Ok(Self {
-            contract: BoundContract { graphs },
+            contract: BoundContract {
+                graphs,
+                offloaded_vision_hidden_dim: offloaded_hidden,
+            },
             staging: UploadBatch::default(),
             pages: vec![[(0, 0); REQUEST_LANES]; config.contract.cache.page_tables.len()],
             unconstrained_masks: Vec::new(),
@@ -492,6 +623,36 @@ impl Inputs {
             Some(token_capacity),
             "vision submission lacks a prepared packing plan",
         )?;
+        let expected_hidden_dim = self.contract.offloaded_vision_hidden_dim;
+        match (expected_hidden_dim, images.precomputed_features.as_deref()) {
+            (Some(hidden_dim), Some(bytes)) => {
+                let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
+                let expected = geometry
+                    .tokens
+                    .checked_mul(hidden_dim)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or("precomputed vision feature byte extent overflows")?;
+                if bytes.len() != expected {
+                    return Err(
+                        "precomputed vision feature byte count differs from manifest buffer width"
+                            .into(),
+                    );
+                }
+            }
+            (Some(_), None) => {
+                return Err(
+                    "vision graph expects precomputed vision_feature_values but got pixel inputs"
+                        .into(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "vision graph expects pixel inputs but got precomputed vision_feature_values"
+                        .into(),
+                );
+            }
+            (None, None) => {}
+        }
         let tensors = crate::frontend::images::packing::prepare(
             config,
             handle,
