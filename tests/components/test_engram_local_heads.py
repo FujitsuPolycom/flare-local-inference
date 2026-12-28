@@ -264,3 +264,155 @@ def test_prepared_engram_lookup_dispatch_validation_and_fx_tracing(monkeypatch):
     legacy_gm = make_fx(lambda s, c: legacy_lookup(s, c), tracing_mode="fake", _allow_non_fake_inputs=True)(src, count)
     legacy_ops = [str(node.target) for node in legacy_gm.graph.nodes if node.op == "call_function"]
     assert any(op.endswith("staged_engram.default") for op in legacy_ops)
+
+
+@pytest.mark.parametrize("world", [1, 4])
+def test_prepared_engram_requests_publish_draft_prefetch_1d_2d_and_validation(monkeypatch, world):
+    geometry = b12x_engram.build_geometry(layer_ids=(1,), base_table_size=101, compressed_vocab_size=32)
+    token_map = tuple(range(32))
+    rows = geometry.num_embeddings[0]
+    local_heads = 24 // world
+    batch, width = 3, 4
+    tokens = batch * width
+
+    monkeypatch.setattr(core_engram.engram, "Caps", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(core_engram.engram, "plan", lambda caps, **kw: SimpleNamespace(
+        handle=91, request=lambda **rkw: SimpleNamespace(**rkw)))
+    monkeypatch.setattr(core_engram, "declare", lambda session, reqs: None)
+
+    seen_masks = []
+
+    def fake_hash_op(handle, token_ids, mask, starts, slots, history, num_seqs, num_tokens,
+                     out_hashes, compressed, request_ids, prepared_tokens):
+        seen_masks.append(mask.clone())
+        live_tokens = int(num_tokens.item())
+        live_seqs = int(num_seqs.item())
+        out_hashes.fill_(-1)
+        if live_tokens > 0 and live_seqs > 0:
+            active_starts = starts[:live_seqs + 1].tolist()
+            active_starts[-1] = min(active_starts[-1], live_tokens)
+            ref = hash_reference(
+                token_ids[:live_tokens].tolist(),
+                mask[:live_tokens].tolist(),
+                active_starts,
+                slots[:live_seqs].tolist(),
+                history.tolist(),
+                token_map,
+                geometry,
+                layer_id=1,
+            )
+            out_hashes[:ref.shape[0]].copy_(ref)
+
+    def fake_publish_advisory(ids, live_rows, mailbox, sequence):
+        n = ids.numel()
+        limit = min(n, int(live_rows.item()))
+        mailbox[:limit].copy_(ids.reshape(-1)[:limit])
+        mailbox[-2] = int(live_rows.item())
+        mailbox[-1] = int(sequence[0].item())
+
+    monkeypatch.setattr(core_engram, "hash_op", fake_hash_op)
+    monkeypatch.setattr(core_engram, "publish_advisory_requests", fake_publish_advisory)
+
+    head_indices, full_mapping, _ = _partition_mapping(geometry.offsets[0], rows, 0, world)
+    inputs = _make_inputs(tokens, local_heads)
+    req_mailbox = torch.zeros(tokens * local_heads + 1, dtype=torch.int64)
+    sequence = torch.tensor([17], dtype=torch.int64)
+    init_tokens = torch.zeros(tokens, dtype=torch.int64)
+    init_starts = torch.arange(0, (batch + 1) * width, width, dtype=torch.int32)
+    history = (torch.arange(batch * 3, dtype=torch.int64).reshape(batch, 3) * 3 + 2) % 32
+    init_counts = torch.tensor([tokens, batch], dtype=torch.int32)
+
+    req = PreparedEngramRequests(
+        inputs, init_tokens, init_starts, history, init_counts, req_mailbox, sequence,
+        layer=1, token_map=token_map, geometry=geometry, session=None, name="draft_prefetch",
+        row_mapping=full_mapping, head_indices=head_indices if local_heads < 24 else None,
+    ).functional()
+
+    # 1. 2D [batch, width] candidate matrix with token_mask masking lane 2 and tail drafts of lane 1.
+    candidates = ((torch.arange(tokens, dtype=torch.int64) * 5 + 1) % 32).reshape(batch, width)
+    token_mask = torch.tensor([
+        [True, True, True, True],
+        [True, True, False, False],
+        [False, False, False, False],
+    ], dtype=torch.bool)
+    adv_mailbox = torch.full((tokens * local_heads + 2,), -9, dtype=torch.int64)
+    req.publish_draft_prefetch(candidates, None, history, None, adv_mailbox, token_mask=token_mask)
+
+    assert len(seen_masks) == 1 and torch.equal(seen_masks[0], token_mask.reshape(-1))
+    assert int(adv_mailbox[-2].item()) == tokens * local_heads
+    assert int(adv_mailbox[-1].item()) == 17
+    published_2d = adv_mailbox[:tokens * local_heads].reshape(batch, width, local_heads)
+    # Masked-out tokens must hash to -1 across every staged head so Helios skips disk reads.
+    assert torch.all(published_2d[1, 2:] == -1)
+    assert torch.all(published_2d[2] == -1)
+    assert torch.any(published_2d[0] >= 0)
+
+    # 2. Packed 1D [tokens] call derives live_rows = counts[0] * local_heads automatically.
+    packed_tokens = candidates.reshape(-1)
+    packed_counts = torch.tensor([6, 2], dtype=torch.int32)
+    packed_starts = torch.tensor([0, 4, 6, 6], dtype=torch.int32)
+    adv_mailbox_1d = torch.full((tokens * local_heads + 2,), -9, dtype=torch.int64)
+    req.publish_draft_prefetch(packed_tokens, packed_starts, history, packed_counts, adv_mailbox_1d)
+    assert int(adv_mailbox_1d[-2].item()) == 6 * local_heads
+    assert int(adv_mailbox_1d[-1].item()) == 17
+    assert torch.equal(adv_mailbox_1d[:4 * local_heads], published_2d[0].reshape(-1))
+    assert torch.all(adv_mailbox_1d[6 * local_heads:-2] == -9)
+
+    # 3. Validation failures: undersized mailbox, excess tokens/seqs, bad mask, missing 1D metadata.
+    with pytest.raises(ValueError, match="advisory mailbox"):
+        req.publish_draft_prefetch(candidates, None, history, None, torch.zeros(tokens * local_heads + 1, dtype=torch.int64))
+    with pytest.raises(ValueError, match="max_tokens"):
+        req.publish_draft_prefetch(torch.zeros((batch, width + 1), dtype=torch.int64), None, history, None,
+                                   torch.zeros((batch * (width + 1)) * local_heads + 2, dtype=torch.int64))
+    with pytest.raises(ValueError, match="max_seqs"):
+        req.publish_draft_prefetch(torch.zeros(tokens, dtype=torch.int64), torch.arange(batch + 2, dtype=torch.int32),
+                                   torch.zeros((batch + 1, 3), dtype=torch.int64), init_counts, adv_mailbox)
+    with pytest.raises(ValueError, match="token_mask"):
+        req.publish_draft_prefetch(candidates, None, history, None, adv_mailbox,
+                                   token_mask=torch.ones(tokens, dtype=torch.int32))
+    with pytest.raises(ValueError, match="explicit starts and counts"):
+        req.publish_draft_prefetch(packed_tokens, None, history, None, adv_mailbox)
+    with pytest.raises(ValueError, match="history shape"):
+        req.publish_draft_prefetch(candidates, None, history[:2], None, adv_mailbox)
+    with pytest.raises(ValueError, match="1D .* or 2D"):
+        req.publish_draft_prefetch(candidates.unsqueeze(0), None, history, None, adv_mailbox)
+
+
+def test_prepared_engram_requests_publish_draft_prefetch_fx_tracing(monkeypatch):
+    geometry = b12x_engram.build_geometry(layer_ids=(1,), base_table_size=101, compressed_vocab_size=32)
+    token_map = tuple(range(32))
+    rows = geometry.num_embeddings[0]
+    batch, width, local_heads = 2, 4, 6
+    tokens = batch * width
+    head_indices, full_mapping, _ = _partition_mapping(geometry.offsets[0], rows, 0, 4)
+
+    monkeypatch.setattr(core_engram.engram, "Caps", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(core_engram.engram, "plan", lambda caps, **kw: SimpleNamespace(
+        handle=92, request=lambda **rkw: SimpleNamespace(**rkw)))
+    monkeypatch.setattr(core_engram, "declare", lambda session, reqs: None)
+
+    inputs = _make_inputs(tokens, local_heads)
+    req_mailbox = torch.zeros(tokens * local_heads + 1, dtype=torch.int64)
+    adv_mailbox = torch.zeros(tokens * local_heads + 2, dtype=torch.int64)
+    sequence = torch.tensor([5], dtype=torch.int64)
+    init_tokens = torch.zeros(tokens, dtype=torch.int64)
+    init_starts = torch.arange(0, (batch + 1) * width, width, dtype=torch.int32)
+    history = torch.zeros((batch, 3), dtype=torch.int64)
+    init_counts = torch.tensor([tokens, batch], dtype=torch.int32)
+
+    req = PreparedEngramRequests(
+        inputs, init_tokens, init_starts, history, init_counts, req_mailbox, sequence,
+        layer=1, token_map=token_map, geometry=geometry, session=None, name="draft_fx",
+        row_mapping=full_mapping, head_indices=head_indices,
+    ).functional()
+
+    candidates = torch.zeros((batch, width), dtype=torch.int64)
+    mask = torch.ones((batch, width), dtype=torch.bool)
+    gm = make_fx(
+        lambda c, h, m, mb: req.publish_draft_prefetch(c, None, h, None, mb, token_mask=m),
+        tracing_mode="fake",
+        _allow_non_fake_inputs=True,
+    )(candidates, history, mask, adv_mailbox)
+    ops = [str(node.target) for node in gm.graph.nodes if node.op == "call_function"]
+    assert any("publish_advisory_embedding_requests" in op for op in ops)
+    assert not any("publish_embedding_requests" in op for op in ops)

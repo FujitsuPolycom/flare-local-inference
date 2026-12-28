@@ -430,6 +430,9 @@ class PreparedEngramRequests:
         self.requests = torch.empty(tokens, dtype=torch.int32, device=device)
         self.hashes = inputs.hashes[:tokens]
         local_heads = self.hashes.shape[1]
+        self.max_tokens = tokens
+        self.max_seqs = rows
+        self.local_heads = local_heads
         world = None
         if row_mapping is not None:
             if row_mapping.ndim != 2 or row_mapping.shape[1] != 3 or row_mapping.dtype != torch.int64 or row_mapping.device != device:
@@ -476,11 +479,42 @@ class PreparedEngramRequests:
         self.mask = self.slots = self.compressed = self.requests = self.full_hashes = self.args = None
         return self
 
-    def _hash_window(self, token_ids, starts, history, counts, *, args=None, full_hashes=None, dest=None):
+    def _hash_window(
+        self,
+        token_ids,
+        starts,
+        history,
+        counts,
+        *,
+        token_mask=None,
+        args=None,
+        full_hashes=None,
+        dest=None,
+    ):
         if args is None:
             tokens, rows = token_ids.numel(), history.shape[0]
+            if tokens > self.max_tokens:
+                raise ValueError(
+                    f"Engram hash window has {tokens} tokens, exceeding prepared max_tokens={self.max_tokens}"
+                )
+            if rows > self.max_seqs:
+                raise ValueError(
+                    f"Engram hash window has {rows} sequences, exceeding prepared max_seqs={self.max_seqs}"
+                )
             device = token_ids.device
-            mask = torch.ones(tokens, dtype=torch.bool, device=device)
+            if token_mask is None:
+                mask = torch.ones(tokens, dtype=torch.bool, device=device)
+            else:
+                if (
+                    token_mask.dtype != torch.bool
+                    or token_mask.numel() != tokens
+                    or token_mask.device != device
+                ):
+                    raise ValueError(
+                        f"Engram token_mask must be bool with {tokens} elements on {device}, "
+                        f"got shape {tuple(token_mask.shape)} {token_mask.dtype} on {token_mask.device}"
+                    )
+                mask = token_mask.reshape(tokens).contiguous()
             slots = torch.arange(rows, dtype=torch.int32, device=device)
             compressed = torch.empty(tokens, dtype=torch.int64, device=device)
             requests = torch.empty(tokens, dtype=torch.int32, device=device)
@@ -502,11 +536,27 @@ class PreparedEngramRequests:
             mapped = torch.where(valid, selected - start + destination, -1)
         else:
             mapped = selected
+        if token_mask is not None:
+            mapped = torch.where(mask[:, None], mapped, -1)
         if dest is not None:
             if self.row_mapping is not None or self.head_indices is not None:
                 dest.copy_(mapped)
             return dest
         return mapped.contiguous()
+
+    def _validate_advisory_mailbox(self, mapped: torch.Tensor, mailbox: torch.Tensor) -> None:
+        required = mapped.numel() + 2
+        if (
+            mailbox.ndim != 1
+            or mailbox.dtype != torch.int64
+            or not mailbox.is_contiguous()
+            or mailbox.device != mapped.device
+            or mailbox.numel() < required
+        ):
+            raise ValueError(
+                f"Engram advisory mailbox must be contiguous 1D int64 on {mapped.device} "
+                f"with at least {required} slots, got shape {tuple(mailbox.shape)} {mailbox.dtype}"
+            )
 
     def __call__(self, token_ids=None, starts=None, history=None, counts=None):
         self._hash_window(
@@ -516,6 +566,62 @@ class PreparedEngramRequests:
         publish_requests(self.hashes, self.mailbox, self.sequence)
 
     def publish_lookahead(self, token_ids, starts, history, counts, live_rows, mailbox):
-        """Hash an upcoming prompt window during graph capture and publish to an advisory mailbox."""
+        """Hash an upcoming prompt window during graph capture and publish to an advisory mailbox.
+
+        Invoke after foreground ``__call__`` request publication for the current step so Helios
+        snapshots the mailbox after foreground delivery and warms the next prompt chunk in the
+        background.
+        """
         mapped = self._hash_window(token_ids, starts, history, counts)
+        self._validate_advisory_mailbox(mapped, mailbox)
+        publish_advisory_requests(mapped, live_rows, mailbox, self.sequence)
+
+    def publish_draft_prefetch(
+        self,
+        token_ids,
+        starts,
+        history,
+        counts,
+        mailbox,
+        *,
+        live_rows=None,
+        token_mask=None,
+    ):
+        """Hash speculative draft tokens before verification and publish to an advisory mailbox.
+
+        Invoke before foreground ``__call__`` request publication for the same ``sequence`` so the
+        Helios Engram worker warms the row cache during draft execution and prefix allocation.
+        ``token_ids`` may be a packed 1D ``[tokens]`` vector (with explicit CSR ``starts`` and
+        ``counts``) or a 2D ``[batch, width]`` candidate matrix (where ``starts`` and ``counts``
+        may be ``None`` and ``token_mask`` marks inactive lanes or unoffered slots as ``False``).
+        Advisory warming only populates the host row cache and never mutates model outputs.
+        """
+        if token_ids.ndim == 2:
+            batch, width = token_ids.shape
+            device = token_ids.device
+            if history.ndim != 2 or history.shape != (batch, 3):
+                raise ValueError(
+                    f"2D draft prefetch requires history shape ({batch}, 3), got {tuple(history.shape)}"
+                )
+            flat_tokens = token_ids.reshape(-1).contiguous()
+            if starts is None:
+                starts = torch.arange(0, (batch + 1) * width, width, dtype=torch.int32, device=device)
+            if counts is None:
+                counts = torch.cat((
+                    torch.full((1,), batch * width, dtype=torch.int32, device=device),
+                    torch.full((1,), batch, dtype=torch.int32, device=device),
+                ))
+        elif token_ids.ndim == 1:
+            if starts is None or counts is None:
+                raise ValueError("1D draft prefetch requires explicit starts and counts")
+            flat_tokens = token_ids
+        else:
+            raise ValueError(
+                f"Engram draft prefetch requires 1D [tokens] or 2D [batch, width] token_ids, "
+                f"got shape {tuple(token_ids.shape)}"
+            )
+        mapped = self._hash_window(flat_tokens, starts, history, counts, token_mask=token_mask)
+        self._validate_advisory_mailbox(mapped, mailbox)
+        if live_rows is None:
+            live_rows = counts[:1].to(torch.int64) * self.local_heads
         publish_advisory_requests(mapped, live_rows, mailbox, self.sequence)

@@ -896,10 +896,16 @@ struct AdvisoryMailbox {
 }
 
 impl AdvisoryMailbox {
+    /// Whether the GPU has published advisory row IDs for `sequence`.
+    fn is_ready(self, sequence: u64) -> bool {
+        // SAFETY: `flag` is the last 8-byte slot of the table's mapped-host prefetch mailbox,
+        // retained by `Transfers` until workers drain on close (or a live `AtomicU64` in tests).
+        unsafe { &*(self.flag as *const AtomicU64) }.load(Ordering::Acquire) == sequence
+    }
+
     /// Snapshot advisory row IDs published for `sequence` into `out`.
     fn append_snapshot(self, sequence: u64, out: &mut Vec<i64>) {
-        let ready = unsafe { &*(self.flag as *const AtomicU64) };
-        if ready.load(Ordering::Acquire) != sequence {
+        if !self.is_ready(sequence) {
             return;
         }
         let raw_count = unsafe { std::ptr::read_volatile(self.count as *const i64) };
@@ -938,6 +944,17 @@ impl Requests {
             Self::Device { flag, sequence, .. } => {
                 Some((unsafe { &*(*flag as *const AtomicU64) }, *sequence))
             }
+        }
+    }
+    fn advisory_mailbox(&self) -> Option<(u64, AdvisoryMailbox)> {
+        match *self {
+            Self::Host(_) => None,
+            Self::Device {
+                sequence,
+                advisory: Some(mailbox),
+                ..
+            } => Some((sequence, mailbox)),
+            Self::Device { advisory: None, .. } => None,
         }
     }
     /// Whether `read` would return without waiting for the graph to publish its ids.
@@ -1037,6 +1054,22 @@ fn wait_backoff(spins: &mut u32) {
     } else {
         thread::yield_now();
     }
+}
+
+/// Bounded hardware-wait timer (microseconds) for multi-lane and in-flight advisory waits on
+/// Linux aarch64 so sibling lanes, advisory prefetch publications, and cancellation are observed
+/// promptly without burning a spin loop on unified-memory cores.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+const MULTI_LANE_WFET_LIMIT_US: u64 = 5;
+
+/// Counter ticks of one short multi-lane `WFET` park, or 0 when unavailable.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn multi_lane_park_ticks() -> u64 {
+    use crate::execution::host_wait;
+    if !host_wait::wfxt_available() {
+        return 0;
+    }
+    host_wait::frequency() * MULTI_LANE_WFET_LIMIT_US / 1_000_000
 }
 
 /// Timer deadline of one `WFET` park in `wait_published_*`, in microseconds. Each park targets
@@ -1182,14 +1215,29 @@ fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
     });
 }
 
-/// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
+/// Rows warmed per post-gather advisory disk micro-batch before re-checking for a ready real gather.
 const WARM_BATCH_ROWS: usize = 1024;
+/// Smaller micro-batch cap for in-flight (pre-request) advisory warming so an arriving foreground
+/// verification gather never waits behind a large background disk batch.
+const INFLIGHT_WARM_BATCH_ROWS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmPhase {
+    /// Advisory rows published before `current_sequence`'s foreground request mailbox (for example,
+    /// speculative draft-time prefetch warmed while the draft model runs ahead of verification).
+    InFlight,
+    /// Advisory rows published alongside or after `current_sequence`'s foreground gather (for
+    /// example, chunked prefill lookahead targeting `current_sequence + 1`).
+    PostGather,
+}
 
 struct WarmAccumulator {
     lanes: usize,
     all_lanes_mask: u32,
     current_sequence: u64,
+    phase: WarmPhase,
     served_mask: u32,
+    inflight_mask: u32,
     pending_warm: Vec<i64>,
     warm_cursor: usize,
 }
@@ -1206,16 +1254,60 @@ impl WarmAccumulator {
             lanes,
             all_lanes_mask,
             current_sequence: 0,
+            phase: WarmPhase::PostGather,
             served_mask: 0,
+            inflight_mask: 0,
             pending_warm: Vec::with_capacity(prefetch_cap.saturating_mul(lanes)),
             warm_cursor: 0,
         }
     }
 
+    fn can_accept_inflight(&self, sequence: u64) -> bool {
+        sequence > self.current_sequence
+            || (sequence == self.current_sequence
+                && self.phase == WarmPhase::InFlight
+                && self.served_mask == 0)
+    }
+
+    fn has_inflight_lane(&self, sequence: u64, lane: usize) -> bool {
+        debug_assert!(lane < self.lanes);
+        self.current_sequence == sequence && (self.inflight_mask & (1u32 << lane)) != 0
+    }
+
+    fn record_inflight(&mut self, sequence: u64, lane: usize, mailbox: AdvisoryMailbox) {
+        if !self.can_accept_inflight(sequence) {
+            return;
+        }
+        debug_assert!(lane < self.lanes);
+        if sequence != self.current_sequence {
+            self.current_sequence = sequence;
+            self.phase = WarmPhase::InFlight;
+            self.served_mask = 0;
+            self.inflight_mask = 0;
+            self.pending_warm.clear();
+            self.warm_cursor = 0;
+        }
+        let bit = 1u32 << lane;
+        if (self.inflight_mask & bit) != 0 {
+            return;
+        }
+        self.inflight_mask |= bit;
+        mailbox.append_snapshot(sequence, &mut self.pending_warm);
+    }
+
     fn begin_gather(&mut self, sequence: u64) {
         if sequence != self.current_sequence {
             self.current_sequence = sequence;
+            self.phase = WarmPhase::PostGather;
             self.served_mask = 0;
+            self.inflight_mask = 0;
+            self.pending_warm.clear();
+            self.warm_cursor = 0;
+        } else if self.phase == WarmPhase::InFlight {
+            // Foreground gather for this sequence has started: discard any unwarmed
+            // draft-time rows and keep `inflight_mask` so `finish_gather` does not
+            // re-snapshot the same pre-request advisory mailbox.
+            self.phase = WarmPhase::PostGather;
             self.pending_warm.clear();
             self.warm_cursor = 0;
         }
@@ -1226,8 +1318,14 @@ impl WarmAccumulator {
             return;
         }
         debug_assert!(lane < self.lanes);
-        self.served_mask |= 1u32 << lane;
-        if let Some((adv_seq, mailbox)) = advisory {
+        let bit = 1u32 << lane;
+        if (self.served_mask & bit) != 0 {
+            return;
+        }
+        self.served_mask |= bit;
+        if self.inflight_mask == 0
+            && let Some((adv_seq, mailbox)) = advisory
+        {
             mailbox.append_snapshot(adv_seq, &mut self.pending_warm);
             self.warm_cursor = 0;
         }
@@ -1239,27 +1337,45 @@ impl WarmAccumulator {
     }
 
     fn has_warm_work(&self) -> bool {
+        let ready_mask = match self.phase {
+            WarmPhase::InFlight => self.inflight_mask,
+            WarmPhase::PostGather => self.served_mask,
+        };
         self.warm_cursor < self.pending_warm.len()
-            && (self.lanes <= 1 || self.served_mask == self.all_lanes_mask)
+            && (self.lanes <= 1 || ready_mask == self.all_lanes_mask)
     }
 
-    /// Abort stale prefill advisory warming when a newer decode-sized (or non-consecutive)
-    /// sequence is already queued in `held`, preventing a large prefill warm batch from
-    /// head-of-line blocking decode entry while preserving 2-frame pipelined lookahead
-    /// warming between consecutive large prefill chunks.
+    /// Abort stale advisory warming when `held` supersedes it:
+    /// - For post-gather prefill lookahead, abort when a newer decode-sized (or non-consecutive)
+    ///   sequence enters `held`, preventing a large prefill warm batch from head-of-line blocking
+    ///   decode entry while preserving 2-frame pipelined lookahead between large prefill chunks.
+    /// - For in-flight (pre-request) draft warming of `current_sequence`, preserve warming while
+    ///   `current_sequence` is still waiting in `held` (even if a subsequent pipelined frame is
+    ///   also queued), and abort only if `current_sequence` is gone or superseded by an earlier
+    ///   sequence.
     fn should_abort_for_held(&self, held: &[Job], decode_max_rows: usize) -> bool {
         if !self.has_warm_work() {
             return false;
         }
-        held.iter().any(|job| {
-            job.sequence > self.current_sequence
-                && (job.requests.rows() <= decode_max_rows
-                    || job.sequence > self.current_sequence.saturating_add(1))
-        })
+        match self.phase {
+            WarmPhase::InFlight => {
+                !held.iter().any(|job| job.sequence == self.current_sequence)
+                    || held.iter().any(|job| job.sequence < self.current_sequence)
+            }
+            WarmPhase::PostGather => held.iter().any(|job| {
+                job.sequence > self.current_sequence
+                    && (job.requests.rows() <= decode_max_rows
+                        || job.sequence > self.current_sequence.saturating_add(1))
+            }),
+        }
     }
 
     fn next_batch(&self, max_rows: usize) -> (&[i64], usize) {
-        let batch = WARM_BATCH_ROWS.min(max_rows).max(1);
+        let cap = match self.phase {
+            WarmPhase::InFlight => INFLIGHT_WARM_BATCH_ROWS,
+            WarmPhase::PostGather => WARM_BATCH_ROWS,
+        };
+        let batch = cap.min(max_rows).max(1);
         let end = (self.warm_cursor + batch).min(self.pending_warm.len());
         (&self.pending_warm[self.warm_cursor..end], end)
     }
@@ -2432,6 +2548,34 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 .map(|(idx, _)| idx);
         }
 
+        let earliest_held_seq = held.iter().map(|job| job.sequence).min();
+        if ready_idx.is_none()
+            && prefetch_cap != 0
+            && !stop.load(Ordering::Acquire)
+            && let Some(seq) = earliest_held_seq
+            && warm.can_accept_inflight(seq)
+        {
+            for job in &held {
+                if job.sequence == seq
+                    && !warm.has_inflight_lane(seq, job.lane)
+                    && let Some((adv_seq, mailbox)) = job.requests.advisory_mailbox()
+                    && mailbox.is_ready(adv_seq)
+                {
+                    warm.record_inflight(seq, job.lane, mailbox);
+                }
+            }
+        }
+        let waiting_for_inflight_advisory = prefetch_cap != 0
+            && !stop.load(Ordering::Acquire)
+            && earliest_held_seq.is_some_and(|seq| {
+                warm.can_accept_inflight(seq)
+                    && held.iter().any(|job| {
+                        job.sequence == seq
+                            && !warm.has_inflight_lane(seq, job.lane)
+                            && job.requests.advisory_mailbox().is_some()
+                    })
+            });
+
         let action = if let Some(idx) = ready_idx {
             Some(Ok(held.swap_remove(idx)))
         } else if warm.has_warm_work() && !stop.load(Ordering::Acquire) {
@@ -2447,7 +2591,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 }
                 Err(_) => break,
             }
-        } else if lanes == 1 {
+        } else if lanes == 1 && !waiting_for_inflight_advisory {
             Some(Ok(held.remove(0)))
         } else {
             Some(Err(()))
@@ -2542,6 +2686,20 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 }
             }
             Some(Err(())) => {
+                let has_ready_advisory = || {
+                    prefetch_cap != 0
+                        && earliest_held_seq.is_some_and(|seq| {
+                            warm.can_accept_inflight(seq)
+                                && held.iter().any(|job| {
+                                    job.sequence == seq
+                                        && !warm.has_inflight_lane(seq, job.lane)
+                                        && job
+                                            .requests
+                                            .advisory_mailbox()
+                                            .is_some_and(|(adv_seq, m)| m.is_ready(adv_seq))
+                                })
+                        })
+                };
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                 if crate::execution::host_wait::has_hw_wait() {
                     if multi_lane_spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
@@ -2557,6 +2715,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         let seen = flag.load(Ordering::Acquire);
                         if !stop.load(Ordering::Acquire)
                             && !held.iter().any(|job| job.requests.is_ready(stop))
+                            && !has_ready_advisory()
                         {
                             let _ = crate::execution::host_wait::wait_u64_change(
                                 flag,
@@ -2567,6 +2726,45 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         continue;
                     }
                 }
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                {
+                    let ticks = multi_lane_park_ticks();
+                    if ticks != 0 {
+                        if multi_lane_spins < SPIN_ROUNDS {
+                            std::hint::spin_loop();
+                            multi_lane_spins += 1;
+                            continue;
+                        }
+                        if let Some((flag, _)) = held
+                            .iter()
+                            .min_by_key(|job| (job.sequence, job.lane))
+                            .and_then(|job| job.requests.device_flag())
+                        {
+                            let seen = flag.load(Ordering::Acquire);
+                            if !stop.load(Ordering::Acquire)
+                                && !held.iter().any(|job| job.requests.is_ready(stop))
+                                && !has_ready_advisory()
+                            {
+                                // SAFETY: `flag` borrows a live 8-byte-aligned AtomicU64 in
+                                // coherent mapped host memory, and `ticks != 0` confirms
+                                // FEAT_WFxT is available.
+                                unsafe {
+                                    crate::execution::host_wait::wait_change_wfet_u64(
+                                        flag.as_ptr(),
+                                        seen,
+                                        crate::execution::host_wait::ticks().saturating_add(ticks),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )))]
+                let _ = has_ready_advisory;
                 wait_backoff(&mut multi_lane_spins);
             }
         }
@@ -4974,6 +5172,514 @@ mod tests {
         assert!(warm.should_abort_for_held(&[mk_job(6, 96 * 8)], decode_max_rows));
         // Non-consecutive sequence aborts regardless of row count.
         assert!(warm.should_abort_for_held(&[mk_job(7, 18_432 * 8)], decode_max_rows));
+    }
+
+    #[test]
+    fn warm_accumulator_preserves_inflight_draft_prefetch_with_pipelined_held_and_skips_resnapshot()
+    {
+        let mut warm = WarmAccumulator::new(3, 512);
+        let mk_mailbox = |buf: &[i64]| AdvisoryMailbox {
+            address: buf.as_ptr() as usize,
+            count: unsafe { buf.as_ptr().add(buf.len() - 2) } as usize,
+            flag: unsafe { buf.as_ptr().add(buf.len() - 1) } as usize,
+            max_rows: buf.len() - 2,
+        };
+        let mut b0 = vec![10i64; 150];
+        b0.extend_from_slice(&[150, 10]);
+        let mut b1 = vec![20i64; 150];
+        b1.extend_from_slice(&[150, 10]);
+        let mut b2 = vec![30i64; 150];
+        b2.extend_from_slice(&[150, 10]);
+
+        assert!(warm.can_accept_inflight(10));
+        warm.record_inflight(10, 0, mk_mailbox(&b0));
+        assert!(warm.has_inflight_lane(10, 0));
+        assert!(!warm.has_warm_work(), "must wait for all lanes before warming");
+        warm.record_inflight(10, 1, mk_mailbox(&b1));
+        assert!(!warm.has_warm_work());
+        warm.record_inflight(10, 2, mk_mailbox(&b2));
+        assert!(warm.has_warm_work());
+
+        // In-flight draft warming uses the smaller micro-batch cap so foreground verify stays low-latency.
+        let (batch, end) = warm.next_batch(4096);
+        assert_eq!(batch.len(), INFLIGHT_WARM_BATCH_ROWS);
+        assert_eq!(end, INFLIGHT_WARM_BATCH_ROWS);
+
+        let dummy_flag = AtomicU64::new(0);
+        let dummy_ids = [0i64; 4];
+        let mk_job = |sequence: u64, rows: usize| Job {
+            lane: 0,
+            frame: (sequence as usize) % STAGING_FRAMES,
+            generation: 1,
+            sequence,
+            requests: Requests::Device {
+                address: dummy_ids.as_ptr() as usize,
+                flag: &dummy_flag as *const AtomicU64 as usize,
+                sequence,
+                rows,
+                advisory: None,
+            },
+        };
+        let decode_max_rows = 128 * 8;
+        // Pipelined decode/verify sequence 11 in `held` must NOT abort in-flight draft warming for 10.
+        assert!(!warm.should_abort_for_held(&[mk_job(10, 48), mk_job(11, 48)], decode_max_rows));
+        // Once sequence 10 is gone from `held`, stale in-flight warming aborts.
+        assert!(warm.should_abort_for_held(&[mk_job(11, 48)], decode_max_rows));
+
+        // Foreground gather starting for sequence 10 discards leftover unwarmed draft rows and
+        // suppresses post-gather re-snapshotting of the same sequence's advisory mailbox.
+        warm.begin_gather(10);
+        assert!(!warm.has_warm_work());
+        assert!(!warm.can_accept_inflight(10));
+        warm.finish_gather(10, 0, Some((10, mk_mailbox(&b0))));
+        warm.finish_gather(10, 1, Some((10, mk_mailbox(&b1))));
+        warm.finish_gather(10, 2, Some((10, mk_mailbox(&b2))));
+        assert!(
+            !warm.has_warm_work(),
+            "post-gather finish must not re-warm draft rows already consumed in-flight"
+        );
+
+        // Next sequence 11 without in-flight advisory still supports PostGather warming and
+        // larger WARM_BATCH_ROWS micro-batches.
+        let mut p0 = vec![40i64; 400];
+        p0.extend_from_slice(&[400, 11]);
+        let mut p1 = vec![41i64; 400];
+        p1.extend_from_slice(&[400, 11]);
+        let mut p2 = vec![42i64; 400];
+        p2.extend_from_slice(&[400, 11]);
+        warm.begin_gather(11);
+        warm.finish_gather(11, 0, Some((11, mk_mailbox(&p0))));
+        warm.finish_gather(11, 1, Some((11, mk_mailbox(&p1))));
+        warm.finish_gather(11, 2, Some((11, mk_mailbox(&p2))));
+        assert!(warm.has_warm_work());
+        let (post_batch, _) = warm.next_batch(4096);
+        assert_eq!(post_batch.len(), WARM_BATCH_ROWS);
+
+        // Partial in-flight capture (only lane 0 observed before foreground arrived) must still
+        // suppress post-gather re-snapshotting of sibling lanes on the same sequence.
+        let mut p12_0 = vec![50i64; 4];
+        p12_0.extend_from_slice(&[4, 12]);
+        let mut p12_1 = vec![51i64; 4];
+        p12_1.extend_from_slice(&[4, 12]);
+        let mut p12_2 = vec![52i64; 4];
+        p12_2.extend_from_slice(&[4, 12]);
+        warm.record_inflight(12, 0, mk_mailbox(&p12_0));
+        assert!(!warm.has_warm_work());
+        warm.begin_gather(12);
+        warm.finish_gather(12, 0, Some((12, mk_mailbox(&p12_0))));
+        warm.finish_gather(12, 1, Some((12, mk_mailbox(&p12_1))));
+        warm.finish_gather(12, 2, Some((12, mk_mailbox(&p12_2))));
+        assert!(
+            !warm.has_warm_work(),
+            "partial in-flight capture must suppress sibling post-gather re-snapshotting"
+        );
+    }
+
+    #[test]
+    fn single_lane_worker_warms_inflight_draft_prefetch_before_verify_request_arrives() {
+        let rows = 64usize;
+        let w_row = 32usize;
+        let s_row = 8usize;
+        let row_bytes = w_row + s_row;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let mut data = vec![0u8; w_total + s_total];
+        for r in 0..rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 13 + b + 5) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[w_total + r * s_row + b] = ((r * 3 + b + 7) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-draft-single-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            16,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let mut f0 = vec![0u8; 3 * row_bytes];
+        let mut f1 = vec![0u8; 3 * row_bytes];
+        let all_buffers = vec![Arc::new([TestStaging::new(&mut f0), TestStaging::new(&mut f1)])];
+        let targets = HostTargets::new(1, false);
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+
+        // Sequence 1: speculative step with draft advisory rows [10, 11, 12] plus invalid/OOB
+        // entries (-1, 9999) that must be ignored safely without corrupting outputs.
+        let ids1 = [10i64, 11, 12];
+        let req_flag1 = AtomicU64::new(0);
+        let adv1_buf = [10i64, 11, -1, 9999, 12, 5];
+        let adv1_flag = AtomicU64::new(0);
+        // Pipelined sequence 2 (decode/verify-sized) queued alongside sequence 1.
+        let ids2 = [20i64, 21, 22];
+        let req_flag2 = AtomicU64::new(0);
+        let adv2_buf = [0i64; 6];
+        let adv2_flag = AtomicU64::new(0);
+
+        struct StopOnDrop<'a> {
+            stop: &'a AtomicBool,
+            tx: Option<mpsc::SyncSender<Job>>,
+        }
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                self.tx.take();
+            }
+        }
+
+        thread::scope(|scope| {
+            let buffers_ref = &all_buffers;
+            let targets_ref = &targets;
+            let stop_ref = &stop;
+            let worker_planes = planes.clone();
+            let handle = scope.spawn(move || {
+                run_multi_lane_worker(
+                    &mut reader,
+                    &worker_planes,
+                    buffers_ref,
+                    targets_ref,
+                    1,
+                    8,
+                    16,
+                    16,
+                    row_bytes,
+                    stop_ref,
+                    &rx,
+                );
+            });
+            let mut guard = StopOnDrop {
+                stop: &stop,
+                tx: Some(tx),
+            };
+            let tx = guard.tx.as_ref().unwrap();
+
+            tx.send(Job {
+                lane: 0,
+                frame: 0,
+                generation: 1,
+                sequence: 1,
+                requests: Requests::Device {
+                    address: ids1.as_ptr() as usize,
+                    flag: &req_flag1 as *const AtomicU64 as usize,
+                    sequence: 1,
+                    rows: 3,
+                    advisory: Some(AdvisoryMailbox {
+                        address: adv1_buf.as_ptr() as usize,
+                        count: unsafe { adv1_buf.as_ptr().add(5) } as usize,
+                        flag: &adv1_flag as *const AtomicU64 as usize,
+                        max_rows: 5,
+                    }),
+                },
+            })
+            .unwrap();
+            tx.send(Job {
+                lane: 0,
+                frame: 1,
+                generation: 2,
+                sequence: 2,
+                requests: Requests::Device {
+                    address: ids2.as_ptr() as usize,
+                    flag: &req_flag2 as *const AtomicU64 as usize,
+                    sequence: 2,
+                    rows: 3,
+                    advisory: Some(AdvisoryMailbox {
+                        address: adv2_buf.as_ptr() as usize,
+                        count: unsafe { adv2_buf.as_ptr().add(5) } as usize,
+                        flag: &adv2_flag as *const AtomicU64 as usize,
+                        max_rows: 5,
+                    }),
+                },
+            })
+            .unwrap();
+
+            // Let the worker settle into its wait loop, then publish draft prefetch BEFORE
+            // `req_flag1` (simulating draft completion ahead of verification).
+            thread::sleep(Duration::from_millis(2));
+            adv1_flag.store(1, Ordering::Release);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while stats.prefetch_rows_loaded.load(Ordering::Relaxed) < 3 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for in-flight single-lane draft warming before verify"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(all_buffers[0][0].ready.load(Ordering::Acquire), 0);
+
+            // Now publish foreground verify requests for sequence 1; all 3 rows must hit RowCache.
+            req_flag1.store(1, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while all_buffers[0][0].ready.load(Ordering::Acquire) != 1 {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for step 1");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(stats.gathers_cache.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.gathers_disk.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.hits.load(Ordering::Relaxed), 3);
+            assert_eq!(stats.misses.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 3);
+
+            // Sequence 2 publishes foreground directly without advisory and must not stall.
+            req_flag2.store(2, Ordering::Release);
+            guard.tx.take();
+            handle.join().unwrap();
+            std::mem::forget(guard);
+        });
+
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 2);
+        assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 3);
+        // Verify exact staged bytes for sequence 1 rows [10, 11, 12].
+        for (i, &r) in ids1.iter().enumerate() {
+            let row = r as usize;
+            assert_eq!(
+                &f0[i * w_row..(i + 1) * w_row],
+                &data[row * w_row..(row + 1) * w_row]
+            );
+            assert_eq!(
+                &f0[3 * w_row + i * s_row..3 * w_row + (i + 1) * s_row],
+                &data[w_total + row * s_row..w_total + (row + 1) * s_row]
+            );
+        }
+    }
+
+    #[test]
+    fn multi_lane_worker_warms_inflight_draft_prefetch_and_preempts_for_ready_foreground() {
+        let rows = 64usize;
+        let w_row = 32usize;
+        let s_row = 8usize;
+        let row_bytes = w_row + s_row;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let mut data = vec![0u8; w_total + s_total];
+        for r in 0..rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 17 + b + 3) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[w_total + r * s_row + b] = ((r * 9 + b + 1) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-draft-multi-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            16,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let mut l0_f0 = vec![0u8; 2 * row_bytes];
+        let mut l0_f1 = vec![0u8; 2 * row_bytes];
+        let mut l1_f0 = vec![0u8; 2 * row_bytes];
+        let mut l1_f1 = vec![0u8; 2 * row_bytes];
+        let all_buffers = vec![
+            Arc::new([TestStaging::new(&mut l0_f0), TestStaging::new(&mut l0_f1)]),
+            Arc::new([TestStaging::new(&mut l1_f0), TestStaging::new(&mut l1_f1)]),
+        ];
+        let targets = HostTargets::new(2, true);
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES * 2);
+
+        let ids_l0_s1 = [5i64, 6];
+        let ids_l1_s1 = [7i64, 8];
+        let req_flag_s1 = AtomicU64::new(0);
+        let adv_l0_s1_buf = [5i64, 6, 2];
+        let adv_l0_s1_flag = AtomicU64::new(0);
+        let adv_l1_s1_buf = [7i64, 8, 2];
+        let adv_l1_s1_flag = AtomicU64::new(0);
+
+        // Sequence 2: only lane 0 publishes advisory before foreground arrives on both lanes;
+        // foreground must preempt immediately and finish_gather must not warm lane 1's draft rows.
+        let ids_l0_s2 = [30i64, 31];
+        let ids_l1_s2 = [32i64, 33];
+        let req_flag_s2 = AtomicU64::new(0);
+        let adv_l0_s2_buf = [40i64, 41, 2];
+        let adv_l0_s2_flag = AtomicU64::new(0);
+        let adv_l1_s2_buf = [42i64, 43, 2];
+        let adv_l1_s2_flag = AtomicU64::new(0);
+
+        struct StopOnDrop<'a> {
+            stop: &'a AtomicBool,
+            tx: Option<mpsc::SyncSender<Job>>,
+        }
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                self.tx.take();
+            }
+        }
+
+        thread::scope(|scope| {
+            let buffers_ref = &all_buffers;
+            let targets_ref = &targets;
+            let stop_ref = &stop;
+            let worker_planes = planes.clone();
+            let handle = scope.spawn(move || {
+                run_multi_lane_worker(
+                    &mut reader,
+                    &worker_planes,
+                    buffers_ref,
+                    targets_ref,
+                    2,
+                    8,
+                    16,
+                    16,
+                    row_bytes,
+                    stop_ref,
+                    &rx,
+                );
+            });
+            let mut guard = StopOnDrop {
+                stop: &stop,
+                tx: Some(tx),
+            };
+            let tx = guard.tx.as_ref().unwrap();
+
+            for (lane, ids, adv_buf, adv_flag) in [
+                (0, &ids_l0_s1, &adv_l0_s1_buf, &adv_l0_s1_flag),
+                (1, &ids_l1_s1, &adv_l1_s1_buf, &adv_l1_s1_flag),
+            ] {
+                tx.send(Job {
+                    lane,
+                    frame: 0,
+                    generation: 1,
+                    sequence: 1,
+                    requests: Requests::Device {
+                        address: ids.as_ptr() as usize,
+                        flag: &req_flag_s1 as *const AtomicU64 as usize,
+                        sequence: 1,
+                        rows: 2,
+                        advisory: Some(AdvisoryMailbox {
+                            address: adv_buf.as_ptr() as usize,
+                            count: unsafe { adv_buf.as_ptr().add(2) } as usize,
+                            flag: adv_flag as *const AtomicU64 as usize,
+                            max_rows: 2,
+                        }),
+                    },
+                })
+                .unwrap();
+            }
+
+            // Lane 0 advisory alone waits for sibling lane 1 so warming coalesces all lanes.
+            adv_l0_s1_flag.store(1, Ordering::Release);
+            thread::sleep(Duration::from_millis(2));
+            assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 0);
+
+            adv_l1_s1_flag.store(1, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while stats.prefetch_rows_loaded.load(Ordering::Relaxed) < 4 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for multi-lane in-flight draft warming"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            req_flag_s1.store(1, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while all_buffers[0][0].ready.load(Ordering::Acquire) != 1
+                || all_buffers[1][0].ready.load(Ordering::Acquire) != 1
+            {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for step 1");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(stats.gathers_cache.load(Ordering::Relaxed), 2);
+            assert_eq!(stats.gathers_disk.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.hits.load(Ordering::Relaxed), 4);
+            assert_eq!(stats.misses.load(Ordering::Relaxed), 0);
+
+            // Step 2: lane 0 publishes advisory, then foreground arrives on both lanes before
+            // lane 1 publishes advisory; foreground must preempt cleanly and post-gather must
+            // not warm stale draft rows [40..43].
+            for (lane, ids, adv_buf, adv_flag) in [
+                (0, &ids_l0_s2, &adv_l0_s2_buf, &adv_l0_s2_flag),
+                (1, &ids_l1_s2, &adv_l1_s2_buf, &adv_l1_s2_flag),
+            ] {
+                tx.send(Job {
+                    lane,
+                    frame: 1,
+                    generation: 2,
+                    sequence: 2,
+                    requests: Requests::Device {
+                        address: ids.as_ptr() as usize,
+                        flag: &req_flag_s2 as *const AtomicU64 as usize,
+                        sequence: 2,
+                        rows: 2,
+                        advisory: Some(AdvisoryMailbox {
+                            address: adv_buf.as_ptr() as usize,
+                            count: unsafe { adv_buf.as_ptr().add(2) } as usize,
+                            flag: adv_flag as *const AtomicU64 as usize,
+                            max_rows: 2,
+                        }),
+                    },
+                })
+                .unwrap();
+            }
+            adv_l0_s2_flag.store(2, Ordering::Release);
+            thread::sleep(Duration::from_millis(2));
+            req_flag_s2.store(2, Ordering::Release);
+            guard.tx.take();
+            handle.join().unwrap();
+            std::mem::forget(guard);
+        });
+
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 2);
+        assert_eq!(all_buffers[1][1].ready.load(Ordering::Acquire), 2);
+        assert_eq!(
+            stats.prefetch_rows_loaded.load(Ordering::Relaxed),
+            4,
+            "step 2 foreground preemption must not warm partial or post-gather draft rows"
+        );
+        for (i, &r) in ids_l0_s1.iter().enumerate() {
+            let row = r as usize;
+            assert_eq!(
+                &l0_f0[i * w_row..(i + 1) * w_row],
+                &data[row * w_row..(row + 1) * w_row]
+            );
+        }
+        for (i, &r) in ids_l1_s1.iter().enumerate() {
+            let row = r as usize;
+            assert_eq!(
+                &l1_f0[i * w_row..(i + 1) * w_row],
+                &data[row * w_row..(row + 1) * w_row]
+            );
+        }
     }
 
     #[test]
