@@ -209,6 +209,301 @@ def test_create_roce_runtime_opens_the_devices_the_host_configuration_selects(mo
         collectives.create_roce_runtime(**capacities)
 
 
+def test_create_roce_runtime_enables_ring_rsag_allreduce_for_closed_rings_only(monkeypatch):
+    from ignition.cli import environment
+    from ignition.components import roce as roce_pkg
+    from ignition.preparation import collectives
+
+    # Resolve lazy roce.AllReduce before swapping sys.modules["flare_heliopause"]
+    # so _proxy.flare_heliopause binds to the real extension even under isolated -k runs.
+    _ = roce_pkg.AllReduce
+
+    recorded = {}
+
+    class _AllReduce:
+        def __init__(self, **kwargs):
+            recorded.clear()
+            recorded.update(kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(roce_devices=lambda devices=None: [("roce0", 3), ("roce1", 3)]),
+    )
+    monkeypatch.setattr(roce_pkg, "AllReduce", _AllReduce)
+    monkeypatch.setattr(environment, "_roce_devices", ())
+    monkeypatch.setattr(environment, "_roce_traffic_class", 0)
+    capacities = dict(
+        group=None,
+        device="cpu",
+        max_tokens=16,
+        pipe_tokens=1024,
+        hidden_size=2048,
+        gather_bytes=4096,
+    )
+
+    collectives.create_roce_runtime(**capacities, ring=True, ring_open=False)
+    assert recorded["ring"] is True
+    assert "ring_open" not in recorded
+    assert recorded["ring_rsag_allreduce"] is True
+
+    collectives.create_roce_runtime(**capacities, ring=False, ring_open=True)
+    assert recorded["ring"] is False
+    assert recorded["ring_open"] is True
+    assert "ring_rsag_allreduce" not in recorded
+
+    collectives.create_roce_runtime(**capacities, ring=False, ring_open=False)
+    assert recorded["ring"] is False
+    assert "ring_open" not in recorded
+    assert "ring_rsag_allreduce" not in recorded
+
+    collectives.create_roce_runtime(**capacities, ring=True, ring_open=True)
+    assert recorded["ring"] is True
+    assert recorded["ring_open"] is True
+    assert "ring_rsag_allreduce" not in recorded
+
+
+def test_create_roce_runtime_closed_ring_rsag_preconditions_and_dispatch(monkeypatch):
+    import contextlib
+
+    import torch
+    import torch.distributed as dist
+
+    from ignition.cli import environment
+    from ignition.components.roce import _preparation as roce_prep
+    from ignition.components.roce import _ring_scatter_gather_cute as rsg
+    from ignition.components.roce import roce_oneshot
+    from ignition.preparation import collectives
+
+    assert rsg.KIND_RING_RSAG == 9
+    assert "ring_rsag" in roce_prep._ring_scatter_gather_operations(include_rsag=True)
+    assert "ring_rsag" not in roce_prep._ring_scatter_gather_operations(include_rsag=False)
+
+    monkeypatch.setattr(environment, "_roce_devices", ())
+    monkeypatch.setattr(environment, "_roce_traffic_class", 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+    monkeypatch.setattr(roce_oneshot, "_normalize_device", lambda _dev: torch.device("cpu"))
+    monkeypatch.setattr(
+        roce_oneshot.RoceOneshotAllReduce,
+        "_device_pointer",
+        staticmethod(lambda ptr: ptr),
+    )
+    monkeypatch.setattr(
+        roce_oneshot,
+        "_resolve_hcas_and_gids",
+        lambda **_kw: (("roce0", "roce1"), (3, 3)),
+    )
+    monkeypatch.setattr(roce_oneshot, "local_endpoints", lambda *_a, **_kw: ("ep0", "ep1"))
+
+    class _FakeProxy:
+        def __init__(self, *, traffic_class=0, **_kw):
+            self.traffic_class = traffic_class
+            self.started = False
+            self.closed = False
+
+        def local_blob(self):
+            return b"\x00" * 2232
+
+        def connect(self, _blobs, _routes):
+            pass
+
+        def set_relay(self, _plan):
+            pass
+
+        def start(self):
+            self.started = True
+
+        def failed(self):
+            return False
+
+        def error(self):
+            return ""
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(roce_oneshot, "Proxy", _FakeProxy)
+    monkeypatch.setattr(roce_oneshot, "plan_routes", lambda eps, rank, rails, **_kw: [[] for _ in eps])
+    monkeypatch.setattr(roce_oneshot, "relay_plan", lambda *_a, **_kw: None)
+
+    import flare_heliopause
+
+    from ignition.components.roce import _proxy as roce_proxy_mod
+
+    fake_heliopause = SimpleNamespace(
+        roce_devices=lambda devices=None: [("roce0", 3), ("roce1", 3)],
+        roce_abi_version=flare_heliopause.roce_abi_version,
+        roce_blob_bytes=flare_heliopause.roce_blob_bytes,
+        roce_layout=flare_heliopause.roce_layout,
+    )
+    monkeypatch.setitem(sys.modules, "flare_heliopause", fake_heliopause)
+    monkeypatch.setattr(roce_proxy_mod, "flare_heliopause", fake_heliopause)
+
+    def _aligned_host_storage():
+        class _Storage:
+            def __init__(self):
+                self.transports = []
+                self._bufs = []
+
+            def host_allocate(self, _name, shape, dtype):
+                size = int(shape[0])
+                raw = torch.zeros(size + 4096, dtype=dtype)
+                offset = (-raw.data_ptr()) % 4096
+                self._bufs.append(raw)
+                return SimpleNamespace(host_view=raw[offset : offset + size])
+
+        return _Storage()
+
+    def _build_runtime(*, world_size: int, ring: bool, ring_open: bool, peer_config_override=None):
+        seen_configs = []
+
+        def fake_exchange(local, _group):
+            if isinstance(local, tuple) and len(local) == 4:
+                err, blob, cfg, eps = local
+                seen_configs.append(dict(cfg))
+                peers = [(err, blob, dict(cfg), eps) for _ in range(world_size)]
+                if peer_config_override is not None and world_size > 1:
+                    peer_cfg = dict(cfg)
+                    peer_cfg.update(peer_config_override)
+                    peers[1] = (err, blob, peer_cfg, eps)
+                return peers
+            return [local] * world_size
+
+        monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: world_size)
+        monkeypatch.setattr(roce_oneshot, "_exchange", fake_exchange)
+        storage = _aligned_host_storage()
+        rt = collectives.create_roce_runtime(
+            object(),
+            "cuda:0",
+            max_tokens=64,
+            pipe_tokens=2048,
+            hidden_size=2048,
+            gather_bytes=4096,
+            core_storage=storage,
+            ring=ring,
+            ring_open=ring_open,
+        )
+        return rt, seen_configs[0]
+
+    # 1. Closed 4-rank ring enables ring_rsag_allreduce end-to-end and dispatches >= 4 MiB
+    # aligned BF16 AllReduce to KIND_RING_RSAG while keeping smaller / unaligned sizes safe.
+    rt4, cfg4 = _build_runtime(world_size=4, ring=True, ring_open=False)
+    try:
+        assert rt4.ring_rs_ag is True
+        assert rt4.ring_rsag_allreduce is True
+        assert cfg4["ring_rsag_allreduce"] is True
+        q4 = roce_prep.query_from_runtime(
+            rt4,
+            surface="all_reduce",
+            call={"dtypes": ("bfloat16",)},
+            topology="ring",
+            peer_hosts=("h0", "h1", "h2", "h3"),
+        )
+        assert q4.setup["ring_rs_ag"] is True
+        assert q4.setup["ring_rsag_allreduce"] is True
+
+        chunk_packs, chunks = rt4._ring_pipe_geometry(8 << 20)
+        assert (rt4.world_size - 1) * chunks <= rt4._layout.max_chunks
+        assert chunks * chunk_packs >= (8 << 20) // (2 * rt4.world_size * 16)
+
+        calls = []
+        ring2_calls = []
+        ring_rsag_sentinel = object()
+        twoshot_sentinel = object()
+        oneshot_sentinel = object()
+        prepared = SimpleNamespace(
+            ring_sg_launchers={("ring_rsag", torch.bfloat16): ring_rsag_sentinel},
+            twoshot_launchers={torch.bfloat16: twoshot_sentinel},
+            reduce_launchers={torch.bfloat16: oneshot_sentinel},
+            ring2_launchers={torch.bfloat16: lambda *a: ring2_calls.append(a)},
+        )
+        rt4.should_allreduce = lambda _x: True
+        rt4._order_stream = lambda _c: None
+        rt4._mark_stream = lambda _c: None
+        rt4._launch_pipelined = lambda launcher, inp, out, nbytes, capturing, **kw: calls.append(
+            (launcher, nbytes, kw)
+        )
+
+        # >= 4 MiB aligned BF16 -> ring_rsag (KIND_RING_RSAG = 9)
+        for nbytes in (4 << 20, 8 << 20):
+            x = torch.empty(nbytes // 2, dtype=torch.bfloat16)
+            rt4._run_prepared_all_reduce(x, prepared=prepared, out=torch.empty_like(x))
+            assert calls[-1] == (ring_rsag_sentinel, nbytes, {"addend": None, "ring_bidir": True})
+
+        # Below 4 MiB threshold -> twoshot fallback
+        x_2m = torch.empty((2 << 20) // 2, dtype=torch.bfloat16)
+        rt4._run_prepared_all_reduce(x_2m, prepared=prepared, out=torch.empty_like(x_2m))
+        assert calls[-1] == (twoshot_sentinel, 2 << 20, {"addend": None})
+
+        # >= 4 MiB not divisible by 2 * world_size * 16 (128 B) -> twoshot fallback
+        x_unaligned = torch.empty(((4 << 20) + 16) // 2, dtype=torch.bfloat16)
+        rt4._run_prepared_all_reduce(x_unaligned, prepared=prepared, out=torch.empty_like(x_unaligned))
+        assert calls[-1] == (twoshot_sentinel, (4 << 20) + 16, {"addend": None})
+
+        # 640 KiB BF16 -> 1-hop ring2
+        x_640k = torch.empty((640 << 10) // 2, dtype=torch.bfloat16)
+        rt4._run_prepared_all_reduce(x_640k, prepared=prepared, out=torch.empty_like(x_640k))
+        assert len(ring2_calls) == 1
+    finally:
+        rt4.close()
+
+    # 2. Unsupported world size (2-rank closed ring), open chain, and switched mesh keep
+    # ring_rsag_allreduce=False and route 8 MiB AllReduce to twoshot.
+    for world_size, ring, ring_open in (
+        (2, True, False),
+        (4, False, True),
+        (4, False, False),
+    ):
+        rt, cfg = _build_runtime(world_size=world_size, ring=ring, ring_open=ring_open)
+        try:
+            assert rt.ring_rs_ag is False
+            assert rt.ring_rsag_allreduce is False
+            assert cfg["ring_rsag_allreduce"] is False
+            q = roce_prep.query_from_runtime(
+                rt,
+                surface="all_reduce",
+                call={"dtypes": ("bfloat16",)},
+                topology="ring" if ring else "mesh",
+                peer_hosts=tuple(f"h{i}" for i in range(world_size)),
+            )
+            assert "ring_rs_ag" not in q.setup
+            assert "ring_rsag_allreduce" not in q.setup
+            calls = []
+            twoshot_sentinel = object()
+            prepared = SimpleNamespace(
+                ring_sg_launchers={("ring_rsag", torch.bfloat16): object()},
+                twoshot_launchers={torch.bfloat16: twoshot_sentinel},
+                reduce_launchers={torch.bfloat16: object()},
+                ring2_launchers={},
+            )
+            rt.should_allreduce = lambda _x: True
+            rt._order_stream = lambda _c: None
+            rt._mark_stream = lambda _c: None
+
+            def _record(launcher, inp, out, nbytes, capturing, _calls=calls, **kw):
+                _calls.append((launcher, nbytes, kw))
+
+            rt._launch_pipelined = _record
+            x_8m = torch.empty((8 << 20) // 2, dtype=torch.bfloat16)
+            rt._run_prepared_all_reduce(x_8m, prepared=prepared, out=torch.empty_like(x_8m))
+            assert calls == [(twoshot_sentinel, 8 << 20, {"addend": None})]
+        finally:
+            rt.close()
+
+    # 3. Rank mismatch on ring_rsag_allreduce fails setup explicitly instead of deadlocking.
+    with pytest.raises(RuntimeError, match="ring_rsag_allreduce"):
+        _build_runtime(
+            world_size=4,
+            ring=True,
+            ring_open=False,
+            peer_config_override={"ring_rsag_allreduce": False},
+        )
+
+
 def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
     from ignition.components.roce import _proxy, roce_oneshot
 
