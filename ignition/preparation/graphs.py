@@ -147,7 +147,11 @@ class PreparedGraphBundle:
     def _validate_resources(self, *, export_graphs=False) -> tuple[int, list[int], list[tuple[int, int]]]:
         import torch
         import flare_heliopause
-        from .runtime_core import RecordedExportGraph
+        from .runtime_core import (
+            RecordedExportGraph,
+            validate_instantiation_flags,
+            validate_retained_template,
+        )
 
         with torch.cuda.device(self._device):
             self._validate_device(torch.cuda.get_device_capability(self._device))
@@ -165,6 +169,12 @@ class PreparedGraphBundle:
                     continue
                 if not isinstance(graph, torch.cuda.CUDAGraph):
                     raise TypeError(f"graph {name!r} must be a torch.cuda.CUDAGraph")
+                if export_graphs and getattr(graph, "_flare_instantiation_flags", None) is not None:
+                    validate_instantiation_flags(graph._flare_instantiation_flags)
+                    template = validate_retained_template(graph)
+                    handles.append(template)
+                    identities.append(("template", template))
+                    continue
                 try:
                     handle = graph.raw_cuda_graph_exec()
                 except RuntimeError as error:

@@ -13,6 +13,7 @@ from functools import lru_cache, partial
 import os
 import json
 from pathlib import Path
+import threading
 import weakref
 
 QUEUED_UPLOAD_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
@@ -309,6 +310,106 @@ def _validated_executable_instantiation_flags(graph) -> int:
     return prior_flags
 
 
+_DEFAULT_INSTANTIATION_FLAGS_LOCK = threading.Lock()
+_DEFAULT_INSTANTIATION_FLAGS: dict[int, int] = {}
+_CU_STREAM_NON_BLOCKING = 1
+_CU_EVENT_DISABLE_TIMING = 2
+_CU_EVENT_WAIT_EXTERNAL = 1
+
+
+def _has_live_executable(graph) -> bool:
+    """Return True when ``graph`` already exposes a live nonzero ``CUgraphExec`` handle."""
+    raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
+    if not callable(raw_exec):
+        return False
+    try:
+        return bool(int(raw_exec()))
+    except RuntimeError:
+        return False
+
+
+def _probe_default_executable_instantiation_flags(device: int) -> int:
+    """Probe PyTorch's default ``CUDAGraph.instantiate()`` flags via one disposable 1-node graph.
+
+    Captures an external event wait node on a non-pooled raw non-blocking stream so the probe
+    allocates zero device pool memory, touches no cuBLAS workspace, and resets immediately before
+    destroying the temporary event and stream.
+    """
+    import torch
+
+    driver = _cuda_driver()
+    raw_stream = C.c_void_p()
+    raw_event = C.c_void_p()
+    probe = None
+    stream = None
+    pending_error: BaseException | None = None
+    with torch.cuda.device(device):
+        torch.cuda.current_stream(device)
+        driver.call("cuStreamCreate", C.byref(raw_stream), C.c_uint(_CU_STREAM_NON_BLOCKING))
+        try:
+            driver.call("cuEventCreate", C.byref(raw_event), C.c_uint(_CU_EVENT_DISABLE_TIMING))
+            stream = torch.cuda.ExternalStream(int(raw_stream.value), device=device)
+            probe = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(probe, stream=stream, capture_error_mode="thread_local"):
+                driver.call(
+                    "cuStreamWaitEvent",
+                    raw_stream,
+                    raw_event,
+                    C.c_uint(_CU_EVENT_WAIT_EXTERNAL),
+                )
+            probe.instantiate()
+            return _validated_executable_instantiation_flags(probe)
+        except BaseException as error:
+            pending_error = error
+            raise
+        finally:
+            cleanup_errors: list[tuple[str, BaseException]] = []
+            probe_reset_ok = probe is None
+            if probe is not None:
+                try:
+                    probe.reset()
+                    probe_reset_ok = True
+                except BaseException as cleanup:
+                    cleanup_errors.append(("flag probe graph reset failed", cleanup))
+                probe = None
+            stream = None
+            if raw_event.value and probe_reset_ok:
+                try:
+                    driver.call("cuEventDestroy_v2", raw_event)
+                except BaseException as cleanup:
+                    cleanup_errors.append(("flag probe event destroy failed", cleanup))
+                raw_event = C.c_void_p()
+            if raw_stream.value and probe_reset_ok:
+                try:
+                    driver.call("cuStreamDestroy_v2", raw_stream)
+                except BaseException as cleanup:
+                    cleanup_errors.append(("flag probe stream destroy failed", cleanup))
+                raw_stream = C.c_void_p()
+            if cleanup_errors:
+                if pending_error is not None:
+                    for label, cleanup in cleanup_errors:
+                        pending_error.add_note(f"{label}: {cleanup!r}")
+                else:
+                    first_err = cleanup_errors[0][1]
+                    for label, cleanup in cleanup_errors[1:]:
+                        first_err.add_note(f"{label}: {cleanup!r}")
+                    raise first_err
+
+
+def _default_executable_instantiation_flags(device: int | None = None) -> int:
+    """Return PyTorch's validated default CUDA graph instantiation flags for ``device``."""
+    import torch
+
+    resolved_device = torch.cuda.current_device() if device is None else device
+    with _DEFAULT_INSTANTIATION_FLAGS_LOCK:
+        cached = _DEFAULT_INSTANTIATION_FLAGS.get(resolved_device)
+        if cached is not None:
+            return cached
+        flags = _probe_default_executable_instantiation_flags(resolved_device)
+        _DEFAULT_INSTANTIATION_FLAGS[resolved_device] = flags
+        return flags
+
+
 def validate_instantiation_flags(flags: int) -> int:
     """Validate CUDA graph instantiation flags permitted by Helios export."""
     if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
@@ -339,17 +440,21 @@ def record_export_graph(
     owners=(),
     instantiation_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
 ):
-    """Retain a captured template, its executable and external export resources.
+    """Retain a captured template and external export resources without pinning live executables.
 
     Owners must not reference the graph: Torch's destruction finalizer retains
     them independently. Native replay callers must drain before resetting graphs.
     When ``instantiation_flags`` is an integer bitmask, the graph must retain a
-    live CUDA template without post-instantiation release metadata; export
-    combines ``instantiation_flags`` with any permitted flags already present on
-    the instantiated executable so Helios instantiates the graph with matching
-    flags while honoring per-node stream priorities. Passing ``None`` clears any
-    prior ``_flare_instantiation_flags`` override so export reads flags from the
-    live executable or recorded metadata.
+    live CUDA template without post-instantiation release metadata; export skips
+    ``instantiate_graph(graph)`` so the serving catalog does not hold per-graph
+    ``CUgraphExec`` allocations pinned in CUDA driver VRAM. If ``graph`` already
+    exposes a live executable, its flags are read directly; otherwise PyTorch's
+    default instantiation flags are probed once per device on a disposable 1-node
+    graph that resets immediately, then combined with ``instantiation_flags`` so
+    Helios instantiates the graph with matching flags while honoring per-node
+    stream priorities. Passing ``None`` clears any prior
+    ``_flare_instantiation_flags`` override and instantiates ``graph`` so export
+    reads flags from the live executable or recorded metadata.
     """
     if instantiation_flags is not None:
         validate_instantiation_flags(instantiation_flags)
@@ -365,11 +470,17 @@ def record_export_graph(
     # Device pointers in captured nodes do not retain their Python resource owners.
     # Release these references only when the graph is reset or collected.
     graph.retain_object((pools, tuple(owners)), synchronize_before_release=True)
-    instantiate_graph(graph)
     if hasattr(graph, "_flare_instantiation_flags"):
         delattr(graph, "_flare_instantiation_flags")
-    if instantiation_flags is not None:
-        prior_flags = _validated_executable_instantiation_flags(graph)
+    if instantiation_flags is None:
+        instantiate_graph(graph)
+    else:
+        if _has_live_executable(graph):
+            prior_flags = _validated_executable_instantiation_flags(graph)
+        else:
+            storage_device = getattr(storage, "device", None)
+            probe_device = storage_device if type(storage_device) is int and storage_device >= 0 else None
+            prior_flags = _default_executable_instantiation_flags(device=probe_device)
         graph._flare_instantiation_flags = prior_flags | instantiation_flags
     return graph
 

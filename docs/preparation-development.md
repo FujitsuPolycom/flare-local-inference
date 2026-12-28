@@ -161,7 +161,7 @@ without these patches.
 and execution metadata, tensor-view roles, compiler signatures, frontend
 assets, and retained owners to `flare_heliopause`, which owns CUPTI recording,
 pointer traversal, downloads, serialization, zstd level-3 compression, signing,
-conversion, rank transfers, and publication. Retain graph templates,
+conversion, rank transfers, and publication. Retain graph templates, any
 instantiated executables, pools, kernel owners, and buffers until native drain
 confirms (failed drains retain owners). `--reuse-weights` pins and authenticates
 the cached default core and rebinds each retained declared tensor view's
