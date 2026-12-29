@@ -98,6 +98,7 @@ impl RoceSeqAbi {
     }
 
     /// Control-page byte offsets for this ABI.
+    #[cfg(feature = "roce")]
     #[inline]
     pub(crate) const fn ctrl_offsets(self) -> &'static RoceCtrlOffsets {
         match self {
@@ -108,10 +109,14 @@ impl RoceSeqAbi {
 }
 
 /// Byte offsets of control-page fields for a given [`RoceSeqAbi`].
+#[cfg(feature = "roce")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RoceCtrlOffsets {
     pub seq: usize,
     pub error: usize,
+    pub error_peer: usize,
+    pub error_hca: usize,
+    pub error_kind: usize,
     pub pipe_done: usize,
     pub slot_nbytes: usize,
     pub slot_kind: usize,
@@ -123,9 +128,13 @@ pub(crate) struct RoceCtrlOffsets {
     pub credit: usize,
 }
 
+#[cfg(feature = "roce")]
 const CTRL_OFFSETS_V14: RoceCtrlOffsets = RoceCtrlOffsets {
     seq: CTRL_SEQ * 4,
     error: CTRL_ERROR * 4,
+    error_peer: CTRL_ERROR_PEER * 4,
+    error_hca: CTRL_ERROR_HCA * 4,
+    error_kind: CTRL_ERROR_KIND * 4,
     pipe_done: CTRL_PIPE_DONE * 4,
     slot_nbytes: CTRL_SLOT_NBYTES * 4,
     slot_kind: CTRL_SLOT_KIND * 4,
@@ -137,9 +146,13 @@ const CTRL_OFFSETS_V14: RoceCtrlOffsets = RoceCtrlOffsets {
     credit: CTRL_CREDIT * 4,
 };
 
+#[cfg(feature = "roce")]
 const CTRL_OFFSETS_V15: RoceCtrlOffsets = RoceCtrlOffsets {
     seq: CTRL15_SEQ,
     error: CTRL15_ERROR,
+    error_peer: CTRL15_ERROR_PEER,
+    error_hca: CTRL15_ERROR_HCA,
+    error_kind: CTRL15_ERROR_KIND,
     pipe_done: CTRL15_PIPE_DONE,
     slot_nbytes: CTRL15_SLOT_NBYTES,
     slot_kind: CTRL15_SLOT_KIND,
