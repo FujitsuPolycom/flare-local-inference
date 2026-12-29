@@ -131,10 +131,10 @@ def test_guarded_type_death_invalidates_real_dynamo_cache_entry(installed):
 
 
 def test_preparing_dynamo_replacements_leaves_methods_unchanged():
-    originals = [(owner, name, getattr(owner, name)) for owner, name, _ in dynamo.replacements()]
+    originals = [(owner, name, vars(owner)[name]) for owner, name, _ in dynamo.replacements()]
     dynamo.replacements()
     for owner, name, original in originals:
-        assert getattr(owner, name) is original
+        assert vars(owner)[name] is original
 
 
 def test_speculation_flag_belongs_to_one_trace_and_survives_retries(installed):

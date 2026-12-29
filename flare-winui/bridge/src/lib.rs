@@ -114,6 +114,32 @@ mod tests {
         }
     }
     #[test]
+    fn discovery_snapshot_distinguishes_untracked_downloads_from_zero() {
+        const FLARE_MODEL_DOWNLOADS: u32 = 16;
+        let mut snapshot = FlareSnapshot {
+            view: Snapshot::default(),
+        };
+        snapshot
+            .view
+            .models
+            .push(flare::controller::ModelView::default());
+        for (downloads, known, count) in [
+            (None, 0, 0),
+            (Some(0), FLARE_MODEL_DOWNLOADS, 0),
+            (Some(1234), FLARE_MODEL_DOWNLOADS, 1234),
+        ] {
+            snapshot.view.models[0].metadata.downloads = downloads;
+            let mut out = std::mem::MaybeUninit::<FlareModel>::uninit();
+            assert_eq!(
+                unsafe { flare_snapshot_model(&snapshot, 0, out.as_mut_ptr()) },
+                1
+            );
+            let model = unsafe { out.assume_init() };
+            assert_eq!(model.metadata_known, known);
+            assert_eq!(model.downloads, count);
+        }
+    }
+    #[test]
     fn model_metadata_preserves_optional_fields_and_utf8() {
         let mut view = Snapshot::default();
         view.models.push(flare::controller::ModelView {
@@ -706,6 +732,7 @@ pub struct FlareModel {
     update_commit: FlareString,
     update_updated_at: FlareString,
     installed_updated_at: FlareString,
+    downloads: u64,
 }
 #[repr(C)]
 pub struct FlareModelUpdateCheck {
@@ -816,13 +843,15 @@ pub unsafe extern "C" fn flare_snapshot_model(
                     metadata_known: u32::from(s.metadata.context_tokens.is_some())
                         | (u32::from(s.metadata.parameter_count.is_some()) << 1)
                         | (u32::from(s.metadata.revision_bytes.is_some()) << 2)
-                        | (u32::from(s.metadata.rank_count.is_some()) << 3),
+                        | (u32::from(s.metadata.rank_count.is_some()) << 3)
+                        | (u32::from(s.metadata.downloads.is_some()) << 4),
                     revision_updated_at: text(&s.metadata.revision_updated_at),
                     published_build,
                     published_build_reason: text(s.metadata.published_build.reason()),
                     update_commit: text(s.update.as_ref().map_or("", |update| &update.commit)),
                     update_updated_at: text(s.update.as_ref().map_or("", |update| &update.updated_at)),
                     installed_updated_at: text(&s.installed_updated_at),
+                    downloads: s.metadata.downloads.unwrap_or(0),
                 },
             )
         }

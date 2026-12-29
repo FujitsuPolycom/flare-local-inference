@@ -357,7 +357,7 @@ impl Engine {
             .as_ref()
             .map_or(0, |s| s.limits.max_claims_in_flight);
         let slots = match (self.st.claim_slots, granted) {
-            (0, _) => return true,
+            (0, _) => return false,
             (own, 0) => own,
             (own, granted) => own.min(granted),
         } as usize;
@@ -403,6 +403,9 @@ impl Engine {
     fn build_restore(&self, now: Instant, fetch: &PoolFetch) -> Result<Restore, Error> {
         if !self.ready() || self.closing || self.quarantined() {
             return Err(Error::new("the pool is not ready"));
+        }
+        if self.st.claim_slots == 0 {
+            return Err(Error::new("this session has no claim slots"));
         }
         if self.memory().is_none() {
             return Err(Error::new(
@@ -1206,11 +1209,17 @@ impl Engine {
         let id = terminal.claim_id;
         let Some(claim) = self.requester.claims.get_mut(&id) else {
             // Unknown here (released, restarted, never heard of): there is
-            // nothing of ours to drain.
+            // nothing of ours to drain unless this engine is quarantined, in
+            // which case forgotten claims may still have copies running.
             if terminal.fence_required {
+                let outcome = if self.quarantined() {
+                    wire::FenceOutcome::Quarantined
+                } else {
+                    wire::FenceOutcome::Drained
+                };
                 self.emit(Out::FenceAck(wire::FenceAck {
                     subject: Some(wire::fence_ack::Subject::ClaimId(id)),
-                    outcome: wire::FenceOutcome::Drained as i32,
+                    outcome: outcome as i32,
                 }));
             }
             return;
@@ -1566,21 +1575,25 @@ impl Engine {
         }
     }
 
-    /// The session is gone: every restore fails; claims are treated as ended by
-    /// the requester's loss, and each is fenced once its copies drain (the
-    /// acknowledgment is owed to the next session).
-    pub(crate) fn requester_lost(&mut self) {
+    fn fail_waiting(&mut self, message: &'static str) {
         for (fetch, _, _) in std::mem::take(&mut self.requester.waiting) {
             self.event(PoolEvent::Fetched {
                 id: fetch.id,
                 result: Err(FetchFailure {
-                    error: Error::new("the pool session was lost"),
+                    error: Error::new(message),
                     source: None,
                     no_headroom: false,
                 }),
                 excluded_wait: Duration::ZERO,
             });
         }
+    }
+
+    /// The session is gone: every restore fails; claims are treated as ended by
+    /// the requester's loss, and each is fenced once its copies drain (the
+    /// acknowledgment is owed to the next session).
+    pub(crate) fn requester_lost(&mut self) {
+        self.fail_waiting("the pool session was lost");
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
         let granted: Vec<u64> = self.requester.claims.keys().copied().collect();
         for id in granted {
@@ -1611,6 +1624,7 @@ impl Engine {
     }
 
     pub(crate) fn requester_close(&mut self) {
+        self.fail_waiting("the pool client is closing");
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
         for id in ids {
             self.fail_restore(
@@ -1630,6 +1644,8 @@ impl Engine {
                 outcome: wire::FenceOutcome::Quarantined as i32,
             }));
         }
+        // Queued restores never started a copy; fail them rather than stranding callers.
+        self.fail_waiting("a copy could not be drained; memory is quarantined");
         // Their copies may still run: nothing is freed, nothing is reported.
         std::mem::forget(std::mem::take(&mut self.requester.claims));
         std::mem::forget(std::mem::take(&mut self.requester.restores));
@@ -2237,5 +2253,99 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn zero_claim_slots_disables_admission_and_fails_fetch_immediately() {
+        use super::super::super::shared::Command;
+
+        let mut rig = Rig::new();
+        rig.open();
+        let mut st = (*rig.engine.st).clone();
+        st.claim_slots = 0;
+        rig.engine.st = std::sync::Arc::new(st);
+
+        assert!(!rig.engine.claim_room());
+        let out = rig.command(Command::Fetch(single_part()));
+        assert!(out.is_empty());
+        assert!(rig.engine.requester.waiting.is_empty());
+        assert!(rig.engine.requester.restores.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.as_ref().unwrap_err().contains("no claim slots"));
+    }
+
+    #[test]
+    fn waiting_restores_fail_immediately_on_close_and_quarantine() {
+        use super::super::super::shared::Command;
+
+        // 1. begin_close fails queued waiting restores immediately.
+        let mut rig = Rig::new();
+        rig.open();
+        for id in 1..=3u64 {
+            let mut fetch = single_part();
+            fetch.id = id;
+            let _ = rig.command(Command::Fetch(fetch));
+        }
+        assert_eq!(rig.engine.requester.waiting.len(), 1);
+        rig.engine.begin_close(rig.now);
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        let waiting_errs: Vec<_> = events.iter().filter(|(id, _)| *id == 3).collect();
+        assert_eq!(waiting_errs.len(), 1);
+        assert!(waiting_errs[0].1.as_ref().unwrap_err().contains("closing"));
+
+        // 2. quarantine fails queued waiting restores (which started no copies) while leaving
+        //    in-flight restores unreported.
+        let mut rig = Rig::new();
+        rig.open();
+        for id in 1..=3u64 {
+            let mut fetch = single_part();
+            fetch.id = id;
+            let _ = rig.command(Command::Fetch(fetch));
+        }
+        assert_eq!(rig.engine.requester.waiting.len(), 1);
+        rig.engine.quarantine();
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 3);
+        assert!(events[0].1.as_ref().unwrap_err().contains("quarantined"));
+    }
+
+    #[test]
+    fn unknown_claim_terminal_answers_quarantined_when_quarantined() {
+        for (quarantined, claim_id, expected) in [
+            (false, 998, wire::FenceOutcome::Drained),
+            (true, 999, wire::FenceOutcome::Quarantined),
+        ] {
+            let mut rig = Rig::new();
+            rig.open();
+            if quarantined {
+                rig.engine.quarantine();
+                let _ = rig.engine.take_out();
+            }
+            rig.engine.on_claim_terminal(wire::ClaimTerminal {
+                claim_id,
+                state: wire::ClaimState::Failed as i32,
+                reason: wire::ClaimReason::Deadline as i32,
+                fence_required: true,
+            });
+            let acks: Vec<_> = rig
+                .engine
+                .take_out()
+                .into_iter()
+                .filter_map(|m| match m.m {
+                    Some(Out::FenceAck(a)) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(acks.len(), 1);
+            assert_eq!(
+                acks[0].subject,
+                Some(wire::fence_ack::Subject::ClaimId(claim_id))
+            );
+            assert_eq!(acks[0].outcome, expected as i32);
+        }
     }
 }

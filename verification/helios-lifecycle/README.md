@@ -573,11 +573,11 @@ cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 ```
 
-Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
+Run the Kani proofs from `.github/workflows/formal-verification.yml` and the accompanying manifest-lookup diagnostic test. The `runtime-core` feature includes core schema and allocation range checks.
 
 ```sh
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
-cargo test --locked --manifest-path helios/Cargo.toml --lib \
+cargo test --locked --manifest-path helios/Cargo.toml --features runtime-core --lib \
   model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors -- --exact
 ```
 
@@ -590,6 +590,7 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
 - `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
+- `helios/src/runtime_core/mod.rs` checks `copy_range` against `u128` arithmetic for every `usize` base address, allocation size, byte offset, and length. It verifies range acceptance, starting address, and length. CUDA mapping validity and synchronization require GPU tests.
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
 

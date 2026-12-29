@@ -2732,12 +2732,14 @@ impl PayloadVerifiedCore {
         let Some(catalog) = descriptor.engram else {
             return Ok(Vec::new());
         };
+        let mut prefetch = vec![None; catalog.tables.len()];
         super::model::embedding_groups(&self.cores, |local, core| {
             super::engram::decode_with_locations(
                 catalog.clone(),
-                std::slice::from_ref(core),
+                core,
                 local,
                 self.cores.len(),
+                &mut prefetch,
                 |span| Ok((
                     payload_source_index(&self.files, span)?,
                     payload_location(&self.files, span)?.1,

@@ -228,6 +228,7 @@ fn checkpoint_template_tokenization_requests_and_message_boundaries_match_transf
                         start: flare_helios::output::tagged::OutputStart::Content,
                         tools,
                     },
+                    structured_allows_tools: false,
                 });
             let mut events = Vec::new();
             for character in text.chars() {

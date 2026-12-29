@@ -186,8 +186,8 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
         def same_on_every_rank(self, value):
             return True
 
-        def share_selections(self, cache):
-            events.append(("share_selections", cache))
+        def share_selections(self, cache, *, device=None):
+            events.append(("share_selections", cache, device))
 
         def prepare(self, session, job, *, progress=None, autotune=None, selected_configs=None):
             events.append(("prepare", bool(selected_configs), shard_calls[-1] if shard_calls else None))
@@ -255,7 +255,7 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
 
     session.tune()
 
-    assert ("share_selections", "rank-cache") in events
+    assert ("share_selections", "rank-cache", DEVICE) in events
     assert ("reconcile_selections", 1) in events
     assert ("prepare", True, (0, (0,))) in events
     assert ("agree_selections", [{"width": 2}]) in events

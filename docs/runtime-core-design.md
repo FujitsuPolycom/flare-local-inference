@@ -46,8 +46,12 @@ cargo build --locked --release --manifest-path flare-cli/Cargo.toml
 This produces `flare-cli/target/release/flare` (`flare.exe` on Windows). The
 release profile strips symbols while retaining Rust panic messages, source
 locations, and unwinding behavior, using the stable toolchain without unstable
-compiler flags. Publisher stamping via `python -m ignition.release` preserves
-the embedded verification-profile section.
+compiler flags. Release archives, containers, and Debian packages build with
+`--profile dist` (`inherits = "release"`, `lto = "thin"`, `codegen-units = 1`)
+so shipped binaries shrink without altering `[profile.release]` CI artifact
+sharing or local `cargo flare` builds. Publisher stamping via
+`python -m ignition.release` preserves the embedded verification-profile
+section under both profiles.
 
 ## 2. The preparation boundary
 
@@ -56,8 +60,9 @@ tensor shapes/strides/numeric roles, compiler parameter signatures, frontend
 metadata, checkpoint embedding ranges, generated tokenizer/template assets, and
 resource owners, refusing export if any input is incomplete. Heliopause owns
 CUPTI callbacks, graph introspection, pointer reachability, D2H transfers,
-graph/core serialization, asset materialization, cubin debug stripping and
-kernel pruning, hashing, compression, signing, conversion, rank payload
+graph/core serialization, asset materialization, cubin debug stripping,
+kernel pruning, stateless module deduplication, and offline fat-cubin linking
+([core format](core-format-design.md)), hashing, compression, signing, conversion, rank payload
 channels, and publication. Ordinary export retains each captured CUDA template,
 an instantiated executable, and its external pool and kernel owners until
 native CUDA work drains (retaining them on failed drain). The Python executable
@@ -310,7 +315,7 @@ and reserve an ELF `.flare_publishers` section stamped into distribution
 binaries by:
 
 ```sh
-.venv/bin/python -m ignition.release flare-cli/target/release/flare \
+.venv/bin/python -m ignition.release flare-cli/target/dist/flare \
   --output /path/to/distribution/flare --publishers /private/publishers.json
 ```
 
@@ -748,15 +753,19 @@ driver API version (`unavailable` if `cuDriverGetVersion` fails), without
 exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
-`min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
-with zero `max_cluster_size` or zero `min_compute_sms` (including legacy cores),
-it scans recorded kernel node records, folding per-node SM requirements
+`min_compute_sms` and `max_cluster_size` across non-worker graphs (at export
+time, `max_cluster_size` captures both explicit
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes and compile-time
+`CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` requirements). For
+graphs with zero `max_cluster_size` or zero `min_compute_sms` (including legacy
+cores), it scans recorded kernel node records, folding per-node SM requirements
 (`reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0`, or
 `min_compute_sms` otherwise) into `min_compute_sms` and (when `max_cluster_size`
-is zero) extracting recorded regular cluster dimensions (attribute 4). Graph and
-per-node SM bounds apply to the compute partition, or to the physical device for
-unpartitioned loads. Structured splits must also satisfy the required
-co-scheduled alignment.
+is zero) extracting recorded regular cluster dimensions (attribute 4). Graph
+bounds, per-node SM bounds, and per-node explicit or compile-time required
+cluster dimensions apply to the active partition (including structured-split
+co-scheduled alignment and worker partitions), or to the physical device for
+unpartitioned loads.
 
 On a count-based compute partition, a regular cluster wider than the reported
 alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)

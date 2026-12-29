@@ -162,7 +162,11 @@ def tokenizer_settings(config, *, encode_only: bool = False):
 def _expected(config, values, label):
     for key, expected in values.items():
         value = config.get(key)
-        if value != expected or (type(expected) in (bool, int) and type(value) is not type(expected)):
+        if (
+            value != expected
+            or (type(expected) in (bool, int) and type(value) is not type(expected))
+            or (type(expected) is float and (isinstance(value, bool) or not isinstance(value, (int, float))))
+        ):
             raise ValueError(f"unsupported {label} {key}")
 
 
@@ -400,7 +404,7 @@ _VIDEO_FRAMING_VALUES = frozenset(_VIDEO_FRAMING_NAMES.values())
 
 @dataclass(frozen=True)
 class VideoInputSpec:
-    """Declarative video-input sampling and framing settings for `FrontendSettings.video`."""
+    """Declarative video-input sampling, framing, and optional checkpoint validation settings."""
 
     temporal_patch_size: int
     fps: float
@@ -410,11 +414,47 @@ class VideoInputSpec:
     max_pixels: int
     chunk_frames: int | None = None
     framing: VideoFraming | int | str = VideoFraming.CONTIGUOUS_VIDEO_FRAMING
+    label: str = ""
+    video_processor_key: str | None = None
+    video_processor_fields: Mapping[str, Any] = field(default_factory=dict)
+    video_processor_optional_fields: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not isinstance(self.label, str):
+            raise TypeError("video input spec label must be a string")
+        if self.video_processor_key is not None and not isinstance(self.video_processor_key, str):
+            raise TypeError("video_processor_key must be a string or None")
 
 
-def video_settings(spec: VideoInputSpec | Mapping[str, Any]) -> dict[str, Any]:
+def _validate_video_processor(processor_config: Mapping[str, Any], spec: VideoInputSpec) -> None:
+    needs_video = bool(
+        spec.video_processor_key is not None
+        or spec.video_processor_fields
+        or spec.video_processor_optional_fields
+    )
+    if not needs_video:
+        return
+    if not isinstance(processor_config, Mapping):
+        raise ValueError(f"unsupported {_qualified(spec.label, 'video processor')} fields")
+    video = processor_config if spec.video_processor_key is None else processor_config.get(spec.video_processor_key)
+    if not isinstance(video, Mapping):
+        raise ValueError(f"unsupported {_qualified(spec.label, 'video processor')} fields")
+    if spec.video_processor_fields:
+        _expected(video, spec.video_processor_fields, _qualified(spec.label, "video processor"))
+    if spec.video_processor_optional_fields:
+        present = {key: value for key, value in spec.video_processor_optional_fields.items() if key in video}
+        _expected(video, present, _qualified(spec.label, "video processor"))
+
+
+def video_settings(
+    spec: VideoInputSpec | Mapping[str, Any],
+    *,
+    processor_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Validate and normalize a recipe-declared `FrontendSettings.video` payload."""
     if isinstance(spec, VideoInputSpec):
+        if processor_config is not None:
+            _validate_video_processor(processor_config, spec)
         raw: Mapping[str, Any] = {
             "temporal_patch_size": spec.temporal_patch_size,
             "chunk_frames": spec.temporal_patch_size if spec.chunk_frames is None else spec.chunk_frames,
@@ -551,5 +591,5 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
     if video_spec is not None:
         if image_spec is None:
             raise ValueError("video_spec requires image_spec")
-        result["video"] = video_settings(video_spec)
+        result["video"] = video_settings(video_spec, processor_config=processor_config)
     return result

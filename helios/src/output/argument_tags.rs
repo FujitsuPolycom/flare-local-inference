@@ -42,12 +42,7 @@ impl ArgumentTags {
             return Err("incomplete GLM tool call".into());
         }
         let parameters = function.and_then(|function| function.get("parameters"));
-        let properties = parameters
-            .and_then(|parameters| parameters.get("properties"))
-            .and_then(Value::as_object);
-        let additional_properties = parameters
-            .and_then(|parameters| parameters.get("additionalProperties"))
-            .filter(|v| v.is_object() || v.as_bool() == Some(true));
+        let mut work = super::tagged::SchemaWork::new(parameters);
         let mut arguments = RawArguments::new();
         while !rest.trim().is_empty() {
             let key = rest
@@ -64,11 +59,10 @@ impl ArgumentTags {
                 .trim_start()
                 .strip_prefix("<arg_value>")
                 .ok_or("GLM argument requires a value tag")?;
-            let schema = properties
-                .and_then(|p| p.get(key))
-                .or(additional_properties);
+            work.reset_budget();
+            let schema = parameters.and_then(|p| super::tagged::lookup_property(p, key, &mut work));
             let Ok(container) =
-                super::tagged::container_parameter(value, schema.filter(|_| strict))
+                super::tagged::container_parameter(value, schema.filter(|_| strict), &mut work)
             else {
                 return Ok(Candidate::InJsonString);
             };
@@ -82,10 +76,13 @@ impl ArgumentTags {
             let Some((value, tail)) = value.split_once("</arg_value>") else {
                 return Ok(Candidate::IncompleteValue);
             };
-            if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
+            if let Some(raw_json) =
+                strict_nonstring_raw(value, schema.filter(|_| strict), &mut work)
+            {
                 arguments.insert(key.to_owned(), raw_json);
             } else {
-                arguments.insert_value(key.to_owned(), &parameter_value(value, schema)?)?;
+                arguments
+                    .insert_value(key.to_owned(), &parameter_value(value, schema, &mut work)?)?;
             }
             rest = tail;
         }
@@ -493,6 +490,7 @@ mod tests {
                 syntax: syntax.clone(),
                 control_tokens: vec![],
                 content: config(),
+                structured_allows_tools: false,
             });
             let mut output = Accumulator::new("implicit".into());
             for part in [&implicit[..split], &implicit[split..]] {
@@ -517,6 +515,7 @@ mod tests {
             syntax,
             control_tokens: vec![],
             content: config(),
+            structured_allows_tools: false,
         });
         parser
             .push(Input::Text("Need to run.<tool_call>run"))
@@ -930,5 +929,186 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args["text"].as_str().unwrap(), repeated);
+    }
+
+    #[test]
+    fn local_schema_refs_guide_scalar_and_strict_glm_arguments() {
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "run",
+                    "parameters": {
+                        "$defs": {
+                            "Zip": {"type": "string"},
+                            "AliasZip": {"$ref": "#/$defs/Zip"},
+                            "Count": {"type": "integer"},
+                            "Loop": {"$ref": "#/$defs/Loop"}
+                        },
+                        "type": "object",
+                        "properties": {
+                            "zip": {"$ref": "#/$defs/Zip"},
+                            "alias": {"$ref": "#/$defs/AliasZip"},
+                            "count": {"anyOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]},
+                            "loop": {"$ref": "#/$defs/Loop"}
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "strict_run",
+                    "strict": true,
+                    "parameters": {
+                        "$defs": {
+                            "BigInt": {"type": "integer"},
+                            "Payload": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["text"],
+                                "properties": {"text": {"type": "string"}}
+                            }
+                        },
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["big", "payload"],
+                        "properties": {
+                            "big": {"$ref": "#/$defs/BigInt"},
+                            "payload": {"anyOf": [{"$ref": "#/$defs/Payload"}, {"type": "null"}]}
+                        }
+                    }
+                }
+            }),
+        ];
+
+        let parsed = ArgumentTags::parse(
+            "run<arg_key>zip</arg_key><arg_value>12345</arg_value>\
+<arg_key>alias</arg_key><arg_value>true</arg_value>\
+<arg_key>count</arg_key><arg_value>42</arg_value>\
+<arg_key>loop</arg_key><arg_value>99</arg_value>",
+            &tools,
+        )
+        .unwrap();
+        let args: Value = serde_json::from_str(&parsed[0].1).unwrap();
+        assert_eq!(
+            args,
+            json!({"zip": "12345", "alias": "true", "count": 42, "loop": 99})
+        );
+
+        let mut parser = ArgumentTagOutput::new(OutputConfig { tools, ..config() });
+        let mut output = Accumulator::new("glm-strict-ref".into());
+        output
+            .apply(
+                parser
+                    .push(Input::Text(
+                        "</think><tool_call>strict_run\
+<arg_key>big</arg_key><arg_value>123456789012345678901234567890</arg_value>\
+<arg_key>payload</arg_key><arg_value>{\"text\":\"a</arg_value>b</tool_call>c\"}</arg_value>\
+</tool_call>",
+                    ))
+                    .unwrap(),
+            )
+            .unwrap();
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"big":123456789012345678901234567890,"payload":{"text":"a</arg_value>b</tool_call>c"}}"#
+        );
+
+        // Parameter-order independence: a budget-exhausting parameter placed first does not
+        // poison subsequent non-strict, undeclared, or strict parameters.
+        let exhaust_branches: Vec<Value> = (0..(crate::output::tagged::MAX_SCHEMA_WORK + 64))
+            .map(|_| json!({"type": "string"}))
+            .collect();
+        let order_tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "order_run",
+                    "parameters": {
+                        "$defs": {
+                            "Zip": {"type": "string"},
+                            "Count": {"type": "integer"}
+                        },
+                        "type": "object",
+                        "properties": {
+                            "exhaust": {"anyOf": exhaust_branches.clone()},
+                            "zip": {"$ref": "#/$defs/Zip"},
+                            "count": {"anyOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]}
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "strict_order_run",
+                    "strict": true,
+                    "parameters": {
+                        "$defs": {
+                            "BigInt": {"type": "integer"},
+                            "Payload": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["text"],
+                                "properties": {"text": {"type": "string"}}
+                            }
+                        },
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["exhaust", "big", "payload"],
+                        "properties": {
+                            "exhaust": {"anyOf": exhaust_branches},
+                            "big": {"$ref": "#/$defs/BigInt"},
+                            "payload": {"anyOf": [{"$ref": "#/$defs/Payload"}, {"type": "null"}]}
+                        }
+                    }
+                }
+            }),
+        ];
+        let ordered = ArgumentTags::parse(
+            "order_run<arg_key>exhaust</arg_key><arg_value>999</arg_value>\
+<arg_key>zip</arg_key><arg_value>12345</arg_value>\
+<arg_key>count</arg_key><arg_value>42</arg_value>\
+<arg_key>extra</arg_key><arg_value>77</arg_value>",
+            &order_tools,
+        )
+        .unwrap();
+        let ordered_args: Value = serde_json::from_str(&ordered[0].1).unwrap();
+        assert_eq!(
+            ordered_args,
+            json!({"exhaust": 999, "zip": "12345", "count": 42, "extra": "77"})
+        );
+
+        let mut strict_parser = ArgumentTagOutput::new(OutputConfig {
+            tools: order_tools,
+            ..config()
+        });
+        let mut strict_output = Accumulator::new("glm-strict-isolated-budget".into());
+        strict_output
+            .apply(
+                strict_parser
+                    .push(Input::Text(
+                        "</think><tool_call>strict_order_run\
+<arg_key>exhaust</arg_key><arg_value>42</arg_value>\
+<arg_key>big</arg_key><arg_value>123456789012345678901234567890</arg_value>\
+<arg_key>payload</arg_key><arg_value>{\"text\":\"a</arg_value>b</tool_call>c\"}</arg_value>\
+</tool_call>",
+                    ))
+                    .unwrap(),
+            )
+            .unwrap();
+        strict_output
+            .apply(strict_parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        strict_output.finish().unwrap();
+        assert_eq!(
+            strict_output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"exhaust":42,"big":123456789012345678901234567890,"payload":{"text":"a</arg_value>b</tool_call>c"}}"#
+        );
     }
 }

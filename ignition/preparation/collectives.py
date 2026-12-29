@@ -4,6 +4,7 @@
 
 """Bootstrap coordination of b12x collectives over an established Gloo group."""
 
+import hashlib
 import json
 import pickle
 import struct
@@ -14,6 +15,8 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+_CUTE_ARTIFACT_CHUNK_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,8 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, pipe_tokens, hidden_size, gather_bytes)):
         raise ValueError("RoCE capacities must be positive integers")
+    if core_storage is not None and core_storage.transports:
+        raise ValueError("a rank exports at most one RoCE transport")
     # Below this size the runtime always reduces one-shot (b12x's two-shot threshold is 1 or 2 MiB).
     nbytes = max(max_tokens * hidden_size * 2, 2 << 20)
     pipe_bytes = pipe_tokens * hidden_size * 2
@@ -166,7 +171,18 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
-        core_storage.transports.append(runtime)
+        try:
+            register = getattr(core_storage, "register_transport", None)
+            if callable(register):
+                register(runtime)
+            else:
+                core_storage.transports.append(runtime)
+        except BaseException as failure:
+            try:
+                runtime.close()
+            except BaseException as cleanup:
+                failure.add_note(f"RoCE runtime cleanup failed: {cleanup!r}")
+            raise
     return runtime
 
 # RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
@@ -198,44 +214,92 @@ def warmup_wait(runtime, coordinator):
         runtime.spin_limit = limit
 
 
+def _operation_ranks(state, index, default_ranks):
+    value = state[index]
+    if index in (5, 3):
+        return tuple(getattr(value, "ranks", default_ranks))
+    if index == 4:
+        return tuple(getattr(value[0], "ranks", default_ranks))
+    return tuple(value[0][1])
+
+
 def _blocked_operation(state, default_ranks):
     for index in (5, 3, 4, 1):
-        value = state[index]
-        if value:
-            ranks = (getattr(value, "ranks", default_ranks) if index in (5, 3) else
-                     getattr(value[0], "ranks", default_ranks) if index == 4 else value[0][1])
-            return index, tuple(ranks)
+        if state[index]:
+            return index, _operation_ranks(state, index, default_ranks)
     return None, None
 
 
+def _candidate_ready_operation(states, all_ranks, rank):
+    """Select the highest-priority ready operation for ``rank``, or an error trigger.
+
+    Returns ``(operation, local_ranks, is_error)`` or ``None``. Unready
+    higher-priority operations fall through so an unready collective step on
+    one rank cannot strand a ready group operation behind it.
+    """
+    state = states[all_ranks.index(rank)]
+    if state[0]:
+        return None
+    for index in (5, 3, 4, 1):
+        value = state[index]
+        if not value:
+            continue
+        local_ranks = _operation_ranks(state, index, all_ranks)
+        if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
+            return index, local_ranks, True
+        members = [
+            peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True) if peer_rank in local_ranks
+        ]
+        if any(peer[0] for peer in members):
+            return index, local_ranks, True
+        if not all(peer[index] for peer in members):
+            continue
+        if index == 5:
+            ready = not any(
+                peer[5] is None
+                or getattr(peer[5], "key", None) != getattr(value, "key", None)
+                or getattr(peer[5], "step", None) != getattr(value, "step", None)
+                or tuple(peer[5].ranks) != local_ranks
+                for peer in members
+            )
+        elif index == 3:
+            ready = not any(
+                peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != local_ranks
+                for peer in members
+            )
+        elif index == 4:
+            ready = not any(
+                {tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {local_ranks}
+                for peer in members
+            )
+        else:
+            if any(tuple(ranks) != local_ranks for _, ranks in value):
+                return 1, local_ranks, True
+            ready = not any(peer[1] != value for peer in members)
+        if ready:
+            return index, local_ranks, False
+    return None
+
+
+def _agreed_operation(states, all_ranks, rank):
+    """Return ``(operation, local_ranks)`` only when every member selects the same operation."""
+    choice = _candidate_ready_operation(states, all_ranks, rank)
+    if choice is None:
+        return None
+    operation, local_ranks, is_error = choice
+    if is_error:
+        return operation, local_ranks
+    if all(_candidate_ready_operation(states, all_ranks, peer) == choice for peer in local_ranks):
+        return operation, local_ranks
+    return None
+
+
 def _rank_can_advance(states, all_ranks, rank, state):
-    operation, local_ranks = _blocked_operation(state, all_ranks)
-    if operation is None:
-        return not state[0]
-    if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
-        return True
-    members = [peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True) if peer_rank in local_ranks]
-    if any(peer[0] for peer in members):
-        return True
-    if not all(peer[operation] for peer in members):
+    if state[0]:
         return False
-    if operation == 5:
-        return not any(
-            peer[5] is None
-            or getattr(peer[5], "key", None) != getattr(state[5], "key", None)
-            or getattr(peer[5], "step", None) != getattr(state[5], "step", None)
-            or tuple(peer[5].ranks) != local_ranks
-            for peer in members
-        )
-    if operation == 3:
-        return not any(peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != local_ranks
-                       for peer in members)
-    if operation == 4:
-        return not any({tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {local_ranks}
-                       for peer in members)
-    if any(tuple(ranks) != local_ranks for _, ranks in state[1]):
+    if _blocked_operation(state, all_ranks)[0] is None:
         return True
-    return not any(peer[1] != state[1] for peer in members)
+    return _agreed_operation(states, all_ranks, rank) is not None
 
 
 def _describe_rank_state(state):
@@ -273,6 +337,54 @@ def _tuning_results(contributions):
             raise RuntimeError(f"no rank completed a candidate of tuning race {key!r}")
         results.append(min(completed, key=lambda item: (item.latency_us, item.candidate_index)))
     return tuple(results)
+
+
+def _plan_cute_artifact_transfers(reports, hosts, keys, *, max_chunk_bytes=_CUTE_ARTIFACT_CHUNK_BYTES):
+    """Plan deterministic bounded-size CuTe ``.o`` broadcasts between compatible peers.
+
+    ``reports`` contains ``(compat_key, cache_root, have_sizes, need_keys)`` per
+    rank in group order. Ranks with ``compat_key is None`` or a differing
+    compatibility digest neither send nor receive artifacts across groups. Within
+    each needing ``(host, cache_root)``, the lowest-index needing rank is selected
+    as the sole publisher for that key.
+    """
+    if max_chunk_bytes <= 0:
+        raise ValueError("max_chunk_bytes must be positive")
+    by_compat = {}
+    for pos, (compat, _cache_root, _have, _need) in enumerate(reports):
+        if compat is not None:
+            by_compat.setdefault(compat, []).append(pos)
+    need_sets = [set(need) for _compat, _cache_root, _have, need in reports]
+    per_sender = {}
+    for key in keys:
+        for compat in sorted(by_compat):
+            positions = by_compat[compat]
+            senders = [pos for pos in positions if key in reports[pos][2]]
+            needers = [pos for pos in positions if key in need_sets[pos]]
+            if not senders or not needers:
+                continue
+            sender = senders[0]
+            writers_by_target = {}
+            for pos in needers:
+                writers_by_target.setdefault((hosts[pos], reports[pos][1]), pos)
+            size = reports[sender][2][key]
+            per_sender.setdefault(sender, []).append(
+                (key, int(size), frozenset(writers_by_target.values()))
+            )
+    plan = []
+    for sender in sorted(per_sender):
+        chunk = []
+        chunk_bytes = 0
+        for key, size, writers in per_sender[sender]:
+            if chunk and chunk_bytes + size > max_chunk_bytes:
+                plan.append((sender, tuple(chunk)))
+                chunk = []
+                chunk_bytes = 0
+            chunk.append((key, writers))
+            chunk_bytes += max(size, 0)
+        if chunk:
+            plan.append((sender, tuple(chunk)))
+    return tuple(plan)
 
 
 def _selected_plan_catalog(requests):
@@ -455,7 +567,104 @@ class CollectivePreparation:
             raise RuntimeError(f"rank tuning metadata failed: {failures}") from error
         return [item for item, _ in gathered]
 
-    def share_selections(self, cache):
+    def _spans_hosts_for(self, ranks):
+        hosts = getattr(self, "hosts", None)
+        if not hosts or len(set(hosts)) <= 1:
+            return False
+        control_groups = getattr(self, "control_groups", None)
+        ranks = tuple(ranks)
+        if not control_groups or ranks not in control_groups:
+            return False
+        return len({hosts[self.ranks.index(rank)] for rank in ranks}) > 1
+
+    def _share_cute_artifacts_from(self, ranks, source, *, device=None):
+        """Extract CuTe keys from ``source`` and stream missing objects only across distinct hosts."""
+        if not source or not self._spans_hosts_for(ranks):
+            return 0
+        from b12x.preparation.artifacts import extract_cute_program_keys
+
+        keys = extract_cute_program_keys(source)
+        if not keys:
+            return 0
+        return self._share_cute_artifacts(ranks, keys, device=device)
+
+    def _share_cute_artifacts(self, ranks, keys, *, device=None, max_chunk_bytes=_CUTE_ARTIFACT_CHUNK_BYTES):
+        """Stream missing CuTe ``.o`` objects between compatible peers on distinct hosts.
+
+        Single-host groups share ``B12X_COMPILE_CACHE_DIR`` and skip all network
+        traffic. Across hosts, only ranks with identical hardware/toolchain
+        compatibility digests exchange validated ELF objects; any incompatible or
+        unreadable artifact is skipped so the peer falls back to local compilation.
+        """
+        ranks = tuple(ranks)
+        if not keys or not self._spans_hosts_for(ranks):
+            return 0
+        group_hosts = tuple(self.hosts[self.ranks.index(rank)] for rank in ranks)
+        from b12x.preparation.artifacts import (
+            CuTeArtifactCache,
+            cute_artifact_compatibility_key,
+            is_valid_cute_key,
+        )
+
+        normalized = tuple(sorted({key for key in keys if is_valid_cute_key(key)}))
+        if not normalized:
+            return 0
+        compat = cute_artifact_compatibility_key(device)
+        if compat is None:
+            cache = None
+            cache_root = ""
+            local_have = {}
+            local_need = ()
+        else:
+            cache = CuTeArtifactCache()
+            cache_root = str(cache.root.resolve())
+            local_have = {}
+            local_need_list = []
+            for key in normalized:
+                obj_size = cache.size(key)
+                if obj_size is not None:
+                    local_have[key] = obj_size
+                else:
+                    local_need_list.append(key)
+            local_need = tuple(local_need_list)
+        group = self.control_groups[ranks]
+        me = ranks.index(self._global_rank())
+        reports = [None] * len(ranks)
+        dist.all_gather_object(
+            reports, (compat, cache_root, local_have, local_need), group=group
+        )
+        plan = _plan_cute_artifact_transfers(
+            reports, group_hosts, normalized, max_chunk_bytes=max_chunk_bytes
+        )
+        if not plan:
+            return 0
+        published = 0
+        for sender, chunk in plan:
+            if sender == me:
+                bundle = []
+                for key, _writers in chunk:
+                    data = None if cache is None else cache.read(key)
+                    digest = None if data is None else hashlib.sha256(data).hexdigest()
+                    bundle.append((key, data, digest))
+                payload = [bundle]
+            else:
+                payload = [None]
+            dist.broadcast_object_list(payload, src=ranks[sender], group=group)
+            if cache is not None and payload[0] is not None:
+                writers_by_key = dict(chunk)
+                for key, data, digest in payload[0]:
+                    if (
+                        me in writers_by_key.get(key, ())
+                        and data is not None
+                        and digest is not None
+                        and cache.publish_bytes(key, data, expected_sha256=digest)
+                    ):
+                        published += 1
+        # Ensure every co-located rank observes published objects before advancing.
+        dist.barrier(group=group)
+        return published
+
+    def share_selections(self, cache, *, device=None):
         """Adopt rank zero's cached kernel selections on every rank.
 
         Ranks on other hosts keep their own tuning caches, and independent races choose
@@ -469,6 +678,7 @@ class CollectivePreparation:
             # precedence over the rank's file. Saving a newly tuned key reloads that file, so
             # replacing only the loaded records would restore the rank's own choices.
             cache.set_agreed_records(records[0])
+        self._share_cute_artifacts_from(self.ranks, records[0], device=device)
 
     def agree_selections(self, selections):
         """Fail before compilation when ranks selected different kernels for the same request."""
@@ -727,44 +937,40 @@ class CollectivePreparation:
                 if all(item[0] for item in states):
                     return job.result()
                 authorization = {"collective_key": None}
+                local_rank = self._global_rank()
                 local = states[self._local_index()]
-                operation, local_ranks = _blocked_operation(local, self.ranks)
-                if operation is None:
-                    if local[0]:
-                        for item in states:
-                            peer_operation, ranks = _blocked_operation(item, self.ranks)
-                            if peer_operation is not None and self._global_rank() in ranks:
+                if local[0]:
+                    for item in states:
+                        for idx in (5, 3, 4, 1):
+                            if item[idx] and local_rank in _operation_ranks(item, idx, self.ranks):
                                 raise RuntimeError("a rank finished before its peer's collective declaration")
-                        if not any(_rank_can_advance(states, self.ranks, rank, item)
-                                   for rank, item in zip(self.ranks, states, strict=True)):
-                            raise RuntimeError(
-                                f"collective preparation deadlocked across ranks: {_format_deadlock(self.ranks, states)}")
+                    if not any(_rank_can_advance(states, self.ranks, rank, item)
+                               for rank, item in zip(self.ranks, states, strict=True)):
+                        raise RuntimeError(
+                            f"collective preparation deadlocked across ranks: {_format_deadlock(self.ranks, states)}")
                     continue
-                members = self._members(states, local_ranks)
-                def busy(item):
-                    return item[1] or item[3] is not None or item[4] or item[5] is not None
-                if any(item[0] for item in members) and any(busy(item) for item in members):
-                    raise RuntimeError("a rank finished before its peer's collective declaration")
-                ready = all(item[operation] for item in members)
-                if ready and operation == 5:
-                    if not any(
-                        item[5] is None
-                        or getattr(item[5], "key", None) != getattr(local[5], "key", None)
-                        or getattr(item[5], "step", None) != getattr(local[5], "step", None)
-                        or tuple(item[5].ranks) != local_ranks
-                        for item in members
-                    ):
+                if _blocked_operation(local, self.ranks)[0] is None:
+                    continue
+                agreed = _agreed_operation(states, self.ranks, local_rank)
+                if agreed is not None:
+                    operation, local_ranks = agreed
+                    members = self._members(states, local_ranks)
+                    def busy(item):
+                        return item[1] or item[3] is not None or item[4] or item[5] is not None
+                    if any(item[0] for item in members) and any(busy(item) for item in members):
+                        raise RuntimeError("a rank finished before its peer's collective declaration")
+                    if operation == 5:
                         values = tuple(item[5] for item in members)
                         authorization = {"collective_tuning": self._tuning_values(local_tuning, local_ranks, values)}
-                elif ready and operation == 3:
-                    if not any(item[3] is None or tuple(getattr(item[3], "ranks", self.ranks)) != local_ranks
-                               for item in members):
+                    elif operation == 3:
                         # Each operation reconciles its own group's cached selections, first rank first.
-                        authorization = {"cache": tuple(item[3] for item in members)}
-                elif ready and operation == 4:
-                    contributions = [item[4] for item in members]
-                    if not any({tuple(getattr(contribution, "ranks", self.ranks)) for contribution in group} != {local_ranks}
-                               for group in contributions):
+                        snapshots = tuple(item[3] for item in members)
+                        self._share_cute_artifacts_from(
+                            local_ranks, snapshots, device=getattr(session, "device", None)
+                        )
+                        authorization = {"cache": snapshots}
+                    elif operation == 4:
+                        contributions = [item[4] for item in members]
                         races = [sorted(contribution.key for contribution in group) for group in contributions]
                         if any(keys != races[0] for keys in races[1:]):
                             reference = set(races[0])
@@ -777,11 +983,13 @@ class CollectivePreparation:
                                                          "examples": sorted(missing | extra)[:2]}
                             raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
                         results = _tuning_results(contribution for group in contributions for contribution in group)
+                        self._share_cute_artifacts_from(
+                            local_ranks, results, device=getattr(session, "device", None)
+                        )
                         authorization = {"tuning": results[0] if len(results) == 1 else results}
-                elif ready:
-                    if any(tuple(ranks) != local_ranks for _, ranks in local[1]):
-                        raise ValueError("collective declaration mixes incompatible control groups")
-                    if not any(item[1] != local[1] for item in members):
+                    else:
+                        if any(tuple(ranks) != local_ranks for _, ranks in local[1]):
+                            raise ValueError("collective declaration mixes incompatible control groups")
                         authorization = {"collective_key": local[1][0][0]}
                 if authorization == {"collective_key": None} and not any(
                         _rank_can_advance(states, self.ranks, rank, item)

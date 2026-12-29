@@ -354,10 +354,7 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         };
         rest = tail;
         let parameters = function.and_then(|f| f.get("parameters"));
-        let properties = parameters.and_then(|p| p.get("properties"));
-        let additional_properties = parameters
-            .and_then(|p| p.get("additionalProperties"))
-            .filter(|v| v.is_object() || v.as_bool() == Some(true));
+        let mut work = super::tagged::SchemaWork::new(parameters);
         let mut args = Map::new();
         loop {
             rest = rest.trim_start();
@@ -378,10 +375,13 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             let (raw, tail) = tail
                 .split_once("</atem:parameter>")
                 .ok_or("unterminated ATEM parameter")?;
-            let schema = properties
-                .and_then(|p| p.get(&key))
-                .or(additional_properties);
-            args.insert(key.clone(), super::chatml::parameter_value(raw, schema)?);
+            work.reset_budget();
+            let schema =
+                parameters.and_then(|p| super::tagged::lookup_property(p, &key, &mut work));
+            args.insert(
+                key.clone(),
+                super::chatml::parameter_value(raw, schema, &mut work)?,
+            );
             rest = tail;
         }
         calls.push((
@@ -883,5 +883,99 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn atem_resolves_local_schema_refs_for_scalars_and_nested_containers() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "$defs": {
+                        "Zip": {"type": "string"},
+                        "Filter": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {"type": "integer"},
+                                "zip": {"$ref": "#/$defs/Zip"}
+                            }
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "zip": {"$ref": "#/$defs/Zip"},
+                        "filter": {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]}
+                    }
+                }
+            }
+        })];
+        let mut p = parser_with_tools(tools);
+        let text = concat!(
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\">",
+            "<atem:parameter name=\"zip\">12345</atem:parameter>",
+            "<atem:parameter name=\"filter\">{\"limit\":\"10\",\"zip\":\"001\"}</atem:parameter>",
+            "</atem:invoke></atem:function_calls>"
+        );
+        let events = feed(&mut p, text, 0);
+        let raw_args = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let args: Value = serde_json::from_str(raw_args).unwrap();
+        assert_eq!(
+            args,
+            json!({"zip": "12345", "filter": {"limit": 10, "zip": "001"}})
+        );
+
+        // Large $ref-free array (>12,000 elements) and a budget-exhausting parameter placed first
+        // do not corrupt subsequent string, container, or undeclared parameters.
+        let n = 15_000;
+        let ids_payload = format!("[{}]", vec!["\"1\""; n].join(","));
+        let exhaust_branches: Vec<Value> = (0..(crate::output::tagged::MAX_SCHEMA_WORK + 64))
+            .map(|_| json!({"type": "string"}))
+            .collect();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "batch",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "exhaust": {"anyOf": exhaust_branches},
+                        "ids": {"type": "array", "items": {"type": "integer"}},
+                        "zip": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let mut p = parser_with_tools(tools);
+        let text = format!(
+            " to=batch<|message|><atem:function_calls><atem:invoke name=\"batch\">\
+<atem:parameter name=\"exhaust\">999</atem:parameter>\
+<atem:parameter name=\"ids\">{ids_payload}</atem:parameter>\
+<atem:parameter name=\"zip\">12345</atem:parameter>\
+<atem:parameter name=\"extra\">88</atem:parameter>\
+</atem:invoke></atem:function_calls>"
+        );
+        let events = feed(&mut p, &text, 0);
+        let raw_args = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let args: Value = serde_json::from_str(raw_args).unwrap();
+        let ids = args["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), n);
+        assert_eq!(ids[0], json!(1));
+        assert_eq!(ids[n - 1], json!(1));
+        assert_eq!(args["exhaust"], json!(999));
+        assert_eq!(args["zip"], json!("12345"));
+        assert_eq!(args["extra"], json!("88"));
     }
 }

@@ -193,6 +193,9 @@ impl Fixture {
         for graph in &mut graphs {
             graph.estimated_duration_ns = 1000;
         }
+        scheduler
+            .advance_to(super::super::observation::monotonic_ns())
+            .unwrap();
         scheduler.measured_graph_durations(&graphs).unwrap();
         let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
@@ -318,6 +321,96 @@ impl Fixture {
             },
         )
     }
+}
+
+#[test]
+fn gpu_prefix_histogram_counts_first_admission_after_image_capacity_rollbacks() {
+    // One occupied image slot, or two image slots with the only window snapshot occupied.
+    for (slots, images) in [(1, 1), (2, 2)] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 2;
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: slots,
+            features_per_request: 16,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 0,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let feature = fixture.config.contract.frontend.image_tokens.as_ref().unwrap().feature_token;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        unpinned_checkpoint(&mut worker, 0, 1);
+        worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+        let before = worker.scheduler.stats();
+        let image = |suffix| {
+            let (mut incoming, generation) = fixture.incoming(vec![0; 96], 1);
+            // Distinct prompts keep the second request out of the shared-prompt fanout group.
+            incoming.prompt.tokens[95] = suffix;
+            for index in 0..images {
+                let start = 10 + index * 32;
+                for offset in 0..16 {
+                    incoming.prompt.tokens[start + offset] = feature;
+                    incoming.prompt.data.vision_token_indices[start + offset] =
+                        (16 * index + offset) as i32;
+                }
+                incoming.prompt.conditioned_inputs.push(described_image(
+                    start..start + 16,
+                    16 * index..16 * (index + 1),
+                ));
+                incoming.prompt.conditioning.push(ConditioningEvent {
+                    position: start as u64,
+                    identity: [start as u8; 32],
+                });
+            }
+            (incoming, generation)
+        };
+        let (first, owner) = image(1);
+        let (waiting, _waiting) = image(2);
+        let (text, _text) = fixture.incoming(vec![3; 8], 1);
+        sender.send(WorkerMessage::Text(vec![first, waiting, text])).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 1);
+        assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))));
+        // Admitting text changes capacity and wakes the waiting image once.
+        let stats = worker.scheduler.stats();
+        assert_eq!(stats.cache_lookups - before.cache_lookups, 4);
+        assert_eq!(stats.host_lookups - before.host_lookups, 4);
+        assert_eq!(stats.cache_hits - before.cache_hits, 3);
+        let report = worker.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"0\"} 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"1\"} 2\n"));
+
+        drop(owner);
+        let _ = worker.admit().unwrap();
+        assert!(worker.pending.is_empty());
+        let report = worker.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 3\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 2\n"));
+    }
+}
+
+#[test]
+fn gpu_prefix_histogram_excludes_prompt_scoring_without_a_lookup() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+    let (mut request, _generation) = fixture.incoming(vec![0, 1], 1);
+    request.prompt.prompt_logprobs = true;
+    request.prompt_score_end = 2;
+    sender.send(WorkerMessage::Text(vec![request])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.metrics.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.scheduler.stats().cache_lookups, 0);
+    assert!(worker.metrics.render().contains("flare_admission_gpu_prefix_tokens_count 0\n"));
 }
 
 #[test]
@@ -673,6 +766,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
                 tools: vec![],
             },
             control_tokens: vec![(close, close_text.into())],
+            structured_allows_tools: false,
         }),
     }
 }
@@ -1026,6 +1120,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                     (text_tok, "<|content_text|>".into()),
                     (end_tok, "<|end_message|>".into()),
                 ],
+                structured_allows_tools: false,
             }),
         }
     };
@@ -2072,6 +2167,9 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
         (request.phase, request.reused_prompt_tokens()),
         (RequestPhase::Restore, 13)
     );
+    let report = worker.metrics.render();
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 13\n"));
     assert!(matches!(
         generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -3493,7 +3591,10 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-    let (first, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    unpinned_checkpoint(&mut worker, 0, 8);
+    let (first, _g0, mut hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    hit.resident_tokens = 8;
+    hit.chain.resident_tokens = 8;
     let (second, _g1) = fixture.incoming(vec![0; 70], 4);
     let mut store = FakeStore::new(Some(hit));
     store.max_inbound = Some(1);
@@ -3518,6 +3619,10 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
         waiter.incoming.host_lookup_outcome,
         Some(crate::offload::LookupOutcome::Admitted)
     ));
+    let report = worker.metrics.render();
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 16\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"1\"} 0\n"));
 }
 
 #[test]
@@ -3802,6 +3907,9 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
             (RequestPhase::Initialize, 0, 0)
         );
         assert_eq!(fixture.metrics.admitted.load(Ordering::Relaxed), 1);
+        let report = fixture.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 0\n"));
         assert_eq!(worker.scheduler.stats().inbound_waiting, 0);
         advance(&mut worker, GraphKind::Init, 1, None);
         advance(&mut worker, GraphKind::Prefill, 2, None);
@@ -10211,6 +10319,7 @@ fn reasoning_output_config(
             start,
             tools: vec![],
         },
+        structured_allows_tools: false,
     }
 }
 

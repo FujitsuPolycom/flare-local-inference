@@ -382,15 +382,42 @@ def codec_sm_headroom_warning(
         else (worker_only_remaining // budget.coscheduled_alignment) * budget.coscheduled_alignment
     )
 
+    non_worker_count = 0
+    max_required = 0
+    offending: list[tuple[int, str]] = []
+    for name, graph in graphs.items():
+        if name in worker_set:
+            continue
+        non_worker_count += 1
+        raw_min_sms = graph if isinstance(graph, int) and not isinstance(graph, bool) else getattr(
+            graph, "_flare_min_compute_sms", 0
+        )
+        min_sms = 0 if raw_min_sms is None else int(raw_min_sms)
+        if min_sms > max_required:
+            max_required = min_sms
+        if min_sms > budget.target_compute_sms:
+            offending.append((min_sms, name))
+
+    worker_only_fits = budget.worker_sms == 0 or (
+        worker_only_compute >= budget.min_partition_size and max_required <= worker_only_compute
+    )
+
     if not budget.feasible:
         if budget.codec_sms == 0:
             subject = "persistent worker"
             failure_tail = "flare run will fail startup on this GPU"
-        elif budget.worker_sms == 0 or worker_only_compute >= budget.min_partition_size:
+        elif worker_only_fits:
             subject = "bundled GPU KV codec"
             failure_tail = (
                 "flare run --lossless-kv-compression gpu will fail startup on this GPU "
                 "(--lossless-kv-compression cpu and off remain unaffected)"
+            )
+        elif worker_only_compute >= budget.min_partition_size:
+            subject = "bundled GPU KV codec"
+            failure_tail = (
+                "flare run will fail startup on this GPU regardless of --lossless-kv-compression mode "
+                f"(without the GPU KV codec, the persistent worker still leaves only {worker_only_compute} "
+                f"compute SMs, below exported graph min_compute_sms={max_required})"
             )
         else:
             subject = "persistent worker and bundled GPU KV codec"
@@ -404,32 +431,16 @@ def codec_sm_headroom_warning(
             f"{failure_tail}"
         )
 
-    non_worker_count = 0
-    offending: list[tuple[int, str]] = []
-    for name, graph in graphs.items():
-        if name in worker_set:
-            continue
-        non_worker_count += 1
-        raw_min_sms = graph if isinstance(graph, int) and not isinstance(graph, bool) else getattr(
-            graph, "_flare_min_compute_sms", 0
-        )
-        min_sms = 0 if raw_min_sms is None else int(raw_min_sms)
-        if min_sms > budget.target_compute_sms:
-            offending.append((min_sms, name))
-
     if not offending:
         return None
 
     offending.sort(key=lambda item: (-item[0], item[1]))
-    max_required = offending[0][0]
     sample = ", ".join(f"{name}={sms}" for sms, name in offending[:5])
     if len(offending) > 5:
         sample = f"{sample}, ... (+{len(offending) - 5} more)"
     if budget.codec_sms == 0:
         failure_tail = "flare run will fail startup on this GPU"
-    elif budget.worker_sms == 0 or (
-        worker_only_compute >= budget.min_partition_size and max_required <= worker_only_compute
-    ):
+    elif worker_only_fits:
         failure_tail = (
             "flare run --lossless-kv-compression gpu will fail startup on this GPU "
             "(--lossless-kv-compression cpu and off remain unaffected)"

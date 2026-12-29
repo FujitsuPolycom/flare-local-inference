@@ -42,9 +42,11 @@ url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv]
-# Pin Linux cuBLAS past cuda-toolkit's 13.4.1.3 constraint.
+# Pin Linux cuBLAS past cuda-toolkit's 13.4.1.3 constraint. Pin libnvJitLink, which
+# cuda-toolkit only bounds below, to the version export uses to link fat cubins.
 override-dependencies = [
     "nvidia-cublas==13.11.0.59; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+    "nvidia-nvjitlink==13.5.79; (sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
 ]
 
 [tool.uv.sources]

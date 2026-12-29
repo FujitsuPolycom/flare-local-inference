@@ -18,12 +18,92 @@ use std::{
 
 const MAX_CACHED_RECORDS: usize = 32;
 
+fn checked_raw_slice_bytes(
+    pages: u32,
+    page_bytes: u64,
+    row: bool,
+    row_bytes: u64,
+) -> Result<(usize, usize)> {
+    let page_len_u64 = u64::from(pages)
+        .checked_mul(page_bytes)
+        .ok_or_else(|| invalid("rank record slice byte length overflow"))?;
+    let page_len = usize::try_from(page_len_u64)
+        .map_err(|_| invalid("rank record slice byte length exceeds address space"))?;
+    let total_len = if row {
+        let row_len = usize::try_from(row_bytes)
+            .map_err(|_| invalid("rank record row byte length exceeds address space"))?;
+        page_len
+            .checked_add(row_len)
+            .ok_or_else(|| invalid("rank record slice byte length overflow"))?
+    } else {
+        page_len
+    };
+    Ok((page_len, total_len))
+}
+
+fn checked_checksum_buf_len(pages: u32) -> Result<usize> {
+    let count = usize::try_from(pages)
+        .map_err(|_| invalid("rank record checksum table size exceeds address space"))?;
+    let layout = std::alloc::Layout::array::<u64>(count)
+        .map_err(|_| invalid("rank record checksum table size overflow"))?;
+    Ok(layout.size())
+}
+
+fn try_reserve_exact_err<T>(buf: &mut Vec<T>, additional: usize) -> Result<()> {
+    buf.try_reserve_exact(additional)
+        .map_err(|_| invalid("rank record buffer exceeds available memory"))
+}
+
+fn read_page_checksums(
+    file: &mut std::fs::File,
+    header: &Header,
+    first: u32,
+    pages: u32,
+) -> Result<Vec<u64>> {
+    if pages == 0 {
+        return Ok(Vec::new());
+    }
+    let byte_len = checked_checksum_buf_len(pages)?;
+    let offset = u64::from(first)
+        .checked_mul(8)
+        .and_then(|off| header.checksum_segment().checked_add(off))
+        .ok_or_else(|| invalid("rank record checksum offset overflow"))?;
+    let mut stored = Vec::new();
+    try_reserve_exact_err(&mut stored, byte_len)?;
+    stored.resize(byte_len, 0);
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut stored))
+        .map_err(|e| record::io_failure("read rank record checksums", e))?;
+    let mut sums = Vec::new();
+    try_reserve_exact_err(&mut sums, pages as usize)?;
+    sums.extend(
+        stored
+            .chunks_exact(8)
+            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())),
+    );
+    Ok(sums)
+}
+
+fn record_first_page(header: &Header) -> Result<u64> {
+    match header.parent {
+        Some(parent) => parent
+            .consumed_tokens
+            .checked_div(header.page_tokens)
+            .ok_or_else(|| invalid("a pool rank record has zero page tokens")),
+        None => Ok(0),
+    }
+}
+
 struct CachedRecord {
     file: std::fs::File,
     header: Header,
     file_len: u64,
     #[cfg(unix)]
     file_id: (u64, u64),
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
 }
 
 /// Filled after cache allocation and scanning, before the peer can serve a pool command.
@@ -83,35 +163,61 @@ impl Records {
         self.cache_order.clear();
     }
 
+    fn evict_cached(&mut self, key: PrefixKey) {
+        if self.cache.remove(&key).is_some() {
+            self.cache_order.retain(|k| *k != key);
+        }
+    }
+
     fn open_cached(&mut self, key: PrefixKey) -> Result<&mut CachedRecord> {
         let path = self.directory.join(record::file_name(&key));
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| record::io_failure("stat a rank record", e))?;
-        let file_len = meta.len();
-        #[cfg(unix)]
-        let file_id = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.evict_cached(key);
+                return Err(record::io_failure("stat a rank record", e));
+            }
         };
+        if !meta.is_file() {
+            self.evict_cached(key);
+            return Err(invalid("a pool rank record path is not a regular file"));
+        }
+        let file_len = meta.len();
         let hit = self.cache.get(&key).is_some_and(|cached| {
+            if cached.file_len != file_len {
+                return false;
+            }
             #[cfg(unix)]
-            let same_id = cached.file_id == file_id;
+            {
+                use std::os::unix::fs::MetadataExt;
+                cached.file_id == (meta.dev(), meta.ino())
+            }
             #[cfg(not(unix))]
-            let same_id = true;
-            same_id && cached.file_len == file_len
+            {
+                // Preserve handle/header caching on non-Unix targets (such as native Windows)
+                // without adding extra syscalls beyond the initial `symlink_metadata` stat.
+                cached.modified == meta.modified().ok() && cached.created == meta.created().ok()
+            }
         });
         if !hit {
-            let mut file = std::fs::File::open(&path)
+            self.evict_cached(key);
+            let mut file = record::open_read_nofollow_nonblock(&path)
                 .map_err(|e| record::io_failure("open a rank record", e))?;
             let open_meta = file
                 .metadata()
                 .map_err(|e| record::io_failure("stat a rank record", e))?;
+            if !open_meta.is_file() {
+                return Err(invalid("a pool rank record is not a regular file"));
+            }
             let open_len = open_meta.len();
             #[cfg(unix)]
             let open_id = {
                 use std::os::unix::fs::MetadataExt;
                 (open_meta.dev(), open_meta.ino())
             };
+            #[cfg(not(unix))]
+            let (open_modified, open_created) =
+                (open_meta.modified().ok(), open_meta.created().ok());
             let metadata = Header::read_metadata(&mut file)
                 .map_err(|e| record::io_failure("read a rank record header", e))?;
             #[cfg(test)]
@@ -128,9 +234,6 @@ impl Records {
                     "a pool rank record has a different identity or layout",
                 ));
             }
-            if self.cache.remove(&key).is_some() {
-                self.cache_order.retain(|k| *k != key);
-            }
             while self.cache.len() >= MAX_CACHED_RECORDS {
                 if let Some(oldest) = self.cache_order.pop_front() {
                     self.cache.remove(&oldest);
@@ -146,6 +249,10 @@ impl Records {
                     file_len: open_len,
                     #[cfg(unix)]
                     file_id: open_id,
+                    #[cfg(not(unix))]
+                    modified: open_modified,
+                    #[cfg(not(unix))]
+                    created: open_created,
                 },
             );
             self.cache_order.push_back(key);
@@ -159,7 +266,7 @@ impl Records {
         first: u32,
         pages: u32,
         row: bool,
-    ) -> Result<(bool, wire::PackedOffer)> {
+    ) -> Result<(bool, Option<wire::PackedOffer>)> {
         let page_bytes = self.layout.page_record_bytes;
         let row_bytes = self.layout.row_record_bytes;
         let cached = self.open_cached(key)?;
@@ -202,10 +309,10 @@ impl Records {
                 .ok_or_else(|| invalid("packed rank record first page overflow"))?;
             return Ok((
                 true,
-                wire::PackedOffer {
+                Some(wire::PackedOffer {
                     first_page: offer_first,
                     units,
-                },
+                }),
             ));
         }
         let end = first
@@ -217,41 +324,34 @@ impl Records {
         let required_end = if row {
             header.length_with_row()
         } else {
-            header
-                .page_segment
-                .checked_add(u64::from(end) * page_bytes)
+            u64::from(end)
+                .checked_mul(page_bytes)
+                .and_then(|bytes| header.page_segment.checked_add(bytes))
                 .ok_or_else(|| invalid("rank record end overflow"))?
         };
         if file_len < required_end {
             return Err(invalid("a pool rank record is truncated on disk"));
         }
-        let mut stored = vec![0u8; pages as usize * 8];
-        if pages > 0 {
-            file.seek(SeekFrom::Start(
-                header.checksum_segment() + u64::from(first) * 8,
-            ))
-            .and_then(|_| file.read_exact(&mut stored))
-            .map_err(|e| record::io_failure("read rank record checksums", e))?;
-        }
-        let record_first = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
+        let record_first = record_first_page(header)?;
         let offer_first = record_first
             .checked_add(u64::from(first))
             .ok_or_else(|| invalid("rank record first page overflow"))?;
-        let page_checksums: Vec<u64> = stored
-            .chunks_exact(8)
-            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
+        if offer_first.checked_add(u64::from(pages)).is_none() {
+            return Err(invalid("rank record offer page range overflow"));
+        }
+        if !crate::shared::packed::fits_units(pages as usize, row, 1) {
+            return Ok((false, None));
+        }
+        let page_checksums = read_page_checksums(file, header, first, pages)?;
         Ok((
             false,
-            crate::shared::packed::literal_offer(
+            Some(crate::shared::packed::literal_offer(
                 offer_first,
                 page_bytes,
                 row_bytes,
                 &page_checksums,
                 row.then_some(header.row_checksum),
-            ),
+            )),
         ))
     }
 
@@ -343,7 +443,7 @@ impl Records {
         loop {
             let header = self.open_cached(cursor)?.header.clone();
             let parent = header.parent;
-            let record_first = parent.map_or(0, |p| p.consumed_tokens / header.page_tokens);
+            let record_first = record_first_page(&header)?;
             chain.push(header);
             if (pages == 0 && row) || u64::from(first) >= record_first {
                 break;
@@ -359,21 +459,23 @@ impl Records {
         let endpoint = chain
             .last()
             .ok_or_else(|| invalid("empty pool rank record chain"))?;
-        let chain_total = endpoint
-            .parent
-            .map_or(0, |p| p.consumed_tokens / endpoint.page_tokens)
+        let chain_total = record_first_page(endpoint)?
             .checked_add(u64::from(endpoint.tail_pages))
             .ok_or_else(|| invalid("pool rank record chain page overflow"))?;
         if end > chain_total || (row && end != chain_total) {
             return Err(invalid("a packed pool rank spill exceeds its record"));
         }
-        let start_base = chain
-            .first()
-            .map_or(0, |h| h.parent.map_or(0, |p| p.consumed_tokens / h.page_tokens));
+        let start_base = match chain.first() {
+            Some(header) => record_first_page(header)?,
+            None => 0,
+        };
         let (mut base, mut offset) = (start_base, 0usize);
         for header in &chain {
+            let next_base = base
+                .checked_add(u64::from(header.tail_pages))
+                .ok_or_else(|| invalid("pool rank record chain page overflow"))?;
             let from = u64::from(first).max(base);
-            let to = end.min(base + u64::from(header.tail_pages));
+            let to = end.min(next_base);
             let count = to.saturating_sub(from) as u32;
             let with_row = row && header.key == key;
             if count > 0 || with_row {
@@ -390,7 +492,8 @@ impl Records {
                             .checked_add(lc)
                             .ok_or_else(|| invalid("packed chain slice overflow"))?;
                         if lend > layout.page_count()
-                            || (with_row && (layout.row_bytes() == 0 || lend != layout.page_count()))
+                            || (with_row
+                                && (layout.row_bytes() == 0 || lend != layout.page_count()))
                         {
                             return Err(invalid("a packed pool rank spill exceeds its record"));
                         }
@@ -410,21 +513,27 @@ impl Records {
                             .ok_or_else(|| invalid("packed chain range is inverted"))?
                     }
                     None => {
-                        count as usize * self.layout.page_record_bytes as usize
-                            + if with_row {
-                                self.layout.row_record_bytes as usize
-                            } else {
-                                0
-                            }
+                        checked_raw_slice_bytes(
+                            count,
+                            self.layout.page_record_bytes,
+                            with_row,
+                            self.layout.row_record_bytes,
+                        )?
+                        .1
                     }
                 };
+                let next_offset = offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| invalid("a packed pool rank spill destination overflow"))?;
                 let chunk = dst
-                    .get_mut(offset..offset + bytes)
+                    .get_mut(offset..next_offset)
                     .ok_or_else(|| invalid("a packed pool rank spill destination is too small"))?;
                 let written = self.read_packed(header.key, local_first, count, with_row, chunk)?;
-                offset += written;
+                offset = offset
+                    .checked_add(written)
+                    .ok_or_else(|| invalid("a packed pool rank spill destination overflow"))?;
             }
-            base += u64::from(header.tail_pages);
+            base = next_base;
         }
         if end > base || offset != dst.len() {
             return Err(invalid(
@@ -450,41 +559,34 @@ impl Records {
         if header.packed.is_some() {
             return Err(invalid("cannot raw-read a v4 packed pool rank record"));
         }
-        let page_bytes = page_bytes as usize;
-        let length = pages as usize * page_bytes
-            + if row {
-                row_bytes as usize
-            } else {
-                0
-            };
         if first
             .checked_add(pages)
             .is_none_or(|end| end > header.tail_pages)
-            || dst.len() != length
         {
             return Err(invalid(
                 "a pool rank record slice exceeds its record or destination",
             ));
         }
-        let mut stored = vec![0; pages as usize * 8];
-        file.seek(SeekFrom::Start(
-            header.checksum_segment() + u64::from(first) * 8,
-        ))
-        .and_then(|_| file.read_exact(&mut stored))
-        .map_err(|e| record::io_failure("read rank record checksums", e))?;
+        let (page_length, length) = checked_raw_slice_bytes(pages, page_bytes, row, row_bytes)?;
+        if dst.len() != length {
+            return Err(invalid(
+                "a pool rank record slice exceeds its record or destination",
+            ));
+        }
+        let page_sums = read_page_checksums(file, header, first, pages)?;
         let sums = Checksums {
-            pages: stored
-                .chunks_exact(8)
-                .map(|sum| u64::from_le_bytes(sum.try_into().unwrap()))
-                .collect(),
+            pages: page_sums,
             row: row.then_some(header.row_checksum),
         };
-        let page_length = pages as usize * page_bytes;
-        file.seek(SeekFrom::Start(
-            header.page_segment + u64::from(first) * page_bytes as u64,
-        ))
-        .and_then(|_| file.read_exact(&mut dst[..page_length]))
-        .map_err(|e| record::io_failure("read rank record pages", e))?;
+        if pages > 0 {
+            let page_offset = u64::from(first)
+                .checked_mul(page_bytes)
+                .and_then(|off| header.page_segment.checked_add(off))
+                .ok_or_else(|| invalid("rank record page offset overflow"))?;
+            file.seek(SeekFrom::Start(page_offset))
+                .and_then(|_| file.read_exact(&mut dst[..page_length]))
+                .map_err(|e| record::io_failure("read rank record pages", e))?;
+        }
         if row {
             file.seek(SeekFrom::Start(header.row_segment))
                 .and_then(|_| file.read_exact(&mut dst[page_length..]))
@@ -506,7 +608,11 @@ impl Records {
         loop {
             let header = self.open_cached(cursor)?.header.clone();
             let parent = header.parent;
+            let record_first = record_first_page(&header)?;
             chain.push(header);
+            if (pages == 0 && row) || u64::from(first) >= record_first {
+                break;
+            }
             let Some(parent) = parent else { break };
             if parent.consumed_tokens >= cursor.consumed_tokens {
                 return Err(invalid("a pool rank record chain does not decrease"));
@@ -515,14 +621,48 @@ impl Records {
         }
         chain.reverse();
         let end = u64::from(first) + u64::from(pages);
-        let (mut base, mut offset) = (0u64, 0usize);
+        let endpoint = chain
+            .last()
+            .ok_or_else(|| invalid("empty pool rank record chain"))?;
+        let chain_total = record_first_page(endpoint)?
+            .checked_add(u64::from(endpoint.tail_pages))
+            .ok_or_else(|| invalid("pool rank record chain page overflow"))?;
+        if end > chain_total {
+            return Err(invalid(
+                "a pool rank spill exceeds its chain or destination",
+            ));
+        }
+        let start_base = match chain.first() {
+            Some(header) => record_first_page(header)?,
+            None => 0,
+        };
+        let (_, expected_dst_len) = checked_raw_slice_bytes(
+            pages,
+            self.layout.page_record_bytes,
+            row,
+            self.layout.row_record_bytes,
+        )?;
+        if dst.len() != expected_dst_len {
+            return Err(invalid(
+                "a pool rank spill exceeds its chain or destination",
+            ));
+        }
+        let (mut base, mut offset) = (start_base, 0usize);
         let mut sums = Checksums {
             pages: Vec::new(),
             row: None,
         };
+        if pages > 0 {
+            let pages_usize = usize::try_from(pages)
+                .map_err(|_| invalid("rank record checksum table size exceeds address space"))?;
+            try_reserve_exact_err(&mut sums.pages, pages_usize)?;
+        }
         for header in &chain {
+            let next_base = base
+                .checked_add(u64::from(header.tail_pages))
+                .ok_or_else(|| invalid("pool rank record chain page overflow"))?;
             let from = u64::from(first).max(base);
-            let to = end.min(base + u64::from(header.tail_pages));
+            let to = end.min(next_base);
             let count = to.saturating_sub(from) as u32;
             let with_row = row && header.key == key;
             if count > 0 || with_row {
@@ -531,23 +671,26 @@ impl Records {
                 } else {
                     header.tail_pages
                 };
-                let bytes = count as usize * self.layout.page_record_bytes as usize
-                    + if with_row {
-                        self.layout.row_record_bytes as usize
-                    } else {
-                        0
-                    };
+                let (_, bytes) = checked_raw_slice_bytes(
+                    count,
+                    self.layout.page_record_bytes,
+                    with_row,
+                    self.layout.row_record_bytes,
+                )?;
+                let next_offset = offset
+                    .checked_add(bytes)
+                    .ok_or_else(|| invalid("a pool rank spill destination overflow"))?;
                 let chunk = dst
-                    .get_mut(offset..offset + bytes)
+                    .get_mut(offset..next_offset)
                     .ok_or_else(|| invalid("a pool rank spill destination is too small"))?;
                 let read = self.read(header.key, local_first, count, with_row, chunk)?;
                 sums.pages.extend(read.pages);
                 if with_row {
                     sums.row = read.row;
                 }
-                offset += bytes;
+                offset = next_offset;
             }
-            base += u64::from(header.tail_pages);
+            base = next_base;
         }
         if end > base || offset != dst.len() {
             return Err(invalid(
@@ -599,14 +742,12 @@ impl RankRecords for DeferredRecords {
         pages: u32,
         row: bool,
     ) -> Result<(bool, Option<wire::PackedOffer>)> {
-        let (is_v4, offer) = self
-            .0
+        self.0
             .lock()
             .unwrap()
             .as_mut()
             .ok_or_else(|| invalid("pool rank records are not initialized"))?
-            .packed_offer(key, first, pages, row)?;
-        Ok((is_v4, Some(offer)))
+            .packed_offer(key, first, pages, row)
     }
 
     fn read_packed(

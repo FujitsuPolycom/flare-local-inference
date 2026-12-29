@@ -96,9 +96,40 @@ pub fn trim_host_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn trim_host_heap() {}
 
+/// Return the largest page-aligned sub-range `(aligned_start, aligned_len)` fully contained
+/// inside `[start, start + len)`, or `None` when the range contains no complete page.
+pub fn page_aligned_interior(start: usize, len: usize, page_size: usize) -> Option<(usize, usize)> {
+    if len == 0 || page_size == 0 {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    let aligned_start = start.checked_next_multiple_of(page_size)?;
+    let aligned_end = (end / page_size) * page_size;
+    (aligned_start < aligned_end).then(|| (aligned_start, aligned_end - aligned_start))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::trim_host_heap;
+    use super::{page_aligned_interior, trim_host_heap};
+
+    #[test]
+    fn page_aligned_interior_bounds_aligned_and_unaligned_ranges() {
+        let ps = 4096;
+        assert_eq!(page_aligned_interior(0, 0, ps), None);
+        assert_eq!(page_aligned_interior(4096, 4096, 0), None);
+        // Tiny range inside one page.
+        assert_eq!(page_aligned_interior(100, 100, ps), None);
+        // Tiny range straddling one page boundary.
+        assert_eq!(page_aligned_interior(4090, 12, ps), None);
+        // Aligned start shorter than one page.
+        assert_eq!(page_aligned_interior(4096, 12, ps), None);
+        // Exact page-aligned range.
+        assert_eq!(page_aligned_interior(8192, 8192, ps), Some((8192, 8192)));
+        // Unaligned heap-like pointer (start % 4096 == 16) spanning 3 pages.
+        assert_eq!(page_aligned_interior(4112, 8192, ps), Some((8192, 4096)));
+        // Overflow returns None cleanly.
+        assert_eq!(page_aligned_interior(usize::MAX - 8, 16, ps), None);
+    }
 
     #[test]
     fn trim_host_heap_returns_without_affecting_live_allocations() {

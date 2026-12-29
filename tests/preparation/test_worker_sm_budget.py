@@ -556,10 +556,63 @@ def test_headroom_warning_handles_worker_only_and_zero_reservation():
         reserve_codec=True,
     )
     msg_infeasible_codec_only = codec_sm_headroom_warning(
-        {"decode1": 4}, three_way_infeasible_codec_only
+        {"decode1": 4, "worker": 12},
+        three_way_infeasible_codec_only,
+        worker_graphs=("worker",),
     )
     assert msg_infeasible_codec_only is not None
     assert "--lossless-kv-compression cpu and off remain unaffected" in msg_infeasible_codec_only
+
+    # Same 3-way infeasible geometry, but a non-worker graph exceeds worker-only compute (12 > 8):
+    # cpu and off modes will also fail startup in Helios.
+    msg_infeasible_exceeds_worker_only = codec_sm_headroom_warning(
+        {"decode1": 12}, three_way_infeasible_codec_only
+    )
+    assert msg_infeasible_exceeds_worker_only is not None
+    assert "regardless of --lossless-kv-compression mode" in msg_infeasible_exceeds_worker_only
+    assert "still leaves only 8 compute SMs" in msg_infeasible_exceeds_worker_only
+    assert "min_compute_sms=12" in msg_infeasible_exceeds_worker_only
+    assert "remain unaffected" not in msg_infeasible_exceeds_worker_only
+
+    # 20-SM GPU (structured_split=True: compute=4 < 8, worker-only=12; structured_split=False:
+    # compute=0 < 8, worker-only=8): non-worker graph exceeding worker-only compute must not
+    # claim cpu/off remain unaffected.
+    rtx_5050_structured = compute_codec_sm_partition_budget(
+        20,
+        min_sm_partition_size=8,
+        sm_coscheduled_alignment=8,
+        worker_sm_count=8,
+        reserve_codec=True,
+        structured_split=True,
+    )
+    msg_5050_ok_fallback = codec_sm_headroom_warning({"decode1": 12}, rtx_5050_structured)
+    assert msg_5050_ok_fallback is not None
+    assert "--lossless-kv-compression cpu and off remain unaffected" in msg_5050_ok_fallback
+
+    msg_5050_exceeds = codec_sm_headroom_warning(
+        {"decode1": SimpleNamespace(_flare_min_compute_sms=16)},
+        rtx_5050_structured,
+    )
+    assert msg_5050_exceeds is not None
+    assert "regardless of --lossless-kv-compression mode" in msg_5050_exceeds
+    assert "still leaves only 12 compute SMs" in msg_5050_exceeds
+    assert "min_compute_sms=16" in msg_5050_exceeds
+    assert "remain unaffected" not in msg_5050_exceeds
+
+    rtx_5050_count_split = compute_codec_sm_partition_budget(
+        20,
+        min_sm_partition_size=8,
+        sm_coscheduled_alignment=8,
+        worker_sm_count=8,
+        reserve_codec=True,
+        structured_split=False,
+    )
+    msg_5050_count_exceeds = codec_sm_headroom_warning({"decode1": 10}, rtx_5050_count_split)
+    assert msg_5050_count_exceeds is not None
+    assert "regardless of --lossless-kv-compression mode" in msg_5050_count_exceeds
+    assert "still leaves only 8 compute SMs" in msg_5050_count_exceeds
+    assert "min_compute_sms=10" in msg_5050_count_exceeds
+    assert "remain unaffected" not in msg_5050_count_exceeds
 
 
 def test_export_model_worker_only_headroom_and_declared_worker_cross_check(monkeypatch, tmp_path):

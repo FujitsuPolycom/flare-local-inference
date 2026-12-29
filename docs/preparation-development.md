@@ -302,7 +302,12 @@ graph upload.
 Retire loading, conversion, tuning, and warmup pools once their owners drop
 (a surviving tensor pins its allocator segment). Derive worker and race budgets
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
-candidates under one shared rank scratch limit. Warmup reuses one transient
+candidates under one shared rank scratch limit. On Linux integrated hosts above
+the 16 GiB small-SoC tier, `CompilePool` also sizes per-worker inner Inductor
+`compile_threads` from remaining host CPU and unified-memory headroom at 1 GiB
+per inner worker (`INNER_COMPILE_WORKER_BYTES`) when Inductor uses subprocess
+pools, while discrete GPUs, Windows hosts, and `<= 16 GiB` integrated SoCs keep
+`compile_threads=1`. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
 `retain_transient_backing()` run garbage collection and, when only ephemeral
 cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
@@ -375,7 +380,12 @@ fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
 local groups first as a sharded batch before remainder batches (non-local ranks
 still join completion and failure relays). `ReplicaPreparation` scopes
 exchanges within each serving TP replica while sharding independent candidates
-across corresponding ranks of replicas.
+across corresponding ranks of replicas. When `CollectivePreparation` spans
+distinct hosts, it also exchanges missing CuTe `.o` objects referenced by
+winning sharded `TuningRequirement.cute_programs` and reconciled
+`SelectionCache` records over the subgroup Gloo control group between compatible
+peers so hosts do not recompile remote-won CuTe kernels locally; single-host
+groups share `B12X_COMPILE_CACHE_DIR` and skip the exchange.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and

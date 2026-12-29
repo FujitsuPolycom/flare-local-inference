@@ -663,3 +663,162 @@ fn device_capabilities_subcommand_reports_json_with_host_ram_and_empty_mask() {
     let total = host_ram["total"].as_u64().unwrap();
     assert!(total > 0 && free <= total, "{free} / {total}");
 }
+
+#[cfg(target_os = "linux")]
+fn stamp_elf_publishers(source: &Path, destination: &Path, publishers: &[Publisher]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CAPACITY: usize = 65536;
+    const MAGIC: &[u8] = b"FLARE-PUBLISHERS-V3";
+    let mut magic_padded = [0u8; 32];
+    magic_padded[..MAGIC.len()].copy_from_slice(MAGIC);
+
+    let encoded = serde_json::to_vec(publishers).unwrap();
+    assert!(encoded.len() <= CAPACITY - 36);
+    let mut binary = std::fs::read(source).unwrap();
+    assert_eq!(&binary[..6], b"\x7fELF\x02\x01", "expected ELF64 LE binary");
+    let shoff = u64::from_le_bytes(binary[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(binary[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(binary[60..62].try_into().unwrap()) as usize;
+    let shstrndx = u16::from_le_bytes(binary[62..64].try_into().unwrap()) as usize;
+    assert_eq!(shentsize, 64);
+    assert!(shstrndx > 0 && shstrndx < shnum);
+
+    let section = |index: usize| {
+        let base = shoff + index * shentsize;
+        let name = u32::from_le_bytes(binary[base..base + 4].try_into().unwrap()) as usize;
+        let kind = u32::from_le_bytes(binary[base + 4..base + 8].try_into().unwrap());
+        let flags = u64::from_le_bytes(binary[base + 8..base + 16].try_into().unwrap());
+        let offset = u64::from_le_bytes(binary[base + 24..base + 32].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(binary[base + 32..base + 40].try_into().unwrap()) as usize;
+        (name, kind, flags, offset, size)
+    };
+    let (_, _, _, names_offset, names_size) = section(shstrndx);
+    let names = &binary[names_offset..names_offset + names_size];
+    let slots: Vec<_> = (0..shnum)
+        .map(section)
+        .filter(|(name, ..)| {
+            let tail = &names[*name..];
+            tail.iter()
+                .position(|&b| b == 0)
+                .is_some_and(|end| &tail[..end] == b".flare_publishers")
+        })
+        .collect();
+    assert_eq!(slots.len(), 1, "expected exactly one .flare_publishers section");
+    let (_, kind, flags, offset, size) = slots[0];
+    assert_eq!(kind, 1, "expected SHT_PROGBITS");
+    assert_ne!(flags & 2, 0, "expected SHF_ALLOC");
+    assert_eq!(flags & 4, 0, "expected non-executable .flare_publishers");
+    assert_eq!(size, CAPACITY);
+    assert_eq!(&binary[offset..offset + 32], &magic_padded);
+    assert!(
+        binary[offset + 32..offset + size].iter().all(|&b| b == 0),
+        "expected empty release publisher slot"
+    );
+
+    binary[offset + 32..offset + 36].copy_from_slice(&(encoded.len() as u32).to_le_bytes());
+    binary[offset + 36..offset + 36 + encoded.len()].copy_from_slice(&encoded);
+    std::fs::write(destination, &binary).unwrap();
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stamped_embedded_publisher_verifies_signed_core_without_key_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, publisher) = signed_core(temp.path());
+    let fingerprint = publisher.fingerprint();
+    let trust_store = temp.path().join("trust.toml");
+
+    // Unstamped binary has an empty .flare_publishers slot and rejects the signed core.
+    let unstamped = Command::new(env!("CARGO_BIN_EXE_flare"))
+        .args([
+            "run",
+            core.to_str().unwrap(),
+            "--offline",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--gpus",
+            "0",
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .output()
+        .unwrap();
+    assert!(!unstamped.status.success(), "{unstamped:?}");
+    let unstamped_err = String::from_utf8(unstamped.stderr).unwrap();
+    assert!(
+        unstamped_err.contains("core signer is not a configured publisher"),
+        "{unstamped_err}"
+    );
+    assert!(!trust_store.exists());
+
+    // Stamp the publisher into .flare_publishers and run without --publisher-keys.
+    let stamped_bin = temp.path().join("flare-stamped");
+    stamp_elf_publishers(
+        Path::new(env!("CARGO_BIN_EXE_flare")),
+        &stamped_bin,
+        std::slice::from_ref(&publisher),
+    );
+    let stamped_prompt = Command::new(&stamped_bin)
+        .args([
+            "run",
+            core.to_str().unwrap(),
+            "--offline",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--gpus",
+            "0",
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .output()
+        .unwrap();
+    assert!(!stamped_prompt.status.success(), "{stamped_prompt:?}");
+    let prompt_err = String::from_utf8(stamped_prompt.stderr).unwrap();
+    assert!(
+        prompt_err.contains("Publisher:  CLI fixture (local-development)"),
+        "{prompt_err}"
+    );
+    assert!(prompt_err.contains("Signature:  Valid"), "{prompt_err}");
+    assert!(prompt_err.contains(&fingerprint), "{prompt_err}");
+    assert!(
+        prompt_err.contains(
+            "unattended first use requires --dangerously-approve-key FINGERPRINT --dangerously-accept-publisher NAMESPACE"
+        ),
+        "{prompt_err}"
+    );
+    assert!(!prompt_err.contains("cannot load NVIDIA"), "{prompt_err}");
+    assert!(!trust_store.exists());
+
+    // With unattended approval and a mismatched GPU count, verification passes on CPU
+    // and stops at deployment selection before touching CUDA.
+    let stamped_tp_mismatch = Command::new(&stamped_bin)
+        .args([
+            "run",
+            core.to_str().unwrap(),
+            "--offline",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--gpus",
+            "0,1",
+            "--dangerously-approve-key",
+            &fingerprint,
+            "--dangerously-accept-publisher",
+            &publisher.namespace,
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "0,1")
+        .output()
+        .unwrap();
+    assert!(
+        !stamped_tp_mismatch.status.success(),
+        "{stamped_tp_mismatch:?}"
+    );
+    let mismatch_err = String::from_utf8(stamped_tp_mismatch.stderr).unwrap();
+    assert!(
+        mismatch_err.contains("core has no tensor-parallel size 2 deployment"),
+        "{mismatch_err}"
+    );
+    assert!(
+        !mismatch_err.contains("cannot load NVIDIA"),
+        "{mismatch_err}"
+    );
+}

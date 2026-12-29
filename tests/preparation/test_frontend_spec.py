@@ -281,3 +281,134 @@ def test_vision_state_validate_prefill_accepts_image_and_video_placeholders():
         image_slots=1,
     )
     assert shared.vision_tokens == (163605,)
+
+
+def test_video_input_spec_validates_checkpoint_video_processor_fields(tmp_path):
+    from ignition.preparation.frontend import VideoFraming, VideoInputSpec, video_settings
+
+    with pytest.raises(TypeError, match="label must be a string"):
+        VideoInputSpec(
+            temporal_patch_size=2,
+            fps=2.0,
+            min_frames=2,
+            max_frames=64,
+            min_pixels=1024,
+            max_pixels=4096,
+            label=123,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="video_processor_key must be a string or None"):
+        VideoInputSpec(
+            temporal_patch_size=2,
+            fps=2.0,
+            min_frames=2,
+            max_frames=64,
+            min_pixels=1024,
+            max_pixels=4096,
+            video_processor_key=123,  # type: ignore[arg-type]
+        )
+
+    nested_spec = VideoInputSpec(
+        temporal_patch_size=2,
+        chunk_frames=2,
+        fps=2.0,
+        min_frames=2,
+        max_frames=128,
+        min_pixels=25088,
+        max_pixels=401408,
+        framing=VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING,
+        label="example",
+        video_processor_key="video_processor",
+        video_processor_fields={
+            "video_processor_type": "ExampleVideoProcessor",
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "fps": 2.0,
+            "image_mean": [0.5, 0.5, 0.5],
+        },
+        video_processor_optional_fields={
+            "do_rescale": True,
+            "rescale_factor": 1.0,
+        },
+    )
+    processor_config = {
+        "processor_class": "ExampleProcessor",
+        "image_processor": {"patch_size": 14},
+        "video_processor": {
+            "video_processor_type": "ExampleVideoProcessor",
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "fps": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "do_rescale": True,
+        },
+    }
+
+    # Optional fields omitted in checkpoint config pass; int 2 matches float 2.0.
+    payload = video_settings(nested_spec, processor_config=processor_config)
+    assert payload["fps"] == 2.0
+    assert payload["framing"] == int(VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING)
+
+    # prepare_frontend passes the loaded processor config to video_settings.
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<eos>"}))
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "example_v1"}))
+    (tmp_path / "processor_config.json").write_text(json.dumps(processor_config))
+    image_spec = ImageProcessorSpec(
+        profile="padded_grid",
+        label="example",
+        processor_fields={"processor_class": "ExampleProcessor"},
+        image_processor_key="image_processor",
+        image_processor_fields={"patch_size": 14},
+        default_preprocessor="processor_config.json",
+    )
+    prepared = prepare_frontend(tmp_path, eos_token_ids=[1], image_spec=image_spec, video_spec=nested_spec)
+    assert prepared["video"] == payload
+
+    # Missing or non-mapping video_processor section fails closed.
+    with pytest.raises(ValueError, match="unsupported example video processor fields"):
+        video_settings(nested_spec, processor_config={"processor_class": "ExampleProcessor"})
+    with pytest.raises(ValueError, match="unsupported example video processor fields"):
+        video_settings(nested_spec, processor_config={"video_processor": ["not-a-mapping"]})
+
+    # Required and present optional field drift fails closed.
+    for key, bad_value in (
+        ("video_processor_type", "OtherVideoProcessor"),
+        ("patch_size", 16),
+        ("fps", 4),
+        ("do_rescale", False),
+        ("rescale_factor", True),
+    ):
+        drifted = {
+            **processor_config,
+            "video_processor": {**processor_config["video_processor"], key: bad_value},
+        }
+        with pytest.raises(ValueError, match=f"unsupported example video processor {key}"):
+            video_settings(nested_spec, processor_config=drifted)
+
+    # Top-level video_processor_key=None validates directly against processor_config.
+    flat_spec = VideoInputSpec(
+        temporal_patch_size=2,
+        fps=1.0,
+        min_frames=2,
+        max_frames=32,
+        min_pixels=1024,
+        max_pixels=4096,
+        video_processor_fields={"fps": 1.0, "temporal_patch_size": 2},
+    )
+    assert video_settings(flat_spec, processor_config={"fps": 1, "temporal_patch_size": 2})["fps"] == 1.0
+    with pytest.raises(ValueError, match="unsupported video processor fps"):
+        video_settings(flat_spec, processor_config={"fps": True, "temporal_patch_size": 2})
+
+
+def test_expected_rejects_bool_for_float_expectations():
+    # _expected is shared across image_settings and video_settings; bool must never satisfy float.
+    spec = ImageProcessorSpec(
+        profile="padded_grid",
+        label="float-check",
+        image_processor_fields={"rescale_factor": 1.0, "zero_offset": 0.0},
+    )
+    assert image_settings({"rescale_factor": 1, "zero_offset": 0}, {}, spec) == {"padded_grid": {}}
+    assert image_settings({"rescale_factor": 1.0, "zero_offset": 0.0}, {}, spec) == {"padded_grid": {}}
+    with pytest.raises(ValueError, match="unsupported float-check image processor rescale_factor"):
+        image_settings({"rescale_factor": True, "zero_offset": 0.0}, {}, spec)
+    with pytest.raises(ValueError, match="unsupported float-check image processor zero_offset"):
+        image_settings({"rescale_factor": 1.0, "zero_offset": False}, {}, spec)

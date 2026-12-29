@@ -503,7 +503,7 @@ class RecordedPreparationSession(PreparationSession):
                 # whether the catalog is fully sharded or partially sharded, so
                 # independent host caches cannot diverge on warm retries.
                 if self._coordinator.spans_hosts:
-                    self._coordinator.share_selections(self.selection_cache())
+                    self._coordinator.share_selections(self.selection_cache(), device=self.device)
                 if self._sharded:
                     shard_rank = dist.get_rank()
                     shard_ranks = self._coordinator.ranks

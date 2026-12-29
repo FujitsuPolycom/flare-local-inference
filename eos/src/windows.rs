@@ -190,6 +190,18 @@ pub fn thp_prefault_is_nonblocking() -> bool {
     false
 }
 
+/// Windows does not support Linux transparent huge page advice.
+pub fn hugepage_advice_is_nonblocking(_shared: bool) -> bool {
+    false
+}
+
+/// Request Linux transparent huge pages; no-op on Windows.
+///
+/// # Safety
+///
+/// The range must be page-aligned and mapped in the calling process.
+pub unsafe fn advise_hugepage(_address: usize, _bytes: usize) {}
+
 /// Advise Linux `MADV_HUGEPAGE` when THP policy is non-blocking; no-op on Windows.
 ///
 /// # Safety
@@ -197,6 +209,34 @@ pub fn thp_prefault_is_nonblocking() -> bool {
 /// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
 /// page-aligned mapping accessible to the calling process.
 pub unsafe fn advise_hugepage_if_nonblocking(_address: usize, _bytes: usize, _shared: bool) {}
+
+/// Pre-fault an arbitrary writable byte range `[ptr, ptr + len)` into resident host RAM without
+/// touching any byte outside `[ptr, ptr + len)`.
+///
+/// # Safety
+///
+/// When `len > 0`, `[ptr, ptr + len)` must be valid for writable access for the duration of the
+/// call and not concurrently aliased by immutable references or conflicting writes.
+pub unsafe fn prefault_writable_range(ptr: *mut u8, len: usize) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let ps = page_size().max(1);
+    let mut offset = 0usize;
+    while offset < len {
+        unsafe {
+            ptr.add(offset).write_volatile(0);
+        }
+        offset = match offset.checked_add(ps) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    unsafe {
+        ptr.add(len - 1).write_volatile(0);
+    }
+    Ok(())
+}
 
 /// # Safety
 ///

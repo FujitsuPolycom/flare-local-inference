@@ -531,7 +531,7 @@ impl LoadOptions {
             }
             let limits = batch_limits(&execution.graphs, enabled, active);
             execution.graphs.retain(|graph| {
-                within_batch_limit(graph, active, limits)
+                within_batch_limit(graph, active, &limits)
                     && (is_diffusion_kind(&graph.kind)
                         || graph.kind == "encode"
                         || graph.speculation_enabled.is_none_or(|value| value == enabled))
@@ -722,11 +722,10 @@ fn is_diffusion_kind(kind: &str) -> bool {
         .is_ok_and(crate::execution::GraphKind::is_diffusion)
 }
 
-#[derive(Clone, Copy)]
 struct BatchLimits {
     text_max_batch: u64,
     diffusion_max_batch: u64,
-    encode_max_batch: u64,
+    encode_max_batch_by_tokens: std::collections::HashMap<u64, u64>,
 }
 
 fn batch_limits(
@@ -751,29 +750,38 @@ fn batch_limits(
         .map(|g| g.batch_capacity)
         .min()
         .unwrap_or(active as u64);
-    let encode_max_batch = graphs
+    let mut encode_max_batch_by_tokens = std::collections::HashMap::<u64, u64>::new();
+    for graph in graphs
         .iter()
         .filter(|g| g.kind == "encode" && g.batch_capacity >= active as u64)
-        .map(|g| g.batch_capacity)
-        .min()
-        .unwrap_or(active as u64);
+    {
+        encode_max_batch_by_tokens
+            .entry(graph.token_capacity)
+            .and_modify(|limit| *limit = (*limit).min(graph.batch_capacity))
+            .or_insert(graph.batch_capacity);
+    }
     BatchLimits {
         text_max_batch,
         diffusion_max_batch,
-        encode_max_batch,
+        encode_max_batch_by_tokens,
     }
 }
 
 fn within_batch_limit(
     graph: &super::protobuf::wire::ExecutionGraph,
     active: usize,
-    limits: BatchLimits,
+    limits: &BatchLimits,
 ) -> bool {
     if is_diffusion_kind(&graph.kind) {
         return graph.batch_capacity <= limits.diffusion_max_batch;
     }
     if graph.kind == "encode" {
-        return graph.batch_capacity <= limits.encode_max_batch;
+        let encode_max_batch = limits
+            .encode_max_batch_by_tokens
+            .get(&graph.token_capacity)
+            .copied()
+            .unwrap_or(active as u64);
+        return graph.batch_capacity <= encode_max_batch;
     }
     if graph.kind == "vision" {
         return graph.batch_capacity == 1;
@@ -854,7 +862,7 @@ pub(super) fn fixed_batch_staging(
     let graphs = &execution.graphs;
     let speculative = graphs.iter().any(|g| g.kind == "speculative");
     let limits = batch_limits(graphs, speculative, 1);
-    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, limits);
+    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, &limits);
     let same_embedding = embedding_tokens.is_none_or(|tokens| {
         graphs
             .iter()
@@ -888,7 +896,7 @@ pub(super) fn batch_catalog_ranges(core: &Core, maximum: usize) -> Vec<(usize, u
         let limits = batch_limits(graphs, speculative, slots);
         let count = graphs
             .iter()
-            .filter(|g| within_batch_limit(g, slots, limits))
+            .filter(|g| within_batch_limit(g, slots, &limits))
             .count();
         if count != previous_count || slots == 1 {
             ranges.push((slots, slots));
@@ -916,7 +924,7 @@ pub(super) fn reduce_batch_catalog(
     let before = execution.graphs.len();
     execution
         .graphs
-        .retain(|g| within_batch_limit(g, active, limits));
+        .retain(|g| within_batch_limit(g, active, &limits));
     if execution.graphs.len() == before {
         return Ok(false);
     }
@@ -3502,6 +3510,31 @@ mod tests {
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
+    }
+
+    #[test]
+    fn encode_batch_limits_preserve_longer_sequence_buckets() {
+        let make_encode = |name: &str, batch: u64, tokens: u64| wire::ExecutionGraph {
+            name: name.into(),
+            kind: "encode".into(),
+            batch_capacity: batch,
+            token_capacity: tokens,
+            packed_token_capacity: batch * tokens,
+            ..Default::default()
+        };
+        let graphs = vec![
+            make_encode("enc_b1_t16", 1, 16),
+            make_encode("enc_b4_t16", 4, 16),
+            make_encode("enc_b4_t32", 4, 32),
+            make_encode("enc_b8_t32", 8, 32),
+        ];
+        let limits = batch_limits(&graphs, false, 1);
+        let kept: Vec<&str> = graphs
+            .iter()
+            .filter(|g| within_batch_limit(g, 1, &limits))
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["enc_b1_t16", "enc_b4_t32"]);
     }
 
 }

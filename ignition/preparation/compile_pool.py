@@ -910,6 +910,51 @@ def _validate_and_probe_compile_gpus(
     return target_hw, resolved_canonical, my_probed
 
 
+def _supports_inner_compile_threads(*, shared: bool, total_bytes: int) -> bool:
+    """Whether a device topology can host nested Inductor Triton compile workers."""
+    if os.name == "nt" or host_memory.os.name == "nt":
+        return False
+    return shared and not host_memory.is_small_integrated_memory(total_bytes)
+
+
+def _allows_subprocess_inner_pool(options) -> bool:
+    """Whether Inductor's inner pool will launch via subprocess exec rather than direct fork/spawn."""
+    if os.name == "nt" or host_memory.os.name == "nt":
+        return False
+    method = options.get("worker_start_method")
+    if method is not None:
+        return method == "subprocess"
+    environ = getattr(os, "environ", None)
+    start_method = "subprocess" if environ is None else environ.get("TORCHINDUCTOR_WORKER_START", "subprocess")
+    return start_method == "subprocess"
+
+
+def max_inner_compile_threads(options) -> int:
+    """Return the maximum inner Inductor `compile_threads` allowed by `options` and host OS."""
+    if not _allows_subprocess_inner_pool(options):
+        return 1
+    raw = options.get("compile_threads", 1)
+    if type(raw) is not int or raw < 1:
+        return 1
+    return raw
+
+
+def _admit_local_pool_budget(resources, *, options, jobs, compile_threads) -> tuple[int, int]:
+    job_count = resources.limit if jobs is None else jobs
+    workers = allocate_workers([resources], [job_count], ["local"])[0]
+    if compile_threads is None:
+        compile_threads = allocate_compile_threads(
+            [resources], [workers], ["local"], max_threads=max_inner_compile_threads(options),
+        )[0]
+    return workers, compile_threads
+
+
+def _effective_compile_threads(compile_threads: int | None, options) -> int:
+    if compile_threads is None or not _allows_subprocess_inner_pool(options):
+        return 1
+    return compile_threads
+
+
 @dataclass(frozen=True)
 class CompilerResources:
     capacity: int
@@ -919,6 +964,7 @@ class CompilerResources:
     headroom: int
     min_worker_bytes: int | None = None
     per_gpu_capacities: tuple[int, ...] | None = None
+    allow_inner_compile_threads: bool = False
 
     def __post_init__(self):
         if self.min_worker_bytes is None:
@@ -952,7 +998,11 @@ def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, 
     capacity = max(0, (free - headroom_bytes) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
-    return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
+    allow_inner = _supports_inner_compile_threads(shared=shared, total_bytes=total)
+    return CompilerResources(
+        capacity, available, limit, worker_bytes, headroom, min_worker_bytes,
+        allow_inner_compile_threads=allow_inner,
+    )
 
 
 def _sample_multi_gpu_resources(
@@ -975,11 +1025,13 @@ def _sample_multi_gpu_resources(
         shared=shared, total_bytes=total_ref, headroom_bytes=headroom_bytes,
     )
     available = host_memory.available_bytes()
+    allow_inner = _supports_inner_compile_threads(shared=shared, total_bytes=total_ref)
     if not my_probed:
         return (
             CompilerResources(
                 0, available, limit, worker_bytes, headroom, min_worker_bytes,
                 per_gpu_capacities=(),
+                allow_inner_compile_threads=allow_inner,
             ),
             target_hw,
             resolved_all,
@@ -1032,6 +1084,7 @@ def _sample_multi_gpu_resources(
         headroom,
         min_worker_bytes,
         per_gpu_capacities=per_gpu_caps,
+        allow_inner_compile_threads=allow_inner,
     )
     return resources, target_hw, resolved_all, my_probed
 
@@ -1101,6 +1154,50 @@ def allocate_workers(resources, counts, hosts):
                 raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
                                   f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
     return workers
+
+
+def allocate_compile_threads(resources, workers, hosts, *, max_threads=None):
+    """Size per-worker Inductor `compile_threads` from remaining host CPU and UMA headroom.
+
+    On Linux unified-memory hosts above the 16 GiB small-SoC tier, outer forward workers are
+    RAM-capped by `FORWARD_WORKER_BYTES`, leaving most CPU cores idle when `compile_threads` is
+    fixed at 1. Admit inner Triton compiler workers only from the CPU and memory budget remaining
+    after `headroom` and every admitted outer worker's `worker_bytes`. Discrete GPUs, Windows
+    hosts, `<= 16 GiB` integrated SoCs, and low-RAM single-worker fallbacks keep `compile_threads=1`.
+    """
+    if len(resources) != len(workers) or len(resources) != len(hosts):
+        raise ValueError("resources, workers, and hosts must have matching lengths")
+    if any(type(count) is not int or count < 0 for count in workers):
+        raise ValueError("admitted worker counts must be nonnegative integers")
+    if max_threads is not None and (type(max_threads) is not int or max_threads < 1):
+        raise ValueError("max_threads must be a positive integer")
+    threads = [1] * len(resources)
+    if max_threads == 1:
+        return threads
+    for host in dict.fromkeys(hosts):
+        members = [rank for rank, name in enumerate(hosts) if name == host]
+        active = [rank for rank in members if workers[rank] > 0]
+        if not active:
+            continue
+        if not all(resources[rank].allow_inner_compile_threads for rank in active):
+            continue
+        host_workers = sum(workers[rank] for rank in active)
+        host_limit = min(resources[rank].limit for rank in members)
+        cpu_cap = host_limit // host_workers
+        if max_threads is not None:
+            cpu_cap = min(cpu_cap, max_threads)
+        if cpu_cap <= 1:
+            continue
+        available = min(resources[rank].available for rank in members)
+        headroom = max(resources[rank].headroom for rank in members)
+        reserved_outer = sum(workers[rank] * resources[rank].worker_bytes for rank in active)
+        spare = available - headroom - reserved_outer
+        ram_cap = spare // (host_workers * host_memory.INNER_COMPILE_WORKER_BYTES)
+        per_worker = min(cpu_cap, ram_cap)
+        if per_worker > 1:
+            for rank in active:
+                threads[rank] = per_worker
+    return threads
 
 
 @_defer_full_collection()
@@ -1286,12 +1383,18 @@ class CompilePool:
         options=None,
         compile_workers=None,
         workers=None,
+        compile_threads=None,
+        jobs=None,
         compile_gpus=None,
         rank=0,
         world_size=1,
         per_gpu_capacities=None,
     ):
         """Use admitted workers, or size one rank's pool from its host and device resources."""
+        if compile_threads is not None and (type(compile_threads) is not int or compile_threads < 1):
+            raise ValueError("compile_threads must be a positive integer")
+        if jobs is not None and (type(jobs) is not int or jobs < 1):
+            raise ValueError("jobs must be a positive integer")
         self.device = torch.device(device)
         self.pool = None
         options = _compile_options(options)
@@ -1309,12 +1412,13 @@ class CompilePool:
                     compile_workers=compile_workers,
                     **({"compile_gpus": ()} if effective_gpus == () else {}),
                 )
-                workers = allocate_workers([resources], [resources.limit], ["local"])[0]
+                workers, compile_threads = _admit_local_pool_budget(
+                    resources, options=options, jobs=jobs, compile_threads=compile_threads,
+                )
             if type(workers) is not int or workers < 1:
                 raise ValueError("forward compiler pool requires a positive admitted worker count")
             self.workers = workers
-            # Nested Inductor pools would escape the host's admitted process budget.
-            self.options = dict(options, compile_threads=1)
+            self.options = dict(options, compile_threads=_effective_compile_threads(compile_threads, options))
             return
 
         if workers is None:
@@ -1332,7 +1436,9 @@ class CompilePool:
                 rank=rank,
                 world_size=world_size,
             )
-            workers = allocate_workers([resources], [resources.limit], ["local"])[0]
+            workers, compile_threads = _admit_local_pool_budget(
+                resources, options=options, jobs=jobs, compile_threads=compile_threads,
+            )
             per_gpu_capacities = resources.per_gpu_capacities
             my_specs = tuple(item.spec for item in my_probed)
         else:
@@ -1408,8 +1514,7 @@ class CompilePool:
         self._padding_pool = resolved_all
         self._expected_hardware = target_hw.worker_fingerprint()
         self.workers = workers
-        # Nested Inductor pools would escape the host's admitted process budget.
-        self.options = dict(options, compile_threads=1)
+        self.options = dict(options, compile_threads=_effective_compile_threads(compile_threads, options))
 
     @staticmethod
     def compile_payload(forward, *, example_args=None, isolate_outputs=False):

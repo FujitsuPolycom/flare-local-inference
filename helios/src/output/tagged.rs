@@ -8,8 +8,8 @@
 
 use super::{Event, Input, ModelOutput, Progress, ReasoningParser, Termination, ToolCallParser};
 use crate::Result;
-use serde_json::Value;
-use std::collections::VecDeque;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1041,17 +1041,610 @@ impl serde::Serialize for RawArguments {
     }
 }
 
+pub(super) const MAX_SCHEMA_DEPTH: usize = 128;
+pub(super) const MAX_SCHEMA_WORK: usize = 32_768;
+const MAX_CALL_SCHEMA_WORK: usize = MAX_SCHEMA_WORK * 32;
+pub(super) const COMBINERS: [(&str, bool); 3] =
+    [("allOf", true), ("anyOf", false), ("oneOf", false)];
+const OBJ_KEYS: [&str; 4] = [
+    "properties",
+    "additionalProperties",
+    "patternProperties",
+    "required",
+];
+const ARR_KEYS: [&str; 3] = ["items", "prefixItems", "additionalItems"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TypeMask(pub(super) u8);
+impl TypeMask {
+    pub(super) const NULL: u8 = 1 << 0;
+    pub(super) const BOOL: u8 = 1 << 1;
+    pub(super) const INT: u8 = 1 << 2;
+    pub(super) const NUM: u8 = 1 << 3;
+    pub(super) const STR: u8 = 1 << 4;
+    pub(super) const ARR: u8 = 1 << 5;
+    pub(super) const OBJ: u8 = 1 << 6;
+    pub(super) const ALL: u8 = 0x7f;
+
+    pub(super) fn from_name(name: &str) -> u8 {
+        match name {
+            "null" => Self::NULL,
+            "boolean" => Self::BOOL,
+            "integer" => Self::INT,
+            "number" => Self::INT | Self::NUM,
+            "string" => Self::STR,
+            "array" => Self::ARR,
+            "object" => Self::OBJ,
+            _ => 0,
+        }
+    }
+    pub(super) fn from_value(v: &Value) -> u8 {
+        match v {
+            Value::Null => Self::NULL,
+            Value::Bool(_) => Self::BOOL,
+            Value::Number(n) if is_json_integer(n) => Self::INT,
+            Value::Number(_) => Self::NUM,
+            Value::String(_) => Self::STR,
+            Value::Array(_) => Self::ARR,
+            Value::Object(_) => Self::OBJ,
+        }
+    }
+    pub(super) fn local(obj: &Map<String, Value>) -> u8 {
+        let mut mask = match obj.get("type") {
+            Some(Value::String(k)) => Self::from_name(k),
+            Some(Value::Array(ks)) => ks
+                .iter()
+                .filter_map(Value::as_str)
+                .fold(0, |a, k| a | Self::from_name(k)),
+            _ => Self::ALL,
+        };
+        if let Some(c) = obj.get("const") {
+            mask &= Self::from_value(c);
+        }
+        if let Some(vs) = obj.get("enum").and_then(Value::as_array) {
+            mask &= vs.iter().fold(0, |a, v| a | Self::from_value(v));
+        }
+        mask
+    }
+    pub(super) fn with_implicit(mask: u8, obj: &Map<String, Value>) -> u8 {
+        if mask != Self::ALL
+            || obj.contains_key("type")
+            || obj.contains_key("const")
+            || obj.contains_key("enum")
+            || obj.contains_key("$ref")
+            || COMBINERS.iter().any(|(k, _)| obj.contains_key(*k))
+        {
+            return mask;
+        }
+        let mut imp = 0;
+        if OBJ_KEYS.iter().any(|k| obj.contains_key(*k)) {
+            imp |= Self::OBJ;
+        }
+        if ARR_KEYS.iter().any(|k| obj.contains_key(*k)) {
+            imp |= Self::ARR;
+        }
+        if imp != 0 { imp } else { mask }
+    }
+}
+
+/// JSON Schema 2020-12 section 6.1.1 treats finite numbers with zero fraction as integers.
+pub(super) fn is_json_integer(n: &serde_json::Number) -> bool {
+    n.is_i64()
+        || n.is_u64()
+        || n.as_f64()
+            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 6901 section 6 URI fragment percent-encoding without allocating when absent.
+fn decode_fragment_pointer(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !raw.contains('%') {
+        return Some(std::borrow::Cow::Borrowed(raw));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_digit(bytes[i + 1])?;
+            let lo = hex_digit(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok().map(std::borrow::Cow::Owned)
+}
+
+/// Resolves a same-document JSON Pointer `$ref` (`"#"`, `"#/$defs/..."`, `"#/definitions/..."`,
+/// etc.) against `root` per RFC 6901 section 6. External URIs, anchors, malformed percent or
+/// `~0`/`~1` escapes, and non-schema targets return `None`.
+pub(super) fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let decoded = decode_fragment_pointer(reference.strip_prefix('#')?)?;
+    let pointer = decoded.as_ref();
+    if !pointer.is_empty() && !pointer.starts_with('/') {
+        return None;
+    }
+    let mut chars = pointer.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return None;
+        }
+    }
+    root.pointer(pointer)
+        .filter(|target| target.is_object() || target.is_boolean())
+}
+
+pub(super) fn ref_target<'a>(schema: &'a Value, root: Option<&'a Value>) -> Option<&'a Value> {
+    resolve_local_ref(root?, schema.get("$ref")?.as_str()?)
+}
+
+/// Bounded per-call schema traversal state with per-parameter budget isolation and
+/// cycle-/depth-safe `TypeMask` memoization keyed by immutable schema node pointer.
+pub(super) struct SchemaWork<'a> {
+    root: Option<&'a Value>,
+    budget: usize,
+    call_budget: usize,
+    exhausted: bool,
+    masks: HashMap<*const Value, (u8, bool)>,
+}
+
+impl<'a> SchemaWork<'a> {
+    pub(super) fn new(root: Option<&'a Value>) -> Self {
+        Self::with_budget(root, MAX_SCHEMA_WORK)
+    }
+
+    pub(super) fn with_budget(root: Option<&'a Value>, budget: usize) -> Self {
+        Self {
+            root,
+            budget,
+            call_budget: MAX_CALL_SCHEMA_WORK.max(budget),
+            exhausted: false,
+            masks: HashMap::new(),
+        }
+    }
+
+    pub(super) fn reset_budget(&mut self) {
+        self.budget = MAX_SCHEMA_WORK.min(self.call_budget);
+        self.exhausted = false;
+    }
+
+    pub(super) fn consume(&mut self) -> bool {
+        if self.budget == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.budget -= 1;
+        self.call_budget = self.call_budget.saturating_sub(1);
+        true
+    }
+
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub(super) fn ref_target(&self, schema: &'a Value) -> Option<&'a Value> {
+        ref_target(schema, self.root)
+    }
+
+    pub(super) fn schema_type_mask(&mut self, schema: &'a Value) -> u8 {
+        self.schema_type_mask_with_invalid(schema).0
+    }
+
+    pub(super) fn optional_type_mask(&mut self, schema: Option<&'a Value>) -> u8 {
+        if self.exhausted {
+            TypeMask::ALL
+        } else {
+            schema.map_or(TypeMask::STR, |s| self.schema_type_mask(s))
+        }
+    }
+
+    pub(super) fn schema_type_mask_with_invalid(&mut self, schema: &'a Value) -> (u8, bool) {
+        if self.exhausted {
+            return (TypeMask::ALL, false);
+        }
+        let mut active = Vec::new();
+        let (mask, invalid, _) = self.schema_type_mask_inner(schema, 0, &mut active);
+        if self.exhausted {
+            (TypeMask::ALL, false)
+        } else {
+            (mask, invalid)
+        }
+    }
+
+    fn schema_type_mask_inner(
+        &mut self,
+        schema: &'a Value,
+        depth: usize,
+        active: &mut Vec<*const Value>,
+    ) -> (u8, bool, bool) {
+        let Value::Object(obj) = schema else {
+            if depth > 0 && !self.consume() {
+                return (TypeMask::ALL, false, true);
+            }
+            return (
+                if *schema == Value::Bool(false) {
+                    0
+                } else {
+                    TypeMask::ALL
+                },
+                false,
+                false,
+            );
+        };
+        let ptr = schema as *const Value;
+        if let Some(&(mask, invalid)) = self.masks.get(&ptr) {
+            return (mask, invalid, false);
+        }
+        if depth >= MAX_SCHEMA_DEPTH || active.contains(&ptr) {
+            return (TypeMask::ALL, false, true);
+        }
+        let direct_leaf = depth == 0
+            && !obj.contains_key("$ref")
+            && !COMBINERS.iter().any(|(k, _)| obj.contains_key(*k));
+        if !direct_leaf && !self.consume() {
+            return (TypeMask::ALL, false, true);
+        }
+        let mut tainted = false;
+        let mut invalid = obj
+            .get("type")
+            .is_some_and(|t| !t.is_string() && !t.is_array());
+        let mut mask = if invalid { 0 } else { TypeMask::local(obj) };
+        if !direct_leaf {
+            active.push(ptr);
+            if let Some(target) = self.ref_target(schema) {
+                let (target_mask, target_invalid, target_tainted) =
+                    self.schema_type_mask_inner(target, depth + 1, active);
+                if self.exhausted {
+                    active.pop();
+                    return (TypeMask::ALL, false, true);
+                }
+                mask &= target_mask;
+                invalid |= target_invalid;
+                tainted |= target_tainted;
+            }
+            for (key, all) in COMBINERS {
+                let Some(branches) = obj
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .filter(|branches| all || !branches.is_empty())
+                else {
+                    continue;
+                };
+                let mut sub = if all { TypeMask::ALL } else { 0 };
+                for branch in branches {
+                    if !self.consume() {
+                        active.pop();
+                        return (TypeMask::ALL, false, true);
+                    }
+                    let (branch_mask, branch_invalid, branch_tainted) =
+                        self.schema_type_mask_inner(branch, depth + 1, active);
+                    if self.exhausted {
+                        active.pop();
+                        return (TypeMask::ALL, false, true);
+                    }
+                    invalid |= branch_invalid;
+                    tainted |= branch_tainted;
+                    if all {
+                        sub &= branch_mask;
+                        if sub == 0 {
+                            break;
+                        }
+                    } else {
+                        sub |= branch_mask;
+                        if sub == TypeMask::ALL {
+                            break;
+                        }
+                    }
+                }
+                mask &= sub;
+            }
+            active.pop();
+        }
+        mask = TypeMask::with_implicit(mask, obj);
+        if obj.get("nullable").and_then(Value::as_bool) == Some(true) {
+            mask |= TypeMask::NULL;
+        }
+        if !tainted {
+            self.masks.insert(ptr, (mask, invalid));
+        }
+        (mask, invalid, tainted)
+    }
+}
+
+fn walk_schema<'a, T>(
+    schema: &'a Value,
+    depth: usize,
+    work: &mut SchemaWork<'a>,
+    visit: &mut impl FnMut(&'a Value) -> std::ops::ControlFlow<T>,
+) -> std::ops::ControlFlow<T> {
+    if depth >= MAX_SCHEMA_DEPTH || (depth > 0 && !work.consume()) {
+        return std::ops::ControlFlow::Continue(());
+    }
+    visit(schema)?;
+    let target = work.ref_target(schema);
+    let all_of = schema
+        .get("allOf")
+        .and_then(Value::as_array)
+        .filter(|b| !b.is_empty());
+    if (target.is_none() && all_of.is_none()) || (depth == 0 && !work.consume()) {
+        return std::ops::ControlFlow::Continue(());
+    }
+    if let Some(target) = target {
+        walk_schema(target, depth + 1, work, visit)?;
+    }
+    if let Some(branches) = all_of {
+        for branch in branches {
+            if work.is_exhausted() {
+                return std::ops::ControlFlow::Continue(());
+            }
+            walk_schema(branch, depth + 1, work, visit)?;
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
+fn is_usable_subschema(schema: &Value) -> bool {
+    schema.is_object() || schema.as_bool() == Some(true)
+}
+
+fn array_item_fallback(schema: &Value) -> Option<&Value> {
+    match schema.get("items") {
+        Some(Value::Array(_)) => schema.get("additionalItems"),
+        items => items,
+    }
+    .filter(|v| is_usable_subschema(v))
+}
+
+pub(super) fn has_direct_fields(schema: &Value, bit: u8) -> bool {
+    if bit == TypeMask::OBJ {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| !p.is_empty())
+            || schema
+                .get("additionalProperties")
+                .is_some_and(is_usable_subschema)
+    } else {
+        schema
+            .get("prefixItems")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(is_usable_subschema))
+            || schema
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(is_usable_subschema))
+            || array_item_fallback(schema).is_some()
+    }
+}
+
+/// Resolves the subschema for object property `key` in a single pass, preferring declared
+/// `properties` over `additionalProperties` across local `$ref` chains and `allOf` branches.
+/// When sibling `$ref` or `allOf` branches define the same property key, the first matching
+/// declaration wins.
+pub(super) fn lookup_property<'a>(
+    schema: &'a Value,
+    key: &str,
+    work: &mut SchemaWork<'a>,
+) -> Option<&'a Value> {
+    if work.is_exhausted() {
+        return None;
+    }
+    let mut first_fallback = None;
+    let primary = walk_schema(schema, 0, work, &mut |s| {
+        if let Some(prop) = s
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(key))
+        {
+            return std::ops::ControlFlow::Break(prop);
+        }
+        if first_fallback.is_none() {
+            first_fallback = s
+                .get("additionalProperties")
+                .filter(|v| is_usable_subschema(v));
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .break_value();
+    if work.is_exhausted() {
+        None
+    } else {
+        primary.or(first_fallback)
+    }
+}
+
+/// Resolves the subschema for array element `index` in a single pass, preferring `prefixItems`
+/// and Draft-07 tuple `items: [...]` over scalar `items` and `additionalItems` across local
+/// `$ref` chains and `allOf` branches.
+pub(super) fn lookup_array_item<'a>(
+    schema: &'a Value,
+    index: usize,
+    work: &mut SchemaWork<'a>,
+) -> Option<&'a Value> {
+    if work.is_exhausted() {
+        return None;
+    }
+    let mut first_fallback = None;
+    let primary = walk_schema(schema, 0, work, &mut |s| {
+        if let Some(item) = s
+            .get("prefixItems")
+            .and_then(Value::as_array)
+            .and_then(|p| p.get(index))
+            .or_else(|| s.get("items").and_then(Value::as_array)?.get(index))
+            .filter(|v| is_usable_subschema(v))
+        {
+            return std::ops::ControlFlow::Break(item);
+        }
+        if first_fallback.is_none() {
+            first_fallback = array_item_fallback(s);
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .break_value();
+    if work.is_exhausted() {
+        None
+    } else {
+        primary.or(first_fallback)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ArrayItemLayout<'a> {
+    pub(super) tuple_len: usize,
+    pub(super) fallback: Option<&'a Value>,
+}
+
+/// Summarizes an array container schema once so uniform arrays (and elements past any tuple
+/// prefix) reuse the fallback item schema without per-element schema traversal.
+pub(super) fn array_item_layout<'a>(
+    schema: &'a Value,
+    work: &mut SchemaWork<'a>,
+) -> ArrayItemLayout<'a> {
+    let mut layout = ArrayItemLayout {
+        tuple_len: 0,
+        fallback: None,
+    };
+    if work.is_exhausted() {
+        return layout;
+    }
+    let _ = walk_schema(schema, 0, work, &mut |s| -> std::ops::ControlFlow<()> {
+        if let Some(prefix) = s.get("prefixItems").and_then(Value::as_array) {
+            layout.tuple_len = layout.tuple_len.max(prefix.len());
+        }
+        if let Some(tuple) = s.get("items").and_then(Value::as_array) {
+            layout.tuple_len = layout.tuple_len.max(tuple.len());
+        }
+        if layout.fallback.is_none() {
+            layout.fallback = array_item_fallback(s);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    if work.is_exhausted() {
+        ArrayItemLayout {
+            tuple_len: 0,
+            fallback: None,
+        }
+    } else {
+        layout
+    }
+}
+
+/// Unwraps a direct `$ref`, single-element `allOf`, or unique `anyOf`/`oneOf` branch matching
+/// container type `bit` (`TypeMask::OBJ` or `TypeMask::ARR`) so container traversal resolves
+/// indirection once per container rather than once per child.
+pub(super) fn unwrap_unique_union<'a>(
+    schema: &'a Value,
+    bit: u8,
+    work: &mut SchemaWork<'a>,
+) -> &'a Value {
+    unwrap_unique_union_inner(schema, bit, 0, work).unwrap_or(schema)
+}
+
+fn unwrap_unique_union_inner<'a>(
+    schema: &'a Value,
+    bit: u8,
+    depth: usize,
+    work: &mut SchemaWork<'a>,
+) -> Option<&'a Value> {
+    if depth >= MAX_SCHEMA_DEPTH || has_direct_fields(schema, bit) {
+        return None;
+    }
+    let has_ref = schema.get("$ref").is_some();
+    let all_of = schema
+        .get("allOf")
+        .and_then(Value::as_array)
+        .filter(|b| !b.is_empty());
+    let has_all_of = all_of.is_some();
+    if !has_ref && !has_all_of && schema.get("anyOf").is_none() && schema.get("oneOf").is_none() {
+        return None;
+    }
+    if !work.consume() {
+        return None;
+    }
+    if !has_ref && !has_all_of {
+        for key in ["anyOf", "oneOf"] {
+            let Some(branches) = schema
+                .get(key)
+                .and_then(Value::as_array)
+                .filter(|branches| !branches.is_empty())
+            else {
+                continue;
+            };
+            let mut matched = None;
+            let mut ambiguous = false;
+            for branch in branches {
+                if !work.consume() {
+                    return None;
+                }
+                let branch_mask = work.schema_type_mask(branch);
+                if work.is_exhausted() {
+                    return None;
+                }
+                if branch_mask & bit != 0 {
+                    if matched.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    matched = Some(branch);
+                }
+            }
+            if ambiguous {
+                return None;
+            }
+            if let Some(branch) = matched {
+                let unwrapped = unwrap_unique_union_inner(branch, bit, depth + 1, work);
+                return if work.is_exhausted() {
+                    None
+                } else {
+                    Some(unwrapped.unwrap_or(branch))
+                };
+            }
+        }
+    }
+    if !has_all_of && let Some(target) = work.ref_target(schema) {
+        let unwrapped = unwrap_unique_union_inner(target, bit, depth + 1, work);
+        return if work.is_exhausted() {
+            None
+        } else {
+            Some(unwrapped.unwrap_or(target))
+        };
+    }
+    if !has_ref
+        && let Some(branches) = all_of
+        && branches.len() == 1
+    {
+        let unwrapped = unwrap_unique_union_inner(&branches[0], bit, depth + 1, work);
+        return if work.is_exhausted() {
+            None
+        } else {
+            Some(unwrapped.unwrap_or(&branches[0]))
+        };
+    }
+    None
+}
+
 /// Preserve exact raw JSON tokens (such as >64-bit integers) on strict non-string scalars.
-pub(super) fn strict_nonstring_raw(
+pub(super) fn strict_nonstring_raw<'a>(
     raw: &str,
-    schema: Option<&Value>,
+    schema: Option<&'a Value>,
+    work: &mut SchemaWork<'a>,
 ) -> Option<Box<serde_json::value::RawValue>> {
-    let kinds = schema?.get("type")?;
-    let is_nonstring = kinds.as_str().is_some_and(|t| t != "string")
-        || kinds
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && !a.iter().any(|k| k.as_str() == Some("string")));
-    if !is_nonstring {
+    let mask = work.schema_type_mask(schema?);
+    if mask == 0 || mask & TypeMask::STR != 0 {
         return None;
     }
     serde_json::from_str::<Box<serde_json::value::RawValue>>(raw.trim()).ok()
@@ -1059,25 +1652,23 @@ pub(super) fn strict_nonstring_raw(
 
 /// Parse a declared JSON container before interpreting tag text inside it.
 /// Raw strings and malformed non-strict values retain their dialect's fallback.
-pub(super) fn container_parameter<'a>(
+pub(super) fn container_parameter<'a, 's>(
     raw: &'a str,
-    schema: Option<&Value>,
+    schema: Option<&'s Value>,
+    work: &mut SchemaWork<'s>,
 ) -> std::result::Result<Option<(Box<serde_json::value::RawValue>, &'a str)>, InJsonString> {
     let trimmed = raw.trim_start();
     let first = trimmed.as_bytes().first().copied();
     let expected = match first {
-        Some(b'[') => "array",
-        Some(b'{') => "object",
+        Some(b'[') => TypeMask::ARR,
+        Some(b'{') => TypeMask::OBJ,
         _ => return Ok(None),
     };
-    let kinds = schema.and_then(|s| s.get("type"));
-    if !kinds.is_some_and(|t| {
-        t.as_str() == Some(expected)
-            || t.as_array().is_some_and(|a| {
-                a.iter().any(|k| k.as_str() == Some(expected))
-                    && !a.iter().any(|k| k.as_str() == Some("string"))
-            })
-    }) {
+    let Some(schema) = schema else {
+        return Ok(None);
+    };
+    let mask = work.schema_type_mask(schema);
+    if mask & expected == 0 || mask & TypeMask::STR != 0 {
         return Ok(None);
     }
     let mut stream =
@@ -1095,146 +1686,39 @@ pub(super) fn container_parameter<'a>(
 
 pub(super) struct InJsonString;
 
-pub(crate) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
+pub(super) fn parameter_value<'a>(
+    raw: &str,
+    schema: Option<&'a Value>,
+    work: &mut SchemaWork<'a>,
+) -> Result<Value> {
     // Tool schemas guide tag-to-JSON conversion; non-strict calls retain invalid values.
-    Ok(match declared_value(raw, schema, 0)? {
-        Declared::Value(value) => value,
-        Declared::Unconstrained | Declared::NoMatch => {
-            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
-        }
-    })
-}
-
-enum Declared {
-    Value(Value),
-    Unconstrained,
-    NoMatch,
-}
-
-fn matches_json_kind(value: &Value, kind: &str) -> bool {
-    match kind {
-        "null" => value.is_null(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "number" => value.is_number(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        _ => false,
+    if work.is_exhausted() {
+        return Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into())));
     }
-}
-
-fn declared_value(raw: &str, schema: Option<&Value>, depth: usize) -> Result<Declared> {
     let Some(schema) = schema else {
-        return Ok(Declared::Value(Value::String(raw.into())));
+        return Ok(Value::String(raw.into()));
     };
-    if depth >= 128 {
-        return Ok(Declared::Unconstrained);
+    let (mask, invalid) = work.schema_type_mask_with_invalid(schema);
+    if mask == TypeMask::ALL {
+        return Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into())));
     }
-    if let Some(allowed) = schema.as_bool() {
-        return Ok(if allowed {
-            Declared::Unconstrained
-        } else {
-            Declared::NoMatch
-        });
+    if mask == TypeMask::STR {
+        return Ok(Value::String(raw.into()));
     }
-    let types = schema.get("type");
-    if types == Some(&Value::String("string".into())) {
-        return Ok(Declared::Value(Value::String(raw.into())));
+    let parsed = serde_json::from_str::<Value>(raw).ok();
+    if let Some(value) = &parsed
+        && !value.is_string()
+        && mask & TypeMask::from_value(value) != 0
+    {
+        return Ok(value.clone());
     }
-    if types.is_none() {
-        if let Some(constant) = schema.get("const") {
-            return Ok(if constant.is_string() {
-                Declared::Value(Value::String(raw.into()))
-            } else {
-                Declared::NoMatch
-            });
-        }
-        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-            if !values.is_empty() && values.iter().all(Value::is_string) {
-                return Ok(Declared::Value(Value::String(raw.into())));
-            }
-            return Ok(Declared::NoMatch);
-        }
-        for key in ["anyOf", "oneOf"] {
-            if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-                let mut string_fallback = None;
-                let mut unconstrained = false;
-                let mut invalid = None;
-                for branch in branches {
-                    match declared_value(raw, Some(branch), depth + 1) {
-                        Ok(Declared::Value(value)) if !value.is_string() => {
-                            return Ok(Declared::Value(value));
-                        }
-                        Ok(Declared::Value(value)) => {
-                            string_fallback.get_or_insert(value);
-                        }
-                        Ok(Declared::Unconstrained) => unconstrained = true,
-                        Ok(Declared::NoMatch) => {}
-                        Err(error) => invalid = invalid.or(Some(error)),
-                    }
-                }
-                if unconstrained {
-                    return Ok(Declared::Unconstrained);
-                }
-                if let Some(value) = string_fallback {
-                    return Ok(Declared::Value(value));
-                }
-                return invalid.map_or(Ok(Declared::NoMatch), Err);
-            }
-        }
-        if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
-            let mut string_fallback = None;
-            let mut all_unconstrained = true;
-            let mut invalid = None;
-            for branch in branches {
-                match declared_value(raw, Some(branch), depth + 1) {
-                    Ok(Declared::Value(value)) if !value.is_string() => {
-                        return Ok(Declared::Value(value));
-                    }
-                    Ok(Declared::Value(value)) => {
-                        all_unconstrained = false;
-                        string_fallback.get_or_insert(value);
-                    }
-                    Ok(Declared::Unconstrained) => {}
-                    Ok(Declared::NoMatch) => all_unconstrained = false,
-                    Err(error) => {
-                        all_unconstrained = false;
-                        invalid = invalid.or(Some(error));
-                    }
-                }
-            }
-            if let Some(value) = string_fallback {
-                return Ok(Declared::Value(value));
-            }
-            if all_unconstrained {
-                return Ok(Declared::Unconstrained);
-            }
-            return invalid.map_or(Ok(Declared::NoMatch), Err);
-        }
-        return Ok(Declared::Unconstrained);
+    if mask & TypeMask::STR != 0 {
+        return Ok(Value::String(raw.into()));
     }
-    let kinds: Vec<_> = match types {
-        Some(Value::String(kind)) => vec![kind.as_str()],
-        Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
-        _ => return Err("invalid tool parameter type declaration".into()),
-    };
-    let parsed: std::result::Result<Value, _> = serde_json::from_str(raw);
-    let mut allow_string = false;
-    for kind in kinds {
-        if kind == "string" {
-            allow_string = true;
-            continue;
-        }
-        if let Ok(value) = &parsed
-            && matches_json_kind(value, kind)
-        {
-            return Ok(Declared::Value(value.clone()));
-        }
+    if invalid {
+        return Err("invalid tool parameter type declaration".into());
     }
-    if allow_string {
-        return Ok(Declared::Value(Value::String(raw.into())));
-    }
-    Ok(Declared::NoMatch)
+    Ok(parsed.unwrap_or_else(|| Value::String(raw.into())))
 }
 
 #[cfg(kani)]
@@ -1567,5 +2051,388 @@ mod tests {
             assert!(!p.in_json_string, "split={split}");
             assert_eq!(p.finish(Termination::Eos).unwrap().len(), 3, "split={split}");
         }
+    }
+
+    #[test]
+    fn resolve_local_ref_and_schema_type_mask_enforce_rfc6901_and_work_bounds() {
+        use serde_json::json;
+
+        let root = json!({
+            "": {"type": "boolean"},
+            "description": "not a schema",
+            "type": "object",
+            "properties": {
+                "x": {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+            },
+            "$defs": {
+                "a": {"b": {"type": "number"}},
+                "a/b": {"type": "string"},
+                "c~d": {"type": "integer"},
+                "a~1b": {"type": "boolean"},
+                "a/0b": {"type": "null"},
+                "my type": {"type": "string"},
+                "Page[Item]": {"type": "object"},
+                "100%": {"type": "integer"},
+                "café": {"type": "string"},
+                "Allow": true,
+                "Deny": false
+            }
+        });
+        assert_eq!(resolve_local_ref(&root, "#"), Some(&root));
+        assert_eq!(
+            resolve_local_ref(&root, "#/"),
+            Some(&json!({"type": "boolean"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a~1b"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/c~0d"),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a~01b"),
+            Some(&json!({"type": "boolean"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a~10b"),
+            Some(&json!({"type": "null"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/my%20type"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/Page%5BItem%5D"),
+            Some(&json!({"type": "object"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/100%25"),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/caf%C3%A9"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a%2Fb"),
+            Some(&json!({"type": "number"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a%7E1b"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/properties/x/anyOf/0"),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/Allow"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/Deny"),
+            Some(&json!(false))
+        );
+
+        for invalid in [
+            "https://example.com/schema.json#/$defs/a~1b",
+            "#anchor",
+            "#/$defs/a~2b",
+            "#/$defs/trailing~",
+            "#/$defs/~~0",
+            "#/$defs/bad%ZZ",
+            "#/$defs/short%2",
+            "#/$defs/bad%FF",
+            "#/properties/x/anyOf/01",
+            "#/properties/x/anyOf/-",
+            "#/description",
+            "#/$defs/Missing",
+        ] {
+            assert_eq!(resolve_local_ref(&root, invalid), None, "{invalid}");
+        }
+
+        // Draft-07 tuple `items: [...]` + `additionalItems` resolves across `$ref`.
+        let tuple_root = json!({
+            "$defs": {
+                "Tuple": {
+                    "type": "array",
+                    "items": [{"type": "string"}, {"type": "integer"}],
+                    "additionalItems": {"type": "boolean"}
+                }
+            },
+            "$ref": "#/$defs/Tuple"
+        });
+        let mut work = SchemaWork::new(Some(&tuple_root));
+        assert_eq!(
+            lookup_array_item(&tuple_root, 0, &mut work),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            lookup_array_item(&tuple_root, 1, &mut work),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            lookup_array_item(&tuple_root, 2, &mut work),
+            Some(&json!({"type": "boolean"}))
+        );
+
+        // Single-pass lookup_property and lookup_array_item preserve primary-over-fallback
+        // precedence even when an earlier allOf branch defines a fallback.
+        let precedence = json!({
+            "obj": {
+                "allOf": [
+                    {"additionalProperties": {"type": "string"}},
+                    {"properties": {"x": {"type": "integer"}}}
+                ]
+            },
+            "arr": {
+                "allOf": [
+                    {"items": {"type": "string"}},
+                    {"prefixItems": [{"type": "integer"}]}
+                ]
+            }
+        });
+        let mut prec_work = SchemaWork::new(Some(&precedence));
+        assert_eq!(
+            lookup_property(&precedence["obj"], "x", &mut prec_work),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            lookup_property(&precedence["obj"], "other", &mut prec_work),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            lookup_array_item(&precedence["arr"], 0, &mut prec_work),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            lookup_array_item(&precedence["arr"], 1, &mut prec_work),
+            Some(&json!({"type": "string"}))
+        );
+
+        // unwrap_unique_union resolves direct $ref, single-element allOf, and empty/false-field
+        // wrapper unions once while stopping on usable direct fields or composite constraints.
+        let unwrap_root = json!({
+            "$defs": {
+                "Obj": {"type": "object", "properties": {"a": {"type": "integer"}}},
+                "Arr": {"type": "array", "items": {"type": "integer"}}
+            },
+            "direct_ref": {"$ref": "#/$defs/Obj"},
+            "single_allof": {"allOf": [{"$ref": "#/$defs/Arr"}]},
+            "empty_allof_union": {"allOf": [], "anyOf": [{"$ref": "#/$defs/Obj"}, {"type": "null"}]},
+            "empty_props_union": {
+                "type": "object",
+                "properties": {},
+                "anyOf": [{"$ref": "#/$defs/Obj"}, {"type": "null"}]
+            },
+            "false_addl_union": {
+                "type": "object",
+                "additionalProperties": false,
+                "anyOf": [{"$ref": "#/$defs/Obj"}, {"type": "null"}]
+            },
+            "false_items_union": {
+                "items": false,
+                "anyOf": [{"$ref": "#/$defs/Arr"}, {"type": "null"}]
+            },
+            "empty_items_union": {
+                "items": [],
+                "anyOf": [{"$ref": "#/$defs/Arr"}, {"type": "null"}]
+            },
+            "empty_prefix_union": {
+                "prefixItems": [],
+                "anyOf": [{"$ref": "#/$defs/Arr"}, {"type": "null"}]
+            },
+            "direct_addl_schema": {
+                "type": "object",
+                "additionalProperties": {"type": "integer"},
+                "anyOf": [{"$ref": "#/$defs/Obj"}, {"type": "null"}]
+            },
+            "direct_addl_items": {
+                "items": [],
+                "additionalItems": {"type": "integer"},
+                "anyOf": [{"$ref": "#/$defs/Arr"}, {"type": "null"}]
+            },
+            "composite": {"$ref": "#/$defs/Obj", "allOf": [{"properties": {"b": {"type": "string"}}}]}
+        });
+        let mut unwrap_work = SchemaWork::new(Some(&unwrap_root));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(&unwrap_root["direct_ref"], TypeMask::OBJ, &mut unwrap_work),
+            &unwrap_root["$defs"]["Obj"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["single_allof"],
+                TypeMask::ARR,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Arr"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["empty_allof_union"],
+                TypeMask::OBJ,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Obj"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["empty_props_union"],
+                TypeMask::OBJ,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Obj"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["false_addl_union"],
+                TypeMask::OBJ,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Obj"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["false_items_union"],
+                TypeMask::ARR,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Arr"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["empty_items_union"],
+                TypeMask::ARR,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Arr"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["empty_prefix_union"],
+                TypeMask::ARR,
+                &mut unwrap_work
+            ),
+            &unwrap_root["$defs"]["Arr"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["direct_addl_schema"],
+                TypeMask::OBJ,
+                &mut unwrap_work
+            ),
+            &unwrap_root["direct_addl_schema"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(
+                &unwrap_root["direct_addl_items"],
+                TypeMask::ARR,
+                &mut unwrap_work
+            ),
+            &unwrap_root["direct_addl_items"]
+        ));
+        assert!(std::ptr::eq(
+            unwrap_unique_union(&unwrap_root["composite"], TypeMask::OBJ, &mut unwrap_work),
+            &unwrap_root["composite"]
+        ));
+
+        // Exact-budget completion keeps a valid leaf mask instead of discarding it at budget == 0.
+        let exact_root = json!({
+            "$defs": {"Zip": {"type": "string"}},
+            "properties": {"zip": {"$ref": "#/$defs/Zip"}}
+        });
+        let mut exact_ok = SchemaWork::with_budget(Some(&exact_root), 2);
+        assert_eq!(
+            exact_ok.schema_type_mask(&exact_root["properties"]["zip"]),
+            TypeMask::STR
+        );
+        assert!(!exact_ok.is_exhausted());
+        let mut exact_short = SchemaWork::with_budget(Some(&exact_root), 1);
+        assert_eq!(
+            exact_short.schema_type_mask(&exact_root["properties"]["zip"]),
+            TypeMask::ALL
+        );
+        assert!(exact_short.is_exhausted());
+
+        // Direct depth-0 leaf schemas (no `$ref` or combiners) resolve without consuming budget,
+        // so direct leaves remain typed even when a call's shared schema budget reaches 0.
+        let mut zero_budget = SchemaWork::with_budget(Some(&exact_root), 0);
+        assert_eq!(
+            zero_budget.schema_type_mask(&exact_root["$defs"]["Zip"]),
+            TypeMask::STR
+        );
+        assert_eq!(zero_budget.schema_type_mask(&json!(false)), 0);
+        assert!(!zero_budget.is_exhausted());
+        assert_eq!(
+            zero_budget.schema_type_mask(&exact_root["properties"]["zip"]),
+            TypeMask::ALL
+        );
+        assert!(zero_budget.is_exhausted());
+
+        // Cycle-safe and depth-safe memoization never poisons later lookups on the same SchemaWork.
+        let cycle_root = json!({
+            "$defs": {
+                "A": {"type": "string", "$ref": "#/$defs/B"},
+                "B": {"$ref": "#/$defs/A"}
+            }
+        });
+        let mut cycle_work = SchemaWork::new(Some(&cycle_root));
+        assert_eq!(
+            cycle_work.schema_type_mask(&cycle_root["$defs"]["A"]),
+            TypeMask::STR
+        );
+        assert_eq!(
+            cycle_work.schema_type_mask(&cycle_root["$defs"]["B"]),
+            TypeMask::STR
+        );
+
+        let mut deep_defs = Map::new();
+        deep_defs.insert("D130".into(), json!({"type": "string"}));
+        for i in (0..130).rev() {
+            deep_defs.insert(
+                format!("D{i}"),
+                json!({"$ref": format!("#/$defs/D{}", i + 1)}),
+            );
+        }
+        let deep_root = json!({"$defs": deep_defs});
+        let mut deep_work = SchemaWork::new(Some(&deep_root));
+        assert_eq!(
+            deep_work.schema_type_mask(&deep_root["$defs"]["D0"]),
+            TypeMask::ALL
+        );
+        assert_eq!(
+            deep_work.schema_type_mask(&deep_root["$defs"]["D100"]),
+            TypeMask::STR
+        );
+
+        // Memoized 32-level diamond `$ref` DAG resolves accurately in O(nodes) work, while a
+        // schema exceeding MAX_SCHEMA_WORK distinct branches still fails open via exhaustion.
+        let mut defs = Map::new();
+        defs.insert("L32".into(), json!({"type": "string"}));
+        for i in (0..32).rev() {
+            let next = format!("#/$defs/L{}", i + 1);
+            defs.insert(
+                format!("L{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        let dag =
+            json!({"$defs": defs, "type": "object", "properties": {"x": {"$ref": "#/$defs/L0"}}});
+        let mut dag_work = SchemaWork::new(Some(&dag));
+        assert_eq!(
+            dag_work.schema_type_mask(&dag["properties"]["x"]),
+            TypeMask::STR
+        );
+        assert!(!dag_work.is_exhausted());
+
+        let huge_branches: Vec<Value> = (0..(MAX_SCHEMA_WORK + 64))
+            .map(|_| json!({"type": "string"}))
+            .collect();
+        let huge = json!({"anyOf": huge_branches});
+        let mut huge_work = SchemaWork::new(Some(&huge));
+        assert_eq!(huge_work.schema_type_mask(&huge), TypeMask::ALL);
+        assert!(huge_work.is_exhausted());
     }
 }

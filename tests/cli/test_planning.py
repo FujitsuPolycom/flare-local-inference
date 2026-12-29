@@ -870,3 +870,154 @@ def test_capacity_relief_options_require_prefill_chunk_to_fit():
     msg4 = str(exc4.value)
     assert "--gpus 0-1" not in msg4
     assert "--gpus 0-3" in msg4
+
+
+def test_checkpoint_online_quantized_device_bytes_planning_scaling_and_validation():
+    from ignition.registry import _replacement
+
+    @dataclass(frozen=True)
+    class OnlineQuantGroup(ParameterGroup):
+        enabled: bool = param(False, flag="--toy-quant", scope=ParameterScope.TARGET_WEIGHT)
+        scope: str = param("all", flag="--toy-quant-scope", choices=("all", "partial"),
+                           scope=ParameterScope.TARGET_WEIGHT)
+
+        def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+            if not self.enabled or context.recipe is None or context.checkpoint is None or context.world_size is None:
+                return weights_bytes
+            quantized = context.checkpoint.online_quantized_device_bytes.get(self.scope)
+            if quantized is None:
+                return weights_bytes
+            spec = None if context.root is None else context.root.speculation
+            base = context.recipe.base_weights_bytes(context.checkpoint, context.world_size, spec)
+            reduced = context.recipe.base_weights_bytes(
+                context.checkpoint, context.world_size, spec, device_bytes=quantized,
+            )
+            return weights_bytes - base + reduced
+
+    @dataclass(frozen=True)
+    class OnlineQuantParams(RecipeParameters):
+        online_quant: OnlineQuantGroup = OnlineQuantGroup()
+
+    base_recipe = _recipe(
+        "dense-quant",
+        device_gib=17,
+        ranks=(1,),
+        parameters=OnlineQuantParams(max_concurrency=4, prefill_chunk=4096, speculation=None),
+    )
+    checkpoint = replace(
+        base_recipe.checkpoints[0],
+        stored_bytes=18 * GIB,
+        device_bytes=17 * GIB,
+        draft_bytes=0,
+        online_quantized_device_bytes=MappingProxyType({"all": 10 * GIB}),
+    )
+    recipe = replace(
+        base_recipe,
+        checkpoints=(checkpoint,),
+        ranks=MappingProxyType({1: RankCosts(100 * MIB, 2 * MIB, 5 * GIB)}),
+        plain_ranks=MappingProxyType({}),
+    )
+    tight_gpu = (planning.Gpu(0, "20GB Card", "GPU-0000", 20 * GIB, int(18.6 * GIB), (8, 9)),)
+    recipe = replace(recipe, preparation_capabilities=((8, 9),))
+
+    # Without online quantization, 17 GiB weights plus runtime costs exceed 18.6 GiB free on a 20 GiB card.
+    with pytest.raises(CapacityError):
+        planning.plan(recipe, checkpoint, tight_gpu, selected=(0,))
+
+    # With declared post-quantization bytes for scope "all", the same card fits.
+    quant_all = replace(recipe.parameters, online_quant=OnlineQuantGroup(enabled=True, scope="all"))
+    planned = planning.plan(recipe, checkpoint, tight_gpu, selected=(0,), parameters=quant_all)
+    assert planned.fits
+    assert planned.weights_bytes == 10 * GIB
+
+    # An undeclared scope falls back conservatively to the full checkpoint device_bytes.
+    quant_partial = replace(recipe.parameters, online_quant=OnlineQuantGroup(enabled=True, scope="partial"))
+    with pytest.raises(CapacityError):
+        planning.plan(recipe, checkpoint, tight_gpu, selected=(0,), parameters=quant_partial)
+
+    # Replacement checkpoints scale online_quantized_device_bytes proportionally alongside device_bytes.
+    replacement = _replacement(checkpoint, "example/dense-quant-half", "b" * 40, 9 * GIB)
+    assert replacement.device_bytes == round(17 * GIB * 0.5)
+    assert replacement.online_quantized_device_bytes == {"all": round(10 * GIB * 0.5)}
+
+    # Extreme downscaling clamps positive mapping entries to at least 1 byte instead of failing validation.
+    tiny = replace(
+        checkpoint,
+        stored_bytes=1024,
+        device_bytes=1024,
+        scale_compressed_device_bytes=MappingProxyType({"csf": 512}),
+        online_quantized_device_bytes=MappingProxyType({"all": 512}),
+    )
+    scaled_tiny = _replacement(tiny, "example/dense-quant-tiny", "c" * 40, 1)
+    assert scaled_tiny.scale_compressed_device_bytes == {"csf": 1}
+    assert scaled_tiny.online_quantized_device_bytes == {"all": 1}
+
+    # Pickle round-trip preserves MappingProxyType values as plain dicts/mappings cleanly.
+    restored = pickle.loads(pickle.dumps(checkpoint))
+    assert restored == checkpoint
+    assert restored.online_quantized_device_bytes == {"all": 10 * GIB}
+
+    # Invalid mapping entries fail closed at Checkpoint construction time.
+    for bad in (
+        {"": 10 * GIB},
+        {"all": 0},
+        {"all": -1},
+        {"all": True},
+        {"all": 1.5},
+        "not-a-mapping",
+    ):
+        with pytest.raises(ValueError, match="online_quantized_device_bytes"):
+            replace(checkpoint, online_quantized_device_bytes=bad)
+
+
+def test_prepare_recipe_preserves_online_quantized_device_bytes_for_spawn_replicas(monkeypatch):
+    import multiprocessing
+    from ignition.preparation.tuning_replicas import prepare_recipe
+
+    base_recipe = _recipe("demo", device_gib=1, ranks=(1,))
+    checkpoint = replace(
+        base_recipe.checkpoints[0],
+        scale_compressed_device_bytes=MappingProxyType({"csf": 768}),
+        online_quantized_device_bytes=MappingProxyType({"all": 512}),
+    )
+    recipe = replace(base_recipe, checkpoints=(checkpoint,), preparation_capabilities=((8, 9),))
+    gpu0 = planning.Gpu(0, "GPU0", "GPU-0", 24 * GIB, 22 * GIB, (8, 9))
+    gpu1 = planning.Gpu(1, "GPU1", "GPU-1", 24 * GIB, 22 * GIB, (8, 9))
+    plan = replace(
+        planning.plan(recipe, checkpoint, (gpu0, gpu1), selected=(0,)),
+        tuning_gpus=(gpu0, gpu1),
+    )
+
+    spawned_peers = []
+
+    class _FakeProcess:
+        def __init__(self, *, target, args, name):
+            self.name = name
+            self.exitcode = 0
+            raw_peer = args[4]
+            assert type(raw_peer["checkpoint"].scale_compressed_device_bytes) is dict
+            assert type(raw_peer["checkpoint"].online_quantized_device_bytes) is dict
+            spawned_peers.append(pickle.loads(pickle.dumps(raw_peer)))
+
+        def start(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(
+        multiprocessing,
+        "get_context",
+        lambda method: SimpleNamespace(Process=_FakeProcess),
+    )
+
+    sentinel = object()
+    result = prepare_recipe(lambda snapshot, active_plan, **options: sentinel, None, plan)
+    assert result is sentinel
+    assert len(spawned_peers) == 1
+    peer_checkpoint = spawned_peers[0]["checkpoint"]
+    assert peer_checkpoint.scale_compressed_device_bytes == {"csf": 768}
+    assert peer_checkpoint.online_quantized_device_bytes == {"all": 512}

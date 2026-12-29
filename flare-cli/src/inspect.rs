@@ -663,6 +663,19 @@ fn f64_of(value: &Value) -> f64 {
     value.as_f64().unwrap_or(0.0)
 }
 
+/// Each captured draft depth with the batch capacities of its speculative graphs, or `None` for
+/// cores that record none.
+fn depth_batches(speculation: &Value) -> Option<String> {
+    let depths = speculation["captured_draft_depths"].as_array().filter(|d| !d.is_empty())?;
+    Some(
+        depths
+            .iter()
+            .map(|d| format!("{} at batch {}", text(&d["draft_tokens"]), list(&d["batch_capacities"])))
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
+}
+
 fn list(value: &Value) -> String {
     value
         .as_array()
@@ -1159,6 +1172,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             format!("widths {}", list(&speculation["widths"]))
         },
     );
+    if let Some(batches) = depth_batches(speculation) {
+        canvas.row("draft depths", &batches);
+    }
     if value["sampling_defaults"].is_object() {
         sampling(&mut canvas, &value["sampling_defaults"]);
     }
@@ -2084,6 +2100,29 @@ mod tests {
         assert!(rendered.contains("fixed"));
         assert!(!rendered.contains("0 – 2"));
         assert!(rendered.contains("request controlled"));
+    }
+
+    #[test]
+    fn model_panel_lists_captured_draft_depths_only_when_recorded() {
+        let mut value = document();
+        assert!(!render(&value, 100, false).contains("draft depths"));
+        value["speculation"]["captured_draft_depths"] = json!([
+            {"draft_tokens": 4, "batch_capacities": [1, 2, 8, 32]},
+            {"draft_tokens": 2, "batch_capacities": [1, 2]},
+        ]);
+        let rendered = render(&value, 100, false);
+        let model = rendered.split("╭─ Model ").nth(1).unwrap().split('╰').next().unwrap();
+        assert!(model.contains("draft depths"), "{rendered}");
+        assert!(model.contains("4 at batch 1, 2, 8, 32 · 2 at batch 1, 2"), "{rendered}");
+        for width in [MIN_WIDTH, 80] {
+            let narrow = render(&value, width, false);
+            assert!(narrow.contains("draft depths"), "{narrow}");
+            assert!(narrow.lines().all(|line| visible(line) <= width), "{narrow}");
+            let words = narrow.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(words.contains("· 2 at batch 1, 2"), "{narrow}");
+        }
+        value["speculation"]["captured_draft_depths"] = json!([]);
+        assert!(!render(&value, 100, false).contains("draft depths"));
     }
 
     #[test]

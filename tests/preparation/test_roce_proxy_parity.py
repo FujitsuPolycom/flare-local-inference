@@ -210,7 +210,19 @@ def test_create_roce_runtime_opens_the_devices_the_host_configuration_selects(mo
 
 
 def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
-    from ignition.components.roce import _proxy, roce_oneshot
+    import inspect
+    from b12x.comm.roce import ProxyBackend, roce_oneshot
+    from ignition.components import roce
+    from ignition.components.roce import _proxy
+
+    assert isinstance(_proxy, ProxyBackend)
+    assert issubclass(roce.AllReduce, roce_oneshot.RoceOneshotAllReduce)
+    sig = inspect.signature(roce.AllReduce.__init__).parameters
+    for expected in ("hca_names", "gid_index", "gid_indices", "traffic_class", "spin_limit"):
+        assert expected in sig
+    assert roce.intrinsics.PACK_BYTES == 16
+    assert roce.intrinsics.HOST_POLL_SLEEP_NS == 128
+    assert roce.intrinsics.GPU_WAKE_SLEEP_NS == 64
 
     for var in (
         "B12X_ROCE_TRAFFIC_CLASS",
@@ -230,13 +242,43 @@ def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
         _proxy._validate_traffic_class(256)
     with pytest.raises(ValueError, match="traffic_class"):
         _proxy._validate_traffic_class(True)
-    # _resolve_hcas_and_gids must use explicit arguments only and ignore ambient env vars.
+    # Ignition helpers must ignore ambient env vars (use_env=False).
     hcas, gids = roce_oneshot._resolve_hcas_and_gids(
         hca_names=("mlx5_0", "mlx5_1"),
         gid_indices=(3, 5),
+        use_env=False,
     )
     assert hcas == ("mlx5_0", "mlx5_1")
     assert gids == (3, 5)
+    monkeypatch.setattr(roce_oneshot, "_discover_hcas_with_gids", lambda **kw: (("mlx5_9", 4),))
+    assert roce.default_gid_index() == 4
+    assert roce.discover_hcas() == ("mlx5_9",)
+    import torch
+
+    queried_indices = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: (queried_indices.append(idx), SimpleNamespace(is_integrated=True))[1],
+    )
+    assert roce.is_supported() is True
+    assert roce.is_supported("cuda") is True
+    assert roce.is_supported(torch.device("cuda")) is True
+    assert roce.is_supported(1) is True
+    assert roce.is_supported("cuda:3") is True
+    assert queried_indices == [2, 2, 2, 1, 3]
+    queried_indices.clear()
+    assert roce.is_supported("cpu") is False
+    assert roce.is_supported(torch.device("cpu")) is False
+    assert queried_indices == []
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(is_integrated=False),
+    )
+    assert roce.is_supported() is False
 
 
 def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatch):
@@ -264,9 +306,9 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     import inspect
     import threading
     import torch
-    from ignition.components.roce import _preparation as roce_prep
-    from ignition.components.roce import _ring_scatter_gather_cute as rsg
-    from ignition.components.roce.roce_oneshot import (
+    from b12x.comm.roce import _preparation as roce_prep
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce.roce_oneshot import (
         DEFAULT_RING_AG_MIN_BYTES,
         DEFAULT_RING_CHUNK_BYTES,
         DEFAULT_RING_RS_MIN_BYTES,
@@ -528,7 +570,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float32"])
 def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
     import torch
-    from ignition.components.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
     from ignition.components.roce._proxy import Layout
 
     if not torch.cuda.is_available():
@@ -729,7 +771,7 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
 )
 def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     import torch
-    from ignition.components.roce import _ring2_cute as ring2
+    from b12x.comm.roce import _ring2_cute as ring2
     from ignition.components.roce._proxy import Layout
 
     if not torch.cuda.is_available():
@@ -826,8 +868,8 @@ def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
 
 
 def test_roce_oneshot_grid_blocks_threshold():
-    from ignition.components.roce._oneshot_cute import PACK_BYTES
-    from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
+    from b12x.comm.roce.intrinsics import PACK_BYTES
+    from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
 
     # Payloads up to 16 KiB (1024 packs = 2 packs/thread at 512 threads) stay on one block.
     for nbytes in (16, 10 * 1024, 16 * 1024):
@@ -843,7 +885,7 @@ def test_roce_oneshot_grid_blocks_threshold():
 
 
 def test_roce_spin_sleep_ns_validation():
-    from ignition.components.roce._cute_intrinsics import (
+    from b12x.comm.roce.intrinsics import (
         spin_until_eq_acquire_gpu_u64,
         spin_until_eq_acquire_sys_u64,
     )

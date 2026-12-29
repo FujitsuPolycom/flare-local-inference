@@ -201,3 +201,274 @@ def test_encode_server_config_defaults_and_rejections():
             assets={},
             max_body_bytes=0,
         )
+
+
+def test_encode_contract_rejects_vision_audio_and_codec_layout():
+    encode_graph = {
+        "graph": "encode_b1_t64_p64",
+        "kind": pb.ENCODE,
+        "inputs": [],
+        "outputs": [contract.output_binding("emb_out", pb.EMBEDDING_F32, default_variant=True)],
+        "state": [],
+        "state_rows_per_request": 0,
+        "embedding_tables": [],
+        "tuned_bindings": [],
+    }
+    fe = contract.encode_frontend()
+
+    # Fully disabled vision/audio payloads remain valid (matching Helios validate()).
+    valid = contract.model_contract(
+        vocabulary=0,
+        input_vocabulary=1000,
+        page_tokens=0,
+        vision=dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]),
+        audio_input=contract.audio_input_capacity(sample_rate=0, channels=0, max_samples=0),
+        graphs=[encode_graph],
+        frontend=fe,
+    )
+    assert valid["vision"]["max_images"] == 0
+    assert valid["audio_input"]["max_samples"] == 0
+
+    # Partial disabled vision mapping is normalized with all required zero/empty fields.
+    partial_disabled = contract.model_contract(
+        vocabulary=0,
+        input_vocabulary=1000,
+        page_tokens=0,
+        vision={"max_images": 0},
+        graphs=[encode_graph],
+        frontend=fe,
+    )
+    assert partial_disabled["vision"] == {
+        "feature_slots": 0,
+        "features_per_request": 0,
+        "max_images": 0,
+        "patches_per_feature": 0,
+        "patch_capacities": [],
+        "patch_features": 0,
+    }
+
+    for bad_vision in (
+        dict(features_per_request=1, max_images=1, patches_per_feature=16, patch_capacities=[16]),
+        dict(features_per_request=0, max_images=0, patches_per_feature=16, patch_capacities=[]),
+        dict(max_images=0, unknown_field=0),
+        dict(max_images=False),
+        dict(max_images=-1),
+        dict(max_images=None),
+    ):
+        with pytest.raises(ValueError, match="vision"):
+            contract.model_contract(
+                vocabulary=0,
+                input_vocabulary=1000,
+                page_tokens=0,
+                vision=bad_vision,
+                graphs=[encode_graph],
+                frontend=fe,
+            )
+    for bad_audio in (
+        contract.audio_input_capacity(sample_rate=16000, max_samples=16000),
+        contract.audio_input_capacity(sample_rate=16000, channels=1, max_samples=0),
+        dict(max_samples=0, unknown_field=0),
+        dict(max_samples=False),
+        dict(max_samples=-1),
+        dict(max_samples=None),
+    ):
+        with pytest.raises(ValueError, match="audio_input"):
+            contract.model_contract(
+                vocabulary=0,
+                input_vocabulary=1000,
+                page_tokens=0,
+                audio_input=bad_audio,
+                graphs=[encode_graph],
+                frontend=fe,
+            )
+    with pytest.raises(ValueError, match="zero-KV"):
+        contract.model_contract(
+            vocabulary=0,
+            input_vocabulary=1000,
+            page_tokens=0,
+            codec_layout={"revision": 1, "fields": []},
+            graphs=[encode_graph],
+            frontend=fe,
+        )
+
+
+def test_encode_server_config_validates_every_graph_outputs_and_modalities():
+    def _graph(name, outputs):
+        return {
+            "graph": name,
+            "kind": pb.ENCODE,
+            "inputs": [],
+            "outputs": outputs,
+            "state": [],
+            "state_rows_per_request": 0,
+            "embedding_tables": [],
+            "tuned_bindings": [],
+        }
+
+    def _mc(graphs, **extra):
+        base = contract.model_contract(
+            vocabulary=0,
+            input_vocabulary=1000,
+            page_tokens=0,
+            graphs=graphs,
+            frontend=contract.encode_frontend(),
+        )
+        return {**base, **extra}
+
+    emb = contract.output_binding("emb_out", pb.EMBEDDING_F32, default_variant=True)
+    emb_b4 = contract.output_binding("emb_out", pb.EMBEDDING_F32)
+    score = contract.output_binding("score_out", pb.SCORE_F32, default_variant=True)
+    score_b4 = contract.output_binding("score_out", pb.SCORE_F32)
+
+    # Consistent dual-head multi-bucket catalog is accepted (single catalog-wide default per kind).
+    dual = encode_server_config(
+        model_id="m",
+        identity="0" * 64,
+        model_contract=_mc([_graph("b1", [emb, score]), _graph("b4", [emb_b4, score_b4])]),
+        max_sequence_tokens=512,
+        frontend={},
+        assets={},
+    )
+    assert len(dual["model_contract"]["graphs"]) == 2
+
+    # Missing outputs on one bucket is rejected.
+    with pytest.raises(ValueError, match="EMBEDDING_F32 or SCORE_F32"):
+        encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc([_graph("b1", [emb]), _graph("b4", [])]),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+
+    # Mismatched output kinds across buckets is rejected.
+    with pytest.raises(ValueError, match="identical"):
+        encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc([_graph("b1", [emb]), _graph("b4", [score])]),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+
+    # Raw model_contract with vision=None or partial disabled vision is normalized to 6 disabled fields.
+    for raw_vision in (None, {"max_images": 0}):
+        normalized = encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc([_graph("b1", [emb])], vision=raw_vision),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+        assert normalized["model_contract"]["vision"] == {
+            "feature_slots": 0,
+            "features_per_request": 0,
+            "max_images": 0,
+            "patches_per_feature": 0,
+            "patch_capacities": [],
+            "patch_features": 0,
+        }
+
+    # Non-encode, non-mapping, unhashable, or float output kinds are rejected.
+    for bad_outputs, expected_match in (
+        ([emb, contract.output_binding("completion_records", pb.TEXT_TOKENS)], "exclusively"),
+        ([emb, "not-a-mapping"], "mappings"),
+        ([{"buffer": "emb_out", "kind": ["EMBEDDING_F32"]}], "string or integer"),
+        ([{"buffer": "emb_out", "kind": float(pb.EMBEDDING_F32)}], "string or integer"),
+    ):
+        with pytest.raises(ValueError, match=expected_match):
+            encode_server_config(
+                model_id="m",
+                identity="0" * 64,
+                model_contract=_mc([_graph("b1", bad_outputs)]),
+                max_sequence_tokens=512,
+                frontend={},
+                assets={},
+            )
+
+    # Empty or duplicate output buffer names within a graph are rejected.
+    for bad_outputs in (
+        [{"buffer": "", "kind": pb.EMBEDDING_F32}],
+        [
+            {"buffer": "shared_out", "kind": pb.EMBEDDING_F32},
+            {"buffer": "shared_out", "kind": pb.SCORE_F32},
+        ],
+    ):
+        with pytest.raises(ValueError, match="unique non-empty buffer names"):
+            encode_server_config(
+                model_id="m",
+                identity="0" * 64,
+                model_contract=_mc([_graph("b1", bad_outputs)]),
+                max_sequence_tokens=512,
+                frontend={},
+                assets={},
+            )
+
+    # Non-bool default_variant is rejected.
+    with pytest.raises(ValueError, match="default_variant must be a bool"):
+        encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc(
+                [_graph("b1", [{"buffer": "emb_out", "kind": pb.EMBEDDING_F32, "default_variant": "false"}])]
+            ),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+
+    # Duplicate EMBEDDING_F32 or SCORE_F32 outputs in a single graph (including mixed str/int) are rejected.
+    with pytest.raises(ValueError, match="at most one"):
+        encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc(
+                [_graph("b1", [emb, {"buffer": "emb2", "kind": "EMBEDDING_F32"}])]
+            ),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+    with pytest.raises(ValueError, match="at most one"):
+        encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc(
+                [_graph("b1", [score, {"buffer": "score2", "kind": "SCORE_F32"}])]
+            ),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+
+    # Duplicate catalog-wide default_variant for the same OutputKind is rejected.
+    with pytest.raises(ValueError, match="default_variant"):
+        encode_server_config(
+            model_id="m",
+            identity="0" * 64,
+            model_contract=_mc([_graph("b1", [emb]), _graph("b4", [emb])]),
+            max_sequence_tokens=512,
+            frontend={},
+            assets={},
+        )
+
+    # Enabled/malformed vision, audio_input, or cache.codec_layout passed in raw model_contract are rejected.
+    for bad_extra, pattern in (
+        ({"vision": {"max_images": 1}}, "vision"),
+        ({"vision": {"max_images": 0, "unknown": 0}}, "vision"),
+        ({"audio_input": {"max_samples": 16000}}, "audio_input"),
+        ({"audio_input": {"max_samples": 0, "unknown": 0}}, "audio_input"),
+        ({"cache": {"page_tokens": 0, "codec_layout": {"revision": 1, "fields": []}}}, "zero-KV"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            encode_server_config(
+                model_id="m",
+                identity="0" * 64,
+                model_contract=_mc([_graph("b1", [emb])], **bad_extra),
+                max_sequence_tokens=512,
+                frontend={},
+                assets={},
+            )

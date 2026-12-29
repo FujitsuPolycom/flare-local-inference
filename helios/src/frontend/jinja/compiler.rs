@@ -548,34 +548,32 @@ fn parts(source: &str) -> Result<Vec<Part>> {
     let mut at = 0;
     let mut trim = false;
     while at < source.len() {
-        let next = source[at..].find('{').map(|n| at + n);
-        let Some(mut start) = next else {
+        let mut scan = at;
+        let next = loop {
+            let Some(n) = source[scan..].find('{') else {
+                break None;
+            };
+            let pos = scan + n;
+            if matches!(source.as_bytes().get(pos + 1), Some(b'{' | b'%' | b'#')) {
+                break Some(pos);
+            }
+            scan = pos + 1;
+        };
+        let Some(start) = next else {
             let text = if trim {
                 source[at..].trim_start()
             } else {
                 &source[at..]
             };
-            parts.push(Part {
-                kind: PartKind::Text(without_final_newline(text).into()),
-                span: at..source.len(),
-            });
+            let text = without_final_newline(text);
+            if !text.is_empty() {
+                parts.push(Part {
+                    kind: PartKind::Text(text.into()),
+                    span: at..source.len(),
+                });
+            }
             break;
         };
-        while !matches!(source.as_bytes().get(start + 1), Some(b'{' | b'%' | b'#')) {
-            if let Some(n) = source[start + 1..].find('{') {
-                start += n + 1;
-            } else {
-                start = source.len();
-                break;
-            }
-        }
-        if start == source.len() {
-            parts.push(Part {
-                kind: PartKind::Text(without_final_newline(&source[at..]).into()),
-                span: at..start,
-            });
-            break;
-        }
         let kind = source.as_bytes()[start + 1];
         let left = source.as_bytes().get(start + 2) == Some(&b'-');
         let preserve = source.as_bytes().get(start + 2) == Some(&b'+');
@@ -586,9 +584,13 @@ fn parts(source: &str) -> Result<Vec<Part>> {
         if left {
             text = text.trim_end();
         } else if kind != b'{' && !preserve {
-            let line = text.rsplit_once('\n').map_or(text, |(_, s)| s);
-            if line.chars().all(|c| matches!(c, ' ' | '\t')) {
-                text = &text[..text.len() - line.len()];
+            let at_line_start = source[..start]
+                .bytes()
+                .rev()
+                .find(|&b| !matches!(b, b' ' | b'\t'))
+                .is_none_or(|b| b == b'\n');
+            if at_line_start {
+                text = text.trim_end_matches([' ', '\t']);
             }
         }
         if !text.is_empty() {
@@ -1172,5 +1174,88 @@ impl Compiler {
         self.template.macros[id as usize].captures = captures;
         self.jump(skip, self.pc());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value as Json, json};
+
+    use super::*;
+
+    fn compare_minijinja(source: &str, context: &Json, expected: &str) {
+        let mut env = minijinja::Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.add_template("chat", source).unwrap();
+        let oracle_expected = env.get_template("chat").unwrap().render(context).unwrap();
+        let actual = CompiledTemplate::compile(source)
+            .unwrap()
+            .render(context.as_object().unwrap(), &[])
+            .unwrap()
+            .text;
+        assert_eq!(actual, oracle_expected, "{source:?}");
+        assert_eq!(actual, expected, "{source:?}");
+    }
+
+    #[test]
+    fn right_trim_applies_to_trailing_text_with_literal_braces() {
+        let ctx = json!({"ok": true});
+        for (source, expected) in [
+            ("{%- if ok -%}x{%- endif -%}\n  {\"a\": 1}", "x{\"a\": 1}"),
+            ("{%- if ok -%}x{%- endif -%}\n  {\"a\": 1}\n", "x{\"a\": 1}"),
+            ("{{- 'ok' -}}  {note}", "ok{note}"),
+            ("{{- 'ok' -}}  {café}", "ok{café}"),
+            ("{{- 'ok' -}}{note}", "ok{note}"),
+            ("{{ 'ok' }}  {note}", "ok  {note}"),
+            ("{# comment -#}\n  {x}\r\n", "{x}"),
+            ("a  {#- c -#}  {b}", "a{b}"),
+            ("{{- 'ok' -}}  {a} {b}\n\n", "ok{a} {b}\n"),
+            ("{{- 'ok' -}}\n  {", "ok{"),
+            ("{%- if ok -%}x{%- endif -%}\n  ", "x"),
+        ] {
+            compare_minijinja(source, &ctx, expected);
+        }
+    }
+
+    #[test]
+    fn lstrip_blocks_only_strips_line_leading_indentation() {
+        let ctx = json!({"a": "hello", "ok": true});
+        for (source, expected) in [
+            ("{{ a }} {% if ok %}world{% endif %}", "hello world"),
+            ("{{ a }} \t {% if ok %}world{% endif %}", "hello \t world"),
+            ("café {% if ok %}world{% endif %}", "café world"),
+            ("{{ a }} {%- if ok %}world{% endif %}", "helloworld"),
+            ("{% if ok %}x{% endif %} {% if ok %}y{% endif %}", "x y"),
+            ("{% if ok %}   {% endif %}", "   "),
+            ("{{ a }} {# comment #} b", "hello  b"),
+            (
+                "  {% if ok %}  {% endif %}  {% if ok %}z{% endif %}",
+                "    z",
+            ),
+            ("a\n  {# c1 #}  {# c2 #}\nb", "a\n  b"),
+            ("a\n  {# c #}\nb", "a\nb"),
+            ("{#- c -#}", ""),
+            ("{#+ c #}", ""),
+            ("a\n  {#+ c #}\nb", "a\n  b"),
+            ("  {% if ok\n     and ok %}  {% endif %}", "  "),
+            ("  {% if ok %}x{% endif %}", "x"),
+            ("a\n  {% if ok %}\n  b\n  {% endif %}\nc", "a\n  b\nc"),
+            ("{% if ok %}\r\n\t{% endif %}x", "x"),
+            ("{% if ok -%}  \n  {% endif %}x", "x"),
+            ("{% if ok -%}  \n  {%+ endif %}x", "x"),
+            ("{% if ok +%}\n  {% endif %}x", "\nx"),
+            ("a\n  {%+ if ok %}b{% endif %}", "a\n  b"),
+        ] {
+            compare_minijinja(source, &ctx, expected);
+        }
+        let many = "{% if ok %}x{% endif %} ".repeat(2000);
+        let expected_many = "x ".repeat(2000);
+        let actual_many = CompiledTemplate::compile(&many)
+            .unwrap()
+            .render(ctx.as_object().unwrap(), &[])
+            .unwrap()
+            .text;
+        assert_eq!(actual_many, expected_many);
     }
 }

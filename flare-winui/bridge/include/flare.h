@@ -152,6 +152,7 @@ typedef struct flare_model {
     uint32_t published_build;
     flare_string published_build_reason;
     flare_string update_commit, update_updated_at, installed_updated_at;
+    uint64_t downloads;
 } flare_model;
 typedef struct flare_model_update_check {
     uint64_t operation_id;
@@ -159,7 +160,8 @@ typedef struct flare_model_update_check {
 } flare_model_update_check;
 enum {
     FLARE_MODEL_CONTEXT = 1, FLARE_MODEL_PARAMETERS = 2,
-    FLARE_MODEL_REVISION_SIZE = 4, FLARE_MODEL_RANKS = 8
+    FLARE_MODEL_REVISION_SIZE = 4, FLARE_MODEL_RANKS = 8,
+    FLARE_MODEL_DOWNLOADS = 16
 };
 typedef struct flare_download {
     uint64_t operation_id;

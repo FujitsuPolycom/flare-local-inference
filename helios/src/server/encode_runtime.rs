@@ -454,7 +454,17 @@ impl EncodeInputs {
                                 Some((0, max_slot))
                             }
                             Constant => Some((0, 0)),
-                            RequestGeneration | CoreParameter => None,
+                            RequestGeneration => {
+                                if binding.value_offset != 0 {
+                                    return Err(format!(
+                                        "encode RequestGeneration input {} does not support nonzero value_offset {}",
+                                        binding.buffer, binding.value_offset
+                                    )
+                                    .into());
+                                }
+                                None
+                            }
+                            CoreParameter => None,
                             _ => unreachable!(),
                         };
                         if let Some((min_val, max_val)) = domain {
@@ -1810,7 +1820,7 @@ impl EncodeRuntime {
 
     fn prepare_startup(
         manifest: &ExecutionManifest,
-        config: ModelConfig,
+        mut config: ModelConfig,
         queue_capacity: usize,
         persistent_worker: Option<crate::execution::PersistentWorkerReader>,
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
@@ -1823,6 +1833,9 @@ impl EncodeRuntime {
         let capabilities = CoreCapabilities::from_contract(&config.contract, manifest)?;
         let catalog = EncodeCatalog::from_contract(&config, manifest)?;
         let inputs = EncodeInputs::new(&config, manifest)?;
+        // Align runtime-advertised sequence limits (used by /v1/models and /v1/model/info)
+        // with the surviving prepared encode bucket capacity enforced by submit().
+        config.limits.max_sequence_tokens = catalog.max_item_tokens();
         let mut metrics = super::metrics::Metrics::new(
             0,
             0,
@@ -2304,12 +2317,12 @@ impl EncodeRuntime {
         let (lock, condvar) = &*self.finished;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if *guard {
-            return true;
+            return false;
         }
         let (guard, _) = condvar
             .wait_timeout_while(guard, timeout, |done| !*done)
             .unwrap_or_else(|e| e.into_inner());
-        *guard
+        !*guard
     }
 
     pub fn close(&self) -> Shutdown {
@@ -3631,7 +3644,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("panicked"), "{err}");
-        assert!(runtime.wait(Duration::from_secs(2)));
+        assert!(!runtime.wait(Duration::from_secs(2)));
         assert!(!runtime.healthy());
         assert_eq!(runtime.metrics().pending.load(Ordering::Relaxed), 0);
         let shutdown = runtime.close();
@@ -3644,6 +3657,30 @@ pub(crate) mod tests {
             "unexpected shutdown error: {:?}",
             shutdown.error
         );
+    }
+
+    #[test]
+    fn encode_runtime_wait_returns_true_while_running_and_false_after_stop() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 8, move || Ok(exec)).unwrap();
+
+        assert!(runtime.wait(Duration::from_millis(20)));
+        assert!(runtime.healthy());
+
+        runtime.request_stop();
+        assert!(!runtime.wait(Duration::from_secs(2)));
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
     }
 
     #[tokio::test]
@@ -3775,6 +3812,63 @@ pub(crate) mod tests {
         );
         rows_cfg.contract.graphs[0].state_rows_per_request = 1;
         assert!(rows_cfg.contract.validate(&rows_manifest).is_err());
+
+        // 5. RequestGeneration rejects nonzero value_offset at load time instead of overflowing
+        // inside the worker loop.
+        for bad_offset in [i64::MAX, 1, -1] {
+            let (mut gen_cfg, gen_manifest) = encode_fixture(
+                &[(2, 16, 32)],
+                OutputKind::EmbeddingF32,
+                4,
+                false,
+                None,
+            );
+            gen_cfg.contract.graphs[0]
+                .inputs
+                .iter_mut()
+                .find(|b| b.source == ValueSource::RequestGeneration)
+                .unwrap()
+                .value_offset = bad_offset;
+            let err = EncodeInputs::new(&gen_cfg, &gen_manifest).err().unwrap();
+            assert!(err.to_string().contains("RequestGeneration"), "{err}");
+        }
+
+        // 6. Multi-dimensional score-only cores (score_dim > 1) remain valid for native
+        // EncodeRuntime callers per model-contract.md (S > 0), but HTTP server startup rejects
+        // them because /v1/rerank requires scalar (S=1) scores and no HTTP endpoint is servable.
+        let (multi_score_cfg, multi_score_manifest) =
+            encode_fixture(&[(1, 8, 8)], OutputKind::ScoreF32, 2, false, None);
+        assert!(crate::model::catalog::validate(&multi_score_cfg, &multi_score_manifest).is_ok());
+        let multi_caps =
+            CoreCapabilities::from_contract(&multi_score_cfg.contract, &multi_score_manifest)
+                .unwrap();
+        let err = super::super::validate_encode_http_capabilities(true, &multi_caps)
+            .err()
+            .expect("multi-dim score-only encode core must be rejected by HTTP startup");
+        assert!(err.to_string().contains("scalar (S=1) SCORE_F32"), "{err}");
+
+        // Scalar score-only cores (score_dim == 1) remain servable over HTTP.
+        let (scalar_score_cfg, scalar_score_manifest) =
+            encode_fixture(&[(1, 8, 8)], OutputKind::ScoreF32, 1, false, None);
+        assert!(crate::model::catalog::validate(&scalar_score_cfg, &scalar_score_manifest).is_ok());
+        let scalar_caps =
+            CoreCapabilities::from_contract(&scalar_score_cfg.contract, &scalar_score_manifest)
+                .unwrap();
+        assert!(super::super::validate_encode_http_capabilities(true, &scalar_caps).is_ok());
+
+        // 7. EncodeRuntime clamps runtime-advertised max_sequence_tokens to the surviving
+        // prepared encode bucket capacity so /v1/models and /v1/model/info agree with submit().
+        let (mut short_cfg, short_manifest) =
+            encode_fixture(&[(1, 16, 16)], OutputKind::EmbeddingF32, 4, false, None);
+        short_cfg.prepared_sequence_tokens = 32;
+        short_cfg.limits.max_sequence_tokens = 32;
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(short_manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime =
+            EncodeRuntime::start_with_executor(&short_manifest, short_cfg, 16, move || Ok(exec))
+                .unwrap();
+        assert_eq!(runtime.catalog().max_item_tokens(), 16);
+        assert_eq!(runtime.config().limits.max_sequence_tokens, 16);
     }
 
     fn test_worker(

@@ -8,7 +8,7 @@ import random
 
 import pytest
 
-from ignition.components.roce._routes import (
+from b12x.comm.roce._routes import (
     Endpoint,
     _breadths,
     _index_pairing_valid,

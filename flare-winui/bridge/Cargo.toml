@@ -16,5 +16,10 @@ flare = { path = "../../flare" }
 [profile.release]
 strip = "symbols"
 
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
 [dev-dependencies]
 tempfile = "3"

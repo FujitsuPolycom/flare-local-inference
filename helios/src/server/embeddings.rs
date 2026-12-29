@@ -674,6 +674,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: std::sync::Mutex::new(None),
             chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 32 << 20);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -825,5 +826,89 @@ mod tests {
         assert!(projected.iter().all(|v| v.is_finite()), "{projected:?}");
         assert!((projected[0] - 1.0).abs() < 1e-6, "{projected:?}");
         assert_eq!(projected[1], 0.0);
+    }
+
+    #[test]
+    fn encode_bootstrap_rejects_prefill_servers() {
+        use sha2::{Digest, Sha256};
+
+        let enc_fe = EncodeFrontendContract {
+            single_prefix_tokens: vec![0],
+            single_suffix_tokens: vec![2],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: String::new(),
+            allow_pretokenized: false,
+        };
+        let (config, manifest) = encode_fixture(
+            &[(1, 16, 16)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            Some(enc_fe),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "flare-encode-bootstrap-{}",
+            crate::server::images::os_random_seed()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let vocab: serde_json::Map<String, Value> = (0u32..128)
+            .map(|i| (char::from(i as u8).to_string(), Value::from(i)))
+            .collect();
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Split", "pattern": { "Regex": "." }, "behavior": "Isolated", "invert": false },
+            "post_processor": null,
+            "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "?" }
+        });
+        let raw = serde_json::to_vec(&tok_json).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&raw));
+        std::fs::write(&tok_path, &raw).unwrap();
+
+        let base_config = json!({
+            "model_id": config.model_id,
+            "identity": "42".repeat(32),
+            "model_contract": config.contract,
+            "max_sequence_tokens": config.prepared_sequence_tokens,
+            "prefill_chunk_size": 0,
+            "pages": 0,
+            "state_rows": 0,
+            "snapshots": 0,
+            "page_tokens": 0,
+            "frontend": {
+                "prompt_encoder": 4,
+                "tokenizer": {},
+                "eos_token_ids": [],
+            },
+            "assets": {
+                "tokenizer": {
+                    "path": tok_path.to_str().unwrap(),
+                    "sha256": digest,
+                }
+            },
+        });
+        let loaded = crate::server::Bootstrap::load(&base_config.to_string(), &manifest).unwrap();
+        assert!(loaded.model.contract.is_encode_only());
+
+        let mut with_prefill = base_config;
+        with_prefill["prefill_servers"] = json!(["http://127.0.0.1:8001"]);
+        let err = crate::server::Bootstrap::load(&with_prefill.to_string(), &manifest)
+            .err()
+            .expect("encode core must reject prefill_servers");
+        assert!(
+            err.to_string()
+                .contains("not supported for diffusion or encode models"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

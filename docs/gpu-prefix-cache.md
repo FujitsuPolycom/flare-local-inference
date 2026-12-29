@@ -235,12 +235,34 @@ readmission unchanged; duplicate publication retains maximum role,
 `prefill_ns`, and epoch before retirement refresh.
 
 Removable victims are unpinned leaves and single-child ancestors with no direct
-request pin. Under page pressure (`need_pages > 0`, for both non-aliased and
-snapshot-aliased caches), the allocator prefers checkpoints releasing usable KV
-pages (leaf tail pages below `writable_page_limit`, or unblocked
-snapshot-backing pages) over zero-page compactions or blocked rows, ordering
-within each group by optional-capture protected-budget preference
-(`spends_protected_budget`) and GDSF priority using exact freeable
+request pin. For mandatory writable KV allocation, Helios considers the same
+removable owners whether or not snapshots overlap. A checkpoint with a
+pending last-use fence can retire logically. Already retiring owners do
+not block a group, but their pages remain unavailable until the last
+owner retires and all associated GPU fences complete.
+
+For each complete group of owners, Helios counts writable leaf tails,
+exclusive backing and shared intervals covered by exactly those owners.
+An ancestor releases its tail only when the group also removes every
+descendant through its last leaf. Compaction transfers those pages to
+the child while it survives.
+
+Helios compares the group with private releases using the highest
+`clock_base_l` among owners whose work is lost, plus the sum of their
+reuse-weighted miss costs divided by the smaller of the page count and
+the deficit remaining after pending releases. Projected capacity
+affects eviction decisions only. Allocation still requires writable
+pages on the free list and compatible snapshot slots.
+
+A role-preserving compaction costs zero while a surviving heir retains
+the work, including through consecutive compactions. A group that
+preserves all work has zero priority. Ties favor fewer owners, then
+individual one-page priority, retention rank and checkpoint ID. Helios
+retires one member and reevaluates demand without reserving the rest.
+
+Without a complete group, or when quoting optional captures, the allocator
+prefers victims releasing writable leaf tails or unblocked backing, then
+applies protected-budget preference and GDSF priority using exact freeable
 snapshot-page counts. On shared read-only host-VMM topologies
 (`has_shared_host_kv()`), writable page-pressure filtering applies to both
 snapshot-aliased and pure paged-KV cores so read-only host-VMM checkpoints are

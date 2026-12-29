@@ -140,9 +140,10 @@ Decode skips remote prefill delegation and executes locally for:
 ## Failure policy and load balancing
 
 - When multiple `--prefill-server` URLs are configured, Decode selects the
-  backend with the lowest in-flight count and retries once against a different
-  backend on transient gRPC failures (`Unavailable`, `DeadlineExceeded`,
-  `ResourceExhausted`, `Aborted`).
+  untried backend with the lowest in-flight count, rotates round-robin across
+  equal-load ties (with separate cursors for primary and retry selection), and
+  fails over across remaining untried backends on transient gRPC failures
+  (`Unavailable`, `DeadlineExceeded`, `ResourceExhausted`, `Aborted`).
 - `--prefill-handoff-policy fallback` (default): RPC failures, scope
   mismatches, or Selene claim misses fall back to local prefill on Decode and
   increment `flare_handoff_fallback_total` and
@@ -219,8 +220,8 @@ Monitor disaggregated health via:
 - **Explicitly rejected configurations:** Compressed pool handoff
   (`--lossless-kv-compression cpu|gpu`) and multi-host serving (`--rank`,
   `--hosts`, `--rendezvous`, or multi-host cores) are rejected during CLI and
-  core validation; diffusion-only cores reject `prefill_servers` at server
-  bootstrap.
+  core validation; diffusion-only and encode-only cores reject `prefill_servers`
+  at server bootstrap.
 - **Unimplemented scope (not implemented):** Cross-host RDMA `Put`, multi-Decode
   (`M > 1`) front-end routing, and Orbit disaggregated-group supervision
   (`designed, not implemented`; tracked in [TODO.txt](TODO.txt)).

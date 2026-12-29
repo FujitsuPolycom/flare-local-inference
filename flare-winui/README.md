@@ -62,7 +62,12 @@ and [downloading published cores](../docs/cli-design.md#downloading-published-co
 (profiles stored in `desktop-state.json` remain readable).
 
 Discover uses the same [Hugging Face model card tags](../docs/signing.md#make-a-core-discoverable-on-hugging-face)
-as `flare models search`.
+and [50-match selection](../docs/cli-design.md#searching-for-published-cores)
+as `flare models search`. The recommendation appears separately. Within each
+build group, positive download counts come first, followed by untracked
+repositories and then measured zeros.
+For cores not installed on this PC, cards and Details show **Downloads** as
+**Not tracked** when no count is available and **0** for a measured zero.
 
 **For this PC** defaults on in Discover and off in On this PC. Each tab keeps
 its own selection while the app is open. Discover checks the selected GPU's

@@ -108,14 +108,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             let world = layout.shards.last().unwrap().rank as usize + 1;
             (first_row, rows, world)
         };
-        let tables = super::engram::decode(
-            catalog,
-            &archive,
-            std::slice::from_ref(&core),
-            table_rank,
-            world,
-        )
-        .unwrap();
+        let tables = super::engram::decode(catalog, &archive, &core, table_rank, world).unwrap();
         let progress = StartupProgress::silent();
         let phase = progress.phase("Load test model", None);
         let mut owner = unsafe { NativeResources::initialize(&core, 0).unwrap() };

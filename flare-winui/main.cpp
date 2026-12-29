@@ -165,6 +165,7 @@ struct ModelItem {
     bool size_known{};
     std::wstring author, task, license, quantization, hardware, revision, revision_commit, base_model;
     uint64_t context_tokens{}, parameter_count{}, revision_bytes{};
+    uint64_t downloads{};
     uint32_t rank_count{}, metadata_known{};
     std::wstring revision_updated_at;
     uint32_t published_build{};
@@ -792,6 +793,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             models.push_back({ utf8(view.id), wide(view.name), wide(view.source), wide(view.version), wide(view.path), wide(view.description), wide(view.error), view.flags, view.logical_bytes, view.size_known != 0 });
             auto& item=models.back();item.author=wide(view.author);item.task=wide(view.task);item.license=wide(view.license);item.quantization=wide(view.quantization);item.hardware=wide(view.hardware);item.revision=wide(view.revision);item.revision_commit=wide(view.revision_commit);item.base_model=wide(view.base_model);
             item.context_tokens=view.context_tokens;item.parameter_count=view.parameter_count;item.revision_bytes=view.revision_bytes;item.rank_count=view.rank_count;item.metadata_known=view.metadata_known;
+            item.downloads = view.downloads;
             item.revision_updated_at=wide(view.revision_updated_at);
             item.published_build=view.published_build;
             item.published_build_reason=wide(view.published_build_reason);
@@ -803,6 +805,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             for (auto field : {view.revision_updated_at, view.published_build_reason, view.update_commit, view.update_updated_at, view.installed_updated_at}) fingerprint+=std::to_wstring(field.length)+L":"+wide(field);
             fingerprint+=L"/"+std::to_wstring(view.published_build);
             fingerprint += L"/"+std::to_wstring(view.context_tokens)+L"/"+std::to_wstring(view.parameter_count)+L"/"+std::to_wstring(view.revision_bytes)+L"/"+std::to_wstring(view.rank_count)+L"/"+std::to_wstring(view.metadata_known);
+            fingerprint += L"/" + std::to_wstring(view.downloads);
             fingerprint += L"/" + std::to_wstring(view.flags) + L"/" + std::to_wstring(view.logical_bytes) + L"/" + std::to_wstring(view.size_known) + L";";
         }
         if (fingerprint == model_fingerprint_) return;
@@ -837,8 +840,8 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
                 if (excluded) { ++hidden; continue; }
             }
             ++count;
-            if(discover_tab_&&model.recommended()){
-                recommended.Children().Append(home_model_card(model,L"ModelsRecommendedAction"+std::to_wstring(recommended_count++),true));
+            if (discover_tab_ && model.recommended()) {
+                recommended.Children().Append(home_model_card(model, L"ModelsRecommendedAction" + std::to_wstring(recommended_count++), true));
                 continue;
             }
             // Each list item measures one row, including any extra status or
@@ -878,7 +881,10 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             else if(model.metadata_known&FLARE_MODEL_REVISION_SIZE)model_fact(facts,L"Hub files",bytes(model.revision_bytes)+L" · "+model.revision);
             auto hardware=model.hardware;if(model.metadata_known&FLARE_MODEL_RANKS)hardware+=(hardware.empty()?L"":L" · ")+std::to_wstring(model.rank_count)+(model.rank_count==1?L" GPU":L" GPUs");
             if(!hardware.empty())model_fact(facts,model.available()?L"Core target":L"Builds",hardware);
-            if(model.catalog()&&!model.available())model_fact(facts,L"For this PC",model.published_build_reason);
+            if (model.catalog() && !model.available()) {
+                model_fact(facts, L"For this PC", model.published_build_reason);
+                model_fact(facts, L"Downloads", (model.metadata_known & FLARE_MODEL_DOWNLOADS) ? count_text(model.downloads) : L"Not tracked");
+            }
             if(!model.license.empty())model_fact(facts,L"License",model.license);
             if (!model.catalog() && !model.version.empty()) {
                 model_fact(facts, L"Core version", model.version);

@@ -113,6 +113,8 @@ impl Drop for InFlightGuard<'_> {
 
 pub(crate) struct PrefillPool {
     backends: Vec<PrefillBackend>,
+    next_backend: AtomicUsize,
+    next_retry_backend: AtomicUsize,
     local_scope_id: [u8; 32],
     policy: HandoffPolicy,
     lease_ms: u32,
@@ -484,6 +486,8 @@ impl PrefillPool {
             .max(Duration::from_secs(120));
         Ok(Self {
             backends,
+            next_backend: AtomicUsize::new(0),
+            next_retry_backend: AtomicUsize::new(0),
             local_scope_id,
             policy,
             lease_ms: effective_lease_ms,
@@ -496,14 +500,36 @@ impl PrefillPool {
         })
     }
 
-    fn select_backend(&self, exclude: Option<usize>) -> usize {
-        self.backends
-            .iter()
-            .enumerate()
-            .filter(|&(idx, _)| exclude != Some(idx))
-            .min_by_key(|(_, b)| b.in_flight.load(Ordering::Relaxed))
-            .map(|(idx, _)| idx)
-            .unwrap_or(0)
+    fn select_backend(&self, tried: &[bool], is_retry: bool) -> Option<usize> {
+        let n = self.backends.len();
+        if n == 0 {
+            return None;
+        }
+        let counter = if is_retry {
+            &self.next_retry_backend
+        } else {
+            &self.next_backend
+        };
+        let mut chosen = None;
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let start = cur % n;
+            let mut best_idx = None;
+            let mut best_load = usize::MAX;
+            for offset in 0..n {
+                let idx = (start + offset) % n;
+                if tried[idx] {
+                    continue;
+                }
+                let load = self.backends[idx].in_flight.load(Ordering::Relaxed);
+                if load < best_load {
+                    best_load = load;
+                    best_idx = Some(idx);
+                }
+            }
+            chosen = best_idx;
+            best_idx.map(|idx| (idx + 1) % n)
+        });
+        chosen
     }
 
     async fn call_backend(
@@ -526,48 +552,44 @@ impl PrefillPool {
 
     async fn send_handoff(
         &self,
-        request: PrefillHandoffRequest,
-        rebuild_for_retry: impl FnOnce() -> Result<PrefillHandoffRequest>,
+        mut request: PrefillHandoffRequest,
+        mut rebuild_for_retry: impl FnMut() -> Result<PrefillHandoffRequest>,
         metrics: &Metrics,
     ) -> std::result::Result<PrefillHandoffResponse, String> {
         let started = Instant::now();
-        let first_idx = self.select_backend(None);
-        match self.call_backend(first_idx, request).await {
-            Ok(resp) => {
-                metrics.handoff_rpc(started.elapsed());
-                Ok(resp)
-            }
-            Err(first_err) => {
-                if self.backends.len() > 1 && is_retryable_handoff_status(&first_err) {
-                    let retry_req = match rebuild_for_retry() {
+        let mut tried = vec![false; self.backends.len()];
+        let mut errors = Vec::new();
+        while let Some(idx) = self.select_backend(&tried, !errors.is_empty()) {
+            tried[idx] = true;
+            match self.call_backend(idx, request).await {
+                Ok(resp) => {
+                    metrics.handoff_rpc(started.elapsed());
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    let label = if errors.is_empty() {
+                        format!("{} ({err})", self.backends[idx].url)
+                    } else {
+                        format!("retry {} ({err})", self.backends[idx].url)
+                    };
+                    errors.push(label);
+                    if !is_retryable_handoff_status(&err) || tried.iter().all(|&done| done) {
+                        metrics.handoff_rpc(started.elapsed());
+                        return Err(errors.join("; "));
+                    }
+                    request = match rebuild_for_retry() {
                         Ok(req) => req,
-                        Err(err) => {
+                        Err(build_err) => {
+                            errors.push(format!("retry build failed ({build_err})"));
                             metrics.handoff_rpc(started.elapsed());
-                            return Err(format!(
-                                "{} ({first_err}); retry build failed ({err})",
-                                self.backends[first_idx].url
-                            ));
+                            return Err(errors.join("; "));
                         }
                     };
-                    let second_idx = self.select_backend(Some(first_idx));
-                    match self.call_backend(second_idx, retry_req).await {
-                        Ok(resp) => {
-                            metrics.handoff_rpc(started.elapsed());
-                            return Ok(resp);
-                        }
-                        Err(second_err) => {
-                            metrics.handoff_rpc(started.elapsed());
-                            return Err(format!(
-                                "{} ({first_err}); retry {} ({second_err})",
-                                self.backends[first_idx].url, self.backends[second_idx].url
-                            ));
-                        }
-                    }
                 }
-                metrics.handoff_rpc(started.elapsed());
-                Err(format!("{} ({first_err})", self.backends[first_idx].url))
             }
         }
+        metrics.handoff_rpc(started.elapsed());
+        Err("no prefill backends configured".to_owned())
     }
 
     fn verify_response(
@@ -836,5 +858,383 @@ impl PrefillPool {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::sync::oneshot;
+    use tonic::{Request, Response, Status, transport::Endpoint};
+
+    use super::*;
+    use crate::server::{
+        listener::{HttpListener, serve_http},
+        prefill_grpc::proto::{
+            GetPrefillScopeRequest, PrefillHandoffRequest, PrefillHandoffResponse,
+            PrefillScopeResponse,
+            prefill_service_server::{PrefillService, PrefillServiceServer},
+        },
+    };
+
+    enum MockOutcome {
+        Ok(u64),
+        Err(tonic::Code, &'static str),
+    }
+
+    struct MockPrefillService {
+        outcome: MockOutcome,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl PrefillService for MockPrefillService {
+        async fn get_prefill_scope(
+            &self,
+            _request: Request<GetPrefillScopeRequest>,
+        ) -> std::result::Result<Response<PrefillScopeResponse>, Status> {
+            Err(Status::unimplemented("unused in unit test"))
+        }
+
+        async fn prefill_handoff(
+            &self,
+            _request: Request<PrefillHandoffRequest>,
+        ) -> std::result::Result<Response<PrefillHandoffResponse>, Status> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match self.outcome {
+                MockOutcome::Ok(tokens) => Ok(Response::new(PrefillHandoffResponse {
+                    scope_id: vec![0xAA; 32],
+                    consumed_tokens: tokens,
+                    digest: vec![0xBB; 16],
+                    reused_prompt_tokens: 0,
+                    stored_bytes: 0,
+                })),
+                MockOutcome::Err(code, msg) => Err(Status::new(code, msg)),
+            }
+        }
+    }
+
+    async fn spawn_mock_backend(
+        outcome: MockOutcome,
+    ) -> (PrefillBackend, Arc<AtomicUsize>, oneshot::Sender<()>) {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = HttpListener::with_limits(tcp, false, 64);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = MockPrefillService {
+            outcome,
+            calls: Arc::clone(&calls),
+        };
+        let app = tonic::service::Routes::new(PrefillServiceServer::new(svc)).into_axum_router();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = serve_http(listener, app, async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+        let url = format!("http://{addr}");
+        let channel = Endpoint::from_shared(url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (
+            PrefillBackend {
+                url,
+                channel,
+                in_flight: AtomicUsize::new(0),
+            },
+            calls,
+            shutdown_tx,
+        )
+    }
+
+    fn test_pool(backends: Vec<PrefillBackend>) -> PrefillPool {
+        PrefillPool {
+            backends,
+            next_backend: AtomicUsize::new(0),
+            next_retry_backend: AtomicUsize::new(0),
+            local_scope_id: [0xAA; 32],
+            policy: HandoffPolicy::Fallback,
+            lease_ms: 15_000,
+            auth_header: None,
+            slots: Arc::new(Semaphore::new(64)),
+            pipeline: Arc::new(Semaphore::new(64)),
+            max_active: 16,
+            max_message_bytes: MIN_HANDOFF_GRPC_MESSAGE_BYTES,
+            rpc_timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_handoff_fails_over_past_multiple_unavailable_backends_to_healthy_third() {
+        // Attempt 1 selects primary index 0 (down), attempt 2 selects retry
+        // tied[0 % 2] = index 1 (down), and attempt 3 reaches healthy index 2.
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-0")).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-1")).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Ok(42)).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let metrics = Metrics::new(16, 16, 0, 128);
+        let mut rebuilds = 0usize;
+
+        let resp = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || {
+                    rebuilds += 1;
+                    Ok(PrefillHandoffRequest::default())
+                },
+                &metrics,
+            )
+            .await
+            .expect("handoff must fail over past two unavailable backends to healthy third");
+        assert_eq!(resp.consumed_tokens, 42);
+        assert_eq!(c0.load(Ordering::Relaxed), 1);
+        assert_eq!(c1.load(Ordering::Relaxed), 1);
+        assert_eq!(c2.load(Ordering::Relaxed), 1);
+        assert_eq!(rebuilds, 2);
+
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
+    }
+
+    #[tokio::test]
+    async fn send_handoff_rotates_round_robin_on_full_and_partial_ties_and_prefers_least_inflight()
+    {
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Ok(10)).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Ok(20)).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Ok(30)).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let metrics = Metrics::new(16, 16, 0, 128);
+
+        // Full tie [0, 0, 0]: 6 requests split evenly [2, 2, 2].
+        for _ in 0..6 {
+            pool.send_handoff(
+                PrefillHandoffRequest::default(),
+                || Ok(PrefillHandoffRequest::default()),
+                &metrics,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(c0.load(Ordering::Relaxed), 2);
+        assert_eq!(c1.load(Ordering::Relaxed), 2);
+        assert_eq!(c2.load(Ordering::Relaxed), 2);
+
+        // Partial tie [2, 0, 0]: 4 requests split evenly across tied backends 1 and 2.
+        pool.backends[0].in_flight.store(2, Ordering::Relaxed);
+        pool.backends[1].in_flight.store(0, Ordering::Relaxed);
+        pool.backends[2].in_flight.store(0, Ordering::Relaxed);
+        for _ in 0..4 {
+            pool.send_handoff(
+                PrefillHandoffRequest::default(),
+                || Ok(PrefillHandoffRequest::default()),
+                &metrics,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(c0.load(Ordering::Relaxed), 2);
+        assert_eq!(c1.load(Ordering::Relaxed), 4);
+        assert_eq!(c2.load(Ordering::Relaxed), 4);
+
+        // Unique minimum [3, 2, 0]: must select backend 2 regardless of cursor.
+        pool.backends[0].in_flight.store(3, Ordering::Relaxed);
+        pool.backends[1].in_flight.store(2, Ordering::Relaxed);
+        pool.backends[2].in_flight.store(0, Ordering::Relaxed);
+        let resp = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || Ok(PrefillHandoffRequest::default()),
+                &metrics,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.consumed_tokens, 30);
+        assert_eq!(c2.load(Ordering::Relaxed), 5);
+
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
+    }
+
+    #[tokio::test]
+    async fn send_handoff_stops_on_non_retryable_status_rebuild_error_or_single_backend() {
+        // Case 1: Immediate non-retryable InvalidArgument stops after first backend.
+        let (b0, c0, s0) =
+            spawn_mock_backend(MockOutcome::Err(Code::InvalidArgument, "bad-req")).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Ok(99)).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Ok(99)).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let metrics = Metrics::new(16, 16, 0, 128);
+
+        let err = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || Ok(PrefillHandoffRequest::default()),
+                &metrics,
+            )
+            .await
+            .expect_err("non-retryable InvalidArgument must not retry");
+        assert!(err.contains("bad-req"), "unexpected error: {err}");
+        assert_eq!(c0.load(Ordering::Relaxed), 1);
+        assert_eq!(c1.load(Ordering::Relaxed), 0);
+        assert_eq!(c2.load(Ordering::Relaxed), 0);
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
+
+        // Case 2: Non-retryable failure after an earlier retryable failure stops
+        // without contacting the remaining healthy backend.
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-0")).await;
+        let (b1, c1, s1) =
+            spawn_mock_backend(MockOutcome::Err(Code::InvalidArgument, "bad-1")).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Ok(99)).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let err = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || Ok(PrefillHandoffRequest::default()),
+                &metrics,
+            )
+            .await
+            .expect_err("non-retryable status after retryable failure must stop");
+        assert!(err.contains("down-0") && err.contains("bad-1"));
+        assert_eq!(c0.load(Ordering::Relaxed), 1);
+        assert_eq!(c1.load(Ordering::Relaxed), 1);
+        assert_eq!(c2.load(Ordering::Relaxed), 0);
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
+
+        // Case 3: Rebuild failure prevents further backend attempts.
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-0")).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Ok(99)).await;
+        let pool = test_pool(vec![b0, b1]);
+        let err = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || Err(Error::admission(AdmissionError::Invalid, "rebuild-nope")),
+                &metrics,
+            )
+            .await
+            .expect_err("rebuild error must terminate retries");
+        assert!(err.contains("down-0") && err.contains("retry build failed"));
+        assert_eq!(c0.load(Ordering::Relaxed), 1);
+        assert_eq!(c1.load(Ordering::Relaxed), 0);
+        let _ = (s0.send(()), s1.send(()));
+
+        // Case 4: Single backend returning retryable failure does not invoke rebuild.
+        let (b0, c0, s0) =
+            spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "solo-down")).await;
+        let pool = test_pool(vec![b0]);
+        let mut rebuilds = 0usize;
+        let err = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || {
+                    rebuilds += 1;
+                    Ok(PrefillHandoffRequest::default())
+                },
+                &metrics,
+            )
+            .await
+            .expect_err("single unavailable backend must return error");
+        assert!(err.contains("solo-down"));
+        assert_eq!(c0.load(Ordering::Relaxed), 1);
+        assert_eq!(rebuilds, 0);
+        let _ = s0.send(());
+    }
+
+    #[tokio::test]
+    async fn send_handoff_tries_every_backend_once_and_stops_when_all_fail() {
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-0")).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-1")).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-2")).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let metrics = Metrics::new(16, 16, 0, 128);
+        let mut rebuilds = 0usize;
+
+        let err = pool
+            .send_handoff(
+                PrefillHandoffRequest::default(),
+                || {
+                    rebuilds += 1;
+                    Ok(PrefillHandoffRequest::default())
+                },
+                &metrics,
+            )
+            .await
+            .expect_err("all unavailable backends must return aggregated error");
+        assert_eq!(c0.load(Ordering::Relaxed), 1);
+        assert_eq!(c1.load(Ordering::Relaxed), 1);
+        assert_eq!(c2.load(Ordering::Relaxed), 1);
+        assert_eq!(rebuilds, 2, "must only rebuild between retryable failures");
+        assert!(err.contains("down-0") && err.contains("down-1") && err.contains("down-2"));
+
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
+    }
+
+    #[tokio::test]
+    async fn send_handoff_splits_traffic_evenly_during_persistent_backend_outage() {
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Err(Code::Unavailable, "down-0")).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Ok(10)).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Ok(20)).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let metrics = Metrics::new(16, 16, 0, 128);
+
+        for _ in 0..6 {
+            pool.send_handoff(
+                PrefillHandoffRequest::default(),
+                || Ok(PrefillHandoffRequest::default()),
+                &metrics,
+            )
+            .await
+            .expect("healthy siblings must absorb every handoff during a 1-backend outage");
+        }
+        assert_eq!(c0.load(Ordering::Relaxed), 2);
+        assert_eq!(c1.load(Ordering::Relaxed), 3);
+        assert_eq!(c2.load(Ordering::Relaxed), 3);
+
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
+    }
+
+    #[tokio::test]
+    async fn send_handoff_avoids_starvation_under_alternating_partial_ties() {
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Ok(10)).await;
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Ok(20)).await;
+        let (b2, c2, s2) = spawn_mock_backend(MockOutcome::Ok(30)).await;
+        let pool = test_pool(vec![b0, b1, b2]);
+        let metrics = Metrics::new(16, 16, 0, 128);
+
+        // Simulate steady concurrency-2 FIFO load where one backend is always
+        // busy while the other two are tied at 0 in-flight. Advancing the
+        // cursor to `(chosen + 1) % n` must distribute evenly across all three
+        // backends instead of starving index 1.
+        let mut busy: Option<usize> = None;
+        for _ in 0..6 {
+            for (idx, backend) in pool.backends.iter().enumerate() {
+                backend
+                    .in_flight
+                    .store(usize::from(busy == Some(idx)), Ordering::Relaxed);
+            }
+            let resp = pool
+                .send_handoff(
+                    PrefillHandoffRequest::default(),
+                    || Ok(PrefillHandoffRequest::default()),
+                    &metrics,
+                )
+                .await
+                .unwrap();
+            busy = match resp.consumed_tokens {
+                10 => Some(0),
+                20 => Some(1),
+                30 => Some(2),
+                other => panic!("unexpected response tokens: {other}"),
+            };
+        }
+        assert_eq!(c0.load(Ordering::Relaxed), 2);
+        assert_eq!(c1.load(Ordering::Relaxed), 2);
+        assert_eq!(c2.load(Ordering::Relaxed), 2);
+
+        let _ = (s0.send(()), s1.send(()), s2.send(()));
     }
 }

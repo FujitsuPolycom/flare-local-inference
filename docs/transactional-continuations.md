@@ -380,7 +380,20 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   thinking-trace expansion; footer telemetry; live worker pane height;
   compaction threshold; and `AGENTS.md` loading, persisted in
   `~/.config/flare-code/config.toml`), `Ctrl-T` thinking toggle, `LoopGuard`
-  repetition recovery, and `85%` schema-constrained context compaction. Because
+  repetition recovery, and `85%` schema-constrained partial tail-preserving
+  context compaction (retaining a recent atomic tool-group-aligned suffix
+  verbatim, summarizing only the evicted prefix—parenting off a matching live
+  prefix checkpoint when available or replaying with a safe abort boundary—with
+  a bounded reasoning-token cap and evicting prefix-cache teardown anchored at
+  the active trunk, requiring a parsed structured `CompactionSummary`,
+  appending a bounded deterministic removed-step ledger built from persisted
+  harness metadata for verified file edits, worker shell commands, inspected
+  files, and evicted requests, falling back to parented full-history compaction
+  when partial replay exceeds the gRPC message limit, lacks a known cache salt
+  and live prefix checkpoint, fails context admission, or cannot reclaim
+  headroom below the threshold, and preserving existing history with a warning
+  if summarization fails validation, exceeds context, or full compaction cannot
+  reclaim headroom). Because
   committed rows belong to the terminal, `Ctrl-T` re-renders only rows that
   have not been committed yet. A `shell` card follows its live output tail
   while it runs and, when the harness spills output past its head budget,

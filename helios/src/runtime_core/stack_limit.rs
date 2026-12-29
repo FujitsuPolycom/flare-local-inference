@@ -240,7 +240,7 @@ pub(super) fn align_auto_stack_limit(max_verified: u64) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KernelStackNeed {
     pub(super) bytes: u64,
-    uses_vprintf: bool,
+    pub(super) uses_vprintf: bool,
 }
 
 /// Stack requirements keyed by symbol; `None` marks a call tree rejected by static analysis.
@@ -1966,9 +1966,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vprintf_reachability_preserves_recorded_stack_only_for_registered_callers() {
-        let image = build_cubin(&TestCubin {
+    fn cubin_with_vprintf_branch() -> Vec<u8> {
+        build_cubin(&TestCubin {
             symbols: &[
                 ("entry", (STB_GLOBAL << 4) | STT_FUNC, 1),
                 ("large_clean_helper", (STB_GLOBAL << 4) | STT_FUNC, 1),
@@ -1988,7 +1987,21 @@ mod tests {
             fn_infos: &[],
             include_prototype: false,
             raw_callgraph: None,
-        });
+        })
+    }
+
+    #[test]
+    fn cubin_kernel_stack_needs_excludes_direct_and_transitive_vprintf_callers() {
+        let image = cubin_with_vprintf_branch();
+        let needs = crate::runtime_core::cubin_kernel_stack_needs(&image).unwrap();
+        assert_eq!(needs["entry"], None);
+        assert_eq!(needs["small_printf_helper"], None);
+        assert_eq!(needs["large_clean_helper"], Some(256));
+    }
+
+    #[test]
+    fn vprintf_reachability_preserves_recorded_stack_only_for_registered_callers() {
+        let image = cubin_with_vprintf_branch();
         let needs = kernel_stack_needs(&image).unwrap();
         // The larger child must not hide printf in the smaller child.
         assert_eq!(

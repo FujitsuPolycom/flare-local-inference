@@ -334,10 +334,19 @@ class MemoryModel:
                 rec_avail = self.free_vram_bytes - self.fixed_base_bytes - rec_live - self.chunk_extra_headroom_bytes(recommended)
                 stock_pages = max(0, stock_avail // self.page_bytes)
                 rec_pages = max(0, rec_avail // self.page_bytes)
-                stock_min_pages = stock.max_concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
-                rec_min_pages = recommended.max_concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
-                stock_fits = stock_avail >= 0 and stock_pages >= stock_min_pages
-                rec_fits = rec_avail >= 0 and rec_pages >= rec_min_pages
+                min_pages_per_req = (MINIMUM_REQUEST_TOKENS + self.page_tokens - 1) // self.page_tokens
+                stock_min_pages = stock.max_concurrency * min_pages_per_req
+                rec_min_pages = recommended.max_concurrency * min_pages_per_req
+                stock_fits = (
+                    stock_avail >= 0
+                    and stock_pages >= stock_min_pages
+                    and stock.prefill_chunk <= stock_pages * self.page_tokens
+                )
+                rec_fits = (
+                    rec_avail >= 0
+                    and rec_pages >= rec_min_pages
+                    and recommended.prefill_chunk <= rec_pages * self.page_tokens
+                )
                 pct = ((rec_pages - stock_pages) / stock_pages * 100.0) if stock_pages > 0 else None
                 result.update(
                     {
@@ -573,6 +582,25 @@ def _step_think_ms(prev_rec: TraceRecord, next_rec: TraceRecord) -> float:
     return DEFAULT_THINK_MS
 
 
+def _validate_acceptance_profiles(
+    records: Sequence[TraceRecord],
+    catalog: Sequence[Graph],
+) -> None:
+    """Verify every trace record has enough acceptance probabilities for executable decode widths."""
+    max_decode_width = max((graph.width for graph in catalog if graph.decode_capacity > 0), default=1)
+    if max_decode_width <= 1:
+        return
+    for record in records:
+        max_decode_budget = record.max_new_tokens - (1 if record.computed_prompt_tokens > 0 else 0)
+        required = max(0, min(max_decode_width, max_decode_budget) - 1)
+        if len(record.acceptance) < required:
+            raise ValueError(
+                f"acceptance profile has {len(record.acceptance)} probabilities for record "
+                f"{record.name!r}, but verification width {required + 1} requires at least "
+                f"{required} (pass --acceptance with enough probabilities or lower --draft-tokens)"
+            )
+
+
 def replay_trace(
     records: Sequence[TraceRecord],
     catalog: tuple[Graph, ...],
@@ -603,6 +631,7 @@ def replay_trace(
         raise ValueError("max_steps must be positive")
     if horizon_ms is not None and (not isfinite(horizon_ms) or horizon_ms <= 0):
         raise ValueError("horizon_ms must be positive and finite when provided")
+    _validate_acceptance_profiles(records, catalog)
 
     mode = _resolve_replay_mode(records, replay_mode)
     min_arr = min(r.arrival_ms for r in records)
@@ -1311,22 +1340,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         fixed_base_bytes=round(args.fixed_base_gib * GIB),
     )
 
-    report = recommend_ladder(
-        records,
-        stock=stock,
-        measured_catalog=measured,
-        timing_model=args.timing_model,
-        replay_mode=args.replay_mode,
-        decode_value=args.decode_value,
-        seed=args.seed,
-        min_concurrency=args.min_concurrency,
-        min_prefill_chunk=args.min_prefill_chunk,
-        headroom_multiplier=args.headroom_multiplier,
-        max_ttft_regression_pct=args.max_ttft_regression_pct,
-        max_tpot_regression_pct=args.max_tpot_regression_pct,
-        allow_widen=not args.no_widen,
-        memory_model=memory_model,
-    )
+    try:
+        report = recommend_ladder(
+            records,
+            stock=stock,
+            measured_catalog=measured,
+            timing_model=args.timing_model,
+            replay_mode=args.replay_mode,
+            decode_value=args.decode_value,
+            seed=args.seed,
+            min_concurrency=args.min_concurrency,
+            min_prefill_chunk=args.min_prefill_chunk,
+            headroom_multiplier=args.headroom_multiplier,
+            max_ttft_regression_pct=args.max_ttft_regression_pct,
+            max_tpot_regression_pct=args.max_tpot_regression_pct,
+            allow_widen=not args.no_widen,
+            memory_model=memory_model,
+        )
+    except ValueError as error:
+        parser.error(str(error))
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

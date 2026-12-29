@@ -1792,6 +1792,7 @@ mod tests {
                     start: crate::output::tagged::OutputStart::Reasoning,
                     tools: vec![serde_json::json!({"function":{"name":"lookup"}})],
                 },
+                structured_allows_tools: false,
             });
             let mut output = Accumulator::new("core".into());
             let text = format!("plan</think>{payload}");

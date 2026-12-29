@@ -11,6 +11,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.runtime_core import (
     Allocation, Argument, Kernel, Reference, Relocation, RuntimeCore, _Cuda,
 )
@@ -88,15 +89,16 @@ extern "C" __global__ void consumer(unsigned long long *times, int *value, int *
         cuda.call("cuModuleGetFunction", C.byref(function), module, name.encode())
         functions[name] = function
 
-    # A preserved allocation is mapped back at its recorded address, so keep the
-    # fixture's state in the production allocator's high device window instead of
-    # the driver's low arena, where a serving context cannot reserve a 1 GiB range.
     properties = _AllocationProperties(type=1, location=_Location(type=1, id=device.value))
     granule = C.c_size_t()
     cuda.call("cuMemGetAllocationGranularity", C.byref(granule), C.byref(properties), C.c_int(0))
     state, handle = C.c_uint64(), C.c_uint64()
-    cuda.call("cuMemAddressReserve", C.byref(state), granule, granule,
-              C.c_uint64(0x80000000000), C.c_uint64(0))
+    # Reserve the same 1 GiB window that replay restores. For a single granule
+    # the driver can ignore the hint and return an address above the 44-bit limit.
+    # Only the first granule needs physical storage.
+    window = C.c_size_t(1 << 30)
+    cuda.call("cuMemAddressReserve", C.byref(state), window, granule,
+              C.c_uint64(CoreStorage.DEVICE_BASE), C.c_uint64(0))
     cuda.call("cuMemCreate", C.byref(handle), granule, C.byref(properties), C.c_uint64(0))
     cuda.call("cuMemMap", state, granule, C.c_uint64(0), handle, C.c_uint64(0))
     access = _AccessDescriptor(location=properties.location, flags=3)
@@ -150,10 +152,7 @@ extern "C" __global__ void consumer(unsigned long long *times, int *value, int *
     core = RuntimeCore(
         allocations=[Allocation("state", state.value, granule.value, initialize="zero",
                                 preserve_address=True)],
-        # A reservation at least one gigabyte keeps the driver on the recorded
-        # address; smaller hinted reservations shift on drivers that also see
-        # the loader's adjacent host bookends.
-        reservations=[{"address": state.value, "nbytes": 1 << 30}],
+        reservations=[{"address": state.value, "nbytes": window.value}],
         modules={"programmatic_edges": cubin},
         kernels=[
             Kernel(functions["before"].value, "programmatic_edges",
@@ -172,7 +171,7 @@ extern "C" __global__ void consumer(unsigned long long *times, int *value, int *
                   server=server_config(root))
     cuda.call("cuMemUnmap", state, granule)
     cuda.call("cuMemRelease", handle)
-    cuda.call("cuMemAddressFree", state, granule)
+    cuda.call("cuMemAddressFree", state, window)
     cuda.call("cuCtxDestroy_v2", context)
 
 

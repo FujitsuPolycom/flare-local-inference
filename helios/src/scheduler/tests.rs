@@ -7,7 +7,15 @@
 use super::*;
 
 pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> cost::ActionCosts {
+    measured_costs_at(graphs, 0)
+}
+
+pub(super) fn measured_costs_at(
+    graphs: &[crate::execution::GraphDescriptor],
+    now_ns: u64,
+) -> cost::ActionCosts {
     let mut costs = cost::ActionCosts::prepared(graphs, 16).unwrap();
+    costs.advance_to(now_ns, PolicyConfig::default().estimate_ttl_ns);
     for graph in graphs {
         costs.observe(
             &ScheduledStep { draft_tokens: graph.draft_tokens, packed_token_capacity: graph.packed_token_capacity,
@@ -54,11 +62,33 @@ impl RequestScheduler {
         graphs: &[crate::execution::GraphDescriptor],
     ) -> Result<()> {
         self.graph_durations(graphs)?;
-        self.costs = measured_costs(graphs);
+        self.costs = measured_costs_at(graphs, self.now_ns);
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         Ok(())
     }
+}
+
+#[test]
+fn measured_graph_durations_stamps_seeded_costs_at_scheduler_now() {
+    let mut s = scheduler(4, 256, 64);
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(ttl + 10_000_000_000).unwrap();
+    s.measured_graph_durations(&duration_graphs(4)).unwrap();
+    let step = ScheduledStep {
+        kind: GraphKind::Init,
+        batch_capacity: 1,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![],
+        requires_feedback: false,
+    };
+    let mut timing = crate::execution::ExecutionTiming::default();
+    timing.gpu_ns[0] = Some(200);
+    s.costs.observe(&step, timing);
+    assert_eq!(s.estimated_duration_ns(&step), Some(600));
 }
 
 #[test]

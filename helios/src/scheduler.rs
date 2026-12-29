@@ -227,7 +227,7 @@ pub struct SchedulerCapabilities {
 pub struct SchedulerStats {
     pub cache_lookups: u64,
     pub cache_hits: u64,
-    /// Prompt tokens of admitted requests offered to GPU prefix lookups.
+    /// Prompt tokens offered to GPU prefix lookups at scheduler slot assignment.
     pub cache_lookup_tokens: u64,
     pub reused_tokens: u64,
     pub snapshot_publications: u64,
@@ -531,6 +531,11 @@ impl LiveRequest {
     #[cfg(any(feature = "server", test))]
     pub(crate) fn history(&self) -> &PrefixHistory {
         &self.history
+    }
+    /// GPU match before a host restore. Prompt scoring skips the lookup.
+    #[cfg(feature = "server")]
+    pub(crate) fn admission_gpu_prefix_tokens(&self) -> Option<u64> {
+        (!self.prompt_logprobs).then_some(self.admission_reused_tokens - self.inbound_reused_tokens)
     }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
@@ -988,6 +993,8 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    /// Writable pages held by at least two reserved snapshots, including retiring ones.
+    shared_writable_snapshot_pages: usize,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
@@ -1109,6 +1116,7 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
@@ -2091,7 +2099,9 @@ impl RequestScheduler {
     /// first via `BTreeSet::pop_first`, so device VRAM pages are consumed first and host VMM
     /// pages absorb overflow and parked snapshot aliases.
     pub fn set_device_pages(&mut self, device_pages: u32) {
+        let previous_limit = self.writable_page_limit();
         self.device_pages = device_pages.min(self.limits.pages);
+        self.refresh_shared_pages(previous_limit);
         self.free_device_pages = if self.device_pages >= self.limits.pages {
             self.free_pages.len()
         } else {
@@ -2131,7 +2141,21 @@ impl RequestScheduler {
     /// allocations to `0..device_pages` so peer ranks never execute GPU writes into `PROT_READ`
     /// shared physical host-VMM mappings.
     pub fn set_shared_host_kv(&mut self, enabled: bool) {
+        let previous_limit = self.writable_page_limit();
         self.shared_host_kv = enabled;
+        self.refresh_shared_pages(previous_limit);
+    }
+
+    fn refresh_shared_pages(&mut self, previous_limit: usize) {
+        let limit = self.writable_page_limit();
+        if limit != previous_limit {
+            self.shared_writable_snapshot_pages = self
+                .page_snapshot_refs
+                .iter()
+                .take(limit)
+                .filter(|&&count| count > 1)
+                .count();
+        }
     }
 
     pub fn has_shared_host_kv(&self) -> bool {
@@ -3239,8 +3263,9 @@ impl RequestScheduler {
                 prefix_state = None;
                 continue;
             }
-            // Defer admission while enough backing is already fenced for reclamation.
-            if self.pending_resources(pages, snapshots) {
+            // Pending pages reduce the eviction target but cannot be allocated yet.
+            let (projected, can_wait) = self.pending_capacity(pages, snapshots);
+            if can_wait {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "request resources are awaiting GPU retirement",
@@ -3261,6 +3286,7 @@ impl RequestScheduler {
                     ));
                 }
             }
+            let need_pages = pages.saturating_sub(projected);
             let evicted = self.evict_for_pressure_cached(
                 need_pages,
                 need_snapshots,
@@ -3354,11 +3380,12 @@ impl RequestScheduler {
                     prefix_state = None;
                     continue;
                 }
-                if self.pending_page_count() >= want {
+                let projected = self.pending_page_count();
+                if projected >= want {
                     break;
                 }
                 let evicted = self.evict_for_pressure_cached(
-                    want - self.free_writable_page_count(),
+                    want - projected,
                     0,
                     true,
                     &mut prefix_state,
@@ -3743,7 +3770,7 @@ impl RequestScheduler {
             lookup,
             core_parameters,
         } = plan;
-        // Lookups count once per admitted request, not per attempt of a waiting one.
+        // Count slot assignments even if the worker later rolls one back during input setup.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
@@ -7071,6 +7098,7 @@ mod tail_balance_tests {
             }],
             output_buffers: vec!["image".into()],
             audio_outputs: vec![None],
+            preview_outputs: std::collections::HashMap::new(),
             image_variant_count: 1,
             min_steps: 1,
             max_steps: 16,

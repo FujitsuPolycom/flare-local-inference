@@ -4,10 +4,12 @@ param(
     [ValidateSet('ARM64', 'x64')][string]$Platform = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'x64' }),
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [switch]$SkipRust,
-    [switch]$SingleFile
+    [switch]$SingleFile,
+    [switch]$Dist
 )
 $ErrorActionPreference = 'Stop'
 if ($SingleFile -and $Configuration -ne 'Release') { throw 'Single-file distribution requires a Release build.' }
+if ($Dist -and $Configuration -ne 'Release') { throw 'Dist profile requires a Release build.' }
 $repository = Split-Path -Parent $PSScriptRoot
 $sharedCargoTarget = $env:CARGO_TARGET_DIR
 Push-Location -LiteralPath $repository
@@ -39,7 +41,7 @@ try {
         }
     }
     $target = if ($Platform -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-    $profile = if ($Configuration -eq 'Release') { 'release' } else { 'debug' }
+    $profile = if ($Dist) { 'dist' } elseif ($Configuration -eq 'Release') { 'release' } else { 'debug' }
     $cross = ($hostArm -and $Platform -eq 'x64') -or (-not $hostArm -and $Platform -eq 'ARM64')
     $bridge = Join-Path $env:CARGO_TARGET_DIR "$target/$profile/flare_winui_bridge.lib"
     if (-not $SkipRust) {
@@ -49,7 +51,7 @@ try {
         }
         $cargoArguments = @('--config', "target.$target.rustflags=['-C','target-feature=+crt-static']",
             'build', '--locked', '--manifest-path', (Join-Path $PSScriptRoot 'bridge/Cargo.toml'), '--target', $target)
-        if ($Configuration -eq 'Release') { $cargoArguments += '--release' }
+        if ($Dist) { $cargoArguments += @('--profile', 'dist') } elseif ($Configuration -eq 'Release') { $cargoArguments += '--release' }
         & cargo @cargoArguments
         if ($LASTEXITCODE -ne 0) { throw "Rust bridge build failed with exit code $LASTEXITCODE." }
     }

@@ -135,6 +135,7 @@ struct Span {
 }
 
 pub(super) struct TextStops<'a> {
+    frontend: &'a crate::frontend::Frontend,
     decoder: crate::frontend::IncrementalDecoder<'a>,
     tracked: Option<super::token_spans::TokenSpans<'a>>,
     pending_entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
@@ -149,6 +150,7 @@ impl<'a> TextStops<'a> {
     }
     pub fn new(frontend: &'a crate::frontend::Frontend, strings: Vec<String>) -> Result<Self> {
         Ok(Self {
+            frontend,
             decoder: frontend.incremental_decoder(false),
             tracked: None,
             pending_entries: vec![],
@@ -257,18 +259,26 @@ impl<'a> TextStops<'a> {
             pieces.push(Piece::Text(span.text));
         }
         if matched {
-            // A clipped token cannot act as a whole-token protocol control.
+            // A clipped token cannot act as a whole-token protocol control, and a
+            // clipped control token must not emit its raw marker prefix or logprob.
             if let Some(span) = self.spans.front() {
+                let text_limit = span
+                    .tokens
+                    .last()
+                    .copied()
+                    .and_then(|token| self.frontend.control_text(token))
+                    .and_then(|marker| span.text.strip_suffix(&marker).map(str::len))
+                    .map_or(self.visible_bytes, |prefix| self.visible_bytes.min(prefix));
                 let mut discarded = false;
                 for (start, entry) in &span.entries {
-                    if *start < self.visible_bytes || (entry.silent && !discarded) {
+                    if *start < text_limit || (entry.silent && !discarded) {
                         pieces.push(Piece::Logprob(entry.clone()));
                     } else {
                         discarded = true;
                     }
                 }
-                if self.visible_bytes != 0 {
-                    pieces.push(Piece::Text(span.text[..self.visible_bytes].to_owned()));
+                if text_limit != 0 {
+                    pieces.push(Piece::Text(span.text[..text_limit].to_owned()));
                 }
             }
             self.visible_bytes = 0;
@@ -508,5 +518,205 @@ pub(super) mod string_tests {
         }
         let mut stops = StringStops::new(vec!["bc".into(), "abc".into()]).unwrap();
         assert_eq!(stops.push("abc"), (String::new(), true));
+    }
+
+    #[test]
+    fn clipped_control_tokens_discard_marker_prefixes_but_preserve_ordinary_text() {
+        use crate::output::Piece::{Text, Token};
+
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-stop-control-tokenizer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab =
+            ["hello", "visibleENDhidden", "<0xE4>"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_owned(), i as u32))
+                .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::default().into(),
+            tokenizers::decoders::fuse::Fuse::default().into(),
+        ])));
+        tokenizer
+            .add_special_tokens([
+                tokenizers::AddedToken::from("<|close|>", true),
+                tokenizers::AddedToken::from("<|eos|>", true),
+            ])
+            .unwrap();
+        let _ = tokenizer.add_tokens([tokenizers::AddedToken::from("<tool_call>", false)]);
+        let close_id = tokenizer.token_to_id("<|close|>").unwrap();
+        let eos_id = tokenizer.token_to_id("<|eos|>").unwrap();
+        let tool_call_id = tokenizer.token_to_id("<tool_call>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}")),
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .with_controls([tool_call_id]);
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Single clipped control token: discard `"<|"` instead of emitting raw control prefix.
+        let mut stops = TextStops::new(&frontend, vec!["close".into()]).unwrap();
+        assert_eq!(
+            stops.push(0).unwrap(),
+            (vec![Token(0), Text("hello".into())], false)
+        );
+        assert_eq!(stops.push(close_id).unwrap(), (vec![], true));
+        assert_eq!(stops.finish(None).unwrap(), (vec![], true));
+
+        // Non-special added token registered via `with_controls` also omits its clipped prefix.
+        let mut stops = TextStops::new(&frontend, vec!["tool_call".into()]).unwrap();
+        assert_eq!(stops.push(tool_call_id).unwrap(), (vec![], true));
+
+        // Multi-token span (`<0xE4>` followed by `<|close|>`): keep ordinary replacement char,
+        // discard clipped control prefix `"<|"`.
+        let mut stops = TextStops::new(&frontend, vec!["close".into()]).unwrap();
+        assert_eq!(stops.push(2).unwrap(), (vec![], false));
+        assert_eq!(
+            stops.push(close_id).unwrap(),
+            (vec![Text("\u{fffd}".into())], true)
+        );
+
+        // Ordinary clipped token still emits its visible prefix before the stop string.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(
+            stops.push(1).unwrap(),
+            (vec![Text("visible".into())], true)
+        );
+
+        // Silent control token inside a multi-token span before an ordinary token does not hide
+        // ordinary text.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        stops.track(&frontend);
+        let value = |token: u32| crate::execution::TokenLogprobs {
+            token,
+            logprob: -1.0,
+            top: vec![],
+        };
+        assert_eq!(stops.push_logprob(2, value(2), false).unwrap().1, false);
+        assert_eq!(stops.push_logprob(eos_id, value(eos_id), true).unwrap().1, false);
+        let (pieces, matched) = stops.push_logprob(1, value(1), false).unwrap();
+        assert!(matched);
+        assert_eq!(text(pieces), "\u{fffd}visible");
+
+        let logprob_tokens = |pieces: &[crate::output::Piece]| -> Vec<u32> {
+            pieces
+                .iter()
+                .filter_map(|piece| match piece {
+                    crate::output::Piece::Logprob(entry) => Some(entry.value.token),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Clipped control token with logprobs enabled emits neither Piece::Text nor Piece::Logprob.
+        let mut stops = TextStops::new(&frontend, vec!["close".into()]).unwrap();
+        stops.track(&frontend);
+        let (pieces, matched) = stops.push_logprob(0, value(0), false).unwrap();
+        assert!(!matched);
+        assert_eq!(logprob_tokens(&pieces), vec![0]);
+        assert_eq!(text(pieces), "hello");
+        let (pieces, matched) = stops.push_logprob(close_id, value(close_id), false).unwrap();
+        assert!(matched);
+        assert!(logprob_tokens(&pieces).is_empty());
+        assert!(pieces.is_empty());
+
+        // Multi-token span (`<0xE4>` followed by clipped `<|close|>`): emits only `<0xE4>`'s
+        // logprob and replacement char, excluding `<|close|>`'s logprob and prefix.
+        let mut stops = TextStops::new(&frontend, vec!["close".into()]).unwrap();
+        stops.track(&frontend);
+        assert_eq!(stops.push_logprob(2, value(2), false).unwrap().1, false);
+        let (pieces, matched) = stops.push_logprob(close_id, value(close_id), false).unwrap();
+        assert!(matched);
+        assert_eq!(logprob_tokens(&pieces), vec![2]);
+        assert_eq!(text(pieces), "\u{fffd}");
+
+        // Multi-token span with a silent token before clipped `<|close|>` (`<0xE4>`, silent eos,
+        // `<|close|>`): retains `<0xE4>` and silent eos logprobs while excluding `<|close|>`.
+        let mut stops = TextStops::new(&frontend, vec!["close".into()]).unwrap();
+        stops.track(&frontend);
+        assert_eq!(stops.push_logprob(2, value(2), false).unwrap().1, false);
+        assert_eq!(stops.push_logprob(eos_id, value(eos_id), true).unwrap().1, false);
+        let (pieces, matched) = stops.push_logprob(close_id, value(close_id), false).unwrap();
+        assert!(matched);
+        assert_eq!(logprob_tokens(&pieces), vec![2, eos_id]);
+        assert_eq!(text(pieces), "\u{fffd}");
+
+        // End-to-end with `OutputPipeline` (XTML): stopping inside `<|close|>` emits only
+        // ordinary content.
+        let mut stops = TextStops::new(&frontend, vec!["close".into()]).unwrap();
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::Xtml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let mut parser = crate::output::OutputPipeline::new(crate::output::OutputConfig {
+            syntax,
+            control_tokens: vec![(close_id, "<|close|>".into())],
+            content: crate::output::tagged::OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![],
+            },
+        });
+        let mut content = String::new();
+        for token in [0, close_id] {
+            let (pieces, matched) = stops.push(token).unwrap();
+            for piece in pieces {
+                let events = match piece {
+                    crate::output::Piece::Token(id) => {
+                        parser.push(crate::output::Input::Token(id)).unwrap()
+                    }
+                    crate::output::Piece::Text(t) => {
+                        parser.push(crate::output::Input::Text(&t)).unwrap()
+                    }
+                    crate::output::Piece::Logprob(_) => vec![],
+                };
+                for event in events {
+                    if let crate::output::Event::Content(t) = event {
+                        content.push_str(&t);
+                    }
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        for event in parser.finish(crate::output::Termination::UserStop).unwrap() {
+            if let crate::output::Event::Content(t) = event {
+                content.push_str(&t);
+            }
+        }
+        assert_eq!(content, "hello");
     }
 }

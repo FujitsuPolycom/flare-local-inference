@@ -5842,14 +5842,39 @@ fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                     })
                     .collect::<Vec<_>>()
             };
-            let listeners = super::phase2::spawn_probe_listeners(
+            let expected_devices: BTreeMap<String, String> = match &request["devices"] {
+                Value::Null => BTreeMap::new(),
+                other => {
+                    let map: BTreeMap<String, String> = serde_json::from_value(other.clone())
+                        .map_err(|_| {
+                            "FABRIC_CHECK devices must be a map of IP to HCA device name"
+                        })?;
+                    if map.len() > super::phase2::MAX_FABRIC_CHECK_ITEMS {
+                        return Err("FABRIC_CHECK devices map exceeds limit".into());
+                    }
+                    map
+                }
+            };
+            let rdma_requested = request["rdma"].as_bool().unwrap_or(false);
+            #[cfg(test)]
+            let rdma_enabled = rdma_requested
+                && super::rdma_probe::compiled_with_rdma()
+                && agent.fabric_endpoints.is_none();
+            #[cfg(not(test))]
+            let rdma_enabled = rdma_requested && super::rdma_probe::compiled_with_rdma();
+            let listeners = super::phase2::spawn_probe_listeners_with_rdma(
                 &listener_specs,
                 &token,
                 listener_timeout,
                 holds,
                 cancel,
+                rdma_enabled,
+                &agent.roce,
+                &expected_devices,
             )?;
-            Ok(json!({"listeners": listeners}).to_string().into_bytes())
+            Ok(json!({"listeners": listeners, "rdma": rdma_enabled})
+                .to_string()
+                .into_bytes())
         }
         Some("probe") => {
             let targets: Vec<super::phase2::RailProbeTarget> =
@@ -5898,10 +5923,11 @@ fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             let results = if let Some(prober) = &agent.fabric_prober {
                 prober(&targets, &token)
             } else {
-                super::phase2::run_rail_probes(&targets, &token)
+                super::phase2::run_rail_probes_with_selection(&targets, &token, &agent.roce)
             };
             #[cfg(not(test))]
-            let results = super::phase2::run_rail_probes(&targets, &token);
+            let results =
+                super::phase2::run_rail_probes_with_selection(&targets, &token, &agent.roce);
             Ok(json!({"results": results}).to_string().into_bytes())
         }
         other => Err(format!("unknown FABRIC_CHECK action {other:?}").into()),
@@ -14358,6 +14384,84 @@ exit 0
         assert!(
             err.contains("refusing self-update on Linux x86_64 RoCE build"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn fabric_check_listen_validates_devices_and_reports_rdma_flag() {
+        let node = harness(77);
+        let token = "aa".repeat(32);
+
+        // Valid devices map succeeds and reports `rdma: false` for synthetic test fabric endpoints.
+        let ok_reply: Value = serde_json::from_slice(
+            &fabric_check(
+                &node.agent,
+                &json!({
+                    "action": "listen",
+                    "token": token,
+                    "ips": ["127.0.0.1"],
+                    "expected": {"127.0.0.1": 1},
+                    "devices": {"127.0.0.1": "loopback"},
+                    "rdma": true,
+                    "timeout_secs": 1,
+                }),
+            )
+            .expect("valid FABRIC_CHECK listen should succeed"),
+        )
+        .unwrap();
+        assert_eq!(ok_reply["rdma"], false);
+        assert!(ok_reply["listeners"]["127.0.0.1"].as_u64().unwrap() > 0);
+        // Cancel the spawned listener so the test does not wait for timeout_secs.
+        let _ = fabric_check(
+            &node.agent,
+            &json!({"action": "cancel", "token": token}),
+        );
+
+        // Malformed devices (not an IP->HCA string map) is rejected.
+        let bad_err = fabric_check(
+            &node.agent,
+            &json!({
+                "action": "listen",
+                "token": "bb".repeat(32),
+                "ips": ["127.0.0.1"],
+                "expected": {"127.0.0.1": 1},
+                "devices": ["loopback"],
+                "rdma": true,
+                "timeout_secs": 1,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_err.contains("devices must be a map"),
+            "unexpected error for malformed devices: {bad_err}"
+        );
+
+        // Oversized devices map (> MAX_FABRIC_CHECK_ITEMS) is rejected.
+        let mut oversized = serde_json::Map::new();
+        for i in 0..=crate::orbit::phase2::MAX_FABRIC_CHECK_ITEMS {
+            oversized.insert(
+                format!("127.0.{}.{}", i / 256, i % 256),
+                Value::String(format!("mlx5_{i}")),
+            );
+        }
+        let big_err = fabric_check(
+            &node.agent,
+            &json!({
+                "action": "listen",
+                "token": "cc".repeat(32),
+                "ips": ["127.0.0.1"],
+                "expected": {"127.0.0.1": 1},
+                "devices": Value::Object(oversized),
+                "rdma": true,
+                "timeout_secs": 1,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            big_err.contains("devices map exceeds limit"),
+            "unexpected error for oversized devices: {big_err}"
         );
     }
 }

@@ -320,6 +320,12 @@ const TOKEN_COUNTS: Buckets<21> = Buckets {
     per_unit: 1,
 };
 
+/// Separate misses and one-token prefixes from longer matches.
+const GPU_PREFIX_TOKENS: Buckets<3> = Buckets {
+    bounds: [0, 1, u64::MAX],
+    per_unit: 1,
+};
+
 /// vLLM's preemption-count bounds with a leading zero bound, so never-preempted
 /// requests stay separate from requests preempted once.
 const PREEMPTION_COUNTS: Buckets<9> = Buckets {
@@ -551,6 +557,7 @@ pub(super) struct Metrics {
     speculative_draft_tokens: u64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
+    admission_gpu_prefix_tokens: Histogram<3>,
     pub http_requests: [AtomicU64; 11],
     pub completed: AtomicU64,
     request_e2e: Histogram<21>,
@@ -1113,6 +1120,10 @@ impl Metrics {
         ] {
             target.store(value, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn admission_gpu_prefix(&self, tokens: u64) {
+        self.admission_gpu_prefix_tokens.observe(&GPU_PREFIX_TOKENS, tokens);
     }
 
     pub(super) fn host_lookup_outcome(&self, outcome: crate::offload::LookupOutcome) {
@@ -1833,7 +1844,7 @@ impl Metrics {
             ),
             (
                 "cache_lookups_total",
-                "Prefix lookups during model admission, including admissions rejected for resource pressure.",
+                "GPU prefix lookups at scheduler slot assignment, including readmissions and assignments later rolled back.",
                 &self.cache_lookups,
             ),
             (
@@ -1843,7 +1854,7 @@ impl Metrics {
             ),
             (
                 "cache_lookup_tokens_total",
-                "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
+                "Prompt tokens offered by the GPU prefix lookups counted in flare_cache_lookups_total.",
                 &self.cache_lookup_tokens,
             ),
             (
@@ -2080,6 +2091,12 @@ impl Metrics {
         ] {
             histogram.render(&mut text, name, help, &TOKEN_COUNTS);
         }
+        self.admission_gpu_prefix_tokens.render(
+            &mut text,
+            "admission_gpu_prefix_tokens",
+            "GPU-resident prefix tokens at first text admission with a cache lookup, before any host restore. Zero denotes a miss.",
+            &GPU_PREFIX_TOKENS,
+        );
         self.request_choices.render(
             &mut text,
             "request_choices",

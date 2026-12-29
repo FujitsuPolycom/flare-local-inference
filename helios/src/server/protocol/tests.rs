@@ -567,6 +567,7 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                             "name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}
                         }})],
                     },
+                    structured_allows_tools: false,
                 });
                 let mut enc = encoder(protocol);
                 let mut frames = enc.start();
@@ -714,6 +715,7 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
                     }}
                 }})],
             },
+            structured_allows_tools: false,
         });
         let mut enc = encoder(protocol);
         let mut frames = enc.start();
@@ -1350,6 +1352,7 @@ fn chat_usage_excludes_tool_calls_before_a_thinking_frame() {
             structured: false,
             tools: vec![json!({"function":{"name":"lookup"}})],
         },
+        structured_allows_tools: false,
     };
     let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
     let mut enc = encoder(Protocol::Chat);
@@ -2916,6 +2919,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                         }}),
                     ],
                 },
+                structured_allows_tools: false,
             })
         };
         let make_encoder = || {
@@ -3142,6 +3146,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     start: tagged::OutputStart::Content,
                     tools: vec![declared_tool.clone()],
                 },
+                structured_allows_tools: false,
             })
         };
 
@@ -4739,6 +4744,7 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
             start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
         },
+        structured_allows_tools: false,
     });
     let mut encoder = encoder(Protocol::Chat);
     let _ = encoder.start();
@@ -6042,6 +6048,7 @@ fn output_parsers_resolve_unique_bare_namespaced_tools_with_typed_args_into_enco
                 start,
                 tools: parser_tools.clone(),
             },
+            structured_allows_tools: false,
         });
         let mut enc = Encoder::new(
             Protocol::Responses,

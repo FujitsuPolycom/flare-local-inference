@@ -4,6 +4,7 @@
 
 """Semantic host uploads and persistent-state dependencies of prepared programs."""
 
+from collections.abc import Mapping
 from enum import IntEnum
 import math
 import numbers
@@ -588,6 +589,67 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
     )
 
 
+_VISION_KEYS = frozenset({
+    "feature_slots",
+    "features_per_request",
+    "max_images",
+    "patches_per_feature",
+    "patch_capacities",
+    "patch_features",
+})
+_AUDIO_INPUT_KEYS = frozenset({
+    "feature_slots",
+    "sample_rate",
+    "channels",
+    "max_samples",
+    "supports_ref_text",
+})
+
+
+def disabled_vision() -> dict:
+    """Return a fresh six-field disabled VisionCapabilities mapping matching Helios."""
+    return {
+        "feature_slots": 0,
+        "features_per_request": 0,
+        "max_images": 0,
+        "patches_per_feature": 0,
+        "patch_capacities": [],
+        "patch_features": 0,
+    }
+
+
+def is_disabled_vision(vision) -> bool:
+    if vision is None:
+        return True
+    if not isinstance(vision, Mapping) or not set(vision.keys()) <= _VISION_KEYS:
+        return False
+    for field in (
+        "feature_slots",
+        "features_per_request",
+        "max_images",
+        "patches_per_feature",
+        "patch_features",
+    ):
+        value = vision.get(field, 0)
+        if not _is_int(value) or int(value) != 0:
+            return False
+    caps = vision.get("patch_capacities", ())
+    return isinstance(caps, (list, tuple)) and len(caps) == 0
+
+
+def is_disabled_audio_input(audio_input) -> bool:
+    if audio_input is None:
+        return True
+    if not isinstance(audio_input, Mapping) or not set(audio_input.keys()) <= _AUDIO_INPUT_KEYS:
+        return False
+    for field in ("feature_slots", "sample_rate", "channels", "max_samples"):
+        value = audio_input.get(field, 0)
+        if not _is_int(value) or int(value) != 0:
+            return False
+    supports = audio_input.get("supports_ref_text", False)
+    return type(supports) is bool and not supports
+
+
 def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
     """Build a version-3 `ModelContract` dict.
@@ -614,15 +676,18 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
         if page_tokens == 0 and page_tables:
             raise ValueError("page_tables requires positive page_tokens")
     if has_encode:
-        if vocabulary != 0 or page_tokens != 0 or page_tables or regions:
+        if vocabulary != 0 or page_tokens != 0 or page_tables or regions or codec_layout is not None:
             raise ValueError("encode model_contract requires vocabulary == 0 and zero-KV cache contract")
+        if not is_disabled_vision(vision):
+            raise ValueError("encode model_contract cannot enable vision")
+        if not is_disabled_audio_input(audio_input):
+            raise ValueError("encode model_contract cannot enable audio_input")
         if not resolved_input_vocabulary:
             raise ValueError("encode model_contract requires positive input_vocabulary")
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
-        vision={"feature_slots": 0, "patch_features": 0,
-                **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
+        vision={**disabled_vision(), **(vision or {})},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:

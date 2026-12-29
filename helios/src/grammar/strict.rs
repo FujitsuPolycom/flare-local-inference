@@ -2833,6 +2833,7 @@ impl GrammarCompiler {
             .zip(delimited.reasoning_close.as_deref());
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
+        let is_lark_answer = matches!(answer_constraint, Some(AnswerConstraint::Lark(_)));
         let has_structured_answer = self.prepare_answer_subgrammar(
             answer_constraint,
             false,
@@ -2963,10 +2964,14 @@ impl GrammarCompiler {
         }
         let ending = if plan.require_call {
             "tools"
+        } else if is_lark_answer {
+            // Lark answer grammars allow grammar-valid prose before a call as well as tool-only
+            // and answer-only turns.
+            "(answer tools? | tools)"
         } else if has_structured_answer {
             "(answer | tools)"
         } else {
-            // Plain text may be empty or introduce a call. A structured answer is terminal.
+            // Plain text may be empty or introduce a call. A structured JSON answer is terminal.
             "answer tools?"
         };
         match delimited.start {
@@ -4112,6 +4117,7 @@ mod tests {
                         json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
@@ -4234,6 +4240,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let glm_env = OutputPipeline::grammar_envelope(&glm_cfg).unwrap();
         let glm_plan = ToolGrammarPlan {
@@ -4380,6 +4387,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"tree","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -5322,6 +5330,7 @@ mod tests {
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":"free"}})],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -5451,6 +5460,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -5525,6 +5535,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -5585,6 +5596,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -5662,6 +5674,7 @@ mod tests {
                     "name":"weather","strict":true,"parameters":schema
                 }})],
             },
+            structured_allows_tools: false,
         }
     }
 
@@ -5899,6 +5912,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -6049,6 +6063,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"lookup","strict":true,"parameters":city_schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -6217,6 +6232,7 @@ mod tests {
                         "function": {"name": "audit", "strict": true, "parameters": big_schema}
                     })],
                 },
+                structured_allows_tools: false,
             };
             let e = OutputPipeline::grammar_envelope(&cfg).unwrap();
             let p = ToolGrammarPlan {
@@ -6309,6 +6325,7 @@ mod tests {
                     "function": {"name": "audit", "strict": true, "parameters": big_schema}
                 })],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -6397,6 +6414,7 @@ mod tests {
                     json!({"type": "function", "function": {"name": "free"}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let req_par_plan = ToolGrammarPlan {
@@ -6557,6 +6575,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -6796,6 +6815,7 @@ mod tests {
                         json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
             let plan = ToolGrammarPlan {
@@ -6895,6 +6915,7 @@ mod tests {
                     "name":"note","strict":true,"parameters":schema
                 }})],
             },
+            structured_allows_tools: false,
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
         let plan = ToolGrammarPlan {
@@ -7170,6 +7191,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "calculator".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::Free,
             }],
             syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
@@ -7302,6 +7324,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
@@ -7454,6 +7477,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
@@ -7588,6 +7612,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
@@ -7697,6 +7722,7 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"sql_query","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
@@ -7767,6 +7793,7 @@ eof_line: \"*** End of File\" LF
                     start: OutputStart::Content,
                     tools: vec![],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let bad_name_plan = ToolGrammarPlan {
@@ -7871,6 +7898,7 @@ eof_line: \"*** End of File\" LF
                     json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let qwen_env = OutputPipeline::grammar_envelope(&qwen_cfg).unwrap();
         for require_call in [false, true] {
@@ -7953,6 +7981,7 @@ eof_line: \"*** End of File\" LF
                     json!({"type":"function","function":{"name":"get_weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let glm_env = OutputPipeline::grammar_envelope(&glm_cfg).unwrap();
         let glm_plan = ToolGrammarPlan {
@@ -8162,6 +8191,66 @@ eof_line: \"*** End of File\" LF
         assert!(!accepts(compile(true, true), &prefaced));
         prefaced.extend_from_slice(&valid_call);
         assert!(!accepts(compile(false, true), &prefaced));
+
+        // Auto with a Lark answer grammar permits grammar-valid prose before strict tool calls
+        // (and tool-only turns even when the Lark grammar requires nonempty text) while still
+        // enforcing both the Lark prose constraint and the strict tool argument schema.
+        let compile_with_answer =
+            |answer: AnswerConstraint<'_>, require_call: bool, single_call: bool| {
+                let plan = ToolGrammarPlan {
+                    tools: vec![StrictToolSpec {
+                        name: "weather".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::StrictSchema(&schema),
+                    }],
+                    syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
+                    dsml_token: None,
+                    allow_undeclared: !require_call,
+                    require_call,
+                    single_call,
+                };
+                compiler
+                    .compile_presented_strict_tools(Some(answer), Some(&envelope), &plan, None)
+                    .unwrap()
+            };
+
+        let mut lark_prefaced = bytes("Checking weather now. ");
+        lark_prefaced.extend_from_slice(&valid_call);
+        let mut lark_prefaced_two = lark_prefaced.clone();
+        lark_prefaced_two.extend_from_slice(&valid_call);
+        let mut lark_prefaced_bad_args = bytes("Checking weather now. ");
+        lark_prefaced_bad_args.extend_from_slice(&invalid_call);
+        let mut lark_bad_prose_then_call = bytes("Checking 123. ");
+        lark_bad_prose_then_call.extend_from_slice(&valid_call);
+
+        let any_lark = "start: /(.|\\n)*/";
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &lark_prefaced));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &lark_prefaced_two));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, true), &lark_prefaced_two));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, true), &lark_prefaced));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &valid_call));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &auto_text));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &lark_prefaced_bad_args));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), true, false), &lark_prefaced));
+
+        let alpha_lark = "start: /[A-Za-z .]+/";
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(alpha_lark), false, false), &lark_prefaced));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(alpha_lark), false, false), &valid_call));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(alpha_lark), false, false), &lark_bad_prose_then_call));
+
+        // JSON schema answers remain terminal and still reject trailing tool calls.
+        let answer_schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let mut json_then_call = bytes("{\"ok\":true}");
+        json_then_call.extend_from_slice(&valid_call);
+        assert!(!accepts(
+            compile_with_answer(AnswerConstraint::Json(&answer_schema), false, false),
+            &json_then_call,
+        ));
     }
 
     const EXEC_LARK: &str = r"start: /[\s\S]+/";
@@ -8201,6 +8290,7 @@ SOURCE: /[\s\S]+/
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":tool}})],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -8246,6 +8336,7 @@ SOURCE: /[\s\S]+/
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":tool}})],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
@@ -8290,6 +8381,7 @@ SOURCE: /[\s\S]+/
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":tool}})],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {

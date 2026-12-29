@@ -28,6 +28,10 @@ use crate::{Error, ExecutionError, Result};
 /// Actionable CLI hint appended when GPU prefix-cache compression cannot form a Green Context partition.
 pub(super) const CPU_CODEC_HINT: &str = "; use --lossless-kv-compression cpu";
 
+/// Minimum SM count and co-scheduled alignment floor enforced for every Green Context partition
+/// (worker, GPU codec, and compute) in [`plan_sm_split`].
+pub(super) const MIN_GREEN_PARTITION_SMS: u32 = 2;
+
 /// Requested SM partition topology for [`GreenContextPartition::create`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PartitionRequest {
@@ -155,7 +159,9 @@ fn plan_sm_split(
     if total_sms == 0 {
         return Err(invalid("device reported zero streaming multiprocessors"));
     }
-    let coscheduled = device_sm.sm_coscheduled_alignment.max(2);
+    let coscheduled = device_sm
+        .sm_coscheduled_alignment
+        .max(MIN_GREEN_PARTITION_SMS);
     let min_partition = device_sm.min_sm_partition_size.max(coscheduled);
     let required_compute_coscheduled = if max_cluster_size > coscheduled {
         max_cluster_size
@@ -3262,6 +3268,15 @@ extern "C" __global__ void cluster_2cta(int* out) {
                 total_sms as u32 - worker_sms,
                 "structured compute group with backfill must retain all remaining SMs: worker={worker_sms} compute={compute_sms} total={total_sms}"
             );
+            let mut grid = [0; 4];
+            owner
+                .with_copy_allocation("compute_state", |_| {
+                    assert!(owner.download_into("compute_state", 8, &mut grid).is_err());
+                    assert!(owner.upload_at("compute_state", 8, &grid).is_err());
+                    Ok(())
+                })
+                .unwrap();
+
             eprintln!(
                 "round={round} total_sms={total_sms} worker_sms={worker_sms} compute_sms={compute_sms} compute_coscheduled_alignment={compute_align}"
             );
@@ -3319,6 +3334,16 @@ extern "C" __global__ void cluster_2cta(int* out) {
                 .position(|name| name == "coop_step")
                 .unwrap();
             let coop_graph = owner.executables[coop_idx] as usize;
+            for result in [
+                owner.download_into("compute_state", 8, &mut grid),
+                owner.upload_at("compute_state", 8, &grid),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Execution(ExecutionError::Manifest(_)))
+                ));
+            }
+            assert_eq!(grid, [0; 4]);
             let compute_addr = owner.allocation("compute_state").unwrap().address;
             // Retain Stream and PinnedHost until after stop_persistent_worker(): cuMemFreeHost
             // synchronizes device work and must run only after the persistent worker drains,
@@ -3402,6 +3427,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
             let downloaded = owner.download("compute_state").unwrap();
             let observed_grid = i32::from_le_bytes(downloaded[8..12].try_into().unwrap());
             assert_eq!(observed_grid, compute_sms as i32);
+            owner.download_into("compute_state", 8, &mut grid).unwrap();
+            assert_eq!(i32::from_le_bytes(grid), observed_grid);
 
             let _ = &mut owner;
             drop(owner);

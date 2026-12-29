@@ -284,9 +284,13 @@ impl Layout {
         let group = if geometry.row_capacity == execution {
             geometry.page_capacity
         } else {
-            (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
+            Self::pages_per_group(geometry)
         };
         Self::grouped(geometry, execution, row_alignment, group)
+    }
+
+    fn pages_per_group(geometry: &CacheGeometry) -> u64 {
+        (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
     }
 
     fn grouped(
@@ -430,6 +434,37 @@ impl Layout {
             chunks,
             aliases,
         })
+    }
+
+    /// Coarse groups can exclude the unused tail of a shared snapshot's last
+    /// mapping. Try alignment-granule page runs (`alignment / plane.unit_bytes`),
+    /// retaining the original layout unless every conflict stays inside its
+    /// previous interval and single-rank handle charge does not increase.
+    fn tighten_shared_rows(&mut self, geometry: &CacheGeometry, execution: u64) -> Result<()> {
+        let [plane] = geometry.planes.as_slice() else {
+            return Ok(());
+        };
+        if self.aliases.is_empty() || plane.unit_bytes > self.alignment {
+            return Ok(());
+        }
+        let pages = self.alignment / plane.unit_bytes;
+        if pages >= Self::pages_per_group(geometry) {
+            return Ok(());
+        }
+        let mut fine = Self::grouped(geometry, execution, self.alignment, pages)?;
+        if fine.aliases != self.aliases
+            && fine
+                .aliases
+                .iter()
+                .zip(&self.aliases)
+                .all(|(new, old)| new.is_empty() || (new.start >= old.start && new.end <= old.end))
+        {
+            fine.pack_rows(geometry)?;
+            if fine.handle_charge(1, &[1])? <= self.handle_charge(1, &[1])? {
+                *self = fine;
+            }
+        }
+        Ok(())
     }
 
     /// Permute equal page spans, then merge adjacent backing inside one row.
@@ -801,7 +836,7 @@ pub(super) fn compact_cache_layouts(
                 .values()
                 .map(|a| (a.address, a.mappings.len() as u64))
                 .collect();
-            (&rank.peer_readers, fixed)
+            (rank.integrated, &rank.peer_readers, fixed)
         })
         .collect();
     compact_cache_layouts_with_readers(
@@ -816,7 +851,7 @@ pub(super) fn compact_cache_layouts(
 }
 
 fn compact_cache_layouts_with_readers(
-    ranks: &[(&HashMap<u64, Vec<(usize, i32)>>, Vec<(u64, u64)>)],
+    ranks: &[(bool, &HashMap<u64, Vec<(usize, i32)>>, Vec<(u64, u64)>)],
     geometry: &[CacheGeometry],
     layouts: &mut [Layout],
     execution: u64,
@@ -826,6 +861,11 @@ fn compact_cache_layouts_with_readers(
 ) -> Result<(u64, u64)> {
     if pinned_planes.len() != geometry.len() {
         return Err(invalid("pinned plane table must match rank geometry count"));
+    }
+    for (g, pins) in geometry.iter().zip(pinned_planes) {
+        if pins.len() != g.planes.len() {
+            return Err(invalid("pinned plane mask length must match KV plane count"));
+        }
     }
     // Multi-host agreement carries page and row capacities, not per-host VMM
     // charges. Its scheduler contract requires the same snapshot conflicts.
@@ -839,16 +879,18 @@ fn compact_cache_layouts_with_readers(
         }
         return Ok((0, 0));
     };
+    if let ([(true, _, _)], [g], [layout]) = (ranks, geometry, &mut *layouts)
+        && device_pages.is_none()
+    {
+        layout.tighten_shared_rows(g, execution)?;
+    }
     let mut before = 0u64;
     let mut counts = Vec::with_capacity(ranks.len());
     let mut split_reserve = 0u64;
     let mut fixed_total = 0u64;
-    for (((peer_readers, fixed_allocs), g), (layout, pins)) in
+    for (((_, peer_readers, fixed_allocs), g), (layout, pins)) in
         ranks.iter().zip(geometry).zip(layouts.iter().zip(pinned_planes))
     {
-        if pins.len() != g.planes.len() {
-            return Err(invalid("pinned plane mask length must match KV plane count"));
-        }
         let readers = |address| peer_readers.get(&address).map_or(1, |r| r.len() as u64);
         let row = readers(g.row.address);
         let planes: Vec<_> = g.planes.iter().map(|p| readers(p.address)).collect();
@@ -1278,6 +1320,150 @@ mod tests {
     }
 
     #[test]
+    fn finer_groups_preserve_each_admissible_snapshot_and_physical_budget() {
+        let a = 2 << 20;
+        for execution in [2, 3] {
+            for pages in 60..=400 {
+                let snapshots = pages * 1_638_400 / 92_038_400;
+                let g = geometry(92_038_400, &[1_638_400], pages, execution + snapshots);
+                let mut layout = Layout::new(&g, execution, &[a], a).unwrap();
+                let before = layout.aliases.clone();
+                let handles = layout.handle_charge(1, &[1]).unwrap();
+                let charged = layout.tier_bytes();
+                layout.tighten_shared_rows(&g, execution).unwrap();
+                layout.verify_physical_invariants(&g, execution);
+                assert_eq!(charged, layout.tier_bytes());
+                assert!(layout.handle_charge(1, &[1]).unwrap() <= handles);
+                assert_eq!(before.len(), layout.aliases.len());
+                for (old, new) in before.iter().zip(&layout.aliases) {
+                    assert!(new.start >= old.start && new.end <= old.end);
+                    assert!(!new.is_empty());
+                }
+                if pages == 192 {
+                    assert_eq!(before, [131..192, 76..140, 20..84]);
+                    assert_eq!(layout.aliases, [135..192, 79..137, 23..81]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finer_groups_skip_subgranule_runs_and_multiple_planes() {
+        for (row, units, pages, slots) in [
+            (2726, vec![43], 360, 7),
+            (32_768, vec![512, 256], 384, 6),
+            (32_768, vec![2048], 256, 5),
+            (32_768, vec![512], 64, 2),
+        ] {
+            let g = geometry(row, &units, pages, slots);
+            let mut layout = Layout::new(&g, 2, &vec![1024; units.len()], 1024).unwrap();
+            let old = layout.aliases.clone();
+            let readers = vec![1; units.len()];
+            let handles = layout.handle_charge(1, &readers).unwrap();
+            layout.tighten_shared_rows(&g, 2).unwrap();
+            layout.verify_physical_invariants(&g, 2);
+            assert_eq!(old, layout.aliases);
+            assert_eq!(handles, layout.handle_charge(1, &readers).unwrap());
+        }
+    }
+
+    #[test]
+    fn compact_cache_layouts_tightens_only_single_integrated_local_unsplit_rank() {
+        let a = 2 << 20;
+        let g = geometry(92_038_400, &[1_638_400], 192, 5);
+        let base = Layout::new(&g, 2, &[a], a).unwrap();
+        let coarse = [131..192, 76..140, 20..84];
+        let tight = [135..192, 79..137, 23..81];
+        assert_eq!(base.aliases, coarse);
+        let peer_readers: HashMap<u64, Vec<(usize, i32)>> = HashMap::new();
+        let unpinned = vec![vec![false]];
+
+        let mut integrated = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(true, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut integrated,
+            2,
+            Some(RM_HANDLE_RANGE),
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(integrated[0].aliases, tight);
+
+        let mut discrete = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(false, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut discrete,
+            2,
+            Some(RM_HANDLE_RANGE),
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(discrete[0].aliases, coarse);
+
+        let mut multi_rank = vec![base.clone(), base.clone()];
+        compact_cache_layouts_with_readers(
+            &[
+                (true, &peer_readers, Vec::new()),
+                (true, &peer_readers, Vec::new()),
+            ],
+            &[g.clone(), g.clone()],
+            &mut multi_rank,
+            2,
+            Some(RM_HANDLE_RANGE),
+            None,
+            &[vec![false], vec![false]],
+        )
+        .unwrap();
+        assert_eq!(multi_rank[0].aliases, coarse);
+        assert_eq!(multi_rank[1].aliases, coarse);
+
+        let mut clustered = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(true, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut clustered,
+            2,
+            None,
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(clustered[0].aliases, coarse);
+
+        let mut split = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(true, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut split,
+            2,
+            Some(RM_HANDLE_RANGE),
+            Some(128),
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(split[0].aliases, coarse);
+
+        let mut bad_pins = vec![base.clone()];
+        assert!(
+            compact_cache_layouts_with_readers(
+                &[(true, &peer_readers, Vec::new())],
+                std::slice::from_ref(&g),
+                &mut bad_pins,
+                2,
+                Some(RM_HANDLE_RANGE),
+                None,
+                &[vec![false, false]],
+            )
+            .is_err()
+        );
+        assert_eq!(bad_pins[0].aliases, coarse);
+    }
+
+    #[test]
     fn full_size_dcp16_cache_preserves_each_admissible_kv_prefix() {
         let units = [vec![73_728; 24], vec![16_896; 24]].concat();
         let readers = [vec![16; 24], vec![1; 24]].concat();
@@ -1484,7 +1670,9 @@ mod tests {
                 }
             }
         }
-        let rank_specs: Vec<_> = (0..16).map(|_| (&peer_readers, vec![(0x9000u64, 110u64)])).collect();
+        let rank_specs: Vec<_> = (0..16)
+            .map(|_| (false, &peer_readers, vec![(0x9000u64, 110u64)]))
+            .collect();
         let make = || {
             geometries
                 .iter()
@@ -2457,7 +2645,7 @@ mod tests {
         let g = geometry(3 * align / 2, &units, 128, 8);
         let base = Layout::new(&g, 3, &vec![align; units.len()], align).unwrap();
         let peer_readers: HashMap<u64, Vec<(usize, i32)>> = HashMap::new();
-        let rank = (&peer_readers, Vec::new());
+        let rank = (false, &peer_readers, Vec::new());
         let pre_split_charge = base.handle_charge(1, &vec![1; units.len()]).unwrap();
         // 1. A limit barely above pre_split_charge cannot fit the post-split tier handles
         //    and must be rejected explicitly rather than silently exceeding RM_HANDLE_RANGE.

@@ -303,6 +303,36 @@ pub(super) fn test_mapped_host_chunk(
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_device_load_plan(
+    file: Arc<File>,
+    file_offset: u64,
+    destination: u64,
+    nbytes: usize,
+) -> DeviceLoadPlan {
+    let chunk_bytes = nbytes.max(BLOCK);
+    DeviceLoadPlan {
+        chunks: vec![Chunk {
+            file,
+            file_offset,
+            nbytes,
+            target: ChunkTarget::Contiguous {
+                destination,
+                memory: Memory::Device,
+                alloc_index: 0,
+                alloc_offset: 0,
+            },
+        }],
+        plan: IoPlan {
+            chunk_bytes,
+            scratch_chunk_bytes: chunk_bytes,
+            readers: 1,
+            slots: 1,
+            per_rank_budget: chunk_bytes,
+        },
+    }
+}
+
 pub(super) fn planned_bytes(chunks: &[Chunk]) -> u64 {
     chunks.iter().map(|chunk| chunk.nbytes as u64).sum()
 }

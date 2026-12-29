@@ -39,6 +39,7 @@ pub struct Settings {
     pub trust_store: Option<PathBuf>,
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
+    pub scheduler_policy: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
@@ -46,6 +47,9 @@ pub struct Settings {
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
+    pub model_served_names: std::collections::HashMap<String, String>,
+    pub model_embedding_table_storage:
+        std::collections::HashMap<String, Option<flare_helios::engram::Storage>>,
 }
 #[cfg(test)]
 mod tests {
@@ -274,6 +278,7 @@ impl Settings {
             pool: prefix_cache_pool,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
+        let scheduler_policy = configuration.scheduler_policy()?.map(str::to_owned);
         let sleep_on_idle = configuration
             .sleep_on_idle()?
             .filter(|d| !d.is_zero());
@@ -283,11 +288,20 @@ impl Settings {
             .unwrap_or(sleep_on_idle.is_some());
         let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
         let allowed_origins = configuration.allowed_origins()?;
-        let model_concurrency = configuration
-            .models
-            .into_iter()
-            .filter_map(|(name, model)| model.max_concurrency.map(|value| (name, value.get())))
-            .collect();
+        let mut model_concurrency = std::collections::HashMap::new();
+        let mut model_served_names = std::collections::HashMap::new();
+        let mut model_embedding_table_storage = std::collections::HashMap::new();
+        for (name, model) in &configuration.models {
+            if let Some(value) = model.max_concurrency {
+                model_concurrency.insert(name.clone(), value.get());
+            }
+            if let Some(served) = configuration.served_model_name(name) {
+                model_served_names.insert(name.clone(), served.to_owned());
+            }
+            if let Some(storage) = configuration.model_embedding_table_storage(name)? {
+                model_embedding_table_storage.insert(name.clone(), storage);
+            }
+        }
         let bind = SocketAddr::new(
             configuration
                 .server
@@ -354,6 +368,7 @@ impl Settings {
             trust_store: None,
             publisher_keys: Vec::new(),
             thinking_token_budget,
+            scheduler_policy,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
             sleep_on_idle,
             sleep_on_idle_level,
@@ -361,7 +376,24 @@ impl Settings {
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,
+            model_served_names,
+            model_embedding_table_storage,
         })
+    }
+    pub fn served_model_name(&self, names: &[&str]) -> Result<Option<&str>> {
+        let mut selected: Option<&str> = None;
+        for name in names {
+            if let Some(value) = self.model_served_names.get(*name) {
+                if selected.is_some_and(|previous| previous != value.as_str()) {
+                    return Err(
+                        "Conflicting served_model_name settings for this model and its aliases"
+                            .into(),
+                    );
+                }
+                selected = Some(value.as_str());
+            }
+        }
+        Ok(selected)
     }
     pub fn load_options(&self, names: &[&str]) -> Result<LoadOptions> {
         let mut selected = None;
@@ -378,13 +410,28 @@ impl Settings {
                 selected = Some(*value);
             }
         }
+        let runtime_storage = self.runtime.parse_embedding_table_storage()?;
+        let storage_overridden = runtime_storage != self.default_embedding_table_storage.flatten();
+        let mut selected_storage: Option<Option<flare_helios::engram::Storage>> = None;
+        if !storage_overridden {
+            for name in names {
+                if let Some(&value) = self.model_embedding_table_storage.get(*name) {
+                    if selected_storage.is_some_and(|previous| previous != value) {
+                        return Err(
+                            "Conflicting embedding_table_storage settings for this model and its aliases"
+                                .into(),
+                        );
+                    }
+                    selected_storage = Some(value);
+                }
+            }
+        }
         let base = LoadOptions {
             max_concurrency: selected.or(self.max_concurrency),
             memory_limit: self
                 .memory_limit
                 .or_else(|| self.memory_reserve.map(MemoryLimit::Reserve)),
             kv_cache_limit: self.kv_cache_limit.unwrap_or_default(),
-            embedding_table_storage: self.default_embedding_table_storage.flatten(),
             embedding_table_share_directory: self.embedding_table_share_directory.clone(),
             // Desktop sharing is always host-configured (`[paths] embedding_table_share`), so
             // the load treats it as advisory: unusable loads fall back to private tables.
@@ -393,9 +440,11 @@ impl Settings {
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             ..LoadOptions::default()
         };
-        Ok(self
-            .runtime
-            .apply(base, default_prefix_disk(&self.model_directory))?)
+        Ok(self.runtime.apply_with_embedding_storage(
+            base,
+            default_prefix_disk(&self.model_directory),
+            selected_storage,
+        )?)
     }
     pub(crate) fn runtime_identity(&self, names: &[&str]) -> Result<RuntimeIdentity> {
         Ok(RuntimeIdentity::new(&self.runtime, &self.load_options(names)?)?)
@@ -473,5 +522,115 @@ mod runtime_tests {
         let mut settings=Settings::resolve(config,Path::new("user"),Path::new("config.toml")).unwrap();
         settings.runtime.max_concurrency=Some(1);
         assert_eq!(settings.load_options(&["first","second"]).unwrap().max_concurrency,Some(1));
+    }
+
+    #[test]
+    fn scheduler_policy_and_served_model_name_resolve_with_alias_conflict_checks() {
+        for (text, expected) in [
+            ("", None),
+            ("[server]\nscheduler_policy = 'balanced'\n", Some("balanced")),
+            ("[server]\nscheduler_policy = 'throughput'\n", Some("throughput")),
+            ("[server]\nscheduler_policy = 'interactive'\n", Some("interactive")),
+        ] {
+            let config = Configuration::parse(text).unwrap();
+            let settings =
+                Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.scheduler_policy.as_deref(), expected);
+        }
+
+        let config = Configuration::parse(
+            "[models.first]\nserved_model_name = ' primary-name '\n[models.same]\nserved_model_name = 'primary-name'\n[models.other]\nserved_model_name = 'other-name'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(settings.served_model_name(&["unlisted"]).unwrap(), None);
+        assert_eq!(
+            settings.served_model_name(&["first"]).unwrap(),
+            Some("primary-name")
+        );
+        assert_eq!(
+            settings.served_model_name(&["first", "same"]).unwrap(),
+            Some("primary-name")
+        );
+        assert!(settings.served_model_name(&["first", "other"]).is_err());
+    }
+
+    #[test]
+    fn model_embedding_table_storage_precedence_and_runtime_overrides() {
+        use flare_helios::engram::Storage;
+
+        // Per-model storage overrides [defaults] (including explicit "auto") when desktop runtime
+        // storage matches the configured default.
+        let config = Configuration::parse(
+            "[defaults]\nembedding_table_storage = 'ram'\n[models.disk_model]\nembedding_table_storage = 'disk'\n[models.auto_model]\nembedding_table_storage = 'auto'\n[models.ram_model]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let mut settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            settings.load_options(&["unlisted"]).unwrap().embedding_table_storage,
+            Some(Storage::Ram)
+        );
+        assert_eq!(
+            settings.load_options(&["disk_model"]).unwrap().embedding_table_storage,
+            Some(Storage::Disk)
+        );
+        assert_eq!(
+            settings.load_options(&["auto_model"]).unwrap().embedding_table_storage,
+            None
+        );
+        assert_eq!(
+            settings.load_options(&["ram_model"]).unwrap().embedding_table_storage,
+            Some(Storage::Ram)
+        );
+        // Conflicting model aliases are rejected unless desktop runtime storage overrides them.
+        assert!(settings.load_options(&["disk_model", "auto_model"]).is_err());
+
+        // Explicit desktop runtime override away from [defaults] wins over model entries and
+        // conflicting aliases, including explicit override back to "auto".
+        let initial_disk_id = settings.runtime_identity(&["disk_model"]).unwrap();
+        settings.runtime.embedding_table_storage = "disk".into();
+        assert_eq!(
+            settings
+                .load_options(&["disk_model", "auto_model"])
+                .unwrap()
+                .embedding_table_storage,
+            Some(Storage::Disk)
+        );
+        assert_eq!(
+            initial_disk_id,
+            settings.runtime_identity(&["disk_model"]).unwrap()
+        );
+        settings.runtime.embedding_table_storage = "auto".into();
+        assert_eq!(
+            settings.load_options(&["disk_model"]).unwrap().embedding_table_storage,
+            None
+        );
+        assert_ne!(
+            initial_disk_id,
+            settings.runtime_identity(&["disk_model"]).unwrap()
+        );
+
+        // Malformed runtime storage is still rejected even when a model entry exists.
+        settings.runtime.embedding_table_storage = "bogus".into();
+        assert!(settings.load_options(&["disk_model"]).is_err());
+
+        // Per-model RAM storage still enforces the row-cache incompatibility check.
+        let ram_model_cfg = Configuration::parse(
+            "[models.ram_model]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let mut ram_settings =
+            Settings::resolve(ram_model_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            ram_settings
+                .load_options(&["ram_model"])
+                .unwrap()
+                .embedding_table_storage,
+            Some(Storage::Ram)
+        );
+        ram_settings.runtime.embedding_table_cache_size = "1G".into();
+        assert!(ram_settings.load_options(&["ram_model"]).is_err());
     }
 }

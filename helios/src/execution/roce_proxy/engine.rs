@@ -836,6 +836,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
 
         let id = RING_COMPLETION | ((origin as u64) << 16) | ((slot as u64) << 8) | (rail as u64);
         let data_rkey = self.remote_rkey_for(target, rail, data_range.expect("validated"));
+        let max_inline = self.hcas[h].max_inline;
         let qp = self.hcas[h].qp[target][0].expect("connected neighbor QP").0;
         let flag_val_u32 = d.flag_value as u32;
         let flag_val_u64 = d.flag_value;
@@ -857,15 +858,16 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 signaled: true,
             };
             if d.nbytes != 0 {
+                let nbytes = d.nbytes as u32;
                 let data_remote_addr = self.remote_addr(target, d.offset);
                 let write = RdmaWriteOp {
                     wr_id: id,
                     local_addr: data_ptr as u64,
-                    length: d.nbytes as u32,
+                    length: nbytes,
                     lkey: ring_lkey,
                     remote_addr: data_remote_addr,
                     rkey: data_rkey,
-                    inline: false,
+                    inline: nbytes <= max_inline,
                     signaled: false,
                 };
                 self.backend.post_rdma_write_chain(qp, &[write, mark])
@@ -874,15 +876,16 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
         } else {
             debug_assert!(d.nbytes != 0);
+            let nbytes = d.nbytes as u32;
             let data_remote_addr = self.remote_addr(target, d.offset);
             let write = RdmaWriteOp {
                 wr_id: id,
                 local_addr: data_ptr as u64,
-                length: d.nbytes as u32,
+                length: nbytes,
                 lkey: ring_lkey,
                 remote_addr: data_remote_addr,
                 rkey: data_rkey,
-                inline: false,
+                inline: nbytes <= max_inline,
                 signaled: true,
             };
             self.backend.post_rdma_write_chain(qp, &[write])

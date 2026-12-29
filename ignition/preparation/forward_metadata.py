@@ -148,10 +148,18 @@ class _Storage:
         return _storage, (self.nbytes,)
 
 
-def _tensor(storage, shape, stride, offset, dtype, device, requires_grad, kind):
+def _apply_view_flags(tensor, is_conj, is_neg):
+    if is_conj:
+        torch._C._set_conj(tensor, True)
+    if is_neg:
+        torch._C._set_neg(tensor, True)
+
+
+def _tensor(storage, shape, stride, offset, dtype, device, requires_grad, kind, is_conj=False, is_neg=False):
     with torch._C._DisableTorchDispatch():
         meta = torch.empty(0, dtype=dtype, device='meta').set_(storage, offset, shape, stride)
         meta.requires_grad_(requires_grad)
+        _apply_view_flags(meta, is_conj, is_neg)
     value = FakeTensor(_MODE.get(), meta, device)
     if kind is torch.nn.Parameter:
         value._is_param = True
@@ -163,21 +171,30 @@ def _restore_stage_payload(forward, args, isolate_outputs=False):
     from .aot import _StageCompilePayload
 
     restored = None if args is None else tuple(
-        _fake_stage_tensor(*arg[1:]) if isinstance(arg, tuple) and len(arg) == 6 and arg[0] == "__flare_stage_spec__"
-        else arg
+        _fake_stage_tensor(*arg[1:])
+        if isinstance(arg, tuple) and len(arg) in (6, 8) and arg[0] == "__flare_stage_spec__" else arg
         for arg in args
     )
     return _StageCompilePayload(forward, restored, isolate_outputs=isolate_outputs)
 
 
-def _fake_stage_tensor(shape, stride, dtype, device, requires_grad):
+def _stage_spec_args(spec):
+    return spec.shape, spec.stride, spec.dtype, spec.device, spec.requires_grad, spec.is_conj, spec.is_neg
+
+
+def _stage_tensor(mode, shape, stride, dtype, device, requires_grad, is_conj=False, is_neg=False):
     with torch._C._DisableTorchDispatch():
         if stride is None:
             meta = torch.empty(shape, dtype=dtype, device='meta')
         else:
             meta = torch.empty_strided(shape, stride, dtype=dtype, device='meta')
         meta.requires_grad_(requires_grad)
-    value = FakeTensor(_MODE.get(), meta, device)
+        _apply_view_flags(meta, is_conj, is_neg)
+    return FakeTensor(mode, meta, device)
+
+
+def _fake_stage_tensor(*args):
+    value = _stage_tensor(_MODE.get(), *args)
     # Mark as FakeTensor so _GuardPickler emits deferred=True, pytype=torch.Tensor:
     # real execution enforces torch.Tensor while deferred validation accepts FakeTensor.
     _TENSOR_KINDS.get()[value] = FakeTensor
@@ -220,16 +237,17 @@ class _ForwardPickler(pickle.Pickler):
         from .device_binding import restore_device, restore_prepared_device
         from .core_storage import CoreStorage
         from .peer_storage import PeerSlab, PeerSlabSlice, PeerStorage
+        from .storage_views import MappedHostAllocation
 
         if isinstance(value, _StageCompilePayload):
             encoded_args = None if value.example_args is None else tuple(
-                ("__flare_stage_spec__", item.shape, item.stride, item.dtype, item.device, item.requires_grad)
+                ("__flare_stage_spec__", *_stage_spec_args(item))
                 if isinstance(item, StageTensorSpec) else item
                 for item in value.example_args
             )
             return _restore_stage_payload, (value.forward, encoded_args, value.isolate_outputs)
         if isinstance(value, StageTensorSpec):
-            return _fake_stage_tensor, (value.shape, value.stride, value.dtype, value.device, value.requires_grad)
+            return _fake_stage_tensor, _stage_spec_args(value)
 
         if isinstance(value, PreparationSession):
             return _Unavailable, ("b12x preparation session",)
@@ -246,7 +264,7 @@ class _ForwardPickler(pickle.Pickler):
             storage = value.untyped_storage()
             owner = self.storages.setdefault(storage._cdata, _Storage(storage.nbytes()))
             args = (owner, tuple(value.shape), value.stride(), value.storage_offset(),
-                    value.dtype, value.device, value.requires_grad, type(value))
+                    value.dtype, value.device, value.requires_grad, type(value), value.is_conj(), value.is_neg())
             user_attrs = _tensor_user_attributes(value)
             if user_attrs:
                 return _tensor, args, user_attrs, None, None, _set_state
@@ -298,6 +316,12 @@ class _ForwardPickler(pickle.Pickler):
             # metadata; collective runtimes keep peer storage for teardown. CuTe runtime tensors describe
             # device pointers, and their __class__ is not their type, so default pickling rejects them.
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)
+        if isinstance(value, MappedHostAllocation):
+            # Preserve traced host/device tensor aliases while disarming cudaFreeHost on worker GC.
+            state = dict(vars(value))
+            state['_host_pointer'] = 0
+            state['_closed'] = True
+            return _object, (type(value),), state, None, None, _set_state
         if not isinstance(value, type) and (hasattr(type(value), '__del__')
                 or type(value).__module__.startswith('cutlass._mlir.')):
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)

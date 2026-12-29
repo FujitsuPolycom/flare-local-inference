@@ -376,6 +376,7 @@ impl Fixture {
         s.free_device_pages = self.scheduler.free_device_pages;
         s.free_snapshots = self.scheduler.free_snapshots.clone();
         s.page_snapshot_refs = self.scheduler.page_snapshot_refs.clone();
+        s.shared_writable_snapshot_pages = self.scheduler.shared_writable_snapshot_pages;
         s.stats = self.scheduler.stats;
         Self {
             scheduler: s,

@@ -28,12 +28,18 @@ def merge_server_options(server_config: Mapping, options: Mapping | None) -> dic
     merged = {**server_config, **(options or {})}
     base_max = server_config.get("max_body_bytes")
     override_max = None if options is None else options.get("max_body_bytes")
-    valid_base = base_max if type(base_max) is int else None
-    valid_override = override_max if type(override_max) is int else None
+    valid_base = base_max if type(base_max) is int and base_max > 0 else None
+    valid_override = override_max if type(override_max) is int and override_max > 0 else None
     if valid_base is not None and valid_override is not None:
         merged["max_body_bytes"] = min(_MAX_BODY_BYTES, max(valid_base, valid_override))
-    elif valid_base is not None and override_max is not None:
+    elif valid_base is not None:
         merged["max_body_bytes"] = min(_MAX_BODY_BYTES, valid_base)
+    elif valid_override is not None:
+        merged["max_body_bytes"] = min(_MAX_BODY_BYTES, valid_override)
+    elif base_max is not None or override_max is not None:
+        raise ValueError("max_body_bytes must be a positive integer")
+    else:
+        merged.pop("max_body_bytes", None)
     return merged
 
 

@@ -925,3 +925,203 @@ def test_wedged_compiler_worker_fails_when_no_progress_exceeds_timeout(tmp_path)
         assert not any(message.startswith("Compile model forwards complete in") for message in messages)
     assert not list(root.rglob("*.forward"))
     assert not list(root.rglob("*.tmp"))
+
+
+def test_identical_silicon_gpus_share_forward_cache_root_and_aot_system_info(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import torch
+    from torch._dynamo.aot_compile import CompileArtifacts
+    from torch._dynamo.package import SystemInfo, _DynamoCacheEntry
+
+    from ignition.preparation import aot
+    from ignition.runtime_patches import dynamo
+
+    workstation = SimpleNamespace(
+        name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        major=12,
+        minor=0,
+        multi_processor_count=188,
+        shared_memory_per_block_optin=101376,
+        is_integrated=False,
+    )
+    maxq = SimpleNamespace(
+        name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+        major=12,
+        minor=0,
+        multi_processor_count=188,
+        shared_memory_per_block_optin=101376,
+        is_integrated=False,
+    )
+    rtx_5090 = SimpleNamespace(
+        name="NVIDIA GeForce RTX 5090",
+        major=12,
+        minor=0,
+        multi_processor_count=170,
+        shared_memory_per_block_optin=101376,
+        is_integrated=False,
+    )
+    laptop_maxq = SimpleNamespace(
+        name="NVIDIA GeForce RTX 2080 with Max-Q Design",
+        major=7,
+        minor=5,
+        multi_processor_count=46,
+        shared_memory_per_block_optin=65536,
+        is_integrated=False,
+    )
+    gb10 = SimpleNamespace(
+        name="NVIDIA GB10",
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        shared_memory_per_block_optin=101376,
+        is_integrated=True,
+    )
+    different_smem = SimpleNamespace(
+        name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        major=12,
+        minor=0,
+        multi_processor_count=188,
+        shared_memory_per_block_optin=65536,
+        is_integrated=False,
+    )
+
+    # Install runtime_patches.dynamo replacements via monkeypatch so global SystemInfo state restores on teardown.
+    for owner, name, replacement in dynamo.replacements():
+        monkeypatch.setattr(owner, name, replacement)
+    monkeypatch.setattr(aot.runtime_patches, "apply", lambda: None)
+
+    active_props = [workstation]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a, **k: active_props[0].name)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a, **k: active_props[0])
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+
+    # ForwardCache roots converge for identical silicon regardless of display name,
+    # keeping _publication_lock on one shared directory across mixed Workstation + Max-Q ranks.
+    active_props[0] = workstation
+    ws_cache = aot.ForwardCache(namespace={"model": "glm54"}, device="cpu", root=tmp_path)
+    ws_info = SystemInfo.current()
+
+    active_props[0] = maxq
+    mq_cache = aot.ForwardCache(namespace={"model": "glm54"}, device="cpu", root=tmp_path)
+    mq_info = SystemInfo.current()
+
+    assert ws_cache.root == mq_cache.root
+    assert ws_cache._key_tail[-1] == 188
+    assert ws_info.gpu_name == "sm12_0-sms188-smem101376-discrete"
+    assert mq_info.gpu_name == ws_info.gpu_name
+    ws_info.check_compatibility(mq_info, device_type="cuda")
+    mq_info.check_compatibility(ws_info, device_type="cuda")
+
+    # Dataclass default_factory wrappers in CompileArtifacts and _DynamoCacheEntry pick up
+    # the patched SystemInfo.current() rather than the unpatched import-time reference,
+    # while still honoring an explicitly provided system_info.
+    active_props[0] = workstation
+    art_ws = CompileArtifacts(
+        None, None, b"", "b", None, None, None, None, "cuda", "inductor"
+    )
+    entry_ws = _DynamoCacheEntry([], None, "cuda")
+    assert art_ws.system_info.gpu_name == "sm12_0-sms188-smem101376-discrete"
+    assert entry_ws.system_info.gpu_name == "sm12_0-sms188-smem101376-discrete"
+    active_props[0] = maxq
+    art_ws.check_compatibility()
+    entry_ws.check_versions()
+    from dataclasses import replace as dc_replace
+    explicit_foreign = dc_replace(mq_info, gpu_name="sm9_0-sms132-smem232448-discrete")
+    art_foreign = CompileArtifacts(
+        None, None, b"", "b", None, None, None, None, "cuda", "inductor", system_info=explicit_foreign
+    )
+    assert art_foreign.system_info == explicit_foreign
+    with pytest.raises(RuntimeError, match="different GPU"):
+        art_foreign.check_compatibility()
+
+    # _publication_lock on the converged root acquires one lock file shared by both SKUs.
+    with ws_cache._publication_lock():
+        assert (ws_cache.root / "publication.lock").exists()
+        assert (mq_cache.root / "publication.lock") == (ws_cache.root / "publication.lock")
+
+    # Any differing hardware-geometry dimension isolates both ForwardCache.root and SystemInfo.
+    for other in (rtx_5090, laptop_maxq, gb10, different_smem):
+        active_props[0] = other
+        other_cache = aot.ForwardCache(namespace={"model": "glm54"}, device="cpu", root=tmp_path)
+        other_info = SystemInfo.current()
+        assert other_cache.root != ws_cache.root
+        assert other_info.gpu_name != ws_info.gpu_name
+        with pytest.raises(RuntimeError, match="different GPU"):
+            ws_info.check_compatibility(other_info, device_type="cuda")
+
+    # shared_memory_per_block_optin=None formats cleanly as "unknown" and stays distinct from known values.
+    unknown_smem = SimpleNamespace(
+        name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        major=12,
+        minor=0,
+        multi_processor_count=188,
+        shared_memory_per_block_optin=None,
+        is_integrated=False,
+    )
+    active_props[0] = unknown_smem
+    assert dynamo.cuda_hardware_geometry_key("cpu") == (12, 0, None, False, 188)
+    assert dynamo.cuda_hardware_geometry_id("cpu") == "sm12_0-sms188-smemunknown-discrete"
+    assert aot.ForwardCache(namespace={"model": "glm54"}, device="cpu", root=tmp_path).root != ws_cache.root
+
+    # Active SM-cap budgets isolate ForwardCache, _compile_module geometry keys, and SystemInfo.current().
+    from contextlib import nullcontext
+    from ignition.preparation import compilation, kv_codec
+
+    with monkeypatch.context() as mp:
+        active_props[0] = workstation
+        mp.setattr(kv_codec, "effective_device_sm_count", lambda _dev, _raw: 184)
+        capped_cache = aot.ForwardCache(namespace={"model": "glm54"}, device=torch.device("cuda", 0), root=tmp_path)
+        capped_info = SystemInfo.current()
+        assert capped_cache._key_tail[-1] == 184
+        assert capped_cache.root != ws_cache.root
+        assert dynamo.cuda_hardware_geometry_key() == (12, 0, 101376, False, 184)
+        assert capped_info.gpu_name == "sm12_0-sms184-smem101376-discrete"
+        with pytest.raises(RuntimeError, match="different GPU"):
+            ws_info.check_compatibility(capped_info, device_type="cuda")
+
+    # _compile_module portable keys converge across identical-silicon SKUs and isolate active SM caps.
+    class _FakeArtifact:
+        def __call__(self, *args):
+            return (torch.ones(1),)
+
+        def serialize(self):
+            return b"fake-inductor-artifact"
+
+    compile_calls = []
+
+    def _fake_standalone_compile(*args, **kwargs):
+        compile_calls.append(1)
+        return _FakeArtifact()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(compilation, "DEFAULT_CACHE_ROOT", tmp_path / "portable")
+        mp.setattr("torch._inductor.standalone_compile", _fake_standalone_compile)
+        mp.setattr(aot, "_load_inductor", lambda serialized, original: (_FakeArtifact(), None))
+        mp.setattr("ignition.preparation.device_binding.bind_device", lambda _dev: nullcontext())
+        mp.setattr(compilation, "_artifact_kernel_table", lambda: nullcontext())
+        mp.setattr(compilation, "_compiler_recursion", lambda _mod: nullcontext())
+
+        active_props[0] = workstation
+        res_ws = compilation._compile_module(torch.fx.symbolic_trace(lambda: torch.ones(1)), (), None, None)
+        assert res_ws.cache_hit is False
+        assert len(compile_calls) == 1
+
+        active_props[0] = maxq
+        res_mq = compilation._compile_module(torch.fx.symbolic_trace(lambda: torch.ones(1)), (), None, None)
+        assert res_mq.cache_hit is True
+        assert len(compile_calls) == 1
+
+        mp.setattr(kv_codec, "effective_device_sm_count", lambda _dev, _raw: 184)
+        res_cap = compilation._compile_module(torch.fx.symbolic_trace(lambda: torch.ones(1)), (), None, None)
+        assert res_cap.cache_hit is False
+        assert len(compile_calls) == 2
+        assert len(list((tmp_path / "portable" / "compiled").glob("*.bin"))) == 2
+
+    # CUDA toolkit mismatches continue to fail closed.
+    active_props[0] = maxq
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    other_toolkit = SystemInfo.current()
+    with pytest.raises(RuntimeError, match="different toolkit version"):
+        ws_info.check_compatibility(other_toolkit, device_type="cuda")

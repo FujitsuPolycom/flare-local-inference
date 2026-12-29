@@ -155,6 +155,8 @@ class Checkpoint:
     expansion_bytes: int = 0
     # Estimated resident device weights after optional lossless expert-scale compression.
     scale_compressed_device_bytes: Mapping[str, int] = field(default_factory=dict)
+    # Estimated resident device weights after optional load-time quantization (keyed by recipe-defined scope).
+    online_quantized_device_bytes: Mapping[str, int] = field(default_factory=dict)
     # Per-rank costs replacing the recipe's `ranks` and `plain_ranks` when this checkpoint's draft or state
     # layout differs, such as a draft model that only this checkpoint carries. The declared sizes may be
     # a subset of the recipe's when the checkpoint's stored shards exclude a tensor-parallel size.
@@ -181,6 +183,15 @@ class Checkpoint:
             raise ValueError("checkpoint context must be a 64-aligned positive int32")
         if self.overlay is not None and not isinstance(self.overlay, CheckpointOverlay):
             raise ValueError("checkpoint overlay must be a CheckpointOverlay or None")
+        for field_name in ("scale_compressed_device_bytes", "online_quantized_device_bytes"):
+            mapping = getattr(self, field_name)
+            if not isinstance(mapping, Mapping):
+                raise ValueError(f"checkpoint {field_name} must be a mapping")
+            for key, value in mapping.items():
+                if not isinstance(key, str) or not key or type(value) is not int or value <= 0:
+                    raise ValueError(
+                        f"checkpoint {field_name} entries must map nonempty strings to positive byte counts"
+                    )
 
     def __reduce__(self):
         return (

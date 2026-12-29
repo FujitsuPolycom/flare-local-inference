@@ -588,8 +588,7 @@ fn binary<'a>(op: Binary, a: Value<'a>, b: Value<'a>) -> Result<Value<'a>> {
                         .ok_or_else(|| Error::new("string membership requires a string"))?,
                 )
             } else if b.mapping() {
-                a.as_str()
-                    .is_some_and(|key| !matches!(b.attr(key), Value::Undefined))
+                b.contains_key(&a)
             } else {
                 b.iter()?.iter().any(|v| v.equals(&a))
             };
@@ -647,8 +646,22 @@ fn binary<'a>(op: Binary, a: Value<'a>, b: Value<'a>) -> Result<Value<'a>> {
             B::Add => a.checked_add(b),
             B::Sub => a.checked_sub(b),
             B::Mul => a.checked_mul(b),
-            B::FloorDiv if b != 0 => a.checked_div_euclid(b),
-            B::Rem if b != 0 => a.checked_rem_euclid(b),
+            B::FloorDiv if b != 0 => a.checked_div(b).and_then(|q| {
+                let r = a.checked_rem(b)?;
+                if r != 0 && (r < 0) != (b < 0) {
+                    q.checked_sub(1)
+                } else {
+                    Some(q)
+                }
+            }),
+            B::Rem if b == -1 => Some(0),
+            B::Rem if b != 0 => a.checked_rem(b).map(|r| {
+                if r != 0 && (r < 0) != (b < 0) {
+                    r + b
+                } else {
+                    r
+                }
+            }),
             B::Pow if b >= 0 => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
             _ => None,
         };
@@ -939,6 +952,7 @@ fn filter<'a>(
             | "join"
             | "items"
             | "dictsort"
+            | "int"
     ) || matches!(name, "trim" | "string") && v.as_str().is_some();
     let operand = v.clone();
     let result = filter_value(name, v, args, kw, track_hints)?;
@@ -1159,12 +1173,101 @@ fn filter_value<'a>(
         "list" => Ok(Value::list(v.iter()?)),
         "first" => Ok(v.index(&Value::Int(0))),
         "last" => Ok(v.index(&Value::Int(-1))),
-        "int" => Ok(Value::Int(
-            v.integer()
-                .or_else(|| v.as_str().and_then(|v| v.parse().ok()))
-                .unwrap_or(0),
-        )),
+        "int" => Ok(filter_int(&v, args, kw)),
         _ => Err(Error::new(format!("unknown filter {name}"))),
+    }
+}
+
+fn filter_int<'a>(v: &Value<'a>, args: &[Value<'a>], kw: &[(&str, Value<'a>)]) -> Value<'a> {
+    let default = kw
+        .iter()
+        .find(|(k, _)| *k == "default")
+        .map(|(_, v)| v.clone())
+        .or_else(|| args.first().cloned())
+        .unwrap_or(Value::Int(0));
+    if let Some(i) = v.integer() {
+        return Value::Int(i);
+    }
+    if let Value::Float(f) = *v {
+        return float_to_i64(f).map_or(default, Value::Int);
+    }
+    let Some(raw) = v.as_str() else {
+        return default;
+    };
+    let base_arg = kw
+        .iter()
+        .find(|(k, _)| *k == "base")
+        .map(|(_, v)| v)
+        .or_else(|| args.get(1));
+    let base = match base_arg {
+        None => 10_i64,
+        Some(b) => match b.integer() {
+            Some(base) if base == 0 || (2..=36).contains(&base) => base,
+            _ => return default,
+        },
+    };
+    let trimmed = raw.trim();
+    if let Some(parsed) = parse_int_str(trimmed, base) {
+        return Value::Int(parsed);
+    }
+    if base == 10
+        && trimmed.contains(['.', 'e', 'E'])
+        && let Ok(f) = trimmed.parse::<f64>()
+        && let Some(i) = float_to_i64(f)
+    {
+        return Value::Int(i);
+    }
+    default
+}
+
+fn float_to_i64(f: f64) -> Option<i64> {
+    // 9_223_372_036_854_775_808.0 is 2^63, the exact upper exclusive f64 bound for i64.
+    if f.is_finite() && (-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&f) {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+fn parse_int_str(trimmed: &str, base: i64) -> Option<i64> {
+    let (negative, rest) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    const PREFIXES: [(&str, u32); 6] = [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ];
+    let prefixed = PREFIXES
+        .into_iter()
+        .find_map(|(prefix, radix)| rest.strip_prefix(prefix).map(|digits| (radix, digits)));
+    let (radix, digits) = match (base, prefixed) {
+        (0, Some((radix, digits))) => (radix, digits),
+        (0, None) => (10, rest),
+        (b, Some((radix, digits))) if b as u32 == radix => (radix, digits),
+        (b, _) => (b as u32, rest),
+    };
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let magnitude = u64::from_str_radix(digits, radix).ok()?;
+    if negative {
+        if magnitude == (i64::MIN as u64) {
+            Some(i64::MIN)
+        } else if magnitude <= (i64::MAX as u64) {
+            Some(-(magnitude as i64))
+        } else {
+            None
+        }
+    } else {
+        i64::try_from(magnitude).ok()
     }
 }
 

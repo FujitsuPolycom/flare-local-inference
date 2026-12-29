@@ -18,13 +18,16 @@ def test_compiler_concurrency_accounts_for_shared_device_ram(monkeypatch, integr
     from ignition.preparation import compile_pool, host_memory
 
     free = (24 if host_memory.os.name == "nt" else 2) if integrated else 72
+    monkeypatch.delenv("TORCHINDUCTOR_WORKER_START", raising=False)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free << 30, 121 << 30))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=integrated))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 72 << 30)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 20)
     monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
     pool = compile_pool.CompilePool("cuda:0")
     assert pool.workers == expected
-    assert pool.options["compile_threads"] == 1
+    expected_threads = 16 if (integrated and host_memory.os.name != "nt") else 1
+    assert pool.options["compile_threads"] == expected_threads
 
 
 def test_forward_compiler_uses_explicit_host_budget_without_eight_worker_cap(monkeypatch):
@@ -56,6 +59,24 @@ def test_metadata_preserves_tensor_aliases_and_offsets():
     assert restored.storage.untyped_storage()._cdata == restored.part.untyped_storage()._cdata
     assert restored.storage.untyped_storage()._cdata == restored.alias.untyped_storage()._cdata
     assert restored.storage.untyped_storage()._cdata != restored.independent.untyped_storage()._cdata
+
+
+def test_metadata_preserves_lazy_conjugate_and_negative_views():
+    values = torch.tensor([1 + 2j, 3 - 4j])
+    conjugate = values.conj()
+    base, restored, imaginary, both = loads(dumps((values, conjugate, conjugate.imag, torch._neg_view(conjugate))))
+
+    assert not base.is_conj() and not base.is_neg()
+    assert restored.is_conj() and not restored.is_neg()
+    assert not imaginary.is_conj() and imaginary.is_neg()
+    assert both.is_conj() and both.is_neg()
+    assert imaginary.storage_offset() == 1 and imaginary.stride() == (2,)
+    storage = base.untyped_storage()._cdata
+    assert all(view.untyped_storage()._cdata == storage for view in (restored, imaginary, both))
+    assert restored.resolve_conj().untyped_storage()._cdata != storage
+    assert imaginary.resolve_neg().untyped_storage()._cdata != storage
+    again = loads(dumps(restored))
+    assert isinstance(again, FakeTensor) and again.is_conj() and not again.is_neg()
 
 
 def test_metadata_size_is_independent_of_storage_size():
@@ -382,16 +403,19 @@ def test_compile_pool_sizes_workers_from_free_device_memory(monkeypatch, request
     assert (pool.workers, pool.options["compile_threads"]) == (workers, threads)
 
 
-@pytest.mark.parametrize("integrated,workers,threads", [(False, 2, 1), (True, 1, 1)])
-def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integrated, workers, threads):
+@pytest.mark.parametrize("integrated,workers", [(False, 2), (True, 1)])
+def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integrated, workers):
     from concurrent.futures import Future
     from torch._inductor.compile_worker import subproc_pool
     from ignition.preparation import compile_pool, host_memory
 
+    monkeypatch.delenv("TORCHINDUCTOR_WORKER_START", raising=False)
     monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 20)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (72 << 30, 121 << 30))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=integrated))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 72 << 30)
+    threads = 16 if (integrated and compile_pool.os.name != "nt") else 1
     executors = []
 
     class Executor:
@@ -717,7 +741,14 @@ def _patch_compiler_memory(monkeypatch, *, integrated, available_gib, free_gib=N
     monkeypatch.setattr(host_memory, "available_bytes", available_bytes)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (state["free"], int(total_gib * (1 << 30))))
     if os_name is not None:
+        import os
+
         monkeypatch.setattr(host_memory, "os", SimpleNamespace(name=os_name))
+        monkeypatch.setattr(compile_pool, "os", SimpleNamespace(name=os_name, environ=os.environ))
+        if os_name == "nt":
+            monkeypatch.setitem(compile_pool._OPTIONS, "worker_start_method", "spawn")
+        else:
+            monkeypatch.delitem(compile_pool._OPTIONS, "worker_start_method", raising=False)
     return compile_pool, state
 
 
@@ -2117,5 +2148,366 @@ def test_prepare_ranks_uses_disjoint_compile_gpus_and_lends_when_helpers_fewer_t
     # Neither rank used helper GPU "9" from the outer bind_compile_gpus((1,)) scope.
     assert results_empty[0]["pools"] == [(1, "8,9")]
     assert results_empty[1]["pools"][0][1] == "8,9"
+
+
+@pytest.mark.parametrize(
+    ("available_gib", "headroom_gib", "jobs", "expected_workers", "expected_threads"),
+    [
+        # Low-RAM single-worker fallback (< 8 GiB headroom + 34 GiB worker) stays at 1 inner thread.
+        (36, 0, None, 1, 1),
+        # 1 GiB spare above headroom + 34 GiB outer worker stays at 1 (no inner pool).
+        (43, 0, None, 1, 1),
+        # 2 GiB spare admits 2 inner Triton workers within the 44 GiB budget.
+        (44, 0, None, 1, 2),
+        # Heavy model on 128 GiB GB10 (55 GiB available) wakes 13 inner workers on 1 outer worker.
+        (55, 0, None, 1, 13),
+        # 72 GiB available on 20-core GB10 hits the 16-thread Inductor default on 1 outer worker.
+        (72, 0, None, 1, 16),
+        # Explicit headroom > 8 GiB reduces remaining UMA budget for inner workers.
+        (72, 24, None, 1, 14),
+        (72, 38, None, 1, 1),
+        # Two outer workers right at the 76 GiB boundary leave 0 GiB spare -> 1 inner thread each.
+        (76, 0, None, 2, 1),
+        # Two outer workers with 8 GiB spare divide it evenly -> 4 inner threads each (8 total).
+        (84, 0, None, 2, 4),
+        # Two outer workers with 19 GiB spare hit the 16-thread CPU split -> 8 inner threads each.
+        (95, 0, None, 2, 8),
+        # Single missing job avoids idle outer workers and gives all 16 inner threads to the 1 active worker.
+        (110, 0, 1, 1, 16),
+    ],
+)
+def test_large_integrated_compile_pool_sizes_inner_compile_threads_within_uma_headroom(
+    monkeypatch, available_gib, headroom_gib, jobs, expected_workers, expected_threads
+):
+    from ignition.preparation import host_memory
+
+    monkeypatch.delenv("TORCHINDUCTOR_WORKER_START", raising=False)
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=available_gib, total_gib=121,
+        cpu_limit=20, os_name="posix",
+    )
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=headroom_gib << 30, jobs=jobs)
+    assert (pool.workers, pool.options["compile_threads"]) == (expected_workers, expected_threads)
+    if expected_threads > 1:
+        budgeted = (
+            max(host_memory._HEADROOM_BYTES, headroom_gib << 30)
+            + pool.workers * (host_memory.FORWARD_WORKER_BYTES + compile_pool._WORKER_DEVICE_BYTES)
+            + pool.workers * expected_threads * host_memory.INNER_COMPILE_WORKER_BYTES
+        )
+        assert budgeted <= available_gib << 30
+
+
+def test_inner_compile_threads_respects_explicit_options_compile_workers_and_start_method(monkeypatch):
+    monkeypatch.delenv("TORCHINDUCTOR_WORKER_START", raising=False)
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=72, total_gib=121,
+        cpu_limit=20, os_name="posix",
+    )
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+
+    # Explicit options["compile_threads"] = 1 disables inner pools without mutating caller options.
+    explicit_one = {"compile_threads": 1}
+    pool_one = compile_pool.CompilePool("cuda:0", options=explicit_one)
+    assert (pool_one.workers, pool_one.options["compile_threads"]) == (1, 1)
+    assert explicit_one == {"compile_threads": 1}
+    assert compile_pool._OPTIONS["compile_threads"] == 16
+
+    # Explicit options["compile_threads"] caps inner workers per outer worker across 1 and 2 outer workers.
+    assert compile_pool.CompilePool("cuda:0", options={"compile_threads": 4}).options["compile_threads"] == 4
+    compile_pool_two, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=95, total_gib=121,
+        cpu_limit=20, os_name="posix",
+    )
+    monkeypatch.setitem(compile_pool_two._OPTIONS, "compile_threads", 16)
+    pool_two_opt = compile_pool_two.CompilePool("cuda:0", options={"compile_threads": 4})
+    assert (pool_two_opt.workers, pool_two_opt.options["compile_threads"]) == (2, 2)
+
+    # Explicit compile_workers bounds total outer * inner processes on the host.
+    pool_cw_two = compile_pool_two.CompilePool("cuda:0", compile_workers=6)
+    assert (pool_cw_two.workers, pool_cw_two.options["compile_threads"]) == (2, 3)
+    pool_cw_both = compile_pool_two.CompilePool("cuda:0", compile_workers=8, options={"compile_threads": 4})
+    assert (pool_cw_both.workers, pool_cw_both.options["compile_threads"]) == (2, 4)
+    pool_cw_one = compile_pool_two.CompilePool("cuda:0", compile_workers=1)
+    assert (pool_cw_one.workers, pool_cw_one.options["compile_threads"]) == (1, 1)
+
+    # Non-subprocess Inductor worker_start_method falls back to compile_threads=1 to avoid CUDA-after-fork.
+    for method in ("fork", "spawn"):
+        assert compile_pool_two.CompilePool(
+            "cuda:0", options={"worker_start_method": method},
+        ).options["compile_threads"] == 1
+        assert compile_pool_two.CompilePool(
+            "cuda:0", workers=1, compile_threads=4, options={"worker_start_method": method},
+        ).options["compile_threads"] == 1
+        monkeypatch.setenv("TORCHINDUCTOR_WORKER_START", method)
+        assert compile_pool_two.CompilePool("cuda:0").options["compile_threads"] == 1
+        monkeypatch.delenv("TORCHINDUCTOR_WORKER_START")
+
+
+def test_small_integrated_discrete_and_windows_keep_single_inner_compile_thread(monkeypatch):
+    monkeypatch.delenv("TORCHINDUCTOR_WORKER_START", raising=False)
+
+    # 8 GiB and exact 16 GiB Linux integrated SoCs stay at compile_threads=1.
+    for total_gib, avail_gib in ((8, 6), (16, 14)):
+        compile_pool, _ = _patch_compiler_memory(
+            monkeypatch, integrated=True, available_gib=avail_gib, total_gib=total_gib,
+            cpu_limit=8, os_name="posix",
+        )
+        pool = compile_pool.CompilePool("cuda:0", headroom_bytes=128 << 20)
+        assert pool.options["compile_threads"] == 1
+
+    # Exact 16 GiB boundary keeps allow_inner_compile_threads=False; 1 byte above enables it.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=14, total_gib=16,
+        cpu_limit=16, os_name="posix",
+    )
+    assert compile_pool.compiler_resources("cuda:0").allow_inner_compile_threads is False
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=14, total_gib=16 + 1 / (1 << 30),
+        cpu_limit=16, os_name="posix",
+    )
+    assert compile_pool.compiler_resources("cuda:0").allow_inner_compile_threads is True
+
+    # A 64 GiB integrated host with 50 GiB available wakes 8 inner threads (50 - 8 - 34 = 8 GiB spare).
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=50, total_gib=64,
+        cpu_limit=16, os_name="posix",
+    )
+    pool_above = compile_pool.CompilePool("cuda:0")
+    assert (pool_above.workers, pool_above.options["compile_threads"]) == (1, 8)
+
+    # Discrete GPUs stay at compile_threads=1 even when VRAM limits outer workers below CPU count.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=512, free_gib=2, total_gib=96,
+        cpu_limit=64, os_name="posix",
+    )
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    pool_disc = compile_pool.CompilePool("cuda:0")
+    assert (pool_disc.workers, pool_disc.options["compile_threads"]) == (2, 1)
+
+    # Windows integrated hosts stay at compile_threads=1.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=72, free_gib=105, total_gib=121,
+        cpu_limit=20, os_name="nt",
+    )
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    pool_win = compile_pool.CompilePool("cuda:0")
+    assert (pool_win.workers, pool_win.options["compile_threads"]) == (1, 1)
+
+
+def test_allocate_compile_threads_multi_host_shared_host_and_validation():
+    from ignition.preparation.compile_pool import (
+        CompilePool,
+        CompilerResources,
+        allocate_compile_threads,
+    )
+
+    # Independent >16 GiB UMA hosts (e.g. TP2 across two GB10s) budget inner threads per host.
+    two_gb10s = [
+        CompilerResources(8, 60 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True),
+        CompilerResources(8, 50 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True),
+    ]
+    assert allocate_compile_threads(two_gb10s, [1, 1], ["gb10-a", "gb10-b"], max_threads=16) == [16, 8]
+
+    # Two active ranks sharing one >16 GiB UMA host split both CPU limit and spare RAM.
+    shared_host = [
+        CompilerResources(8, 96 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True),
+        CompilerResources(8, 96 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True),
+    ]
+    assert allocate_compile_threads(shared_host, [1, 1], ["uma", "uma"], max_threads=16) == [8, 8]
+    # Zero-worker lending rank leaves all spare CPU and RAM to the host's active rank.
+    shared_lending = [
+        CompilerResources(8, 64 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True),
+        CompilerResources(8, 64 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True),
+    ]
+    assert allocate_compile_threads(shared_lending, [1, 0], ["uma", "uma"], max_threads=16) == [16, 1]
+
+    # Input validation fails closed.
+    with pytest.raises(ValueError, match="matching lengths"):
+        allocate_compile_threads(two_gb10s, [1], ["gb10-a", "gb10-b"])
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        allocate_compile_threads(two_gb10s, [1, -1], ["gb10-a", "gb10-b"])
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="positive integer"):
+            allocate_compile_threads(two_gb10s, [1, 1], ["gb10-a", "gb10-b"], max_threads=bad)
+        with pytest.raises(ValueError, match="compile_threads"):
+            CompilePool("cuda:0", workers=1, compile_threads=bad)
+        with pytest.raises(ValueError, match="jobs"):
+            CompilePool("cuda:0", workers=1, jobs=bad)
+
+
+def test_prepare_many_and_prepare_ranks_wire_jobs_and_inner_compile_threads(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    import os
+    from types import MappingProxyType
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool, host_memory, inductor_tuning
+
+    monkeypatch.delenv("TORCHINDUCTOR_WORKER_START", raising=False)
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(compile_pool, "os", SimpleNamespace(name="posix", environ=os.environ))
+    monkeypatch.delitem(compile_pool._OPTIONS, "worker_start_method", raising=False)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda _path: nullcontext())
+    monkeypatch.setattr(aot, "release_unused", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: SimpleNamespace(synchronize=lambda: None))
+
+    # 1. _prepare_many passes jobs=len(missing_items) into CompilePool.
+    seen_many_kwargs = []
+
+    class RecordingManyPool:
+        workers = 1
+
+        def __init__(self, device, **kwargs):
+            seen_many_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, forward, path):
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    cache_many = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache_many.root = tmp_path / "many"
+    cache_many.root.mkdir()
+    cache_many.device = torch.device("cuda:0")
+    cache_many.headroom_bytes = 0
+    cache_many.options = MappingProxyType({"compile_threads": 16})
+    cache_many.compile_workers = None
+    cache_many.lock_gpu_clocks = False
+    warmed_obj = SimpleNamespace(cache_hit=False, prepare_capture=lambda: None)
+    monkeypatch.setattr(compile_pool, "CompilePool", RecordingManyPool)
+    monkeypatch.setattr(cache_many, "_restore", lambda *args, **kwargs: (None, tmp_path / "m.bin"))
+    monkeypatch.setattr(cache_many, "_warm", lambda *args, **kwargs: warmed_obj)
+    monkeypatch.setattr(cache_many, "_load", lambda *args, **kwargs: SimpleNamespace(cache_hit=True))
+    monkeypatch.setattr(
+        inductor_tuning, "InductorSelections",
+        lambda *args, **kwargs: SimpleNamespace(release=lambda _bound: None),
+    )
+
+    result = cache_many._prepare_many(
+        {"only_missing": SimpleNamespace()},
+        {"only_missing": ("decode", 1, 1)},
+        progress=None, coordinator=None, materialize=None, warmup=nullcontext, before_run=None,
+    )
+    assert result == {"only_missing": warmed_obj}
+    assert seen_many_kwargs == [{
+        "headroom_bytes": 0,
+        "options": cache_many.options,
+        "compile_workers": None,
+        "jobs": 1,
+    }]
+
+    # 2. _prepare_ranks computes and passes per-rank compile_threads into CompilePool on >16 GiB UMA.
+    seen_ranks_kwargs = []
+
+    class RecordingRanksPool:
+        def __init__(self, device, **kwargs):
+            self.workers = kwargs["workers"]
+            seen_ranks_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, forward, path):
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    gb10_res = compile_pool.CompilerResources(
+        8, 55 << 30, 16, 34 << 30, 8 << 30, allow_inner_compile_threads=True,
+    )
+    monkeypatch.setattr(compile_pool, "CompilePool", RecordingRanksPool)
+    monkeypatch.setattr(compile_pool, "compiler_resources", lambda *args, **kwargs: gb10_res)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(aot, "_share_artifacts", lambda *args, **kwargs: None)
+
+    def fake_all_gather(out, obj, group=None):
+        out[0] = obj
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
+    monkeypatch.setattr(aot, "_CompilationHeartbeat", lambda group, size: SimpleNamespace(
+        collective_error=None,
+        poll=lambda: None,
+        next_completed=lambda pending: pending.pop(0),
+        close_compiler=lambda scope, _comp, closing_status=None: scope.close(),
+        wait_for_peers=lambda _status: None,
+    ))
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda _artifact, _path: None)
+
+    cache_ranks = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache_ranks.root = tmp_path / "ranks"
+    cache_ranks.root.mkdir()
+    cache_ranks.device = torch.device("cuda:0")
+    cache_ranks.headroom_bytes = 0
+    cache_ranks.options = MappingProxyType({"compile_threads": 16})
+    cache_ranks.compile_workers = None
+    cache_ranks.lock_gpu_clocks = False
+    monkeypatch.setattr(cache_ranks, "_restore", lambda *args, **kwargs: (None, cache_ranks.root / "r.bin"))
+    monkeypatch.setattr(cache_ranks, "_path", lambda *args, **kwargs: cache_ranks.root / "r.bin")
+    monkeypatch.setattr(cache_ranks, "_allocation_sizes", lambda _path: ())
+
+    class FakeSelections:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def register(self, _bound):
+            pass
+
+        def _check(self, failure):
+            if failure is not None:
+                raise RuntimeError(failure)
+
+        def warm(self, _bound, _warmup, *, before_run=None):
+            return False
+
+        def freeze(self, _bound, *, update_serialized=True):
+            pass
+
+        def release(self, _bound):
+            pass
+
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
+    monkeypatch.setattr(
+        cache_ranks, "_load",
+        lambda forward, path, **kwargs: SimpleNamespace(
+            artifact=object(),
+            owner=forward,
+            cache_hit=True,
+            backend=SimpleNamespace(_tuning_frozen=False),
+            prepare_capture=lambda: 0,
+        ),
+    )
+
+    coordinator = SimpleNamespace(
+        group=object(), ranks=(0,), hosts=("gb10-a",), spans_hosts=False,
+        local_ranks=1, barrier=lambda _k, _r: None,
+    )
+    selected = cache_ranks._prepare_ranks(
+        {"only_missing": SimpleNamespace()},
+        {"only_missing": ("decode", 1, 1)},
+        coordinator,
+        progress=lambda _msg: None,
+        materialize=None,
+        warmup=nullcontext,
+        before_run=None,
+    )
+    assert list(selected) == ["only_missing"]
+    assert len(seen_ranks_kwargs) == 1
+    assert seen_ranks_kwargs[0]["workers"] == 1
+    assert seen_ranks_kwargs[0]["compile_threads"] == 13
+
 
 

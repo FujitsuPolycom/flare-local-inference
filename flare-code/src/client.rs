@@ -591,6 +591,9 @@ fn extract_error_detail(body: &str) -> String {
         .unwrap_or_else(|| body.trim().to_owned())
 }
 
+/// Maximum encoded/decoded gRPC message size configured on [`FlareClient`] (32 MiB).
+pub(crate) const MAX_GRPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Combined HTTP/2 gRPC and HTTP/1.1 client targeting one Flare server instance.
 #[derive(Clone, Debug)]
 pub struct FlareClient {
@@ -614,8 +617,8 @@ impl FlareClient {
     pub fn from_channel(base_url: String, channel: Channel, api_key: Option<String>) -> Self {
         let base_url = base_url.trim_end_matches('/').to_owned();
         let grpc = ContinuationServiceClient::new(channel)
-            .max_decoding_message_size(32 * 1024 * 1024)
-            .max_encoding_message_size(32 * 1024 * 1024);
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         Self {
             base_url,
             api_key: api_key.filter(|k| !k.trim().is_empty()),

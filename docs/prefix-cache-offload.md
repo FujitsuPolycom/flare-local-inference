@@ -106,9 +106,15 @@ startup, and rank 0 merges per-rank v4/literal metadata into world-wide packed
 offers for pool puts and host-tier exports). Multi-process packed pool paths
 (pool-only and combined with local disk, using `ZKV1` wire envelopes over shared
 memory and per-rank TCP) are exercised in in-process CPU tests (single-process
-tests additionally cover mixed `ZKV1` and `GKV1` profiles); spawned-process
-packed pool runs and physical multi-host GPU serving (live CUDA `GKV1`
-encode/decode across distinct hosts) require separate qualification. Running
+tests additionally cover mixed `ZKV1` and `GKV1` profiles). Spawned-process
+two-host `--rank` + `--prefix-cache-pool` (plain TCP `selene-manager` over
+dual-rail ConnectX-7) is qualified on unified-memory NVIDIA GB10 (SM121) hosts
+serving `Qwen3.8-Flash-Next` TP2 for both `--lossless-kv-compression cpu`
+(`ZKV1`) and `--lossless-kv-compression gpu` (`GKV1`), covering combined
+local `--prefix-cache-disk` retirement into the pool and fresh-process
+pool-only restores across both ranks. Not qualified: discrete SM120/SM103
+multi-host clusters, clusters with more than two hosts, RDMA (`--rdma`) or TLS
+pool transport, and cross-mode (`ZKV1` <-> `GKV1`) multi-host restores. Running
 with `off` incurs zero codec overhead, misses packed pool records, and **prunes
 v4 `.ckpt` files** during startup scan of an exclusive local
 `--prefix-cache-disk` directory. With compression enabled, each rank excludes
@@ -994,6 +1000,49 @@ change of default disk transport:
 | Speculative round time | the first workload | round GPU time from `/metrics` | within noise |
 | Inbound latency | 8K, 32K, and 100K token prefixes, through each store and transport | admission to `Restore` submission | reported beside the prefill time of the same prefix |
 | Copy-out bandwidth | per rank, each transport | bytes per second from store counters | reported |
+
+**GB10 (`sm_121`) isolation measurements.** On an NVIDIA DGX Spark GB10
+(`sm_121`, unified `121.62 GiB` LPDDR5X, driver `580.196.07`, CUDA `13.2`),
+paired baseline (`--prefix-cache-memory 0`) vs. host-store runs against a
+signed `mistralai/NemoChonk-Nano-95B-A7B-Preview` `gb10-tp1` core (`64.06 GiB`
+fixed device allocations, MTP widths 1/2/4, `--memory-limit 88G`, `flare` built
+from `f8be69c0`) using `qualify/host_cache_isolation.py` (`--seconds 600
+--concurrency 4 --prompt-sentences 20 --answer-tokens 64 --prefill-sentences
+2600 --prefill-count 6`, with `inbound_latency` ordering `cold -> evict ->
+restore -> warm` so two-tier GPU reuse protection does not retain the prefix on
+GPU across eviction) produced:
+
+| Tier (`--memory 16G`) | Decode round p50 | Decode round p99 | Decode tok/s | Speculative round GPU mean | 33.9K Prefill median | Copy-out during 600 s decode |
+|---|---|---|---|---|---|---|
+| Memory only | `79.11 -> 79.16 ms` (`+0.06%`) | `265.95 -> 265.56 ms` (`-0.15%`) | `89.04 -> 88.87` (`-0.19%`) | `75.37 -> 75.29 ms` (`-0.10%`, 6,530 vs. 6,539 rounds) | `4,187 -> 4,214 tok/s` (`+0.64%`, 6× 33,873 tok) | 838 records, `27.63 GB`, 0 skipped, `13.00 GB/s` |
+| Composite (`--disk-limit 12G`) | `78.96 -> 79.05 ms` (`+0.11%`) | `266.03 -> 265.88 ms` (`-0.06%`) | `89.14 -> 88.86` (`-0.32%`) | `74.28 -> 74.53 ms` (`+0.34%`, 6,630 vs. 6,604 rounds) | `4,181 -> 4,194 tok/s` (`+0.30%`, 6× 33,873 tok) | 208 stored to disk (113 disk / `1.89 GB`, 331 disk-reserved / `10.97 GB`, 643 RAM / `15.00 GB` at end), `27.63 GB` out, 3 skipped, `18.84 GB/s` |
+
+Inbound TTFT on the same GB10 core (`host_hits = 1`, `errors = 0`):
+
+- **Memory tier (`--prefix-cache-memory 16G`):** `8,252` tok `23.7 ms` vs.
+  `2,064.9 ms` cold (`15.1 ms` GPU hit, `84.9 MB`, `7.44 GB/s`); `33,835` tok
+  `52.8 ms` vs. `8,025.8 ms` cold (`14.9 ms` GPU hit, `249.6 MB`, `3.12 GB/s`;
+  composite `41.7 ms` vs. `8,085.1 ms` cold, `5.01 GB/s`); `108,442` tok
+  `111.3 ms` vs. `27,087.4 ms` cold (`21.6 ms` GPU hit, `729.9 MB`,
+  `4.06 GB/s`).
+- **Disk-only tier (`--prefix-cache-memory 0 --prefix-cache-disk-limit 12G`,
+  cold-GPU restart):** `8,229` tok `43.3 ms` vs. `2,047.9 ms` cold (`11.9 ms`
+  GPU hit, `96.6 MB`, `3.72 GB/s`); `108,197` tok `196.7 ms` vs. `27,235.5 ms`
+  cold (`21.8 ms` GPU hit, `883.6 MB`, `5.12 GB/s`). A standalone `32K`
+  cold-GPU disk-only restore was not separately re-measured after the combined
+  seed run missed (`host_hits = 0`).
+- **Decode under NVMe inbound (45 s, 3 workers decoding at `68.6K` context while
+  a 4th restores 4× `108.3K`-token prefixes / `3.54 GB` from disk):** decode
+  round p50 moved `74.78 -> 74.06 ms` (`-0.97%`) and throughput moved
+  `86.44 -> 88.98 tok/s` (`+2.94%`), while decode round p99 rose
+  `168.83 -> 239.05 ms` (`+41.59%`) across ~500 rounds because the 4th worker's
+  `108.3K` `Restore` + 1-token terminal step ran concurrently on the GPU compute
+  stream (compared against a 3-worker baseline with no 4th request) and shared
+  GB10's unified memory bus.
+
+Discrete PCIe single-host and multi-rank TP isolation runs (and a matched
+4-worker decode-under-inbound p99 check) remain unmeasured and continue to gate
+enabling derived host-store defaults.
 
 **Wall-clock vs active-time rate accounting.** Across all stores, observability
 gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report

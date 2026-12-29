@@ -12,11 +12,16 @@ from types import SimpleNamespace
 
 import flare_heliopause
 
-from ._routes import neighbor_ranks as _neighbor_ranks
-
 BLOB_STRUCT_ERR = "roce proxy blob size mismatch"
 ABI_VERSION = 15
 MAX_LANES = 4
+
+
+def _neighbor_ranks(rank: int, world: int, *, ring_open: bool) -> set[int]:
+    """Ranks adjacent to ``rank`` on a closed ring or open line."""
+    if ring_open:
+        return {peer for peer in (rank - 1, rank + 1) if 0 <= peer < world}
+    return {(rank - 1) % world, (rank + 1) % world}
 
 
 def _validate_traffic_class(traffic_class: int) -> int:

@@ -162,6 +162,7 @@ impl ModelCatalog {
             flare.insert("resolutions".into(), json!(resolutions));
             flare.insert("default_resolution".into(), json!(default_resolution));
             flare.insert("image_editing".into(), json!(capabilities.image_editing));
+            flare.insert("preview_images".into(), json!(capabilities.preview_images));
         }
         if produces_video {
             let video_variants: Vec<Value> = capabilities

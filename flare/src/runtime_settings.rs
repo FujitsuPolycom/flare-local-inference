@@ -79,10 +79,29 @@ impl RuntimeSettings {
             .map_err(|_| "Listen host must be an IPv4 or IPv6 address")?;
         Ok(SocketAddr::new(host, self.port))
     }
+    pub(crate) fn parse_embedding_table_storage(&self) -> Result<Option<Storage>, String> {
+        if self.embedding_table_storage.len() > 64 {
+            return Err("embedding storage value is too long".into());
+        }
+        match self.embedding_table_storage.trim() {
+            "" | "auto" => Ok(None),
+            "disk" => Ok(Some(Storage::Disk)),
+            "ram" => Ok(Some(Storage::Ram)),
+            _ => Err("Embedding storage must be auto, disk, or ram".into()),
+        }
+    }
     pub(crate) fn apply(
+        &self,
+        base: LoadOptions,
+        default_disk: PathBuf,
+    ) -> Result<LoadOptions, String> {
+        self.apply_with_embedding_storage(base, default_disk, None)
+    }
+    pub(crate) fn apply_with_embedding_storage(
         &self,
         mut base: LoadOptions,
         default_disk: PathBuf,
+        embedding_table_storage_override: Option<Option<Storage>>,
     ) -> Result<LoadOptions, String> {
         if self.gpu < 0 {
             return Err("Serving GPU must be a nonnegative visible device index".into());
@@ -129,12 +148,8 @@ impl RuntimeSettings {
         }
         base.mtp_draft_tokens = self.mtp_draft_tokens;
         base.adaptive_verification = self.adaptive_verification;
-        base.embedding_table_storage = match self.embedding_table_storage.trim() {
-            "" | "auto" => None,
-            "disk" => Some(Storage::Disk),
-            "ram" => Some(Storage::Ram),
-            _ => return Err("Embedding storage must be auto, disk, or ram".into()),
-        };
+        let runtime_storage = self.parse_embedding_table_storage()?;
+        base.embedding_table_storage = embedding_table_storage_override.unwrap_or(runtime_storage);
         base.embedding_table_cache_bytes =
             budget(&self.embedding_table_cache_size, "Embedding row cache")?;
         if base.embedding_table_storage == Some(Storage::Ram)

@@ -1685,6 +1685,7 @@ def test_restricted_assignment_unpickler_blocks_disallowed_globals_and_allows_pr
             stored_bytes=1024,
             device_bytes=1024,
             scale_compressed_device_bytes={"fp4": 512},
+            online_quantized_device_bytes={"all": 512},
             ranks={2: RankCosts(state_row_bytes=64, page_bytes=128)},
             overlay=CheckpointOverlay(manifest="overlay.json", schema="v1", required_files=("meta.json",)),
         )
@@ -2311,3 +2312,975 @@ with source_roots([("loopback_recipe", Path({str(recipe_root)!r}))]):
     assert report["ranks"][1]["lcm_shards"] == 2
     assert report["ranks"][1]["reserve_kv_codec_sms"] is True
     assert "checkpoint_source" in report["ranks"][1]
+
+
+def test_cleanup_export_stage_renames_and_removes_stage_tree_atomically(tmp_path):
+    """_cleanup_export_stage removes nested peer-cache blobs and is idempotent."""
+    import threading
+    from types import SimpleNamespace
+
+    from ignition.preparation.host_ranks import _cleanup_export_stage
+
+    stage_dir = tmp_path / ".flare-export-test123"
+    blob_dir = stage_dir / "peer-cache" / "blobs"
+    blob_dir.mkdir(parents=True)
+    (blob_dir / "shard.bin").write_bytes(b"x" * 4096)
+
+    closed = []
+
+    class _FakeStage:
+        path = str(stage_dir)
+
+        def close(self):
+            closed.append(True)
+
+    lock = threading.Lock()
+    box = [_FakeStage()]
+    _cleanup_export_stage(box, lock)
+
+    assert box == [None]
+    assert closed == [True]
+    assert not stage_dir.exists()
+    assert list(tmp_path.iterdir()) == []
+
+    # Second call and empty-path stages are safe no-ops.
+    _cleanup_export_stage(box, lock)
+    _cleanup_export_stage([SimpleNamespace(path="", close=lambda: closed.append("empty"))], lock)
+    assert closed == [True, "empty"]
+
+
+def test_host_export_failure_aborts_peers_immediately_and_preserves_original_error(tmp_path, monkeypatch):
+    """Rank-zero export failure closes peer control sockets immediately instead of timing out."""
+    import socket
+    import sys
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from ignition.preparation import core_snapshot, host_ranks, runtime_core
+
+    events = []
+    stage_dir = tmp_path / ".flare-export-root"
+    stage_dir.mkdir()
+
+    class _FakeStage:
+        def __init__(self, destination, staging, cache):
+            self.path = str(stage_dir)
+
+        def rank_path(self, rank):
+            return str(stage_dir / f"rank-{rank}.json")
+
+        def close(self):
+            events.append("stage_close")
+
+    class _FakeModel:
+        memory_report = {"rank": 0}
+
+        def close(self):
+            events.append("model_close")
+
+    root_ctrl, peer_ctrl = socket.socketpair()
+    root_exec, peer_exec = socket.socketpair()
+    peer_ctrl.settimeout(2.0)
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.stopping = threading.Event()
+    rendezvous.peers = {
+        1: host_ranks._Peer(rank=1, topology={}, control=root_ctrl, executor=root_exec)
+    }
+    rendezvous.store = object()
+    rendezvous._export_stage_lock = threading.Lock()
+    rendezvous._active_export_stage = [None]
+    rendezvous.finish = lambda: (_ for _ in ()).throw(
+        AssertionError("finish() must not wait on peers after an aborted export")
+    )
+
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(NativeExportStage=_FakeStage))
+    monkeypatch.setattr(
+        runtime_core,
+        "export_model",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError('retained device allocation "external-0" exceeds the 44-bit virtual address limit')
+        ),
+    )
+
+    fabric = SimpleNamespace(close=lambda: events.append("fabric_close"))
+    group = host_ranks.HostRankGroup(rendezvous, _FakeModel(), [{"rank": 1}], checkpoint_fabric=fabric)
+
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match='external-0.*44-bit virtual address limit'):
+            with core_snapshot.export_options(tmp_path / "cache"):
+                with group:
+                    group.export(
+                        None, options={}, export_id="exp", images=None,
+                        storage=SimpleNamespace(host_regions=[]), publisher=object(),
+                        staging=tmp_path, form="directory",
+                    )
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0
+        assert group._aborted is True
+        assert group._closed is True
+        assert rendezvous.stopping.is_set()
+        assert "stage_close" in events
+        assert "model_close" in events
+        assert "fabric_close" in events
+
+        # Peer receives the export command followed immediately by EOF (no {"cmd": "close"}).
+        command = host_ranks.receive_json(peer_ctrl)
+        assert command["cmd"] == "export"
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        for sock in (root_ctrl, peer_ctrl, root_exec, peer_exec):
+            sock.close()
+
+
+def test_serve_peer_registers_export_stage_in_watchdog_cleanup(tmp_path, monkeypatch):
+    """serve_peer wires its active NativeExportStage into _watch_until_closed cleanup."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source, core_snapshot, host_ranks, runtime_core
+
+    peer_staging = tmp_path / "peer_staging"
+    peer_staging.mkdir()
+    stage_dir = peer_staging / ".flare-export-peer"
+    captured_cleanup = []
+    stage_closed = []
+
+    class _FakeStage:
+        def __init__(self, destination, staging, cache):
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            self.path = str(stage_dir)
+
+        def rank_path(self, rank):
+            return str(stage_dir / f"rank-{rank}.json")
+
+        def close(self):
+            stage_closed.append(True)
+
+    class _FakeSource:
+        channel_stats = ()
+        stats = {"payload_bytes": 0}
+        streams = 1
+
+        def __init__(self, *args, on_created=None, **kwargs):
+            if on_created is not None:
+                on_created(self)
+
+        def activate(self):
+            return contextlib.nullcontext(tmp_path / "snapshot")
+
+        def finish(self, *, keep_transport=False):
+            pass
+
+        def report(self):
+            return {"transport": "test", "payload_seconds": 0.0, "payload_gbps": 0.0}
+
+        def close_transport(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeModel:
+        memory_report = {}
+
+        def manifest(self):
+            pass
+
+        def close(self):
+            pass
+
+    def fake_watch(_sockets, _finished, _reason, *, cleanup=None):
+        captured_cleanup.append(cleanup)
+
+    def fake_export_model(*_args, **_kwargs):
+        # Populate peer-cache inside .flare-export-peer, then fire the watchdog cleanup.
+        blob = stage_dir / "peer-cache" / "blob.bin"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"Z" * 1024)
+        assert len(captured_cleanup) == 1 and callable(captured_cleanup[0])
+        captured_cleanup[0]()
+        assert not stage_dir.exists()
+        assert list(peer_staging.iterdir()) == []
+        return SimpleNamespace(memory_inventory={"rank": 1})
+
+    commands = iter([
+        {"cmd": "checkpoint-source", "repository": "repo", "revision": "rev"},
+        {
+            "cmd": "export",
+            "options": {},
+            "settings": host_ranks._encode_export_options(
+                core_snapshot.ExportOptions(cache=tmp_path / "cache")
+            ),
+        },
+        {"cmd": "close"},
+    ])
+    control = SimpleNamespace(
+        getsockname=lambda: ("127.0.0.1", 0),
+        getpeername=lambda: ("127.0.0.1", 12345),
+        close=lambda: None,
+    )
+    executor = SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", fake_watch)
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda _addr: None)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: next(commands))
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(
+        host_ranks,
+        "receive_assignment",
+        lambda _ctrl: {
+            "store": ("127.0.0.1", 29500),
+            "config": SimpleNamespace(),
+            "prepare": lambda *_a, **_kw: _FakeModel(),
+            "exporting": False,
+        },
+    )
+    monkeypatch.setattr(host_ranks, "send_export_sources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(host_ranks, "_release_exported_rank_resources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(checkpoint_source, "token", lambda _path: b"t" * 32)
+    monkeypatch.setattr(checkpoint_source, "RemoteSource", _FakeSource)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: object())
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(NativeExportStage=_FakeStage))
+    monkeypatch.setattr(runtime_core, "export_model", fake_export_model)
+
+    host_ranks.serve_peer(
+        control,
+        executor,
+        1,
+        2,
+        hub_cache=tmp_path / "hub",
+        export_staging=peer_staging,
+        core_cache=tmp_path / "core_cache",
+        identity="id",
+    )
+    assert stage_closed == [True]
+    assert list(peer_staging.iterdir()) == []
+
+
+def test_serve_peer_export_disconnect_reclaims_peer_stage_without_orphans(tmp_path):
+    """When rank zero aborts during export, peer exits quickly and removes .flare-export-*."""
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    peer_staging = tmp_path / "peer_staging"
+    peer_staging.mkdir()
+    ready_file = tmp_path / "peer_exporting.flag"
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    peer_script = f"""
+import os, shutil, socket, tempfile, threading, time
+from pathlib import Path
+from ignition.preparation.host_ranks import _cleanup_export_stage, _watch_until_closed
+
+stage_root = Path({str(peer_staging)!r})
+stage_dir = Path(tempfile.mkdtemp(prefix=".flare-export-", dir=stage_root))
+peer_cache = stage_dir / "peer-cache" / "blobs"
+peer_cache.mkdir(parents=True)
+(peer_cache / "blob-0.bin").write_bytes(b"A" * (1 << 20))
+
+class FakeStage:
+    path = str(stage_dir)
+    def close(self):
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+lock = threading.Lock()
+stage_box = [FakeStage()]
+finished = threading.Event()
+sock = socket.create_connection(("127.0.0.1", {port}), timeout=10.0)
+_watch_until_closed(
+    [sock],
+    finished,
+    "rank zero disconnected before shutdown",
+    cleanup=lambda: _cleanup_export_stage(stage_box, lock),
+)
+Path({str(ready_file)!r}).write_text(str(stage_dir))
+# Simulate a long-running peer export writing blobs when rank zero aborts.
+time.sleep(60.0)
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{Path(__file__).resolve().parents[2]}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", peer_script],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    conn = None
+    try:
+        server.settimeout(10.0)
+        conn, _ = server.accept()
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            assert time.monotonic() < deadline, "peer did not enter export staging"
+            assert proc.poll() is None, f"peer exited early: {proc.communicate()}"
+            time.sleep(0.02)
+        stage_dir = Path(ready_file.read_text().strip())
+        assert stage_dir.is_dir()
+
+        # Simulate rank zero's HostRendezvous.abort() closing the peer control channel.
+        abort_started = time.monotonic()
+        conn.shutdown(socket.SHUT_RDWR)
+        conn.close()
+        conn = None
+
+        stdout, stderr = proc.communicate(timeout=10.0)
+        abort_elapsed = time.monotonic() - abort_started
+        assert proc.returncode == 1, f"expected exit 1, got {proc.returncode}; out={stdout!r}; err={stderr!r}"
+        assert abort_elapsed < 5.0
+        assert not stage_dir.exists()
+        assert list(peer_staging.iterdir()) == []
+    finally:
+        if conn is not None:
+            conn.close()
+        server.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=5)
+
+
+def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(tmp_path, monkeypatch):
+    """HostRendezvous.prepare() closes fabric, source, and peer channels before os._exit(1)."""
+    import os
+    import socket
+    import threading
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_fabric, checkpoint_source, host_ranks
+
+    events = []
+    snapshot = tmp_path / "model"
+    snapshot.mkdir()
+    root_ctrl, peer_ctrl = socket.socketpair()
+    root_exec, peer_exec = socket.socketpair()
+    peer_ctrl.settimeout(2.0)
+
+    class _FakeRootSource:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def close(self):
+            events.append("source_close")
+
+    class _FakeReader:
+        rank = 1
+
+        def __init__(self, *_a, **_kw):
+            self.thread = SimpleNamespace(start=lambda: None, join=lambda timeout=None: None, is_alive=lambda: False)
+
+        def wait_ready(self):
+            pass
+
+        def join(self):
+            pass
+
+    class _FakeFabric:
+        streams = 1
+        transport = SimpleNamespace(endpoint="127.0.0.1:0")
+
+        def __init__(self, *_a, **_kw):
+            self.thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
+            self.readers = {}
+
+        def configure(self, _endpoints):
+            pass
+
+        def close(self):
+            events.append("fabric_close")
+
+    class _ExitCalled(BaseException):
+        def __init__(self, code):
+            self.code = code
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.address = ("127.0.0.1", 0)
+    rendezvous.identity = "id"
+    rendezvous.stopping = threading.Event()
+    rendezvous._key = b"k" * 32
+    rendezvous.checkpoint_fabric = {"streams": 1}
+    rendezvous.peers = {1: host_ranks._Peer(rank=1, topology={}, control=root_ctrl, executor=root_exec)}
+    rendezvous.store = None
+    rendezvous._export_stage_lock = threading.Lock()
+    rendezvous._active_export_stage = [None]
+
+    replies = iter([{"endpoint": "127.0.0.1:1"}, {"fabric_ready": True}])
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **kw: None)
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda _addr: None)
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: next(replies))
+    monkeypatch.setattr(host_ranks, "send_assignment", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(checkpoint_source, "RootSource", _FakeRootSource)
+    monkeypatch.setattr(checkpoint_source, "SourceServer", _FakeReader)
+    monkeypatch.setattr(checkpoint_fabric, "FabricSource", _FakeFabric)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: SimpleNamespace(port=29500))
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
+
+    def failing_prepare(*_a, **_kw):
+        raise RuntimeError("boom during prepare")
+
+    try:
+        with pytest.raises(_ExitCalled) as exc_info:
+            rendezvous.prepare(
+                snapshot,
+                SimpleNamespace(),
+                failing_prepare,
+                checkpoint=SimpleNamespace(repository=str(snapshot), revision="rev"),
+            )
+        assert exc_info.value.code == 1
+        assert "fabric_close" in events
+        assert "source_close" in events
+        assert rendezvous.stopping.is_set()
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        for sock in (root_ctrl, peer_ctrl, root_exec, peer_exec):
+            sock.close()
+
+
+def test_host_rendezvous_prepare_times_out_on_silent_peer_report(tmp_path, monkeypatch):
+    """HostRendezvous.prepare() bounds post-prepare peer report reception instead of hanging."""
+    import os
+    import socket
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source, host_ranks
+
+    snapshot = tmp_path / "model"
+    snapshot.mkdir()
+    root_ctrl, peer_ctrl = socket.socketpair()
+    root_exec, peer_exec = socket.socketpair()
+    peer_ctrl.settimeout(2.0)
+
+    class _FakeRootSource:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeReader:
+        rank = 1
+
+        def __init__(self, *_a, **_kw):
+            self.thread = SimpleNamespace(start=lambda: None, join=lambda timeout=None: None, is_alive=lambda: False)
+
+        def wait_ready(self):
+            pass
+
+        def join(self):
+            pass
+
+    class _FakeModel:
+        memory_report = {"rank": 0}
+
+        def manifest(self):
+            pass
+
+    class _ExitCalled(BaseException):
+        def __init__(self, code):
+            self.code = code
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.address = ("127.0.0.1", 0)
+    rendezvous.identity = "id"
+    rendezvous.stopping = threading.Event()
+    rendezvous._key = b"k" * 32
+    rendezvous.checkpoint_fabric = None
+    rendezvous.peers = {1: host_ranks._Peer(rank=1, topology={}, control=root_ctrl, executor=root_exec)}
+    rendezvous.store = None
+    rendezvous._export_stage_lock = threading.Lock()
+    rendezvous._active_export_stage = [None]
+
+    monkeypatch.setattr(host_ranks, "_PREPARE_REPORT_TIMEOUT", 0.2)
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **kw: None)
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda _addr: None)
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(host_ranks, "send_assignment", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(checkpoint_source, "RootSource", _FakeRootSource)
+    monkeypatch.setattr(checkpoint_source, "SourceServer", _FakeReader)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: SimpleNamespace(port=29500))
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
+
+    try:
+        started = time.monotonic()
+        with pytest.raises(_ExitCalled) as exc_info:
+            rendezvous.prepare(
+                snapshot,
+                SimpleNamespace(),
+                lambda *_a, **_kw: _FakeModel(),
+                checkpoint=SimpleNamespace(repository=str(snapshot), revision="rev"),
+            )
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code == 1
+        assert elapsed < 3.0
+        assert rendezvous.stopping.is_set()
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        for sock in (root_ctrl, peer_ctrl, root_exec, peer_exec):
+            sock.close()
+
+
+def test_cleanup_export_stage_sentinel_blocks_repopulation_during_rmtree(tmp_path, monkeypatch):
+    """While rmtree deletes the tombstone, a regular-file sentinel blocks create_dir_all at stage_path."""
+    import shutil
+    import threading
+
+    from ignition.preparation.host_ranks import _cleanup_export_stage
+
+    stage_dir = tmp_path / ".flare-export-sentinel"
+    blob_dir = stage_dir / "peer-cache" / "blobs"
+    blob_dir.mkdir(parents=True)
+    (blob_dir / "shard.bin").write_bytes(b"y" * 2048)
+
+    real_rmtree = shutil.rmtree
+    checked_sentinel = []
+    closed = []
+
+    def inspecting_rmtree(path, *args, **kwargs):
+        target = Path(path)
+        if ".aborted." in target.name:
+            assert stage_dir.is_file(), "regular-file sentinel must occupy stage_path during rmtree"
+            with pytest.raises((FileExistsError, NotADirectoryError)):
+                (stage_dir / "peer-cache" / "repopulated").mkdir(parents=True)
+            checked_sentinel.append(target.name)
+        return real_rmtree(path, *args, **kwargs)
+
+    class _FakeStage:
+        path = str(stage_dir)
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(shutil, "rmtree", inspecting_rmtree)
+    lock = threading.Lock()
+    box = [_FakeStage()]
+    _cleanup_export_stage(box, lock)
+
+    assert len(checked_sentinel) == 1
+    assert closed == [True]
+    assert box == [None]
+    assert not stage_dir.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure_point", ["export_model", "export_receive_ranks"])
+def test_host_export_failure_aborts_peers_even_when_checkpoint_fabric_close_raises(
+    tmp_path, monkeypatch, failure_point
+):
+    """Abort runs before fabric close, closes listener, clears fabric ref, and preserves the primary error."""
+    import socket
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from ignition.preparation import core_snapshot, host_ranks, runtime_core
+
+    events = []
+    stage_dir = tmp_path / ".flare-export-root-fabric-err"
+    stage_dir.mkdir()
+
+    class _FakeStage:
+        def __init__(self, destination, staging, cache):
+            self.path = str(stage_dir)
+
+        def rank_path(self, rank):
+            return str(stage_dir / f"rank-{rank}.json")
+
+        def retain_sources(self, paths):
+            pass
+
+        def close(self):
+            events.append("stage_close")
+
+    class _FakeModel:
+        memory_report = {"rank": 0}
+
+        def close(self):
+            events.append("model_close")
+
+    root_ctrl, peer_ctrl = socket.socketpair()
+    root_exec, peer_exec = socket.socketpair()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    peer_ctrl.settimeout(2.0)
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.stopping = threading.Event()
+    rendezvous.listener = listener
+    rendezvous.peers = {
+        1: host_ranks._Peer(rank=1, topology={}, control=root_ctrl, executor=root_exec)
+    }
+    rendezvous.store = object()
+    rendezvous._export_stage_lock = threading.Lock()
+    rendezvous._active_export_stage = [None]
+
+    real_abort = host_ranks.HostRendezvous.abort
+
+    def tracking_abort():
+        events.append("abort")
+        real_abort(rendezvous)
+
+    rendezvous.abort = tracking_abort
+    rendezvous.finish = lambda: (_ for _ in ()).throw(
+        AssertionError("finish() must not run after an aborted export")
+    )
+
+    def failing_receive(*_a, **_kw):
+        raise RuntimeError("boom in export_receive_ranks")
+
+    fake_heliopause = SimpleNamespace(
+        NativeExportStage=_FakeStage,
+        export_receive_ranks=failing_receive,
+    )
+    monkeypatch.setitem(sys.modules, "flare_heliopause", fake_heliopause)
+    monkeypatch.setattr(host_ranks, "_release_exported_rank_resources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(host_ranks, "_export_channels", lambda _channels: [])
+
+    if failure_point == "export_model":
+        monkeypatch.setattr(
+            runtime_core,
+            "export_model",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom in export_model")),
+        )
+    else:
+        monkeypatch.setattr(
+            runtime_core,
+            "export_model",
+            lambda *_a, **_kw: SimpleNamespace(memory_inventory={"rank": 0}),
+        )
+
+    def failing_fabric_close():
+        events.append("fabric_close")
+        raise RuntimeError("checkpoint fabric helper failed (1)")
+
+    fabric = SimpleNamespace(
+        streams=1,
+        readers={(1, 0): SimpleNamespace(channel=object())},
+        close=failing_fabric_close,
+    )
+    group = host_ranks.HostRankGroup(rendezvous, _FakeModel(), [{"rank": 1}], checkpoint_fabric=fabric)
+
+    try:
+        with pytest.raises(RuntimeError, match=f"boom in {failure_point}"):
+            with core_snapshot.export_options(tmp_path / "cache"):
+                with group:
+                    group.export(
+                        None, options={}, export_id="exp", images=None,
+                        storage=SimpleNamespace(host_regions=[]), publisher=object(),
+                        staging=tmp_path, form="directory",
+                    )
+        assert group._aborted is True
+        assert group._closed is True
+        assert group.checkpoint_fabric is None
+        assert events.index("abort") < events.index("fabric_close")
+        assert listener.fileno() == -1
+        assert "stage_close" in events
+        assert "model_close" in events
+
+        command = host_ranks.receive_json(peer_ctrl)
+        assert command["cmd"] == "export"
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        for sock in (root_ctrl, peer_ctrl, root_exec, peer_exec, listener):
+            sock.close()
+
+
+def test_serve_peer_watchdog_cleanup_survives_source_close_error(tmp_path, monkeypatch):
+    """A failing RemoteSource.close() in serve_peer's watchdog must not skip stage cleanup."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source, core_snapshot, host_ranks, runtime_core
+
+    peer_staging = tmp_path / "peer_staging"
+    peer_staging.mkdir()
+    stage_dir = peer_staging / ".flare-export-peer-err"
+    captured_cleanup = []
+
+    class _FakeStage:
+        def __init__(self, destination, staging, cache):
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            self.path = str(stage_dir)
+
+        def rank_path(self, rank):
+            return str(stage_dir / f"rank-{rank}.json")
+
+        def close(self):
+            pass
+
+    source_close_calls = []
+
+    class _FailingCloseSource:
+        channel_stats = ()
+        stats = {"payload_bytes": 0}
+        streams = 1
+
+        def __init__(self, *args, on_created=None, **kwargs):
+            if on_created is not None:
+                on_created(self)
+
+        def activate(self):
+            return contextlib.nullcontext(tmp_path / "snapshot")
+
+        def finish(self, *, keep_transport=False):
+            pass
+
+        def report(self):
+            return {"transport": "test", "payload_seconds": 0.0, "payload_gbps": 0.0}
+
+        def close_transport(self):
+            pass
+
+        def close(self):
+            source_close_calls.append(True)
+            if len(source_close_calls) == 1:
+                raise IndexError("pop from empty list")
+
+    class _FakeModel:
+        memory_report = {}
+
+        def manifest(self):
+            pass
+
+        def close(self):
+            pass
+
+    def fake_export_model(*_args, **_kwargs):
+        (stage_dir / "peer-cache").mkdir(parents=True, exist_ok=True)
+        (stage_dir / "peer-cache" / "blob.bin").write_bytes(b"Q" * 512)
+        captured_cleanup[0]()
+        assert len(source_close_calls) == 1
+        assert not stage_dir.exists()
+        assert list(peer_staging.iterdir()) == []
+        return SimpleNamespace(memory_inventory={"rank": 1})
+
+    commands = iter([
+        {"cmd": "checkpoint-source", "repository": "repo", "revision": "rev"},
+        {
+            "cmd": "export",
+            "options": {},
+            "settings": host_ranks._encode_export_options(
+                core_snapshot.ExportOptions(cache=tmp_path / "cache")
+            ),
+        },
+        {"cmd": "close"},
+    ])
+    control = SimpleNamespace(
+        getsockname=lambda: ("127.0.0.1", 0),
+        getpeername=lambda: ("127.0.0.1", 12345),
+        close=lambda: None,
+    )
+    executor = SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(
+        host_ranks,
+        "_watch_until_closed",
+        lambda _s, _f, _r, *, cleanup=None: captured_cleanup.append(cleanup),
+    )
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda _addr: None)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: next(commands))
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(
+        host_ranks,
+        "receive_assignment",
+        lambda _ctrl: {
+            "store": ("127.0.0.1", 29500),
+            "config": SimpleNamespace(),
+            "prepare": lambda *_a, **_kw: _FakeModel(),
+            "exporting": False,
+        },
+    )
+    monkeypatch.setattr(host_ranks, "send_export_sources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(host_ranks, "_release_exported_rank_resources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(checkpoint_source, "token", lambda _path: b"t" * 32)
+    monkeypatch.setattr(checkpoint_source, "RemoteSource", _FailingCloseSource)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: object())
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(NativeExportStage=_FakeStage))
+    monkeypatch.setattr(runtime_core, "export_model", fake_export_model)
+
+    host_ranks.serve_peer(
+        control, executor, 1, 2, hub_cache=tmp_path / "hub",
+        export_staging=peer_staging, core_cache=tmp_path / "core_cache", identity="id",
+    )
+    assert len(source_close_calls) == 2
+    assert list(peer_staging.iterdir()) == []
+
+
+@pytest.mark.parametrize("ordering", ["main_first", "watchdog_first"])
+def test_serve_peer_concurrent_teardown_and_watchdog_exit_completes_stage_removal(tmp_path, ordering):
+    """Neither serve_peer's main thread nor its watchdog can os._exit(1) mid-deletion."""
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    peer_staging = tmp_path / "peer_staging"
+    peer_staging.mkdir()
+    trigger_file = tmp_path / "trigger.flag"
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    peer_script = f"""
+import contextlib, os, shutil, socket, sys, tempfile, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+import torch.distributed as dist
+from ignition.preparation import checkpoint_source, core_snapshot, host_ranks, runtime_core
+
+ordering = {ordering!r}
+tmp_root = Path({str(tmp_path)!r})
+peer_staging = Path({str(peer_staging)!r})
+trigger_file = Path({str(trigger_file)!r})
+watchdog_entered_rmtree = threading.Event()
+real_rmtree = shutil.rmtree
+
+def slow_rmtree(path, *args, **kwargs):
+    target = Path(path)
+    if ordering == "watchdog_first" and ".aborted." in target.name:
+        watchdog_entered_rmtree.set()
+        time.sleep(0.35)
+    return real_rmtree(path, *args, **kwargs)
+
+shutil.rmtree = slow_rmtree
+
+class FakeStage:
+    def __init__(self, destination, staging, cache):
+        self.dir = Path(tempfile.mkdtemp(prefix=".flare-export-", dir=peer_staging))
+        blob = self.dir / "peer-cache" / "blobs" / "shard.bin"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"B" * (1 << 16))
+        self.path = str(self.dir)
+
+    def rank_path(self, rank):
+        return str(self.dir / f"rank-{{rank}}.json")
+
+    def close(self):
+        if ordering == "main_first":
+            trigger_file.write_text("main_in_stage_close")
+            time.sleep(0.35)
+        real_rmtree(self.dir, ignore_errors=True)
+
+class FakeSource:
+    channel_stats = ()
+    stats = {{"payload_bytes": 0}}
+    streams = 1
+    def __init__(self, *a, **kw): pass
+    def activate(self): return contextlib.nullcontext(tmp_root / "snapshot")
+    def finish(self, *, keep_transport=False): pass
+    def report(self): return {{"transport": "test", "payload_seconds": 0.0, "payload_gbps": 0.0}}
+    def close_transport(self): pass
+    def close(self): pass
+
+class FakeModel:
+    memory_report = {{}}
+    def manifest(self): pass
+    def close(self): pass
+
+def fake_export_model(*_a, **_kw):
+    if ordering == "main_first":
+        raise RuntimeError("simulated export failure before peer disconnect")
+    trigger_file.write_text("ready_for_disconnect")
+    assert watchdog_entered_rmtree.wait(timeout=10.0), "watchdog did not start rmtree"
+    raise RuntimeError("simulated control EOF while watchdog is deleting tombstone")
+
+commands = iter([
+    {{"cmd": "checkpoint-source", "repository": "repo", "revision": "rev"}},
+    {{
+        "cmd": "export",
+        "options": {{}},
+        "settings": host_ranks._encode_export_options(
+            core_snapshot.ExportOptions(cache=tmp_root / "cache")
+        ),
+    }},
+])
+control = socket.create_connection(("127.0.0.1", {port}), timeout=10.0)
+executor = SimpleNamespace(close=lambda: None)
+
+host_ranks._use_interface = lambda _addr: None
+host_ranks.receive_json = lambda _ctrl: next(commands)
+host_ranks.send_json = lambda _ctrl, _msg: None
+host_ranks.receive_assignment = lambda _ctrl: {{
+    "store": ("127.0.0.1", 29500),
+    "config": SimpleNamespace(),
+    "prepare": lambda *_a, **_kw: FakeModel(),
+    "exporting": False,
+}}
+host_ranks.send_export_sources = lambda *_a, **_kw: None
+host_ranks._release_exported_rank_resources = lambda *_a, **_kw: None
+checkpoint_source.token = lambda _path: b"t" * 32
+checkpoint_source.RemoteSource = FakeSource
+dist.TCPStore = lambda *a, **kw: object()
+dist.init_process_group = lambda *a, **kw: None
+dist.destroy_process_group = lambda: None
+sys.modules["flare_heliopause"] = SimpleNamespace(NativeExportStage=FakeStage)
+runtime_core.export_model = fake_export_model
+
+host_ranks.serve_peer(
+    control, executor, 1, 2, hub_cache=tmp_root / "hub",
+    export_staging=peer_staging, core_cache=tmp_root / "core_cache", identity="id",
+)
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{Path(__file__).resolve().parents[2]}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", peer_script],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    conn = None
+    try:
+        server.settimeout(10.0)
+        conn, _ = server.accept()
+        deadline = time.monotonic() + 10.0
+        while not trigger_file.exists():
+            assert time.monotonic() < deadline, "peer did not reach race trigger point"
+            assert proc.poll() is None, f"peer exited early: {proc.communicate()}"
+            time.sleep(0.01)
+
+        # Close control socket to wake _watch_until_closed while the peer is mid-teardown / exporting.
+        conn.shutdown(socket.SHUT_RDWR)
+        conn.close()
+        conn = None
+
+        stdout, stderr = proc.communicate(timeout=10.0)
+        assert proc.returncode == 1, f"expected exit 1, got {proc.returncode}; out={stdout!r}; err={stderr!r}"
+        assert list(peer_staging.iterdir()) == [], f"leftover staging entries: {list(peer_staging.iterdir())}"
+    finally:
+        if conn is not None:
+            conn.close()
+        server.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=5)

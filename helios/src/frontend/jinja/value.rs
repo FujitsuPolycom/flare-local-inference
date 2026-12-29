@@ -5,6 +5,7 @@
  */
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -277,6 +278,13 @@ impl<'a> Value<'a> {
     pub fn mapping(&self) -> bool {
         matches!(self, Self::Object(_) | Self::Map(_))
     }
+    pub fn contains_key(&self, key: &Self) -> bool {
+        match self {
+            Self::Object(v) => key.as_str().is_some_and(|k| v.contains_key(k)),
+            Self::Map(v) => v.iter().any(|(k, _)| k.equals(key)),
+            _ => false,
+        }
+    }
     pub fn sequence(&self) -> bool {
         matches!(self, Self::Array(_) | Self::List(_)) || self.as_str().is_some()
     }
@@ -420,7 +428,7 @@ impl<'a> Value<'a> {
                 v.write_repr(output);
             }
             output.push(']');
-        } else if matches!(self, Self::Loop(_) | Self::Macro(_)) {
+        } else if matches!(self, Self::Loop(_) | Self::Macro(_) | Self::Builtin) {
             output.push_str("<object>");
         } else {
             self.write(output);
@@ -492,6 +500,15 @@ impl<'a> Value<'a> {
             (Self::Int(a), Self::UInt(b)) | (Self::UInt(b), Self::Int(a)) => {
                 return u64::try_from(*a).ok() == Some(*b);
             }
+            (Self::Bool(a), Self::UInt(b)) | (Self::UInt(b), Self::Bool(a)) => {
+                return (*a as u64) == *b;
+            }
+            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => {
+                return i64_eq_f64(*a, *b);
+            }
+            (Self::UInt(a), Self::Float(b)) | (Self::Float(b), Self::UInt(a)) => {
+                return u64_eq_f64(*a, *b);
+            }
             _ => {}
         }
         if let (Some(a), Some(b)) = (self.as_str(), other.as_str()) {
@@ -502,13 +519,76 @@ impl<'a> Value<'a> {
         }
         if matches!(
             (self, other),
-            (Self::None, Self::None) | (Self::Undefined, Self::Undefined)
+            (Self::None, Self::None)
+                | (Self::Undefined, Self::Undefined)
+                | (Self::Builtin, Self::Builtin)
         ) {
             return true;
         }
-        if (self.sequence() && other.sequence()) || (self.mapping() && other.mapping()) {
-            return self.to_json().ok() == other.to_json().ok();
+        match (self, other) {
+            (Self::Macro(a), Self::Macro(b)) => return a == b,
+            (Self::Loop(a), Self::Loop(b)) => return Rc::ptr_eq(a, b),
+            (Self::Namespace(a), Self::Namespace(b)) => return Rc::ptr_eq(a, b),
+            (Self::Array(a), Self::Array(b)) => {
+                return a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| Self::json(x).equals(&Self::json(y)));
+            }
+            (Self::List(a), Self::List(b)) => {
+                return a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.equals(y));
+            }
+            (Self::Array(a), Self::List(b)) | (Self::List(b), Self::Array(a)) => {
+                return a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| Self::json(x).equals(y));
+            }
+            (Self::Object(a), Self::Object(b)) => {
+                return a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, va)| b.get(k).is_some_and(|vb| Self::json(va).equals(&Self::json(vb))));
+            }
+            (Self::Object(obj), Self::Map(map)) | (Self::Map(map), Self::Object(obj)) => {
+                let Some(entries) = map_entries(map) else {
+                    return false;
+                };
+                return entries.len() == obj.len()
+                    && entries
+                        .iter()
+                        .all(|(k, vm)| obj.get(*k).is_some_and(|vo| vm.equals(&Self::json(vo))));
+            }
+            (Self::Map(a), Self::Map(b)) => {
+                let (Some(a), Some(b)) = (map_entries(a), map_entries(b)) else {
+                    return false;
+                };
+                return a.len() == b.len()
+                    && a.iter().all(|(k, va)| b.get(k).is_some_and(|vb| va.equals(vb)));
+            }
+            _ => {}
         }
         false
     }
+}
+
+fn i64_eq_f64(i: i64, f: f64) -> bool {
+    f.is_finite()
+        && f.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&f)
+        && (f as i64) == i
+}
+
+fn u64_eq_f64(u: u64, f: f64) -> bool {
+    f.is_finite()
+        && f.fract() == 0.0
+        && (0.0_f64..18_446_744_073_709_551_616.0_f64).contains(&f)
+        && (f as u64) == u
+}
+
+fn map_entries<'m, 'a>(
+    pairs: &'m [(Value<'a>, Value<'a>)],
+) -> Option<HashMap<&'m str, &'m Value<'a>>> {
+    let mut entries = HashMap::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        entries.insert(k.as_str()?, v);
+    }
+    Some(entries)
 }

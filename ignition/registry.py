@@ -689,8 +689,10 @@ def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_b
     scale = stored_bytes / qualified.stored_bytes
     return replace(qualified, repository=repository, revision=revision, stored_bytes=stored_bytes,
                    device_bytes=round(qualified.device_bytes * scale),
-                   scale_compressed_device_bytes={encoding: round(size * scale)
+                   scale_compressed_device_bytes={encoding: max(1, round(size * scale))
                        for encoding, size in qualified.scale_compressed_device_bytes.items()},
+                   online_quantized_device_bytes={scope: max(1, round(size * scale))
+                       for scope, size in qualified.online_quantized_device_bytes.items()},
                    mapped_host_bytes=round(qualified.mapped_host_bytes * scale),
                    expansion_bytes=round(qualified.expansion_bytes * scale))
 

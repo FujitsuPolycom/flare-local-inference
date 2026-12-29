@@ -24,25 +24,40 @@ pub struct LoadedSession {
 }
 
 impl LoadedSession {
-    pub fn new(mut owner: NativeModel, config: serde_json::Value) -> Result<Self> {
-        if owner.cluster().is_some() {
-            return Err("an owned local session requires every model rank in this process".into());
+    pub fn new(
+        mut owner: NativeModel,
+        config: serde_json::Value,
+    ) -> std::result::Result<Self, StartFailure> {
+        let build = (|| -> Result<(ExecutionManifest, Option<RankPeers>, Bootstrap)> {
+            if owner.cluster().is_some() {
+                return Err(
+                    "an owned local session requires every model rank in this process".into(),
+                );
+            }
+            let mut manifests = owner.manifests()?.into_iter();
+            let manifest = manifests.next().ok_or("loaded core has no rank")?;
+            let remaining: Vec<_> = manifests.collect();
+            let peers = (!remaining.is_empty()).then_some(RankPeers::Threads(remaining));
+            let preloaded = owner.take_preloaded_frontend();
+            let mut bootstrap =
+                Bootstrap::load_with_preloaded(&config.to_string(), &manifest, preloaded)?;
+            bootstrap.server.log_to_stderr = false;
+            Ok((manifest, peers, bootstrap))
+        })();
+        match build {
+            Ok((manifest, peers, bootstrap)) => Ok(Self {
+                manifest,
+                peers,
+                bootstrap,
+                graph_cost_cache: None,
+                owner,
+            }),
+            Err(message) => {
+                // Drop borrowed manifest/peer/frontend bindings before confirming GPU drain.
+                let drained = owner.teardown().is_ok();
+                Err(StartFailure { message, drained })
+            }
         }
-        let mut manifests = owner.manifests()?.into_iter();
-        let manifest = manifests.next().ok_or("loaded core has no rank")?;
-        let remaining: Vec<_> = manifests.collect();
-        let peers = (!remaining.is_empty()).then_some(RankPeers::Threads(remaining));
-        let preloaded = owner.take_preloaded_frontend();
-        let mut bootstrap =
-            Bootstrap::load_with_preloaded(&config.to_string(), &manifest, preloaded)?;
-        bootstrap.server.log_to_stderr = false;
-        Ok(Self {
-            manifest,
-            peers,
-            bootstrap,
-            graph_cost_cache: None,
-            owner,
-        })
     }
 
     /// Supply the application's cache directory for authenticated single-device and

@@ -529,6 +529,15 @@ impl PrefixCheckpointCache {
         }
     }
 
+    fn weighted_miss_cost_ns(&self, node: &Checkpoint, role_preserving: bool) -> u128 {
+        let miss = u128::from(self.miss_cost_ns(node, role_preserving));
+        if node.reused {
+            miss * REUSE_PRIORITY_MULTIPLIER
+        } else {
+            miss
+        }
+    }
+
     /// GDSF eviction priority (ns per freed VRAM page, smallest evicted first).
     pub(crate) fn gdsf_priority(
         &self,
@@ -536,18 +545,12 @@ impl PrefixCheckpointCache {
         role_preserving: bool,
         freeable_snapshot_pages: Option<usize>,
     ) -> u128 {
-        let miss = self.miss_cost_ns(node, role_preserving);
-        if miss == 0 {
+        let cost = self.weighted_miss_cost_ns(node, role_preserving);
+        if cost == 0 {
             return 0;
         }
-        let mult = if node.reused {
-            REUSE_PRIORITY_MULTIPLIER
-        } else {
-            1
-        };
         let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
-        let density = u128::from(miss).saturating_mul(mult) / freed;
-        node.clock_base_l.saturating_add(density)
+        node.clock_base_l.saturating_add(cost / freed)
     }
 
     #[cfg(test)]
@@ -2028,6 +2031,20 @@ impl PrefixCheckpointCache {
                     .only_child
                     .and_then(|child_id| self.nodes.get(&child_id))
                     .is_some_and(|child| child.role >= node.role))
+    }
+
+    /// Mandatory pressure can schedule retirement before a last-use fence.
+    /// Visit descendants first even when a split gives a parent a newer ID.
+    pub(crate) fn page_owners(&self) -> impl Iterator<Item = (&Checkpoint, u128, u128, bool)> {
+        self.nodes_by_depth
+            .iter()
+            .rev()
+            .map(|&(_, id)| &self.nodes[&id])
+            .filter(|node| Self::is_eviction_candidate(node))
+            .map(|node| {
+                let miss = self.weighted_miss_cost_ns(node, false);
+                (node, node.clock_base_l, miss, self.is_role_preserving(node))
+            })
     }
 
     fn eligible_eviction_candidates(

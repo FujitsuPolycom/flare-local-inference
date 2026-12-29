@@ -127,6 +127,15 @@ def test_guard_pickler_preserves_guarded_tensor_user_attributes_only(use_fake):
     assert isinstance(omitted, _Missing)
 
 
+def test_guard_pickler_preserves_lazy_view_flags():
+    base = torch.tensor([1 + 2j, 3 - 4j])
+    views = (base, base.conj(), base.conj().imag, torch._neg_view(base.conj()))
+    restored = _roundtrip_guard(views, guard_tree_values={id(view): view for view in views})
+    for source, target in zip(views, restored, strict=True):
+        assert (target.is_conj(), target.is_neg()) == (source.is_conj(), source.is_neg())
+        assert target.stride() == source.stride()
+
+
 class _EmptySentinel:
     def __init__(self, tag):
         self.tag = tag

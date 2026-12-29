@@ -19,8 +19,8 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 | `POST /v1/embeddings` | String, string array, or (when `allow_pretokenized` is enabled) token-ID array(s), optional `encoding_format` (`float` or `base64`), Matryoshka `dimensions`, `core_parameters` | OpenAI-compatible embedding list with float32 or base64 vectors and token usage |
 | `POST /v1/rerank` / `POST /rerank` | Query string, document strings or `{"text": ...}` objects, optional `top_n`, `return_documents` (default `true`), `instruct`, `core_parameters` | Relevance-sorted document scores with optional document echo and token usage |
-| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
-| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
+| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
@@ -313,9 +313,19 @@ offload, and async-transfer series. Key invariants:
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
   counts exclude the descriptor used to read procfs. Each series is omitted when
   its source is unavailable; the JSON metrics snapshot has no process fields.
-- **Queue, lookup, and admission counters/gauges.**
-  `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
-  lookups, paired with `flare_cache_reused_tokens_total`),
+- **Queue, lookup, and admission metrics.**
+  `flare_cache_lookups_total` counts GPU prefix lookups at scheduler slot
+  assignment, including readmissions and assignments rolled back during
+  input setup. `flare_cache_hits_total` includes one-token matches.
+  `flare_cache_lookup_tokens_total` and `flare_cache_reused_tokens_total`
+  count the tokens offered and matched across those assignments.
+  The Prometheus histogram `flare_admission_gpu_prefix_tokens` records the
+  GPU-resident match once at the first successful text admission with a
+  lookup, excluding any pending host extension. Prompt scoring bypasses
+  lookup. Bucket `le="0"` counts misses and `le="1"` includes one-token
+  matches. Subtract the latter from `_count` to count longer matches.
+
+  Other admission metrics include
   `flare_pending_requests` (waiting for first admission),
   `flare_parked_requests` (live RAII count of requests waiting for readmission
   after preemption, reasoning budget cut, speculative-grammar transition, TML
@@ -479,9 +489,11 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   finishes VMM remap and channel startup) before restarting persistent workers,
   and resumes HTTP admission if sleep paused it (preserving any explicit
   `Server::pause_admission()`). If CUDA memory allocation fails with OOM during
-  wake, newly mapped ranges roll back cleanly and backups stay intact so
-  `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
-  awake.
+  wake and rollback drains and unmaps newly staged ranges cleanly, backups stay
+  intact so `POST /v1/wake_up` can be retried once VRAM is free; if rollback
+  drain or unmap fails, the rank is poisoned (with staged mappings retained on
+  an unconfirmed drain) and the server must be restarted. Idempotent when
+  already awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
@@ -605,6 +617,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   is not valid JSON as a string, while rejecting unknown `type` attributes,
   valid JSON values mismatching their declared `type`, duplicate keys, and
   invalid JSON in a whole argument document (including XTML `<|open|>json`).
+  In an XTML response channel, any genuine control-token sequence other than
+  `<|close|>response<|sep|>` (and a dropped stray `<|close|>think<|sep|>`)
+  fails output parsing without emitting control bytes, natural EOS rejects
+  trailing incomplete control sequences, and output limits or user stops
+  discard partial trailing control prefixes; literal marker text without
+  control tokens stays ordinary content.
 - **Delimiters & termination.** Single-token reasoning delimiters (`<think>`,
   `</think>`, `</mm:think>`, `<channel|>`, contract tokens) toggle only on that
   token ID (never ordinary text pieces, including under grammars); multi-token
@@ -618,7 +636,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   report `tool_calls`/`tool_use`, string stops report Messages `stop_sequence`,
   and other stops/EOS report `stop`/`end_turn`/`completed`. Stops/EOS on the
   final allowed token win over output limit; `ignore_eos` or page exhaustion
-  reports the limit reason.
+  reports the limit reason. When a string stop matches inside a protocol
+  control token, the clipped control prefix and its logprob entry are omitted
+  instead of emitted as ordinary text.
 - **`tool_choice`, parallelism, and result ordering.** Supports `"auto"`
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
@@ -633,14 +653,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   named calls during generation even for non-strict tools. Non-strict arguments
   still stream without schema validation. With DSML and `DELIMITED_ARGS_JSON`,
   optional reasoning and whitespace may precede a forced call, but prose and
-  EOS cannot. In `"auto"` mode, prose may introduce a call unless an answer
-  format is set. A forced choice alone does not add a grammar for assistant
-  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 starts
-  (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML blocks
-  (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM, or
-  DSML selected tool names outside the wire identifier set (quotes, angle
-  brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
-  which fall back to unconstrained generation with post-completion validation.
+  EOS cannot. In `"auto"` mode, prose may introduce a call without an answer
+  constraint; with `DELIMITED_ARGS_JSON`, Lark-constrained prose may also
+  precede a call (as well as tool-only and answer-only turns), while JSON
+  answers (`json_object` or `json_schema`) remain terminal. A forced choice
+  alone does not add a grammar for assistant continuations, custom token stops,
+  `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content` or
+  `OutputStart::ToolBody`), pre-opened DSML blocks (`OutputStart::ToolBody`),
+  Lark answers on DSML, Qwen/ChatML, and GLM, or DSML selected tool names
+  outside the wire identifier set (quotes, angle brackets, `&`, `\`, `｜`,
+  whitespace, control characters, or >256 bytes), which fall back to
+  unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
@@ -814,8 +837,12 @@ bypass generation admission slots.
 validation unconditionally and API key authentication when configured, bounded
 by `max_body_bytes` per frame/message). Concurrent WebSocket connections are
 capped at `(max_connections / 2).clamp(16, 256)` (`429` `rate_limit_error` when
-full), and idle sockets receive a WebSocket `Ping` after `60 s` and close if no
-`Pong` or client frame arrives within `30 s` (`helios/src/server/websocket.rs`).
+full), idle sockets send a WebSocket `Ping` after `60 s` (bounded by `30 s` to
+send and `30 s` to receive a `Pong` or client frame before closing), ordinary
+outbound writes rely on the listener's lazy `60 s` write timeout
+(`TrackedStream`), post-terminal delivery drain waits up to `30 s` before
+closing a stalled socket, and `Close` frame writes and flushes use a `1 s`
+bound (`helios/src/server/websocket.rs`).
 Clients send `{"type": "response.create",
 ...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
 JSON event stream (`response.created` through `response.completed`,
@@ -963,8 +990,9 @@ supported.
 - **Grammars & stops.** JSON Schema (`response_format`, `text.format`,
   `output_config.format`) and Lark `grammar` constrain final answers while
   permitting reasoning and tool calls (conversational JSON forwards
-  `json_schema` or `response_format = "json_object"` natively when a Jinja
-  template renders it—or `response_format = "json_object"` on native DeepSeek
+  `json_schema`, an OpenAI `response_format` JSON-schema mapping for object
+  schemas, or `response_format = "json_object"` natively when a Jinja template
+  renders it—or `response_format = "json_object"` on native DeepSeek
   encoders—and otherwise injects schema + JSON-only instruction into the system
   prompt). Schema nodes may be booleans or objects whose keys belong to the
   closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with
@@ -1101,11 +1129,20 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `unsupported_feature`), `output_format` (`png`, `jpeg`, `webp`; PNG and WebP
   preserve RGBA alpha when the core emits `IMAGE_RGBA_U8`, while JPEG drops
   alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
-  `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
-  top-level numeric aliases for any declared parameter name, such as
-  `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
-  (`quality`, `style`, `background`, `moderation`, `partial_images`,
-  `input_fidelity`) return HTTP 400 `unsupported_feature`.
+  `partial_images` (`0..=3`, requires `stream: true` and a core advertising
+  `flare.preview_images`, emitting `image_generation.partial_image` SSE frames
+  carrying `type`, `index`, `partial_image_index`
+  (`0..min(partial_images, num_inference_steps)`), `step`, `total_steps`,
+  `b64_json`, `created_at`, `size` (the preview `WxH` dimensions), and
+  `output_format`), `seed`,
+  `num_inference_steps`, and core-declared `core_parameters` (plus top-level
+  numeric aliases for any declared parameter name, such as `guidance_scale` and
+  `true_cfg_scale`). Unsupported OpenAI Images fields (`quality`, `style`,
+  `background`, `moderation`, `input_fidelity`) return HTTP 400
+  `unsupported_feature`; `partial_images > 0` returns HTTP 400
+  `unsupported_feature` on cores without `flare.preview_images` and HTTP 400
+  `invalid_request` when `stream` is not `true` or the value is outside
+  `0..=3`.
 - **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
   (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
   `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
@@ -1118,9 +1155,11 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   prepared resolution nearest the first input image's dimensions. Input images
   exceeding prepared vision patch capacity or the remaining diffusion prompt
   token budget are bicubically downscaled while preserving aspect ratio.
-  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
-  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
-  return HTTP 400 `unsupported_feature`.
+  Supports `partial_images` (`0..=3`) under the same streaming and
+  `flare.preview_images` rules as `/v1/images/generations`, emitting
+  `image_edit.partial_image` SSE frames. Nonempty `mask` inputs and unsupported
+  OpenAI Images fields (`quality`, `style`, `background`, `moderation`,
+  `input_fidelity`) return HTTP 400 `unsupported_feature`.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a

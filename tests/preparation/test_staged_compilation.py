@@ -197,6 +197,55 @@ def test_rebase_view_and_carry_cpu_and_fake():
         assert fr.device == fbig.device
 
 
+@pytest.mark.parametrize("fake", [False, True])
+def test_rebase_preserves_lazy_views_and_shared_storage(fake):
+    with FakeTensorMode() if fake else nullcontext():
+        base = torch.tensor([[0j, 0j], [1 + 2j, 3 - 4j]])[1]
+        views = (base, base.conj(), base.imag, base.conj().imag, torch._neg_view(base.conj()))
+        carry = _rebase_carry(views)
+        storage = carry[0].untyped_storage()._cdata
+        assert carry[1].untyped_storage()._cdata == carry[4].untyped_storage()._cdata == storage
+        assert carry[2].untyped_storage()._cdata == carry[3].untyped_storage()._cdata
+        for view, carried in zip(views, carry, strict=True):
+            for rebased in (rebase_view(view), carried):
+                assert isinstance(rebased, FakeTensor) == fake
+                assert rebased.storage_offset() == 0
+                assert rebased.stride() == view.stride()
+                assert (rebased.is_conj(), rebased.is_neg()) == (view.is_conj(), view.is_neg())
+                if not fake:
+                    assert rebased.data_ptr() == view.data_ptr()
+                    torch.testing.assert_close(rebased, view, rtol=0, atol=0)
+
+
+def test_stage_specs_preserve_lazy_views_in_worker_and_local_examples():
+    from ignition.preparation.forward_metadata import dumps, loads
+
+    specs = (StageTensorSpec((2,), torch.complex64, "cpu", is_conj=True),
+             StageTensorSpec((2,), torch.float32, "cpu", stride=(2,), is_neg=True),
+             StageTensorSpec((2,), torch.complex64, "cpu", is_conj=True, is_neg=True))
+    mode = FakeTensorMode()
+    payload = loads(dumps(aot._StageCompilePayload(None, specs)))
+    for spec, direct, worker in zip(specs, loads(dumps(specs)), payload.example_args, strict=True):
+        for tensor in (spec.to_fake(mode), direct, worker):
+            assert isinstance(tensor, FakeTensor)
+            assert (tensor.is_conj(), tensor.is_neg()) == (spec.is_conj, spec.is_neg)
+            assert tensor.stride() == (spec.stride or (1,))
+
+
+def test_stage_metadata_without_view_flags_loads_plain():
+    import pickle
+    from ignition.preparation.forward_metadata import _restore_stage_payload, loads
+
+    class LegacyPayload:
+        def __reduce__(self):
+            spec = ("__flare_stage_spec__", (2,), None, torch.complex64, torch.device("cpu"), False)
+            return _restore_stage_payload, (None, (spec,))
+
+    (tensor,) = loads(pickle.dumps(LegacyPayload())).example_args
+    assert isinstance(tensor, FakeTensor)
+    assert not tensor.is_conj() and not tensor.is_neg()
+
+
 def test_namespace_exclude_shares_cache_root(tmp_path):
     cache_a = ForwardCache.__new__(ForwardCache)
     cache_a._namespace = {"model": "qwen38", "tiered_moe_offload": "off", "tp": 1}

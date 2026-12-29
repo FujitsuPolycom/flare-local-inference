@@ -34,11 +34,13 @@ mod engram;
 mod event_tests;
 mod format;
 pub use format::{
-    CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, CU_STREAM_MEM_OP_BARRIER,
-    CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
+    CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH, CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT,
+    CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+    CU_STREAM_MEM_OP_BARRIER, CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
     CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
     CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
-    is_valid_edge_annotation, kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment,
+    is_valid_edge_annotation, kernel_cluster_size_from_bytes,
+    required_cluster_dims_from_attributes, validate_batch_mem_op_alignment,
     validate_batch_mem_op_entry, validate_batch_mem_op_header,
 };
 pub mod host;
@@ -75,6 +77,28 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+/// Per-thread stack bounds for relinking, computed by the ELF64 analysis used at core load.
+/// `None` marks an unbounded call tree or one that reaches the driver's external `vprintf`.
+/// Helios retains the caller's stack requirement in the latter case but suppresses lowering
+/// `CU_LIMIT_STACK_SIZE`. `Err` indicates that analysis rejected the entire module.
+pub fn cubin_kernel_stack_needs(
+    image: &[u8],
+) -> std::result::Result<std::collections::HashMap<String, Option<u64>>, String> {
+    stack_limit::kernel_stack_needs(image).map(|needs| {
+        needs
+            .into_iter()
+            .map(|(symbol, need)| {
+                (
+                    symbol,
+                    need.filter(|need| !need.uses_vprintf).map(|need| need.bytes),
+                )
+            })
+            .collect()
+    })
+}
+/// Largest per-thread stack bytes of one kernel that automatic `CU_LIMIT_STACK_SIZE` sizing in
+/// core loading accepts; a larger statically bounded requirement fails core loading.
+pub const MAX_KERNEL_STACK_BYTES: u64 = stack_limit::MAX_STACK_LIMIT as u64;
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;
@@ -762,6 +786,50 @@ fn collect_unready_referencing_allocations(
         allocations: unready_allocs,
         intervals,
         fail_closed: false,
+    }
+}
+
+fn copy_range(span: BufferSpan, offset: usize, len: usize) -> Result<BufferSpan> {
+    if offset > span.nbytes || len > span.nbytes - offset {
+        return Err(invalid("copy range exceeds allocation"));
+    }
+    let start = span
+        .address
+        .checked_add(offset)
+        .ok_or_else(|| invalid("copy address overflow"))?;
+    start
+        .checked_add(len)
+        .ok_or_else(|| invalid("copy extent overflow"))?;
+    Ok(BufferSpan {
+        address: start,
+        nbytes: len,
+    })
+}
+
+#[test]
+fn allocation_copy_checks_offsets_and_address_overflow() {
+    let at = |address, offset, len| copy_range(BufferSpan { address, nbytes: 8 }, offset, len);
+    assert_eq!(at(4096, 5, 3).unwrap().address, 4101);
+    assert_eq!(at(4096, 8, 0).unwrap().address, 4104);
+    assert!(at(4096, 9, 0).is_err());
+    assert!(at(4096, 5, 4).is_err());
+    assert!(at(4096, 1, usize::MAX).is_err());
+    assert!(at(usize::MAX - 4, 5, 0).is_err());
+    assert!(at(usize::MAX - 4, 3, 2).is_err());
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn copy_range_matches_wide_extent_arithmetic() {
+    let (address, nbytes, offset, len): (usize, usize, usize, usize) = kani::any();
+    let relative_end = offset as u128 + len as u128;
+    let absolute_end = address as u128 + relative_end;
+    let valid = relative_end <= nbytes as u128 && absolute_end <= usize::MAX as u128;
+    let copied = copy_range(BufferSpan { address, nbytes }, offset, len);
+    assert_eq!(copied.is_ok(), valid);
+    if let Ok(range) = copied {
+        assert_eq!(range.address as u128, address as u128 + offset as u128);
+        assert_eq!(range.nbytes, len);
     }
 }
 
@@ -2719,26 +2787,7 @@ impl NativeResources {
                     (driver.function)(&mut handle, modules[&function.module], symbol.as_ptr()),
                 )?;
                 driver.check("cuFuncLoad", (driver.function_load)(handle))?;
-                for (index, expected) in function.parameter_sizes.iter().enumerate() {
-                    let (mut offset, mut size) = (0, 0);
-                    driver.check(
-                        "cuFuncGetParamInfo",
-                        (driver.parameter_info)(handle, index, &mut offset, &mut size),
-                    )?;
-                    if size != *expected {
-                        return Err(invalid("loaded kernel parameter layout differs from core"));
-                    }
-                }
-                let (mut offset, mut size) = (0, 0);
-                let status = (driver.parameter_info)(
-                    handle,
-                    function.parameter_sizes.len(),
-                    &mut offset,
-                    &mut size,
-                );
-                if status != 1 {
-                    return Err(invalid("loaded kernel parameter count differs from core"));
-                }
+                driver.check_parameters(handle, &function.parameter_sizes)?;
                 for [attribute, value] in &function.attributes {
                     driver.check(
                         "cuFuncSetAttribute",
@@ -2805,6 +2854,8 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
+                HashMap::new();
             for (graph_index, graph) in core.graphs.iter().enumerate() {
                 phase.check_cancelled()?;
                 if self.completed_early_tuning_graphs.contains(&graph.name) {
@@ -2892,8 +2943,6 @@ impl NativeResources {
                     .and_then(|exec| exec.grammar_delivery.as_ref())
                     .map(|gd| gd.ready_event.as_str());
                 let mut confirmed_max_cluster = 0u32;
-                let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
-                    HashMap::new();
                 let node_build_ctx = GraphNodeBuildContext {
                     driver: &driver,
                     rank: self.rank,
@@ -3915,6 +3964,22 @@ impl NativeResources {
         }
     }
 
+    /// Read a byte range into caller-owned storage. Drain and exclude replay as
+    /// for [`Self::download`]. An empty range may start at the allocation end.
+    pub fn download_into(&self, name: &str, offset: usize, dst: &mut [u8]) -> Result<()> {
+        self.with_copy_allocation(name, |span| {
+            self.read_span(copy_range(span, offset, dst.len())?, dst)
+        })
+    }
+
+    /// Replace a byte range with the same ordering as [`Self::upload`]. Bytes
+    /// outside the range retain their values. An empty range may start at the end.
+    pub fn upload_at(&self, name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.with_copy_allocation(name, |span| {
+            self.write_span(copy_range(span, offset, bytes.len())?, bytes)
+        })
+    }
+
     pub fn allocation(&self, name: &str) -> Result<BufferSpan> {
         let a = self
             .allocations
@@ -4623,6 +4688,40 @@ unsafe fn add_graph_node(
                     .collect::<Result<Vec<_>>>()?;
                 let mut pointers: Vec<_> =
                     storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
+                let count_compute_partition = ctx
+                    .partition_cluster
+                    .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
+                // Resolve compile-time `__cluster_dims__` before `cuGraphAddKernelNode_v2` so
+                // malformed grids or insufficient SM/alignment bounds report Helios's structured
+                // diagnostic (including `CPU_CODEC_HINT`) rather than an opaque driver `912`
+                // (`CUDA_ERROR_INVALID_CLUSTER_SIZE`) error.
+                let pre_node_compile_time_cluster = resolve_cached_required_cluster_dims(
+                    required_cluster_cache,
+                    function_handle as usize,
+                    has_explicit_cluster_dimension(attributes),
+                    || query_function_required_cluster_dims(driver, function_handle),
+                )?;
+                if let Some((dims, cluster_size)) = pre_node_compile_time_cluster {
+                    validate_grid_cluster_divisibility(
+                        ctx.graph_name,
+                        *grid,
+                        dims,
+                        ctx.effective_hint,
+                    )?;
+                    if count_compute_partition.is_none() {
+                        validate_ordered_cluster_size(
+                            OrderedKernelAttributeContext {
+                                graph_name: ctx.graph_name,
+                                partition_cluster: ctx.partition_cluster,
+                                avail_sms: ctx.avail_sms,
+                                scope: ctx.scope,
+                                effective_hint: ctx.effective_hint,
+                                compile_time_cluster: pre_node_compile_time_cluster,
+                            },
+                            cluster_size,
+                        )?;
+                    }
+                }
                 let mut params = KernelParams {
                     function: function_handle,
                     grid: *grid,
@@ -4643,9 +4742,6 @@ unsafe fn add_graph_node(
                         status,
                     )?;
                 }
-                let count_compute_partition = ctx
-                    .partition_cluster
-                    .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
                 let replay_attributes = kernel_attributes_for_replay(attributes);
                 let diag_node = KernelNodeDiagnosticContext {
                     rank: ctx.rank,
@@ -4677,10 +4773,13 @@ unsafe fn add_graph_node(
                             meta: RecordedAttributeMeta::from_recorded(attribute),
                         });
                     }
+                    let has_explicit_cluster = bound_attributes.iter().any(|attr| {
+                        attr.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION && attr.cluster.is_some()
+                    });
                     let compile_time_cluster = resolve_cached_required_cluster_dims(
                         required_cluster_cache,
                         function_handle as usize,
-                        &bound_attributes,
+                        has_explicit_cluster,
                         || query_function_required_cluster_dims(driver, function_handle),
                     )?;
                     let attr_ctx = KernelNodeAttributeContext {
@@ -4756,7 +4855,8 @@ unsafe fn add_graph_node(
                     // Unpartitioned loads, worker graphs, and structured-split
                     // partitions preserve recorded attribute order while proactively
                     // clamping cooperative grids (including cluster-aligned multiples)
-                    // without count-split probes.
+                    // and validating both explicit and compile-time required cluster
+                    // dimensions without count-split probes.
                     apply_ordered_kernel_node_attributes(
                         OrderedKernelAttributeContext {
                             graph_name: ctx.graph_name,
@@ -4764,27 +4864,13 @@ unsafe fn add_graph_node(
                             avail_sms: ctx.avail_sms,
                             scope: ctx.scope,
                             effective_hint: ctx.effective_hint,
+                            compile_time_cluster: pre_node_compile_time_cluster,
                         },
                         replay_attributes,
                         &mut params,
                         |blob| bind_blob_with_resolver(driver, blob, resolve_address),
                         |id, value| (driver.graph_attribute)(result, id, value.as_ptr().cast()),
                         |kernel_params, launch_too_large, regular_dims, preferred_dims| {
-                            let effective_regular = match regular_dims {
-                                Some(dims) => Some(dims),
-                                None => resolve_cached_required_cluster_dims(
-                                    required_cluster_cache,
-                                    function_handle as usize,
-                                    &[],
-                                    || {
-                                        query_function_required_cluster_dims(
-                                            driver,
-                                            function_handle,
-                                        )
-                                    },
-                                )?
-                                .map(|(dims, _)| dims),
-                            };
                             resolve_cooperative_launch_with_driver(
                                 driver,
                                 kernel_params,
@@ -4796,7 +4882,7 @@ unsafe fn add_graph_node(
                                 ctx.graph_name,
                                 symbol,
                                 ctx.effective_hint,
-                                effective_regular,
+                                regular_dims,
                                 preferred_dims,
                                 None,
                             )
@@ -5442,13 +5528,17 @@ unsafe fn execute_cold_wake_tuning_graph(
                     dynamic_shared.insert(fn_handle as usize, bytes as u32);
                     functions.insert(func.id, fn_handle);
                 }
-                // Validate every node's function, raise dynamic shared memory on demand (matching
-                // `add_graph_node`), and validate relocation targets before enqueuing GPU work so
-                // manifest or driver errors fail cleanly with `drained: true`.
+                // Validate every node's function, compile-time required cluster bounds,
+                // dynamic shared memory allowance (matching `add_graph_node`), and relocation
+                // targets before enqueuing GPU work so manifest or driver errors fail cleanly
+                // with `drained: true`.
+                let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
+                    HashMap::new();
                 for node in &decoded_nodes {
                     match node {
                         Node::Kernel {
                             function,
+                            grid,
                             shared,
                             arguments,
                             attributes,
@@ -5460,6 +5550,18 @@ unsafe fn execute_cold_wake_tuning_graph(
                                     cold_graph.name
                                 ))
                             })?;
+                            let compile_time_cluster = resolve_cached_required_cluster_dims(
+                                &mut required_cluster_cache,
+                                fn_handle as usize,
+                                false,
+                                || query_function_required_cluster_dims(driver, fn_handle),
+                            )?;
+                            validate_direct_tuning_kernel_cluster(
+                                &cold_graph.graph_header.name,
+                                *grid,
+                                ctx.device_sms,
+                                compile_time_cluster,
+                            )?;
                             let allowance = dynamic_shared
                                 .get_mut(&(fn_handle as usize))
                                 .ok_or_else(|| {
@@ -6225,10 +6327,6 @@ fn is_occupancy_relevant_launch_attribute(id: i32) -> bool {
             | CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
     )
 }
-const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: i32 = 11;
-const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: i32 = 12;
-const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: i32 = 13;
-
 #[derive(Clone, Copy)]
 struct KernelNodeAttributeContext<'a> {
     graph_name: &'a str,
@@ -6244,6 +6342,15 @@ struct OrderedKernelAttributeContext<'a> {
     avail_sms: u32,
     scope: &'a str,
     effective_hint: &'a str,
+    compile_time_cluster: Option<([u32; 3], u32)>,
+}
+
+fn has_explicit_cluster_dimension(attributes: &[format::Attribute]) -> bool {
+    attributes.iter().any(|attr| {
+        attr.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+            && attr.value.relocations.is_empty()
+            && matches!(cluster_dims_from_bytes(&attr.value.data), Ok(Some(_)))
+    })
 }
 
 fn resolve_required_cluster_dims_with(
@@ -6254,25 +6361,7 @@ fn resolve_required_cluster_dims_with(
         get_attr(CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT)?,
         get_attr(CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH)?,
     ];
-    if raw.iter().any(|&v| v < 0) {
-        return Err(invalid(format!(
-            "cuFuncGetAttribute returned negative required cluster dimensions {raw:?}"
-        )));
-    }
-    if raw == [0, 0, 0] {
-        return Ok(None);
-    }
-    if raw.contains(&0) {
-        return Err(invalid(format!(
-            "cuFuncGetAttribute returned partially zero required cluster dimensions {raw:?}"
-        )));
-    }
-    let dims = [raw[0] as u32, raw[1] as u32, raw[2] as u32];
-    let size = dims[0]
-        .checked_mul(dims[1])
-        .and_then(|xy| xy.checked_mul(dims[2]))
-        .ok_or_else(|| invalid("function required cluster dimension overflows u32"))?;
-    Ok(Some((dims, size)))
+    required_cluster_dims_from_attributes(raw)
 }
 
 unsafe fn query_function_required_cluster_dims(
@@ -6290,12 +6379,9 @@ unsafe fn query_function_required_cluster_dims(
 fn resolve_cached_required_cluster_dims(
     cache: &mut HashMap<usize, Option<([u32; 3], u32)>>,
     function_key: usize,
-    bound_attributes: &[BoundKernelAttribute],
+    has_explicit_cluster: bool,
     query_fn: impl FnOnce() -> Result<Option<([u32; 3], u32)>>,
 ) -> Result<Option<([u32; 3], u32)>> {
-    let has_explicit_cluster = bound_attributes
-        .iter()
-        .any(|attr| attr.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION && attr.cluster.is_some());
     if has_explicit_cluster {
         return Ok(None);
     }
@@ -6405,6 +6491,48 @@ struct ClusterAttrSpec {
     value: [u64; 8],
 }
 
+fn validate_direct_tuning_kernel_cluster(
+    graph_name: &str,
+    grid: [u32; 3],
+    device_sms: u32,
+    compile_time_cluster: Option<([u32; 3], u32)>,
+) -> Result<()> {
+    if let Some((dims, cluster_size)) = compile_time_cluster {
+        validate_grid_cluster_divisibility(graph_name, grid, dims, "")?;
+        if cluster_size > device_sms {
+            return Err(invalid(format!(
+                "graph {graph_name} kernel cluster size {cluster_size} exceeds device SM count {device_sms}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ordered_cluster_size(
+    ctx: OrderedKernelAttributeContext<'_>,
+    cluster_size: u32,
+) -> Result<()> {
+    if let Some(partition) = ctx.partition_cluster {
+        debug_assert!(
+            partition.compute_coscheduled.is_none() || partition.structured_split,
+            "count-based compute partitions must use apply_count_split_kernel_node_attributes"
+        );
+        validate_static_cluster_bounds(
+            ctx.graph_name,
+            "kernel cluster size",
+            " exceeds",
+            cluster_size,
+            partition,
+        )?;
+    } else if cluster_size > ctx.avail_sms {
+        return Err(invalid(format!(
+            "graph {} kernel cluster size {cluster_size} exceeds {} SM count {}{}",
+            ctx.graph_name, ctx.scope, ctx.avail_sms, ctx.effective_hint
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_ordered_kernel_node_attributes<'a>(
     ctx: OrderedKernelAttributeContext<'_>,
@@ -6422,7 +6550,7 @@ fn apply_ordered_kernel_node_attributes<'a>(
     mut check_status: impl FnMut(&format::Attribute, i32) -> Result<()>,
 ) -> Result<()> {
     let mut prepared = Vec::new();
-    let mut regular_cluster_dims: Option<[u32; 3]> = None;
+    let mut explicit_regular_cluster: Option<([u32; 3], u32)> = None;
     let mut preferred_cluster_dims_all = Vec::new();
     for attribute in replay_attributes {
         let bytes = bind(&attribute.value)?;
@@ -6430,7 +6558,7 @@ fn apply_ordered_kernel_node_attributes<'a>(
         let cluster_size = if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
             match cluster_dims_from_bytes(&bytes)? {
                 Some((dims, size)) => {
-                    regular_cluster_dims = Some(dims);
+                    explicit_regular_cluster = Some((dims, size));
                     Some(size)
                 }
                 None => None,
@@ -6445,9 +6573,13 @@ fn apply_ordered_kernel_node_attributes<'a>(
         };
         prepared.push((attribute, value, cluster_size));
     }
-    // Validate recorded grid divisibility for explicit regular and effective preferred cluster
-    // dimensions BEFORE cooperative clamping so clamping can never turn a malformed recorded grid
-    // (for example [42, 1, 1] with cluster [4, 1, 1] clamped at capacity 40) into an accepted grid.
+    let regular_cluster_dims = explicit_regular_cluster
+        .or(ctx.compile_time_cluster)
+        .map(|(dims, _)| dims);
+    // Validate recorded grid divisibility for explicit or compile-time regular cluster dimensions
+    // and effective preferred cluster dimensions BEFORE cooperative clamping or attribute
+    // mutation so clamping can never turn a malformed recorded grid (for example [42, 1, 1] with
+    // cluster [4, 1, 1] clamped at capacity 40) into an accepted grid.
     if let Some(reg_dims) = regular_cluster_dims {
         validate_recorded_cluster_grid_divisibility(
             ctx.graph_name,
@@ -6457,28 +6589,22 @@ fn apply_ordered_kernel_node_attributes<'a>(
             ctx.effective_hint,
         )?;
     }
-    let preferred_cluster_dims = preferred_cluster_dims_all.last().copied();
-    for (attribute, value, cluster_size) in prepared {
+    // Validate static cluster SM/alignment bounds for both explicit and compile-time cluster
+    // dimensions before mutating the CUDA graph node, including non-cooperative kernels with no
+    // recorded launch attributes.
+    for &(_, _, cluster_size) in &prepared {
         if let Some(cluster_size) = cluster_size {
-            if let Some(partition) = ctx.partition_cluster {
-                debug_assert!(
-                    partition.compute_coscheduled.is_none() || partition.structured_split,
-                    "count-based compute partitions must use apply_count_split_kernel_node_attributes"
-                );
-                validate_static_cluster_bounds(
-                    ctx.graph_name,
-                    "kernel cluster size",
-                    " exceeds",
-                    cluster_size,
-                    partition,
-                )?;
-            } else if cluster_size > ctx.avail_sms {
-                return Err(invalid(format!(
-                    "graph {} kernel cluster size {cluster_size} exceeds {} SM count {}{}",
-                    ctx.graph_name, ctx.scope, ctx.avail_sms, ctx.effective_hint
-                )));
-            }
+            validate_ordered_cluster_size(ctx, cluster_size)?;
         }
+    }
+    if explicit_regular_cluster.is_none()
+        && let Some((_, cluster_size)) = ctx.compile_time_cluster
+    {
+        validate_ordered_cluster_size(ctx, cluster_size)?;
+    }
+    let preferred_cluster_dims =
+        regular_cluster_dims.and_then(|_| preferred_cluster_dims_all.last().copied());
+    for (attribute, value, _) in prepared {
         let mut status = set_attribute(attribute.id, &value);
         if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
             && value[0] as u32 != 0
@@ -9860,7 +9986,7 @@ mod peer_usage_tests {
             cluster: Some(([4, 1, 1], 4)),
             meta: RecordedAttributeMeta::default(),
         }];
-        let ct_a = resolve_cached_required_cluster_dims(&mut cache, 0x1001, &func_a_attrs, || {
+        let ct_a = resolve_cached_required_cluster_dims(&mut cache, 0x1001, true, || {
             unreachable!("explicit attribute 4 skips function attribute query")
         })
         .unwrap();
@@ -9901,7 +10027,7 @@ mod peer_usage_tests {
         assert_eq!(confirmed_a, 4);
 
         let mut func_b_queries = 0usize;
-        let ct_b = resolve_cached_required_cluster_dims(&mut cache, 0x2002, &[], || {
+        let ct_b = resolve_cached_required_cluster_dims(&mut cache, 0x2002, false, || {
             func_b_queries += 1;
             resolve_required_cluster_dims_with(|attr| {
                 Ok(match attr {
@@ -9913,7 +10039,7 @@ mod peer_usage_tests {
         .unwrap();
         assert_eq!(ct_b, Some(([4, 1, 1], 4)));
         assert_eq!(func_b_queries, 1);
-        let ct_b_cached = resolve_cached_required_cluster_dims(&mut cache, 0x2002, &[], || {
+        let ct_b_cached = resolve_cached_required_cluster_dims(&mut cache, 0x2002, false, || {
             unreachable!("second lookup for same function must use cache")
         })
         .unwrap();
@@ -10517,6 +10643,7 @@ mod peer_usage_tests {
             avail_sms: 40,
             scope: "device",
             effective_hint: "",
+            compile_time_cluster: None,
         };
         let mut params_40 = KernelParams {
             function: null_mut(),
@@ -10579,6 +10706,7 @@ mod peer_usage_tests {
             avail_sms: 42,
             scope: "device",
             effective_hint: "",
+            compile_time_cluster: None,
         };
         for order in [[&coop_attr, &cluster_attr], [&cluster_attr, &coop_attr]] {
             let mut params = KernelParams {
@@ -10798,6 +10926,354 @@ mod peer_usage_tests {
     }
 
     #[test]
+    fn ordered_path_enforces_compile_time_cluster_bounds_divisibility_and_clamping() {
+        let mut coop_bytes = vec![0u8; 64];
+        coop_bytes[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        let coop_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+            value: Blob {
+                data: coop_bytes,
+                relocations: vec![],
+            },
+        };
+        let make_cluster_attr = |id: i32, dims: [u32; 3]| {
+            let mut data = vec![0u8; 64];
+            data[0..4].copy_from_slice(&dims[0].to_ne_bytes());
+            data[4..8].copy_from_slice(&dims[1].to_ne_bytes());
+            data[8..12].copy_from_slice(&dims[2].to_ne_bytes());
+            Attribute {
+                id,
+                value: Blob {
+                    data,
+                    relocations: vec![],
+                },
+            }
+        };
+        let pref6_attr =
+            make_cluster_attr(CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION, [6, 1, 1]);
+        let pref8_attr =
+            make_cluster_attr(CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION, [8, 1, 1]);
+        let mk_params = |grid: [u32; 3]| KernelParams {
+            function: null_mut(),
+            grid,
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+
+        // 1. Unpartitioned device rejects a non-cooperative compile-time __cluster_dims__ kernel
+        //    with zero launch attributes when cluster size exceeds device SM count.
+        let mut params = mk_params([8, 1, 1]);
+        let unpart_err = apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "decode",
+                partition_cluster: None,
+                avail_sms: 4,
+                scope: "device",
+                effective_hint: "",
+                compile_time_cluster: Some(([8, 1, 1], 8)),
+            },
+            std::iter::empty::<&Attribute>(),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("oversized compile-time cluster must fail before set_attr"),
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("rejected node must not update params"),
+            |_attr, _status| unreachable!("rejected node must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unpart_err.contains("kernel cluster size 8 exceeds device SM count 4"),
+            "{unpart_err}"
+        );
+
+        // 2. Structured-split compute partition rejects a non-cooperative compile-time cluster
+        //    wider than compute co-scheduled alignment, preserving CPU_CODEC_HINT.
+        let structured_partition = PartitionClusterContext {
+            avail_sms: 40,
+            compute_coscheduled: Some(4),
+            structured_split: true,
+            codec_hint: persistent_worker::CPU_CODEC_HINT,
+        };
+        let mut params = mk_params([16, 1, 1]);
+        let align_err = apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "prefill",
+                partition_cluster: Some(structured_partition),
+                avail_sms: 40,
+                scope: "partition",
+                effective_hint: persistent_worker::CPU_CODEC_HINT,
+                compile_time_cluster: Some(([8, 1, 1], 8)),
+            },
+            std::iter::empty::<&Attribute>(),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("oversized compile-time cluster must fail before set_attr"),
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("rejected node must not update params"),
+            |_attr, _status| unreachable!("rejected node must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            align_err.contains(
+                "kernel cluster size 8 exceeds compute partition co-scheduled alignment 4"
+            ),
+            "{align_err}"
+        );
+        assert!(
+            align_err.contains(persistent_worker::CPU_CODEC_HINT),
+            "{align_err}"
+        );
+
+        // 3. Worker Green Context partition rejects a compile-time cluster exceeding worker SMs.
+        let worker_partition = PartitionClusterContext {
+            avail_sms: 2,
+            compute_coscheduled: None,
+            structured_split: true,
+            codec_hint: "",
+        };
+        let mut params = mk_params([4, 1, 1]);
+        let worker_err = apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "worker",
+                partition_cluster: Some(worker_partition),
+                avail_sms: 2,
+                scope: "partition",
+                effective_hint: "",
+                compile_time_cluster: Some(([4, 1, 1], 4)),
+            },
+            std::iter::empty::<&Attribute>(),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("oversized worker cluster must fail before set_attr"),
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("rejected node must not update params"),
+            |_attr, _status| unreachable!("rejected node must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            worker_err.contains("kernel cluster size 4 exceeds partition SM count 2"),
+            "{worker_err}"
+        );
+
+        // 4. Non-divisible recorded grid for a compile-time cluster fails before setting
+        //    attributes or cooperative clamping.
+        let mut bad_grid = mk_params([42, 1, 1]);
+        let div_err = apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "decode",
+                partition_cluster: None,
+                avail_sms: 40,
+                scope: "device",
+                effective_hint: "",
+                compile_time_cluster: Some(([4, 1, 1], 4)),
+            },
+            std::iter::once(&coop_attr),
+            &mut bad_grid,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid recorded grid must fail before setting attributes"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid recorded grid must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid recorded grid must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid recorded grid must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            div_err.contains("not divisible by cluster dimensions [4, 1, 1]"),
+            "{div_err}"
+        );
+
+        // 5. Preferred cluster attribute paired with compile-time __cluster_dims__ enforces
+        //    both preferred-multiple and preferred-divisibility rules on non-cooperative nodes.
+        let mut bad_mult = mk_params([24, 1, 1]);
+        let mult_err = apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "decode",
+                partition_cluster: None,
+                avail_sms: 40,
+                scope: "device",
+                effective_hint: "",
+                compile_time_cluster: Some(([4, 1, 1], 4)),
+            },
+            std::iter::once(&pref6_attr),
+            &mut bad_mult,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid preferred multiple must fail before set_attr"),
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("rejected node must not update params"),
+            |_attr, _status| unreachable!("rejected node must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            mult_err.contains("positive integer multiples of regular cluster dimensions"),
+            "{mult_err}"
+        );
+
+        let mut bad_pref_grid = mk_params([36, 1, 1]);
+        let pref_grid_err = apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "decode",
+                partition_cluster: None,
+                avail_sms: 40,
+                scope: "device",
+                effective_hint: "",
+                compile_time_cluster: Some(([4, 1, 1], 4)),
+            },
+            std::iter::once(&pref8_attr),
+            &mut bad_pref_grid,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid preferred grid must fail before set_attr"),
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("rejected node must not update params"),
+            |_attr, _status| unreachable!("rejected node must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            pref_grid_err.contains("not divisible by cluster dimensions [8, 1, 1]"),
+            "{pref_grid_err}"
+        );
+
+        // 6. Cooperative kernel with compile-time __cluster_dims__ [4, 1, 1] and preferred
+        //    [8, 1, 1] on a 42-SM device receives both dimensions directly and clamps 48 -> 40.
+        let mut clamped_params = mk_params([48, 1, 1]);
+        let mut applied_grid = None;
+        apply_ordered_kernel_node_attributes(
+            OrderedKernelAttributeContext {
+                graph_name: "decode",
+                partition_cluster: None,
+                avail_sms: 42,
+                scope: "device",
+                effective_hint: "",
+                compile_time_cluster: Some(([4, 1, 1], 4)),
+            },
+            [&coop_attr, &pref8_attr],
+            &mut clamped_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| 0,
+            |p, too_large, reg, pref| {
+                assert_eq!(reg, Some([4, 1, 1]));
+                assert_eq!(pref, Some([8, 1, 1]));
+                if let Some(clamped) = plan_cooperative_grid_for_cluster(
+                    p.grid,
+                    42,
+                    None,
+                    CooperativeGridPolicy::ClampLargestAxis,
+                    too_large,
+                    "decode",
+                    "ct_clustered_coop",
+                    1,
+                    42,
+                    "",
+                    reg,
+                    pref,
+                )? {
+                    p.grid = clamped;
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+            |p| {
+                applied_grid = Some(p.grid);
+                Ok(())
+            },
+            |_attr, status| {
+                assert_eq!(status, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped_params.grid, [40, 1, 1]);
+        assert_eq!(applied_grid, Some([40, 1, 1]));
+
+        // 7. has_explicit_cluster_dimension skips driver queries only for non-zero un-relocated
+        //    explicit attribute 4 payloads.
+        let zero_cluster_attr = make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, [0, 0, 0]);
+        let reg4_attr = make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, [4, 1, 1]);
+        let partial_zero_attr = make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, [4, 0, 1]);
+        let mut relocated_reg4 =
+            make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, [4, 1, 1]);
+        relocated_reg4.value.relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "buf".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        assert!(!has_explicit_cluster_dimension(&[]));
+        assert!(!has_explicit_cluster_dimension(&[zero_cluster_attr]));
+        assert!(has_explicit_cluster_dimension(&[reg4_attr]));
+        assert!(!has_explicit_cluster_dimension(&[partial_zero_attr]));
+        assert!(!has_explicit_cluster_dimension(&[relocated_reg4]));
+    }
+
+    #[test]
+    fn direct_tuning_compile_time_cluster_validation_matches_ordered_path() {
+        // Direct launch remains eligible for a zero-attribute kernel whose cluster dims are
+        // declared only at compile time, preserving zero-QMD `cuLaunchKernelEx` execution.
+        let direct_node = Node::Kernel {
+            function: 0,
+            grid: [8, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
+        };
+        assert!(can_launch_direct(std::slice::from_ref(&direct_node)));
+
+        // Valid compile-time cluster fits device SMs and divides the grid.
+        validate_direct_tuning_kernel_cluster("tune", [8, 1, 1], 40, Some(([4, 1, 1], 4))).unwrap();
+        // No compile-time cluster leaves odd grids and 1-SM devices unaffected.
+        validate_direct_tuning_kernel_cluster("tune", [7, 1, 1], 1, None).unwrap();
+
+        // Non-divisible grid fails closed before direct launch.
+        let div_err =
+            validate_direct_tuning_kernel_cluster("tune", [6, 1, 1], 40, Some(([4, 1, 1], 4)))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            div_err.contains("not divisible by cluster dimensions [4, 1, 1]"),
+            "{div_err}"
+        );
+
+        // Cluster size exceeding device SMs fails closed before direct launch.
+        let sm_err =
+            validate_direct_tuning_kernel_cluster("tune", [8, 1, 1], 4, Some(([8, 1, 1], 8)))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            sm_err.contains("kernel cluster size 8 exceeds device SM count 4"),
+            "{sm_err}"
+        );
+
+        // Cached resolution across repeated nodes in direct setup queries each function once.
+        let mut cache: HashMap<usize, Option<([u32; 3], u32)>> = HashMap::new();
+        let mut queries = 0usize;
+        for _ in 0..3 {
+            let ct = resolve_cached_required_cluster_dims(&mut cache, 0x3003, false, || {
+                queries += 1;
+                Ok(Some(([4, 1, 1], 4)))
+            })
+            .unwrap();
+            validate_direct_tuning_kernel_cluster("tune", [8, 1, 1], 40, ct).unwrap();
+        }
+        assert_eq!(queries, 1);
+    }
+
+    #[test]
     fn replay_ordered_attribute_failure_reports_diagnostic_without_raw_bytes() {
         let mut payload = vec![0u8; 64];
         payload[0..6].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x5A, 0xC3]);
@@ -10821,6 +11297,7 @@ mod peer_usage_tests {
             avail_sms: 132,
             scope: "device",
             effective_hint: "",
+            compile_time_cluster: None,
         };
         let mut params = KernelParams {
             function: null_mut(),
@@ -10923,6 +11400,7 @@ mod peer_usage_tests {
             avail_sms: 132,
             scope: "device",
             effective_hint: "",
+            compile_time_cluster: None,
         };
         let mut params = KernelParams {
             function: null_mut(),
@@ -11142,6 +11620,7 @@ mod peer_usage_tests {
             avail_sms: 132,
             scope: "device",
             effective_hint: "",
+            compile_time_cluster: None,
         };
         let mut params = KernelParams {
             function: null_mut(),
@@ -12792,6 +13271,612 @@ mod persisting_l2_limit_tests {
                 .unwrap();
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU (SM90+)"]
+    fn compile_time_cluster_dims_ordered_replay_and_direct_tuning_cuda() {
+        use prost::Message;
+        use std::collections::HashMap;
+        use std::ffi::CString;
+        use std::ptr::null_mut;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let driver = super::Driver::load().expect("load CUDA driver");
+        let (device, major, minor, device_sms) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0i32;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let attr = |code: i32| {
+                let mut val = 0i32;
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(&mut val, code, device),
+                    )
+                    .unwrap();
+                val
+            };
+            (device, attr(75), attr(76), attr(16) as u32)
+        };
+        if major < 9 {
+            return;
+        }
+        assert!(device_sms >= 2, "test requires >= 2 SMs, got {device_sms}");
+
+        let cu_source = r#"
+extern "C" __global__ __cluster_dims__(2, 1, 1) void ct_cluster_2cta(int* out, int* status) {
+    if (threadIdx.x == 0) {
+        asm volatile("barrier.cluster.arrive.aligned;");
+        asm volatile("barrier.cluster.wait.aligned;");
+        unsigned int nrank = 0;
+        asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(nrank));
+        out[blockIdx.x] = static_cast<int>(nrank);
+        if (blockIdx.x == 0 && status != nullptr) {
+            *status = 0;
+        }
+    }
+}
+
+extern "C" __global__ void plain_noop(int* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && out != nullptr) {
+        out[0] = 1;
+    }
+}
+"#;
+        let unique = format!(
+            "flare-ct-cluster-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        std::fs::write(&cu_path, cu_source).unwrap();
+        let nvcc = if std::path::Path::new("/usr/local/cuda-13.2/bin/nvcc").exists() {
+            "/usr/local/cuda-13.2/bin/nvcc"
+        } else if std::path::Path::new("/usr/local/cuda/bin/nvcc").exists() {
+            "/usr/local/cuda/bin/nvcc"
+        } else {
+            "nvcc"
+        };
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc for compile-time cluster CUDA test");
+        let _ = std::fs::remove_file(&cu_path);
+        let cubin_bytes = if compiled.status.success() {
+            let bytes = std::fs::read(&cubin_path).unwrap();
+            let _ = std::fs::remove_file(&cubin_path);
+            bytes
+        } else {
+            let _ = std::fs::remove_file(&cubin_path);
+            panic!(
+                "nvcc failed ({}): {}",
+                compiled.status,
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+        };
+
+        struct Cleanup {
+            driver: super::Driver,
+            context: super::Handle,
+            module: super::Handle,
+            stream: super::Handle,
+            graphs: Vec<super::Handle>,
+            exec: super::Handle,
+            device_buf: u64,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.context.is_null() {
+                        let _ = (self.driver.context_set)(self.context);
+                    }
+                    if !self.stream.is_null() {
+                        let _ = (self.driver.stream_sync)(self.stream);
+                        let _ = (self.driver.stream_destroy)(self.stream);
+                    }
+                    if !self.exec.is_null() {
+                        let _ = (self.driver.executable_destroy)(self.exec);
+                    }
+                    for graph in self.graphs.drain(..) {
+                        let _ = (self.driver.graph_destroy)(graph);
+                    }
+                    if self.device_buf != 0 {
+                        let _ = (self.driver.free)(self.device_buf);
+                    }
+                    if !self.module.is_null() {
+                        let _ = (self.driver.module_unload)(self.module);
+                    }
+                    if !self.context.is_null() {
+                        let _ = (self.driver.context_destroy)(self.context);
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = Cleanup {
+            driver,
+            context: null_mut(),
+            module: null_mut(),
+            stream: null_mut(),
+            graphs: Vec::new(),
+            exec: null_mut(),
+            device_buf: 0,
+        };
+        let (ct_fn, plain_fn) = unsafe {
+            cleanup
+                .driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (cleanup.driver.context_create)(&mut cleanup.context, 0, device),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuModuleLoadData",
+                    (cleanup.driver.module_load)(&mut cleanup.module, cubin_bytes.as_ptr().cast()),
+                )
+                .unwrap();
+            let mut ct_fn = null_mut();
+            let mut plain_fn = null_mut();
+            let ct_sym = CString::new("ct_cluster_2cta").unwrap();
+            let plain_sym = CString::new("plain_noop").unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuModuleGetFunction(ct_cluster_2cta)",
+                    (cleanup.driver.function)(&mut ct_fn, cleanup.module, ct_sym.as_ptr()),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuModuleGetFunction(plain_noop)",
+                    (cleanup.driver.function)(&mut plain_fn, cleanup.module, plain_sym.as_ptr()),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuMemAlloc_v2",
+                    (cleanup.driver.allocate)(&mut cleanup.device_buf, 256),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuStreamCreate",
+                    (cleanup.driver.stream_create)(&mut cleanup.stream, 1),
+                )
+                .unwrap();
+            (ct_fn, plain_fn)
+        };
+
+        // 1. Live cuFuncGetAttribute query matches compiled __cluster_dims__(2, 1, 1) and none.
+        unsafe {
+            assert_eq!(
+                super::query_function_required_cluster_dims(&cleanup.driver, ct_fn).unwrap(),
+                Some(([2, 1, 1], 2))
+            );
+            assert_eq!(
+                super::query_function_required_cluster_dims(&cleanup.driver, plain_fn).unwrap(),
+                None
+            );
+        }
+
+        let ptr_blob = |offset: usize| super::Blob {
+            data: vec![0u8; 8],
+            relocations: vec![super::Relocation {
+                offset: 0,
+                target: super::Reference {
+                    allocation: "buf".into(),
+                    offset,
+                },
+                kind: super::RelocationKind::Pointer,
+            }],
+        };
+        let functions_map = HashMap::from([(0usize, ct_fn)]);
+        let symbols_map = HashMap::from([(0usize, "ct_cluster_2cta")]);
+        let allocs = HashMap::from([(
+            "buf".to_owned(),
+            super::ResolvedAllocation {
+                address: cleanup.device_buf,
+                nbytes: 256,
+                memory: super::Memory::Device,
+            },
+        )]);
+
+        let make_graph = |cleanup: &mut Cleanup| -> super::Handle {
+            let mut g = null_mut();
+            unsafe {
+                cleanup
+                    .driver
+                    .check("cuGraphCreate", (cleanup.driver.graph_create)(&mut g, 0))
+                    .unwrap();
+            }
+            cleanup.graphs.push(g);
+            g
+        };
+
+        // 2. Ordered-path add_graph_node with zero launch attributes executes compile-time
+        //    cluster [2, 1, 1] on grid [4, 1, 1] and observes cluster_nctarank == 2.
+        let valid_graph = make_graph(&mut cleanup);
+        let mut dynamic_shared = HashMap::from([(ct_fn as usize, 49152u32)]);
+        let mut confirmed_max_cluster = 0u32;
+        let mut required_cluster_cache = HashMap::new();
+        let valid_node = super::Node::Kernel {
+            function: 0,
+            grid: [4, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![ptr_blob(0), ptr_blob(128)],
+            attributes: vec![],
+            cooperative_grid_policy: super::CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
+        };
+        let mut out_words = [0i32; 4];
+        unsafe {
+            cleanup
+                .driver
+                .check(
+                    "cuMemsetD8_v2",
+                    (cleanup.driver.zero)(cleanup.device_buf, 0, 256),
+                )
+                .unwrap();
+            let node_ctx = super::GraphNodeBuildContext {
+                driver: &cleanup.driver,
+                rank: 0,
+                graph_index: 0,
+                graph_name: "ct_ordered_ok",
+                graph_context: cleanup.context,
+                upload_stream: null_mut(),
+                avail_sms: device_sms,
+                partition_sms: None,
+                partition_cluster: None,
+                scope: "device",
+                effective_hint: "",
+                functions: &functions_map,
+                function_symbols: &symbols_map,
+                events: None,
+                host_vmm: false,
+            };
+            super::add_graph_node(
+                &node_ctx,
+                valid_graph,
+                0,
+                &valid_node,
+                &mut dynamic_shared,
+                &mut confirmed_max_cluster,
+                &mut required_cluster_cache,
+                &|name| Ok(allocs[name]),
+            )
+            .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (cleanup.driver.graph_instantiate)(&mut cleanup.exec, valid_graph, 0),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuGraphLaunch",
+                    (cleanup.driver.graph_launch)(cleanup.exec, cleanup.stream),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuStreamSynchronize",
+                    (cleanup.driver.stream_sync)(cleanup.stream),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (cleanup.driver.download)(
+                        out_words.as_mut_ptr().cast(),
+                        cleanup.device_buf,
+                        std::mem::size_of_val(&out_words),
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(out_words, [2, 2, 2, 2]);
+
+        // 3. Ordered-path rejections against live cuFuncGetAttribute metadata (legacy
+        //    max_cluster_size == 0 equivalent, zero launch attributes):
+        //    (a) non-divisible grid [3, 1, 1],
+        //    (b) avail_sms = 1 < 2 on unpartitioned device,
+        //    (c) structured-split compute_coscheduled = 1 < 2.
+        let bad_div_graph = make_graph(&mut cleanup);
+        let bad_div_node = super::Node::Kernel {
+            function: 0,
+            grid: [3, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![ptr_blob(0), ptr_blob(128)],
+            attributes: vec![],
+            cooperative_grid_policy: super::CooperativeGridPolicy::Unspecified,
+            reserve_sms: 0,
+            min_compute_sms: 0,
+        };
+        let bad_div_err = unsafe {
+            let node_ctx = super::GraphNodeBuildContext {
+                driver: &cleanup.driver,
+                rank: 0,
+                graph_index: 1,
+                graph_name: "ct_bad_div",
+                graph_context: cleanup.context,
+                upload_stream: null_mut(),
+                avail_sms: device_sms,
+                partition_sms: None,
+                partition_cluster: None,
+                scope: "device",
+                effective_hint: "",
+                functions: &functions_map,
+                function_symbols: &symbols_map,
+                events: None,
+                host_vmm: false,
+            };
+            super::add_graph_node(
+                &node_ctx,
+                bad_div_graph,
+                0,
+                &bad_div_node,
+                &mut dynamic_shared,
+                &mut confirmed_max_cluster,
+                &mut required_cluster_cache,
+                &|name| Ok(allocs[name]),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(
+            bad_div_err.contains("not divisible by cluster dimensions [2, 1, 1]"),
+            "{bad_div_err}"
+        );
+
+        let bad_sm_graph = make_graph(&mut cleanup);
+        let bad_sm_err = unsafe {
+            let node_ctx = super::GraphNodeBuildContext {
+                driver: &cleanup.driver,
+                rank: 0,
+                graph_index: 2,
+                graph_name: "ct_bad_sm",
+                graph_context: cleanup.context,
+                upload_stream: null_mut(),
+                avail_sms: 1,
+                partition_sms: None,
+                partition_cluster: None,
+                scope: "device",
+                effective_hint: "",
+                functions: &functions_map,
+                function_symbols: &symbols_map,
+                events: None,
+                host_vmm: false,
+            };
+            super::add_graph_node(
+                &node_ctx,
+                bad_sm_graph,
+                0,
+                &valid_node,
+                &mut dynamic_shared,
+                &mut confirmed_max_cluster,
+                &mut required_cluster_cache,
+                &|name| Ok(allocs[name]),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(
+            bad_sm_err.contains("kernel cluster size 2 exceeds device SM count 1"),
+            "{bad_sm_err}"
+        );
+
+        let bad_align_graph = make_graph(&mut cleanup);
+        let bad_align_err = unsafe {
+            let structured = super::PartitionClusterContext {
+                avail_sms: device_sms,
+                compute_coscheduled: Some(1),
+                structured_split: true,
+                codec_hint: super::persistent_worker::CPU_CODEC_HINT,
+            };
+            let node_ctx = super::GraphNodeBuildContext {
+                driver: &cleanup.driver,
+                rank: 0,
+                graph_index: 3,
+                graph_name: "ct_bad_align",
+                graph_context: cleanup.context,
+                upload_stream: null_mut(),
+                avail_sms: device_sms,
+                partition_sms: Some(device_sms),
+                partition_cluster: Some(structured),
+                scope: "partition",
+                effective_hint: super::persistent_worker::CPU_CODEC_HINT,
+                functions: &functions_map,
+                function_symbols: &symbols_map,
+                events: None,
+                host_vmm: false,
+            };
+            super::add_graph_node(
+                &node_ctx,
+                bad_align_graph,
+                0,
+                &valid_node,
+                &mut dynamic_shared,
+                &mut confirmed_max_cluster,
+                &mut required_cluster_cache,
+                &|name| Ok(allocs[name]),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(
+            bad_align_err.contains(
+                "kernel cluster size 2 exceeds compute partition co-scheduled alignment 1"
+            ),
+            "{bad_align_err}"
+        );
+
+        // 4. Direct-launch execute_cold_wake_tuning_graph with legacy max_cluster_size == 0:
+        //    valid [2, 1, 1] launches cleanly via cuLaunchKernelEx; invalid [3, 1, 1] and
+        //    device_sms == 1 both reject cleanly with drained == true before GPU launch.
+        let encode_tuning_graph = |grid: [u32; 3]| -> super::sleep::ColdWakeTuningGraph {
+            let wire_ptr = |offset: u64| super::protobuf::wire::Blob {
+                data: vec![0u8; 8],
+                relocations: vec![super::protobuf::wire::Relocation {
+                    offset: 0,
+                    target: Some(super::protobuf::wire::Reference {
+                        allocation: "buf".into(),
+                        offset,
+                    }),
+                    kind: super::protobuf::wire::RelocationKind::Pointer as i32,
+                }],
+            };
+            let msg = super::protobuf::wire::Node {
+                operation: Some(super::protobuf::wire::node::Operation::Kernel(
+                    super::protobuf::wire::Kernel {
+                        function: 0,
+                        grid: grid.to_vec(),
+                        block: vec![32, 1, 1],
+                        shared: 0,
+                        arguments: vec![wire_ptr(0), wire_ptr(128)],
+                        attributes: vec![],
+                        cooperative_grid_policy: 0,
+                        reserve_sms: 0,
+                        min_compute_sms: 0,
+                    },
+                )),
+            }
+            .encode_to_vec();
+            let mut graph_bytes = Vec::with_capacity(4 + msg.len());
+            graph_bytes.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+            graph_bytes.extend_from_slice(&msg);
+            super::sleep::ColdWakeTuningGraph {
+                name: "ct_direct_tune".into(),
+                status_address: cleanup.device_buf + 128,
+                graph_header: super::format::Graph {
+                    name: "ct_direct_tune".into(),
+                    flags: 0,
+                    resource: "ct_direct_tune.bin".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![0],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                graph_bytes,
+                functions: vec![super::format::Function {
+                    id: 0,
+                    module: "m0".into(),
+                    symbol: "ct_cluster_2cta".into(),
+                    parameter_sizes: vec![8, 8],
+                    attributes: vec![],
+                }],
+                exclusive_modules: vec![("m0".into(), Arc::from(cubin_bytes.as_slice()))],
+            }
+        };
+        let surviving = HashMap::from([("m0".to_owned(), cleanup.module)]);
+        let make_tuning_ctx = |sms: u32| super::TuningReplayContext {
+            driver: &cleanup.driver,
+            base_context: cleanup.context,
+            execution_context: cleanup.context,
+            rank: 0,
+            device_sms: sms,
+            partition_cluster: None,
+            reference_allocations: &allocs,
+            host_vmm: false,
+            surviving_modules: &surviving,
+            deadline: Instant::now() + Duration::from_secs(30),
+            phase_label: "test",
+            drain_timeout: Duration::from_secs(5),
+            load_exclusive_modules: false,
+        };
+
+        let mut direct_out = [0i32; 2];
+        unsafe {
+            cleanup
+                .driver
+                .check(
+                    "cuMemsetD8_v2",
+                    (cleanup.driver.zero)(cleanup.device_buf, 0, 256),
+                )
+                .unwrap();
+            super::execute_cold_wake_tuning_graph(
+                &make_tuning_ctx(device_sms),
+                &encode_tuning_graph([2, 1, 1]),
+            )
+            .map_err(|e| e.error)
+            .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (cleanup.driver.download)(
+                        direct_out.as_mut_ptr().cast(),
+                        cleanup.device_buf,
+                        std::mem::size_of_val(&direct_out),
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(direct_out, [2, 2]);
+
+        let direct_div_err = unsafe {
+            super::execute_cold_wake_tuning_graph(
+                &make_tuning_ctx(device_sms),
+                &encode_tuning_graph([3, 1, 1]),
+            )
+            .unwrap_err()
+        };
+        assert!(direct_div_err.drained);
+        assert!(
+            direct_div_err
+                .error
+                .to_string()
+                .contains("not divisible by cluster dimensions [2, 1, 1]"),
+            "{}",
+            direct_div_err.error
+        );
+
+        let direct_sm_err = unsafe {
+            super::execute_cold_wake_tuning_graph(
+                &make_tuning_ctx(1),
+                &encode_tuning_graph([2, 1, 1]),
+            )
+            .unwrap_err()
+        };
+        assert!(direct_sm_err.drained);
+        assert!(
+            direct_sm_err
+                .error
+                .to_string()
+                .contains("kernel cluster size 2 exceeds device SM count 1"),
+            "{}",
+            direct_sm_err.error
+        );
     }
 }
 

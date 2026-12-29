@@ -20,7 +20,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::Serialize;
@@ -649,7 +649,6 @@ fn reclaim_installed_commit(
     snapshot_inodes(&snapshots, None, &mut installed)?;
     let mut remaining = None;
     let mut locked_blob = false;
-    let mut released_bytes = 0;
     for path in complete {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => metadata,
@@ -686,16 +685,16 @@ fn reclaim_installed_commit(
             Err(error) => return Err(error.into()),
         }
         consumed.complete_files += 1;
-        if !shared {
-            released_bytes += metadata.len();
-        }
     }
     // Keep the snapshot as a retry record until fallible scans and blob
     // unlinks are done. The snapshot's hardlinks keep its files usable.
     if locked_blob {
         return Ok(false);
     }
-    let files = count_files(&snapshots)?;
+    // Compute freed bytes from live link counts immediately before removing the
+    // snapshot so bytes freed by blobs unlinked on an earlier deferred pass are
+    // credited once the final snapshot links are removed.
+    let (files, released_bytes) = snapshot_release_summary(&snapshots, &mut installed)?;
     match remove_snapshot_tree(&snapshots) {
         Ok(()) => {
             consumed.snapshot_files += files;
@@ -705,6 +704,53 @@ fn reclaim_installed_commit(
         Err(error) => return Err(error.into()),
     }
     Ok(true)
+}
+
+fn snapshot_release_summary(
+    path: &Path,
+    installed: &mut HashMap<(u64, u64), u64>,
+) -> Result<(usize, u64), Failure> {
+    let mut files = 0;
+    let mut released_bytes = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            files += 1;
+            if !file_type.is_file() {
+                continue;
+            }
+            let entry_path = entry.path();
+            let metadata = match fs::symlink_metadata(&entry_path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some((id, links)) = identity_and_links(&metadata, &entry_path) else {
+                return Err(format!(
+                    "cannot identify transport snapshot file {}",
+                    entry_path.display()
+                )
+                .into());
+            };
+            if installed.get(&id).copied() == Some(links) {
+                installed.remove(&id);
+                released_bytes += metadata.len();
+            }
+        }
+    }
+    Ok((files, released_bytes))
 }
 
 fn valid_component(name: &str) -> bool {
@@ -1205,9 +1251,100 @@ struct TreeUsage {
     bytes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyEntryKind {
+    Blob,
+    Metadata,
+    Unknown,
+}
+
+fn is_legacy_repo_dir(name: &str) -> bool {
+    ["models--", "datasets--", "spaces--"].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+    })
+}
+
+fn classify_legacy_relative(relative: &Path) -> LegacyEntryKind {
+    let mut parts = relative.components().map(|component| match component {
+        Component::Normal(part) => part.to_str(),
+        _ => None,
+    });
+    let Some(first) = parts.next() else {
+        return LegacyEntryKind::Unknown;
+    };
+    let first = match first {
+        Some(part) if is_legacy_repo_dir(part) => match parts.next() {
+            Some(Some(next)) => next,
+            _ => return LegacyEntryKind::Unknown,
+        },
+        Some(part) => part,
+        None => return LegacyEntryKind::Unknown,
+    };
+    let Some(Some(_second)) = parts.next() else {
+        return LegacyEntryKind::Unknown;
+    };
+    let third = parts.next();
+    if parts.any(|part| part.is_none()) {
+        return LegacyEntryKind::Unknown;
+    }
+    match (first, third) {
+        ("blobs", None) => LegacyEntryKind::Blob,
+        ("refs", None | Some(Some(_))) => LegacyEntryKind::Metadata,
+        ("snapshots", Some(Some(_))) => LegacyEntryKind::Metadata,
+        _ => LegacyEntryKind::Unknown,
+    }
+}
+
+#[derive(Default)]
+struct LegacyAccounting {
+    usage: TreeUsage,
+    seen_bytes: HashSet<(u64, u64)>,
+    seen_complete: HashSet<(u64, u64)>,
+    seen_partial: HashMap<(u64, u64), u64>,
+}
+
+impl LegacyAccounting {
+    fn record_file(&mut self, relative: &Path, name: &str, file_id: (u64, u64), len: u64) {
+        let kind = classify_legacy_relative(relative);
+        if kind == LegacyEntryKind::Blob
+            && (name.ends_with(".lock") || name.ends_with(".flare.lock"))
+        {
+            return;
+        }
+        if self.seen_bytes.insert(file_id) {
+            self.usage.bytes += len;
+        }
+        match kind {
+            LegacyEntryKind::Blob => {
+                if name.ends_with(".part") {
+                    if !self.seen_complete.contains(&file_id)
+                        && let std::collections::hash_map::Entry::Vacant(slot) =
+                            self.seen_partial.entry(file_id)
+                    {
+                        slot.insert(len);
+                        self.usage.partial_files += 1;
+                        self.usage.partial_bytes += len;
+                    }
+                } else if self.seen_complete.insert(file_id) {
+                    if let Some(partial_bytes) = self.seen_partial.remove(&file_id) {
+                        self.usage.partial_files -= 1;
+                        self.usage.partial_bytes -= partial_bytes;
+                    }
+                    self.usage.complete_files += 1;
+                    self.usage.complete_bytes += len;
+                }
+            }
+            LegacyEntryKind::Metadata => {}
+            LegacyEntryKind::Unknown => {
+                self.usage.unknown_files += 1;
+            }
+        }
+    }
+}
+
 fn legacy_usage(tree: &Path) -> Result<TreeUsage, Failure> {
-    let mut usage = TreeUsage::default();
-    let mut seen = HashSet::new();
+    let mut accounting = LegacyAccounting::default();
     let mut stack = vec![tree.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let entries = match fs::read_dir(&directory) {
@@ -1222,61 +1359,27 @@ fn legacy_usage(tree: &Path) -> Result<TreeUsage, Failure> {
                 stack.push(entry.path());
                 continue;
             }
+            let path = entry.path();
+            let relative = path.strip_prefix(tree).unwrap_or(&path);
             if !file_type.is_file() {
-                if file_type.is_symlink() {
-                    let relative = entry
-                        .path()
-                        .strip_prefix(tree)
-                        .unwrap_or(&entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if !relative.starts_with("refs/") && !relative.starts_with("snapshots/") {
-                        usage.unknown_files += 1;
-                    }
+                if !file_type.is_symlink()
+                    || classify_legacy_relative(relative) != LegacyEntryKind::Metadata
+                {
+                    accounting.usage.unknown_files += 1;
                 }
                 continue;
             }
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = fs::symlink_metadata(&path)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
-                usage.unknown_files += 1;
+                accounting.usage.unknown_files += 1;
                 continue;
             };
-            if name.ends_with(".lock") || name.ends_with(".flare.lock") {
-                continue;
-            }
-            if !seen.insert(identity(&metadata, &entry.path())) {
-                continue;
-            }
-            usage.bytes += metadata.len();
-            let relative = entry
-                .path()
-                .strip_prefix(tree)
-                .unwrap_or(&entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
-            let in_blobs = entry
-                .path()
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|parent| parent == "blobs");
-            if !in_blobs {
-                if relative.starts_with("refs/") || relative.starts_with("snapshots/") {
-                    continue;
-                }
-                usage.unknown_files += 1;
-                continue;
-            }
-            if name.ends_with(".part") {
-                usage.partial_files += 1;
-                usage.partial_bytes += metadata.len();
-            } else {
-                usage.complete_files += 1;
-                usage.complete_bytes += metadata.len();
-            }
+            let file_id = identity(&metadata, &path);
+            accounting.record_file(relative, name, file_id, metadata.len());
         }
     }
-    Ok(usage)
+    Ok(accounting.usage)
 }
 
 fn files_with_prefix(directory: &Path) -> io::Result<(Vec<(String, PathBuf)>, usize)> {
@@ -2124,6 +2227,292 @@ mod adoption_tests {
         assert!(!snapshot.exists());
         assert!(!blob.exists());
         assert!(installed.is_file());
+    }
+
+    #[test]
+    fn installed_cleanup_credits_earlier_unlinked_blobs_after_blob_lock_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope = "a".repeat(64);
+        let folder = "models--owner--model";
+        let blobs = root.join("blobs").join(&scope);
+        let commit_dir = root
+            .join("repos")
+            .join(&scope)
+            .join(folder)
+            .join("snapshots/commit-1");
+        let other_commit_dir = root
+            .join("repos")
+            .join(&scope)
+            .join(folder)
+            .join("snapshots/commit-other");
+        for dir in [&blobs, &commit_dir, &other_commit_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("version"), VERSION).unwrap();
+
+        let blob_a = blobs.join("sha256-aaa");
+        let blob_b = blobs.join("sha256-bbb");
+        let blob_dup = blobs.join("sha256-dup");
+        let blob_installed = blobs.join("sha256-ext");
+        let blob_shared = blobs.join("sha256-shr");
+        fs::write(&blob_a, b"first-payload").unwrap();
+        fs::write(&blob_b, b"second-payload-longer").unwrap();
+        fs::write(&blob_dup, b"dup-bytes").unwrap();
+        fs::write(&blob_installed, b"installed-kept").unwrap();
+        fs::write(&blob_shared, b"shared-kept").unwrap();
+
+        fs::hard_link(&blob_a, commit_dir.join("a.bin")).unwrap();
+        fs::hard_link(&blob_b, commit_dir.join("b.bin")).unwrap();
+        fs::hard_link(&blob_dup, commit_dir.join("dup-1.bin")).unwrap();
+        fs::hard_link(&blob_dup, commit_dir.join("dup-2.bin")).unwrap();
+        fs::hard_link(&blob_installed, commit_dir.join("ext.bin")).unwrap();
+        fs::hard_link(&blob_shared, commit_dir.join("shr.bin")).unwrap();
+        fs::hard_link(&blob_shared, other_commit_dir.join("shr.bin")).unwrap();
+        let installed_file = temp.path().join("installed-ext.bin");
+        fs::hard_link(&blob_installed, &installed_file).unwrap();
+
+        // Hold blob_b's lock on pass 1 so blob_a, blob_dup, and blob_installed unlink
+        // while commit-1's snapshot stays alive as a retry record.
+        let lock_b = crate::file_lock::FileLock::try_exclusive(&blobs.join("sha256-bbb.lock"))
+            .unwrap()
+            .expect("blob lock should be free");
+        let first = reclaim_installed(&root, &scope, folder, "commit-1").unwrap();
+        assert!(first.deferred);
+        assert_eq!(first.complete_files, 3);
+        assert_eq!(first.complete_bytes, 0);
+        assert_eq!(first.snapshot_files, 0);
+        assert_eq!(
+            recorded_installs(&root, &scope, folder).unwrap(),
+            vec!["commit-1"]
+        );
+        assert!(!blob_a.exists());
+        assert!(!blob_dup.exists());
+        assert!(!blob_installed.exists());
+        assert!(blob_b.is_file());
+        assert!(blob_shared.is_file());
+        assert!(commit_dir.is_dir());
+        drop(lock_b);
+
+        // Pass 2 runs via a subsequent commit on the same repository, picking up
+        // the persisted deferred `commit-1` record, unlinking blob_b, and crediting
+        // blob_a, blob_b, and blob_dup (once) while excluding blob_installed and blob_shared.
+        let second = reclaim_installed(&root, &scope, folder, "commit-2").unwrap();
+        assert!(!second.deferred);
+        assert_eq!(second.complete_files, 1);
+        assert_eq!(second.snapshot_files, 6);
+        assert_eq!(
+            second.complete_bytes,
+            (b"first-payload".len() + b"second-payload-longer".len() + b"dup-bytes".len()) as u64
+        );
+        assert!(recorded_installs(&root, &scope, folder).unwrap().is_empty());
+        assert!(!commit_dir.exists());
+        assert!(!blob_b.exists());
+        assert!(blob_shared.is_file());
+        assert!(other_commit_dir.join("shr.bin").is_file());
+        assert_eq!(fs::read(&installed_file).unwrap(), b"installed-kept");
+
+        // Pass 3 is a no-op with zero double-counting.
+        let third = reclaim_installed(&root, &scope, folder, "commit-1").unwrap();
+        assert!(!third.deferred);
+        assert_eq!(third.complete_files, 0);
+        assert_eq!(third.complete_bytes, 0);
+        assert_eq!(third.snapshot_files, 0);
+    }
+
+    #[test]
+    fn installed_cleanup_stays_scoped_to_requested_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope_a = "a".repeat(64);
+        let scope_b = "b".repeat(64);
+        let blobs_a = root.join("blobs").join(&scope_a);
+        let blobs_b = root.join("blobs").join(&scope_b);
+        let repo_a_snap = root
+            .join("repos")
+            .join(&scope_a)
+            .join("models--owner--a/snapshots/commit-a");
+        let repo_b_snap = root
+            .join("repos")
+            .join(&scope_b)
+            .join("models--owner--b/snapshots/commit-b");
+        for dir in [&blobs_a, &blobs_b, &repo_a_snap, &repo_b_snap] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("version"), VERSION).unwrap();
+        let blob_a = blobs_a.join("sha256-a");
+        let blob_b = blobs_b.join("sha256-b");
+        fs::write(&blob_a, b"repo-a").unwrap();
+        fs::write(&blob_b, b"repo-b").unwrap();
+        fs::hard_link(&blob_a, repo_a_snap.join("weights.bin")).unwrap();
+        fs::hard_link(&blob_b, repo_b_snap.join("weights.bin")).unwrap();
+
+        record_installed(&root, &scope_b, "models--owner--b", "commit-b").unwrap();
+
+        let consumed_a =
+            reclaim_installed(&root, &scope_a, "models--owner--a", "commit-a").unwrap();
+        assert_eq!(consumed_a.complete_files, 1);
+        assert_eq!(consumed_a.complete_bytes, b"repo-a".len() as u64);
+        assert!(!repo_a_snap.exists());
+        assert!(repo_b_snap.join("weights.bin").is_file());
+        assert!(blob_b.is_file());
+        assert_eq!(
+            recorded_installs(&root, &scope_b, "models--owner--b").unwrap(),
+            vec!["commit-b"]
+        );
+    }
+
+    #[test]
+    fn legacy_usage_classifies_repo_nested_trees_and_hardlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("legacy-tree");
+        let write_file = |rel: &str, bytes: &[u8]| {
+            let path = tree.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+
+        // Repo-nested models--, datasets--, spaces-- layouts plus root layout.
+        write_file("models--o--n/blobs/sha256-aaa", b"blob-payload");
+        write_file("models--o--n/blobs/sha256-aaa.lock", b"lock");
+        write_file("models--o--n/blobs/sha256-aaa.flare.lock", b"flare-lock");
+        write_file("models--o--n/blobs/sha256-part.part", b"part");
+        write_file("models--o--n/refs/main", b"commit-1\n");
+        write_file(
+            "models--o--n/snapshots/commit-1/blobs/nested.bin",
+            b"snap-nested",
+        );
+        write_file("models--o--n/snapshots/commit-1/Cargo.lock", b"snap-lock");
+        write_file("datasets--o--d/refs/pr/1", b"commit-2\n");
+        write_file("datasets--o--d/blobs/zzz-complete", b"dataset-blob");
+        write_file("spaces--o--s/snapshots/commit-3/app.py", b"space-meta");
+        write_file("blobs/sha256-root", b"root-blob");
+        write_file("refs/main", b"commit-root\n");
+        write_file("snapshots/commit-root/config.json", b"{}");
+
+        // Exercise both encounter orders for hardlinked `.part` / complete blobs
+        // and snapshot entries: classification stays complete in every order.
+        fs::hard_link(
+            tree.join("models--o--n/blobs/sha256-aaa"),
+            tree.join("models--o--n/blobs/sha256-aaa.part"),
+        )
+        .unwrap();
+        fs::hard_link(
+            tree.join("models--o--n/blobs/sha256-aaa"),
+            tree.join("models--o--n/snapshots/commit-1/000-model.safetensors"),
+        )
+        .unwrap();
+        fs::hard_link(
+            tree.join("datasets--o--d/blobs/zzz-complete"),
+            tree.join("datasets--o--d/blobs/000-early.part"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-aaa",
+            tree.join("models--o--n/snapshots/commit-1/link.safetensors"),
+        )
+        .unwrap();
+
+        let usage = legacy_usage(&tree).unwrap();
+        let expected_complete_bytes =
+            (b"blob-payload".len() + b"dataset-blob".len() + b"root-blob".len()) as u64;
+        assert_eq!(usage.unknown_files, 0);
+        assert_eq!(usage.complete_files, 3);
+        assert_eq!(usage.complete_bytes, expected_complete_bytes);
+        assert_eq!(usage.partial_files, 1);
+        assert_eq!(usage.partial_bytes, b"part".len() as u64);
+        assert_eq!(
+            usage.bytes,
+            (b"blob-payload".len()
+                + b"part".len()
+                + b"commit-1\n".len()
+                + b"snap-nested".len()
+                + b"snap-lock".len()
+                + b"commit-2\n".len()
+                + b"dataset-blob".len()
+                + b"space-meta".len()
+                + b"root-blob".len()
+                + b"commit-root\n".len()
+                + b"{}".len()) as u64
+        );
+
+        // Unrecognized paths, unrelated `.lock` files, and unknown hardlink aliases
+        // count as unknown without altering complete/partial blob totals.
+        write_file("unrelated/blobs/data", b"stray");
+        write_file("unrelated/Cargo.lock", b"stray-lock");
+        write_file("models--/refs/main", b"bare-prefix");
+        write_file("models--o--n/snapshots/stray.txt", b"snap-root");
+        write_file("blobs/nested/file", b"deep-blob");
+        fs::hard_link(
+            tree.join("models--o--n/blobs/sha256-aaa"),
+            tree.join("models--o--n/stray-alias.bin"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "sha256-aaa",
+            tree.join("models--o--n/blobs/symlink-in-blobs"),
+        )
+        .unwrap();
+
+        let dirty = legacy_usage(&tree).unwrap();
+        #[cfg(unix)]
+        assert_eq!(dirty.unknown_files, 7);
+        #[cfg(not(unix))]
+        assert_eq!(dirty.unknown_files, 6);
+        assert_eq!(dirty.complete_files, 3);
+        assert_eq!(dirty.complete_bytes, expected_complete_bytes);
+        assert_eq!(dirty.partial_files, 1);
+        assert_eq!(dirty.partial_bytes, b"part".len() as u64);
+
+        // An unrelated `.lock` inside a legacy staging tree must prevent reclamation.
+        let parent = temp.path().join("downloads");
+        let model_root = temp.path().join("models");
+        let unsafe_tree = model_root.join("staging/trees/transfer-stray-lock");
+        fs::create_dir_all(unsafe_tree.join("models--o--n/blobs")).unwrap();
+        fs::create_dir_all(unsafe_tree.join("models--o--n/refs")).unwrap();
+        fs::create_dir_all(unsafe_tree.join("unrelated")).unwrap();
+        fs::create_dir_all(model_root.join("locks/staging")).unwrap();
+        fs::write(unsafe_tree.join("models--o--n/blobs/sha256-a"), b"blob").unwrap();
+        fs::write(unsafe_tree.join("models--o--n/refs/main"), b"commit\n").unwrap();
+        fs::write(unsafe_tree.join("unrelated/Cargo.lock"), b"keep").unwrap();
+        fs::write(
+            model_root.join("locks/staging/transfer-stray-lock.lock"),
+            b"",
+        )
+        .unwrap();
+        let reclaimed = reclaim(&parent, &model_root).unwrap();
+        assert_eq!(reclaimed.legacy_trees, 0);
+        assert!(unsafe_tree.join("unrelated/Cargo.lock").is_file());
+
+        // Deterministically exercise partial-first, complete-first, and snapshot-first
+        // encounter orders for one shared inode through LegacyAccounting::record_file.
+        let part = (
+            Path::new("models--o--n/blobs/sha256-x.part"),
+            "sha256-x.part",
+        );
+        let complete = (Path::new("models--o--n/blobs/sha256-x"), "sha256-x");
+        let snapshot = (
+            Path::new("models--o--n/snapshots/commit-1/model.safetensors"),
+            "model.safetensors",
+        );
+        for order in [
+            [part, complete, snapshot],
+            [complete, part, snapshot],
+            [snapshot, part, complete],
+        ] {
+            let mut accounting = LegacyAccounting::default();
+            for (rel, name) in order {
+                accounting.record_file(rel, name, (7, 42), 128);
+            }
+            assert_eq!(accounting.usage.complete_files, 1);
+            assert_eq!(accounting.usage.complete_bytes, 128);
+            assert_eq!(accounting.usage.partial_files, 0);
+            assert_eq!(accounting.usage.partial_bytes, 0);
+            assert_eq!(accounting.usage.bytes, 128);
+            assert_eq!(accounting.usage.unknown_files, 0);
+        }
     }
 
     #[cfg(windows)]

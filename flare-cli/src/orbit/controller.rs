@@ -2940,11 +2940,32 @@ impl Controller {
             vec![std::collections::BTreeSet::new(); ordered_nodes.len()];
         let mut expected_per_rank: Vec<BTreeMap<String, usize>> =
             vec![BTreeMap::new(); ordered_nodes.len()];
+        let mut devices_per_rank: Vec<BTreeMap<String, String>> =
+            vec![BTreeMap::new(); ordered_nodes.len()];
         let mut outgoing_per_rank = vec![0usize; ordered_nodes.len()];
         for rail in &plan.planned {
             let rip = rail.remote_ip.to_string();
             listen_ips_per_rank[rail.to_rank].insert(rip.clone());
-            *expected_per_rank[rail.to_rank].entry(rip).or_insert(0) += 1;
+            *expected_per_rank[rail.to_rank].entry(rip.clone()).or_insert(0) += 1;
+            match devices_per_rank[rail.to_rank].entry(rip) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(rail.remote_device.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(slot)
+                    if slot.get() != &rail.remote_device =>
+                {
+                    return Err(format!(
+                        "fabric check found conflicting HCAs ({} and {}) mapped to {} on r{} {}{write_note}",
+                        slot.get(),
+                        rail.remote_device,
+                        rail.remote_ip,
+                        rail.to_rank,
+                        rail.to_node,
+                    )
+                    .into());
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
             outgoing_per_rank[rail.from_rank] += 1;
         }
         let max_targets_per_rank = outgoing_per_rank.into_iter().max().unwrap_or(1);
@@ -2968,11 +2989,11 @@ impl Controller {
                 Ok(())
             });
         };
-        let listener_maps: Vec<BTreeMap<String, u16>> =
+        let listener_states: Vec<(BTreeMap<String, u16>, bool)> =
             match all(parallel(&ordered_nodes, |rank, node| {
                 let ips: Vec<String> = listen_ips_per_rank[rank].iter().cloned().collect();
                 if ips.is_empty() {
-                    return Ok(BTreeMap::new());
+                    return Ok((BTreeMap::new(), false));
                 }
                 let (mut session, _) = self.node_session(node)?;
                 let reply: Value = serde_json::from_slice(&session.request(
@@ -2982,14 +3003,17 @@ impl Controller {
                         "token": token,
                         "ips": ips,
                         "expected": expected_per_rank[rank],
+                        "devices": devices_per_rank[rank],
                         "timeout_secs": listener_timeout_secs,
+                        "rdma": true,
                     }),
                 )?)?;
                 let map: BTreeMap<String, u16> =
                     serde_json::from_value(reply["listeners"].clone())?;
-                Ok(map)
+                let rdma = reply["rdma"].as_bool().unwrap_or(false);
+                Ok((map, rdma))
             })) {
-                Ok(maps) => maps,
+                Ok(states) => states,
                 Err(error) => {
                     release_listeners();
                     return Err(error);
@@ -3000,7 +3024,8 @@ impl Controller {
             vec![Vec::new(); ordered_nodes.len()];
         for rail in &plan.planned {
             let rip = rail.remote_ip.to_string();
-            let Some(&port) = listener_maps[rail.to_rank].get(&rip) else {
+            let (listener_map, listener_rdma) = &listener_states[rail.to_rank];
+            let Some(&port) = listener_map.get(&rip) else {
                 probe_failures.push(format!(
                     "r{} {} -> r{} {} ({rip}): peer opened no probe listener",
                     rail.from_rank, rail.from_node, rail.to_rank, rail.to_node
@@ -3017,6 +3042,7 @@ impl Controller {
                 remote_device: rail.remote_device.clone(),
                 remote_ip: rip,
                 remote_port: port,
+                rdma: *listener_rdma,
             });
         }
 
@@ -3046,8 +3072,16 @@ impl Controller {
         for batch in probe_batches {
             for outcome in batch {
                 if outcome.ok {
+                    let timing = match (outcome.rdma_verified, outcome.rdma_latency_us) {
+                        (Some(true), Some(rdma_us)) => format!(
+                            "tcp {:.2} ms  rdma {:.2} ms",
+                            outcome.latency_us.unwrap_or(0) as f64 / 1000.0,
+                            rdma_us as f64 / 1000.0
+                        ),
+                        _ => format!("{:.2} ms", outcome.latency_us.unwrap_or(0) as f64 / 1000.0),
+                    };
                     println!(
-                        "  ok   r{} {} ({} {}) -> r{} {} ({} {})  {:.2} ms",
+                        "  ok   r{} {} ({} {}) -> r{} {} ({} {})  {timing}",
                         outcome.from_rank,
                         outcome.from_node,
                         outcome.local_device,
@@ -3056,12 +3090,15 @@ impl Controller {
                         outcome.to_node,
                         outcome.remote_device,
                         outcome.remote_ip,
-                        outcome.latency_us.unwrap_or(0) as f64 / 1000.0
                     );
                 } else {
                     let reason = outcome.error.as_deref().unwrap_or("probe failed");
+                    let tcp_note = outcome
+                        .latency_us
+                        .map(|us| format!(" (tcp {:.2} ms)", us as f64 / 1000.0))
+                        .unwrap_or_default();
                     println!(
-                        "  fail r{} {} ({} {}) -> r{} {} ({} {}): {reason}",
+                        "  fail r{} {} ({} {}) -> r{} {} ({} {}){tcp_note}: {reason}",
                         outcome.from_rank,
                         outcome.from_node,
                         outcome.local_device,
@@ -8529,6 +8566,9 @@ mod tests {
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: if pooled {
                     vec![runtime_core::DevicePoolBounds {
                         min_bytes: 338 * MIB_U64,
@@ -12230,6 +12270,8 @@ mod tests {
                             remote_ip: t.remote_ip.clone(),
                             ok: true,
                             latency_us: Some(100),
+                            rdma_verified: None,
+                            rdma_latency_us: None,
                             error: None,
                         })
                         .collect()
@@ -12252,6 +12294,8 @@ mod tests {
                             remote_ip: t.remote_ip.clone(),
                             ok: true,
                             latency_us: Some(100),
+                            rdma_verified: None,
+                            rdma_latency_us: None,
                             error: None,
                         })
                         .collect()
@@ -14030,6 +14074,9 @@ mod tests {
             fixed_device_bytes: 8 * GIB,
             fixed_mapped_host_bytes: 2 * GIB,
             uses_tma: false,
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            worker_sm_count: 0,
             device_pools: vec![runtime_core::DevicePoolBounds {
                 min_bytes: 256 * MIB,
                 max_bytes: 16 * GIB,

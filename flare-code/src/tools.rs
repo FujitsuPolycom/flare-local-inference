@@ -104,6 +104,19 @@ impl ActionAuthorizer for DenyAllAuthorizer {
     }
 }
 
+/// Execution disposition for a `shell` tool call, distinguishing a process that actually ran from
+/// pre-launch rejections (denied authorization or invalid/missing working directory or arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellExecutionDisposition {
+    /// The shell process launched and produced an exit status or termination outcome.
+    Executed,
+    /// Authorization denied the shell request before process launch.
+    Denied,
+    /// The shell request was rejected before process launch (for example invalid arguments, a
+    /// missing working directory, or a spawn failure).
+    Skipped,
+}
+
 /// Structured output returned by executing one worker tool call.
 #[derive(Clone, Debug)]
 pub struct ToolOutcome {
@@ -115,6 +128,7 @@ pub struct ToolOutcome {
     pub spill_log_path: Option<String>,
     pub elapsed_ms: u64,
     pub inspected_paths: Vec<String>,
+    pub shell_disposition: Option<ShellExecutionDisposition>,
 }
 
 /// Reference to a repository line range returned by a worker for disk-backed hydration.
@@ -679,7 +693,11 @@ impl ToolExecutor {
                     )
                     .await
                 }
-                Err(err) => err_outcome("shell", format!("invalid shell arguments: {err}")),
+                Err(err) => shell_err_outcome(
+                    "shell",
+                    format!("invalid shell arguments: {err}"),
+                    ShellExecutionDisposition::Skipped,
+                ),
             },
             other => err_outcome(other, format!("unknown worker tool {other:?}")),
         };
@@ -814,6 +832,7 @@ impl ToolExecutor {
                 spill_log_path: None,
                 elapsed_ms: 0,
                 inspected_paths: vec![display],
+                shell_disposition: None,
             };
         }
 
@@ -869,6 +888,7 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+            shell_disposition: None,
         }
     }
 
@@ -935,6 +955,7 @@ impl ToolExecutor {
                 spill_log_path: None,
                 elapsed_ms: 0,
                 inspected_paths: Vec::new(),
+                shell_disposition: None,
             },
             Ok(Err(err)) => err_outcome(&label, err),
             Err(join) => err_outcome(&label, format!("grep search task failed: {join}")),
@@ -1003,6 +1024,7 @@ impl ToolExecutor {
                     spill_log_path: None,
                     elapsed_ms: 0,
                     inspected_paths: vec![display],
+                    shell_disposition: None,
                 }
             }
             Err(err) => err_outcome(&format!("View {trimmed}"), err),
@@ -1145,6 +1167,7 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+            shell_disposition: None,
         }
     }
 
@@ -1224,6 +1247,7 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+            shell_disposition: None,
         }
     }
 
@@ -1241,20 +1265,31 @@ impl ToolExecutor {
     ) -> ToolOutcome {
         let cmd_trimmed = command.trim();
         if cmd_trimmed.is_empty() {
-            return err_outcome("Run", "command must not be empty");
+            return shell_err_outcome(
+                "Run",
+                "command must not be empty",
+                ShellExecutionDisposition::Skipped,
+            );
         }
         let cwd_display = cwd.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
         let (_, resolved_cwd) = match resolve_target_path(&self.repo_root, Path::new(cwd_display)) {
             Ok(pair) => pair,
-            Err(err) => return err_outcome(&format!("Run {cmd_trimmed}"), err.to_string()),
+            Err(err) => {
+                return shell_err_outcome(
+                    &format!("Run {cmd_trimmed}"),
+                    err.to_string(),
+                    ShellExecutionDisposition::Skipped,
+                );
+            }
         };
         let cwd_exists = self
             .map_read_path(&resolved_cwd)
             .is_ok_and(|mapped| mapped.is_dir());
         if !cwd_exists {
-            return err_outcome(
+            return shell_err_outcome(
                 &format!("Run {cmd_trimmed}"),
                 format!("working directory does not exist: {cwd_display}"),
+                ShellExecutionDisposition::Skipped,
             );
         }
 
@@ -1264,7 +1299,11 @@ impl ToolExecutor {
             repo_root: self.repo_root.to_string_lossy().into_owned(),
         };
         if let Err(reason) = authorizer.authorize(action).await {
-            return err_outcome(&format!("Run {cmd_trimmed} (denied)"), reason);
+            return shell_err_outcome(
+                &format!("Run {cmd_trimmed} (denied)"),
+                reason,
+                ShellExecutionDisposition::Denied,
+            );
         }
 
         let timeout_secs = match timeout_seconds {
@@ -1322,12 +1361,18 @@ impl ToolExecutor {
                     spill_log_path: result.spill_log_path,
                     elapsed_ms: 0,
                     inspected_paths: Vec::new(),
+                    shell_disposition: Some(ShellExecutionDisposition::Executed),
                 }
             }
-            Ok(Err(err)) => err_outcome(&format!("Run {}", clamp_chars(cmd_trimmed, 60)), err),
-            Err(join_err) => err_outcome(
+            Ok(Err(err)) => shell_err_outcome(
+                &format!("Run {}", clamp_chars(cmd_trimmed, 60)),
+                err,
+                ShellExecutionDisposition::Skipped,
+            ),
+            Err(join_err) => shell_err_outcome(
                 &format!("Run {}", clamp_chars(cmd_trimmed, 60)),
                 format!("shell task failed: {join_err}"),
+                ShellExecutionDisposition::Skipped,
             ),
         }
     }
@@ -3489,7 +3534,18 @@ fn err_outcome(summary: &str, message: impl Into<String>) -> ToolOutcome {
         spill_log_path: None,
         elapsed_ms: 0,
         inspected_paths: Vec::new(),
+        shell_disposition: None,
     }
+}
+
+fn shell_err_outcome(
+    summary: &str,
+    message: impl Into<String>,
+    disposition: ShellExecutionDisposition,
+) -> ToolOutcome {
+    let mut outcome = err_outcome(summary, message);
+    outcome.shell_disposition = Some(disposition);
+    outcome
 }
 
 fn load_hydrated_image(

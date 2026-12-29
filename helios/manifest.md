@@ -76,16 +76,20 @@ persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
 non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
 both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
-explicit structured compute group. Before reserving virtual addresses for a partitioned load, Helios resolves the
-maximum `min_compute_sms` and `max_cluster_size` across non-worker graphs. For
-each graph with zero `max_cluster_size` or zero `min_compute_sms`, it scans
-recorded kernel node records, folding per-node `reserve_sms` and
-`min_compute_sms` requirements into `min_compute_sms` and (when
-`max_cluster_size` is zero) scanning recorded regular cluster dimensions
+explicit structured compute group. Before reserving virtual addresses for a
+partitioned load, Helios resolves the maximum `min_compute_sms` and
+`max_cluster_size` across non-worker graphs (at export time, `max_cluster_size`
+captures both explicit `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes and
+compile-time `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}`
+requirements). For each graph with zero `max_cluster_size` or zero
+`min_compute_sms`, it scans recorded kernel node records, folding per-node
+`reserve_sms` and `min_compute_sms` requirements into `min_compute_sms` and
+(when `max_cluster_size` is zero) scanning recorded regular cluster dimensions
 (attribute 4). Structured partitions must also satisfy the required co-scheduled
-alignment; graph bounds, per-node SM bounds, and per-node cluster dimensions are
-also enforced against the physical device's SM count when no green context
-partition is active.
+alignment; graph bounds, per-node SM bounds, and per-node explicit or
+compile-time required cluster dimensions are also enforced against the active
+partition or physical device SM count on structured-split, worker, and
+unpartitioned loads.
 
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context. Modules load on the primary
@@ -654,14 +658,21 @@ staging frames once per shared rank group.
 An `EngramTable` using GPU `request_buffer` delivery may optionally declare
 `prefetch_buffer` (field `16`, unique buffer name up to 64 bytes). Every rank
 must back it with a contiguous stride-`[1]` 1-D `int64` `MappedHost` allocation,
-8-byte aligned, with rank-uniform length `3 <= shape[0] <= max_tokens *
-staged_heads + 2`. Its layout holds `cap = shape[0] - 2` opaque row IDs from the
-buffer base, the active row count at `nbytes - 16` (`int64`), and the
-release-published submission sequence at `nbytes - 8` (`int64`). The reader
-snapshots the mailbox after observing the synchronous `request_buffer` sequence
-and before signaling staging ready, charging the `cap * 8`-byte per-table warm
-queue against the core's host memory budget. Cores without `prefetch_buffer`
-serve unchanged without advisory warming.
+8-byte aligned, with length `3 <= shape[0] <= workspace_rows + 2`.
+Each hash column represents one staged head on this rank. In row IDs,
+`workspace_rows` is the minimum of `hash_buffer.shape[0] * staged_heads`,
+the weight and optional scale buffers' first dimensions, and
+`request_buffer.shape[0] - 1` (excluding its sequence word).
+The first `shape[0] - 2` entries hold row IDs. The active row count stays at
+`nbytes - 16` and the release-published submission sequence at `nbytes - 8`,
+even when graph selection reduces the maximum packed token count.
+After observing the synchronous `request_buffer` sequence and before signaling
+staging ready, the reader snapshots at most
+`min(shape[0] - 2, selected_max_tokens * staged_heads)` IDs, where
+`selected_max_tokens` is the largest packed token count among selected
+consumers. Both the physical mailbox length and this queue capacity must
+match across local ranks for each table. The host budget charges eight bytes
+per ID per warm queue lane. Cores without `prefetch_buffer` skip advisory warming.
 
 Schemas live in `proto/runtime_core.proto` and `proto/core.proto`; `prost-build`
 generates Rust bindings when building with `runtime-core` (requiring `protoc`).

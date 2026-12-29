@@ -613,18 +613,20 @@ def test_retain_transient_backing_teardown_clears_pre_capture_cublas_workspace(m
 def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage(monkeypatch):
     from contextlib import contextmanager
     from types import SimpleNamespace
-    import ignition.components.roce._preparation as roce_prep
-    import ignition.components.roce.roce_oneshot as roce_oneshot
+    import b12x.comm.roce._preparation as roce_prep
+    import b12x.comm.roce.roce_oneshot as roce_oneshot
+    import ignition.components.roce as ignition_roce
     import ignition.preparation.persistent as persistent_mod
     from b12x.preparation import FrozenMapping
 
     events = []
 
-    class FakeRoceRuntime:
-        world_size = 2
-        rank = 0
-        hca_names = ("roceP2p1s0f0",)
-        device = torch.device("cpu")
+    class FakeRoceRuntime(roce_oneshot.RoceOneshotAllReduce):
+        def __init__(self):
+            self.world_size = 2
+            self.rank = 0
+            self.hca_names = ("roceP2p1s0f0",)
+            self.device = torch.device("cpu")
 
         def _prepare_resources(self, dtypes, *, padded_gather=False):
             events.append(("prepare_resources", tuple(dtypes), padded_gather))
@@ -638,12 +640,12 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
             finally:
                 events.append(("exit_retained",))
 
-    monkeypatch.setattr(roce_oneshot, "RoceOneshotAllReduce", FakeRoceRuntime)
     monkeypatch.setattr(
         roce_prep,
         "compile_roce",
         lambda payload, ordinal: {torch.bfloat16: object(), "gather": object()},
     )
+    monkeypatch.setattr(roce_prep, "load_programs", lambda programs: None)
     query = roce_prep.RoceQuery(
         surface="AllReduce.all_reduce",
         world_size=2,
@@ -658,7 +660,7 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     # With active CoreStorage: _prepare_resources runs inside retained_storage().
     monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: FakeStorage())
     runtime = FakeRoceRuntime()
-    plan = roce_prep.plan(query, runtime=runtime)
+    plan = ignition_roce.plan(query, runtime=runtime)
     prepared = plan._materialize(None, SimpleNamespace(ordinal=0))
     assert prepared.runtime is runtime
     assert events == [
@@ -670,9 +672,115 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     # Without active CoreStorage: nullcontext() fallback calls _prepare_resources directly.
     events.clear()
     monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: None)
-    prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
-    assert prepared_no_storage.runtime is runtime
+    prepared_no_storage = ignition_roce.plan(query, runtime=runtime)
+    prepared_no_storage._materialize(None, SimpleNamespace(ordinal=0))
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
+
+def test_core_storage_rejects_second_roce_transport_eagerly(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from ignition.components import roce as roce_pkg
+    from ignition.preparation import collectives
+    from ignition.preparation.core_storage import CoreStorage, _SingleTransportList
+
+    storage = object.__new__(CoreStorage)
+    storage.transports = _SingleTransportList()
+    first = object()
+    second = object()
+
+    assert storage.register_transport(first) is first
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.register_transport(second)
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports.append(second)
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports.extend([second])
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports += [second]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports *= 2
+    storage.transports *= 1
+    assert storage.transports == [first]
+    storage.transports *= 0
+    assert storage.transports == []
+    # Slice assignment with a one-shot iterator preserves items and enforces the single-transport limit.
+    storage.transports[:] = iter([first])
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports[:] = iter([first, second])
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports[1:1] = iter([second])
+    assert storage.transports == [first]
+    storage.transports[:] = iter(())
+    assert storage.transports == []
+    storage.register_transport(first)
+    assert storage.transports == [first]
+
+    # create_roce_runtime rejects a second transport before constructing roce.AllReduce.
+    created = []
+    closed = []
+
+    class _FakeAllReduce:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def close(self):
+            closed.append(self)
+
+    storage2 = object.__new__(CoreStorage)
+    storage2.transports = _SingleTransportList()
+    storage2.host_allocate = lambda name, shape, dtype: SimpleNamespace(host_view=torch.zeros(shape, dtype=dtype))
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(roce_devices=lambda *a: [("roce0", 3)]),
+    )
+    monkeypatch.setattr(roce_pkg, "AllReduce", _FakeAllReduce)
+
+    rt = collectives.create_roce_runtime(
+        group=None,
+        device="cpu",
+        max_tokens=16,
+        pipe_tokens=16,
+        hidden_size=128,
+        gather_bytes=128,
+        core_storage=storage2,
+    )
+    assert storage2.transports == [rt]
+    assert len(created) == 1
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        collectives.create_roce_runtime(
+            group=None,
+            device="cpu",
+            max_tokens=16,
+            pipe_tokens=16,
+            hidden_size=128,
+            gather_bytes=128,
+            core_storage=storage2,
+        )
+    assert len(created) == 1
+    assert storage2.transports == [rt]
+
+    # If registration raises after construction, create_roce_runtime closes the newly created runtime.
+    storage3 = object.__new__(CoreStorage)
+    storage3.transports = _SingleTransportList()
+    storage3.host_allocate = storage2.host_allocate
+    storage3.register_transport = lambda runtime: (_ for _ in ()).throw(RuntimeError("register failed"))
+    with pytest.raises(RuntimeError, match="register failed"):
+        collectives.create_roce_runtime(
+            group=None,
+            device="cpu",
+            max_tokens=16,
+            pipe_tokens=16,
+            hidden_size=128,
+            gather_bytes=128,
+            core_storage=storage3,
+        )
+    assert len(closed) == 1
+    assert storage3.transports == []
+
 
 
 @pytest.mark.parametrize(

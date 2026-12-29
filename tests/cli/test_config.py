@@ -636,6 +636,21 @@ def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode()
     assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
     assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
     assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": True})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 512 << 20}, None)["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 512 << 20}, {})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 0})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": -1})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": "bad"})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": None})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 0}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
+    assert "max_body_bytes" not in merge_server_options({}, {"max_body_bytes": None})
+    assert "max_body_bytes" not in merge_server_options({"max_body_bytes": None}, None)
+    for invalid_body in (False, True, 0, -1, "bad"):
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            merge_server_options({}, {"max_body_bytes": invalid_body})
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            merge_server_options({"max_body_bytes": invalid_body}, None)
 
     base_options = {"model_id": "demo", "max_body_bytes": 4 << 20}
 

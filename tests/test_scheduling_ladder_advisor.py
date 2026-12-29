@@ -31,6 +31,7 @@ from scripts.scheduling_sim.ladder_advisor import (
     classify_profile,
     filter_catalog_for_ladder,
     format_report,
+    main,
     recommend_ladder,
     replay_trace,
 )
@@ -938,3 +939,293 @@ def test_cli_scheduling_sim_requests_and_ladder_advisor_end_to_end(tmp_path):
     assert "Workload Ladder Recommendation" in proc_human.stdout
     assert "Export flags:" in proc_human.stdout
     assert "Workload Ladder Recommendation" in format_report(payload)
+
+
+def test_memory_model_fits_matches_planner_ceiling_and_prefill_chunk():
+    """Non-divisor page_tokens use ceiling division and prefill_chunk must fit total KV context."""
+    # Non-divisor page_tokens=768: ceil(8192 / 768) = 11 pages/req, so 4 reqs need 44 pages.
+    # 1.25 GiB free - 1.0 GiB fixed = 256 MiB -> 42 pages (6 MiB/page), which does NOT fit.
+    mem_non_divisor = MemoryModel(
+        state_row_bytes=0,
+        page_bytes=6144 * 1024,
+        page_tokens=768,
+        free_vram_bytes=round(1.25 * (1 << 30)),
+        fixed_base_bytes=1 << 30,
+    )
+    spec_4 = LadderSpec(max_concurrency=4, prefill_chunk=4096, draft_tokens=7, token_capacity=32)
+    est_short = mem_non_divisor.estimate_reclamation(spec_4, spec_4, graphs_eliminated=0)
+    assert est_short["stock_kv_pages"] == 42
+    assert est_short["stock_fits"] is False
+    assert est_short["recommended_fits"] is False
+
+    # Adding 2 more pages (44 pages total) meets the 4 * 11 ceiling floor and fits 4096 chunk.
+    mem_exact = MemoryModel(
+        state_row_bytes=0,
+        page_bytes=6144 * 1024,
+        page_tokens=768,
+        free_vram_bytes=(1 << 30) + 44 * 6144 * 1024,
+        fixed_base_bytes=1 << 30,
+    )
+    est_exact = mem_exact.estimate_reclamation(spec_4, spec_4, graphs_eliminated=0)
+    assert est_exact["stock_kv_pages"] == 44
+    assert est_exact["stock_fits"] is True
+    assert est_exact["recommended_fits"] is True
+
+    # Prefill chunk exceeding total KV context (16384 > 204 * 64 = 13056) must report fits=False
+    # even when total pages (204) satisfy the 1 * ceil(8192 / 64) = 128-page floor.
+    mem_chunk = MemoryModel(
+        state_row_bytes=0,
+        page_bytes=1024 * 1024,
+        page_tokens=64,
+        free_vram_bytes=round(2.7 * (1 << 30)),
+        fixed_base_bytes=1 << 30,
+    )
+    spec_16k = LadderSpec(max_concurrency=1, prefill_chunk=16384, draft_tokens=0)
+    spec_8k = LadderSpec(max_concurrency=1, prefill_chunk=8192, draft_tokens=0)
+    est_chunk = mem_chunk.estimate_reclamation(spec_16k, spec_8k, graphs_eliminated=0)
+    assert est_chunk["stock_kv_pages"] * 64 < 16384
+    assert est_chunk["stock_fits"] is False
+    assert est_chunk["recommended_kv_pages"] * 64 >= 8192
+    assert est_chunk["recommended_fits"] is True
+
+
+def test_cli_rejects_draft_tokens_exceeding_acceptance_profile(tmp_path, capsys):
+    trace_file = tmp_path / "trace.jsonl"
+    trace_file.write_text(
+        json.dumps({"name": "a", "arrival_ms": 0, "prompt_tokens": 512, "output_tokens": 32})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Default acceptance profile has 7 entries; --draft-tokens 8 must fail cleanly at CLI parse.
+    with pytest.raises(SystemExit) as exc_default:
+        main(["--requests", str(trace_file), "--draft-tokens", "8"])
+    assert exc_default.value.code == 2
+    assert "requires at least 8" in capsys.readouterr().err
+
+    # Explicit --acceptance shorter than --draft-tokens must fail cleanly at CLI parse.
+    with pytest.raises(SystemExit) as exc_short:
+        main(["--requests", str(trace_file), "--draft-tokens", "7", "--acceptance", "0.7,0.6"])
+    assert exc_short.value.code == 2
+    assert "requires at least 7" in capsys.readouterr().err
+
+    # Per-record acceptance shorter than --draft-tokens must also fail cleanly.
+    per_record_trace = tmp_path / "short_rec.jsonl"
+    per_record_trace.write_text(
+        json.dumps(
+            {
+                "name": "short_req",
+                "arrival_ms": 0,
+                "prompt_tokens": 512,
+                "output_tokens": 32,
+                "acceptance": [0.7, 0.6],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_rec:
+        main(["--requests", str(per_record_trace), "--draft-tokens", "7"])
+    assert exc_rec.value.code == 2
+    assert "short_req" in capsys.readouterr().err
+
+    # Measured catalog containing width 8 filtered out by --draft-tokens 0 must succeed even
+    # with an empty per-record acceptance list.
+    catalog_file = tmp_path / "catalog.json"
+    catalog_file.write_text(
+        json.dumps(
+            [
+                asdict(g)
+                for g in build_synthetic_catalog(
+                    LadderSpec(max_concurrency=4, prefill_chunk=4096, draft_tokens=7, mtp_only=False)
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    empty_acc_trace = tmp_path / "empty_acc.jsonl"
+    empty_acc_trace.write_text(
+        json.dumps(
+            {
+                "name": "plain_req",
+                "arrival_ms": 0,
+                "prompt_tokens": 512,
+                "output_tokens": 32,
+                "acceptance": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_plain = main(
+        [
+            "--requests",
+            str(empty_acc_trace),
+            "--catalog",
+            str(catalog_file),
+            "--stock-max-concurrency",
+            "4",
+            "--draft-tokens",
+            "0",
+            "--json",
+        ]
+    )
+    assert rc_plain == 0
+    capsys.readouterr()
+
+    # Widened candidate exposing width-8 decode graph against empty acceptance must also fail
+    # cleanly via CLI parser.error (exit code 2) rather than uncaught ValueError.
+    widen_catalog = tmp_path / "widen_catalog.json"
+    widen_catalog.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "prefill-4096",
+                    "duration_ms": 10.0,
+                    "prefill_capacity": 4096,
+                    "decode_capacity": 0,
+                    "width": 1,
+                },
+                {
+                    "name": "decode-1x1",
+                    "duration_ms": 1.0,
+                    "prefill_capacity": 0,
+                    "decode_capacity": 1,
+                    "width": 1,
+                },
+                {
+                    "name": "spec-4x8",
+                    "duration_ms": 2.0,
+                    "prefill_capacity": 0,
+                    "decode_capacity": 4,
+                    "width": 8,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_widen:
+        main(
+            [
+                "--requests",
+                str(empty_acc_trace),
+                "--catalog",
+                str(widen_catalog),
+                "--stock-max-concurrency",
+                "1",
+                "--min-concurrency",
+                "4",
+                "--draft-tokens",
+                "7",
+            ]
+        )
+    assert exc_widen.value.code == 2
+    assert "requires at least 7" in capsys.readouterr().err
+
+    # Short output budgets after prefill emits 1 token:
+    # - max_new_tokens=2 -> max decode budget 1 -> width-1 decode needs 0 acceptance entries.
+    # - max_new_tokens=3 -> max decode budget 2 -> width-2 decode needs 1 acceptance entry,
+    #   and must not crash utility coalescing when a second request is prefilling concurrently.
+    short_out_trace = tmp_path / "short_out.jsonl"
+    short_out_trace.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "name": "two_tok",
+                        "arrival_ms": 0,
+                        "prompt_tokens": 512,
+                        "output_tokens": 2,
+                        "max_new_tokens": 2,
+                        "acceptance": [],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "name": "three_tok_decoder",
+                        "arrival_ms": 0,
+                        "prompt_tokens": 512,
+                        "output_tokens": 3,
+                        "max_new_tokens": 3,
+                        "acceptance": [0.7],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "name": "concurrent_prefiller",
+                        "arrival_ms": 5,
+                        "prompt_tokens": 2048,
+                        "output_tokens": 3,
+                        "max_new_tokens": 3,
+                        "acceptance": [0.7],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_short_out = main(
+        [
+            "--requests",
+            str(short_out_trace),
+            "--draft-tokens",
+            "8",
+            "--acceptance",
+            "0.7",
+            "--json",
+        ]
+    )
+    assert rc_short_out == 0
+    capsys.readouterr()
+
+    # Explicitly exercise UtilityScheduler coalescing with a short-budget decoder alongside
+    # a concurrent prefiller under a width-9 catalog (would raise in utility.py without
+    # clamping expected_output width to v.output_budget).
+    from scripts.scheduling_sim.trace import load_trace
+    from scripts.scheduling_sim.utility import UtilityConfig
+    from scripts.scheduling_sim.model import Value
+
+    short_recs = load_trace(short_out_trace, default_acceptance=(0.7,))
+    width9_catalog = build_synthetic_catalog(
+        LadderSpec(max_concurrency=4, prefill_chunk=4096, draft_tokens=8, token_capacity=36)
+    )
+    util_metrics = replay_trace(
+        short_recs,
+        width9_catalog,
+        Value(decode_value=4.0),
+        max_active=4,
+        utility_config=UtilityConfig(token_fairness=0.5, delivery_fairness=0.5, adaptation_ms=100.0),
+    )
+    assert util_metrics.completed == len(short_recs)
+
+    # Direct Python API callers also get upfront acceptance validation before simulation.
+    short_records = _make_session_trace(
+        num_sessions=1,
+        turns_per_session=1,
+        prompt_tokens=512,
+        cached_prefix_tokens=0,
+        output_tokens=32,
+    )
+    short_records = [replace(short_records[0], acceptance=(0.7, 0.6))]
+    with pytest.raises(ValueError, match="requires at least 7"):
+        recommend_ladder(
+            short_records,
+            stock=LadderSpec(max_concurrency=4, prefill_chunk=4096, draft_tokens=7, token_capacity=32),
+        )
+
+    # Supplying 8 acceptance probabilities allows --draft-tokens 8 to succeed.
+    rc = main(
+        [
+            "--requests",
+            str(trace_file),
+            "--draft-tokens",
+            "8",
+            "--acceptance",
+            "0.8,0.75,0.7,0.65,0.6,0.55,0.5,0.45",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stock"]["ladder"]["draft_tokens"] == 8

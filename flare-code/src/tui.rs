@@ -8396,6 +8396,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
             msgs.push(StoredMessage {
                 role: "assistant".into(),
@@ -8410,6 +8411,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
             msgs.push(StoredMessage {
                 role: "tool".into(),
@@ -8420,6 +8422,7 @@ mod tests {
                 tool_name: Some("scout".into()),
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
             msgs.push(StoredMessage {
                 role: "assistant".into(),
@@ -8430,6 +8433,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
         }
 
@@ -8466,6 +8470,7 @@ mod tests {
             git_tree_oid: None,
             model_id: "deepseek-ai/DeepSeek-V4.1-Flash".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 1000,
             updated_unix_ms: 2000,
             title: "Past work".into(),
@@ -8485,6 +8490,7 @@ mod tests {
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
         }
     }
 
@@ -8505,6 +8511,7 @@ mod tests {
                     tool_name: None,
                     is_error: false,
                     image_urls: Vec::new(),
+                    metadata: None,
                 },
             ],
         );
@@ -9426,6 +9433,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             },
             StoredMessage {
                 role: "tool".into(),
@@ -9436,6 +9444,7 @@ mod tests {
                 tool_name: Some("scout".into()),
                 is_error: false,
                 image_urls: vec!["data:image/png;base64,AAAA".into()],
+                metadata: None,
             },
         ]);
         let resumed_screen = render_screen(&mut resumed, 120, 24);

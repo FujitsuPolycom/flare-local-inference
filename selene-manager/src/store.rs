@@ -2959,7 +2959,15 @@ impl Store {
         let coverage = put_offer_coverage(&self.namespaces[&id], initial_old.as_ref(), &request);
         let role = coverage.role;
         let wire_role = coverage.wire_role;
-        let present = coverage.present;
+        // An in-flight compaction releases the record's arena copy on completion,
+        // so a leased offer must wait until compaction finishes rather than
+        // attaching a DRAM lease to memory that is about to be released.
+        let compacting = lease_ms > 0
+            && initial_old
+                .as_ref()
+                .and_then(|node| node.location.job)
+                .is_some_and(|job| matches!(self.jobs.get(&job), Some(Job::Compact { .. })));
+        let present = coverage.present && !compacting;
         if !present
             && request.ephemeral
             && initial_old
@@ -16260,6 +16268,274 @@ mod tests {
         drop(store);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn page_only_leased_put_waits_for_inflight_compaction_instead_of_losing_lease() {
+        let (mut store, base, directory) = store_with_root("compact-lease-wait", 256 * 1024);
+        let shm_lock =
+            Path::new(crate::local::SHM_ROOT).join(format!("{}.lock", store.config().name));
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        let (root, middle, leaf) = ((1, 1), (2, 2), (3, 3));
+        durable_records(
+            &mut store,
+            id,
+            &value,
+            &[(root, None), (middle, Some(root)), (leaf, Some(middle))],
+            None,
+        );
+        let key = |(pages, digest): (u64, u8)| Key {
+            consumed_tokens: pages * 64,
+            digest: [digest; 16],
+        };
+        let root_key = key(root);
+        let middle_key = key(middle);
+        let leaf_key = key(leaf);
+        {
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.access_at(&middle_key, 1);
+            tree.access_at(&root_key, 2);
+            tree.access_at(&leaf_key, 3);
+            tree.pin(&leaf_key).unwrap();
+        }
+        let one_len = store.namespaces[&id].tree[&middle_key].location.nvme_bytes;
+        store.config.nvme = store.charge_total();
+        assert!(!store.make_room_evict(1));
+        assert_eq!(store.metrics.compactions, 1);
+        assert!(
+            store
+                .jobs
+                .values()
+                .any(|job| matches!(job, Job::Compact { key, .. } if *key == middle_key))
+        );
+        assert!(
+            store.namespaces[&id].tree[&middle_key]
+                .location
+                .memory
+                .is_some()
+        );
+
+        // While compaction is truncating `middle`, a page-only Put with a handoff lease
+        // must wait instead of answering Present on DRAM memory that compaction is about
+        // to release.
+        let mut req = root_put_request(id, middle_key, 2, CaptureRole::Endpoint);
+        req.published_parent = Some(root_key);
+        req.published_tail_pages = 1;
+        req.row = false;
+        req.handoff_lease_ms = 15_000;
+        let mut rx = submit_and_dispatch(&mut store, 1, 10, req);
+        store.flush_outboxes();
+        assert!(
+            rx.try_recv().is_err(),
+            "leased page-only put answered immediately during in-flight compaction"
+        );
+        assert_eq!(store.inflight_waiters.len(), 1);
+        assert!(!store.handoff_leased.contains_key(&(id, middle_key)));
+
+        // Allow room for replacement admission once compaction finishes and releases DRAM.
+        store.config.nvme = store.charge_total() + 4 * one_len;
+        finish_jobs(&mut store);
+        store.pump();
+        assert!(
+            store.namespaces[&id].tree[&middle_key]
+                .location
+                .memory
+                .is_none()
+        );
+        let answer = rx.try_recv().unwrap().unwrap();
+        assert!(
+            matches!(answer, PutAnswer::Accept(_)),
+            "expected replacement Accept after compaction released DRAM"
+        );
+        assert!(store.inflight_handoff_lease_bytes > 0);
+
+        // Complete the accepted page-only replacement and verify the DRAM handoff lease survives.
+        let (header, grants, first_page) = {
+            let Operation::Put(put) = &store.sessions[&1].ops[&10].operation else {
+                panic!("expected Put");
+            };
+            (
+                put.header.clone(),
+                put.grants.clone(),
+                put.first_page as u64,
+            )
+        };
+        let mut page_sums = vec![0u64; header.tail_pages as usize];
+        for grant in &grants {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer: 10,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+            store.pump();
+            let PutAnswer::Grant(w) = rx.try_recv().unwrap().unwrap() else {
+                panic!("expected grant");
+            };
+            let (ext, within) = {
+                let Operation::Put(put) = &store.sessions[&1].ops[&10].operation else {
+                    panic!("expected Put");
+                };
+                put.memory
+                    .as_ref()
+                    .unwrap()
+                    .slice_for(grant.record_offset, grant.length as usize)
+                    .unwrap()
+            };
+            let mut sums = Vec::new();
+            for p in 0..grant.pages as usize {
+                let s = &ext.bytes()[within + p * 4096..within + (p + 1) * 4096];
+                let h = flare_selene::shared::record::checksum(s);
+                sums.push(h);
+                page_sums[(grant.page_first - first_page) as usize + p] = h;
+            }
+            store.window_filled(1, 10, w.index, sums, None).unwrap();
+        }
+        let mut meta = vec![0u8; header.page_segment as usize];
+        meta[..4096].copy_from_slice(&header.encode().unwrap());
+        for (i, sum) in page_sums.iter().enumerate() {
+            meta[4096 + i * 8..4096 + (i + 1) * 8].copy_from_slice(&sum.to_le_bytes());
+        }
+        store.put_commit(1, 10, 0, meta).unwrap();
+        store.pump();
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            PutAnswer::Stored { .. }
+        ));
+        let node = &store.namespaces[&id].tree[&middle_key];
+        assert!(node.location.memory.is_some());
+        assert!(!node.row);
+        assert!(node.location.handoff_leased(Instant::now()));
+        assert!(store.handoff_leased.contains_key(&(id, middle_key)));
+        assert_eq!(store.inflight_handoff_lease_bytes, 0);
+        store.assert_nvme_charged_invariant();
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn failed_compaction_wakes_leased_put_and_grants_surviving_present_lease() {
+        let (mut store, base, directory) = store_with_root("compact-lease-fail", 256 * 1024);
+        let shm_lock =
+            Path::new(crate::local::SHM_ROOT).join(format!("{}.lock", store.config().name));
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        let (root, middle, leaf) = ((1, 1), (2, 2), (3, 3));
+        durable_records(
+            &mut store,
+            id,
+            &value,
+            &[(root, None), (middle, Some(root)), (leaf, Some(middle))],
+            None,
+        );
+        let key = |(pages, digest): (u64, u8)| Key {
+            consumed_tokens: pages * 64,
+            digest: [digest; 16],
+        };
+        let root_key = key(root);
+        let middle_key = key(middle);
+        let leaf_key = key(leaf);
+        let middle_path = store.namespaces[&id].tree[&middle_key]
+            .location
+            .disk
+            .as_ref()
+            .unwrap()
+            .path
+            .clone();
+        // Removing the backing file forces DiskJob::Truncate to fail so compaction retains DRAM.
+        fs::remove_file(&middle_path).unwrap();
+        {
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.access_at(&middle_key, 1);
+            tree.access_at(&root_key, 2);
+            tree.access_at(&leaf_key, 3);
+            tree.pin(&leaf_key).unwrap();
+        }
+        store.config.nvme = store.charge_total();
+        assert!(!store.make_room_evict(1));
+        assert_eq!(store.metrics.compactions, 1);
+
+        let mut req = root_put_request(id, middle_key, 2, CaptureRole::Endpoint);
+        req.published_parent = Some(root_key);
+        req.published_tail_pages = 1;
+        req.row = false;
+        req.handoff_lease_ms = 15_000;
+        let mut rx = submit_and_dispatch(&mut store, 1, 11, req);
+        store.flush_outboxes();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(store.inflight_waiters.len(), 1);
+        assert!(!store.handoff_leased.contains_key(&(id, middle_key)));
+
+        finish_jobs(&mut store);
+        store.pump();
+        let answer = rx.try_recv().unwrap().unwrap();
+        assert!(
+            matches!(answer, PutAnswer::Refused(ref r) if r.reason == proto::Reason::Present as u8),
+            "expected Present with retained DRAM after failed compaction"
+        );
+        let node = &store.namespaces[&id].tree[&middle_key];
+        assert!(node.location.memory.is_some());
+        assert!(node.row);
+        assert!(node.location.handoff_leased(Instant::now()));
+        assert!(store.handoff_leased.contains_key(&(id, middle_key)));
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn inflight_writeback_still_grants_present_handoff_lease() {
+        let (mut store, base, directory) = store_with_root("writeback-lease-present", 256 * 1024);
+        let shm_lock =
+            Path::new(crate::local::SHM_ROOT).join(format!("{}.lock", store.config().name));
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        let root_key = Key {
+            consumed_tokens: 64,
+            digest: [7; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, root_key, None, 1, 1);
+        store.request_writeback(id, root_key);
+        assert!(
+            store
+                .jobs
+                .values()
+                .any(|job| matches!(job, Job::Write { key, .. } if *key == root_key))
+        );
+
+        let mut req = root_put_request(id, root_key, 1, CaptureRole::Endpoint);
+        req.row = false;
+        req.handoff_lease_ms = 15_000;
+        let mut rx = submit_and_dispatch(&mut store, 1, 12, req);
+        store.flush_outboxes();
+        let answer = rx.try_recv().unwrap().unwrap();
+        assert!(
+            matches!(answer, PutAnswer::Refused(ref r) if r.reason == proto::Reason::Present as u8),
+            "expected Present during writeback"
+        );
+        assert!(store.handoff_leased.contains_key(&(id, root_key)));
+
+        finish_jobs(&mut store);
+        let node = &store.namespaces[&id].tree[&root_key];
+        assert!(node.location.durable);
+        assert!(node.location.memory.is_some());
+        assert!(node.location.handoff_leased(Instant::now()));
+        assert!(store.handoff_leased.contains_key(&(id, root_key)));
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
         let _ = fs::remove_file(&shm_lock);
     }
 }

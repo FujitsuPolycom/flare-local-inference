@@ -16,19 +16,17 @@ from cutlass import Int32, Int64, Uint32, Uint64
 import pytest
 import torch
 
-from ignition.components.roce._cute_intrinsics import (
+from b12x.comm.roce.intrinsics import (
+    GPU_WAKE_SLEEP_NS,
+    HOST_POLL_SLEEP_NS,
+    PACK_BYTES,
     spin_until_eq_acquire_gpu_u64,
     spin_until_eq_acquire_sys_u64,
     st_release_gpu_u64,
 )
-from ignition.components.roce._oneshot_cute import (
-    GPU_WAKE_SLEEP_NS,
-    HOST_POLL_SLEEP_NS,
-    PACK_BYTES,
-    get_launcher,
-)
+from b12x.comm.roce._oneshot_cute import get_launcher
+from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
 from ignition.components.roce._proxy import Layout
-from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
 
 
 pytestmark = pytest.mark.skipif(
@@ -527,7 +525,7 @@ def test_oneshot_compile_planning_and_worker_preparation_roundtrip():
     )
     from b12x._lib.compile_pool import CompileJob, describe_compilation
     from b12x._lib.program_cache import evict_unretained
-    from ignition.components.roce._oneshot_cute import is_launcher_prepared
+    from b12x.comm.roce._oneshot_cute import is_launcher_prepared
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -537,7 +535,7 @@ def test_oneshot_compile_planning_and_worker_preparation_roundtrip():
     assert not is_launcher_prepared(*key)
 
     job = CompileJob.create(
-        "ignition.components.roce._oneshot_cute:get_launcher",
+        "b12x.comm.roce._oneshot_cute:get_launcher",
         "bfloat16",
         2,
         1,

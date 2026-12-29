@@ -654,7 +654,7 @@ impl Bootstrap {
             }
         };
         if !prefill_servers.is_empty() {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "prefill_servers")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "prefill_servers")?;
         }
         let prefill_handoff_policy = match object
             .get("prefill_handoff_policy")

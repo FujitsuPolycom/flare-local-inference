@@ -94,6 +94,7 @@ pub struct ModelMetadata {
     pub context_tokens: Option<u64>,
     pub parameter_count: Option<u64>,
     pub revision_bytes: Option<u64>,
+    pub downloads: Option<u64>,
     pub rank_count: Option<u32>,
 }
 #[derive(Clone, Debug, Default)]
@@ -132,6 +133,7 @@ impl From<CatalogEntry> for ModelView {
                 context_tokens: entry.context_tokens,
                 parameter_count: entry.parameter_count,
                 revision_bytes: entry.revision_bytes,
+                downloads: entry.downloads,
                 ..Default::default()
             },
             flags: 16,
@@ -1539,10 +1541,9 @@ impl Worker {
                 let mut desired = self.settings.clone();
                 desired.runtime = runtime.clone();
                 let gpu_changed = runtime.gpu != self.settings.runtime.gpu;
-                let pending = if let Some(active) = &self.active {
-                    let names: Vec<_> = active.model_names.iter().map(String::as_str).collect();
-                    desired.runtime_identity(&names).map_err(|e| e.to_string())? != active.runtime
-                } else { false };
+                let pending = self.active.as_ref().is_some_and(|active| {
+                    runtime_settings_pending_reload(&desired, &active.model_names, &active.runtime)
+                });
                 let mut saved = self.persistent.clone();
                 saved.runtime = Some(runtime.clone());
                 saved.save(&self.settings.state_file)?;
@@ -1907,7 +1908,7 @@ fn catalog_with_library(
             result
         })
         .collect();
-    // Preserve Hub popularity order within each group.
+    // Preserve the shared catalog's ranking within each build group.
     results.sort_by_key(|model| match model.metadata.published_build {
         PublishedBuild::SingleGpu => 0,
         PublishedBuild::Unknown if model.flags & 1 != 0 => 0,
@@ -1917,10 +1918,35 @@ fn catalog_with_library(
     results
 }
 
-fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json::Value) {
+fn runtime_settings_pending_reload(
+    desired: &Settings,
+    active_names: &[String],
+    active_runtime: &RuntimeIdentity,
+) -> bool {
+    let names: Vec<_> = active_names.iter().map(String::as_str).collect();
+    match desired.runtime_identity(&names) {
+        Ok(identity) => identity != *active_runtime,
+        // Global `runtime.validate()` already passed; a model-scoped incompatibility
+        // (such as a per-model `ram` override colliding with a new global row cache)
+        // marks reload pending instead of rejecting the global save.
+        Err(_) => true,
+    }
+}
+
+fn apply_settings_to_server_config(
+    settings: &Settings,
+    served_model_name: Option<&str>,
+    config: &mut serde_json::Value,
+) {
     config["thinking_token_budget"] = serde_json::json!(settings.thinking_token_budget);
     if !settings.allowed_origins.is_empty() {
         config["allowed_origins"] = serde_json::json!(settings.allowed_origins);
+    }
+    if let Some(policy) = &settings.scheduler_policy {
+        config["scheduler_policy"] = policy.clone().into();
+    }
+    if let Some(name) = served_model_name {
+        config["served_names"] = serde_json::json!([name]);
     }
     if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
@@ -2054,6 +2080,46 @@ mod tests {
         let results = catalog_with_library(&catalog, &[], &[], None);
         let ids: Vec<_> = results.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["2", "4", "0", "3", "1"]);
+    }
+
+    #[test]
+    fn discovery_preserves_download_counts_and_catalog_order_within_build_groups() {
+        let builds = [
+            PublishedBuild::SingleGpu,
+            PublishedBuild::Unknown,
+            PublishedBuild::Unavailable("Other platform"),
+        ];
+        let ranked = [
+            ("popular", Some(42)),
+            ("recent", None),
+            ("earlier", None),
+            ("zero", Some(0)),
+        ];
+        let mut catalog = Vec::new();
+        for (name, downloads) in ranked {
+            for (index, published_build) in builds.into_iter().enumerate().rev() {
+                catalog.push(ModelView::from(CatalogEntry {
+                    id: format!("publisher{index}/{name}"),
+                    published_build,
+                    downloads,
+                    ..Default::default()
+                }));
+            }
+        }
+        let results = catalog_with_library(&catalog, &[], &[], None);
+        assert_eq!(results.len(), catalog.len());
+        for (group, build) in results.chunks_exact(ranked.len()).zip(builds) {
+            assert!(
+                group
+                    .iter()
+                    .all(|model| model.metadata.published_build == build)
+            );
+            let counts: Vec<_> = group
+                .iter()
+                .map(|model| (model.name.as_str(), model.metadata.downloads))
+                .collect();
+            assert_eq!(counts, ranked);
+        }
     }
 
     #[test]
@@ -2946,10 +3012,14 @@ impl Worker {
             .and_then(|resolved| crate::trust::catalog_model_names(&resolved.path, &base_options).ok())
             .unwrap_or_default();
         let name_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        let _ = self
+            .settings
+            .served_model_name(&name_refs)
+            .map_err(|e| e.to_string())?;
         let load_options = self
             .settings
             .load_options(&name_refs)
-            .unwrap_or_default();
+            .map_err(|e| e.to_string())?;
         let capability_selection = Some(desktop_capability_selection(
             self.settings.runtime.gpu,
             load_options,
@@ -3035,6 +3105,11 @@ impl Worker {
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
+        let served_model_name = self
+            .settings
+            .served_model_name(&names)
+            .map_err(|e| e.to_string())?
+            .map(str::to_owned);
         let gpu = self.settings.runtime.gpu;
         let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
         let mut options = self
@@ -3122,12 +3197,15 @@ impl Worker {
         };
         let phase = progress.phase("Load tokenizer", None);
         let mut config = owner.server_config().clone();
-        apply_settings_to_server_config(&self.settings, &mut config);
+        apply_settings_to_server_config(&self.settings, served_model_name.as_deref(), &mut config);
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
-            Err(error) => {
-                lease.drained = true;
-                return Err(error.to_string());
+            Err(failure) => {
+                lease.drained = failure.drained;
+                if !failure.drained {
+                    self.state(SessionState::RestartRequired, "GPU drain was not confirmed");
+                }
+                return Err(failure.message.to_string());
             }
         };
         loaded.server_config_mut().bind = self.settings.runtime.bind()?;
@@ -3136,10 +3214,10 @@ impl Worker {
         loaded.server_config_mut().audio_voices_dir =
             Some(self.settings.audio_voices_directory.clone());
         phase.finish("Tokenizer loaded");
-        loaded
-            .server_config_mut()
-            .served_names
-            .push("flare-local".into());
+        let served_names = &mut loaded.server_config_mut().served_names;
+        if !served_names.iter().any(|name| name == "flare-local") {
+            served_names.push("flare-local".into());
+        }
         if self.shared.cancelled(operation) {
             if let Err(error) = loaded.cancel_load() {
                 self.shared.require_restart(error.to_string());
@@ -4146,7 +4224,7 @@ mod download_root_workflow_tests {
         let opt_out_settings =
             Settings::resolve(opt_out_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
         let mut opt_out_json = serde_json::json!({});
-        apply_settings_to_server_config(&opt_out_settings, &mut opt_out_json);
+        apply_settings_to_server_config(&opt_out_settings, None, &mut opt_out_json);
         assert_eq!(opt_out_json["sleep_on_idle_seconds"], 300);
         assert_eq!(opt_out_json["wake_on_request"], false);
         assert_eq!(opt_out_json["wake_on_request_from_config"], true);
@@ -4164,7 +4242,7 @@ mod download_root_workflow_tests {
         let coupled_settings =
             Settings::resolve(coupled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
         let mut coupled_json = serde_json::json!({});
-        apply_settings_to_server_config(&coupled_settings, &mut coupled_json);
+        apply_settings_to_server_config(&coupled_settings, None, &mut coupled_json);
         let text_plan = resolve_from_config(&coupled_json, false);
         assert_eq!(text_plan.sleep_on_idle, Some(Duration::from_secs(300)));
         assert!(text_plan.wake_on_request);
@@ -4181,8 +4259,68 @@ mod download_root_workflow_tests {
         )
         .unwrap();
         let mut empty_json = serde_json::json!({});
-        apply_settings_to_server_config(&empty_settings, &mut empty_json);
+        apply_settings_to_server_config(&empty_settings, None, &mut empty_json);
         assert!(empty_json.get("sleep_on_idle_seconds").is_none());
         assert!(empty_json.get("wake_on_request").is_none());
+        assert!(empty_json.get("scheduler_policy").is_none());
+        assert!(empty_json.get("served_names").is_none());
+    }
+
+    #[test]
+    fn apply_settings_forwards_scheduler_policy_and_served_model_name() {
+        let cfg = crate::configuration::Configuration::parse(
+            "[server]\nscheduler_policy = 'throughput'\n[models.demo]\nserved_model_name = 'custom-demo'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let served_name = settings.served_model_name(&["demo"]).unwrap();
+        assert_eq!(served_name, Some("custom-demo"));
+
+        let mut json = serde_json::json!({
+            "served_names": ["core-default-alias"]
+        });
+        apply_settings_to_server_config(&settings, served_name, &mut json);
+        assert_eq!(json["scheduler_policy"], "throughput");
+        assert_eq!(json["served_names"], serde_json::json!(["custom-demo"]));
+
+        let mut unlisted_json = serde_json::json!({
+            "served_names": ["core-default-alias"]
+        });
+        let unlisted_name = settings.served_model_name(&["other"]).unwrap();
+        assert_eq!(unlisted_name, None);
+        apply_settings_to_server_config(&settings, unlisted_name, &mut unlisted_json);
+        assert_eq!(unlisted_json["scheduler_policy"], "throughput");
+        assert_eq!(
+            unlisted_json["served_names"],
+            serde_json::json!(["core-default-alias"])
+        );
+    }
+
+    #[test]
+    fn runtime_settings_pending_reload_allows_global_row_cache_while_per_model_ram_is_active() {
+        let cfg = crate::configuration::Configuration::parse(
+            "[models.demo]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let active_settings =
+            Settings::resolve(cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let active_names = vec!["demo".to_owned()];
+        let active_identity = active_settings.runtime_identity(&["demo"]).unwrap();
+        assert!(!runtime_settings_pending_reload(
+            &active_settings,
+            &active_names,
+            &active_identity,
+        ));
+
+        let mut desired = active_settings.clone();
+        desired.runtime.embedding_table_cache_size = "1G".into();
+        desired.runtime.validate().unwrap();
+        assert!(desired.runtime_identity(&["demo"]).is_err());
+        assert!(runtime_settings_pending_reload(
+            &desired,
+            &active_names,
+            &active_identity,
+        ));
     }
 }

@@ -548,6 +548,40 @@ pub(super) const CU_LAUNCH_ATTRIBUTE_COOPERATIVE: i32 = 2;
 /// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`: 3D CTA cluster dimensions `(x, y, z)` in `u32` words.
 pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: i32 = 4;
 
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH`: compile-time `__cluster_dims__` X extent.
+pub const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: i32 = 11;
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT`: compile-time `__cluster_dims__` Y extent.
+pub const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: i32 = 12;
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH`: compile-time `__cluster_dims__` Z extent.
+pub const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: i32 = 13;
+
+/// Decode compile-time required cluster dimensions queried from
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` into `(dims, cluster_size)`.
+///
+/// Returns `Ok(None)` when all three dimensions are zero (no compile-time cluster dimension),
+/// and fails closed on negative values, partially zero tuples, or `u32` product overflow.
+pub fn required_cluster_dims_from_attributes(raw: [i32; 3]) -> Result<Option<([u32; 3], u32)>> {
+    if raw.iter().any(|&v| v < 0) {
+        return Err(invalid(format!(
+            "cuFuncGetAttribute returned negative required cluster dimensions {raw:?}"
+        )));
+    }
+    if raw == [0, 0, 0] {
+        return Ok(None);
+    }
+    if raw.contains(&0) {
+        return Err(invalid(format!(
+            "cuFuncGetAttribute returned partially zero required cluster dimensions {raw:?}"
+        )));
+    }
+    let dims = [raw[0] as u32, raw[1] as u32, raw[2] as u32];
+    let size = dims[0]
+        .checked_mul(dims[1])
+        .and_then(|xy| xy.checked_mul(dims[2]))
+        .ok_or_else(|| invalid("function required cluster dimension overflows u32"))?;
+    Ok(Some((dims, size)))
+}
+
 /// Decode raw `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bytes into total CTAs per cluster.
 ///
 /// Returns `Ok(0)` when all three dimensions are zero (unspecified cluster dimension), and an
@@ -2016,5 +2050,35 @@ mod tests {
         let mut with_dev107 = core();
         with_dev107.allocations[0].name = "device-107".into();
         assert!(with_dev107.validate_node(&decoded).is_ok());
+    }
+
+    #[test]
+    fn required_cluster_dims_from_attributes_validates_and_computes_size() {
+        assert_eq!(
+            required_cluster_dims_from_attributes([0, 0, 0]).unwrap(),
+            None
+        );
+        assert_eq!(
+            required_cluster_dims_from_attributes([4, 2, 1]).unwrap(),
+            Some(([4, 2, 1], 8))
+        );
+        let neg_err = required_cluster_dims_from_attributes([-1, 1, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            neg_err.contains("negative required cluster dimensions"),
+            "{neg_err}"
+        );
+        let partial_err = required_cluster_dims_from_attributes([4, 0, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            partial_err.contains("partially zero required cluster dimensions"),
+            "{partial_err}"
+        );
+        let overflow_err = required_cluster_dims_from_attributes([65536, 65536, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(overflow_err.contains("overflows u32"), "{overflow_err}");
     }
 }

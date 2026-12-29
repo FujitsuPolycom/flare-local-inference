@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     Allocation, Argument, CaptureRequest, DeviceIdentity, ExportResult, FilePart, FileSource,
     Kernel, RankOutput, Relocation, WeightPayloadGroup, WeightPayloadSourceSpan,
-    WeightPayloadSources, cubin, invalid, weight_payload,
+    WeightPayloadSources, cubin, cubin::CubinLinker, invalid, weight_payload,
     reachability::{Reachability, merge_ranges, subtract_ranges},
     recorder::Recorder,
     wire,
@@ -470,18 +470,57 @@ fn function_layout(cuda: &Cuda, function: usize) -> ExportResult<Vec<(usize, usi
 
 const KERNEL_ATTRIBUTES: [c_int; 10] = [1, 2, 4, 5, 8, 9, 10, 11, 13, 14];
 
-fn kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
-    let Some(attribute) = kernel
-        .attributes
-        .iter()
-        .find(|attr| attr.id == helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
-    else {
-        return Ok(0);
-    };
-    let Some(blob) = attribute.value.as_ref() else {
-        return Ok(0);
-    };
-    helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+fn explicit_kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
+    let mut max_explicit = 0u32;
+    for attribute in &kernel.attributes {
+        if attribute.id != helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+            continue;
+        }
+        let Some(blob) = attribute.value.as_ref() else {
+            continue;
+        };
+        let size = helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+            .map_err(|error| invalid(error.to_string()))?;
+        max_explicit = max_explicit.max(size);
+    }
+    Ok(max_explicit)
+}
+
+fn kernel_cluster_size(
+    kernel: &wire::Kernel,
+    function_required_cluster_sizes: &[u32],
+) -> ExportResult<u32> {
+    let fn_index = usize::try_from(kernel.function)
+        .map_err(|_| invalid("kernel function index exceeds usize range"))?;
+    let required = *function_required_cluster_sizes
+        .get(fn_index)
+        .ok_or_else(|| {
+            invalid(format!(
+                "kernel references out-of-range function index {fn_index}"
+            ))
+        })?;
+    Ok(explicit_kernel_cluster_size(kernel)?.max(required))
+}
+
+fn query_function_required_cluster_size(cuda: &Cuda, function: usize) -> ExportResult<u32> {
+    let attrs = [
+        helios_core::runtime_core::CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH,
+        helios_core::runtime_core::CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT,
+        helios_core::runtime_core::CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH,
+    ];
+    let mut raw = [0i32; 3];
+    for (slot, id) in raw.iter_mut().zip(attrs) {
+        cu!(
+            cuda,
+            "cuFuncGetAttribute",
+            (*mut c_int, c_int, Handle),
+            slot,
+            id,
+            function as Handle
+        )?;
+    }
+    helios_core::runtime_core::required_cluster_dims_from_attributes(raw)
+        .map(|dims| dims.map_or(0, |(_, size)| size))
         .map_err(|error| invalid(error.to_string()))
 }
 
@@ -508,13 +547,17 @@ fn kernel_is_cooperative(kernel: &wire::Kernel) -> bool {
 
 fn graph_sm_requirements(
     nodes: &[wire::Node],
+    function_required_cluster_sizes: &[u32],
     declared_min_compute_sms: u32,
 ) -> ExportResult<(u32, u32)> {
     let mut min_compute_sms = declared_min_compute_sms;
     let mut max_cluster_size = 0u32;
     for node in nodes {
         if let Some(wire::node::Operation::Kernel(kernel)) = &node.operation {
-            max_cluster_size = max_cluster_size.max(kernel_cluster_size(kernel)?);
+            max_cluster_size = max_cluster_size.max(kernel_cluster_size(
+                kernel,
+                function_required_cluster_sizes,
+            )?);
             let node_required =
                 kernel_required_compute_sms(kernel.reserve_sms, kernel.min_compute_sms)?;
             min_compute_sms = min_compute_sms.max(node_required);
@@ -2147,6 +2190,33 @@ fn device_reservation_range(
     Ok((start, res_end))
 }
 
+/// Maximum number of `snapshot_spans` ranges formatted inline in a
+/// below-floor retention diagnostic before summarizing the remainder.
+const MAX_FLOOR_DIAGNOSTIC_SPANS: usize = 4;
+
+fn format_snapshot_spans(allocation: &Allocation) -> Option<String> {
+    let spans = allocation.snapshot_spans.as_deref()?;
+    if spans.is_empty() {
+        return None;
+    }
+    let mut formatted: Vec<String> = spans
+        .iter()
+        .take(MAX_FLOOR_DIAGNOSTIC_SPANS)
+        .map(|&(offset, size)| {
+            let start = allocation.address.saturating_add(offset);
+            let end = start.saturating_add(size);
+            format!("{start:#x}..{end:#x}")
+        })
+        .collect();
+    if spans.len() > MAX_FLOOR_DIAGNOSTIC_SPANS {
+        formatted.push(format!(
+            "... ({} more)",
+            spans.len() - MAX_FLOOR_DIAGNOSTIC_SPANS
+        ));
+    }
+    Some(formatted.join(", "))
+}
+
 fn check_retained_allocation_bounds(
     allocation: &Allocation,
     device_address_floor: u64,
@@ -2154,14 +2224,26 @@ fn check_retained_allocation_bounds(
     device_window: Option<(u64, u64)>,
     reservation_granule: u64,
     adapter_va_bits: Option<u32>,
+    provenance: Option<(&Reachability, &[wire::Function])>,
 ) -> ExportResult<()> {
     if !allocation.preserve_address {
         return Ok(());
     }
     if allocation.memory == "device" && allocation.address < device_address_floor {
+        let mut details = vec![format!("nbytes {}", allocation.nbytes)];
+        if let Some(spans) = format_snapshot_spans(allocation) {
+            details.push(format!("snapshot_spans [{spans}]"));
+        }
+        let reached_from = provenance
+            .and_then(|(reach, functions)| reach.explain_reach(&allocation.name, functions))
+            .map(|chain| format!("; first reached from {chain}"))
+            .unwrap_or_default();
         return Err(invalid(format!(
-            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
-            allocation.name, allocation.address, device_address_floor
+            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x} ({}{reached_from})",
+            allocation.name,
+            allocation.address,
+            device_address_floor,
+            details.join(", "),
         )));
     }
     let portable_bits = crate::allocator::window_fits_portable_va(
@@ -3886,8 +3968,6 @@ fn validate_external_extents(
     Ok(())
 }
 
-type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
-
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3923,20 +4003,6 @@ where
     Ok(name)
 }
 
-/// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
-/// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
-/// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
-/// remain sticky on the shared `CUfunction` handle.
-fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
-    let mut sticky: Vec<(i32, i32)> = attributes
-        .iter()
-        .filter(|attr| attr.id != 8)
-        .map(|attr| (attr.id, attr.value))
-        .collect();
-    sticky.sort_unstable();
-    sticky
-}
-
 /// Deduplicate auto-discovered cubin modules that declare no module-level state
 /// (`cubin::inspect_module_state` reports empty `global_symbols` and no state sections such as
 /// `.nv.global*`, `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter
@@ -3959,25 +4025,10 @@ fn deduplicate_discovered_modules(
     struct CanonicalModule {
         name: String,
         image: Arc<[u8]>,
-        symbol_sigs: HashMap<String, FunctionSignature>,
+        symbol_sigs: HashMap<String, cubin::FunctionSignature>,
     }
 
-    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
-    let mut self_conflicting: HashSet<&str> = HashSet::new();
-    for function in functions.iter() {
-        let sig = (
-            function.parameter_sizes.clone(),
-            sticky_function_attributes(&function.attributes),
-        );
-        let entry = module_symbols.entry(function.module.as_str()).or_default();
-        if let Some(existing) = entry.get(&function.symbol) {
-            if existing != &sig {
-                self_conflicting.insert(function.module.as_str());
-            }
-        } else {
-            entry.insert(function.symbol.clone(), sig);
-        }
-    }
+    let (module_symbols, self_conflicting) = cubin::module_function_signatures(functions);
 
     let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
     let mut remap: HashMap<String, String> = HashMap::new();
@@ -4049,6 +4100,30 @@ fn deduplicate_discovered_modules(
         }
     }
     Ok((deduped_modules, deduped_bytes))
+}
+
+fn consolidation_note(
+    linker: Option<&impl CubinLinker>,
+    stats: &cubin::ConsolidationStats,
+) -> String {
+    let Some(linker) = linker else {
+        return ", no offline cubin linker found (stateless modules stay standalone)".to_owned();
+    };
+    format!(
+        ", {} of {} eligible stateless modules linked into {} fat cubins with {} ({} without a link partner and {} in {} failed link buckets stay standalone{})",
+        stats.consolidated_modules,
+        stats.eligible_modules,
+        stats.fat_cubins,
+        linker.label(),
+        stats.singleton_modules,
+        stats.fallback_modules,
+        stats.failed_buckets,
+        stats
+            .first_failure
+            .as_deref()
+            .map(|reason| format!("; first failure: {reason}"))
+            .unwrap_or_default(),
+    )
 }
 
 pub(crate) fn capture_rank(
@@ -4248,6 +4323,7 @@ pub(crate) fn capture_rank(
     }
     let mut layouts = Vec::new();
     let mut functions = Vec::new();
+    let mut function_required_cluster_sizes = Vec::new();
     for kernel in &mut kernels {
         if kernel.function == 0 || !modules.contains_key(&kernel.module) {
             return Err(invalid(
@@ -4323,12 +4399,14 @@ pub(crate) fn capture_rank(
             )?;
             attributes.push(wire::FunctionAttribute { id, value });
         }
+        let required_cluster_size = query_function_required_cluster_size(&cuda, kernel.function)?;
         functions.push(wire::Function {
             module: kernel.module.clone(),
             symbol,
             parameter_sizes: kernel.arguments.iter().map(|a| a.size as u64).collect(),
             attributes,
         });
+        function_required_cluster_sizes.push(required_cluster_size);
         layouts.push(layout);
     }
     let (raw_deduped_modules, raw_deduped_bytes) = deduplicate_discovered_modules(
@@ -4486,8 +4564,11 @@ pub(crate) fn capture_rank(
                 _ => None,
             })
             .collect();
-        let (min_compute_sms, max_cluster_size) =
-            graph_sm_requirements(&nodes, graph.min_compute_sms)?;
+        let (min_compute_sms, max_cluster_size) = graph_sm_requirements(
+            &nodes,
+            &function_required_cluster_sizes,
+            graph.min_compute_sms,
+        )?;
         output.index.ranks[0].graphs.push(wire::GraphIndex {
             name: graph.name.clone(),
             flags,
@@ -4537,6 +4618,19 @@ pub(crate) fn capture_rank(
         &mut kernels,
         &mut output.index.ranks[0].functions,
     )?;
+    let linker = cubin::NvJitLinkBackend::load();
+    let rank = &mut output.index.ranks[0];
+    let consolidation = match &linker {
+        Some(linker) => cubin::consolidate_stateless_modules(
+            &discovered_modules,
+            &mut stripped_modules,
+            &mut kernels,
+            &rank.graphs,
+            &mut rank.functions,
+            linker,
+        ),
+        None => cubin::ConsolidationStats::default(),
+    };
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
@@ -4561,14 +4655,19 @@ pub(crate) fn capture_rank(
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
         fs::write(stage.path.join(&file), exported.as_ref())?;
+        // A fat cubin's kernels keep `CUfunction` handles from their pre-consolidation modules,
+        // so the module lookup is skipped for stateless modules, which have no globals to
+        // download.
         let mut module = std::ptr::null_mut();
-        cu!(
-            &cuda,
-            "cuFuncGetModule",
-            (*mut Handle, Handle),
-            &mut module,
-            kernel.function as Handle
-        )?;
+        if !global_symbols.is_empty() {
+            cu!(
+                &cuda,
+                "cuFuncGetModule",
+                (*mut Handle, Handle),
+                &mut module,
+                kernel.function as Handle
+            )?;
+        }
         for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
@@ -4647,8 +4746,9 @@ pub(crate) fn capture_rank(
     } else {
         String::new()
     };
+    let consolidation_note = consolidation_note(linker.as_ref(), &consolidation);
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}{consolidation_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
@@ -4694,6 +4794,7 @@ pub(crate) fn capture_rank(
                     request.device_window,
                     request.granularity,
                     adapter_va_bits,
+                    Some((&reach, &output.index.ranks[0].functions)),
                 )?;
                 let file = format!("storage-{}.bin", output.allocations.len());
                 let (source, spans) = write_allocation(
@@ -6532,7 +6633,7 @@ mod tests {
         );
 
         // graph_sm_requirements folds per-node (reserve_sms + max(1, min_compute_sms)) and min_compute_sms.
-        assert_eq!(graph_sm_requirements(&nodes, 0).unwrap(), (8, 0));
+        assert_eq!(graph_sm_requirements(&nodes, &[0], 0).unwrap(), (8, 0));
 
         // Export gate passes when ceiling >= 8 and rejects when ceiling < 8.
         let funcs = vec![wire::Function {
@@ -7334,11 +7435,251 @@ mod tests {
             },
         ];
 
-        assert_eq!(graph_sm_requirements(&nodes, 0)?, (0, 8));
-        assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
-        assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
-        assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&nodes, &[0, 0], 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, &[0, 0], 128)?, (128, 8));
+        assert_eq!(graph_sm_requirements(&nodes[..1], &[0, 0], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&[], &[0, 0], 0)?, (0, 0));
+
+        // Compile-time __cluster_dims__ (no explicit CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+        // contributes to max_cluster_size while preserving unspecified declared_min_compute_sms.
+        assert_eq!(graph_sm_requirements(&nodes[..1], &[4, 0], 0)?, (0, 4));
+        assert_eq!(graph_sm_requirements(&nodes[..1], &[4, 0], 128)?, (128, 4));
+        assert_eq!(graph_sm_requirements(&nodes, &[4, 0], 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, &[16, 0], 0)?, (0, 16));
+
+        // Explicit all-zero attribute 4 (unspecified) still picks up compile-time cluster size.
+        let zero_attr_node = vec![wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![8, 1, 1],
+                block: vec![128, 1, 1],
+                shared: 0,
+                arguments: vec![],
+                attributes: vec![wire::Attribute {
+                    id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                    value: Some(wire::Blob {
+                        data: vec![0u8; 64],
+                        relocations: vec![],
+                    }),
+                }],
+                cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+            })),
+        }];
+        assert_eq!(graph_sm_requirements(&zero_attr_node, &[4], 0)?, (0, 4));
+
+        // Out-of-range function index fails closed.
+        let oob_err = graph_sm_requirements(&nodes, &[0], 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            oob_err.contains("out-of-range function index 1"),
+            "{oob_err}"
+        );
+
+        // Truncated explicit cluster attribute still fails closed even with compile-time dims.
+        let truncated_node = vec![wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![8, 1, 1],
+                block: vec![128, 1, 1],
+                shared: 0,
+                arguments: vec![],
+                attributes: vec![wire::Attribute {
+                    id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                    value: Some(wire::Blob {
+                        data: vec![0u8; 4],
+                        relocations: vec![],
+                    }),
+                }],
+                cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+            })),
+        }];
+        let trunc_err = graph_sm_requirements(&truncated_node, &[4], 0)
+            .unwrap_err()
+            .to_string();
+        assert!(trunc_err.contains("truncated"), "{trunc_err}");
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly assigned CUDA device (SM90+)"]
+    fn compile_time_cluster_dims_query_and_graph_sm_requirements_cuda() -> ExportResult<()> {
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (u32), 0)?;
+        let previous = cuda.current()?;
+        let mut device = 0i32;
+        cu!(&cuda, "cuDeviceGet", (*mut c_int, c_int), &mut device, 0)?;
+        let (mut major, mut minor) = (0i32, 0i32);
+        cu!(
+            &cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut major,
+            75,
+            device
+        )?;
+        cu!(
+            &cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut minor,
+            76,
+            device
+        )?;
+        if major < 9 {
+            return Ok(());
+        }
+
+        let cu_source = r#"
+extern "C" __global__ __cluster_dims__(2, 1, 1) void ct_cluster_2cta(int* out) {
+    if (threadIdx.x == 0 && out != nullptr) {
+        out[blockIdx.x] = 2;
+    }
+}
+
+extern "C" __global__ void plain_noop(int* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && out != nullptr) {
+        out[0] = 1;
+    }
+}
+"#;
+        let unique = format!(
+            "flare-heliopause-ct-cluster-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        fs::write(&cu_path, cu_source)?;
+        let nvcc = if Path::new("/usr/local/cuda-13.2/bin/nvcc").exists() {
+            "/usr/local/cuda-13.2/bin/nvcc"
+        } else if Path::new("/usr/local/cuda/bin/nvcc").exists() {
+            "/usr/local/cuda/bin/nvcc"
+        } else {
+            "nvcc"
+        };
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()?;
+        let _ = fs::remove_file(&cu_path);
+        let cubin_bytes = if compiled.status.success() {
+            let bytes = fs::read(&cubin_path)?;
+            let _ = fs::remove_file(&cubin_path);
+            bytes
+        } else {
+            let _ = fs::remove_file(&cubin_path);
+            return Err(invalid(format!(
+                "nvcc failed ({}): {}",
+                compiled.status,
+                String::from_utf8_lossy(&compiled.stderr)
+            )));
+        };
+
+        let mut context = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, u32, c_int),
+            &mut context,
+            0,
+            device
+        )?;
+        let mut module = std::ptr::null_mut();
+        let result = (|| -> ExportResult<()> {
+            cu!(
+                &cuda,
+                "cuModuleLoadData",
+                (*mut Handle, *const c_void),
+                &mut module,
+                cubin_bytes.as_ptr().cast()
+            )?;
+            let mut ct_fn = std::ptr::null_mut();
+            let mut plain_fn = std::ptr::null_mut();
+            let ct_sym = std::ffi::CString::new("ct_cluster_2cta").unwrap();
+            let plain_sym = std::ffi::CString::new("plain_noop").unwrap();
+            cu!(
+                &cuda,
+                "cuModuleGetFunction",
+                (*mut Handle, Handle, *const c_char),
+                &mut ct_fn,
+                module,
+                ct_sym.as_ptr()
+            )?;
+            cu!(
+                &cuda,
+                "cuModuleGetFunction",
+                (*mut Handle, Handle, *const c_char),
+                &mut plain_fn,
+                module,
+                plain_sym.as_ptr()
+            )?;
+
+            let plain_req = query_function_required_cluster_size(&cuda, plain_fn as usize)?;
+            let ct_req = query_function_required_cluster_size(&cuda, ct_fn as usize)?;
+            assert_eq!(plain_req, 0);
+            assert_eq!(ct_req, 2);
+
+            let nodes = vec![
+                wire::Node {
+                    operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                        function: 0,
+                        grid: vec![1, 1, 1],
+                        block: vec![32, 1, 1],
+                        shared: 0,
+                        arguments: vec![],
+                        attributes: vec![],
+                        cooperative_grid_policy: 0,
+                        reserve_sms: 0,
+                        min_compute_sms: 0,
+                    })),
+                },
+                wire::Node {
+                    operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                        function: 1,
+                        grid: vec![4, 1, 1],
+                        block: vec![32, 1, 1],
+                        shared: 0,
+                        arguments: vec![],
+                        attributes: vec![],
+                        cooperative_grid_policy: 0,
+                        reserve_sms: 0,
+                        min_compute_sms: 0,
+                    })),
+                },
+            ];
+            assert_eq!(
+                graph_sm_requirements(&nodes, &[plain_req, ct_req], 0)?,
+                (0, 2)
+            );
+            assert_eq!(
+                graph_sm_requirements(&nodes[..1], &[plain_req, ct_req], 0)?,
+                (0, 0)
+            );
+            Ok(())
+        })();
+        if !module.is_null() {
+            let _ = status!(&cuda, "cuModuleUnload", (Handle), module);
+        }
+        let _ = status!(&cuda, "cuCtxDestroy_v2", (Handle), context);
+        let _ = status!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle);
+        result
     }
 
     #[test]
@@ -7790,9 +8131,9 @@ mod tests {
             let scratch = scratch_group(&allocations).name.clone();
             let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
             reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
-            assert!(!reach.reached.contains(&scratch));
+            assert!(!reach.is_reached(&scratch));
             reach.pointer(0x7941_2bc0_0010)?;
-            assert_eq!(reach.reached.contains(&scratch), retained);
+            assert_eq!(reach.is_reached(&scratch), retained);
         }
         Ok(())
     }
@@ -7945,6 +8286,68 @@ mod tests {
         for (kernel, function) in kernels.iter().zip(&functions) {
             assert_eq!(kernel.module, function.module);
             assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn module_progress_names_the_linker_even_without_eligible_modules() {
+        let linker = cubin::tests::FixedLinker(Vec::new());
+        let note = consolidation_note(Some(&linker), &cubin::ConsolidationStats::default());
+        assert!(note.contains("0 of 0 eligible stateless modules"));
+        assert!(note.contains("with fixed test linker"));
+    }
+
+    #[test]
+    fn consolidation_remaps_functions_of_deduplicated_modules() -> ExportResult<()> {
+        use cubin::tests::{FixedLinker, executable, two_module_fixture};
+
+        let (mut discovered, mut modules, mut kernels, mut functions) =
+            two_module_fixture(executable(&["ka"]), executable(&["kb"]));
+        discovered.push("duplicate".into());
+        modules.insert("duplicate".into(), Arc::clone(&modules["m0"]));
+        kernels.push(Kernel {
+            function: 3,
+            module: "duplicate".into(),
+            arguments: vec![],
+        });
+        functions.push(wire::Function {
+            module: "duplicate".into(),
+            ..functions[0].clone()
+        });
+
+        deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+        assert!(!modules.contains_key("duplicate"));
+        // After deduplication, functions 0 and 2 share m0. Both modules are needed in both
+        // graphs, even though the smaller graph uses only the duplicate handle for ka.
+        let graphs = [
+            wire::GraphIndex {
+                name: "decode-1".into(),
+                functions: vec![1, 2],
+                ..Default::default()
+            },
+            wire::GraphIndex {
+                name: "decode-8".into(),
+                functions: vec![0, 1, 2],
+                ..Default::default()
+            },
+        ];
+        let stats = cubin::consolidate_stateless_modules(
+            &discovered,
+            &mut modules,
+            &mut kernels,
+            &graphs,
+            &mut functions,
+            &FixedLinker(executable(&["ka", "kb"])),
+        );
+        assert_eq!(stats.consolidated_modules, 2);
+        assert_eq!(modules.len(), 1);
+        let (name, image) = modules.first_key_value().unwrap();
+        let info = cubin::inspect_for_consolidation(image)?;
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(&kernel.module, name);
+            assert_eq!(&function.module, name);
+            assert!(info.defined_global_functions.contains(&function.symbol));
         }
         Ok(())
     }
@@ -8758,6 +9161,7 @@ mod tests {
             None,
             granule,
             Some(40),
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8766,6 +9170,7 @@ mod tests {
             1,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8778,6 +9183,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8787,6 +9193,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8795,6 +9202,7 @@ mod tests {
             4,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8810,6 +9218,7 @@ mod tests {
                     world,
                     window,
                     granule,
+                    None,
                     None,
                 )
                 .unwrap_err()
@@ -8829,6 +9238,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8837,6 +9247,7 @@ mod tests {
             16,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8848,6 +9259,7 @@ mod tests {
             high_window,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8856,6 +9268,7 @@ mod tests {
             1,
             high_window,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8869,6 +9282,7 @@ mod tests {
             low_window,
             granule,
             None,
+            None,
         )
         .is_err());
 
@@ -8879,6 +9293,7 @@ mod tests {
             1,
             None,
             granule,
+            None,
             None,
         )
         .unwrap_err()
@@ -8894,6 +9309,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_err());
         assert!(check_retained_allocation_bounds(
@@ -8902,6 +9318,7 @@ mod tests {
             8,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8914,6 +9331,7 @@ mod tests {
             high_window,
             granule,
             Some(40),
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -8925,6 +9343,7 @@ mod tests {
             low_window,
             granule,
             Some(40),
+            None,
         )
         .is_ok());
 
@@ -8936,6 +9355,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         let err = check_retained_allocation_bounds(
@@ -8945,10 +9365,12 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("restorable address floor"), "{err}");
+        assert!(err.contains("nbytes 2097152"), "{err}");
 
         // Reservation rounding helper checks power-of-two granule and overflow.
         assert_eq!(
@@ -8957,5 +9379,110 @@ mod tests {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn device_address_floor_diagnostic_reports_size_spans_and_provenance() -> ExportResult<()> {
+        let mut low = allocation("external-0", 0x3_27c0_0000, 0x20_0000);
+        low.snapshot_spans = Some(vec![
+            (0x0, 0x1000),
+            (0x2000, 0x400),
+            (0x4000, 0x200),
+            (0x6000, 0x100),
+            (0x8000, 0x80),
+        ]);
+        let table = allocation("ptr-table", 0x50_0000_0000, 0x1000);
+        let mut relocatable = allocation("reloc-low", 0x3_2000_0000, 0x1000);
+        relocatable.preserve_address = false;
+        let mut host = allocation("host-low", 0x3_1000_0000, 0x1000);
+        host.memory = "mapped_host".into();
+
+        let mut reach = Reachability::new(
+            &[low.clone(), table.clone(), relocatable.clone(), host.clone()],
+            &[],
+            &[],
+            &[],
+        )?;
+        let kernel = Kernel {
+            function: 0,
+            module: "decode.cubin".into(),
+            arguments: vec![Argument {
+                size: 8,
+                relocations: vec![],
+                numeric: vec![],
+            }],
+        };
+        let functions = vec![wire::Function {
+            module: "decode.cubin".into(),
+            symbol: "decode_step".into(),
+            parameter_sizes: vec![8],
+            attributes: vec![],
+        }];
+        let node = wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                arguments: vec![wire::Blob {
+                    data: table.address.to_le_bytes().to_vec(),
+                    relocations: vec![],
+                }],
+                ..Default::default()
+            })),
+        };
+        reach.graph("decode_b1", &[node], &[kernel])?;
+        let mut table_bytes = vec![0u8; 32];
+        table_bytes[16..24].copy_from_slice(&(low.address + 0x40).to_le_bytes());
+        reach.contents(&table, 0, &table_bytes)?;
+
+        let floor = 0x40_0000_0000u64;
+        let granule = 2 << 20;
+        let check = |alloc: &Allocation, floor: u64| {
+            check_retained_allocation_bounds(
+                alloc,
+                floor,
+                1,
+                None,
+                granule,
+                None,
+                Some((&reach, &functions)),
+            )
+        };
+        check(&table, floor)?;
+        check(&relocatable, floor)?;
+        check(&host, floor)?;
+        check(&low, 0)?;
+
+        let message = check(&low, floor).unwrap_err().to_string();
+        assert!(
+            message.starts_with(
+                "retained device allocation \"external-0\" at 0x327c00000 is below the restorable address floor 0x4000000000"
+            ),
+            "unexpected message: {message}"
+        );
+        assert!(message.contains("nbytes 2097152"), "unexpected message: {message}");
+        assert!(
+            message.contains(
+                "snapshot_spans [0x327c00000..0x327c01000, 0x327c02000..0x327c02400, 0x327c04000..0x327c04200, 0x327c06000..0x327c06100, ... (1 more)]"
+            ),
+            "unexpected message: {message}"
+        );
+        assert!(
+            message.contains(
+                "first reached from allocation \"ptr-table\" offset 0x10 (0x327c00040) <- graph \"decode_b1\" node 0 kernel decode_step (decode.cubin), argument 0, offset 0x0 (0x5000000000)"
+            ),
+            "unexpected message: {message}"
+        );
+
+        let mut plain_low = low;
+        plain_low.snapshot_spans = None;
+        let plain_message = check(&plain_low, floor).unwrap_err().to_string();
+        assert!(
+            plain_message.contains("(nbytes 2097152; first reached from "),
+            "unexpected plain message: {plain_message}"
+        );
+        assert!(
+            !plain_message.contains("snapshot_spans"),
+            "unexpected snapshot_spans in plain message: {plain_message}"
+        );
+        Ok(())
     }
 }

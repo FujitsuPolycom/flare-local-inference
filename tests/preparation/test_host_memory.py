@@ -471,3 +471,232 @@ def test_integrated_tuning_keeps_one_worker_when_small_soc_limit_is_zero(
     assert configured == expected_configured
     assert session.compile_workers == expected_final
     assert session.race_budget == 66 << 20
+
+
+def test_process_swap_and_total_memory_bytes_parse_procfs_and_windows_fallback(monkeypatch, tmp_path):
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmRSS:\t1024 kB\nVmSwap:\t524288 kB\n")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       127528000 kB\nMemFree:        4096 kB\n")
+    bad = tmp_path / "bad"
+    bad.write_text("VmSwap:\tnotanint kB\nMemTotal:\tnotanint kB\n")
+
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    assert host_memory._process_swap_bytes(status) == 524288 * 1024
+    assert host_memory._process_swap_bytes(tmp_path / "missing") == 0
+    assert host_memory._process_swap_bytes(bad) == 0
+    assert host_memory._total_memory_bytes(meminfo) == 127528000 * 1024
+    assert host_memory._total_memory_bytes(tmp_path / "missing") == 0
+    assert host_memory._total_memory_bytes(bad) == 0
+
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="nt"))
+    assert host_memory._process_swap_bytes(status) == 0
+    assert host_memory._total_memory_bytes(meminfo) == 0
+
+
+def test_release_unused_reclaims_retired_forward_cycle_without_scanning_swapped_gen2(monkeypatch):
+    import gc
+    import sys
+    import weakref
+
+    class Owner:
+        pass
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # Pre-existing cold generation-2 cycle (representing long-lived preparation state).
+        gen2_owner = Owner()
+        gen2_owner.cycle = gen2_owner
+        gen2_ref = weakref.ref(gen2_owner)
+        gc.collect(2)
+        del gen2_owner
+
+        monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+        monkeypatch.setattr(host_memory, "_process_swap_bytes", lambda: host_memory._SWAP_THRASH_GUARD_BYTES)
+        monkeypatch.setattr(host_memory, "_total_memory_bytes", lambda: 121 << 30)
+
+        # Step 1 (mid-load): a cyclic forward is live when release_unused(generation=0) runs.
+        # Under the swap-thrash guard, generation=0 promotes it only to generation 1 (never gen 2).
+        calls = []
+        real_collect = gc.collect
+
+        def record_collect(generation=2):
+            calls.append(generation)
+            return real_collect(generation)
+
+        monkeypatch.setattr(host_memory.gc, "collect", record_collect)
+
+        loaded_forward = Owner()
+        loaded_forward.cycle = loaded_forward
+        loaded_ref = weakref.ref(loaded_forward)
+        host_memory.release_unused(generation=0)
+        assert calls == [0]
+        assert loaded_ref() is not None
+        assert gen2_ref() is not None
+
+        # Step 2 (post-retirement): dropping the forward and calling release_unused(generation=1)
+        # immediately collects the retired forward from generation 1 while leaving gen 2 untouched
+        # on CPython's 3-generation collector (Python < 3.14).
+        del loaded_forward
+        host_memory.release_unused(generation=1)
+        assert calls == [0, 1]
+        if sys.version_info < (3, 14):
+            assert loaded_ref() is None
+            assert gen2_ref() is not None
+
+        # Step 3 (phase boundary): explicit generation=2 still collects generation 2.
+        host_memory.release_unused(generation=2)
+        assert calls == [0, 1, 2]
+        assert loaded_ref() is None
+        assert gen2_ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("generation", [0, 1])
+@pytest.mark.parametrize(
+    ("total_bytes", "swap_bytes"),
+    [
+        # <= 16 GiB small integrated SoCs preserve gen-2 escalation even when swapped.
+        (host_memory.SMALL_INTEGRATED_MEMORY_BYTES, host_memory._SWAP_THRASH_GUARD_BYTES),
+        # > 16 GiB hosts below the VmSwap floor preserve gen-2 escalation.
+        (121 << 30, host_memory._SWAP_THRASH_GUARD_BYTES - 1),
+    ],
+)
+def test_release_unused_preserves_gen2_escalation_for_small_soc_or_unswapped(
+    monkeypatch, total_bytes, swap_bytes, generation
+):
+    import gc
+    import weakref
+
+    class Owner:
+        pass
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        gen2_owner = Owner()
+        gen2_owner.cycle = gen2_owner
+        gen2_ref = weakref.ref(gen2_owner)
+        gc.collect(2)
+        del gen2_owner
+
+        monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+        monkeypatch.setattr(host_memory, "_process_swap_bytes", lambda: swap_bytes)
+        monkeypatch.setattr(host_memory, "_total_memory_bytes", lambda: total_bytes)
+
+        host_memory.release_unused(generation=generation)
+        assert gen2_ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_swap_thrash_guarded_returns_false_on_windows(monkeypatch):
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="nt"))
+    assert host_memory._swap_thrash_guarded() is False
+
+
+def test_composite_retire_and_staged_stream_reclaim_gen1_cycles_without_gen2(monkeypatch, tmp_path):
+    import gc
+    import weakref
+    from contextlib import nullcontext
+    from types import MappingProxyType
+    from ignition.preparation import aot
+
+    class GuardPayload:
+        pass
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        gen2_sentinel = GuardPayload()
+        gen2_sentinel.self_ref = gen2_sentinel
+        gen2_ref = weakref.ref(gen2_sentinel)
+        gc.collect(2)
+        del gen2_sentinel
+
+        monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+        monkeypatch.setattr(host_memory, "_process_swap_bytes", lambda: host_memory._SWAP_THRASH_GUARD_BYTES)
+        monkeypatch.setattr(host_memory, "_total_memory_bytes", lambda: 121 << 30)
+
+        # 1. Multi-template CompiledCompositeForward.retire_after_capture retires all templates
+        # before a single gen-1 collection so templates 1..K-1 are not promoted to gen 2.
+        guard_refs = []
+        templates = {}
+        for idx in range(3):
+            guard = GuardPayload()
+            guard.cycle = guard
+            guard_refs.append(weakref.ref(guard))
+            backend = SimpleNamespace(retire_after_capture=lambda: None)
+            artifact = aot._GuardedStageCall(lambda *a: None, guard, backend)
+            templates[f"t{idx}"] = aot.BoundForward(artifact, owner=SimpleNamespace(), cache_hit=True)
+        # Simulate load-time gen-0 collection promoting live templates from gen 0 -> gen 1.
+        host_memory.release_unused(generation=0)
+        composite = aot.CompiledCompositeForward(
+            stages=(),
+            templates=templates,
+            owner=SimpleNamespace(),
+            cache_hit=True,
+            capture_allocation_sizes=(),
+        )
+        del guard, artifact, backend, templates
+        composite.retire_after_capture()
+        assert all(ref() is None for ref in guard_refs), "all retired composite guards must collect at gen 1"
+        assert gen2_ref() is not None, "gen-2 sentinel must stay uncollected under swap guard"
+
+        # 2. _warm_staged_single streaming drops unique_bounds/bound/composite before gen-1 collection.
+        streamed_refs = []
+
+        def fake_load_stage(self, group_stages, path, *, required=False, before_run=None):
+            payload = GuardPayload()
+            payload.cycle = payload
+            streamed_refs.append(weakref.ref(payload))
+            payload._artifacts = SimpleNamespace(compiled_fn=SimpleNamespace(_tuning_frozen=True))
+            bound = aot.BoundForward(payload, owner=SimpleNamespace(), cache_hit=True)
+            # Simulate _load_stage end-of-load gen-0 collection promoting bound to gen 1.
+            host_memory.release_unused(generation=0)
+            return bound
+
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.root, cache.device, cache.headroom_bytes = tmp_path, "cpu", 0
+        cache.options, cache.compile_workers, cache.lock_gpu_clocks = MappingProxyType({}), 1, False
+        monkeypatch.setattr(aot.ForwardCache, "_load_stage", fake_load_stage)
+        monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, tmpls: 0)
+        monkeypatch.setattr(aot, "_composite_execution_identity", lambda stages, tmpls: "id")
+        selections = SimpleNamespace(
+            register=lambda bound: None,
+            warm_composite=lambda bounds, comp, warmup, before_run=None: set(),
+            freeze=lambda bound, update_serialized=True: None,
+            release=lambda bound: None,
+        )
+        stages = [
+            SimpleNamespace(template_key=f"s{i}", key=f"k{i}")
+            for i in range(2)
+        ]
+        stage_paths = {f"s{i}": tmp_path / f"s{i}.bin" for i in range(2)}
+        deferred = cache._warm_staged_single(
+            "prefill",
+            SimpleNamespace(),
+            stages,
+            stage_paths=stage_paths,
+            stage_cached_hits=set(stage_paths),
+            stage_saved=set(),
+            composite_sizes=(64,),
+            selections=selections,
+            warmup=nullcontext,
+            before_run=None,
+            materialize=None,
+            stream=True,
+        )
+        assert isinstance(deferred, aot.DeferredCompositeForward)
+        assert all(ref() is None for ref in streamed_refs), "streamed stage templates must collect at gen 1"
+        assert gen2_ref() is not None, "gen-2 sentinel must stay uncollected under swap guard"
+    finally:
+        if enabled:
+            gc.enable()

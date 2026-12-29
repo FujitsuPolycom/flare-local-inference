@@ -244,6 +244,10 @@ pub struct RailProbeTarget {
     pub remote_device: String,
     pub remote_ip: String,
     pub remote_port: u16,
+    /// When true, the peer listener expects a post-ACK mode byte and supports the direct RDMA
+    /// one-shot RC queue-pair exercise over this rail.
+    #[serde(default)]
+    pub rdma: bool,
 }
 
 /// Result of exercising one planned rail between two nodes.
@@ -259,6 +263,10 @@ pub struct RailProbeOutcome {
     pub remote_ip: String,
     pub ok: bool,
     pub latency_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_latency_us: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -728,15 +736,46 @@ fn probe_mac(
     hmac_sha256(token, &msg)
 }
 
+/// Bind short-lived authenticated TCP-only probe listeners on each requested IPv4 address.
+#[cfg(test)]
+pub fn spawn_probe_listeners<H>(
+    listeners: &[(String, usize)],
+    token: &[u8],
+    timeout: Option<Duration>,
+    holds: Vec<H>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<BTreeMap<String, u16>, Failure>
+where
+    H: Send + 'static,
+{
+    spawn_probe_listeners_with_rdma(
+        listeners,
+        token,
+        timeout,
+        holds,
+        cancel,
+        false,
+        &roce_fabric::Selection::default(),
+        &BTreeMap::new(),
+    )
+}
+
 /// Bind short-lived authenticated probe listeners on each requested IPv4 address. Each incoming
 /// probe carries a fresh 16-byte nonce, directed `(from_rank, to_rank)` tags, and an HMAC under
-/// `token`; the listener replies with a fresh directed ACK bound to the same nonce.
-pub fn spawn_probe_listeners<H>(
+/// `token`; the listener replies with a fresh directed ACK bound to the same nonce. When `rdma`
+/// is true, the listener then reads a 1-byte mode tag and, for `MODE_RDMA_ONESHOT_QP`, runs an
+/// authenticated one-shot RC queue-pair `IBV_WR_RDMA_WRITE` verification over the local HCA
+/// selected under `roce_selection` (and matching `expected_devices[ip]` when supplied).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_probe_listeners_with_rdma<H>(
     listeners: &[(String, usize)],
     token: &[u8],
     timeout: Option<Duration>,
     mut holds: Vec<H>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rdma: bool,
+    roce_selection: &roce_fabric::Selection,
+    expected_devices: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, u16>, Failure>
 where
     H: Send + 'static,
@@ -784,90 +823,168 @@ where
             .map_err(|e| format!("cannot bind fabric probe listener on {ip}: {e}"))?;
         let port = listener.local_addr()?.port();
         ports.insert(ip_str.clone(), port);
-        bound.push((ip_str.clone(), *expected, listener));
+        bound.push((ip_str.clone(), ip, *expected, listener));
     }
 
-    for (ip_tag, expected, listener) in bound {
+    // Discover local RoCE endpoints once for the whole listen round so individual peer
+    // connections never spawn `lldpctl` or repeat `/sys/class/infiniband` scans.
+    let shared_resolver = if rdma {
+        Some(std::sync::Arc::new(
+            super::rdma_probe::LocalEndpointResolver::discover(roce_selection),
+        ))
+    } else {
+        None
+    };
+
+    for (ip_tag, listen_ip, expected, listener) in bound {
         let effective_timeout = timeout
             .map(|d| d.clamp(Duration::from_secs(1), PROBE_LISTENER_MAX_TIMEOUT))
             .unwrap_or_else(|| probe_listener_timeout(expected));
         let token = token.to_vec();
+        let thread_resolver = shared_resolver.clone();
+        let expected_device = expected_devices.get(&ip_tag).cloned();
         let thread_hold = holds.pop().expect("checked holds length");
         let thread_cancel = std::sync::Arc::clone(&cancel);
         std::thread::Builder::new()
             .name(format!("fabric-probe-{ip_tag}"))
             .spawn(move || {
                 use std::os::unix::io::AsRawFd;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                struct ActiveGuard<'a>(&'a AtomicUsize);
+                impl Drop for ActiveGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Release);
+                    }
+                }
 
                 let _hold = thread_hold;
                 let _ = listener.set_nonblocking(true);
                 let listener_fd = listener.as_raw_fd();
                 let deadline = Instant::now() + effective_timeout;
-                let mut served = 0usize;
-                while served < expected
-                    && !thread_cancel.load(std::sync::atomic::Ordering::Acquire)
-                    && Instant::now() < deadline
-                {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let timeout_ms = remaining
-                        .min(Duration::from_millis(100))
-                        .as_millis()
-                        .clamp(1, i32::MAX as u128) as i32;
-                    let mut poll_fd = libc::pollfd {
-                        fd: listener_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    // SAFETY: `poll_fd` points to one initialized pollfd and listener_fd remains open.
-                    let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-                    if ready < 0 {
-                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                        {
+                let served = AtomicUsize::new(0);
+                let active = AtomicUsize::new(0);
+                let max_concurrent = expected.min(PROBE_CONCURRENCY).max(1);
+                // Service accepted connections with bounded concurrency so a single stalled peer
+                // on a shared switch IP cannot consume the exchange deadline of healthy peers.
+                std::thread::scope(|scope| {
+                    while served.load(Ordering::Acquire) < expected
+                        && !thread_cancel.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        if active.load(Ordering::Acquire) >= max_concurrent {
+                            std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
-                        break;
-                    }
-                    if ready == 0 {
-                        continue;
-                    }
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            if stream.set_nonblocking(false).is_err() {
-                                break;
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let timeout_ms = remaining
+                            .min(Duration::from_millis(50))
+                            .as_millis()
+                            .clamp(1, i32::MAX as u128) as i32;
+                        let mut poll_fd = libc::pollfd {
+                            fd: listener_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: `poll_fd` points to one initialized pollfd and listener_fd remains open.
+                        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+                        if ready < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
                             }
-                            let conn_deadline =
-                                deadline.min(Instant::now() + Duration::from_secs(2));
-                            if conn_deadline <= Instant::now() {
-                                break;
-                            }
-                            // Wire format: [nonce: 16][from_rank: u32 LE][to_rank: u32 LE][mac: 32] = 56 bytes.
-                            let mut frame = [0u8; 56];
-                            if read_exact_until(&mut stream, &mut frame, conn_deadline).is_ok() {
-                                let nonce: [u8; 16] = frame[0..16].try_into().unwrap();
-                                let from_rank =
-                                    u32::from_le_bytes(frame[16..20].try_into().unwrap());
-                                let to_rank = u32::from_le_bytes(frame[20..24].try_into().unwrap());
-                                let mac = &frame[24..56];
-                                let expected_mac =
-                                    probe_mac(&token, "probe", from_rank, to_rank, &ip_tag, &nonce);
-                                if constant_time_equal(mac, &expected_mac) {
-                                    let ack = probe_mac(
-                                        &token, "ack", from_rank, to_rank, &ip_tag, &nonce,
-                                    );
-                                    let _ = write_all_until(&mut stream, &ack, conn_deadline);
-                                    let _ = stream.flush();
-                                    served += 1;
-                                }
-                            }
+                            break;
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => break,
+                        if ready == 0 {
+                            continue;
+                        }
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                if stream.set_nonblocking(false).is_err() {
+                                    break;
+                                }
+                                let conn_deadline =
+                                    deadline.min(Instant::now() + Duration::from_secs(2));
+                                if conn_deadline <= Instant::now() {
+                                    break;
+                                }
+                                active.fetch_add(1, Ordering::AcqRel);
+                                let served_ref = &served;
+                                let active_ref = &active;
+                                let token_ref = token.as_slice();
+                                let ip_tag_ref = ip_tag.as_str();
+                                let expected_dev_ref = expected_device.as_deref();
+                                let resolver_ref = thread_resolver.as_deref();
+                                scope.spawn(move || {
+                                    let _active_guard = ActiveGuard(active_ref);
+                                    // Wire format: [nonce: 16][from_rank: u32 LE][to_rank: u32 LE][mac: 32] = 56 bytes.
+                                    let mut frame = [0u8; 56];
+                                    if read_exact_until(&mut stream, &mut frame, conn_deadline)
+                                        .is_ok()
+                                    {
+                                        let nonce: [u8; 16] = frame[0..16].try_into().unwrap();
+                                        let from_rank =
+                                            u32::from_le_bytes(frame[16..20].try_into().unwrap());
+                                        let to_rank =
+                                            u32::from_le_bytes(frame[20..24].try_into().unwrap());
+                                        let mac = &frame[24..56];
+                                        let expected_mac = probe_mac(
+                                            token_ref, "probe", from_rank, to_rank, ip_tag_ref,
+                                            &nonce,
+                                        );
+                                        if constant_time_equal(mac, &expected_mac) {
+                                            let ack = probe_mac(
+                                                token_ref, "ack", from_rank, to_rank, ip_tag_ref,
+                                                &nonce,
+                                            );
+                                            if write_all_until(&mut stream, &ack, conn_deadline)
+                                                .is_ok()
+                                                && stream.flush().is_ok()
+                                                && let Some(resolver) = resolver_ref
+                                            {
+                                                let mut mode = [0u8; 1];
+                                                if read_exact_until(
+                                                    &mut stream,
+                                                    &mut mode,
+                                                    conn_deadline,
+                                                )
+                                                .is_ok()
+                                                    && mode[0]
+                                                        == super::rdma_probe::MODE_RDMA_ONESHOT_QP
+                                                {
+                                                    let auth = super::rdma_probe::RdmaAuthContext {
+                                                        token: token_ref,
+                                                        from_rank,
+                                                        to_rank,
+                                                        remote_ip: ip_tag_ref,
+                                                        nonce: &nonce,
+                                                    };
+                                                    let _ = super::rdma_probe::serve_live_rdma_oneshot_qp(
+                                                        &mut stream,
+                                                        &auth,
+                                                        resolver,
+                                                        listen_ip,
+                                                        expected_dev_ref,
+                                                        conn_deadline,
+                                                    );
+                                                }
+                                            }
+                                            served_ref.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                });
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => break,
+                        }
                     }
-                }
+                });
                 drop(thread_cancel);
                 drop(_hold);
             })
@@ -878,19 +995,49 @@ where
 
 /// Exercise each planned outgoing rail by binding its local IPv4 address, connecting to the peer's
 /// probe listener, exchanging a fresh directed HMAC challenge/ack, and measuring round-trip time.
+#[cfg(test)]
 pub fn run_rail_probes(targets: &[RailProbeTarget], token: &[u8]) -> Vec<RailProbeOutcome> {
-    run_rail_probes_with_timeouts(targets, token, PROBE_CONNECT_TIMEOUT, PROBE_EXCHANGE_TIMEOUT)
+    run_rail_probes_with_selection(targets, token, &roce_fabric::Selection::default())
+}
+
+/// Exercise each planned outgoing rail using the host's configured RoCE `selection` when direct
+/// RDMA probing is enabled on the target.
+pub fn run_rail_probes_with_selection(
+    targets: &[RailProbeTarget],
+    token: &[u8],
+    roce_selection: &roce_fabric::Selection,
+) -> Vec<RailProbeOutcome> {
+    run_rail_probes_with_timeouts(
+        targets,
+        token,
+        roce_selection,
+        PROBE_CONNECT_TIMEOUT,
+        PROBE_EXCHANGE_TIMEOUT,
+    )
 }
 
 fn run_rail_probes_with_timeouts(
     targets: &[RailProbeTarget],
     token: &[u8],
+    roce_selection: &roce_fabric::Selection,
     connect_timeout: Duration,
     exchange_timeout: Duration,
 ) -> Vec<RailProbeOutcome> {
     if targets.is_empty() {
         return Vec::new();
     }
+    // Discover local RoCE endpoints once before spawning rail worker threads so each directed
+    // rail reuses the cached snapshot instead of invoking `roce_fabric::discover()` per rail.
+    let rdma_resolver = if targets.iter().any(|t| t.rdma)
+        && super::rdma_probe::compiled_with_rdma()
+    {
+        Some(super::rdma_probe::LocalEndpointResolver::discover(
+            roce_selection,
+        ))
+    } else {
+        None
+    };
+    let resolver_ref = rdma_resolver.as_ref();
     let worker_count = targets.len().min(PROBE_CONCURRENCY);
     let next_index = std::sync::atomic::AtomicUsize::new(0);
     let mut indexed: Vec<(usize, RailProbeOutcome)> = std::thread::scope(|scope| {
@@ -907,10 +1054,11 @@ fn run_rail_probes_with_timeouts(
                         let outcome = match probe_one_rail(
                             target,
                             token,
+                            resolver_ref,
                             connect_timeout,
                             exchange_timeout,
                         ) {
-                            Ok(latency_us) => RailProbeOutcome {
+                            Ok(m) => RailProbeOutcome {
                                 from_rank: target.from_rank,
                                 to_rank: target.to_rank,
                                 from_node: target.from_node.clone(),
@@ -920,10 +1068,12 @@ fn run_rail_probes_with_timeouts(
                                 remote_device: target.remote_device.clone(),
                                 remote_ip: target.remote_ip.clone(),
                                 ok: true,
-                                latency_us: Some(latency_us),
+                                latency_us: Some(m.tcp_latency_us),
+                                rdma_verified: m.rdma_verified,
+                                rdma_latency_us: m.rdma_latency_us,
                                 error: None,
                             },
-                            Err(error) => RailProbeOutcome {
+                            Err(err) => RailProbeOutcome {
                                 from_rank: target.from_rank,
                                 to_rank: target.to_rank,
                                 from_node: target.from_node.clone(),
@@ -933,8 +1083,10 @@ fn run_rail_probes_with_timeouts(
                                 remote_device: target.remote_device.clone(),
                                 remote_ip: target.remote_ip.clone(),
                                 ok: false,
-                                latency_us: None,
-                                error: Some(error.to_string()),
+                                latency_us: err.tcp_latency_us,
+                                rdma_verified: err.rdma_verified,
+                                rdma_latency_us: None,
+                                error: Some(err.error.to_string()),
                             },
                         };
                         local.push((idx, outcome));
@@ -956,12 +1108,35 @@ fn run_rail_probes_with_timeouts(
     indexed.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
+struct RailProbeMeasurement {
+    tcp_latency_us: u64,
+    rdma_verified: Option<bool>,
+    rdma_latency_us: Option<u64>,
+}
+
+struct RailProbeError {
+    tcp_latency_us: Option<u64>,
+    rdma_verified: Option<bool>,
+    error: Failure,
+}
+
+impl<E: Into<Failure>> From<E> for RailProbeError {
+    fn from(error: E) -> Self {
+        Self {
+            tcp_latency_us: None,
+            rdma_verified: None,
+            error: error.into(),
+        }
+    }
+}
+
 fn probe_one_rail(
     target: &RailProbeTarget,
     token: &[u8],
+    rdma_resolver: Option<&super::rdma_probe::LocalEndpointResolver>,
     connect_timeout: Duration,
     exchange_timeout: Duration,
-) -> Result<u64, Failure> {
+) -> Result<RailProbeMeasurement, RailProbeError> {
     let local_ip: Ipv4Addr = target
         .local_ip
         .parse()
@@ -1005,10 +1180,79 @@ fn probe_one_rail(
     if !constant_time_equal(&ack, &expected_ack) {
         return Err("peer rail probe authentication failed".into());
     }
-    Ok(elapsed_us)
+    if !target.rdma {
+        return Ok(RailProbeMeasurement {
+            tcp_latency_us: elapsed_us,
+            rdma_verified: None,
+            rdma_latency_us: None,
+        });
+    }
+    if !crate::orbit::rdma_probe::compiled_with_rdma() {
+        write_all_until(
+            &mut stream,
+            &[crate::orbit::rdma_probe::MODE_TCP_ONLY],
+            exchange_deadline,
+        )
+        .map_err(|e| RailProbeError {
+            tcp_latency_us: Some(elapsed_us),
+            rdma_verified: None,
+            error: e.into(),
+        })?;
+        let _ = stream.flush();
+        return Ok(RailProbeMeasurement {
+            tcp_latency_us: elapsed_us,
+            rdma_verified: None,
+            rdma_latency_us: None,
+        });
+    }
+    write_all_until(
+        &mut stream,
+        &[super::rdma_probe::MODE_RDMA_ONESHOT_QP],
+        exchange_deadline,
+    )
+    .map_err(|e| RailProbeError {
+        tcp_latency_us: Some(elapsed_us),
+        rdma_verified: Some(false),
+        error: format!("RDMA probe mode negotiation failed: {e}").into(),
+    })?;
+    stream.flush().map_err(|e| RailProbeError {
+        tcp_latency_us: Some(elapsed_us),
+        rdma_verified: Some(false),
+        error: format!("RDMA probe mode flush failed: {e}").into(),
+    })?;
+    let auth = super::rdma_probe::RdmaAuthContext {
+        token,
+        from_rank,
+        to_rank,
+        remote_ip: &target.remote_ip,
+        nonce: &nonce,
+    };
+    let resolver = rdma_resolver.ok_or_else(|| RailProbeError {
+        tcp_latency_us: Some(elapsed_us),
+        rdma_verified: Some(false),
+        error: "internal error: missing pre-discovered RoCE endpoint resolver".into(),
+    })?;
+    let rdma_us = super::rdma_probe::run_live_rdma_oneshot_qp(
+        &mut stream,
+        &auth,
+        resolver,
+        local_ip,
+        &target.local_device,
+        exchange_deadline,
+    )
+    .map_err(|e| RailProbeError {
+        tcp_latency_us: Some(elapsed_us),
+        rdma_verified: Some(false),
+        error: format!("RDMA probe failed: {e}").into(),
+    })?;
+    Ok(RailProbeMeasurement {
+        tcp_latency_us: elapsed_us,
+        rdma_verified: Some(true),
+        rdma_latency_us: Some(rdma_us),
+    })
 }
 
-fn read_exact_until(
+pub(super) fn read_exact_until(
     stream: &mut TcpStream,
     buf: &mut [u8],
     deadline: Instant,
@@ -1038,7 +1282,7 @@ fn read_exact_until(
     Ok(())
 }
 
-fn write_all_until(stream: &mut TcpStream, buf: &[u8], deadline: Instant) -> std::io::Result<()> {
+pub(super) fn write_all_until(stream: &mut TcpStream, buf: &[u8], deadline: Instant) -> std::io::Result<()> {
     let mut written = 0;
     while written < buf.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1986,6 +2230,7 @@ mod tests {
             remote_device: "lo1".into(),
             remote_ip: "127.0.0.1".into(),
             remote_port: port,
+            rdma: false,
         };
         let ok = run_rail_probes(std::slice::from_ref(&target), &token);
         assert_eq!(ok.len(), 1);
@@ -2009,6 +2254,73 @@ mod tests {
         let bad_token = [0x99u8; 32];
         let rejected = run_rail_probes(std::slice::from_ref(&target), &bad_token);
         assert!(!rejected[0].ok);
+    }
+
+    #[test]
+    fn rail_probe_rdma_mode_propagates_failure_with_tcp_latency_and_accepts_tcp_only_mode() {
+        let token = [0x33u8; 32];
+        let ports = spawn_probe_listeners_with_rdma(
+            &[("127.0.0.1".to_owned(), 2)],
+            &token,
+            Some(Duration::from_secs(5)),
+            vec![()],
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
+            &roce_fabric::Selection::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let port = ports["127.0.0.1"];
+
+        // 1. A client speaking MODE_TCP_ONLY after the authenticated ACK completes cleanly and
+        //    advances the listener's served count.
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let nonce = [0x77u8; 16];
+            let mac = probe_mac(&token, "probe", 0, 1, "127.0.0.1", &nonce);
+            let mut frame = [0u8; 56];
+            frame[0..16].copy_from_slice(&nonce);
+            frame[16..20].copy_from_slice(&0u32.to_le_bytes());
+            frame[20..24].copy_from_slice(&1u32.to_le_bytes());
+            frame[24..56].copy_from_slice(&mac);
+            let dl = Instant::now() + Duration::from_secs(2);
+            write_all_until(&mut stream, &frame, dl).unwrap();
+            stream.flush().unwrap();
+            let mut ack = [0u8; 32];
+            read_exact_until(&mut stream, &mut ack, dl).unwrap();
+            let expected = probe_mac(&token, "ack", 0, 1, "127.0.0.1", &nonce);
+            assert!(constant_time_equal(&ack, &expected));
+            write_all_until(&mut stream, &[crate::orbit::rdma_probe::MODE_TCP_ONLY], dl).unwrap();
+            stream.flush().unwrap();
+        }
+
+        // 2. Probing loopback with `rdma: true` on a RoCE-compiled build exercises the RDMA
+        //    negotiation path and surfaces the missing-HCA error while preserving TCP latency.
+        let target = RailProbeTarget {
+            from_rank: 0,
+            to_rank: 1,
+            from_node: "a".into(),
+            to_node: "b".into(),
+            local_device: "lo0".into(),
+            local_ip: "127.0.0.1".into(),
+            remote_device: "lo1".into(),
+            remote_ip: "127.0.0.1".into(),
+            remote_port: port,
+            rdma: true,
+        };
+        let outcomes = run_rail_probes(std::slice::from_ref(&target), &token);
+        assert_eq!(outcomes.len(), 1);
+        if crate::orbit::rdma_probe::compiled_with_rdma() {
+            assert!(!outcomes[0].ok, "{outcomes:?}");
+            assert!(outcomes[0].latency_us.is_some(), "{outcomes:?}");
+            assert_eq!(outcomes[0].rdma_verified, Some(false), "{outcomes:?}");
+            assert!(outcomes[0].rdma_latency_us.is_none(), "{outcomes:?}");
+            let err = outcomes[0].error.as_deref().unwrap_or("");
+            assert!(err.contains("RDMA probe failed"), "{err}");
+        } else {
+            assert!(outcomes[0].ok, "{outcomes:?}");
+            assert_eq!(outcomes[0].rdma_verified, None, "{outcomes:?}");
+        }
     }
 
     #[test]
@@ -2038,11 +2350,13 @@ mod tests {
             remote_device: "lo1".into(),
             remote_ip: "127.0.0.1".into(),
             remote_port,
+            rdma: false,
         };
         let targets = vec![target(0, 1, stalled_port), target(0, 2, ports["127.0.0.1"])];
         let outcomes = run_rail_probes_with_timeouts(
             &targets,
             &token,
+            &roce_fabric::Selection::default(),
             Duration::from_millis(100),
             Duration::from_millis(150),
         );
@@ -2082,6 +2396,7 @@ mod tests {
             remote_device: "lo1".into(),
             remote_ip: "127.0.0.1".into(),
             remote_port,
+            rdma: false,
         };
         let mut targets = Vec::with_capacity(healthy_count + 1);
         targets.push(target(0, stalled_port));
@@ -2092,6 +2407,7 @@ mod tests {
         let outcomes = run_rail_probes_with_timeouts(
             &targets,
             &token,
+            &roce_fabric::Selection::default(),
             Duration::from_millis(100),
             Duration::from_millis(200),
         );
@@ -2450,6 +2766,8 @@ mod tests {
             remote_ip: "10.0.0.2".into(),
             ok: true,
             latency_us: Some(50),
+            rdma_verified: None,
+            rdma_latency_us: None,
             error: None,
         };
         let dup_fail = RailProbeOutcome {

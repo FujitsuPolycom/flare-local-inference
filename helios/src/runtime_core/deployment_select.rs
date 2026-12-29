@@ -9,9 +9,11 @@
 //! When a payload core contains multiple deployments for one `(architecture, tensor_parallel)`
 //! topology, selection evaluates every authenticated deployment purely from its structural
 //! capabilities (`Capacity::DEVICE_POOL`, `Execution.async_transfers`, `ExternalExtentTable`,
-//! concurrency, and speculative widths) and pre-context memory feasibility against the target
-//! devices and [`LoadOptions`]. No deployment variant names or policy labels exist in metadata
-//! or selection logic.
+//! concurrency, and speculative widths) and pre-context hardware and memory feasibility
+//! (architecture, SM requirements from `Graph.min_compute_sms`, `Graph.max_cluster_size`, and
+//! `PersistentWorker.worker_sm_count`, and memory budgets) against the target devices and
+//! [`LoadOptions`]. No deployment variant names or policy labels exist in metadata or selection
+//! logic.
 //!
 //! At the same concurrency and shared-cache fit, selection prefers resident deployments:
 //! pure-VRAM fixed residency first, then fixed residency backed by
@@ -71,7 +73,8 @@ pub struct EngramRankBytes {
     pub prefetch_queue_bytes: u64,
 }
 
-/// Per-rank static and runtime-sized memory profile extracted from one authenticated `RankBody`.
+/// Per-rank static, runtime-sized memory, and SM-requirement profile extracted from one
+/// authenticated `RankBody`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankMemoryProfile {
     pub rank: u32,
@@ -79,6 +82,12 @@ pub struct RankMemoryProfile {
     pub fixed_mapped_host_bytes: u64,
     /// True when this rank's allocations, module globals, or kernels reference CUDA TMA (`CUtensorMap`).
     pub uses_tma: bool,
+    /// Maximum `Graph.min_compute_sms` declared by non-worker graphs on this rank (`0` if unspecified).
+    pub min_compute_sms: u32,
+    /// Maximum `Graph.max_cluster_size` declared by non-worker graphs on this rank (`0` if unspecified).
+    pub max_cluster_size: u32,
+    /// Declared `PersistentWorker.worker_sm_count` on this rank (`0` when no persistent worker is declared).
+    pub worker_sm_count: u32,
     pub device_pools: Vec<DevicePoolBounds>,
     /// Per-allocation bounds for every `Capacity::KV_PAGES` plane, sorted by allocation name.
     pub kv_planes: Vec<KvPlaneBounds>,
@@ -619,11 +628,32 @@ impl DeploymentCapabilities {
                 has_external_extents = true;
             }
 
+            let worker = rank
+                .execution
+                .as_ref()
+                .and_then(|exec| exec.persistent_workers.first());
+            let worker_graph = worker
+                .map(|w| w.graph.as_str())
+                .filter(|name| !name.is_empty());
+            let worker_sm_count = worker.map_or(0, |w| w.worker_sm_count);
+            let mut min_compute_sms = 0u32;
+            let mut max_cluster_size = 0u32;
+            for graph in &rank.graphs {
+                if Some(graph.name.as_str()) == worker_graph {
+                    continue;
+                }
+                min_compute_sms = min_compute_sms.max(graph.min_compute_sms);
+                max_cluster_size = max_cluster_size.max(graph.max_cluster_size);
+            }
+
             rank_profiles.push(RankMemoryProfile {
                 rank: rank.rank,
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
                 uses_tma,
+                min_compute_sms,
+                max_cluster_size,
+                worker_sm_count,
                 device_pools,
                 kv_planes,
                 state_row_name,
@@ -1145,8 +1175,8 @@ impl DeploymentCapabilities {
         })
     }
 
-    /// Evaluate pre-context memory and pool feasibility on one host's local `devices` and
-    /// `host_ram`.
+    /// Evaluate pre-context hardware (architecture, SM count), memory, and pool feasibility on
+    /// one host's local `devices` and `host_ram`.
     pub fn check_feasibility(
         &self,
         devices: &[DeviceCapability],
@@ -1716,6 +1746,71 @@ fn check_device_pool_minimums(
     None
 }
 
+fn check_rank_sm_feasibility(
+    rank: &RankMemoryProfile,
+    device_sms: u32,
+    reserve_codec_partition: bool,
+) -> std::result::Result<(), String> {
+    let min_partition = super::persistent_worker::MIN_GREEN_PARTITION_SMS;
+    let compute_floor = rank.min_compute_sms.max(rank.max_cluster_size);
+    let partitioned = rank.worker_sm_count > 0 || reserve_codec_partition;
+
+    if !partitioned {
+        if rank.min_compute_sms > device_sms {
+            return Err(format!(
+                "rank {} requires at least {} compute SMs, device has {} SMs",
+                rank.rank, rank.min_compute_sms, device_sms,
+            ));
+        }
+        if rank.max_cluster_size > device_sms {
+            return Err(format!(
+                "rank {} requires cluster size {} SMs, device has {} SMs",
+                rank.rank, rank.max_cluster_size, device_sms,
+            ));
+        }
+        return Ok(());
+    }
+
+    // `persistent_worker::plan_sm_split` clamps co-scheduled alignment and minimum partition size
+    // to at least `MIN_GREEN_PARTITION_SMS`, so every reserved group (worker and/or GPU codec) and
+    // the compute partition each consume at least `MIN_GREEN_PARTITION_SMS` SMs.
+    let min_worker = if rank.worker_sm_count > 0 {
+        rank.worker_sm_count.max(min_partition)
+    } else {
+        0
+    };
+    let min_codec = if reserve_codec_partition {
+        min_partition
+    } else {
+        0
+    };
+    let min_compute = compute_floor.max(min_partition);
+    let required_total = min_worker
+        .saturating_add(min_codec)
+        .saturating_add(min_compute);
+
+    if device_sms < required_total {
+        let codec_hint = if reserve_codec_partition {
+            super::persistent_worker::CPU_CODEC_HINT
+        } else {
+            ""
+        };
+        let breakdown = match (rank.worker_sm_count > 0, reserve_codec_partition) {
+            (true, true) => format!(
+                ">= {min_worker} worker + >= {min_codec} GPU codec + >= {min_compute} compute"
+            ),
+            (true, false) => format!(">= {min_worker} worker + >= {min_compute} compute"),
+            (false, true) => format!(">= {min_codec} GPU codec + >= {min_compute} compute"),
+            (false, false) => unreachable!(),
+        };
+        return Err(format!(
+            "rank {} requires at least {required_total} SMs ({breakdown}), device has {device_sms} SMs{codec_hint}",
+            rank.rank,
+        ));
+    }
+    Ok(())
+}
+
 fn check_deployment_feasibility(
     cap: &DeploymentCapabilities,
     devices: &[DeviceCapability],
@@ -1777,6 +1872,8 @@ fn evaluate_memory(
     if let Some(budgets) = &mut budgets {
         budgets.available.resize(selected_ranks.len(), 0);
     }
+    let reserve_codec_partition = options.prefix_cache.enabled()
+        && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
         if dev.architecture != cap.architecture {
             return Ok(Feasibility::Infeasible {
@@ -1789,6 +1886,14 @@ fn evaluate_memory(
                     dev.architecture[0],
                     dev.architecture[1],
                 ),
+            });
+        }
+        if let Some(device_sms) = dev.multi_processor_count
+            && let Err(reason) = check_rank_sm_feasibility(rank, device_sms, reserve_codec_partition)
+        {
+            return Ok(Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                reason,
             });
         }
     }
@@ -2764,7 +2869,7 @@ pub(super) fn select_deployment_with_decisions(
         host_class,
         allow_multi_tp,
         &selection.options,
-        "target GPU memory",
+        "target GPU resources",
         |cand, trial, preferred_tokens| {
             let compatible_devices: Vec<DeviceCapability>;
             let devices = if auto_local {
@@ -2841,7 +2946,7 @@ pub fn select_cluster_deployment(
         host_class,
         false,
         options,
-        "cluster GPU memory",
+        "cluster GPU resources",
         |cand, trial, preferred_tokens| {
             for (rank_idx, rank_cap) in ranks.iter().enumerate() {
                 let Some(dev) = rank_cap.device else {
@@ -2921,6 +3026,9 @@ mod tests {
                 fixed_device_bytes: 69 * GIB,
                 fixed_mapped_host_bytes: 64 * MIB,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: vec![],
                 kv_planes: vec![KvPlaneBounds {
                     name: "kv".into(),
@@ -2977,6 +3085,9 @@ mod tests {
                 fixed_device_bytes: 6 * GIB,
                 fixed_mapped_host_bytes: 64 * MIB,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: vec![DevicePoolBounds {
                     min_bytes: 338 * MIB,
                     max_bytes: 64 * GIB,
@@ -6359,6 +6470,9 @@ mod tests {
             fixed_device_bytes: 0,
             fixed_mapped_host_bytes: 0,
             uses_tma: false,
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            worker_sm_count: 0,
             device_pools: vec![],
             kv_planes: vec![],
             state_row_name: String::new(),
@@ -6919,5 +7033,429 @@ mod tests {
         let mut with_kv_limit = LoadOptions::default();
         with_kv_limit.kv_cache_limit = KvCacheLimit::Context;
         assert!(cap.check_requested_capabilities(&with_kv_limit).is_err());
+    }
+
+    #[test]
+    fn from_bodies_extracts_sm_requirements_excluding_worker_graph() {
+        let dep = pwire::DeploymentBody {
+            deployment_id: "gb10-worker".into(),
+            architecture: vec![12, 1],
+            tensor_parallel: 1,
+            ..Default::default()
+        };
+        let worker_rank = pwire::RankBody {
+            rank: 0,
+            graphs: vec![
+                pwire::Graph {
+                    name: "prefill".into(),
+                    min_compute_sms: 40,
+                    max_cluster_size: 4,
+                    ..Default::default()
+                },
+                pwire::Graph {
+                    name: "decode".into(),
+                    min_compute_sms: 32,
+                    max_cluster_size: 8,
+                    ..Default::default()
+                },
+                pwire::Graph {
+                    name: "worker_loop".into(),
+                    min_compute_sms: 64,
+                    max_cluster_size: 16,
+                    ..Default::default()
+                },
+            ],
+            execution: Some(rwire::Execution {
+                persistent_workers: vec![rwire::PersistentWorker {
+                    worker_sm_count: 8,
+                    graph: "worker_loop".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cap = DeploymentCapabilities::from_bodies(0, "gb10", &dep, &[worker_rank]).unwrap();
+        assert_eq!(cap.ranks[0].min_compute_sms, 40);
+        assert_eq!(cap.ranks[0].max_cluster_size, 8);
+        assert_eq!(cap.ranks[0].worker_sm_count, 8);
+
+        let plain_rank = pwire::RankBody {
+            rank: 0,
+            graphs: vec![pwire::Graph {
+                name: "prefill".into(),
+                min_compute_sms: 48,
+                max_cluster_size: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plain_cap =
+            DeploymentCapabilities::from_bodies(1, "gb10", &dep, &[plain_rank]).unwrap();
+        assert_eq!(plain_cap.ranks[0].min_compute_sms, 48);
+        assert_eq!(plain_cap.ranks[0].max_cluster_size, 2);
+        assert_eq!(plain_cap.ranks[0].worker_sm_count, 0);
+    }
+
+    #[test]
+    fn sm_feasibility_selects_narrower_sm_deployment_on_smaller_sm121_and_fails_open_when_unknown() {
+        let make_sm121 = |index: usize, id: &str, min_compute_sms: u32| {
+            let mut cap = qwen38_resident(index);
+            cap.deployment_id = id.into();
+            cap.hardware_identity = "gb10".into();
+            cap.architecture = [12, 1];
+            cap.ranks[0].fixed_device_bytes = 24 * GIB;
+            cap.ranks[0].min_compute_sms = min_compute_sms;
+            cap
+        };
+        let sm121_gpu = |sms: Option<u32>| DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
+            memory: MemorySnapshot {
+                free: 112 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: sms,
+        };
+        // Place the 48-SM deployment alphabetically first so tie-breaking picks it whenever feasible.
+        let candidates = vec![
+            make_sm121(0, "gb10-a-48sm", 48),
+            make_sm121(1, "gb10-b-40sm", 40),
+        ];
+        let select_for = |sms: Option<u32>| {
+            select_deployment(
+                &candidates,
+                Some(1),
+                None,
+                &CapabilitySelection {
+                    devices: vec![sm121_gpu(sms)],
+                    host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    options: LoadOptions::default(),
+                },
+            )
+        };
+
+        // 48-SM GPU can run both -> selects gb10-a-48sm.
+        assert_eq!(select_for(Some(48)).unwrap().deployment_id, "gb10-a-48sm");
+        // Unknown SM count (NVML fast path / caller without SM info) fails open.
+        assert_eq!(select_for(None).unwrap().deployment_id, "gb10-a-48sm");
+
+        // 44-SM and 40-SM SM121 GPUs reject the 48-SM deployment and select the 40-SM deployment.
+        for sms in [44, 40] {
+            let chosen = select_for(Some(sms)).unwrap();
+            assert_eq!(chosen.deployment_id, "gb10-b-40sm");
+            assert!(
+                chosen.summary.contains("gb10-a-48sm")
+                    && chosen.summary.contains("48 compute SMs")
+                    && chosen.summary.contains(&format!("device has {sms} SMs")),
+                "{}",
+                chosen.summary
+            );
+        }
+
+        // 32-SM GPU rejects both deployments with crisp per-deployment SM reasons.
+        let err = select_for(Some(32)).unwrap_err().to_string();
+        assert!(
+            err.contains("gb10-a-48sm")
+                && err.contains("48 compute SMs")
+                && err.contains("gb10-b-40sm")
+                && err.contains("40 compute SMs")
+                && err.contains("device has 32 SMs"),
+            "{err}"
+        );
+        assert!(matches!(
+            candidates[0]
+                .check_feasibility(
+                    &[sm121_gpu(Some(40))],
+                    ram(112 * GIB, 128 * GIB),
+                    None,
+                    &LoadOptions::default()
+                )
+                .unwrap(),
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sm_feasibility_accounts_for_persistent_worker_and_gpu_codec_partitions() {
+        let make_sm121 = |index: usize, id: &str, min_compute_sms: u32, worker_sm_count: u32| {
+            let mut cap = qwen38_resident(index);
+            cap.deployment_id = id.into();
+            cap.hardware_identity = "gb10".into();
+            cap.architecture = [12, 1];
+            cap.has_codec_layout = true;
+            cap.has_gpu_codec_module = true;
+            cap.ranks[0].fixed_device_bytes = 24 * GIB;
+            cap.ranks[0].min_compute_sms = min_compute_sms;
+            cap.ranks[0].worker_sm_count = worker_sm_count;
+            cap.ranks[0].codec_fields = vec![
+                CodecField {
+                    buffer: "kv".into(),
+                    offset: 0,
+                    length: 64 * 1024,
+                    encoding: 1,
+                },
+                CodecField {
+                    buffer: "state_pool".into(),
+                    offset: 0,
+                    length: 4 * MIB,
+                    encoding: 1,
+                },
+            ];
+            cap
+        };
+        let sm121_gpu = |sms: u32| DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
+            memory: MemorySnapshot {
+                free: 112 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(sms),
+        };
+        let host = ram(112 * GIB, 128 * GIB);
+
+        // Persistent worker (8 SMs) + compute (40 SMs) = 48 SMs total vs non-worker (40 SMs).
+        let worker_pair = vec![
+            make_sm121(0, "gb10-a-worker", 40, 8),
+            make_sm121(1, "gb10-b-plain", 40, 0),
+        ];
+        let choose = |cands: &[DeploymentCapabilities], sms: u32, options: LoadOptions| {
+            select_deployment(
+                cands,
+                Some(1),
+                None,
+                &CapabilitySelection {
+                    devices: vec![sm121_gpu(sms)],
+                    host_ram: Some(host),
+                    options,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            choose(&worker_pair, 48, LoadOptions::default()).deployment_id,
+            "gb10-a-worker"
+        );
+        let on_44 = choose(&worker_pair, 44, LoadOptions::default());
+        assert_eq!(on_44.deployment_id, "gb10-b-plain");
+        assert!(
+            on_44.summary.contains("at least 48 SMs")
+                && on_44.summary.contains(">= 8 worker + >= 40 compute"),
+            "{}",
+            on_44.summary
+        );
+
+        // Worker with unspecified compute floor (`min_compute_sms = 0`) still needs at least
+        // `MIN_GREEN_PARTITION_SMS` (2) for both worker and compute partitions.
+        let worker_only = make_sm121(0, "worker-8", 0, 8);
+        assert_eq!(
+            worker_only
+                .check_feasibility(&[sm121_gpu(10)], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        assert!(matches!(
+            worker_only
+                .check_feasibility(&[sm121_gpu(9)], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                ..
+            }
+        ));
+        let worker_tiny = make_sm121(0, "worker-1", 0, 1);
+        assert_eq!(
+            worker_tiny
+                .check_feasibility(&[sm121_gpu(4)], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        assert!(matches!(
+            worker_tiny
+                .check_feasibility(&[sm121_gpu(3)], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                ..
+            }
+        ));
+
+        // GPU KV-cache codec partition reserves at least 2 SMs: on a 48-SM GPU, a 48-SM compute
+        // deployment requires >= 50 SMs and is skipped in favor of a 40-SM deployment.
+        let mut gpu_codec_opts = LoadOptions::default();
+        gpu_codec_opts.prefix_cache.memory_bytes = Some(4 * GIB);
+        gpu_codec_opts.prefix_cache.compression = crate::offload::KvCompression::Gpu;
+
+        let codec_pair = vec![
+            make_sm121(0, "gb10-a-48sm", 48, 0),
+            make_sm121(1, "gb10-b-40sm", 40, 0),
+        ];
+        let codec_chosen = choose(&codec_pair, 48, gpu_codec_opts.clone());
+        assert_eq!(codec_chosen.deployment_id, "gb10-b-40sm");
+        assert!(
+            codec_chosen.summary.contains("at least 50 SMs")
+                && codec_chosen.summary.contains("GPU codec")
+                && codec_chosen
+                    .summary
+                    .contains("--lossless-kv-compression cpu"),
+            "{}",
+            codec_chosen.summary
+        );
+
+        // 3-way `(worker + GPU codec + compute)` split: 8 + 2 + 40 = 50 SMs.
+        match worker_pair[0]
+            .check_feasibility(&[sm121_gpu(48)], host, None, &gpu_codec_opts)
+            .unwrap()
+        {
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                reason,
+            } => {
+                assert!(
+                    reason.contains("at least 50 SMs")
+                        && reason.contains(">= 8 worker + >= 2 GPU codec + >= 40 compute")
+                        && reason.contains("--lossless-kv-compression cpu"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected device SM infeasibility, got {other:?}"),
+        }
+        assert_eq!(
+            worker_pair[0]
+                .check_feasibility(&[sm121_gpu(50)], host, None, &gpu_codec_opts)
+                .unwrap(),
+            Feasibility::Feasible
+        );
+    }
+
+    #[test]
+    fn sm_feasibility_enforces_max_cluster_size_and_multi_rank_heterogeneous_sms() {
+        let host = ram(200 * GIB, 256 * GIB);
+        let gpu = |sms: Option<u32>| DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
+            memory: MemorySnapshot {
+                free: 112 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: sms,
+        };
+
+        // `max_cluster_size` is enforced both unpartitioned and partitioned.
+        let mut clustered = qwen38_resident(0);
+        clustered.architecture = [12, 1];
+        clustered.ranks[0].fixed_device_bytes = 24 * GIB;
+        clustered.ranks[0].max_cluster_size = 16;
+        assert_eq!(
+            clustered
+                .check_feasibility(&[gpu(Some(16))], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        match clustered
+            .check_feasibility(&[gpu(Some(12))], host, None, &LoadOptions::default())
+            .unwrap()
+        {
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                reason,
+            } => assert!(
+                reason.contains("cluster size 16 SMs, device has 12 SMs"),
+                "{reason}"
+            ),
+            other => panic!("expected cluster SM infeasibility, got {other:?}"),
+        }
+        clustered.ranks[0].worker_sm_count = 8;
+        assert_eq!(
+            clustered
+                .check_feasibility(&[gpu(Some(24))], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        assert!(matches!(
+            clustered
+                .check_feasibility(&[gpu(Some(20))], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                ..
+            }
+        ));
+
+        // Multi-rank TP=2 with heterogeneous SM counts `[Some(48), Some(40)]`: rank 1 disqualifies
+        // the 48-SM deployment and selects the 40-SM deployment (both locally and via cluster API).
+        let make_tp2 = |index: usize, id: &str, min_compute_sms: u32, cluster_world: Option<u32>| {
+            let mut cap = qwen38_resident(index);
+            cap.deployment_id = id.into();
+            cap.hardware_identity = "gb10".into();
+            cap.architecture = [12, 1];
+            cap.tensor_parallel = 2;
+            cap.cluster_world = cluster_world;
+            cap.ranks[0].fixed_device_bytes = 24 * GIB;
+            cap.ranks[0].min_compute_sms = min_compute_sms;
+            let mut rank1 = cap.ranks[0].clone();
+            rank1.rank = 1;
+            cap.ranks.push(rank1);
+            cap
+        };
+
+        let local_tp2 = vec![
+            make_tp2(0, "gb10-tp2-a-48sm", 48, None),
+            make_tp2(1, "gb10-tp2-b-40sm", 40, None),
+        ];
+        let local_sel = select_deployment(
+            &local_tp2,
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![gpu(Some(48)), gpu(Some(40))],
+                host_ram: Some(host),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(local_sel.deployment_id, "gb10-tp2-b-40sm");
+        assert!(
+            local_sel
+                .summary
+                .contains("rank 1 requires at least 48 compute SMs, device has 40 SMs"),
+            "{}",
+            local_sel.summary
+        );
+
+        let cluster_tp2 = vec![
+            make_tp2(0, "gb10-cluster-a-48sm", 48, Some(2)),
+            make_tp2(1, "gb10-cluster-b-40sm", 40, Some(2)),
+        ];
+        for rank0_sms in [Some(48), None] {
+            let cluster_sel = select_cluster_deployment(
+                &cluster_tp2,
+                Some(2),
+                &[
+                    RankCapability {
+                        device: Some(gpu(rank0_sms)),
+                        host_ram: Some(host),
+                    },
+                    RankCapability {
+                        device: Some(gpu(Some(40))),
+                        host_ram: Some(host),
+                    },
+                ],
+                &LoadOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(cluster_sel.deployment_id, "gb10-cluster-b-40sm");
+            assert!(
+                cluster_sel
+                    .summary
+                    .contains("rank 1 requires at least 48 compute SMs, device has 40 SMs"),
+                "{}",
+                cluster_sel.summary
+            );
+        }
     }
 }

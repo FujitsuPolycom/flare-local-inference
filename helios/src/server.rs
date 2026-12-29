@@ -983,6 +983,19 @@ impl From<&str> for StartFailure {
         Error::from(message).into()
     }
 }
+
+pub(super) fn validate_encode_http_capabilities(
+    encode_only: bool,
+    capabilities: &crate::model::CoreCapabilities,
+) -> Result<()> {
+    if encode_only && !capabilities.serves_embeddings() && !capabilities.serves_rerank() {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "encode-only HTTP server requires an EMBEDDING_F32 output or scalar (S=1) SCORE_F32 output",
+        ));
+    }
+    Ok(())
+}
 impl Server {
     /// # Safety
     /// The caller owns stable, exclusive prepared resources until close confirms
@@ -1045,6 +1058,7 @@ impl Server {
         let encode_only = has_encode && !has_text && !has_diffusion;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        validate_encode_http_capabilities(encode_only, &capabilities)?;
         let images = probe_video_input_capabilities(
             &mut capabilities,
             images,
@@ -1150,8 +1164,8 @@ impl Server {
             let grammar = if capabilities.produces(crate::model::Modality::Text) {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-                Some(Arc::new(crate::grammar::GrammarCompiler::new(
-                    frontend.tokenizer(),
+                Some(Arc::new(crate::grammar::GrammarCompiler::from_normalized(
+                    frontend.shared_tokenizer(),
                     model.contract.vocabulary,
                     &model.eos_token_ids,
                     &delimiters,
@@ -1159,6 +1173,11 @@ impl Server {
             } else {
                 None
             };
+            // Return the temporary vocabulary and trie-building pages before
+            // the executor pins its input and completion frames.
+            if grammar.is_some() {
+                flare_eos::trim_host_heap();
+            }
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,

@@ -5,100 +5,15 @@
 
 //! Brace-delimited calls with bare keys and `<|"|>`-quoted strings.
 
-use crate::{Result, output::tagged::Candidate};
+use crate::{
+    Result,
+    output::tagged::{
+        COMBINERS, Candidate, MAX_SCHEMA_DEPTH, MAX_SCHEMA_WORK, TypeMask, ref_target,
+    },
+};
 use serde_json::{Map, Value};
 
 const QUOTE: &str = "<|\"|>";
-const MAX_SCHEMA_DEPTH: usize = 128;
-const MAX_SCHEMA_WORK: usize = 32_768;
-const COMBINERS: [(&str, bool); 3] = [("allOf", true), ("anyOf", false), ("oneOf", false)];
-const OBJ_KEYS: [&str; 4] = [
-    "properties",
-    "additionalProperties",
-    "patternProperties",
-    "required",
-];
-const ARR_KEYS: [&str; 3] = ["items", "prefixItems", "additionalItems"];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TypeMask(u8);
-impl TypeMask {
-    const NULL: u8 = 1 << 0;
-    const BOOL: u8 = 1 << 1;
-    const INT: u8 = 1 << 2;
-    const NUM: u8 = 1 << 3;
-    const STR: u8 = 1 << 4;
-    const ARR: u8 = 1 << 5;
-    const OBJ: u8 = 1 << 6;
-    const ALL: u8 = 0x7f;
-
-    fn from_name(name: &str) -> u8 {
-        match name {
-            "null" => Self::NULL,
-            "boolean" => Self::BOOL,
-            "integer" => Self::INT,
-            "number" => Self::INT | Self::NUM,
-            "string" => Self::STR,
-            "array" => Self::ARR,
-            "object" => Self::OBJ,
-            _ => 0,
-        }
-    }
-    fn from_value(v: &Value) -> u8 {
-        match v {
-            Value::Null => Self::NULL,
-            Value::Bool(_) => Self::BOOL,
-            Value::Number(n) if is_json_integer(n) => Self::INT,
-            Value::Number(_) => Self::NUM,
-            Value::String(_) => Self::STR,
-            Value::Array(_) => Self::ARR,
-            Value::Object(_) => Self::OBJ,
-        }
-    }
-    fn local(obj: &Map<String, Value>) -> u8 {
-        let mut mask = match obj.get("type") {
-            Some(Value::String(k)) => Self::from_name(k),
-            Some(Value::Array(ks)) => ks
-                .iter()
-                .filter_map(Value::as_str)
-                .fold(0, |a, k| a | Self::from_name(k)),
-            _ => Self::ALL,
-        };
-        if let Some(c) = obj.get("const") {
-            mask &= Self::from_value(c);
-        }
-        if let Some(vs) = obj.get("enum").and_then(Value::as_array) {
-            mask &= vs.iter().fold(0, |a, v| a | Self::from_value(v));
-        }
-        mask
-    }
-    fn with_implicit(mask: u8, obj: &Map<String, Value>) -> u8 {
-        if mask != Self::ALL
-            || obj.contains_key("type")
-            || obj.contains_key("const")
-            || obj.contains_key("enum")
-            || COMBINERS.iter().any(|(k, _)| obj.contains_key(*k))
-        {
-            return mask;
-        }
-        let mut imp = 0;
-        if OBJ_KEYS.iter().any(|k| obj.contains_key(*k)) {
-            imp |= Self::OBJ;
-        }
-        if ARR_KEYS.iter().any(|k| obj.contains_key(*k)) {
-            imp |= Self::ARR;
-        }
-        if imp != 0 { imp } else { mask }
-    }
-}
-
-/// JSON Schema 2020-12 section 6.1.1 treats finite numbers with zero fraction as integers.
-fn is_json_integer(n: &serde_json::Number) -> bool {
-    n.is_i64()
-        || n.is_u64()
-        || n.as_f64()
-            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
-}
 
 enum Step {
     Prop(String),
@@ -173,6 +88,13 @@ impl<'a> SchemaBudget<'a> {
         } else {
             TypeMask::local(obj)
         };
+        if let Some(target) = ref_target(node, self.root) {
+            let target_mask = self.eval(target, at, is_tuple, depth + 1);
+            if self.remaining == 0 {
+                return Some(TypeMask::ALL);
+            }
+            mask &= target_mask?;
+        }
         for (key, all) in COMBINERS {
             let Some(bs) = obj
                 .get(key)
@@ -961,5 +883,63 @@ mod tests {
         assert_eq!(arr.len(), n);
         assert_eq!(arr[0], json!("1"));
         assert_eq!(arr[n - 1], json!(1));
+    }
+
+    #[test]
+    fn local_schema_refs_guide_bare_literals_nested_objects_and_tuples() {
+        let tools = [json!({
+            "function": {
+                "name": "search",
+                "parameters": {
+                    "$defs": {
+                        "Code": {"type": "string"},
+                        "AliasCode": {"$ref": "#/$defs/Code"},
+                        "Filter": {
+                            "type": "object",
+                            "properties": {
+                                "code": {"$ref": "#/$defs/Code"},
+                                "limit": {"type": "integer"}
+                            }
+                        },
+                        "Pair": {
+                            "type": "array",
+                            "prefixItems": [
+                                {"$ref": "#/$defs/Code"},
+                                {"type": "integer"}
+                            ]
+                        },
+                        "Loop": {"$ref": "#/$defs/Loop"}
+                    },
+                    "type": "object",
+                    "properties": {
+                        "code": {"$ref": "#/$defs/Code"},
+                        "alias": {"$ref": "#/$defs/AliasCode"},
+                        "nullable_code": {"$ref": "#/$defs/Code", "nullable": true},
+                        "filter": {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]},
+                        "pair": {"$ref": "#/$defs/Pair"},
+                        "loop": {"$ref": "#/$defs/Loop"},
+                        "missing": {"$ref": "#/$defs/DoesNotExist"}
+                    }
+                }
+            }
+        })];
+
+        let (_, args) = parse(
+            "call:search{code:12345,alias:true,nullable_code:null,filter:{code:7,limit:5},pair:[99,42],loop:10,missing:20}",
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "code": "12345",
+                "alias": "true",
+                "nullable_code": null,
+                "filter": {"code": "7", "limit": 5},
+                "pair": ["99", 42],
+                "loop": 10,
+                "missing": 20
+            })
+        );
     }
 }

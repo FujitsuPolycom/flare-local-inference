@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 import json
 import mmap
+import operator
 import os
 
 from .runtime_core import _Cuda
@@ -42,6 +43,54 @@ class Mapping:
     address: int
     nbytes: int
     kind: str
+
+
+_SINGLE_ROCE_TRANSPORT_ERROR = "a rank exports at most one RoCE transport"
+
+
+class _SingleTransportList(list):
+    """List of RoCE transports bound to one CoreStorage enforcing the single-transport export limit."""
+
+    def __init__(self, items=()):
+        items = list(items)
+        if len(items) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().__init__(items)
+
+    def append(self, value):
+        if len(self) >= 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().append(value)
+
+    def extend(self, values):
+        items = list(values)
+        if len(self) + len(items) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().extend(items)
+
+    def insert(self, index, value):
+        if len(self) >= 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().insert(index, value)
+
+    def __iadd__(self, values):
+        self.extend(values)
+        return self
+
+    def __imul__(self, count):
+        if len(self) and operator.index(count) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        return super().__imul__(count)
+
+    def __setitem__(self, index, value):
+        if isinstance(index, slice):
+            items = list(value)
+            start, stop, step = index.indices(len(self))
+            replaced = len(range(start, stop, step))
+            if len(self) - replaced + len(items) > 1:
+                raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+            value = items
+        super().__setitem__(index, value)
 
 
 class CoreStorage:
@@ -170,12 +219,17 @@ class CoreStorage:
         self._hibernation_poisoned = False
         self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
         self.peer_storage = None
-        # RoCEnante runtimes whose regions this storage holds; export records them for native ranks.
-        self.transports = []
+        # RoCEnante runtime whose regions this storage holds; export records at most one per rank.
+        self.transports = _SingleTransportList()
         if world > 1:
             from .peer_storage import PeerStorage
 
             self.peer_storage = PeerStorage(self)
+
+    def register_transport(self, runtime):
+        """Register the rank's single RoCE transport for export, failing eagerly on a second one."""
+        self.transports.append(runtime)
+        return runtime
 
     def _reserve_low_window(self):
         """Keep library allocations outside the core above the addresses a serving context occupies.

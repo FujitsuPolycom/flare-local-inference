@@ -16,6 +16,8 @@ from pathlib import Path
 _WORKER_BYTES = 2 << 30
 # Conservative concurrency estimate; complete-forward tracing can outgrow kernel tuning workers.
 FORWARD_WORKER_BYTES = 32 << 30
+# Forked inner Inductor Triton workers compile kernels on CPU without a CUDA context or FX tracing heap.
+INNER_COMPILE_WORKER_BYTES = 1 << 30
 _HEADROOM_BYTES = 8 << 30
 # Kernel modules and temporary compiler objects retained by each tuning rank.
 _TUNING_GROWTH_BYTES = 1 << 30
@@ -36,6 +38,9 @@ _SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 # per forward) from KV allocation through loading 56 forwards, warmup and capturing 80 graphs.
 COMPILED_FORWARD_BYTES = 80 << 20
 _MIN_FREE_KBYTES_DIAGNOSTIC_BYTES = 256 << 20
+# Process swapped-heap floor above which low-headroom per-forward collections avoid
+# escalating to generation 2 on > 16 GiB Linux hosts.
+_SWAP_THRASH_GUARD_BYTES = 256 << 20
 
 
 def _min_free_reservation_bytes(path: Path = Path("/proc/sys/vm/min_free_kbytes")) -> int | None:
@@ -114,11 +119,48 @@ def cpu_workers(requested=None, *, pools=1):
     return max(1, budget // pools)
 
 
+def _proc_kib_bytes(path: Path, prefix: str) -> int:
+    """Read a KiB-valued procfs field in bytes on Linux, or 0 on Windows or read errors."""
+    if os.name == "nt":
+        return 0
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith(prefix):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return 0
+    return 0
+
+
+def _process_swap_bytes(status: Path = Path("/proc/self/status")) -> int:
+    """Read this process's swapped anonymous memory (VmSwap) in bytes on Linux."""
+    return _proc_kib_bytes(status, "VmSwap:")
+
+
+def _total_memory_bytes(meminfo: Path = Path("/proc/meminfo")) -> int:
+    """Read Linux physical MemTotal in bytes, or 0 on Windows or unreadable procfs."""
+    return _proc_kib_bytes(meminfo, "MemTotal:")
+
+
+def _swap_thrash_guarded() -> bool:
+    """Whether low-headroom young collections should avoid scanning swapped gen-2 heap."""
+    if os.name == "nt":
+        return False
+    if _process_swap_bytes() < _SWAP_THRASH_GUARD_BYTES:
+        return False
+    total = _total_memory_bytes()
+    return total > 0 and not is_small_integrated_memory(total)
+
+
 def release_unused(*, generation=2):
     """Collect preparation temporaries and release unused glibc arenas on Linux."""
     # Keep the 8 GiB threshold so <= 16 GiB integrated hosts escalate to gen-2 GC whenever
     # available memory is below 8 GiB (always on 8 GiB SoCs) against promoted tensor cycles.
-    if generation == 0 and available_bytes() < _HEADROOM_BYTES:
+    # On > 16 GiB Linux hosts whose process already has >= 256 MiB swapped out, keep the
+    # caller's requested generation (0 during load so live forwards do not promote into gen 2;
+    # 1 after retiring a forward so its cyclic payload is collected from gen 1 without faulting
+    # cold swapped gen-2 heap back into RAM); phase boundaries still pass generation=2 directly.
+    if generation < 2 and available_bytes() < _HEADROOM_BYTES and not _swap_thrash_guarded():
         generation = 2
     gc.collect(generation)
     if os.name == "nt":

@@ -10,15 +10,15 @@ write payload format version 2 (`FORMAT_VERSION` in `helios/src/core/schema.rs`)
 
 The format separates immutable payload bytes, authenticated execution metadata,
 and physical container placement. Weight identity depends only on prepared
-weight bytes—not allocation addresses, graph catalogs, capture capacities,
+weight bytes, not allocation addresses, graph catalogs, capture capacities,
 executable compression, or filenames. One core can carry multiple prepared
 tensor-parallel deployments. Acquisition produces a ready directory in the
 Flare model cache; serving loads its selected deployment without resharding or
 Python execution.
 
 Public commands, APIs, and source names call the artifact a **core**. Binary
-format markers and signature domains retain their wire spellings—such as
-`flare-package-signature-v5` in `helios/src/core/protection.rs`—so existing
+format markers and signature domains retain their wire spellings (such as
+`flare-package-signature-v5` in `helios/src/core/protection.rs`) so existing
 signed cores continue to verify without re-export or re-signing.
 
 ## Canonical forms
@@ -174,7 +174,7 @@ Each `CoreBody`, `DeploymentBody`, and `RankBody` is signed with Ed25519 over
 its exact serialized bytes under the frozen domain separator
 `flare-package-signature-v5` (`helios/src/core/protection.rs`), with parent
 bodies committing to child body digests. Verification checks signatures and
-parent commitments over raw bytes before parsing—never parse-then-reserialize.
+parent commitments over raw bytes before parsing, never over reserialized data.
 Metadata and signatures do not appear in the payload digest catalog. Payload
 descriptors enforce length equality across bodies; shared consumers resolve
 from `CoreBody`, rank consumers resolve from `CoreBody` or their own
@@ -260,7 +260,7 @@ the selected deployment's complete payload closure.
 
 ## Authentication and conversion
 
-Payload identity hashes exact stored payload bytes only—excluding safetensors
+Payload identity hashes only the stored payload bytes, excluding safetensors
 headers, tensor names, and filenames. Repacking or renaming without altering
 payload bytes is keyless; changing payload partitioning, bytes, or signed
 execution bindings requires a publisher signature. Packing and unpacking
@@ -271,12 +271,96 @@ conversion.
 Export preserves referenced kernel and surviving global symbols in cubins,
 strips debug sections and assertion paths, prunes unreferenced kernel
 sections and companion metadata from standard ELF64 and Blackwell Mercury
-cubins, and deduplicates
-stateless discovered modules (no module-level state sections or global/constant
-object symbols, matching parameter sizes and sticky function attributes) both
-before and after stripping/pruning. Every executable
-resource (cubin or graph) is one zstd level-3 frame addressed by
-`ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
+cubins, and deduplicates stateless discovered modules before and after stripping
+and pruning. Deduplication requires matching parameter sizes and sticky function
+attributes, no module-level state sections and no global or constant object
+symbols. Only finalized (`ET_EXEC`) stateless modules discovered during capture
+are eligible for offline linking. Blackwell cubins can include Mercury capsules
+alongside finalized machine code. Each `.nv.capmerc.text.<fn>` must name its
+paired executable `.text.<fn>` and start with that section's index in the same
+image. The standard and Mercury symbol tables must agree on entry functions.
+Relocatable (`ET_REL`) inputs, pure Mercury code, unsupported non-debug Mercury
+sections and incomplete capsule layouts stay standalone.
+
+Export converts eligible executables to temporary relocatable objects for
+linking into `fat-cubin-sm{N}-{index}`
+using `libnvJitLink`; every function and kernel of a linked module is
+remapped to its fat cubin. On Linux, export uses the first loadable
+`libnvJitLink` file that the dynamic-loader overrides name explicitly: an
+`LD_PRELOAD` entry whose file name contains `libnvJitLink`, then
+`libnvJitLink.so`, `libnvJitLink.so.13`, or `libnvJitLink.so.12` in an
+`LD_LIBRARY_PATH` directory. For a bare preload name, export uses
+`dl_iterate_phdr` to find the first matching object in Linux loader order.
+A later import at a lower virtual address does not take precedence. If no
+loaded file matches, export searches `LD_LIBRARY_PATH` for that exact name
+before trying other versions. An empty path component names the working
+directory and produces an explicit `./` path. Opening files by path prevents
+substitution of another `libnvJitLink` that PyTorch or Triton already loaded
+under the same SONAME. Without such a file, and always on Windows,
+export opens every `libnvJitLink` below `CUDA_HOME` and `CUDA_PATH` (`lib64`,
+`lib`, and `targets/*/lib`; `bin/x64` and `bin` on Windows), every
+`nvJitLink_130_0.dll` or `nvJitLink_120_0.dll` in a Windows `PATH` directory,
+loaded `libnvJitLink` files in loader order on Linux,
+`/usr/local/cuda/lib64/libnvJitLink.so`, `/opt/cuda/lib64/libnvJitLink.so`,
+and the bare library names, and links with the one whose `nvJitLinkVersion`
+is highest; on equal versions the earlier location in that order wins, so a
+Windows `PATH` library never displaces an equal-version library of the
+toolkit that `[paths] cuda` selects. The preparation environment pins
+`nvidia-nvjitlink` 13.5.79 ([model preparation](model-preparation.md#environment-setup)),
+the version that PyTorch and Triton then load into the export process. The
+module capture progress line names the linker and its version and counts the
+eligible modules, the modules linked into fat cubins, the modules left
+without a link partner, and the modules and buckets whose link failed. It
+reports the first link failure or the graph and invalid function ID that
+prevented consolidation. Modules share a fat cubin only when their SM
+architecture, ELF ABI version, target flags, capsule presence and reserved
+shared-memory profiles (including Mercury sections and symbols) match,
+their defined symbols are disjoint, and the same set of captured
+graphs references each module after deduplication. This preserves independent
+batch selection and unloading of completed tuning graphs. Each fat cubin takes
+at most 256 modules and 16 MiB of input. For CUDA ELF ABI 8 and later,
+`e_flags[31:24]` is an image-local section index, not a target flag. It must
+be zero or point to an `SHT_NOTE` section named `.note.nv.cuinfo` or
+`.note.nv.cuver` in each image.
+
+Export checks standard and Mercury metadata against their respective symbol
+tables in both inputs and linked images. Invalid symbols or records,
+`.nv.prototype` or `.nv.merc.nv.prototype`, conflicting attributes, nonzero
+or unbounded stack sizes, call edges and cross-function text references in
+`EIATTR_EXTERNS` or non-debug relocations preclude linking. A function
+reference is a self-reference only if it names the caller's entry at offset
+zero. A weak subroutine in the same section is a distinct function. Empty
+callgraph headers and shared-memory relocations do not imply calls.
+A per-function shared-memory section with nonzero `sh_info` or the
+`SHF_INFO_LINK` flag must point to the named kernel's executable text or,
+for Mercury metadata, its corresponding capsule. The section must cover the
+reserved capacity, which export subtracts before linking so the linker adds
+it only once.
+
+Each required kernel must start at offset zero in its own nonempty executable
+section and have a Helios stack bound of at most 1 MiB per thread without
+calling external `vprintf`. In both input and linked images, standard and
+Mercury `EIATTR_KPARAM_INFO` records must independently match the captured
+parameter count and byte sizes, and the linked image must preserve each
+parameter's byte offset. Ordinals start at zero and have no gaps or duplicates;
+descriptor order does not matter. Export verifies the debug-stripped `ET_EXEC`
+output by function name, not by symbol index. It requires the same Helios
+bound, executable and capsule bindings, per-function shared-memory sizes,
+and frame, stack, register and external-reference metadata in `.nv.info*`
+and `.nv.merc.nv.info*` independently. Reserved sections determine input
+compatibility, so omitting a zero-byte reservation does not invalidate a link.
+A module alone in its bucket stays standalone. If linking or verification
+fails, every module in the bucket stays standalone. Export proceeds without
+consolidation when no linker is found.
+
+For NVRTC-compiled `sm_120a` plain and shared-memory CAPMERC test kernels,
+`libnvJitLink` 13.2 through 13.4 dropped `.nv.shared.<fn>` sizes while 13.5
+preserved shared-memory sizes, driver attributes, and SM120 device execution
+output. Full-model export and serving with CAPMERC validation and graph-set
+bucketing, along with non-SM120 architectures, are not yet qualified.
+
+Every executable resource (cubin or graph) is one zstd level-3 frame addressed
+by `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
 to 4 MiB, and `chunk_sha256` covering each compressed chunk
 (`ceil(stored.nbytes / 4 MiB)` entries). Stored and decoded lengths are each
 capped at 4 TiB. The decoder caps its window at 8 MiB and rejects truncated or
@@ -296,7 +380,7 @@ consumed via subrange slices). Executable authentication is always mandatory.
 
 Recipes declare semantic weight owners and groups while Heliopause resolves
 them against retained capture storage. Stable owner bytes depend only on
-checkpoint bytes, declared packing, and TP partition—excluding pointers, tensor
+checkpoint bytes, declared packing, and TP partition, excluding pointers, tensor
 maps, counters, warmup residue, capacity padding, and tuning-dependent layouts.
 Export never requantizes to force cross-TP sharing.
 
@@ -306,7 +390,7 @@ boundaries. Tuning-dependent layouts occupy separate groups. Extraction records
 exact occupied byte intervals (strided holes do not confer ownership; aliases
 deduplicate deterministically to one stored copy) and accounts for every
 retained live byte as stable weight, tuned weight, initial state, or explicit
-zero/disposable storage—unclassified live bytes go to initial state and are
+zero/disposable storage. Unclassified live bytes go to initial state and are
 never dropped.
 
 Zero-block elision operates on fixed 64 KiB blocks relative to stable owner
@@ -485,7 +569,7 @@ triggering downloads.
 Loading resolves selected signed rank metadata, validates allocations and
 initializers, preflights open-file limits, pins all required file handles, and
 streams `Device` payload slices through runtime-sized process-wide bounded
-pinned staging (`16–128 MiB` total across ranks, scaled down under low
+pinned staging (16 to 128 MiB total across ranks, scaled down under low
 available host memory) while reading 4 KiB-aligned `MappedHost` spans directly
 into mapped host allocations (with per-worker aligned bounce buffers for
 unaligned edges and strided initializers). Format dispatch is explicit:

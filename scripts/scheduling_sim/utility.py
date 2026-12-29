@@ -226,7 +226,7 @@ class UtilityScheduler:
                     for graph in decode_graphs:
                         served = min(n_streams, graph.decode_capacity)
                         mean_out = sum(
-                            min(v.output_budget, expected_output(v.acceptance, graph.width))
+                            expected_output(v.acceptance, min(graph.width, v.output_budget))
                             for v in decoders
                         ) / k
                         best = max(best, served * mean_out / graph.duration_ms)

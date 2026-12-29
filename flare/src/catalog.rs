@@ -94,8 +94,8 @@ pub struct PublishedDeployment {
 pub struct CatalogEntry {
     #[serde(deserialize_with = "null_default")]
     pub id: String,
-    #[serde(deserialize_with = "null_default")]
-    pub downloads: u64,
+    /// None when the Hub reports no count or does not track this repository.
+    pub downloads: Option<u64>,
     #[serde(deserialize_with = "null_default")]
     pub tags: Vec<String>,
     #[serde(deserialize_with = "null_default")]
@@ -201,6 +201,14 @@ struct Branch {
     name: String,
 }
 
+const CATALOG_LIMIT: usize = 50;
+const HUB_DOWNLOAD_QUERY_FILES: [&str; 5] = [
+    "config.json",
+    "config.yaml",
+    "hyperparams.yaml",
+    "params.json",
+    "meta.yaml",
+];
 const PROJECT_TAGS: [&str; 2] = ["flare", "hyperflare"];
 const RUNTIME_TAGS: [&str; 4] = [
     "flare-runtime-core",
@@ -275,7 +283,21 @@ fn apply_config(entry: &mut CatalogEntry, config: &Value) {
         }
     }
 }
+fn downloads_tracked(item: &HubEntry) -> bool {
+    item.entry.downloads.is_some_and(|n| n > 0)
+        || item
+            .siblings
+            .iter()
+            .any(|s| HUB_DOWNLOAD_QUERY_FILES.contains(&s.rfilename.as_str()))
+}
+fn normalized_downloads(item: &HubEntry) -> Option<u64> {
+    match item.entry.downloads {
+        Some(0) if !downloads_tracked(item) => None,
+        other => other,
+    }
+}
 fn published_metadata(item: &mut HubEntry) {
+    item.entry.downloads = normalized_downloads(item);
     if item.entry.author.is_empty() {
         item.entry.author = item
             .entry
@@ -329,17 +351,51 @@ fn repository_entry(id: &str) -> HubEntry {
     item
 }
 
+// A name search and a tag search can supply the count and its tracking
+// evidence separately. Keep the file inventory with its own commit, and never
+// let a non-qualifying duplicate replace a qualifying core's inventory.
+fn merge_search_metadata(kept: &mut HubEntry, mut other: HubEntry, allow_swap: bool) {
+    let downloads = kept.entry.downloads.max(other.entry.downloads);
+    if allow_swap && !downloads_tracked(kept) && downloads_tracked(&other) {
+        std::mem::swap(kept, &mut other);
+    }
+    kept.entry.downloads = downloads;
+    if kept.siblings.is_empty() && !other.siblings.is_empty() {
+        kept.siblings = other.siblings;
+        kept.sha = other.sha;
+    }
+    if kept.config.as_object().is_none_or(|obj| obj.is_empty()) {
+        kept.config = other.config;
+    }
+    if kept.card.is_null() {
+        kept.card = other.card;
+    }
+    if kept.entry.tags.is_empty() {
+        kept.entry.tags = other.entry.tags;
+    }
+    if kept.last_modified.is_empty() {
+        kept.last_modified = other.last_modified;
+    }
+}
+
 fn candidates(
     entries: impl IntoIterator<Item = HubEntry>,
     query: &str,
     recommended: Option<&str>,
 ) -> Vec<HubEntry> {
     let query = query.trim().to_lowercase();
-    let mut unique = BTreeMap::new();
-    for mut item in entries {
-        let Some((_, name)) = item.entry.id.split_once('/') else {
+    let mut unique = BTreeMap::<String, (HubEntry, bool)>::new();
+    for item in entries {
+        let id = &item.entry.id;
+        let Some((_, name)) = id.split_once('/') else {
             continue;
         };
+        if id.len() > 512
+            || (recommended != Some(id.as_str()) && !id.to_lowercase().contains(&query))
+            || !matches!(crate::hub::repository(id), Ok((_, None)))
+        {
+            continue;
+        }
         let publisher = item
             .siblings
             .iter()
@@ -351,31 +407,67 @@ fn candidates(
                 .tags
                 .iter()
                 .any(|tag| PROJECT_TAGS.contains(&tag.as_str()));
-        if !(explicit_core(&item) || prepared_layout(&item) || publisher || named_and_tagged)
-            || item.entry.id.len() > 512
-            || (recommended != Some(item.entry.id.as_str())
-                && !item.entry.id.to_lowercase().contains(&query))
-            || !matches!(crate::hub::repository(&item.entry.id), Ok((_, None)))
-        {
+        // At least one response must identify a core on its own.
+        let is_core =
+            explicit_core(&item) || prepared_layout(&item) || publisher || named_and_tagged;
+        if let Some((kept, eligible)) = unique.get_mut(id) {
+            let mut incoming = item;
+            let same_eligibility = *eligible == is_core;
+            if !*eligible && is_core {
+                std::mem::swap(kept, &mut incoming);
+                *eligible = true;
+            }
+            merge_search_metadata(kept, incoming, same_eligibility);
+        } else {
+            unique.insert(id.clone(), (item, is_core));
+        }
+    }
+    let mut recommendation = None;
+    let mut positive = Vec::new();
+    let mut untracked = Vec::new();
+    let mut zero = Vec::new();
+    for (mut item, is_core) in unique.into_values() {
+        if !is_core {
             continue;
         }
         published_metadata(&mut item);
-        unique.entry(item.entry.id.clone()).or_insert(item);
+        if recommended == Some(item.entry.id.as_str()) {
+            recommendation = Some(item);
+            continue;
+        }
+        match item.entry.downloads {
+            Some(0) => zero.push(item),
+            Some(_) => positive.push(item),
+            None => untracked.push(item),
+        }
     }
-    // The desktop also displays its recommendation under a separate model
-    // name. Enrich it first even when the Hub omits it from popular results.
-    let recommendation =
-        recommended.map(|id| unique.remove(id).unwrap_or_else(|| repository_entry(id)));
-    let mut entries: Vec<_> = unique.into_values().collect();
-    entries.sort_by(|a, b| {
+    let recent_first = |a: &HubEntry, b: &HubEntry| {
+        b.last_modified
+            .cmp(&a.last_modified)
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    };
+    positive.sort_unstable_by(|a, b| {
         b.entry
             .downloads
             .cmp(&a.entry.downloads)
-            .then_with(|| a.entry.id.cmp(&b.entry.id))
+            .then_with(|| recent_first(a, b))
     });
-    entries.truncate(50);
-    if let Some(item) = recommendation {
-        entries.insert(0, item);
+    untracked.sort_unstable_by(recent_first);
+    if positive.len() + untracked.len() < CATALOG_LIMIT {
+        zero.sort_unstable_by(recent_first);
+    }
+
+    // Reserve up to half the places for untracked cores. They also fill
+    // any places left by positive counts before measured zeros compete.
+    let reserved = untracked.len().min(CATALOG_LIMIT / 2);
+    let mut entries = positive;
+    entries.truncate(CATALOG_LIMIT - reserved);
+    let remaining = CATALOG_LIMIT - entries.len();
+    entries.extend(untracked.into_iter().chain(zero).take(remaining));
+    // Place the desktop recommendation first, outside the 50-result limit,
+    // even when the Hub omits it.
+    if let Some(id) = recommended {
+        entries.insert(0, recommendation.unwrap_or_else(|| repository_entry(id)));
     }
     entries
 }
@@ -678,6 +770,9 @@ fn apply_revision(entry: &mut CatalogEntry, revision: &str, remote: &HubEntry) {
     entry.revision_bytes = revision_inventory(remote);
     entry.revision_commit = remote.sha.clone();
     entry.revision_updated_at = bounded(remote.last_modified.clone());
+    if entry.downloads.is_none() {
+        entry.downloads = remote.entry.downloads.filter(|&count| count > 0);
+    }
     apply_config(entry, &remote.config);
 }
 fn enrich(mut item: HubEntry, lookup: Lookup<'_>, client: &MetadataClient<'_>) -> CatalogEntry {
@@ -862,9 +957,48 @@ mod tests {
         assert_eq!(value.entry.author, "author");
         assert!(value.entry.task.is_empty());
         assert!(value.entry.tags.is_empty());
-        assert_eq!(value.entry.downloads, 0);
+        assert_eq!(value.entry.downloads, None);
         assert!(value.last_modified.is_empty());
     }
+    #[test]
+    fn only_reported_zeros_with_tracking_evidence_are_measured() {
+        let downloads = |value| {
+            let mut repo = item(value);
+            published_metadata(&mut repo);
+            repo.entry.downloads
+        };
+        assert_eq!(
+            downloads(json!({"downloads":null, "library_name":"flare"})),
+            None
+        );
+        assert_eq!(downloads(json!({"config":{"model_type":"flare"}})), None);
+        assert_eq!(downloads(json!({"downloads":0})), None);
+        assert_eq!(
+            downloads(json!({
+                "downloads":0, "library_name":"hyperflare",
+                "cardData":{"library_name":"hyperflare"},
+                "config":{"tokenizer_config":{}},
+                "siblings":[{"rfilename":"model.safetensors"},
+                            {"rfilename":"folder/config.json"}]
+            })),
+            None
+        );
+        for file in [
+            "config.json",
+            "config.yaml",
+            "hyperparams.yaml",
+            "params.json",
+            "meta.yaml",
+        ] {
+            assert_eq!(
+                downloads(json!({"downloads":0, "siblings":[{"rfilename":file}]})),
+                Some(0),
+                "{file}"
+            );
+        }
+        assert_eq!(downloads(json!({"downloads":42})), Some(42));
+    }
+
     #[test]
     fn published_metadata_never_infers_context_parameters_or_precision_from_names() {
         let mut value = item(
@@ -1491,6 +1625,180 @@ mod tests {
         assert_eq!(result.published_build, PublishedBuild::Unknown);
     }
     #[test]
+    fn duplicate_queries_combine_counts_and_tracking_evidence_in_either_order() {
+        let inventory = item(json!({
+            "id":"a/core", "tags":["flare-runtime-core"], "sha":"1".repeat(40),
+            "siblings":[{"rfilename":"config.json"}]
+        }));
+        let config = item(json!({
+            "id":"a/core", "config":{"flare":{"serving_context":8192}}
+        }));
+        for count in [0, 42] {
+            let reported = item(json!({"id":"a/core", "downloads":count}));
+            for batch in [
+                [reported.clone(), inventory.clone(), config.clone()],
+                [config.clone(), inventory.clone(), reported],
+            ] {
+                let found = candidates(batch, "", None);
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].entry.downloads, Some(count));
+                assert_eq!(found[0].entry.context_tokens, Some(8192));
+                assert_eq!(found[0].siblings[0].rfilename, "config.json");
+                assert_eq!(found[0].sha, "1".repeat(40));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_queries_keep_qualifying_core_inventory_and_combine_counts() {
+        let non_qualifying = item(json!({
+            "id":"a/core", "sha":"2".repeat(40), "downloads": 7,
+            "siblings":[{"rfilename":"README.md"}]
+        }));
+        let qualifying = item(json!({
+            "id":"a/core", "tags":["flare-runtime-core"], "sha":"1".repeat(40),
+            "siblings":[{"rfilename":"config.json"}]
+        }));
+        for batch in [
+            [non_qualifying.clone(), qualifying.clone()],
+            [qualifying, non_qualifying],
+        ] {
+            let found = candidates(batch, "", None);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].entry.downloads, Some(7));
+            assert_eq!(found[0].siblings[0].rfilename, "config.json");
+            assert_eq!(found[0].sha, "1".repeat(40));
+        }
+    }
+
+    #[test]
+    fn duplicate_non_qualifying_positive_count_keeps_qualifying_core_inventory() {
+        let qualifying_untracked = item(json!({
+            "id":"a/core", "sha":"1".repeat(40),
+            "siblings":[{"rfilename":"publisher.json"}, {"rfilename":"model.safetensors"}]
+        }));
+        let non_qualifying_positive = item(json!({
+            "id":"a/core", "sha":"2".repeat(40), "downloads": 7,
+            "siblings":[{"rfilename":"README.md"}]
+        }));
+        for batch in [
+            [qualifying_untracked.clone(), non_qualifying_positive.clone()],
+            [non_qualifying_positive, qualifying_untracked],
+        ] {
+            let found = candidates(batch, "", None);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].entry.downloads, Some(7));
+            assert_eq!(found[0].sha, "1".repeat(40));
+            assert_eq!(found[0].siblings[0].rfilename, "publisher.json");
+        }
+    }
+
+    fn ranked_core(name: &str, downloads: Option<u64>, minute: Option<u64>) -> HubEntry {
+        let mut value = json!({
+            "id":format!("a/{name}"), "tags":["flare-runtime-core"],
+            "downloads":downloads,
+        });
+        if downloads == Some(0) {
+            value["siblings"] = json!([{"rfilename":"config.json"}]);
+        }
+        if let Some(minute) = minute {
+            value["lastModified"] = json!(format!("2026-01-01T00:{minute:02}:00Z"));
+        }
+        item(value)
+    }
+
+    #[test]
+    fn platform_revisions_only_supply_positive_download_counts() {
+        let mut remote = revision(&["config.json"]);
+        for (count, expected) in [(0, None), (42, Some(42))] {
+            remote.entry.downloads = Some(count);
+            let untracked = ranked_core("core", None, None);
+            let entries = candidates([untracked], "", Some("a/recommended"));
+            assert_eq!(entries.len(), 2);
+            for mut item in entries {
+                apply_revision(&mut item.entry, "gb202", &remote);
+                assert_eq!(item.entry.downloads, expected, "{}", item.entry.id);
+            }
+        }
+    }
+
+    #[test]
+    fn download_groups_break_ties_by_repository_update_time_then_id() {
+        let found = candidates(
+            [
+                ranked_core("zero-missing-ts", Some(0), None),
+                ranked_core("zero-a", Some(0), Some(5)),
+                ranked_core("zero-c", Some(0), Some(6)),
+                ranked_core("zero-b", Some(0), Some(6)),
+                ranked_core("untracked-missing-ts", None, None),
+                ranked_core("untracked-c", None, Some(4)),
+                ranked_core("untracked-a", None, Some(3)),
+                ranked_core("untracked-b", None, Some(4)),
+                ranked_core("positive-a", Some(1), Some(1)),
+                ranked_core("positive-c", Some(1), Some(2)),
+                ranked_core("positive-b", Some(1), Some(2)),
+                ranked_core("popular", Some(42), Some(0)),
+            ],
+            "",
+            None,
+        );
+        let ids: Vec<_> = found.iter().map(|item| item.entry.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "a/popular",
+                "a/positive-b",
+                "a/positive-c",
+                "a/positive-a",
+                "a/untracked-b",
+                "a/untracked-c",
+                "a/untracked-a",
+                "a/untracked-missing-ts",
+                "a/zero-b",
+                "a/zero-c",
+                "a/zero-a",
+                "a/zero-missing-ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn catalog_limit_reserves_untracked_places_and_fills_unused_places() {
+        for (available, expected) in [
+            ([55, 10, 5], [40, 10, 0]),
+            ([55, 30, 0], [25, 25, 0]),
+            ([55, 0, 0], [50, 0, 0]),
+            ([5, 55, 5], [5, 45, 0]),
+            ([15, 30, 10], [15, 30, 5]),
+            ([25, 25, 5], [25, 25, 0]),
+        ] {
+            let [positive, untracked, zero] = available;
+            let popular =
+                (1..=positive).map(|i| ranked_core(&format!("positive-{i}"), Some(i), Some(0)));
+            let recent =
+                (1..=untracked).map(|i| ranked_core(&format!("untracked-{i}"), None, Some(i)));
+            let measured =
+                (1..=zero).map(|i| ranked_core(&format!("zero-{i}"), Some(0), Some(i)));
+            let found = candidates(popular.chain(recent).chain(measured), "", None);
+            let mut ids = Vec::new();
+            for ((group, count), keep) in ["positive", "untracked", "zero"]
+                .into_iter()
+                .zip(available)
+                .zip(expected)
+            {
+                ids.extend(
+                    (1..=count)
+                        .rev()
+                        .take(keep)
+                        .map(|i| format!("a/{group}-{i}")),
+                );
+            }
+            let actual: Vec<_> = found.into_iter().map(|item| item.entry.id).collect();
+            assert_eq!(actual, ids, "{available:?}");
+        }
+    }
+
+    #[test]
     fn recommendation_gets_one_lookup_even_outside_the_popular_results() {
         let recommended = "publisher/prepared";
         let popular = (1..=55).map(|i| {
@@ -1498,17 +1806,27 @@ mod tests {
                 "id":format!("author/core-{i}"), "tags":["flare-runtime-core"], "downloads":i
             }))
         });
-        let entries = candidates(popular, "", Some(recommended));
+        let mut entries = candidates(popular, "", Some(recommended));
         assert_eq!(entries.len(), 51);
         assert_eq!(entries[0].entry.id, recommended);
         assert_eq!(entries[0].entry.author, "publisher");
-        assert_eq!(entries[1].entry.downloads, 55);
+        assert_eq!(entries[0].entry.downloads, None);
+        assert_eq!(entries[1].entry.downloads, Some(55));
+        // Fallback revision lookup populates a measured count for an omitted recommendation.
+        apply_revision(
+            &mut entries[0].entry,
+            "gb202",
+            &item(json!({"downloads": 88, "sha": "1".repeat(40)})),
+        );
+        assert_eq!(entries[0].entry.downloads, Some(88));
         let listed = item(json!({
-            "id":recommended, "tags":["flare-runtime-core"], "cardData":{"license":"mit"}
+            "id":recommended, "tags":["flare-runtime-core"], "downloads":19,
+            "cardData":{"license":"mit"}
         }));
         let entries = candidates([listed.clone(), listed], "display alias", Some(recommended));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].entry.license, "mit");
+        assert_eq!(entries[0].entry.downloads, Some(19));
     }
 
     #[test]

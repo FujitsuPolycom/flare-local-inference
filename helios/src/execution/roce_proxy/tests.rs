@@ -18,7 +18,8 @@ use super::abi::{
     CTRL15_SLOT_CHUNK_PACKS, CTRL15_SLOT_CHUNKS, CTRL15_SLOT_KIND, CTRL15_SLOT_NBYTES,
     HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_GATHER_SHARDS, KIND_ONESHOT,
     KIND_REDUCE_SCATTER, KIND_RING_AG, KIND_RING_RS, KIND_RING_RSAG, KIND_RING2_STEP1,
-    KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, RING2_SIGNAL_STRIDE, ROCE_ABI_VERSION,
+    KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, RING_CHUNK_BYTES, RING_COMPLETION,
+    RING2_SIGNAL_STRIDE, ROCE_ABI_VERSION,
     ROCE_ABI_VERSION_V14, ROCE_BLOB_BYTES, ROCE_CTRL_BYTES, ROCE_CTRL_BYTES_V14,
     ROCE_CTRL_BYTES_V15, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS,
     RingDescriptor, RingMailbox, RoceBlob, RoceLayout, RoceSeqAbi, credit_phases,
@@ -81,6 +82,7 @@ struct MockFabricInner {
     zero_byte_signaled_writes: usize,
     region_inline_4b_writes: usize,
     region_inline_8b_writes: usize,
+    ring_final_hop_data_writes: Vec<(u32, bool, bool)>,
 }
 
 #[derive(Clone)]
@@ -117,6 +119,7 @@ impl MockVerbs {
                 zero_byte_signaled_writes: 0,
                 region_inline_4b_writes: 0,
                 region_inline_8b_writes: 0,
+                ring_final_hop_data_writes: Vec::new(),
             })),
         }
     }
@@ -135,6 +138,10 @@ impl MockVerbs {
 
     fn region_inline_8b_writes(&self) -> usize {
         self.inner.lock().unwrap().region_inline_8b_writes
+    }
+
+    fn take_ring_final_hop_data_writes(&self) -> Vec<(u32, bool, bool)> {
+        std::mem::take(&mut self.inner.lock().unwrap().ring_final_hop_data_writes)
     }
 
     fn set_current_rank(&self, rank: usize) {
@@ -401,6 +408,10 @@ impl VerbsBackend for MockVerbs {
                 } else if len == 8 {
                     g.region_inline_8b_writes += 1;
                 }
+            }
+            if mr.is_region && (op.wr_id & RING_COMPLETION) != 0 && op.lkey != 0 {
+                g.ring_final_hop_data_writes
+                    .push((op.length, op.inline, op.signaled));
             }
             if len > 0 {
                 // SAFETY: Both local source and registered remote MR are live pinned allocations
@@ -966,6 +977,128 @@ fn oneshot_mesh_and_cpu_ring_relay_deliver_exact_bytes() {
             let total_relayed: u64 = cluster.proxies.iter().map(|p| p.stat(3)).sum();
             assert!(total_relayed > 0, "expected CPU ring relay forwards for {ring_mode:?}");
         }
+    }
+}
+
+#[test]
+fn ring_final_hop_inlines_payloads_up_to_max_inline() {
+    // Verify that `ring_service_slot` applies `nbytes <= max_inline` on final-hop
+    // relay RDMA writes for both flagged (`signaled == false` on the data WR) and
+    // unflagged multi-chunk (`signaled == true` on the data WR) paths.
+    for ring_mode in [Some(false), Some(true)] {
+        let slot_bytes = 4 * RING_CHUNK_BYTES;
+        let cluster = MockCluster::new(4, 2, slot_bytes as u64, 0, 0, ring_mode, None, None, false);
+        let max_inline = 256u32;
+
+        // 1) Flagged final-hop boundary: 512 B total = 256 B per rail (<= max_inline) -> inline,
+        //    followed by 544 B total = 272 B per rail (> max_inline) -> non-inline.
+        for (seq, nbytes, expected_inline) in [(1u32, 512u32, true), (2u32, 544u32, false)] {
+            let slot = (seq & 1) as usize;
+            let _ = cluster.fabric.take_ring_final_hop_data_writes();
+            for r in 0..4 {
+                let send_off = cluster.layout.send_off as usize + slot * slot_bytes;
+                for i in 0..(nbytes as usize) {
+                    unsafe {
+                        *cluster.regions[r].as_ptr().add(send_off + i).cast_mut() =
+                            ((r * 29 + seq as usize * 7 + i) & 0xff) as u8;
+                    }
+                }
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                    .store(nbytes, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                    .store(KIND_ONESHOT, Ordering::Relaxed);
+                cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+            }
+            for dst in 0..4 {
+                for src in 0..4 {
+                    if src == dst {
+                        continue;
+                    }
+                    let flag_base = cluster.layout.flag_off
+                        + ((src * ROCE_SLOTS + slot) * cluster.n_rail) as u64 * ROCE_FLAG_STRIDE;
+                    for k in 0..cluster.n_rail {
+                        cluster.wait_u32(
+                            cluster.flag_word(dst, flag_base + k as u64 * ROCE_FLAG_STRIDE),
+                            seq,
+                            &format!("ring_inline mode={ring_mode:?} seq={seq} dst={dst} src={src} rail={k}"),
+                        );
+                    }
+                    let recv_off =
+                        cluster.layout.recv_off as usize + (src * ROCE_SLOTS + slot) * slot_bytes;
+                    for i in 0..(nbytes as usize) {
+                        assert_eq!(
+                            cluster.regions[dst][recv_off + i],
+                            ((src * 29 + seq as usize * 7 + i) & 0xff) as u8,
+                            "payload mismatch mode={ring_mode:?} seq={seq} dst={dst} src={src} byte={i}"
+                        );
+                    }
+                }
+            }
+            let writes = cluster.fabric.take_ring_final_hop_data_writes();
+            assert!(
+                !writes.is_empty(),
+                "expected final-hop ring writes for mode={ring_mode:?} nbytes={nbytes}"
+            );
+            for (len, is_inline, signaled) in writes {
+                assert_eq!(
+                    is_inline, expected_inline,
+                    "mode={ring_mode:?} nbytes={nbytes} len={len} max_inline={max_inline}"
+                );
+                assert!(!signaled, "flagged final-hop data write should leave signaling to mark WR");
+            }
+        }
+
+        // 2) Unflagged multi-chunk final-hop path (4 * RING_CHUNK_BYTES = 2 chunks per rail):
+        //    the first chunk carries flag_offset == u64::MAX (signaled == true) and must remain
+        //    non-inline because RING_CHUNK_BYTES > max_inline.
+        let seq = 3u32;
+        let slot = (seq & 1) as usize;
+        let nbytes = slot_bytes as u32;
+        let _ = cluster.fabric.take_ring_final_hop_data_writes();
+        for r in 0..4 {
+            let send_off = cluster.layout.send_off as usize + slot * slot_bytes;
+            unsafe {
+                std::ptr::write_bytes(
+                    cluster.regions[r].as_ptr().add(send_off).cast_mut(),
+                    (r as u8) ^ 0x5a,
+                    nbytes as usize,
+                );
+            }
+            cluster
+                .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                .store(nbytes, Ordering::Relaxed);
+            cluster
+                .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                .store(KIND_ONESHOT, Ordering::Relaxed);
+            cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+        }
+        for dst in 0..4 {
+            for src in 0..4 {
+                if src == dst {
+                    continue;
+                }
+                let flag_base = cluster.layout.flag_off
+                    + ((src * ROCE_SLOTS + slot) * cluster.n_rail) as u64 * ROCE_FLAG_STRIDE;
+                for k in 0..cluster.n_rail {
+                    cluster.wait_u32(
+                        cluster.flag_word(dst, flag_base + k as u64 * ROCE_FLAG_STRIDE),
+                        seq,
+                        &format!("ring_chunked mode={ring_mode:?} dst={dst} src={src} rail={k}"),
+                    );
+                }
+            }
+        }
+        let writes = cluster.fabric.take_ring_final_hop_data_writes();
+        assert!(
+            writes.iter().any(|&(_, is_inline, signaled)| !is_inline && signaled),
+            "expected signaled non-inline unflagged chunk write for mode={ring_mode:?}"
+        );
+        assert!(
+            writes.iter().all(|&(len, is_inline, _)| is_inline == (len <= max_inline)),
+            "every final-hop write must satisfy inline == (len <= max_inline)"
+        );
     }
 }
 

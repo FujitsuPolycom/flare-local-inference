@@ -11,6 +11,9 @@ These examples use Linux. Single-machine serving is also available through the
 [binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
 require a Linux build at the moment.
 
+For a single DGX Spark, follow the shorter
+[DGX Spark quickstart](docs/dgx-spark.md).
+
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
 ## Before you start

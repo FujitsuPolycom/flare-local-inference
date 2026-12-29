@@ -122,6 +122,14 @@ fn expressions_and_python_methods_match_minijinja() {
         "[{'id':'a'}, {'id':'A'}]|sort(attribute='id',case_sensitive=true)",
         "'a' \"b\" 'c'|upper",
         "['a' 'b', 'c']",
+        "-7 // 2",
+        "-7 % 2",
+        "'x' in {'x': missing}",
+        "'x' not in {'x': missing}",
+        "[none] == [missing]",
+        "[1] == [1.0]",
+        "'ab' == ['a', 'b']",
+        "{'x': 1, 'x': 2} == {'x': 2}",
     ] {
         compare(&format!("{{{{ {expr} }}}}"), context.clone());
     }
@@ -683,6 +691,8 @@ fn builtins_keep_provenance_over_mixed_operands() {
         ("{m}|string", true),
         ("{m}|default('unused')", true),
         ("{m}|d('unused')", true),
+        ("'bad'|int({m})", true),
+        ("{r}|int({m})", true),
         ("{l}|join", true),
         ("{l}|join(',')", true),
         ("{l}|list|join", true),
@@ -960,4 +970,150 @@ fn string_format_supports_positional_keyword_escapes_and_provenance() {
         arg_formatted.marks.iter().filter(|m| matches!(m, Mark::Hint(_))).count(),
         1
     );
+}
+
+#[test]
+fn integer_floor_division_and_modulo_match_python_and_float_semantics() {
+    let context = json!({});
+    let render = |expr: &str| {
+        CompiledTemplate::compile(&format!("{{{{ {expr} }}}}"))
+            .unwrap()
+            .render(context.as_object().unwrap(), &[])
+            .unwrap()
+            .text
+    };
+    for (a, b, expected_div, expected_rem) in [
+        (7_i64, 3_i64, "2", "1"),
+        (7, -2, "-4", "-1"),
+        (-7, 2, "-4", "1"),
+        (-7, -2, "3", "-1"),
+        (-7, 3, "-3", "2"),
+        (6, -2, "-3", "0"),
+        (-6, 2, "-3", "0"),
+    ] {
+        assert_eq!(render(&format!("{a} // {b}")), expected_div, "{a} // {b}");
+        assert_eq!(render(&format!("{a} % {b}")), expected_rem, "{a} % {b}");
+    }
+    assert_eq!(render("7 // -2"), "-4");
+    assert_eq!(render("7.0 // -2.0"), "-4.0");
+    assert_eq!(render("7 % -2"), "-1");
+    assert_eq!(render("7.0 % -2.0"), "-1.0");
+    assert_eq!(render("(-9223372036854775807 - 1) % -1"), "0");
+}
+
+#[test]
+fn mapping_membership_checks_key_presence_even_when_value_is_undefined() {
+    let context = json!({"obj": {"present": null}});
+    let render = |expr: &str| {
+        CompiledTemplate::compile(&format!("{{{{ {expr} }}}}"))
+            .unwrap()
+            .render(context.as_object().unwrap(), &[])
+            .unwrap()
+            .text
+    };
+    assert_eq!(render("'x' in {'x': missing}"), "True");
+    assert_eq!(render("'x' not in {'x': missing}"), "False");
+    assert_eq!(render("'y' in {'x': missing}"), "False");
+    assert_eq!(render("'x' in {'x': none}"), "True");
+    assert_eq!(render("'present' in obj"), "True");
+    assert_eq!(render("'absent' in obj"), "False");
+}
+
+#[test]
+fn container_equality_uses_structural_value_semantics() {
+    let context = json!({
+        "obj_int": {"k": 1, "b": 2},
+        "obj_int_reordered": {"b": 2.0, "k": 1},
+        "obj_none": {"k": null},
+        "arr": [1, 2],
+    });
+    let render = |source: &str| {
+        CompiledTemplate::compile(source)
+            .unwrap()
+            .render(context.as_object().unwrap(), &[])
+            .unwrap()
+            .text
+    };
+    assert_eq!(render("{{ [none] == [missing] }}"), "False");
+    assert_eq!(render("{{ {'k': none} == {'k': missing} }}"), "False");
+    assert_eq!(render("{{ obj_none == {'k': missing} }}"), "False");
+    assert_eq!(render("{{ [1] == [1.0] }}"), "True");
+    assert_eq!(render("{{ arr == [1.0, 2] }}"), "True");
+    assert_eq!(render("{{ [1.0, 2] == arr }}"), "True");
+    assert_eq!(render("{{ arr == arr }}"), "True");
+    assert_eq!(render("{{ [9007199254740993] == [9007199254740992.0] }}"), "False");
+    assert_eq!(render("{{ [9007199254740992] == [9007199254740992.0] }}"), "True");
+    assert_eq!(render("{{ obj_int == obj_int_reordered }}"), "True");
+    assert_eq!(render("{{ obj_int == {'b': 2, 'k': 1.0} }}"), "True");
+    assert_eq!(render("{{ {'b': 2, 'k': 1.0} == obj_int }}"), "True");
+    assert_eq!(render("{{ {'k': 1} == {'k': true} }}"), "True");
+    assert_eq!(render("{{ 'ab' == ['a', 'b'] }}"), "False");
+    assert_eq!(render("{{ ['a', 'b'] == 'ab' }}"), "False");
+    assert_eq!(
+        render("{% macro m1() %}a{% endmacro %}{% macro m2() %}b{% endmacro %}{{ [m1] == [m2] }}|{{ [m1] == [m1] }}"),
+        "False|True"
+    );
+    assert_eq!(render("{{ [strftime_now] == [strftime_now] }}"), "True");
+    assert_eq!(render("{{ {'x': 1, 'x': 2} == {'x': 2} }}"), "True");
+    assert_eq!(render("{{ {'x': 1, 'x': 2} == {'x': 1, 'x': 2} }}"), "True");
+    let deep = "{ 'a': ".repeat(32) + "1" + &" }".repeat(32);
+    assert_eq!(render(&format!("{{{{ {deep} == {deep} }}}}")), "True");
+    assert_eq!(render("{{ strftime_now }}"), "<object>");
+    assert_eq!(render("{{ [strftime_now] }}"), "[<object>]");
+}
+
+#[test]
+fn int_filter_handles_whitespace_decimals_floats_defaults_and_bases() {
+    let context = json!({
+        "padded": " 12 ",
+        "dec": "-3.7",
+        "bad": "abc",
+        "hex": " 0x10 ",
+        "neg_hex": "-0x10",
+        "flt": 3.9,
+        "neg_flt": -3.9,
+        "min_i64": "-9223372036854775808",
+        "overflow_f": 1.0e20,
+    });
+    let render = |expr: &str| {
+        CompiledTemplate::compile(&format!("{{{{ {expr} }}}}"))
+            .unwrap()
+            .render(context.as_object().unwrap(), &[])
+            .unwrap()
+            .text
+    };
+    assert_eq!(render("padded|int"), "12");
+    assert_eq!(render("dec|int"), "-3");
+    assert_eq!(render("flt|int"), "3");
+    assert_eq!(render("neg_flt|int"), "-3");
+    assert_eq!(render("bad|int"), "0");
+    assert_eq!(render("bad|int(42)"), "42");
+    assert_eq!(render("bad|int(default=42)"), "42");
+    assert_eq!(render("bad|int(default=none)"), "None");
+    assert_eq!(render("bad|int(default=none) is none"), "True");
+    assert_eq!(render("bad|int(default='n/a')"), "n/a");
+    assert_eq!(render("bad|int(2.5)"), "2.5");
+    assert_eq!(render("bad|int(strftime_now)"), "<object>");
+    assert_eq!(render("flt|int(0, 16)"), "3");
+    assert_eq!(render("hex|int(0, 16)"), "16");
+    assert_eq!(render("hex|int(base=16)"), "16");
+    assert_eq!(render("neg_hex|int(base=16)"), "-16");
+    assert_eq!(render("'0b1'|int(0, 16)"), "177");
+    assert_eq!(render("'0X10'|int(base=16)"), "16");
+    assert_eq!(render("'0B1010'|int(0, 2)"), "10");
+    assert_eq!(render("'0O17'|int(base=8)"), "15");
+    assert_eq!(render("'0x1'|int(0, 36)"), "1189");
+    assert_eq!(render("'0x'|int(7, 16)"), "7");
+    assert_eq!(render("'0b1010'|int(0, 2)"), "10");
+    assert_eq!(render("'0o17'|int(base=8)"), "15");
+    assert_eq!(render("'0x10'|int(base=0)"), "16");
+    assert_eq!(render("min_i64|int"), "-9223372036854775808");
+    assert_eq!(render("'-9223372036854775809'|int(7)"), "7");
+    assert_eq!(render("'9223372036854775808'|int(7)"), "7");
+    assert_eq!(render("'-+5'|int(7)"), "7");
+    assert_eq!(render("'0x+5'|int(7, 16)"), "7");
+    assert_eq!(render("overflow_f|int(99)"), "99");
+    assert_eq!(render("'bad'|int(7, 99)"), "7");
+    assert_eq!(render("'bad'|int(7, -1)"), "7");
+    assert_eq!(render("'bad'|int(7, 1)"), "7");
 }

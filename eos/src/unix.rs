@@ -718,7 +718,7 @@ fn populate_chunk(ptr: *mut u8, len: usize, page_size: usize) -> io::Result<()> 
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
-            Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EPERM) => {
                 populate_chunk_volatile(ptr, len, page_size);
                 return Ok(());
             }
@@ -746,6 +746,52 @@ fn populate_chunks(
         // `chunk_bytes` are page-aligned.
         populate_chunk(unsafe { ptr.add(offset) }, step, page_size)?;
         offset += step;
+    }
+    Ok(())
+}
+
+/// Pre-fault an arbitrary writable byte range `[ptr, ptr + len)` into resident host RAM without
+/// touching any byte outside `[ptr, ptr + len)`.
+///
+/// Touches unaligned leading and trailing partial pages via volatile byte writes and populates
+/// the fully contained page-aligned interior with `MADV_POPULATE_WRITE` in `64 MiB` chunks on
+/// Linux (retrying `EINTR` and falling back to per-page volatile writes on
+/// `EINVAL`/`ENOSYS`/`EPERM`).
+///
+/// # Safety
+///
+/// When `len > 0`, `[ptr, ptr + len)` must be valid for writable access for the duration of the
+/// call and not concurrently aliased by immutable references or conflicting writes.
+pub unsafe fn prefault_writable_range(ptr: *mut u8, len: usize) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let ps = page_size().max(1);
+    let start = ptr as usize;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "prefault range overflow"))?;
+    let aligned_start = start.checked_next_multiple_of(ps).unwrap_or(end).min(end);
+    let aligned_end = (end / ps) * ps;
+    if start < aligned_start {
+        // SAFETY: `start < end`, so `ptr` lies inside `[ptr, ptr + len)`.
+        unsafe {
+            ptr.write_volatile(0);
+        }
+    }
+    if aligned_start < aligned_end {
+        let interior_len = aligned_end - aligned_start;
+        // SAFETY: `[aligned_start, aligned_end)` is page-aligned and contained inside
+        // `[ptr, ptr + len)`, and deriving via `ptr.add(...)` preserves `ptr`'s provenance.
+        let interior_ptr = unsafe { ptr.add(aligned_start - start) };
+        populate_chunks(interior_ptr, interior_len, POPULATE_CHUNK_BYTES, ps)?;
+    }
+    if aligned_end < end && aligned_end >= aligned_start {
+        // SAFETY: `start <= aligned_start <= aligned_end < end`, so `ptr.add(aligned_end - start)`
+        // lies inside `[ptr, ptr + len)` on the trailing partial page with `ptr`'s provenance.
+        unsafe {
+            ptr.add(aligned_end - start).write_volatile(0);
+        }
     }
     Ok(())
 }
@@ -983,9 +1029,7 @@ pub fn thp_prefault_is_nonblocking() -> bool {
     }
 }
 
-/// Advise Linux `MADV_HUGEPAGE` on `[address, address + bytes)` only when
-/// Linux THP `defrag` is non-blocking (`defer` or `never`) and THP is not
-/// disabled for this mapping kind.
+/// Reports whether Linux permits non-blocking `MADV_HUGEPAGE` for this mapping kind.
 ///
 /// For private anonymous mappings (`shared = false`), requires `enabled` in
 /// `{always, madvise}` and `defrag` in `{defer, never}`. For shared
@@ -995,24 +1039,16 @@ pub fn thp_prefault_is_nonblocking() -> bool {
 /// the global `deny`/`force` overrides; if `shmem_enabled` is absent, only
 /// `defrag` gates advice, and on non-tmpfs filesystems `shmem_enabled=deny`
 /// conservatively skips advice too).
-///
-/// # Safety
-///
-/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
-/// page-aligned mapping accessible to the calling process.
-pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, shared: bool) {
+pub fn hugepage_advice_is_nonblocking(shared: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if address == 0 || bytes == 0 {
-            return;
-        }
         let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
             .map(|contents| parse_thp_defrag(&contents))
             .unwrap_or(ThpDefrag::Unknown);
         if !thp_defrag_nonblocking(defrag) {
-            return;
+            return false;
         }
-        let permit = if shared {
+        if shared {
             let shmem_denied =
                 std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
                     .map(|contents| is_thp_shmem_denied(&contents))
@@ -1023,14 +1059,37 @@ pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, share
                 .map(|contents| parse_thp_enabled(&contents))
                 .unwrap_or(ThpEnabled::Unknown);
             should_advise_hugepage_nonblocking(enabled, defrag)
-        };
-        if permit {
-            advise_range(address as *mut u8, bytes, libc::MADV_HUGEPAGE);
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (address, bytes, shared);
+        let _ = shared;
+        false
+    }
+}
+
+/// Request Linux transparent huge pages without reading the host policy.
+///
+/// # Safety
+///
+/// The range must be page-aligned and mapped in the calling process.
+pub unsafe fn advise_hugepage(address: usize, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    advise_range(address as *mut u8, bytes, libc::MADV_HUGEPAGE);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (address, bytes);
+}
+
+/// Request huge pages for one mapping if [`hugepage_advice_is_nonblocking`] permits it.
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, the range must be page-aligned and mapped
+/// in the calling process.
+pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, shared: bool) {
+    if address != 0 && bytes != 0 && hugepage_advice_is_nonblocking(shared) {
+        // SAFETY: The caller supplies a page-aligned mapping.
+        unsafe { advise_hugepage(address, bytes) };
     }
 }
 
@@ -3060,5 +3119,66 @@ VmFlags: rd wr mr mw me ac hg sd
         dirfd_unlink_dir(&dir, "sub").unwrap();
         dirfd_unlink_file(&dir, "c.txt").unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prefault_writable_range_handles_aligned_unaligned_and_tiny_ranges_without_oob() {
+        let ps = page_size().max(4096);
+        let mut backing = vec![0xA5u8; ps * 5 + 64];
+        // Find a true page-aligned interior offset independent of allocator placement.
+        let base_addr = backing.as_ptr() as usize;
+        let aligned_base = base_addr.next_multiple_of(ps) - base_addr;
+        assert_eq!((base_addr + aligned_base) % ps, 0);
+
+        // Empty slice is a no-op and leaves sentinels untouched.
+        unsafe {
+            prefault_writable_range(backing.as_mut_ptr().add(aligned_base), 0).unwrap();
+        }
+        assert!(backing.iter().all(|&b| b == 0xA5));
+
+        let cases = [
+            // Tiny single-page interior range (unaligned start, no interior pages).
+            (aligned_base + 16, 32usize),
+            // Tiny range straddling a page boundary (unaligned leading + trailing partial page).
+            (aligned_base + ps - 6, 12),
+            // Page-aligned start shorter than one page (trailing partial page only).
+            (aligned_base + ps, 24),
+            // Unaligned start and end spanning multiple interior pages + trailing partial page.
+            (aligned_base + 16, ps * 2 + 17),
+            // Exact page-aligned multi-page range.
+            (aligned_base + ps, ps * 2),
+        ];
+        for (offset, len) in cases {
+            backing.fill(0xA5);
+            let ptr = unsafe { backing.as_mut_ptr().add(offset) };
+            let start = ptr as usize;
+            let end = start + len;
+            let aligned_start = start.next_multiple_of(ps).min(end);
+            let aligned_end = (end / ps) * ps;
+            unsafe {
+                prefault_writable_range(ptr, len).unwrap();
+            }
+            if start < aligned_start {
+                assert_eq!(
+                    backing[offset], 0,
+                    "unaligned leading page for ({offset}, {len}) must be touched"
+                );
+            }
+            if aligned_end < end && aligned_end >= aligned_start {
+                let trailing_first = offset + (aligned_end - start);
+                assert_eq!(
+                    backing[trailing_first], 0,
+                    "first byte of trailing partial page for ({offset}, {len}) must be touched"
+                );
+            }
+            assert!(
+                backing[..offset].iter().all(|&b| b == 0xA5),
+                "bytes before ({offset}, {len}) were modified"
+            );
+            assert!(
+                backing[offset + len..].iter().all(|&b| b == 0xA5),
+                "bytes after ({offset}, {len}) were modified"
+            );
+        }
     }
 }

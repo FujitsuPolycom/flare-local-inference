@@ -522,6 +522,60 @@ def test_aot_forward_inlines_zero_dimensional_cpu_tensor_constants():
     torch.testing.assert_close(forward.output, forward.source * 2.5, rtol=0, atol=0)
 
 
+class _LazyViewForward:
+    def __init__(self, base):
+        self.conjugate = base.conj()
+        self.imaginary = self.conjugate.imag
+
+    def __call__(self):
+        return self.conjugate + 1, self.conjugate.imag + 1, self.imaginary * 2
+
+
+def test_aot_forward_preserves_lazy_views_from_worker_metadata():
+    from dataclasses import replace
+    from ignition.preparation import aot, forward_metadata
+
+    base = torch.tensor([1 + 2j, 3 - 4j])
+    forward = _LazyViewForward(base)
+    loaded = forward_metadata.loads(forward_metadata.dumps(forward))
+    compiled = aot.aot_forward(loaded, options={'compile_threads': 1})
+    # Reload the worker's serialized guards for real tensors without relocating the CPU artifact to CUDA.
+    compiled = type(compiled)(replace(compiled._artifacts, guard_manager=None))
+    expected = (torch.tensor([2 - 2j, 4 + 4j]), torch.tensor([-1., 5.]), torch.tensor([-4., 8.]))
+    torch.testing.assert_close(compiled(forward), expected, rtol=0, atol=0)
+
+    # Call the compiled body directly so Dynamo's outer guards cannot mask a storage binding error.
+    torch._C._set_conj(forward.conjugate, False)
+    with pytest.raises(aot.BindingMismatch):
+        compiled.fn(forward)
+    for name, plain in (('conjugate', base), ('imaginary', base.imag)):
+        changed = _LazyViewForward(base)
+        setattr(changed, name, plain)
+        with pytest.raises(aot.BindingMismatch):
+            compiled.fn(changed)
+
+
+def test_opaque_storage_call_preserves_lazy_views():
+    base = torch.tensor([1 + 2j, 3 - 4j])
+    conjugate, imaginary = base.conj(), base.conj().imag
+    output, signs = torch.empty_like(base), torch.empty_like(imaginary)
+
+    def forward():
+        _copy_from(output, conjugate)
+        _copy_from(signs, imaginary)
+
+    module = torch.fx.experimental.proxy_tensor.make_fx(forward)()
+    calls = compilation._lower_storage(module)
+    module.recompile()
+    token = compilation._INVOCATIONS.set(calls)
+    try:
+        module()
+    finally:
+        compilation._INVOCATIONS.reset(token)
+    torch.testing.assert_close(output, conjugate, rtol=0, atol=0)
+    torch.testing.assert_close(signs, imaginary, rtol=0, atol=0)
+
+
 def test_reads_across_mutations_tracks_multi_output_aten_and_getitem():
     # Split of a fresh tensor extends last_use through operator.getitem so the
     # fresh producer snapshots before the source storage is overwritten.

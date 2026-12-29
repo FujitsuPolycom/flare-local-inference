@@ -103,6 +103,7 @@ fn glm53_close_delimiter_tokens_never_become_content() {
             start: OutputStart::Reasoning,
             tools: vec![],
         },
+        structured_allows_tools: false,
     });
     let marker = frontend.decode(&[close], false).unwrap();
     assert_eq!(marker, "</think>");

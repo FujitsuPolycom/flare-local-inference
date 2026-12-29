@@ -80,10 +80,11 @@
     and the desktop application on Windows, where flare/src/mdns.rs is
     type-checked only. See api.md#mdns-advertisement.
 
-[ ] Orbit Phase 2 hardware qualification: extend `FABRIC_CHECK` with direct
-    RDMA one-shot queue-pair rail exercise on RoCE hardware
-    and qualify end-to-end `flare orbit prepare` signed TP4 export + serving on
-    a multi-node GPU cluster.
+[ ] Orbit Phase 2 hardware qualification: qualify direct-rail RDMA
+    `FABRIC_CHECK` and hardware transit forwarding on 3- to 4-node RoCE
+    clusters, and qualify end-to-end `flare orbit prepare` signed TP4 export +
+    serving on a multi-node GPU cluster (2-host GB10 dual-rail RoCEv2
+    `FABRIC_CHECK` direct RDMA one-shot QP exercise is qualified).
 
 [ ] Validate the unbuffered Windows core guard and parallel disk workers with
     complete DeepSeek Engram serving and with complete Qwen PLE serving;
@@ -111,11 +112,17 @@
     SM120 / CUDA 13.2 across `fixed_core_fixture.py` legacy/payload + 5x
     `exec_handover` + 25x fresh-process replays).
 
-[ ] Qualify retained graph costs and funded remeasurement in live Helios:
-    idle/resume, concurrent decode latency, cost-change recovery, and queued
-    generation transitions. Use per-fence scheduler traces and request
-    latency measurements; measure GPU replay, queueing, and host planning separately.
-    See scheduling-runtime-design.md#funded-timing-refresh.
+[ ] Qualify retained graph costs and funded remeasurement in live Helios on
+    multi-rank tensor-parallel and discrete-GPU deployments: idle/resume,
+    concurrent decode latency, cost-change recovery, and queued generation
+    transitions. Use per-fence scheduler traces and request latency
+    measurements; measure GPU replay, queueing, and host planning separately.
+    See scheduling-runtime-design.md#funded-timing-refresh (single-GPU GB10 /
+    SM121 TP1 qualified via `retained_graph_costs_and_funded_remeasurement`
+    on `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`: cold discovery -> persisted
+    restore, C=4 concurrent decode, C=1->4->8->4->1 queued transitions, 31 s
+    idle/resume past the 30 s TTL within the 0.2% funded-refresh budget bound,
+    and isolated C=1 10x cost-change recovery).
 
 [ ] Extend the two-frame submission window to nonterminal prefill with
     device-owned continuation positions and fenced cache reservations.
@@ -123,12 +130,17 @@
 [ ] Qualify prompt scoring on remaining recipes and cache lifecycles;
     see docs/logprobs-design.md#prompt-scoring for contract and numerical limits.
 
-[ ] Measure cross-host rank handoff polling and completion yielding across
-    physical multi-host clusters: CPU time, request p99, and complete-round
-    latency under active and idle workloads (scripts/benchmark_rank_handoff.py
-    and the 4-GPU loopback TCP harness cover single-host loopback TCP and
-    synthetic 10 ms tests; physical multi-host serving remains unmeasured).
-    See helios/src/execution/parallel.rs and performance-work.md.
+[ ] Measure cross-host rank handoff polling and completion yielding beyond
+    two-host GB10 ConnectX-7 TP2 serving: 3+/4-node physical clusters (direct
+    and switched) and direct end-to-end cross-rank complete-round wire latency
+    separate from Prometheus GPU-only and scheduler-execution timings
+    (scripts/benchmark_rank_handoff.py covers single-host loopback TCP and
+    two-host GB10 TP2 DeepSeek-V4.1-Flash active decode, active prefill, and
+    15 s idle serving; a separate synchronized /proc/<pid>/task/*/stat sample
+    at 100 Hz SC_CLK_TCK over the same runs observed rank zero flare-model at
+    20 ms/15 s idle and 10 ms sys over a 2,815 ms active decode request, and
+    rank one main thread at < 10 ms / 0 ticks per 15 s idle). See
+    helios/src/execution/parallel.rs and performance-work.md.
 
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
@@ -139,11 +151,6 @@
 
 [ ] Reduce export memory with deferred graph executables and packed sparse
     initializers. Preserve core compatibility. See runtime-core-design.md.
-
-[ ] Measure the serving cost of the 258-field completion_logprobs output and of
-    width-masked mixed-graph merges on an exported core against a core whose
-    last extent is 42. Close when the cost is measured and accepted or reduced.
-    See docs/logprobs-design.md.
 
 [ ] Re-measure scored-prefill throughput for DeepSeek V4.1 Flash TP4 with
     requests that do not set echo. The measured 0.50x (K=0) and 0.37x (K=20)
@@ -186,14 +193,17 @@
     decode latency against the isolation thresholds in prefix-cache-offload.md.
     Close when concurrent SM87 serving passes those checks.
 
-[ ] Run the host offload isolation measurements for the memory tier and the
-    composite store with qualify/host_cache_isolation.py in
-    local-inference-lab/hyperflare-recipes. Every threshold in
-    prefix-cache-offload.md section 4 must hold before enabling derived host
-    prefix-cache defaults (centralized `~/.cache/flare/prefix-cache`, discrete
-    single-host warm DRAM with 0 on unified/multi-host, `--lossless-kv-compression
-    auto`, bounded 15s-30s shutdown drain, and graceful degradation under tight
-    `--memory-limit`).
+[ ] Complete remaining host offload isolation measurements (discrete PCIe
+    single-host and multi-rank TP runs with qualify/host_cache_isolation.py in
+    local-inference-lab/hyperflare-recipes, plus a matched decode-under-inbound
+    p99 check and 32K cold-GPU disk-only restore). Single-GPU unified-memory
+    GB10 (SM121) 600 s memory-tier and composite-store runs pass all copy-out
+    and 33.9K prefill thresholds (recorded in prefix-cache-offload.md section 4).
+    Every threshold in prefix-cache-offload.md section 4 must hold on discrete
+    hardware before enabling derived host prefix-cache defaults (centralized
+    `~/.cache/flare/prefix-cache`, discrete single-host warm DRAM with 0 on
+    unified/multi-host, `--lossless-kv-compression auto`, bounded 15s-30s
+    shutdown drain, and graceful degradation under tight `--memory-limit`).
 
 [ ] Qualify automatic embedding-table tiering (`--embedding-table-storage auto`),
     copy-engine background batch sizing, adaptive MTP verification, and RoCE
@@ -204,12 +214,6 @@
     `--embedding-table-workers`, `--prefix-cache-background-batch-bytes`,
     `--[no-]mtp-adaptive-verification`, `--roce-ring`, `--roce-chain`,
     `--roce-proxy`, `--roce-hairpin`, `--roce-switch-only`).
-
-[ ] Forward `[server] scheduler_policy`, `[models.<name>] served_model_name`,
-    and `[models.<name>] embedding_table_storage` from `config.toml` through
-    the desktop `flare` controller (`flare/src/settings.rs`,
-    `flare/src/controller.rs`); `flare run` already applies all three keys and
-    desktop `Configuration` already parses and validates them.
 
 [ ] Decide whether flare-code bounds a trunk or forked worker loop that makes
     progress without repeating itself: neither the trunk turn loop nor worker
@@ -229,19 +233,23 @@
     loading is rejected in docs/transactional-continuations.md.
 
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
-    `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
-    `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover
-    multi-process ZKV1 envelopes over shared memory and per-rank TCP (and
-    single-process tests cover mixed ZKV1/GKV1 profiles), while spawned-process
-    packed pool runs and physical multi-host CUDA GKV1 encode/decode require
-    separate qualification.
+    `--lossless-kv-compression cpu|gpu` on discrete SM120/SM103 clusters,
+    clusters with more than two hosts, RDMA (`--rdma`) or TLS pool transport,
+    and cross-mode (`ZKV1` <-> `GKV1`) restores. Spawned-process two-host
+    ConnectX-7 TCP pool qualification for both `cpu` (`ZKV1`) and `gpu`
+    (`GKV1`) — combined with local `--prefix-cache-disk` retirement and
+    fresh-process pool-only restore — is complete on unified-memory GB10
+    (SM121) hosts; see prefix-cache-offload.md section 0.
 
-[ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
-    Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
-    other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
-    Close each when preparation, export, native serving, signed-core
-    verification, and coordinated shutdown complete on that configuration.
-    See multi-host.md#roce-ring-and-chain-transport.
+[ ] Qualify RoCE ring and chain transport beyond GLM-5.3 Flash / Qwen3.8-Flash
+    TP4 (CPU proxy) and Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on
+    four DGX Sparks, and Qwen4-35B-A3B-NVFP4 TP2 (--roce-ring and --roce-chain,
+    default hardware hairpin and --roce-proxy, zero intermediate transit hops)
+    on two DGX Sparks: other recipes, TP3, and 3+/4-node --roce-chain on hosts
+    cabled as a chain with intermediate transit hops. Close each when
+    preparation, export, native serving, signed-core verification, and
+    coordinated shutdown complete on that configuration. See
+    multi-host.md#roce-ring-and-chain-transport.
 
 [ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
     and MTU 9000 on direct and switched DGX Spark fabrics before preferring
@@ -273,11 +281,6 @@
     inference, flare-app.exe on a machine without the development environment,
     transfer interruption, switching under load, accessibility, and recovery
     from sleep or GPU reset. See flare-winui/README.md.
-
-[ ] Distinguish untracked Hugging Face downloads from measured zero counts in
-    CLI and WinUI discovery. Revisit ranking before the shared catalog's
-    50-result limit so missing statistics do not bury cores. Verify display
-    and ordering with untracked, zero and positive counts.
 
 [ ] Propose a Hyperflare download counting rule in Hugging Face's library
     registry (huggingface/huggingface.js, packages/tasks/src/model-libraries.ts).
@@ -330,12 +333,14 @@
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
 
-[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
-    `flare orbit wake`) on a two-host physical RoCE RDMA deployment (verifying
-    that RDMA memory-region-backed allocations stay mapped across peer sleep
-    and wake and that post-wake collectives match pre-sleep output) and on
-    TP4 Level-1 sleep on a host with enough free DRAM to back up all four
-    ranks. Close when both configurations pass end-to-end on hardware.
+[ ] Qualify discrete-GPU level-1 GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
+    `flare orbit sleep`, `flare orbit wake`) on a two-host physical RoCE RDMA
+    deployment (host RAM weight backup and H2D restore across RoCE peers) and
+    on single-host TP4 with enough free host DRAM to back up all four ranks.
+    Two-host physical ConnectX-7 RoCEv2 level-2 sleep and wake (direct HTTP
+    and Orbit) is qualified on unified-memory GB10 hosts, where level-1 sleep
+    is rejected with HTTP 400 by design; see multi-host.md. Close when both
+    discrete level-1 configurations pass end-to-end on hardware.
 
 [ ] Qualify cluster placement on a count-split GB10 partition that reports
     co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
@@ -344,12 +349,17 @@
     placement on CUDA 13.1 and clustered cooperative replay with an effective
     preferred cluster dimension (attribute 11).
 
-[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`) on a physical
+[ ] Qualify end-to-end HTTP GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
+    with an exported `Execution.async_transfers` core on a physical
     unified-memory integrated GPU host (GB10 or Jetson with
-    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`), verifying HTTP 400 rejection of
-    level-1 sleep and physical unified-DRAM reclamation plus post-wake serving
-    under level-2 sleep (including an `Execution.async_transfers` core). Close
-    when verified on physical GB10 or Jetson hardware.
+    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`). Non-`async_transfers` single-rank
+    `flare run` serving (HTTP 400 level-1 rejection, level-2 physical
+    unified-DRAM reclamation, HTTP 503 while sleeping, and post-wake serving
+    parity) and the live CUDA VMM `Execution.async_transfers` level-2
+    sleep/wake, direct-I/O reload, tuning-graph replay, and channel-reset test
+    in `helios/src/runtime_core/sleep.rs` are qualified on physical GB10. Close
+    when live HTTP `flare run` serving passes on an exported
+    `Execution.async_transfers` core on GB10 or Jetson.
 
 [ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
     `flare orbit wake`) for `Execution.async_transfers` cores on a multi-host
@@ -360,11 +370,11 @@
     and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
     end-to-end on physical multi-host RoCE hardware.
 
-[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
-    standalone `AUDIO_PCM_F32` (without a co-emitted `VIDEO_NV12_U8` track).
-    Close each modality when implemented, covered by scheduler/API and
-    lifecycle tests, and the corresponding `designed, not implemented` marker
-    in helios/model-contract.md is removed.
+[ ] Implement serving routes for `VIDEO_RGB_U8` and standalone `AUDIO_PCM_F32`
+    (without a co-emitted `VIDEO_NV12_U8` track). Close each modality when
+    implemented, covered by scheduler/API and lifecycle tests, and the
+    corresponding `designed, not implemented` marker in helios/model-contract.md
+    is removed.
 
 [ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
     `--sleep-on-idle`, and `--wake-on-request`) for pure-diffusion runtimes
@@ -460,3 +470,25 @@
     deployments require scaling Decode horizontally alongside multiple Prefill
     groups. Close when multi-Decode routing and Orbit group supervision are
     implemented and tested.
+
+[ ] Audit and fence remaining discrete-Linux PCIe Relaxed Ordering D2H
+    completion paths outside `GraphExecutor`:
+    `helios/src/offload/transfer.rs`,
+    `helios/src/offload/transfer/gpu_codec.rs`, and
+    `helios/src/runtime_core/sleep.rs` (`launch_tuning_graph` 4-byte status
+    D2H followed by `cuEventQuery`). Also consolidate
+    `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing between
+    `helios/src/execution/transport.rs` and `flare-cli/src/doctor.rs` into one
+    shared parser after `#1215` and `#1436` land. Close when those remaining
+    discrete-Linux D2H paths are fenced or proven safe under `RO=1` and the
+    params parser lives in a single shared module.
+
+[ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) across
+    full-model SM120 TP1 export and `flare run` serving under CAPMERC parity
+    validation and graph-set bucketing, multi-rank exports, SM103 and SM121
+    exports, and Windows `libnvJitLink` discovery. Only the SM120 CAPMERC
+    linker and device-execution parity tests with `libnvJitLink` 13.5.79 (and
+    an earlier gemma-4-e2b SM120 TP1 export that predated CAPMERC validation
+    and graph-set bucketing) have run. Close when each configuration exports a
+    core whose fat cubins load and serve through `flare run`, or when the
+    configuration is excluded from linking.

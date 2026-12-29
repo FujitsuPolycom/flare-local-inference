@@ -77,7 +77,7 @@ pub(super) type EmbeddingGroup = (crate::engram::Index, Vec<usize>);
 
 pub(super) fn embedding_groups(
     cores: &[Core],
-    decode: impl Fn(usize, &Core) -> Result<crate::engram::Index>,
+    mut decode: impl FnMut(usize, &Core) -> Result<crate::engram::Index>,
 ) -> Result<Vec<EmbeddingGroup>> {
     let mut groups: Vec<EmbeddingGroup> = Vec::new();
     for (local, core) in cores.iter().enumerate() {
@@ -848,11 +848,19 @@ impl LoadCatalog {
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let engram = if let Some(catalog) = tables.as_ref() {
+            let mut prefetch = vec![None; table_count];
             embedding_groups(cores, |local, core| {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                super::engram::decode(catalog.clone(), files, std::slice::from_ref(core), rank, world)
+                super::engram::decode_rank(
+                    catalog.clone(),
+                    files,
+                    core,
+                    rank,
+                    world,
+                    &mut prefetch,
+                )
             })?
         } else {
             Vec::new()
@@ -1549,20 +1557,6 @@ impl NativeModel {
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
-        #[cfg(feature = "server")]
-        let frontend_preload = FrontendPreloadGuard::new(
-            model
-                .cluster
-                .is_none()
-                .then(|| {
-                    let snapshot = model.server_config.clone();
-                    thread::Builder::new()
-                        .name("flare-frontend-preload".into())
-                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
-                        .ok()
-                })
-                .flatten(),
-        );
         // Keep ownership outside the fallible load so cancellation can report
         // whether every rank drained after the scoped loaders joined.
         let mut share_downgraded = false;
@@ -2227,6 +2221,8 @@ impl NativeModel {
                     cancel,
                 })
             };
+            #[cfg(feature = "server")]
+            let mut frontend_preload = FrontendPreloadGuard::new(None);
             let mut engram_loader = EngramBgGuard::none();
             model.check_memory_limit(cores, &prepared, options, &initial, embedding_host_bytes)?;
             model.parallel(cores, files, |rank, core, path| {
@@ -2301,13 +2297,24 @@ impl NativeModel {
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
             }
-            // Spawn the background Engram loader only after all fixed `Memory::Device` and
-            // `Memory::MappedHost` VAs are claimed and unified-DRAM `allocate_device()`
-            // headroom checks have completed, while keeping full overlap with device/host
-            // payload loading, mapped-host pre-faulting, kernel loading, and graph preparation.
+            // Spawn background Engram and frontend loaders only after baseline memory
+            // sampling, `--memory-limit` preflight, fixed `Memory::Device` and
+            // `Memory::MappedHost` VA reservation, and `allocate_device()` headroom
+            // checks complete; integrated-GPU loads join `frontend_preload` before
+            // page-cache eviction, heap trimming, and cache sizing.
             if has_engram {
                 engram_loader =
                     spawn_engram_loader(&mut engram, &mut engram_group_plans, &engram_tokens)?;
+            }
+            #[cfg(feature = "server")]
+            if model.cluster.is_none() {
+                let snapshot = model.server_config.clone();
+                frontend_preload = FrontendPreloadGuard::new(
+                    thread::Builder::new()
+                        .name("flare-frontend-preload".into())
+                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                        .ok(),
+                );
             }
             if let Some(pool) = &options.prefix_cache.pool {
                 let phase = progress.phase("Reach prefix cache pool", None);
@@ -2633,6 +2640,10 @@ impl NativeModel {
                                           stage_progress: &StartupProgress|
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
                     stage_progress.check_cancelled()?;
+                    #[cfg(feature = "server")]
+                    if any_integrated && model.preloaded_frontend.is_none() {
+                        model.preloaded_frontend = frontend_preload.join_in_place();
+                    }
                     Files::release_page_cache(files);
                     flare_eos::trim_host_heap();
                     use super::memory::{CacheSizing, CacheSizingMode};
@@ -2986,7 +2997,7 @@ impl NativeModel {
                 &prepared.capacity_publication,
             )?;
             #[cfg(feature = "server")]
-            {
+            if model.preloaded_frontend.is_none() {
                 model.preloaded_frontend = frontend_preload.join();
             }
             progress.check_cancelled()?;
@@ -3013,16 +3024,64 @@ impl NativeModel {
         }
         #[cfg(target_os = "linux")]
         {
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
+            let mut seen_ranges = std::collections::BTreeSet::new();
+            let mut resident_ranges = Vec::new();
+            let mut has_shared_resident = false;
+            let mut any_disk_tables = false;
+            for (shared, _) in &model.engram {
+                has_shared_resident |= shared.has_shared_resident();
+                any_disk_tables |= shared.has_disk_tables();
+                for &range in shared.resident_ranges() {
+                    if seen_ranges.insert(range) {
+                        resident_ranges.push(range);
+                    }
+                }
+            }
+            let process_vm_swap = super::memory::read_process_vm_swap().unwrap_or(0);
+            // `/proc/self/status` `VmSwap` excludes `MAP_SHARED` `memfd` swap entries,
+            // so also check `/proc/meminfo` system swap usage when shared resident
+            // tables are active while preserving the zero-swap fast path.
+            let should_scan_resident = !resident_ranges.is_empty()
+                && (process_vm_swap > 0
+                    || (has_shared_resident
+                        && super::memory::read_system_swap_used().unwrap_or(0) > 0));
+            let remaining_resident_swapped = if should_scan_resident {
+                // SAFETY: `model.engram` keeps every `Shared` (and its worker threads
+                // owning the resident mappings) alive across this call.
+                unsafe { super::memory::recover_resident_engram_swap(&resident_ranges) }
+            } else {
+                0
+            };
+            let post_vm_swap = if should_scan_resident {
+                super::memory::read_process_vm_swap().unwrap_or(process_vm_swap)
+            } else {
+                process_vm_swap
+            };
+            let resident_total_bytes: u64 = resident_ranges
+                .iter()
+                .fold(0u64, |acc, &(_, nbytes)| acc.saturating_add(nbytes as u64));
             let engram_cache_bytes: u64 = model
                 .engram
                 .iter()
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
-            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
-            if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
-                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
-            }) {
+            let resident_mode = if any_disk_tables
+                || options.embedding_table_storage == Some(crate::engram::Storage::Disk)
+            {
+                super::memory::ResidentSwapMode::DiskPromotedOrScales
+            } else {
+                super::memory::ResidentSwapMode::FullRam
+            };
+            if let Some(warning) = super::memory::engram_startup_swap_warning(
+                post_vm_swap,
+                remaining_resident_swapped,
+                resident_total_bytes,
+                engram_cache_bytes,
+                resident_mode,
+                any_integrated,
+            ) {
                 eprintln!("{warning}");
             }
         }
@@ -3046,8 +3105,14 @@ impl<T> FrontendPreloadGuard<T> {
         Self(handle)
     }
 
+    fn join_in_place(&mut self) -> Option<T> {
+        self.0
+            .take()
+            .and_then(|handle| handle.join().ok().flatten())
+    }
+
     fn join(mut self) -> Option<T> {
-        self.0.take().and_then(|handle| handle.join().ok().flatten())
+        self.join_in_place()
     }
 }
 
@@ -5012,6 +5077,36 @@ mod identity_tests {
             owner_saw_worker_finished.load(Ordering::Acquire),
             "frontend preload worker must join before pinned descriptor owner drops"
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn frontend_preload_guard_joins_in_place_once_and_drops_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let worker_runs = Arc::clone(&runs);
+        let mut guard = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(42usize)
+        })));
+        assert_eq!(guard.join_in_place(), Some(42));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.join_in_place(), None);
+        assert_eq!(guard.join(), None);
+
+        let drop_runs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_runs = Arc::clone(&drop_runs);
+        let unjoined = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            rx.recv().unwrap();
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(7usize)
+        })));
+        tx.send(()).unwrap();
+        drop(unjoined);
+        assert_eq!(drop_runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

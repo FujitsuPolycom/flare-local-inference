@@ -25,6 +25,7 @@ pub mod grant;
 pub mod identity;
 pub mod phase2;
 pub mod plan;
+pub mod rdma_probe;
 #[cfg(test)]
 mod repository_tests;
 pub mod session;

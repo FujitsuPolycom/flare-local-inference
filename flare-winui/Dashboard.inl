@@ -29,7 +29,12 @@
         if(!model.revision_updated_at.empty())metadata+=(metadata.empty()?L"":L" · ")+std::wstring(L"Hub updated ")+updated_text(model.revision_updated_at,true);
         if(!model.error.empty())metadata=L"Needs attention";
         if(!metadata.empty()){auto caption=label(metadata,12,true);caption.MaxLines(2);info.Children().Append(caption);}
-        if(include_details&&!model.available())info.Children().Append(label(model.published_build_reason,12,true));
+        if (include_details && !model.available()) {
+            info.Children().Append(label(model.published_build_reason, 12, true));
+            info.Children().Append(label(
+                std::wstring(L"Downloads: ") + ((model.metadata_known & FLARE_MODEL_DOWNLOADS) ? count_text(model.downloads) : L"Not tracked"),
+                12, true));
+        }
         row.Children().Append(info);
         StackPanel actions;actions.Orientation(Orientation::Horizontal);actions.Spacing(8);actions.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(actions,2);
         if(include_details){Button details;details.Content(box_value(L"Details"));details.Style(theme_resources_.Lookup(box_value(L"TextAction")).as<Style>());details.Click([this,model](auto const&,auto const&){model_details(model);});actions.Children().Append(details);}
@@ -51,7 +56,7 @@
             else continue;
             for(auto const& field:{std::wstring(to_hstring(model.id)),model.name,model.source,model.error,model.revision_updated_at,std::wstring(to_hstring(model.update_commit)),model.update_updated_at})fingerprint+=std::to_wstring(field.size())+L":"+field;
             fingerprint+=L"/"+std::to_wstring(model.flags)+L"/"+std::to_wstring(model.size)+L"/"+std::to_wstring(model.size_known);
-            fingerprint+=L"/"+std::to_wstring(model.metadata_known)+L"/"+std::to_wstring(model.revision_bytes);
+            fingerprint+=L"/"+std::to_wstring(model.metadata_known)+L"/"+std::to_wstring(model.revision_bytes)+L"/"+std::to_wstring(model.downloads);
         }
         if(fingerprint==home_model_fingerprint_)return;
         home_model_fingerprint_=std::move(fingerprint);

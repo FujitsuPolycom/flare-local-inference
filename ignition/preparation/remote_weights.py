@@ -98,6 +98,9 @@ class RemoteWeightSession(DirectWeightSession):
     def __init__(self, source, manifest, *, device):
         super().__init__(device=device, io_threads=1, read_mode="bounce")
         self.buffer_write = None
+        self._executor = None
+        self._executor_workers = 0
+        self._reuse_executor = True
         try:
             self.source, self.checkpoint = source, manifest
             self.names = tuple(source.name(manifest.snapshot / shard.path) for shard in manifest.shards)
@@ -194,14 +197,32 @@ class RemoteWeightSession(DirectWeightSession):
                     super()._execute(record)
                     continue
                 os.ftruncate(self.buffer_write, len(content))
+                view = memoryview(content)
                 written = 0
-                while written < len(content):
-                    size = os.pwrite(self.buffer_write, content[written:], written)
+                while written < len(view):
+                    size = os.pwrite(self.buffer_write, view[written:], written)
                     if size <= 0:
                         raise OSError("checkpoint transfer buffer write did not advance")
                     written += size
                 # The synchronous native reader owns all destination and buffer access until it returns.
                 super()._execute(record)
+
+    def _acquire_executor(self, workers):
+        if getattr(self, "_reuse_executor", False):
+            existing = getattr(self, "_executor", None)
+            if existing is None or getattr(self, "_executor_workers", 0) != workers:
+                self._release_executor()
+                self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read")
+                self._executor_workers = workers
+            return self._executor, False
+        return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read"), True
+
+    def _release_executor(self, *, cancel_futures=False):
+        executor = getattr(self, "_executor", None)
+        self._executor = None
+        self._executor_workers = 0
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=cancel_futures)
 
     def _prefetch(self, requests):
         """Hold at most one bounded read per channel; native destination writes stay serial."""
@@ -211,30 +232,33 @@ class RemoteWeightSession(DirectWeightSession):
                 yield record, None if request is None else self.source.read(*request)
             return
         pending = deque()
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read") as executor:
-            try:
-                exhausted = False
-                while pending or not exhausted:
-                    while len(pending) < workers and not exhausted:
-                        item = next(requests, None)
-                        if item is None:
-                            exhausted = True
-                        else:
-                            request, record = item
-                            pending.append((record, None if request is None else executor.submit(self.source.read, *request)))
-                    if pending:
-                        record, future = pending[0]
-                        content = None if future is None else future.result()
-                        yield record, content
-                        # Retain the slot through the synchronous GPU copy before replacing its buffer.
-                        pending.popleft()
-                        del content, future
-            finally:
+        executor, owns_executor = self._acquire_executor(workers)
+        try:
+            exhausted = False
+            while pending or not exhausted:
+                while len(pending) < workers and not exhausted:
+                    item = next(requests, None)
+                    if item is None:
+                        exhausted = True
+                    else:
+                        request, record = item
+                        pending.append((record, None if request is None else executor.submit(self.source.read, *request)))
                 if pending:
-                    self.source.abort_reads()
-                    for _, future in pending:
-                        if future is not None:
-                            future.cancel()
+                    record, future = pending[0]
+                    content = None if future is None else future.result()
+                    yield record, content
+                    # Retain the slot through the synchronous GPU copy before replacing its buffer.
+                    pending.popleft()
+                    del content, future
+        finally:
+            if pending:
+                self.source.abort_reads()
+                if not owns_executor and getattr(self, "_executor", None) is executor:
+                    self._executor = None
+                    self._executor_workers = 0
+                    owns_executor = True
+            if owns_executor:
+                executor.shutdown(wait=True, cancel_futures=bool(pending))
 
     def stats(self, *, flush=True):
         result = super().stats(flush=flush)
@@ -243,6 +267,8 @@ class RemoteWeightSession(DirectWeightSession):
 
     def _close(self):
         try:
+            self._reuse_executor = False
+            self._release_executor()
             super()._close()
         finally:
             os.close(self.buffer_read)

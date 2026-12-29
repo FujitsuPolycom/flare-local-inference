@@ -75,9 +75,13 @@ class _Invocation:
         for position, mutable, index, view in self.operands:
             tensor = writes[index] if mutable else reads[index]
             if view is not None:
-                dtype, shape, stride, offset = view
+                dtype, shape, stride, offset, is_conj, is_neg = view if len(view) == 6 else (*view, False, False)
                 tensor = tensor.view(dtype)
                 tensor = tensor.as_strided(shape, stride, tensor.storage_offset() + offset)
+                if is_conj:
+                    tensor = torch.ops.aten._conj.default(tensor)
+                if is_neg:
+                    tensor = torch.ops.aten._neg_view.default(tensor)
             leaves[position] = tensor
         args, kwargs = tree_unflatten(leaves, self.tree)
         self.target(*args, **kwargs)
@@ -302,17 +306,18 @@ def _compile_module(module, calls, owner, output_tree):
         alias = storages.setdefault(storage, len(storages))
         metadata.append((tuple(tensor.shape), tensor.stride(), tensor.storage_offset(),
                          tensor.untyped_storage().nbytes(), tensor.dtype, tensor.device.type,
-                         tensor.requires_grad, alias))
+                         tensor.requires_grad, alias, tensor.is_conj(), tensor.is_neg()))
     cache_graph = copy.deepcopy(module.graph)
     def portable_device(value):
         return torch.device(value.type) if isinstance(value, torch.device) else value
     for node in cache_graph.nodes:
         node.args = torch.fx.node.map_aggregate(node.args, portable_device)
         node.kwargs = torch.fx.node.map_aggregate(node.kwargs, portable_device)
+    from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
+
     cache_code = torch.fx.GraphModule({}, cache_graph).code
     key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
-        runtime_patches.identity(),
-        torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
+        runtime_patches.identity(), cuda_hardware_geometry_key()))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
     cache_hit = path.is_file()
     if cache_hit:
@@ -653,7 +658,8 @@ def _lower_storage(module):
                 array.append(base if base is not None else arg)
             begin = regions[key][0] if key in bases else 0
             descriptor = (value.dtype, tuple(map(int, value.shape)), tuple(map(int, value.stride())),
-                          int(value.storage_offset()) - begin // value.element_size()) if base is not None else None
+                          int(value.storage_offset()) - begin // value.element_size(),
+                          value.is_conj(), value.is_neg()) if base is not None else None
             operands.append((position, mutable, indices[identity], descriptor))
             leaves[position] = None
         invocation = _Invocation(target, leaves, tree, operands, integer_positions)
@@ -699,6 +705,10 @@ def _lower_storage(module):
             else:
                 view = graph.call_function(torch.ops.aten.as_strided.default,
                     (typed, shape, stride, offset))
+            if value.is_conj():
+                view = graph.call_function(torch.ops.aten._conj.default, (view,))
+            if value.is_neg():
+                view = graph.call_function(torch.ops.aten._neg_view.default, (view,))
         node.replace_all_uses_with(view)
         graph.erase_node(node)
     for node, consumers in materialize.items():

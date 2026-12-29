@@ -575,7 +575,36 @@ pub(super) enum SealPolicy {
     ResidentSealed,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn populate_resident_range(address: usize, nbytes: usize) -> std::io::Result<()> {
+    if nbytes == 0 {
+        return Ok(());
+    }
+    let rc = unsafe {
+        libc::madvise(
+            address as *mut libc::c_void,
+            nbytes,
+            libc::MADV_POPULATE_READ,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 impl Resident {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mapping_range(&self) -> (usize, usize) {
+        (self.storage.address, self.storage.nbytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_shared_memfd(&self) -> bool {
+        self.file.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_plane_cancel(
         files: &[Arc<File>],
@@ -3595,6 +3624,38 @@ impl Reader {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn resident_mappings(&self) -> Vec<((usize, usize), bool)> {
+        match &self.data {
+            Data::Ram(weights, scales) => {
+                let mut ranges = Vec::with_capacity(1 + usize::from(scales.is_some()));
+                ranges.push((weights.mapping_range(), weights.is_shared_memfd()));
+                if let Some(scales) = scales {
+                    ranges.push((scales.mapping_range(), scales.is_shared_memfd()));
+                }
+                ranges
+            }
+            Data::Disk(disk) => disk
+                .resident_scales
+                .as_ref()
+                .map(|r| (r.mapping_range(), r.is_shared_memfd()))
+                .into_iter()
+                .collect(),
+            Data::Cached(cached) => cached
+                .disk
+                .resident_scales
+                .as_ref()
+                .map(|r| (r.mapping_range(), r.is_shared_memfd()))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_disk_backed(&self) -> bool {
+        matches!(self.data, Data::Disk(_) | Data::Cached(_))
+    }
+
     pub(super) fn has_row_cache(&self) -> bool {
         matches!(self.data, Data::Cached(_))
     }
@@ -6445,5 +6506,24 @@ mod tests {
             lane_median as f64 / 1e6,
             lane_median as f64 / ROWS as f64,
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_private_mapping_exposes_range_and_populates_read() {
+        let page = crate::os::page_size();
+        let mapping = ResidentMapping::anonymous(page * 2, ThpAdvice::Default).unwrap();
+        let resident = Resident {
+            storage: mapping,
+            file: None,
+            skip: 0,
+            nbytes: page * 2,
+            publication: None,
+        };
+        let (addr, len) = resident.mapping_range();
+        assert_ne!(addr, 0);
+        assert_eq!(len, page * 2);
+        assert!(!resident.is_shared_memfd());
+        unsafe { populate_resident_range(addr, len) }.unwrap();
     }
 }

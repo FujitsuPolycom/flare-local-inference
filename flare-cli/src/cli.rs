@@ -261,10 +261,11 @@ pub struct CacheArgs {
 pub enum CacheCommand {
     /// Search Hugging Face for published Flare cores.
     ///
-    /// Search up to 50 matching repositories ranked by downloads. With no
-    /// options, show single-GPU builds for the detected platform or all
-    /// matches if detection is ambiguous. Hub metadata cannot establish
-    /// publisher trust or memory fit.
+    /// Select up to 50 matches, balancing cores with positive download counts
+    /// against recently updated cores without tracking. Measured zeros fill
+    /// remaining places. With no options, show single-GPU builds for the detected
+    /// platform or all matches if detection is ambiguous. Hub metadata cannot
+    /// establish publisher trust or memory fit.
     #[command(visible_alias = "discover")]
     Search(ModelSearch),
     /// List local models, versions, and storage usage.
@@ -285,7 +286,7 @@ pub enum CacheCommand {
 
 #[derive(Debug, Args)]
 pub struct ModelSearch {
-    /// Match part of the repository ID, ignoring case. Omit to browse popular cores.
+    /// Match part of the repository ID, ignoring case. Omit to browse the catalog.
     pub query: Option<String>,
 
     /// Check builds for this GPU platform without probing local GPUs.

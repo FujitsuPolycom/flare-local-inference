@@ -58,74 +58,324 @@ fn element(text: &str, depth: usize) -> Option<(String, Element, &str)> {
     Some((name.to_owned(), value, rest))
 }
 
-fn container(schema: &Value) -> Option<(&str, &Value)> {
-    for kind in ["array", "object"] {
-        if schema["type"].as_str() == Some(kind)
-            || schema["type"]
-                .as_array()
-                .is_some_and(|types| types.iter().any(|v| v == kind))
+#[derive(Clone, Copy)]
+struct ContainerMatch<'a> {
+    kind: &'static str,
+    schema: &'a Value,
+    has_fields: bool,
+    via_union: bool,
+}
+
+fn container<'a>(
+    schema: &'a Value,
+    work: &mut super::tagged::SchemaWork<'a>,
+) -> Option<(&'static str, &'a Value)> {
+    let allowed = work.schema_type_mask(schema)
+        & (super::tagged::TypeMask::ARR | super::tagged::TypeMask::OBJ);
+    if work.is_exhausted() || allowed == 0 {
+        return None;
+    }
+    let found = container_inner(schema, allowed, 0, work)?;
+    (!work.is_exhausted()).then_some((found.kind, found.schema))
+}
+
+fn container_inner<'a>(
+    schema: &'a Value,
+    allowed: u8,
+    depth: usize,
+    work: &mut super::tagged::SchemaWork<'a>,
+) -> Option<ContainerMatch<'a>> {
+    if depth >= super::tagged::MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    if depth > 0 && !work.consume() {
+        return None;
+    }
+    let mut best = None;
+    for (kind, bit) in [
+        ("array", super::tagged::TypeMask::ARR),
+        ("object", super::tagged::TypeMask::OBJ),
+    ] {
+        if allowed & bit != 0
+            && (schema["type"].as_str() == Some(kind)
+                || schema["type"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|v| v == kind)))
         {
-            return Some((kind, schema));
+            if super::tagged::has_direct_fields(schema, bit) {
+                return Some(ContainerMatch {
+                    kind,
+                    schema,
+                    has_fields: true,
+                    via_union: false,
+                });
+            }
+            if best.is_none() {
+                best = Some(ContainerMatch {
+                    kind,
+                    schema,
+                    has_fields: false,
+                    via_union: false,
+                });
+            }
         }
     }
-    if schema.get("type").is_none() {
-        if schema.get("items").is_some() {
-            return Some(("array", schema));
+    if best.is_none() {
+        if schema.get("type").is_some() {
+            return None;
         }
-        if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
-            return Some(("object", schema));
+        for (kind, bit, has_keyword) in [
+            (
+                "array",
+                super::tagged::TypeMask::ARR,
+                schema.get("items").is_some() || schema.get("prefixItems").is_some(),
+            ),
+            (
+                "object",
+                super::tagged::TypeMask::OBJ,
+                schema.get("properties").is_some() || schema.get("additionalProperties").is_some(),
+            ),
+        ] {
+            if allowed & bit == 0 || !has_keyword {
+                continue;
+            }
+            if super::tagged::has_direct_fields(schema, bit) {
+                return Some(ContainerMatch {
+                    kind,
+                    schema,
+                    has_fields: true,
+                    via_union: false,
+                });
+            }
+            if best.is_none() {
+                best = Some(ContainerMatch {
+                    kind,
+                    schema,
+                    has_fields: false,
+                    via_union: false,
+                });
+            }
         }
     }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(choices) = schema[key].as_array() {
-            for choice in choices {
-                if let Some(found) = container(choice) {
+    let target = work.ref_target(schema);
+    let any_of = schema
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .filter(|choices| !choices.is_empty());
+    let one_of = schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .filter(|choices| !choices.is_empty());
+    let all_of = schema
+        .get("allOf")
+        .and_then(Value::as_array)
+        .filter(|choices| !choices.is_empty());
+    if target.is_none() && any_of.is_none() && one_of.is_none() && all_of.is_none() {
+        return best;
+    }
+    if depth == 0 && !work.consume() {
+        return None;
+    }
+    if let Some(target) = target
+        && let Some(found) = container_inner(target, allowed, depth + 1, work)
+    {
+        if found.has_fields && !found.via_union {
+            let resolved = if all_of.is_none() {
+                found.schema
+            } else {
+                schema
+            };
+            return Some(ContainerMatch {
+                kind: found.kind,
+                schema: resolved,
+                has_fields: true,
+                via_union: false,
+            });
+        }
+        if found.has_fields || best.is_none() {
+            best = Some(if all_of.is_none() || found.via_union {
+                found
+            } else {
+                ContainerMatch {
+                    kind: found.kind,
+                    schema,
+                    has_fields: false,
+                    via_union: false,
+                }
+            });
+        }
+    }
+    if work.is_exhausted() {
+        return None;
+    }
+    if let Some(choices) = all_of {
+        for choice in choices {
+            if work.is_exhausted() {
+                return None;
+            }
+            if let Some(found) = container_inner(choice, allowed, depth + 1, work) {
+                if found.has_fields && !found.via_union {
+                    let resolved = if choices.len() == 1 && !best.is_some_and(|b| b.has_fields) {
+                        found.schema
+                    } else {
+                        schema
+                    };
+                    return Some(ContainerMatch {
+                        kind: found.kind,
+                        schema: resolved,
+                        has_fields: true,
+                        via_union: false,
+                    });
+                }
+                if found.has_fields && !best.is_some_and(|b| b.has_fields) {
+                    best = Some(found);
+                } else if best.is_none() {
+                    best = Some(if choices.len() == 1 || found.via_union {
+                        found
+                    } else {
+                        ContainerMatch {
+                            kind: found.kind,
+                            schema,
+                            has_fields: false,
+                            via_union: false,
+                        }
+                    });
+                }
+            }
+        }
+    }
+    if work.is_exhausted() {
+        return None;
+    }
+    if best.is_some_and(|b| b.has_fields) {
+        return best;
+    }
+    for choices in [any_of, one_of].into_iter().flatten() {
+        for choice in choices {
+            if !work.consume() {
+                return None;
+            }
+            let branch_allowed = allowed & work.schema_type_mask(choice);
+            if work.is_exhausted() {
+                return None;
+            }
+            if branch_allowed == 0 {
+                continue;
+            }
+            if let Some(mut found) = container_inner(choice, branch_allowed, depth + 1, work) {
+                found.via_union = true;
+                if found.has_fields {
                     return Some(found);
                 }
-            }
-        }
-    }
-    None
-}
-
-fn convert(value: Element, schema: Option<&Value>) -> Value {
-    let schema = schema.filter(|s| s.is_object() || s.as_bool() == Some(true));
-    let shape = schema.and_then(container);
-    match value {
-        Element::Text(text) => {
-            let mut types = Vec::new();
-            let unconstrained = super::chatml::parameter_types(schema, &mut types);
-            if text.trim().is_empty() && !unconstrained && !types.contains(&"string") {
-                match shape {
-                    Some(("array", _)) => return Value::Array(Vec::new()),
-                    Some(("object", _)) => return Value::Object(Map::new()),
-                    _ => {}
+                if best.is_none() {
+                    best = Some(found);
                 }
             }
-            super::chatml::scalar_parameter_value(&text, schema)
         }
-        Element::Children(children) => match shape {
-            Some(("array", schema)) => Value::Array(
-                children
-                    .into_iter()
-                    .map(|(_, value)| convert(value, schema.get("items")))
-                    .collect(),
-            ),
-            _ => object(children, shape.map(|(_, schema)| schema)),
-        },
+    }
+    if work.is_exhausted() { None } else { best }
+}
+
+fn convert<'a>(
+    value: Element,
+    schema: Option<&'a Value>,
+    work: &mut super::tagged::SchemaWork<'a>,
+) -> Value {
+    let schema = schema.filter(|s| s.is_object() || s.as_bool() == Some(true));
+    match value {
+        Element::Text(text) => {
+            let mask = work.optional_type_mask(schema);
+            convert_text(&text, mask, |w| schema.and_then(|s| container(s, w)), work)
+        }
+        Element::Children(children) => {
+            let shape = schema.and_then(|s| container(s, work));
+            convert_children(children, shape, work)
+        }
     }
 }
 
-fn object(elements: Vec<(String, Element)>, schema: Option<&Value>) -> Value {
+fn convert_text<'a>(
+    text: &str,
+    mask: u8,
+    shape: impl FnOnce(&mut super::tagged::SchemaWork<'a>) -> Option<(&'static str, &'a Value)>,
+    work: &mut super::tagged::SchemaWork<'a>,
+) -> Value {
+    if text.trim().is_empty() && mask & super::tagged::TypeMask::STR == 0 {
+        match shape(work) {
+            Some(("array", _)) => return Value::Array(Vec::new()),
+            Some(("object", _)) => return Value::Object(Map::new()),
+            _ => {}
+        }
+    }
+    super::chatml::scalar_parameter_value_with_mask(text, mask)
+}
+
+fn convert_children<'a>(
+    children: Vec<(String, Element)>,
+    shape: Option<(&'static str, &'a Value)>,
+    work: &mut super::tagged::SchemaWork<'a>,
+) -> Value {
+    match shape {
+        Some(("array", array_schema)) => {
+            let layout = super::tagged::array_item_layout(array_schema, work);
+            let mut fallback_mask = None;
+            let mut fallback_shape = None;
+            Value::Array(
+                children
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (_, child))| {
+                        if index < layout.tuple_len {
+                            let child_schema =
+                                super::tagged::lookup_array_item(array_schema, index, work);
+                            convert(child, child_schema, work)
+                        } else {
+                            match child {
+                                Element::Text(text) => {
+                                    let mask = *fallback_mask.get_or_insert_with(|| {
+                                        work.optional_type_mask(layout.fallback)
+                                    });
+                                    convert_text(
+                                        &text,
+                                        mask,
+                                        |w| {
+                                            *fallback_shape.get_or_insert_with(|| {
+                                                layout.fallback.and_then(|s| container(s, w))
+                                            })
+                                        },
+                                        work,
+                                    )
+                                }
+                                Element::Children(grand_children) => {
+                                    let child_shape = *fallback_shape.get_or_insert_with(|| {
+                                        layout.fallback.and_then(|s| container(s, work))
+                                    });
+                                    convert_children(grand_children, child_shape, work)
+                                }
+                            }
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        _ => object(children, shape.map(|(_, schema)| schema), false, work),
+    }
+}
+
+fn object<'a>(
+    elements: Vec<(String, Element)>,
+    schema: Option<&'a Value>,
+    top_level: bool,
+    work: &mut super::tagged::SchemaWork<'a>,
+) -> Value {
     let mut fields = Map::new();
     let mut repeated = HashSet::new();
     for (name, element) in elements {
-        let property = schema.and_then(|s| {
-            s.get("properties")
-                .and_then(|p| p.get(&name))
-                .or_else(|| s.get("additionalProperties"))
-        });
-        let value = convert(element, property);
+        if top_level {
+            work.reset_budget();
+        }
+        let property = schema.and_then(|s| super::tagged::lookup_property(s, &name, work));
+        let value = convert(element, property, work);
         if let Some(previous) = fields.get_mut(&name) {
             if repeated.insert(name.clone()) {
                 *previous = Value::Array(vec![std::mem::take(previous), value]);
@@ -175,7 +425,11 @@ impl MiniMaxXml {
             if !closed && (values.is_empty() || !parameters.trim().is_empty()) {
                 return Err("unterminated XML invocation".into());
             }
-            calls.push((name.to_owned(), object(values, schema).to_string()));
+            let mut work = super::tagged::SchemaWork::new(schema);
+            calls.push((
+                name.to_owned(),
+                object(values, schema, true, &mut work).to_string(),
+            ));
             rest = next.trim_start();
         }
         if allow_unclosed_invoke && calls.is_empty() {
@@ -478,5 +732,370 @@ mod tests {
             .unwrap();
             assert_eq!(args, json!({"q": "grep </tool_call> pattern"}), "split {split}");
         }
+    }
+
+    #[test]
+    fn local_schema_refs_guide_arrays_objects_and_scalars() {
+        let args = parse(
+            &format!(
+                "{ELEMENT}zip>12345{NAMESPACE}</zip>\
+                 {ELEMENT}ids>{ELEMENT}item>1{NAMESPACE}</item>{ELEMENT}item>2{NAMESPACE}</item>{NAMESPACE}</ids>\
+                 {ELEMENT}empty>{NAMESPACE}</empty>\
+                 {ELEMENT}meta>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</meta>\
+                 {ELEMENT}merged>{ELEMENT}a>001{NAMESPACE}</a>{ELEMENT}b>002{NAMESPACE}</b>{NAMESPACE}</merged>\
+                 {ELEMENT}allof_arr>{ELEMENT}item>010{NAMESPACE}</item>{ELEMENT}item>020{NAMESPACE}</item>{NAMESPACE}</allof_arr>\
+                 {ELEMENT}allof_anyof_arr>{ELEMENT}item>010{NAMESPACE}</item>{NAMESPACE}</allof_anyof_arr>\
+                 {ELEMENT}allof_anyof_obj>{ELEMENT}a>005{NAMESPACE}</a>{ELEMENT}b>006{NAMESPACE}</b>{NAMESPACE}</allof_anyof_obj>\
+                 {ELEMENT}ref_allof>{ELEMENT}a>003{NAMESPACE}</a>{ELEMENT}count>004{NAMESPACE}</count>{NAMESPACE}</ref_allof>\
+                 {ELEMENT}str_narrow>{NAMESPACE}</str_narrow>\
+                 {ELEMENT}empty_allof_matrix>{ELEMENT}row>{ELEMENT}cell>001{NAMESPACE}</cell>{NAMESPACE}</row>{NAMESPACE}</empty_allof_matrix>\
+                 {ELEMENT}empty_allof_arr>{ELEMENT}item>010{NAMESPACE}</item>{NAMESPACE}</empty_allof_arr>\
+                 {ELEMENT}meta_allof_matrix>{ELEMENT}row>{ELEMENT}cell>001{NAMESPACE}</cell>{NAMESPACE}</row>{NAMESPACE}</meta_allof_matrix>\
+                 {ELEMENT}meta_allof_obj>{ELEMENT}count>007{NAMESPACE}</count>{NAMESPACE}</meta_allof_obj>\
+                 {ELEMENT}meta_ref_anyof>{ELEMENT}item>010{NAMESPACE}</item>{NAMESPACE}</meta_ref_anyof>\
+                 {ELEMENT}opt_ref_empty_allof>{ELEMENT}count>007{NAMESPACE}</count>{NAMESPACE}</opt_ref_empty_allof>\
+                 {ELEMENT}meta_ref_allof_anyof>{ELEMENT}count>007{NAMESPACE}</count>{NAMESPACE}</meta_ref_allof_anyof>\
+                 {ELEMENT}narrow_ref_obj>{ELEMENT}a>007{NAMESPACE}</a>{NAMESPACE}</narrow_ref_obj>\
+                 {ELEMENT}narrow_anyof_obj>{ELEMENT}a>007{NAMESPACE}</a>{NAMESPACE}</narrow_anyof_obj>\
+                 {ELEMENT}narrow_sibling_anyof_obj>{ELEMENT}a>007{NAMESPACE}</a>{NAMESPACE}</narrow_sibling_anyof_obj>\
+                 {ELEMENT}dead_const_anyof>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</dead_const_anyof>\
+                 {ELEMENT}dead_allof_anyof>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</dead_allof_anyof>\
+                 {ELEMENT}dead_ref_anyof>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</dead_ref_anyof>\
+                 {ELEMENT}empty_props_wrapper>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</empty_props_wrapper>\
+                 {ELEMENT}allof_empty_props_wrapper>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</allof_empty_props_wrapper>\
+                 {ELEMENT}false_items_wrapper>{ELEMENT}item>010{NAMESPACE}</item>{NAMESPACE}</false_items_wrapper>\
+                 {ELEMENT}standalone_empty_props>{NAMESPACE}</standalone_empty_props>\
+                 {ELEMENT}standalone_false_addl>{NAMESPACE}</standalone_false_addl>\
+                 {ELEMENT}standalone_false_items>{NAMESPACE}</standalone_false_items>\
+                 {ELEMENT}standalone_empty_items>{NAMESPACE}</standalone_empty_items>\
+                 {ELEMENT}standalone_empty_prefix>{NAMESPACE}</standalone_empty_prefix>"
+            ),
+            json!({
+                "$defs": {
+                    "Zip": {"type": "string"},
+                    "Ids": {"type": "array", "items": {"type": "integer"}},
+                    "Matrix": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                    "IntItems": {"items": {"type": "integer"}},
+                    "NonEmpty": {"minItems": 1},
+                    "ArrOrObj": {"type": ["array", "object"]},
+                    "Base": {
+                        "type": "object",
+                        "properties": {"a": {"type": "integer"}}
+                    },
+                    "Extra": {
+                        "type": "object",
+                        "properties": {"b": {"type": "string"}}
+                    },
+                    "Meta": {
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "code": {"$ref": "#/$defs/Zip"}
+                        }
+                    },
+                    "OptMeta": {"anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]}
+                },
+                "properties": {
+                    "zip": {"$ref": "#/$defs/Zip"},
+                    "ids": {"$ref": "#/$defs/Ids"},
+                    "empty": {"anyOf": [{"$ref": "#/$defs/Ids"}, {"type": "null"}]},
+                    "meta": {"anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]},
+                    "merged": {"allOf": [{"$ref": "#/$defs/Base"}, {"$ref": "#/$defs/Extra"}]},
+                    "allof_arr": {"allOf": [{"type": "array"}, {"$ref": "#/$defs/IntItems"}]},
+                    "allof_anyof_arr": {
+                        "allOf": [{"$ref": "#/$defs/IntItems"}],
+                        "anyOf": [{"type": "array"}, {"type": "null"}]
+                    },
+                    "allof_anyof_obj": {
+                        "allOf": [{"$ref": "#/$defs/Base"}, {"$ref": "#/$defs/Extra"}],
+                        "anyOf": [{"type": "object"}, {"type": "null"}]
+                    },
+                    "ref_allof": {
+                        "$ref": "#/$defs/Base",
+                        "allOf": [{"properties": {"count": {"type": "integer"}}}]
+                    },
+                    "str_narrow": {"type": "string", "$ref": "#/$defs/Ids"},
+                    "empty_allof_matrix": {
+                        "allOf": [],
+                        "anyOf": [{"$ref": "#/$defs/Matrix"}, {"type": "null"}]
+                    },
+                    "empty_allof_arr": {
+                        "allOf": [],
+                        "anyOf": [{"$ref": "#/$defs/Ids"}, {"type": "null"}]
+                    },
+                    "meta_allof_matrix": {
+                        "allOf": [{"description": "nested integer matrix"}],
+                        "anyOf": [{"$ref": "#/$defs/Matrix"}, {"type": "null"}]
+                    },
+                    "meta_allof_obj": {
+                        "allOf": [{"description": "optional metadata"}],
+                        "anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]
+                    },
+                    "meta_ref_anyof": {
+                        "$ref": "#/$defs/NonEmpty",
+                        "anyOf": [{"$ref": "#/$defs/Ids"}, {"type": "null"}]
+                    },
+                    "opt_ref_empty_allof": {
+                        "$ref": "#/$defs/OptMeta",
+                        "allOf": []
+                    },
+                    "meta_ref_allof_anyof": {
+                        "$ref": "#/$defs/NonEmpty",
+                        "allOf": [{"anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]}]
+                    },
+                    "narrow_ref_obj": {
+                        "$ref": "#/$defs/ArrOrObj",
+                        "allOf": [{"type": "object", "properties": {"a": {"type": "integer"}}}]
+                    },
+                    "narrow_anyof_obj": {
+                        "allOf": [
+                            {
+                                "anyOf": [
+                                    {"type": "array", "items": {"type": "integer"}},
+                                    {"type": "object", "properties": {"a": {"type": "integer"}}}
+                                ]
+                            },
+                            {"type": "object"}
+                        ]
+                    },
+                    "narrow_sibling_anyof_obj": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "integer"}},
+                            {"type": "object", "properties": {"a": {"type": "integer"}}}
+                        ],
+                        "allOf": [{"type": "object"}]
+                    },
+                    "dead_const_anyof": {
+                        "anyOf": [
+                            {"const": "none", "properties": {"count": {"type": "string"}}},
+                            {"$ref": "#/$defs/Meta"}
+                        ]
+                    },
+                    "dead_allof_anyof": {
+                        "anyOf": [
+                            {
+                                "allOf": [
+                                    {"type": "string"},
+                                    {"type": "object", "properties": {"count": {"type": "string"}}}
+                                ]
+                            },
+                            {"$ref": "#/$defs/Meta"}
+                        ]
+                    },
+                    "dead_ref_anyof": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/Zip", "properties": {"count": {"type": "string"}}},
+                            {"$ref": "#/$defs/Meta"}
+                        ]
+                    },
+                    "empty_props_wrapper": {
+                        "type": "object",
+                        "properties": {},
+                        "anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]
+                    },
+                    "allof_empty_props_wrapper": {
+                        "allOf": [{"type": "object", "properties": {}}],
+                        "anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]
+                    },
+                    "false_items_wrapper": {
+                        "items": false,
+                        "anyOf": [{"$ref": "#/$defs/Ids"}, {"type": "null"}]
+                    },
+                    "standalone_empty_props": {"properties": {}},
+                    "standalone_false_addl": {"additionalProperties": false},
+                    "standalone_false_items": {"items": false},
+                    "standalone_empty_items": {"items": []},
+                    "standalone_empty_prefix": {"prefixItems": []}
+                }
+            }),
+        );
+        assert_eq!(
+            args,
+            json!({
+                "zip": "12345",
+                "ids": [1, 2],
+                "empty": [],
+                "meta": {"count": 7, "code": "009"},
+                "merged": {"a": 1, "b": "002"},
+                "allof_arr": [10, 20],
+                "allof_anyof_arr": [10],
+                "allof_anyof_obj": {"a": 5, "b": "006"},
+                "ref_allof": {"a": 3, "count": 4},
+                "str_narrow": "",
+                "empty_allof_matrix": [[1]],
+                "empty_allof_arr": [10],
+                "meta_allof_matrix": [[1]],
+                "meta_allof_obj": {"count": 7},
+                "meta_ref_anyof": [10],
+                "opt_ref_empty_allof": {"count": 7},
+                "meta_ref_allof_anyof": {"count": 7},
+                "narrow_ref_obj": {"a": 7},
+                "narrow_anyof_obj": {"a": 7},
+                "narrow_sibling_anyof_obj": {"a": 7},
+                "dead_const_anyof": {"count": 7, "code": "009"},
+                "dead_allof_anyof": {"count": 7, "code": "009"},
+                "dead_ref_anyof": {"count": 7, "code": "009"},
+                "empty_props_wrapper": {"count": 7, "code": "009"},
+                "allof_empty_props_wrapper": {"count": 7, "code": "009"},
+                "false_items_wrapper": [10],
+                "standalone_empty_props": {},
+                "standalone_false_addl": {},
+                "standalone_false_items": [],
+                "standalone_empty_items": [],
+                "standalone_empty_prefix": []
+            })
+        );
+
+        // Root self-reference (`"#"`) resolves recursively, string-leaf diamond `$ref` DAGs
+        // short-circuit via memoized `schema_type_mask`, and open-leaf `{}` diamond `$ref` DAGs
+        // remain bounded by `MAX_SCHEMA_WORK` inside `container()`.
+        let recursive = parse(
+            &format!(
+                "{ELEMENT}val>001{NAMESPACE}</val>{ELEMENT}child>{ELEMENT}val>002{NAMESPACE}</val>{NAMESPACE}</child>"
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "val": {"type": "integer"},
+                    "child": {"$ref": "#"}
+                }
+            }),
+        );
+        assert_eq!(recursive, json!({"val": 1, "child": {"val": 2}}));
+
+        let mut defs = serde_json::Map::new();
+        for i in 0..32 {
+            let next = format!("#/$defs/n{}", i + 1);
+            defs.insert(
+                format!("n{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+            let next_open = format!("#/$defs/o{}", i + 1);
+            defs.insert(
+                format!("o{i}"),
+                json!({"anyOf": [{"$ref": next_open}, {"$ref": next_open}]}),
+            );
+        }
+        defs.insert("n32".into(), json!({"type": "string"}));
+        defs.insert("o32".into(), json!({}));
+        defs.insert(
+            "Ids".into(),
+            json!({"type": "array", "items": {"type": "integer"}}),
+        );
+        let exhaust_branches: Vec<Value> = (0..(crate::output::tagged::MAX_SCHEMA_WORK + 64))
+            .map(|_| json!({"type": "string"}))
+            .collect();
+        let dag_schema = json!({
+            "$defs": defs,
+            "properties": {
+                "x": {"$ref": "#/$defs/n0"},
+                "mixed_dag": {"anyOf": [{"$ref": "#/$defs/n0"}, {"$ref": "#/$defs/Ids"}]},
+                "open_dag": {"$ref": "#/$defs/o0"},
+                "exhaust": {"anyOf": exhaust_branches},
+                "zip": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        let mut string_dag_work = crate::output::tagged::SchemaWork::new(Some(&dag_schema));
+        assert_eq!(
+            container(&dag_schema["properties"]["x"], &mut string_dag_work),
+            None
+        );
+        assert!(!string_dag_work.is_exhausted());
+
+        let mut mixed_dag_work = crate::output::tagged::SchemaWork::new(Some(&dag_schema));
+        assert_eq!(
+            container(&dag_schema["properties"]["mixed_dag"], &mut mixed_dag_work),
+            Some(("array", &dag_schema["$defs"]["Ids"]))
+        );
+        assert!(!mixed_dag_work.is_exhausted());
+
+        let mut work = crate::output::tagged::SchemaWork::new(Some(&dag_schema));
+        assert_eq!(
+            container(&dag_schema["properties"]["open_dag"], &mut work),
+            None
+        );
+        assert!(work.is_exhausted());
+
+        let invalid_type = json!({"type": 123, "properties": {"a": {"type": "integer"}}});
+        let mut invalid_work = crate::output::tagged::SchemaWork::new(Some(&invalid_type));
+        assert_eq!(container(&invalid_type, &mut invalid_work), None);
+        assert!(!invalid_work.is_exhausted());
+
+        // Non-empty text on `x` resolves via memoized schema_type_mask without calling container(),
+        // mixed non-container diamond DAG + array union skips the non-container branch via its
+        // memoized mask without exhausting budget, and budget-exhausting parameters (`exhaust`,
+        // and `open_dag` as a container element) placed first never poison subsequent parameters.
+        let dag = parse(
+            &format!(
+                "{ELEMENT}exhaust>123{NAMESPACE}</exhaust>\
+                 {ELEMENT}x>456{NAMESPACE}</x>\
+                 {ELEMENT}mixed_dag>{ELEMENT}item>1{NAMESPACE}</item>{NAMESPACE}</mixed_dag>\
+                 {ELEMENT}zip>12345{NAMESPACE}</zip>\
+                 {ELEMENT}tags>{ELEMENT}item>a{NAMESPACE}</item>{NAMESPACE}</tags>\
+                 {ELEMENT}extra>99{NAMESPACE}</extra>"
+            ),
+            dag_schema.clone(),
+        );
+        assert_eq!(
+            dag,
+            json!({
+                "exhaust": 123,
+                "x": "456",
+                "mixed_dag": [1],
+                "zip": "12345",
+                "tags": ["a"],
+                "extra": "99"
+            })
+        );
+
+        let dag_children = parse(
+            &format!(
+                "{ELEMENT}open_dag>{ELEMENT}item>1{NAMESPACE}</item>{NAMESPACE}</open_dag>\
+                 {ELEMENT}zip>12345{NAMESPACE}</zip>\
+                 {ELEMENT}tags>{ELEMENT}item>a{NAMESPACE}</item>{NAMESPACE}</tags>"
+            ),
+            dag_schema,
+        );
+        assert_eq!(
+            dag_children,
+            json!({"open_dag": {"item": 1}, "zip": "12345", "tags": ["a"]})
+        );
+
+        // Large $ref-free array (>12,000 elements) followed by string and array parameters.
+        let n = 15_000;
+        let mut body = String::with_capacity(n * 42 + 128);
+        body.push_str(ELEMENT);
+        body.push_str("ids>");
+        for _ in 0..n {
+            body.push_str(ELEMENT);
+            body.push_str("item>1");
+            body.push_str(NAMESPACE);
+            body.push_str("</item>");
+        }
+        body.push_str(NAMESPACE);
+        body.push_str("</ids>");
+        body.push_str(&format!(
+            "{ELEMENT}zip>12345{NAMESPACE}</zip>\
+             {ELEMENT}tags>{ELEMENT}item>a{NAMESPACE}</item>{NAMESPACE}</tags>\
+             {ELEMENT}extra>77{NAMESPACE}</extra>"
+        ));
+        let large = parse(
+            &body,
+            json!({
+                "properties": {
+                    "ids": {"type": "array", "items": {"type": "integer"}},
+                    "zip": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                }
+            }),
+        );
+        let ids = large["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), n);
+        assert_eq!(ids[0], json!(1));
+        assert_eq!(ids[n - 1], json!(1));
+        assert_eq!(large["zip"], json!("12345"));
+        assert_eq!(large["tags"], json!(["a"]));
+        assert_eq!(large["extra"], json!("77"));
     }
 }

@@ -287,6 +287,6 @@ jobs:
           FLARE_RUN_CUDA_TESTS: "1"
           FLARE_RUN_TP_CUDA_TESTS: "1"
         run: |
-          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py tests/preparation/test_peer_slab_cuda.py tests/preparation/test_compile_pool_multi_gpu_cuda.py -q
+          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py tests/preparation/test_peer_slab_cuda.py tests/preparation/test_compile_pool_multi_gpu_cuda.py tests/preparation/test_capture_collectives_cuda.py -q
           .venv/bin/python -m pytest tests/direct/test_startup_tuning_cuda.py -k "[2]" -q
           .venv/bin/torchrun --standalone --nproc_per_node=2 -m pytest tests/preparation/test_staged_compilation.py -k test_staged_compilation_tp2_distributed -q

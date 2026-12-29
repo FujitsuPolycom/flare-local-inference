@@ -108,51 +108,56 @@ impl XtmlOutput {
         let mut events = Vec::new();
         loop {
             match self.channel {
-                Channel::Reasoning | Channel::Response => {
-                    let reasoning = matches!(self.channel, Channel::Reasoning);
-                    let close = if reasoning {
-                        THINK_CLOSE
-                    } else {
-                        RESPONSE_CLOSE
-                    };
-                    // Reasoning consumes the first close delimiter. A later one that
-                    // arrives as its control tokens is protocol markup as well, so it is
-                    // dropped instead of becoming answer text. Ordinary text escapes
-                    // its `<` bytes, so only control-token text matches a raw marker.
-                    let stray = (!reasoning).then(|| self.buffer.find(THINK_CLOSE)).flatten();
-                    let boundary = self.buffer.find(close);
-                    let cut = match (boundary, stray) {
-                        (Some(boundary), Some(stray)) => Some(boundary.min(stray)),
-                        (boundary, stray) => boundary.or(stray),
-                    };
-                    let visible = cut.unwrap_or_else(|| {
-                        let held = partial(&self.buffer, close);
-                        let held = if reasoning {
-                            held
-                        } else {
-                            held.max(partial(&self.buffer, THINK_CLOSE))
-                        };
-                        self.buffer.len() - held
+                Channel::Reasoning => {
+                    let boundary = self.buffer.find(THINK_CLOSE);
+                    let visible = boundary.unwrap_or_else(|| {
+                        self.buffer.len() - partial(&self.buffer, THINK_CLOSE)
                     });
-                    let start = self.consumed_bytes();
                     let text: String = self.buffer.drain(..visible).collect();
                     if !text.is_empty() {
-                        if !reasoning { self.spans.push(Some(start..start + unescape(&text).len())); }
-                        events.push(if reasoning {
-                            Event::Reasoning(unescape(&text))
-                        } else {
-                            Event::Content(unescape(&text))
-                        });
+                        events.push(Event::Reasoning(unescape(&text)));
                     }
-                    let Some(cut) = cut else {
+                    if boundary.is_none() {
+                        break;
+                    }
+                    self.buffer.drain(..THINK_CLOSE.len());
+                    self.channel = Channel::Envelope;
+                }
+                Channel::Response => {
+                    // Ordinary text escapes every `<` byte as `&lt;`, so a raw `<` in
+                    // `self.buffer` can only originate from a genuine XTML control token.
+                    // Hold from the first raw `<` and accept only `RESPONSE_CLOSE` or a
+                    // stray `THINK_CLOSE` (dropped instead of becoming answer text); reject
+                    // any other control sequence immediately without emitting control bytes.
+                    let Some(at) = self.buffer.find('<') else {
+                        let start = self.consumed_bytes();
+                        let text = std::mem::take(&mut self.buffer);
+                        if !text.is_empty() {
+                            let unescaped = unescape(&text);
+                            self.spans.push(Some(start..start + unescaped.len()));
+                            events.push(Event::Content(unescaped));
+                        }
                         break;
                     };
-                    if stray == Some(cut) {
-                        self.buffer.drain(..THINK_CLOSE.len());
-                        continue;
+                    if at > 0 {
+                        let start = self.consumed_bytes();
+                        let text: String = self.buffer.drain(..at).collect();
+                        let unescaped = unescape(&text);
+                        self.spans.push(Some(start..start + unescaped.len()));
+                        events.push(Event::Content(unescaped));
                     }
-                    self.buffer.drain(..close.len());
-                    self.channel = Channel::Envelope;
+                    if self.buffer.starts_with(RESPONSE_CLOSE) {
+                        self.buffer.drain(..RESPONSE_CLOSE.len());
+                        self.channel = Channel::Envelope;
+                    } else if self.buffer.starts_with(THINK_CLOSE) {
+                        self.buffer.drain(..THINK_CLOSE.len());
+                    } else if RESPONSE_CLOSE.starts_with(&self.buffer)
+                        || THINK_CLOSE.starts_with(&self.buffer)
+                    {
+                        break;
+                    } else {
+                        return Err("unexpected XTML control sequence in response channel".into());
+                    }
                 }
                 Channel::Envelope => {
                     let trimmed = self.buffer.trim_start().len();
@@ -241,26 +246,68 @@ impl XtmlOutput {
         }
         if matches!(self.channel, Channel::Tools | Channel::Envelope) {
             if cause == Termination::Eos
-                && (!self.buffer.is_empty() || matches!(self.channel, Channel::Tools))
+                && (!self.buffer.is_empty()
+                    || !self.pending_text.is_empty()
+                    || !self.pending_controls.is_empty()
+                    || matches!(self.channel, Channel::Tools))
             {
                 return Err("incomplete XTML output envelope".into());
             }
             self.buffer.clear();
+            self.pending_text.clear();
+            self.pending_controls.clear();
             return Ok(Vec::new());
         }
-        self.received += self.pending_text.len();
-        self.buffer
-            .push_str(&escape(&std::mem::take(&mut self.pending_text)));
+        if matches!(self.channel, Channel::Closed) {
+            self.buffer.clear();
+            self.pending_text.clear();
+            self.pending_controls.clear();
+            return Ok(Vec::new());
+        }
+        if cause == Termination::Eos
+            && (self.buffer.contains('<') || !self.pending_controls.is_empty())
+        {
+            return Err("incomplete XTML control sequence at end of stream".into());
+        }
+        // On OutputLimit or UserStop, discard any trailing partial control token
+        // before escaping ordinary pending text so a truncated marker never leaks.
+        if let Some(marker) = self.pending_controls.front() {
+            let held = partial(&self.pending_text, marker);
+            let keep = self.pending_text.len() - held;
+            self.pending_text.truncate(keep);
+        }
         self.pending_controls.clear();
+        let truncated_control = if matches!(self.channel, Channel::Response) {
+            self.buffer
+                .find('<')
+                .map(|at| self.buffer.truncate(at))
+                .is_some()
+        } else {
+            let held = partial(&self.buffer, THINK_CLOSE);
+            if held > 0 {
+                self.buffer.truncate(self.buffer.len() - held);
+                true
+            } else {
+                false
+            }
+        };
+        if truncated_control {
+            self.pending_text.clear();
+        } else {
+            self.received += self.pending_text.len();
+            self.buffer
+                .push_str(&escape(&std::mem::take(&mut self.pending_text)));
+        }
         let start = self.consumed_bytes();
         let text = unescape(&std::mem::take(&mut self.buffer));
-        if text.is_empty() || matches!(self.channel, Channel::Closed) {
+        if text.is_empty() {
             Ok(Vec::new())
         } else {
             Ok(vec![if matches!(self.channel, Channel::Reasoning) {
                 Event::Reasoning(text)
             } else {
-                { self.spans.push(Some(start..start + text.len())); Event::Content(text) }
+                self.spans.push(Some(start..start + text.len()));
+                Event::Content(text)
             }])
         }
     }
@@ -807,5 +854,222 @@ mod tests {
                 .to_string()
                 .contains("invalid XTML JSON arguments")
         );
+    }
+
+    #[test]
+    fn response_channel_rejects_invalid_control_sequences_without_leaking_control_bytes() {
+        let markers = [(101, "<|open|>"), (102, "<|close|>"), (103, "<|sep|>")];
+        let invalid_tails = [
+            "<|close|>argument<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>v<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|close|>message<|sep|>",
+            "<|sep|>",
+            "<|close|>response!",
+        ];
+        for tail in invalid_tails {
+            let full = format!("prefix {tail}");
+            // Stream character-by-character with genuine control tokens for every marker.
+            let mut parser = XtmlOutput::new(
+                OutputConfig {
+                    structured: false,
+                    start: crate::output::tagged::OutputStart::Content,
+                    tools: vec![json!({"function":{"name":"lookup"}})],
+                },
+                markers
+                    .iter()
+                    .map(|(id, text)| (*id, (*text).into()))
+                    .collect(),
+            );
+            let mut rest = full.as_str();
+            let mut emitted = String::new();
+            let mut push_chars = |parser: &mut XtmlOutput, text: &str| -> Result<()> {
+                for ch in text.chars() {
+                    for event in parser.push(Input::Text(&ch.to_string()))? {
+                        if let Event::Content(piece) = event {
+                            emitted.push_str(&piece);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let mut error = None;
+            while !rest.is_empty() {
+                if let Some((offset, id, marker)) = markers
+                    .iter()
+                    .filter_map(|(id, marker)| {
+                        rest.find(marker).map(|offset| (offset, *id, *marker))
+                    })
+                    .min_by_key(|(offset, _, _)| *offset)
+                {
+                    if let Err(err) = push_chars(&mut parser, &rest[..offset]) {
+                        error = Some(err);
+                        break;
+                    }
+                    parser.push(Input::Token(id)).unwrap();
+                    if let Err(err) = push_chars(&mut parser, marker) {
+                        error = Some(err);
+                        break;
+                    }
+                    rest = &rest[offset + marker.len()..];
+                } else {
+                    if let Err(err) = push_chars(&mut parser, rest) {
+                        error = Some(err);
+                    }
+                    break;
+                }
+            }
+            let err = error.unwrap_or_else(|| panic!("expected error for tail {tail:?}"));
+            assert!(
+                err.to_string()
+                    .contains("unexpected XTML control sequence in response channel"),
+                "unexpected error for tail {tail:?}: {err}"
+            );
+            assert_eq!(emitted, "prefix ", "leaked control bytes for tail {tail:?}");
+        }
+    }
+
+    #[test]
+    fn response_channel_keeps_quoted_literal_markers_and_drops_stray_think_close() {
+        let markers = [(101, "<|open|>"), (102, "<|close|>"), (103, "<|sep|>")];
+        let mut parser = XtmlOutput::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![],
+            },
+            markers
+                .iter()
+                .map(|(id, text)| (*id, (*text).into()))
+                .collect(),
+        );
+        let mut output = Accumulator::new("literal-response".into());
+        let quoted = "a < b && <|close|>argument<|sep|> <|open|>tools<|sep|> <think>ok</think> ";
+        for ch in quoted.chars() {
+            output
+                .apply(parser.push(Input::Text(&ch.to_string())).unwrap())
+                .unwrap();
+        }
+        // Genuine stray `<|close|>think<|sep|>` inside response is dropped, not emitted or rejected.
+        output.apply(parser.push(Input::Token(102)).unwrap()).unwrap();
+        output.apply(parser.push(Input::Text("<|close|>")).unwrap()).unwrap();
+        output.apply(parser.push(Input::Text("think")).unwrap()).unwrap();
+        output.apply(parser.push(Input::Token(103)).unwrap()).unwrap();
+        output.apply(parser.push(Input::Text("<|sep|>")).unwrap()).unwrap();
+        let after_offset = quoted.len() + THINK_CLOSE.len();
+        let after_events = parser.push(Input::Text("after")).unwrap();
+        assert_eq!(
+            parser.content_spans(),
+            vec![Some(after_offset..after_offset + "after".len())]
+        );
+        output.apply(after_events).unwrap();
+        // Genuine `<|close|>response<|sep|><|close|>message<|sep|>` closes cleanly.
+        for (id, text) in [
+            (Some(102), "<|close|>"),
+            (None, "response"),
+            (Some(103), "<|sep|>"),
+            (Some(102), "<|close|>"),
+            (None, "message"),
+            (Some(103), "<|sep|>"),
+        ] {
+            if let Some(id) = id {
+                output.apply(parser.push(Input::Token(id)).unwrap()).unwrap();
+            }
+            output.apply(parser.push(Input::Text(text)).unwrap()).unwrap();
+        }
+        output.apply(parser.finish(Termination::Eos).unwrap()).unwrap();
+        output.finish().unwrap();
+        assert_eq!(output.message()["content"], format!("{quoted}after"));
+    }
+
+    #[test]
+    fn finish_rejects_control_residue_on_eos_and_discards_partial_controls_on_limits() {
+        let markers = [(101, "<|open|>"), (102, "<|close|>"), (103, "<|sep|>")];
+        let make = |start| {
+            XtmlOutput::new(
+                OutputConfig {
+                    structured: false,
+                    start,
+                    tools: vec![],
+                },
+                markers
+                    .iter()
+                    .map(|(id, text)| (*id, (*text).into()))
+                    .collect(),
+            )
+        };
+
+        // 1. Truncated control marker in `pending_text` (`<|cl`) inside Response.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Eos,
+        ] {
+            let mut parser = make(crate::output::tagged::OutputStart::Content);
+            let events = parser.push(Input::Text("hello")).unwrap();
+            assert_eq!(events, vec![Event::Content("hello".into())]);
+            assert!(parser.push(Input::Token(102)).unwrap().is_empty());
+            assert!(parser.push(Input::Text("<|cl")).unwrap().is_empty());
+            let result = parser.finish(cause);
+            if cause == Termination::Eos {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Vec::<Event>::new());
+            }
+        }
+
+        // 2. Truncated `<|close|>res` in `buffer` inside Response.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Eos,
+        ] {
+            let mut parser = make(crate::output::tagged::OutputStart::Content);
+            assert!(parser.push(Input::Token(102)).unwrap().is_empty());
+            assert!(parser.push(Input::Text("<|close|>res")).unwrap().is_empty());
+            let result = parser.finish(cause);
+            if cause == Termination::Eos {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Vec::<Event>::new());
+            }
+        }
+
+        // 3. Truncated `<|close|>th` in Reasoning.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Eos,
+        ] {
+            let mut parser = make(crate::output::tagged::OutputStart::Reasoning);
+            assert!(parser.push(Input::Token(102)).unwrap().is_empty());
+            assert!(parser.push(Input::Text("<|close|>th")).unwrap().is_empty());
+            let result = parser.finish(cause);
+            if cause == Termination::Eos {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Vec::<Event>::new());
+            }
+        }
+
+        // 4. Truncated control token in `pending_text` inside Envelope.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Eos,
+        ] {
+            let mut parser = make(crate::output::tagged::OutputStart::Content);
+            parser.push(Input::Token(102)).unwrap();
+            parser.push(Input::Text("<|close|>response")).unwrap();
+            parser.push(Input::Token(103)).unwrap();
+            parser.push(Input::Text("<|sep|>")).unwrap();
+            parser.push(Input::Token(101)).unwrap();
+            parser.push(Input::Text("<|op")).unwrap();
+            let result = parser.finish(cause);
+            if cause == Termination::Eos {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Vec::<Event>::new());
+            }
+        }
     }
 }

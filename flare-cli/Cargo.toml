@@ -15,6 +15,11 @@ rdma = ["flare-helios/rdma", "flare/rdma", "flare-selene-manager/rdma"]
 [profile.release]
 strip = "symbols"
 
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
 [[bin]]
 name = "flare"
 path = "src/main.rs"

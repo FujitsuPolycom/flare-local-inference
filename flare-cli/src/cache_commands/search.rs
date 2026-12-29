@@ -245,7 +245,11 @@ fn render(results: &Value, mut output: Canvas) -> String {
         if let Some(tokens) = model["context_tokens"].as_u64() {
             details.push(format!("{} tokens", thousands(tokens)));
         }
-        details.push(format!("Downloads {}", super::count(&model["downloads"])));
+        if let Some(n) = model["downloads"].as_u64() {
+            details.push(format!("Downloads {}", thousands(n)));
+        } else {
+            details.push("Downloads not tracked".to_owned());
+        }
         output.note(&details.join(" · "));
         if results["filtered"] != true {
             let mut build = Vec::new();
@@ -479,6 +483,25 @@ mod tests {
         assert_eq!(plain.matches("Hub updated").count(), 1);
         assert!(plain.contains("Only multi-GPU deployments listed"));
         assert!(plain.contains("Single-GPU support unknown"));
+    }
+
+    #[test]
+    fn json_and_plain_text_distinguish_untracked_downloads_from_zero() {
+        for (downloads, expected, label) in [
+            (None, Value::Null, "Downloads not tracked"),
+            (Some(0), json!(0), "Downloads 0"),
+            (Some(1250), json!(1250), "Downloads 1,250"),
+        ] {
+            let entry = CatalogEntry {
+                id: "publisher/core".into(),
+                downloads,
+                ..Default::default()
+            };
+            let results = report("", None, false, &[entry]);
+            assert_eq!(results["models"][0].get("downloads"), Some(&expected));
+            let plain = render(&results, Canvas::sized(80, false));
+            assert!(plain.lines().any(|line| line.trim() == label), "{plain}");
+        }
     }
 
     #[test]

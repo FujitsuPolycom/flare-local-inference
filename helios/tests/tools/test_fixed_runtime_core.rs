@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use flare_helios::{ReplayWorker, runtime_core::NativeResources};
+use flare_helios::{Error, ExecutionError, ReplayWorker, runtime_core::NativeResources};
 use serde::Deserialize;
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -54,6 +54,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .all(|byte| *byte == 0)
     );
+    // The entire transient range must stay zero outside the upload window.
+    let offset = expected.zero_reference.offset + 1;
+    let mut window = [0; 6];
+    owner.upload_at(name, offset, &[19, 8, 7, 23])?;
+    owner.download_into(name, offset - 1, &mut window)?;
+    assert_eq!(window, [0, 19, 8, 7, 23, 0]);
+    let allocation_end = transient.len();
+    owner.upload_at(name, allocation_end, &[])?;
+    owner.download_into(name, allocation_end, &mut [])?;
+    let saved = window;
+    for result in [
+        owner.upload(name, &window),
+        owner.upload_at(name, allocation_end - 1, &window),
+        owner.download_into(name, usize::MAX, &mut window),
+        owner.upload_at("unknown", 0, &[]),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::Execution(ExecutionError::Manifest(_)))
+        ));
+    }
+    assert_eq!(window, saved);
+    owner.upload_at(name, offset, &[0; 4])?;
+    assert_eq!(owner.download(name)?, transient);
     let worker = unsafe { ReplayWorker::new(owner.graph_bundle(), 1)? };
     let replay = |repetitions| -> Result<(), Box<dyn std::error::Error>> {
         let ticket = worker.submit(0, repetitions)?;
@@ -81,6 +105,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &bytes[expected.reference.offset..expected.reference.offset + expected.bytes.len()],
         &expected.bytes
     );
+    // Leave a one-byte prefix untouched and replay directly after a partial upload.
+    for value in [0x72, 0x8d] {
+        transient[end - 1] = value;
+        owner.upload_at(name, offset, &transient[offset..end])?;
+        replay(1)?;
+        let mut tail = [0; 2];
+        owner.download_into(name, end - 2, &mut tail)?;
+        assert_eq!(tail, [!value, value]);
+    }
     assert!(worker.close().drained);
     let maps = std::fs::read_to_string("/proc/self/maps")?;
     assert!(

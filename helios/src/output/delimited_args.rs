@@ -39,6 +39,9 @@ enum State {
     Content {
         ws_pos: usize,
     },
+    /// Structured prose where reasoning control tokens stay verbatim in content
+    /// while registered tool-call openers still start tool parsing.
+    StructuredProse,
     Verbatim,
     Reasoning,
     ToolName {
@@ -137,6 +140,7 @@ pub struct DelimitedArgsOutput {
     /// Raw received byte length currently represented by `self.buffer`.
     raw_buffered: usize,
     structured: bool,
+    structured_allows_tools: bool,
     parse_tools: bool,
     call_open: String,
     args_marker: String,
@@ -175,6 +179,7 @@ impl DelimitedArgsOutput {
             buffer: String::new(),
             raw_buffered: 0,
             structured: config.structured,
+            structured_allows_tools: false,
             parse_tools: !config.tools.is_empty(),
             call_open: tool.open.clone(),
             args_marker: tool.args_marker.clone(),
@@ -188,6 +193,11 @@ impl DelimitedArgsOutput {
             pending_controls: VecDeque::new(),
             pending_text: String::new(),
         }
+    }
+
+    pub fn with_structured_tools(mut self, allow: bool) -> Self {
+        self.structured_allows_tools = allow;
+        self
     }
 
     pub fn reasoning_open(&self) -> bool {
@@ -254,6 +264,49 @@ impl DelimitedArgsOutput {
         }
     }
 
+    fn flush_pending_controls(&mut self) {
+        while let Some((marker, tag)) = self.pending_controls.front().cloned() {
+            if let Some(at) = self.pending_text.find(marker.as_str()) {
+                push_escaped_into(
+                    &mut self.buffer,
+                    &mut self.raw_buffered,
+                    &self.pending_text[..at],
+                );
+                self.buffer.push('\0');
+                self.buffer.push(tag as char);
+                self.raw_buffered += marker.len();
+                self.pending_text.drain(..at + marker.len());
+                self.pending_controls.pop_front();
+            } else {
+                let keep = super::tagged::partial_marker(&self.pending_text, &[marker.as_str()]);
+                let flush = self.pending_text.len() - keep;
+                push_escaped_into(
+                    &mut self.buffer,
+                    &mut self.raw_buffered,
+                    &self.pending_text[..flush],
+                );
+                self.pending_text.drain(..flush);
+                break;
+            }
+        }
+        if self.pending_controls.is_empty() && !self.pending_text.is_empty() {
+            let tail = std::mem::take(&mut self.pending_text);
+            if self.buffer.is_empty() && !tail.as_bytes().contains(&0) {
+                self.raw_buffered = tail.len();
+                self.buffer = tail;
+            } else {
+                push_escaped_into(&mut self.buffer, &mut self.raw_buffered, &tail);
+            }
+        }
+    }
+
+    fn enter_structured_prose(&mut self) {
+        self.state = State::StructuredProse;
+        self.pending_controls
+            .retain(|(_, tag)| !matches!(*tag, TAG_THINK_OPEN | TAG_THINK_CLOSE));
+        self.flush_pending_controls();
+    }
+
     fn tag_for_marker(&self, marker: &str) -> Option<u8> {
         if marker == self.call_open {
             Some(TAG_CALL_OPEN)
@@ -317,6 +370,8 @@ impl DelimitedArgsOutput {
                     && let Some((_, marker)) =
                         self.control_tokens.iter().find(|(token, _)| *token == id)
                     && let Some(tag) = self.tag_for_marker(marker)
+                    && !(self.state == State::StructuredProse
+                        && matches!(tag, TAG_THINK_OPEN | TAG_THINK_CLOSE))
                 {
                     self.pending_controls.push_back((marker.clone(), tag));
                 }
@@ -331,40 +386,7 @@ impl DelimitedArgsOutput {
             push_escaped_into(&mut self.buffer, &mut self.raw_buffered, text);
         } else {
             self.pending_text.push_str(text);
-            while let Some((marker, tag)) = self.pending_controls.front().cloned() {
-                if let Some(at) = self.pending_text.find(marker.as_str()) {
-                    push_escaped_into(
-                        &mut self.buffer,
-                        &mut self.raw_buffered,
-                        &self.pending_text[..at],
-                    );
-                    self.buffer.push('\0');
-                    self.buffer.push(tag as char);
-                    self.raw_buffered += marker.len();
-                    self.pending_text.drain(..at + marker.len());
-                    self.pending_controls.pop_front();
-                } else {
-                    let keep =
-                        super::tagged::partial_marker(&self.pending_text, &[marker.as_str()]);
-                    let flush = self.pending_text.len() - keep;
-                    push_escaped_into(
-                        &mut self.buffer,
-                        &mut self.raw_buffered,
-                        &self.pending_text[..flush],
-                    );
-                    self.pending_text.drain(..flush);
-                    break;
-                }
-            }
-            if self.pending_controls.is_empty() && !self.pending_text.is_empty() {
-                let tail = std::mem::take(&mut self.pending_text);
-                if self.buffer.is_empty() && !tail.as_bytes().contains(&0) {
-                    self.raw_buffered = tail.len();
-                    self.buffer = tail;
-                } else {
-                    push_escaped_into(&mut self.buffer, &mut self.raw_buffered, &tail);
-                }
-            }
+            self.flush_pending_controls();
         }
         let events = self.drain()?;
         #[cfg(any(test, debug_assertions))]
@@ -392,7 +414,7 @@ impl DelimitedArgsOutput {
         }
         let mut events = self.drain()?;
         let result = match self.state {
-            State::Content { .. } | State::Verbatim => {
+            State::Content { .. } | State::StructuredProse | State::Verbatim => {
                 let len = self.buffer.len();
                 self.emit_content(len, &mut events);
                 if matches!(self.state, State::Content { .. }) {
@@ -506,7 +528,11 @@ impl DelimitedArgsOutput {
                                 .get(ws + 1)
                                 .is_some_and(|tag| *tag != 0 && wanted[..count].contains(tag));
                         if !active_tag {
-                            self.enter_verbatim();
+                            if self.structured_allows_tools && self.parse_tools {
+                                self.enter_structured_prose();
+                            } else {
+                                self.enter_verbatim();
+                            }
                             continue;
                         }
                         let tag = bytes[ws + 1];
@@ -532,6 +558,19 @@ impl DelimitedArgsOutput {
                     let len = self.buffer.len();
                     self.emit_content(len, &mut events);
                     self.state = State::Content { ws_pos: 0 };
+                    break;
+                }
+                State::StructuredProse => {
+                    if self.parse_tools
+                        && let Some((at, tag)) = self.first_tag_from(0, &[TAG_CALL_OPEN])
+                    {
+                        self.emit_content(at, &mut events);
+                        self.drain_tag(tag);
+                        self.state = State::ToolName { scan_pos: 0 };
+                        continue;
+                    }
+                    let len = self.buffer.len();
+                    self.emit_content(len, &mut events);
                     break;
                 }
                 State::Verbatim => {
@@ -1423,6 +1462,50 @@ mod tests {
         acc.apply(events).unwrap();
         acc.finish().unwrap();
         assert_eq!(acc.message()["content"], "  \n");
+    }
+
+    #[test]
+    fn structured_prose_preserves_reasoning_tokens_while_allowing_registered_tool_calls() {
+        let mut p = DelimitedArgsOutput::new(
+            OutputConfig {
+                structured: true,
+                start: OutputStart::Content,
+                tools: vec![json!({"type": "function", "function": {"name": "weather"}})],
+            },
+            &tool_spec(),
+            Some(&reasoning_spec()),
+            controls(),
+        )
+        .with_structured_tools(true);
+        let events = feed_tokens(
+            &mut p,
+            &[
+                (TOK_THINK, "[THINK]"),
+                (TOK_ORDINARY, "plan"),
+                (TOK_THINK_END, "[/THINK]"),
+                (TOK_ORDINARY, "Checking "),
+                (TOK_THINK, "[THINK]"),
+                (TOK_ORDINARY, " and "),
+                (TOK_THINK_END, "[/THINK]"),
+                (TOK_ORDINARY, " literal [TOOL_CALLS]. "),
+                (TOK_CALL_OPEN, "[TOOL_CALLS]"),
+                (TOK_ORDINARY, "weather"),
+                (TOK_ARGS, "[ARGS]"),
+                (TOK_ORDINARY, "{\"city\":\"Paris\"}"),
+            ],
+        )
+        .unwrap();
+        let mut acc = Accumulator::new("req-struct-prose".into());
+        acc.apply(events).unwrap();
+        acc.finish().unwrap();
+        let msg = acc.message();
+        assert_eq!(msg["reasoning_content"], "plan");
+        assert_eq!(
+            msg["content"],
+            "Checking [THINK] and [/THINK] literal [TOOL_CALLS]. "
+        );
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "weather");
+        assert_eq!(msg["tool_calls"][0]["function"]["arguments"], "{\"city\":\"Paris\"}");
     }
 
     #[test]

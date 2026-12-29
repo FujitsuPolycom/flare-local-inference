@@ -5771,8 +5771,12 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             }
+            let request = self.scheduler.request(handle)?;
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                if let Some(tokens) = request.admission_gpu_prefix_tokens() {
+                    self.metrics.admission_gpu_prefix(tokens);
+                }
                 incoming.record.max_tokens = incoming.prompt.max_new_tokens
                     .saturating_add(incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
             }
@@ -5791,7 +5795,7 @@ impl<'a> Worker<'a> {
                 selected_images,
                 prepared_image: None,
                 carried: parked.carried,
-                checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+                checkpoint_accounting: request.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
@@ -9224,7 +9228,7 @@ fn admit_with_host_store(
                 accounting.clone(),
             )?
             .handle;
-            // Lookups and cost histograms count once per admitted request, not per waiting probe.
+            // A scheduler assignment can still roll back during input setup.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(handle, Some(outcome)));

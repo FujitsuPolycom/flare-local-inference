@@ -64,6 +64,25 @@ def test_pyproject_tracks_flashinfer_main_and_exact_pins_main_deps():
     assert "sys_platform == 'linux'" in normalized_marker
     assert "platform_machine == 'x86_64'" in normalized_marker
     assert "platform_machine == 'aarch64'" in normalized_marker
+    # Export links fat cubins with the libnvJitLink that PyTorch and Triton load. 13.2 rejects
+    # Triton 3.8's ptxas 13.3 cubins, and versions before 13.5 drop finalized shared-memory sizes.
+    nvjitlink_re = re.compile(r"^\s*nvidia-nvjitlink==([0-9]+(?:\.[0-9]+)*)\s*;\s*(.+)$")
+    nvjitlink_matches = [
+        (tuple(int(part) for part in m.group(1).split(".")), m.group(2).replace('"', "'"))
+        for item in overrides
+        if (m := nvjitlink_re.match(item))
+    ]
+    assert len(nvjitlink_matches) == 1, f"expected one exact nvidia-nvjitlink override, got {overrides!r}"
+    nvjitlink_version, nvjitlink_marker = nvjitlink_matches[0]
+    assert nvjitlink_version >= (13, 5), f"nvidia-nvjitlink pin {nvjitlink_version} is below 13.5"
+    for clause in (
+        "sys_platform == 'linux'",
+        "platform_machine == 'x86_64'",
+        "platform_machine == 'aarch64'",
+        "sys_platform == 'win32'",
+        "platform_machine == 'AMD64'",
+    ):
+        assert clause in nvjitlink_marker
 
 
 def test_core_import_has_no_runtime_or_cuda_side_effects():
