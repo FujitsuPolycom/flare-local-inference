@@ -701,3 +701,63 @@ def test_composite_retire_and_staged_stream_reclaim_gen1_cycles_without_gen2(mon
     finally:
         if enabled:
             gc.enable()
+
+
+def test_release_pinned_capture_deduplicates_generations_and_respects_swap_guard(monkeypatch):
+    calls = []
+    monkeypatch.setattr(host_memory, "release_unused", lambda *, generation=2: calls.append(generation))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 2 * host_memory._HEADROOM_BYTES)
+    monkeypatch.setattr(host_memory, "_swap_thrash_guarded", lambda: False)
+
+    # 1. Already ran gen-2 in this capture step: return True without probing or re-collecting.
+    assert host_memory.release_pinned_capture(
+        lambda: pytest.fail("must not probe when gen-2 already ran"),
+        collected_generation=2,
+    ) is True
+    assert calls == []
+
+    # 2. Clean capture (not pinned): return False without collecting.
+    assert host_memory.release_pinned_capture(lambda: False, collected_generation=None) is False
+    assert calls == []
+
+    # 3. Uncollected gen-1 cycle cleared by first gen-1 pass: stop without gen-2.
+    pinned_state = [True]
+
+    def clear_on_gen1(*, generation=2):
+        calls.append(generation)
+        if generation >= 1:
+            pinned_state[0] = False
+
+    monkeypatch.setattr(host_memory, "release_unused", clear_on_gen1)
+    assert host_memory.release_pinned_capture(lambda: pinned_state[0], collected_generation=None) is False
+    assert calls == [1]
+
+    # 4. Uncollected gen-2 cycle without swap guard: escalate gen-1 -> gen-2.
+    calls.clear()
+    monkeypatch.setattr(host_memory, "release_unused", lambda *, generation=2: calls.append(generation))
+    assert host_memory.release_pinned_capture(lambda: True, collected_generation=None) is True
+    assert calls == [1, 2]
+
+    # 5. Low host RAM without swap guard: _effective_generation(1) resolves directly to gen-2 once.
+    calls.clear()
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+    assert host_memory.release_pinned_capture(lambda: True, collected_generation=None) is True
+    assert calls == [2]
+
+    # 6. Prior retirement already ran gen-1 (collected_generation=1): skip duplicate gen-1.
+    calls.clear()
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 2 * host_memory._HEADROOM_BYTES)
+    assert host_memory.release_pinned_capture(lambda: True, collected_generation=1) is True
+    assert calls == [2]
+
+    # 7. Swap-thrash guard active: gen-1 still runs when uncollected, but gen-2 is suppressed.
+    calls.clear()
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+    monkeypatch.setattr(host_memory, "_swap_thrash_guarded", lambda: True)
+    assert host_memory.release_pinned_capture(lambda: True, collected_generation=None) is False
+    assert calls == [1]
+
+    # 8. Swap-thrash guard active + gen-1 already ran during retirement: zero extra GC calls.
+    calls.clear()
+    assert host_memory.release_pinned_capture(lambda: True, collected_generation=1) is False
+    assert calls == []

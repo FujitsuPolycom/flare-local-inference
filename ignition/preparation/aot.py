@@ -1030,6 +1030,16 @@ def _reuse_guard_manager(guard_manager, guards_state_digest):
             package.load_guards_state = original_load_state
 
 
+def _release_retired_unused(generation: int = 1) -> int:
+    """Run ``release_unused`` for a retired forward and return the effective generation collected."""
+    if release_unused is host_memory.release_unused:
+        effective = host_memory._effective_generation(generation)
+        release_unused(generation=effective)
+        return effective
+    release_unused(generation=generation)
+    return generation
+
+
 @dataclass
 class BoundForward:
     artifact: object
@@ -1136,14 +1146,17 @@ class BoundForward:
         self.artifact = _CapturedForwardResources(backend)
         return True
 
-    def retire_after_capture(self):
+    def retire_after_capture(self) -> int | None:
         """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
         if self._retire_artifact():
             # Guard retirement runs per captured or trial forward while the full model
             # catalog stays live. Collect young and retired gen-1 cycles here (escalating
-            # to generation 2 under low host RAM unless guarded against heavy VmSwap on
-            # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
-            release_unused(generation=1)
+            # to generation 2 under low host RAM, or via host_memory.release_pinned_capture
+            # in capture_forwards when a graph-pool allocation stays pinned, both unless
+            # guarded against heavy VmSwap on > 16 GiB Linux hosts) and scan the full heap
+            # once at the phase boundary.
+            return _release_retired_unused(1)
+        return None
 
 
 def _retire_stage_bound(bound):
@@ -1515,9 +1528,10 @@ class CompiledCompositeForward:
         self.stages = ()
         return retired_any
 
-    def retire_after_capture(self, *, keep_bound_ids=None):
+    def retire_after_capture(self, *, keep_bound_ids=None) -> int | None:
         if self._retire_after_capture(keep_bound_ids=keep_bound_ids):
-            release_unused(generation=1)
+            return _release_retired_unused(1)
+        return None
 
 
 def _capture_stage_template_cache(ordered_names, compiled):
@@ -1538,17 +1552,17 @@ def _capture_stage_template_cache(ordered_names, compiled):
     )
 
 
-def _retire_composite_after_capture(composite, *, stage_cache=None, step=None):
+def _retire_composite_after_capture(composite, *, stage_cache=None, step=None) -> int | None:
     """Retire a captured forward while keeping stage templates still needed by later graphs."""
     if stage_cache is None or not isinstance(composite, CompiledCompositeForward):
-        composite.retire_after_capture()
-        return
+        return composite.retire_after_capture()
     dropped = stage_cache.pop_finished(step)
     retired_any = composite._retire_after_capture(keep_bound_ids=stage_cache.retained_ids)
     for bound in dropped:
         retired_any = _retire_stage_bound(bound) or retired_any
     if retired_any:
-        release_unused(generation=1)
+        return _release_retired_unused(1)
+    return None
 
 
 @dataclass
