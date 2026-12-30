@@ -1706,7 +1706,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
-        let kind = descriptor.kind;
+        let consumes_engram = self.local.manifest().graph_consumes_engram(graph);
         let Some(fence) = self.local.validate_submission_step(
             graph,
             uploads,
@@ -1752,7 +1752,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     // Wall time includes readiness, but the graph budget starts at commit.
                     let deadline = deadline.insert(GraphDeadline::new(dispatched));
                     deadline.promote(watchdog.graph_now(), watchdog);
-                    deadline.arm(kind, watchdog);
+                    deadline.arm(consumes_engram, watchdog);
                     exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
                 },
             )
@@ -2355,7 +2355,8 @@ fn rank_loop<E: ThreadedRankEngine>(
                 match ring.wait_decision(next_epoch, timeout)? {
                     DecisionEvent::Commit => {
                         let mut deadline = GraphDeadline::new(watchdog.graph_now());
-                        deadline.arm(executor.manifest().graphs[graph].kind, watchdog);
+                        deadline
+                            .arm(executor.manifest().graph_consumes_engram(graph), watchdog);
                         // SAFETY: Rank zero committed `next_epoch` and will not overwrite
                         // `slots[next_epoch & 1]` until `wait_peer_acks((next_epoch + 1) << 1)`,
                         // which happens strictly after this block drops `&StepSlot`.
@@ -2494,6 +2495,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
                 && a.completed == b.completed
         })
         && a.graphs.len() == b.graphs.len()
+        && (0..a.graphs.len()).all(|i| a.graph_consumes_engram(i) == b.graph_consumes_engram(i))
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
             a.name == b.name
                 && a.dtype == b.dtype
@@ -2539,6 +2541,22 @@ mod tests {
         assert!(same_layout(&a, &b));
         b.completion_token_capacity += 1;
         assert!(!same_layout(&a, &b));
+    }
+
+    #[test]
+    fn rank_layout_requires_matching_engram_graph_participation() {
+        let mut a = super::super::tests::omni_manifest();
+        let mut b = a.clone();
+        assert!(same_layout(&a, &b));
+
+        a.engram_graphs = Some(vec![1]);
+        assert!(!same_layout(&a, &b));
+
+        b.engram_graphs = Some(vec![0]);
+        assert!(!same_layout(&a, &b));
+
+        b.engram_graphs = Some(vec![1]);
+        assert!(same_layout(&a, &b));
     }
 
     #[test]

@@ -134,15 +134,16 @@ def text_inputs(kind):
 
 
 from .execution import _DIFFUSION_KINDS, _PATCH_KINDS
-_TEXT_FORWARD_KINDS = frozenset({
+_TEXT_EMBEDDING_KINDS = frozenset({
     "prefill",
     "terminal_prefill",
     "scored_prefill",
     "decode",
     "speculative",
     "mixed",
-    "resume",
 })
+_EMBEDDING_CONSUMING_KINDS = _TEXT_EMBEDDING_KINDS | {"diffusion_encode"}
+_TEXT_FORWARD_KINDS = _TEXT_EMBEDDING_KINDS | {"resume"}
 _FRAME_TELEMETRY_OUTPUT_KINDS = {
     p.TEXT_TOKENS: "completion_records",
     p.LOGPROBS: "completion_logprobs",
@@ -360,9 +361,56 @@ def patch_inputs():
     }
 
 
+def _resolve_graph_embedding_tables(signatures, embedding_tables):
+    if isinstance(embedding_tables, Mapping):
+        valid_keys = set(signatures) | _EMBEDDING_CONSUMING_KINDS
+        resolved = {}
+        for key, tables in embedding_tables.items():
+            items = list(tables)
+            if key not in valid_keys:
+                raise ValueError(
+                    f"embedding_tables key {key!r} must name a prepared graph or embedding-consuming operation"
+                )
+            if items and key in signatures and signatures[key].kind not in _EMBEDDING_CONSUMING_KINDS:
+                raise ValueError(
+                    f"embedding_tables belong only to embedding-consuming graph operations, not {signatures[key].kind!r}"
+                )
+            resolved[key] = items
+        non_empty_sets = {frozenset(items) for items in resolved.values() if items}
+        if len(non_empty_sets) > 1:
+            raise ValueError(
+                "participating graphs must declare the same embedding_tables set; "
+                "per-graph table subsets are unsupported"
+            )
+        requested_non_empty = any(resolved.values())
+
+        def resolver(name, kind):
+            return list(resolved[name]) if name in resolved else list(resolved.get(kind, ()))
+    else:
+        items = list(embedding_tables)
+        if items:
+            kinds = {sig.kind for sig in signatures.values()}
+            if (kinds & _TEXT_EMBEDDING_KINDS) and ("diffusion_encode" in kinds):
+                raise ValueError(
+                    "Omni catalogs with both text-forward and diffusion_encode graphs must pass "
+                    "embedding_tables as a per-graph or per-kind mapping"
+                )
+        requested_non_empty = bool(items)
+
+        def resolver(name, kind):
+            return list(items) if kind in _EMBEDDING_CONSUMING_KINDS else []
+
+    if requested_non_empty and not any(
+        resolver(name, sig.kind) for name, sig in signatures.items()
+    ):
+        raise ValueError("embedding_tables matched no consuming graph in the prepared catalog")
+    return resolver
+
+
 def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=None, rows=1,
                     embedding_tables=(), outputs=None, buffers=None, patch_targets=None):
     """Bind semantic uploads and outputs to the captured catalog; omitted transfers retain device bytes."""
+    embedding_tables_for = _resolve_graph_embedding_tables(signatures, embedding_tables)
     result = []
     for name, signature in signatures.items():
         kind = signature.kind
@@ -396,8 +444,7 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             state=states, tuned_bindings=[],
             state_rows_per_request=state_rows,
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
-            embedding_tables=list(embedding_tables) if kind in (
-                "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
+            embedding_tables=embedding_tables_for(name, kind),
             pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS, *_PATCH_KINDS) else None)
         if patch_targets is not None and name in patch_targets and patch_targets[name]:
             entry["patch_target"] = str(patch_targets[name])

@@ -873,14 +873,11 @@ pub(super) fn fixed_batch_staging(
     let speculative = graphs.iter().any(|g| g.kind == "speculative");
     let limits = batch_limits(graphs, speculative, 1);
     let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, &limits);
+    let explicit_consumers = crate::engram::explicit_contract_consumers(contract);
     let same_embedding = embedding_tokens.is_none_or(|tokens| {
         graphs
             .iter()
-            .filter(|g| {
-                base(g)
-                    && crate::execution::GraphKind::try_from(g.kind.as_str())
-                        .is_ok_and(crate::engram::consumes)
-            })
+            .filter(|g| base(g) && crate::engram::graph_consumes(g, explicit_consumers.as_ref()))
             .map(|g| g.packed_tokens())
             .max()
             == Some(tokens as u64)
@@ -3545,6 +3542,75 @@ mod tests {
             .map(|g| g.name.as_str())
             .collect();
         assert_eq!(kept, vec!["enc_b1_t16", "enc_b4_t32"]);
+    }
+
+    #[test]
+    fn fixed_batch_staging_tracks_per_graph_engram_consumers_for_diffusion_and_omni() {
+        use crate::model::contract::GraphOperation;
+        use crate::model::testing::graph_contract;
+
+        let make_graph = |name: &str, kind: &str, batch: u64, tokens: u64| wire::ExecutionGraph {
+            name: name.into(),
+            kind: kind.into(),
+            batch_capacity: batch,
+            token_capacity: tokens,
+            packed_token_capacity: batch * tokens,
+            ..Default::default()
+        };
+
+        let mut contract = crate::model::testing::metadata();
+        // Pure diffusion: base-batch DiffusionEncode (128) matches embedding_tokens (128) even
+        // though DiffusionDenoise and DiffusionDecode have wider token capacities (1024).
+        let diffusion_exec = wire::Execution {
+            graphs: vec![
+                make_graph("encode_b1", "diffusion_encode", 1, 128),
+                make_graph("denoise_b1", "diffusion_denoise", 1, 1024),
+                make_graph("decode_b1", "diffusion_decode", 1, 1024),
+            ],
+            ..Default::default()
+        };
+        contract.graphs = vec![
+            graph_contract("encode_b1", GraphOperation::DiffusionEncode, vec![0]),
+            graph_contract("denoise_b1", GraphOperation::DiffusionDenoise, vec![]),
+            graph_contract("decode_b1", GraphOperation::DiffusionDecode, vec![]),
+        ];
+        assert!(fixed_batch_staging(&diffusion_exec, &contract, Some(128)));
+        // Higher-batch DiffusionEncode raising total embedding_tokens to 256 cannot use fixed staging.
+        let mut batched_exec = diffusion_exec.clone();
+        batched_exec
+            .graphs
+            .push(make_graph("encode_b2", "diffusion_encode", 2, 128));
+        contract.graphs.push(graph_contract(
+            "encode_b2",
+            GraphOperation::DiffusionEncode,
+            vec![0],
+        ));
+        assert!(!fixed_batch_staging(&batched_exec, &contract, Some(256)));
+
+        // Legacy text-Engram Omni (empty embedding_tables on all graphs): wider DiffusionEncode
+        // is ignored; base-batch Prefill (64) governs fixed_batch_staging.
+        let omni_exec = wire::Execution {
+            graphs: vec![
+                make_graph("prefill_b1", "prefill", 1, 64),
+                make_graph("encode_b1", "diffusion_encode", 1, 512),
+                make_graph("denoise_b1", "diffusion_denoise", 1, 1024),
+                make_graph("decode_b1", "diffusion_decode", 1, 1024),
+            ],
+            ..Default::default()
+        };
+        contract.graphs = vec![
+            graph_contract("prefill_b1", GraphOperation::Prefill, vec![]),
+            graph_contract("encode_b1", GraphOperation::DiffusionEncode, vec![]),
+            graph_contract("denoise_b1", GraphOperation::DiffusionDenoise, vec![]),
+            graph_contract("decode_b1", GraphOperation::DiffusionDecode, vec![]),
+        ];
+        assert!(fixed_batch_staging(&omni_exec, &contract, Some(64)));
+        assert!(!fixed_batch_staging(&omni_exec, &contract, Some(512)));
+
+        // Explicit DiffusionEncode-Engram Omni: only DiffusionEncode (512) participates.
+        contract.graphs[1].embedding_tables = vec![0];
+        assert!(fixed_batch_staging(&omni_exec, &contract, Some(512)));
+        assert!(!fixed_batch_staging(&omni_exec, &contract, Some(64)));
     }
 
 }

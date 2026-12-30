@@ -30,6 +30,25 @@ pub fn binding(
     }
 }
 
+pub fn graph_contract(
+    name: &str,
+    kind: GraphOperation,
+    embedding_tables: Vec<u32>,
+) -> GraphContract {
+    GraphContract {
+        graph: name.into(),
+        kind,
+        inputs: Vec::new(),
+        state: Vec::new(),
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables,
+        pending_token: None,
+        tuned_bindings: Vec::new(),
+        outputs: Vec::new(),
+    }
+}
+
 pub fn metadata() -> PreparedContract {
     use InputIndexing::*;
     use ValueSource::*;
@@ -517,7 +536,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         graphs,
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), engram_graphs: None,
         cache: None,
         collectives: None,
         async_transfers: None,

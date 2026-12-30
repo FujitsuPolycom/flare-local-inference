@@ -727,6 +727,10 @@ pub struct ExecutionManifest {
     /// Execution stream priority hint applied when opening `model`, `copy`, `engram`, and
     /// `grammar_delivery` streams.
     pub stream_priority: crate::cuda::StreamPriority,
+    /// Explicit graph indices participating in Engram embedding-table delivery, bound from
+    /// `GraphContract.embedding_tables`. `None` preserves legacy fallback to autoregressive
+    /// text-forward graphs only (never `DiffusionEncode`).
+    pub engram_graphs: Option<Vec<usize>>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -786,6 +790,42 @@ impl ExecutionManifest {
     /// `output_samples`.
     pub fn allows_audio_output_samples(&self, graph_index: usize) -> bool {
         self.audio_output_graphs.contains(&graph_index)
+    }
+
+    /// Whether `graph_index` participates in Engram embedding-table delivery.
+    ///
+    /// When `engram_graphs` is `Some(indices)` (contract declared explicit per-graph
+    /// `embedding_tables`), only listed graphs participate. When `None` (legacy cores
+    /// whose contracts omit per-graph `embedding_tables` or unbound manifests), falls back
+    /// to autoregressive text-forward graphs only (never `DiffusionEncode`).
+    pub fn graph_consumes_engram(&self, graph_index: usize) -> bool {
+        match &self.engram_graphs {
+            Some(indices) => indices.contains(&graph_index),
+            None => self
+                .graphs
+                .get(graph_index)
+                .is_some_and(|graph| crate::engram::consumes_legacy_text(graph.kind)),
+        }
+    }
+
+    /// Populate `engram_graphs` from `GraphContract.embedding_tables` when any graph
+    /// declares explicit embedding tables; otherwise leave `None` for legacy fallback.
+    pub fn bind_engram_graphs(&mut self, contract: &crate::model::PreparedContract) {
+        let Some(consumers) = crate::engram::explicit_contract_consumers(contract) else {
+            self.engram_graphs = None;
+            return;
+        };
+        self.engram_graphs = Some(
+            self.graphs
+                .iter()
+                .enumerate()
+                .filter_map(|(graph_index, descriptor)| {
+                    consumers
+                        .contains(descriptor.name.as_str())
+                        .then_some(graph_index)
+                })
+                .collect(),
+        );
     }
 
     /// Populate `audio_output_graphs` from non-diffusion graphs declaring a standalone
@@ -1399,6 +1439,37 @@ impl ExecutionManifest {
         Ok(())
     }
 
+    fn validate_engram_graphs(&self) -> Result<()> {
+        let Some(indices) = &self.engram_graphs else {
+            return Ok(());
+        };
+        let mut seen = HashSet::with_capacity(indices.len());
+        for &graph_index in indices {
+            let graph = self.graphs.get(graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("engram_graphs references unknown graph index {graph_index}"),
+                )
+            })?;
+            if !seen.insert(graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("duplicate engram_graphs entry for graph {}", graph.name),
+                ));
+            }
+            if !crate::engram::allows_embedding_tables(graph.kind) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "engram_graphs entry {} has non-consuming graph kind {:?}",
+                        graph.name, graph.kind
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -1817,6 +1888,7 @@ impl ExecutionManifest {
         }
         self.validate_video_outputs()?;
         self.validate_audio_output_graphs()?;
+        self.validate_engram_graphs()?;
         if self.max_output_readback_bytes(true)? > isize::MAX as usize {
             return Err(Error::execution(
                 ExecutionError::Manifest,

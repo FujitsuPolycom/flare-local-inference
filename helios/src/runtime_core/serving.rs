@@ -294,6 +294,7 @@ impl NativeResources {
             video_outputs: Vec::new(),
             audio_output_graphs: Vec::new(),
             stream_priority: Default::default(),
+            engram_graphs: None,
         };
         manifest.validate()?;
         Ok(manifest)

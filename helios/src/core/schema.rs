@@ -460,14 +460,26 @@ pub enum ContractMode {
     Adapter,
 }
 
-/// Validate graph-operation modality and output-kind compatibility on a protobuf `ModelContract`.
+/// Validate graph-operation modality, output-kind, and `embedding_tables` compatibility on a
+/// protobuf `ModelContract`.
 ///
 /// Rejects contracts that mix `GraphOperation::Encode` or adapter patch operations
 /// (`PATCH_BEGIN`, `PATCH_ACCUMULATE`, `PATCH_COMMIT`) with other graph operations,
 /// non-encode graphs declaring `EMBEDDING_F32` / `SCORE_F32` outputs, `ENCODE` graphs
-/// declaring non-encode outputs, and patch graphs declaring any outputs.
+/// declaring non-encode outputs, patch graphs declaring any outputs, and non-consuming
+/// graph operations declaring non-empty `embedding_tables`.
 pub fn validate_contract_mode(
     model: &crate::runtime_core::wire::ModelContract,
+) -> Result<ContractMode> {
+    validate_contract_mode_with_tables(model, None)
+}
+
+/// Validate a protobuf `ModelContract` against graph-operation modality, output-kind,
+/// cross-graph `embedding_tables` uniformity, and—when `table_count` is known—bounds
+/// (`< table_count`) and complete `0..table_count` catalog coverage.
+pub fn validate_contract_mode_with_tables(
+    model: &crate::runtime_core::wire::ModelContract,
+    table_count: Option<usize>,
 ) -> Result<ContractMode> {
     use crate::runtime_core::wire::{GraphOperation, OutputKind};
 
@@ -571,6 +583,21 @@ pub fn validate_contract_mode(
             "every staged adapter patch_target must declare PATCH_BEGIN, PATCH_ACCUMULATE, and PATCH_COMMIT",
         ));
     }
+    crate::model::contract::validate_embedding_tables(
+        model.graphs.iter().map(|graph| {
+            let op = crate::model::contract::GraphOperation::try_from(graph.kind).ok();
+            (
+                op.is_some_and(crate::model::contract::GraphOperation::allows_embedding_tables),
+                op.map_or(
+                    graph.kind == 0,
+                    crate::model::contract::GraphOperation::consumes_legacy_text,
+                ),
+                graph.embedding_tables.as_slice(),
+            )
+        }),
+        table_count,
+    )
+    .map_err(invalid)?;
     Ok(match (has_text, has_diffusion, has_encode, has_patch) {
         (false, true, false, false) => ContractMode::DiffusionOnly,
         (true, true, false, false) => ContractMode::Omni,
@@ -716,11 +743,12 @@ pub fn validate_deployment(
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
     }
+    let table_count = body.engram.as_ref().map_or(0, |engram| engram.tables.len());
     let mode = body
         .contract
         .as_ref()
         .and_then(|contract| contract.model_contract.as_ref())
-        .map(validate_contract_mode)
+        .map(|model| validate_contract_mode_with_tables(model, Some(table_count)))
         .transpose()?
         .unwrap_or(ContractMode::Text);
     if (mode == ContractMode::Adapter) != core.adapter.is_some() {
@@ -5372,6 +5400,334 @@ mod tests {
         assert!(base_span_metadata_commitment(&extracted, "weights", 3072 - 16, 16).is_ok());
         assert!(base_span_metadata_commitment(&extracted, "weights", 3072 + 128, 16).is_ok());
         assert!(base_span_metadata_commitment(&extracted, "weights", 3072 + 127, 4).is_err());
+    }
+
+    #[test]
+    fn validate_contract_mode_permits_embedding_tables_only_on_consuming_operations() {
+        use crate::runtime_core::wire::{GraphContract, GraphOperation, ModelContract, OutputBinding, OutputKind};
+
+        let diffusion_with = |encode_tables: Vec<u32>, denoise_tables: Vec<u32>, decode_tables: Vec<u32>| {
+            ModelContract {
+                graphs: vec![
+                    GraphContract {
+                        graph: "diffusion_encode".into(),
+                        kind: GraphOperation::DiffusionEncode as i32,
+                        embedding_tables: encode_tables,
+                        ..Default::default()
+                    },
+                    GraphContract {
+                        graph: "diffusion_denoise".into(),
+                        kind: GraphOperation::DiffusionDenoise as i32,
+                        embedding_tables: denoise_tables,
+                        ..Default::default()
+                    },
+                    GraphContract {
+                        graph: "diffusion_decode".into(),
+                        kind: GraphOperation::DiffusionDecode as i32,
+                        embedding_tables: decode_tables,
+                        outputs: vec![OutputBinding {
+                            buffer: "rgb".into(),
+                            kind: OutputKind::ImageRgbU8 as i32,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }
+        };
+
+        let assert_rejected = |label: &str, model: &ModelContract| {
+            let err = validate_contract_mode(model)
+                .expect_err(&format!("{label} with embedding_tables must be rejected"))
+                .to_string();
+            assert!(
+                err.contains("embedding_tables"),
+                "{label} returned unexpected error: {err}"
+            );
+        };
+
+        assert_eq!(
+            validate_contract_mode(&diffusion_with(vec![0], vec![], vec![])).unwrap(),
+            ContractMode::DiffusionOnly
+        );
+        for (label, model) in [
+            ("DiffusionDenoise", diffusion_with(vec![], vec![0], vec![])),
+            ("DiffusionDecode", diffusion_with(vec![], vec![], vec![0])),
+        ] {
+            assert_rejected(label, &model);
+        }
+
+        // All six autoregressive text-forward consuming operations permit embedding_tables.
+        for op in [
+            GraphOperation::Prefill,
+            GraphOperation::TerminalPrefill,
+            GraphOperation::ScoredPrefill,
+            GraphOperation::Decode,
+            GraphOperation::Speculative,
+            GraphOperation::Mixed,
+        ] {
+            let model = ModelContract {
+                graphs: vec![GraphContract {
+                    graph: format!("g_{op:?}"),
+                    kind: op as i32,
+                    embedding_tables: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_contract_mode(&model).unwrap(),
+                ContractMode::Text,
+                "{op:?} must permit embedding_tables"
+            );
+        }
+
+        // Omni contracts permit modality-specific embedding_tables on text graphs, DiffusionEncode,
+        // or both when every participating graph declares the same deduplicated table set.
+        for (text_tables, diff_tables) in [
+            (vec![0], vec![]),
+            (vec![], vec![0]),
+            (vec![0, 1], vec![1, 0]),
+        ] {
+            let mut omni = diffusion_with(diff_tables, vec![], vec![]);
+            omni.graphs.push(GraphContract {
+                graph: "prefill".into(),
+                kind: GraphOperation::Prefill as i32,
+                embedding_tables: text_tables,
+                ..Default::default()
+            });
+            assert_eq!(validate_contract_mode(&omni).unwrap(), ContractMode::Omni);
+        }
+
+        // Heterogeneous per-graph embedding_tables subsets fail closed.
+        for (label, text_tables, diff_tables) in [
+            ("disjoint_omni_subsets", vec![0], vec![1]),
+            ("partial_omni_subset", vec![0, 1], vec![0]),
+        ] {
+            let mut omni = diffusion_with(diff_tables, vec![], vec![]);
+            omni.graphs.push(GraphContract {
+                graph: "prefill".into(),
+                kind: GraphOperation::Prefill as i32,
+                embedding_tables: text_tables,
+                ..Default::default()
+            });
+            assert_rejected(label, &omni);
+        }
+
+        for (op, outputs) in [
+            (GraphOperation::Unspecified, vec![]),
+            (GraphOperation::Vision, vec![]),
+            (GraphOperation::AudioEncode, vec![]),
+            (GraphOperation::Init, vec![]),
+            (GraphOperation::Restore, vec![]),
+            (GraphOperation::Snapshot, vec![]),
+            (GraphOperation::Resume, vec![]),
+            (GraphOperation::PatchBegin, vec![]),
+            (GraphOperation::PatchAccumulate, vec![]),
+            (GraphOperation::PatchCommit, vec![]),
+            (
+                GraphOperation::Encode,
+                vec![OutputBinding {
+                    buffer: "emb".into(),
+                    kind: OutputKind::EmbeddingF32 as i32,
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let model = ModelContract {
+                graphs: vec![GraphContract {
+                    graph: format!("g_{op:?}"),
+                    kind: op as i32,
+                    embedding_tables: vec![0],
+                    outputs,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_rejected(&format!("{op:?}"), &model);
+        }
+    }
+
+    #[test]
+    fn validate_deployment_and_capabilities_enforce_embedding_table_bounds_and_completeness() {
+        use crate::runtime_core::{
+            DeploymentCapabilities,
+            wire::{GraphContract, GraphOperation, ModelContract, ServingContract},
+        };
+
+        let make_engram_table = |layer: u32, payload_id: u8| wire::EngramTable {
+            layer,
+            rows: 4,
+            embedding_width: 128,
+            hash: Some(wire::EngramHash {
+                method: wire::engram_hash::Method::Identity as i32,
+                ..Default::default()
+            }),
+            weight_buffer: format!("ple_{layer}_weights"),
+            hash_buffer: format!("ple_{layer}_hashes"),
+            request_buffer: format!("ple_{layer}_requests"),
+            ready_event: format!("ple_{layer}_ready"),
+            weights: Some(use_of(payload_id, 0, 4 * 128 * 2, wire::PayloadRole::Weights)),
+            encoding: wire::engram_table::Encoding::Bf16 as i32,
+            ..Default::default()
+        };
+
+        let make_deployment = |tables: Vec<u32>, engram_count: usize| {
+            let mut payloads = Vec::new();
+            let mut engram_tables = Vec::new();
+            for i in 0..engram_count {
+                let id = 20 + i as u8;
+                payloads.push(descriptor(id, 4 * 128 * 2));
+                engram_tables.push(make_engram_table(i as u32, id));
+            }
+            let engram = (!engram_tables.is_empty()).then_some(wire::Engram {
+                compressed_vocabulary: 4,
+                pad_token_id: 0,
+                token_map: Vec::new(),
+                tables: engram_tables,
+            });
+            wire::DeploymentBody {
+                deployment_id: "dep-diffusion-engram".into(),
+                architecture: vec![12, 0],
+                ranks: vec![wire::RankCommitment {
+                    rank: 0,
+                    body_digest: vec![0x11; 32],
+                }],
+                contract: Some(ServingContract {
+                    model_contract: Some(ModelContract {
+                        version: 3,
+                        graphs: vec![GraphContract {
+                            graph: "diffusion_encode".into(),
+                            kind: GraphOperation::DiffusionEncode as i32,
+                            embedding_tables: tables,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                payloads,
+                engram,
+                ..Default::default()
+            }
+        };
+
+        let core = wire::CoreBody::default();
+        let assert_both_rejected = |label: &str, dep: &wire::DeploymentBody, needle: &str| {
+            let mut catalog = Catalog::new();
+            let err = validate_deployment(&core, dep, &mut catalog)
+                .expect_err(&format!("{label}: validate_deployment must fail"))
+                .to_string();
+            assert!(err.contains(needle), "{label}: unexpected error: {err}");
+            let cap_err = DeploymentCapabilities::from_bodies(0, "sm120", dep, &[])
+                .expect_err(&format!("{label}: DeploymentCapabilities::from_bodies must fail"))
+                .to_string();
+            assert!(
+                cap_err.contains(needle),
+                "{label}: unexpected from_bodies error: {cap_err}"
+            );
+        };
+
+        // Non-empty embedding_tables with engram: None fails closed.
+        assert_both_rejected(
+            "non_empty_without_engram",
+            &make_deployment(vec![0], 0),
+            "absent embedding-table resource",
+        );
+
+        // Out-of-range table index against a 1-table catalog fails closed.
+        assert_both_rejected(
+            "out_of_range_index",
+            &make_deployment(vec![99], 1),
+            "absent embedding-table resource",
+        );
+
+        // Partial subset and duplicate-only subset against a 2-table catalog fail closed.
+        assert_both_rejected(
+            "partial_subset",
+            &make_deployment(vec![0], 2),
+            "complete embedding-table catalog",
+        );
+        assert_both_rejected(
+            "duplicate_partial_subset",
+            &make_deployment(vec![0, 0], 2),
+            "complete embedding-table catalog",
+        );
+
+        // Diffusion-only deployment with bound tables and empty embedding_tables has zero
+        // consumers and fails closed.
+        assert_both_rejected(
+            "diffusion_only_empty_with_engram",
+            &make_deployment(vec![], 2),
+            "lacks consuming graph operations",
+        );
+
+        // Unknown non-zero graph kinds with bound tables and empty embedding_tables fail closed,
+        // while proto3-default kind == 0 remains accepted for legacy/synthetic Protobuf fixtures.
+        let mut unknown_kind_dep = make_deployment(vec![], 2);
+        unknown_kind_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![GraphContract {
+            graph: "unknown_kind".into(),
+            kind: 999,
+            embedding_tables: vec![],
+            ..Default::default()
+        }];
+        assert_both_rejected(
+            "unknown_nonzero_kind_with_engram",
+            &unknown_kind_dep,
+            "lacks consuming graph operations",
+        );
+
+        let mut proto3_default_kind_dep = make_deployment(vec![], 2);
+        proto3_default_kind_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![GraphContract {
+            graph: "legacy_default_kind".into(),
+            kind: 0,
+            embedding_tables: vec![],
+            ..Default::default()
+        }];
+
+        // Complete catalog coverage (order-independent) and unbound empty declarations pass,
+        // and legacy empty declarations pass when a text-forward or proto3-default graph is present.
+        let mut legacy_text_dep = make_deployment(vec![], 2);
+        legacy_text_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![GraphContract {
+            graph: "prefill".into(),
+            kind: GraphOperation::Prefill as i32,
+            embedding_tables: vec![],
+            ..Default::default()
+        }];
+        let mut text_core = core.clone();
+        text_core.sampling_defaults = Some(Default::default());
+        for (core_body, dep) in [
+            (&core, make_deployment(vec![1, 0], 2)),
+            (&core, make_deployment(vec![], 0)),
+            (&text_core, legacy_text_dep),
+            (&text_core, proto3_default_kind_dep),
+        ] {
+            let mut catalog = Catalog::new();
+            validate_deployment(core_body, &dep, &mut catalog).unwrap();
+            DeploymentCapabilities::from_bodies(0, "sm120", &dep, &[]).unwrap();
+        }
     }
 }
 

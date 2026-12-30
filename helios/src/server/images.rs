@@ -9019,4 +9019,125 @@ pub(crate) mod tests {
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
     }
+
+    #[tokio::test]
+    async fn server_and_model_runtime_start_reject_unbound_or_mismatched_engram_graphs() {
+        use crate::execution::GraphKind;
+        use crate::model::contract::GraphOperation;
+        use crate::scheduler::PolicyConfig;
+        use crate::server::{ModelRuntime, Server, ServerConfig};
+        use crate::{Error, ExecutionError};
+
+        let (mut manifest, mut config) = omni_manifest_and_config(2);
+        config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::DiffusionEncode)
+            .unwrap()
+            .embedding_tables = vec![0];
+        manifest.engram = Some(crate::engram::Shared::binding_fixture(1));
+
+        let prefill_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Prefill)
+            .unwrap();
+        let frontend = Arc::new(omni_jinja_frontend());
+
+        for (label, engram_graphs) in [
+            ("unbound None", None),
+            ("mismatched empty", Some(vec![])),
+            ("mismatched graph index", Some(vec![prefill_idx])),
+        ] {
+            let mut candidate = manifest.clone();
+            candidate.engram_graphs = engram_graphs;
+
+            let server_err = match unsafe {
+                Server::start(
+                    candidate.clone(),
+                    config.clone(),
+                    omni_jinja_frontend(),
+                    None,
+                    ServerConfig::default(),
+                    None,
+                )
+            } {
+                Ok(_) => panic!("expected Server::start to reject {label}"),
+                Err(err) => err,
+            };
+            assert!(server_err.drained, "Server::start {label}: expected drained");
+            assert!(
+                matches!(server_err.message, Error::Execution(ExecutionError::Manifest(_))),
+                "Server::start {label}: expected ExecutionError::Manifest, got {:?}",
+                server_err.message
+            );
+            assert!(
+                server_err
+                    .message
+                    .to_string()
+                    .contains("embedding_tables consumers are not bound in ExecutionManifest"),
+                "Server::start {label}: unexpected message: {}",
+                server_err.message
+            );
+
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let runtime_err = match ModelRuntime::start_with_executor(
+                candidate,
+                config.clone(),
+                16,
+                64,
+                frontend.clone(),
+                PolicyConfig::default(),
+                DiffusionPolicyConfig::default(),
+                move |exec_manifest| {
+                    Ok(MockOmniExecutor::new(
+                        exec_manifest,
+                        recorded,
+                        Arc::new(pattern_rgb),
+                    ))
+                },
+            ) {
+                Ok(_) => panic!("expected ModelRuntime::start_with_executor to reject {label}"),
+                Err(err) => err,
+            };
+            assert!(runtime_err.drained, "ModelRuntime {label}: expected drained");
+            assert!(
+                matches!(runtime_err.message, Error::Execution(ExecutionError::Manifest(_))),
+                "ModelRuntime {label}: expected ExecutionError::Manifest, got {:?}",
+                runtime_err.message
+            );
+            assert!(
+                runtime_err
+                    .message
+                    .to_string()
+                    .contains("embedding_tables consumers are not bound in ExecutionManifest"),
+                "ModelRuntime {label}: unexpected message: {}",
+                runtime_err.message
+            );
+        }
+
+        manifest.bind_engram_graphs(&config.contract);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let runtime = ModelRuntime::start_with_executor(
+            manifest,
+            config,
+            16,
+            64,
+            frontend,
+            PolicyConfig::default(),
+            DiffusionPolicyConfig::default(),
+            move |exec_manifest| {
+                Ok(MockOmniExecutor::new(
+                    exec_manifest,
+                    recorded,
+                    Arc::new(pattern_rgb),
+                ))
+            },
+        )
+        .unwrap();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
 }

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ExecutionManifest, GraphKind};
+use super::ExecutionManifest;
 use crate::{Error, ExecutionError, Result, cache::Fence, engram};
 
 pub(super) const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
@@ -83,8 +83,8 @@ impl GraphDeadline {
     }
 
     /// Snapshot before submission, not during preparation or on the first poll.
-    pub(super) fn arm(&mut self, kind: GraphKind, watchdog: &WatchdogState) {
-        self.reads = engram::consumes(kind).then(|| watchdog.disk_progress());
+    pub(super) fn arm(&mut self, consumes_engram: bool, watchdog: &WatchdogState) {
+        self.reads = consumes_engram.then(|| watchdog.disk_progress());
     }
 
     pub(super) fn stalled(&self, now: Instant) -> Duration {
@@ -391,17 +391,23 @@ mod tests {
     use super::*;
     use crate::engram::{Binding, Index, Shared};
 
-    #[test]
-    fn promotion_starts_fresh_stall_and_ceiling_windows_without_replaying_reads() {
+    fn watchdog_fixture(
+        mut manifest: ExecutionManifest,
+    ) -> (ExecutionManifest, Arc<engram::Stats>, WatchdogState) {
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
-        let mut manifest = crate::execution::tests::manifest();
         manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
         let watchdog = WatchdogState::for_ranks([&manifest]);
+        (manifest, stats, watchdog)
+    }
+
+    #[test]
+    fn promotion_starts_fresh_stall_and_ceiling_windows_without_replaying_reads() {
+        let (_manifest, stats, watchdog) = watchdog_fixture(crate::execution::tests::manifest());
         let timeout = Duration::from_millis(100);
         let start = Instant::now();
         let mut tail = GraphDeadline::new(start);
-        tail.arm(GraphKind::Prefill, &watchdog);
+        tail.arm(true, &watchdog);
         stats.record_disk_progress(1);
         assert!(tail.observe_disk(start + timeout / 2, timeout, &watchdog));
         stats.record_disk_progress(1);
@@ -421,11 +427,7 @@ mod tests {
 
     #[test]
     fn only_fresh_disk_completions_renew_a_live_graph() {
-        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
-        let stats = shared.stats();
-        let mut manifest = crate::execution::tests::manifest();
-        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
-        let watchdog = WatchdogState::for_ranks([&manifest]);
+        let (_manifest, stats, watchdog) = watchdog_fixture(crate::execution::tests::manifest());
         let activity = || watchdog.activity.0.load(Ordering::Acquire);
         let start = Instant::now();
         let timeout = Duration::from_millis(100);
@@ -433,7 +435,7 @@ mod tests {
         let mut deadline = GraphDeadline::new(start);
         stats.record_disk_progress(50);
         assert!(!deadline.observe_disk(at(1), timeout, &watchdog));
-        deadline.arm(GraphKind::Prefill, &watchdog);
+        deadline.arm(true, &watchdog);
         assert!(!deadline.observe_disk(at(2), timeout, &watchdog));
         assert_eq!(activity(), 0);
         stats.record_disk_progress(1);
@@ -447,7 +449,7 @@ mod tests {
         assert_eq!(activity(), 1);
 
         let mut continuous = GraphDeadline::new(start);
-        continuous.arm(GraphKind::Decode, &watchdog);
+        continuous.arm(true, &watchdog);
         for tick in 1..10 {
             stats.record_disk_progress(1);
             assert!(continuous.observe_disk(at(50 * tick), timeout, &watchdog));
@@ -459,5 +461,38 @@ mod tests {
         assert!(!continuous.observe_disk(at(500), timeout, &watchdog));
         assert_eq!(continuous.renew(at(501), timeout, &watchdog), RenewOutcome::Expired);
         assert_eq!(activity(), before);
+    }
+
+    #[test]
+    fn graph_deadline_arms_disk_progress_per_graph_for_diffusion_and_omni() {
+        let (mut manifest, stats, watchdog) =
+            watchdog_fixture(crate::execution::tests::omni_manifest());
+
+        let start = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // Legacy text-Engram Omni (engram_graphs = None): Prefill renews, DiffusionEncode does not.
+        let mut legacy_encode = GraphDeadline::new(start);
+        legacy_encode.arm(manifest.graph_consumes_engram(1), &watchdog);
+        stats.record_disk_progress(1);
+        assert!(!legacy_encode.observe_disk(at(60), timeout, &watchdog));
+        assert_eq!(legacy_encode.renew(at(60), timeout, &watchdog), RenewOutcome::Ineligible);
+
+        // Explicit DiffusionEncode-Engram: only DiffusionEncode renews; Prefill/Denoise/Decode do not.
+        manifest.engram_graphs = Some(vec![1]);
+        let mut active_encode = GraphDeadline::new(start);
+        active_encode.arm(manifest.graph_consumes_engram(1), &watchdog);
+        stats.record_disk_progress(1);
+        assert!(active_encode.observe_disk(at(60), timeout, &watchdog));
+        assert!(!active_encode.expired(at(120), timeout));
+
+        for graph_idx in [0, 2, 3] {
+            let mut deadline = GraphDeadline::new(start);
+            deadline.arm(manifest.graph_consumes_engram(graph_idx), &watchdog);
+            stats.record_disk_progress(1);
+            assert!(!deadline.observe_disk(at(60), timeout, &watchdog));
+            assert_eq!(deadline.renew(at(60), timeout, &watchdog), RenewOutcome::Ineligible);
+        }
     }
 }

@@ -853,6 +853,15 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, range.end as usize);
         }
     }
+    if (0..manifest.graphs.len()).any(|i| {
+        manifest.graph_consumes_engram(i)
+            != crate::engram::consumes_legacy_text(manifest.graphs[i].kind)
+    }) {
+        string(&mut bytes, "engram_graphs");
+        for i in 0..manifest.graphs.len() {
+            number(&mut bytes, usize::from(manifest.graph_consumes_engram(i)));
+        }
+    }
     bytes
 }
 

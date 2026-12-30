@@ -396,6 +396,21 @@
     covered by scheduler/API and lifecycle tests, and the corresponding
     `designed, not implemented` marker in helios/model-contract.md is removed.
 
+[ ] Qualify live GPU export (`ignition export`) and serving (`flare run`) of
+    offloaded `EmbeddingTables` on `DIFFUSION_ENCODE` graphs (pure-diffusion and
+    Omni cores, single-rank and tensor-parallel, GPU-hash `request_buffer` mode
+    under `flare run` plus host-hash `Requests::Host` mode via direct
+    `GraphExecutor` / `PreparedTables::bind` diagnostics) on SM120/SM121
+    hardware, plus `aarch64` (SM121/GB10, SM103/Grace) and Windows build and CPU
+    test parity. Per-graph contract/schema validation,
+    whole-catalog checks, memory/staging planning, transport readiness,
+    multi-rank layout agreement, disk-progress watchdog renewal, and
+    `DiffusionRuntime` Prometheus metrics are implemented and covered by Linux
+    x86_64 CPU tests. Close when a pure-diffusion or Omni core with
+    `DIFFUSION_ENCODE` `embedding_tables` exports and serves on SM120/SM121
+    with verified numerical output and clean shutdown, and `aarch64`/Windows
+    crate builds and CPU tests pass.
+
 [ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
     `--sleep-on-idle`, and `--wake-on-request`) for pure-diffusion runtimes
     (`ServingRuntime::Diffusion`) against a full exported pure-diffusion core on

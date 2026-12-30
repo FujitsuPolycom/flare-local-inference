@@ -955,7 +955,12 @@ pub(crate) fn finish_rank(
         .max()
         .unwrap_or(0);
     if let Some(server) = request.server.as_ref() {
-        let assets = serving_metadata(&mut output.index, server)?;
+        let assets = serving_metadata_with_tables(
+            &mut output.index,
+            server,
+            (request.rank == 0 || request.core_data.is_some())
+                .then(|| core_data_table_count(request)),
+        )?;
         let progress = if request.rank == 0 {
             helios_core::startup::StartupProgress::stderr_rows()
         } else {
@@ -1507,9 +1512,23 @@ fn validate_sampling(value: &serde_json::Value) -> super::Result<()> {
     Ok(())
 }
 
+fn core_data_table_count(request: &CaptureRequest) -> usize {
+    request
+        .core_data
+        .as_ref()
+        .and_then(|data| data.get("tables"))
+        .and_then(|value| value.as_array())
+        .map_or(0, Vec::len)
+}
+
 pub(crate) fn validate_metadata(request: &CaptureRequest) -> super::Result<()> {
     if let Some(server) = request.server.as_ref() {
-        serving_metadata(&mut Default::default(), server)?;
+        serving_metadata_with_tables(
+            &mut Default::default(),
+            server,
+            (request.rank == 0 || request.core_data.is_some())
+                .then(|| core_data_table_count(request)),
+        )?;
     }
     Ok(())
 }
@@ -1517,6 +1536,15 @@ pub(crate) fn validate_metadata(request: &CaptureRequest) -> super::Result<()> {
 pub(crate) fn serving_metadata(
     index: &mut super::wire::ModelIndex,
     server: &serde_json::Value,
+) -> super::Result<serde_json::Map<String, serde_json::Value>> {
+    let table_count = index.engram.as_ref().map_or(0, |e| e.tables.len());
+    serving_metadata_with_tables(index, server, Some(table_count))
+}
+
+fn serving_metadata_with_tables(
+    index: &mut super::wire::ModelIndex,
+    server: &serde_json::Value,
+    table_count: Option<usize>,
 ) -> super::Result<serde_json::Map<String, serde_json::Value>> {
     use super::wire;
     let mut server = server
@@ -1560,7 +1588,9 @@ pub(crate) fn serving_metadata(
     let mode = contract
         .model_contract
         .as_ref()
-        .map(helios_core::core::schema::validate_contract_mode)
+        .map(|model| {
+            helios_core::core::schema::validate_contract_mode_with_tables(model, table_count)
+        })
         .transpose()
         .map_err(|error| super::invalid(error.to_string()))?
         .unwrap_or(helios_core::core::schema::ContractMode::Text);
@@ -3520,6 +3550,327 @@ mod asset_tests {
         let mut without_adapter = valid_server.clone();
         without_adapter.as_object_mut().unwrap().remove("adapter");
         assert!(super::serving_metadata(&mut index, &without_adapter).is_err());
+    }
+
+    #[test]
+    fn validate_metadata_and_serving_metadata_enforce_embedding_tables() {
+        use super::{CaptureRequest, serving_metadata, validate_metadata};
+        let make_server = |embedding_tables: &[u32]| {
+            serde_json::json!({
+                "model_id": "test/diffusion-engram",
+                "identity": "0000000000000000000000000000000000000000000000000000000000000000",
+                "max_sequence_tokens": 512,
+                "prefill_chunk_size": 0,
+                "pages": 0,
+                "state_rows": 2,
+                "snapshots": 0,
+                "page_tokens": 0,
+                "assets": {"tokenizer": {"text": "{}"}},
+                "frontend": {
+                    "tokenizer": {"eos_token": "</s>"},
+                    "prompt_encoder": "PROMPT_RAW_TEXT",
+                    "eos_token_ids": []
+                },
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 0,
+                    "input_vocabulary": 32000,
+                    "cache": {"page_tokens": 0, "regions": [], "page_tables": []},
+                    "iteration_bounds": {"default_steps": 4, "min_steps": 1, "max_steps": 8},
+                    "graphs": [{
+                        "graph": "encode_b1",
+                        "kind": "DIFFUSION_ENCODE",
+                        "embedding_tables": embedding_tables,
+                        "state_rows_per_request": 1
+                    }]
+                }
+            })
+        };
+        let make_request =
+            |embedding_tables: &[u32], core_data: Option<serde_json::Value>, sources: bool| {
+                serde_json::from_value::<CaptureRequest>(serde_json::json!({
+                    "path": "core",
+                    "context": 0,
+                    "graphs": [],
+                    "allocations": [],
+                    "server": make_server(embedding_tables),
+                    "core_data": core_data,
+                    "sources": sources,
+                }))
+                .unwrap()
+            };
+
+        // Complete catalogs pass in both direct publication and staged-sources modes.
+        for sources in [false, true] {
+            validate_metadata(&make_request(&[], None, sources)).unwrap();
+            validate_metadata(&make_request(
+                &[0],
+                Some(serde_json::json!({"tables": [{}]})),
+                sources,
+            ))
+            .unwrap();
+            validate_metadata(&make_request(
+                &[1, 0],
+                Some(serde_json::json!({"tables": [{}, {}]})),
+                sources,
+            ))
+            .unwrap();
+
+            // Absent core_data rejects non-empty embedding_tables before capture (including sources=true).
+            let err = validate_metadata(&make_request(&[0], None, sources))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("absent embedding-table resource"), "{err}");
+
+            // Out-of-range table index fails closed.
+            let err = validate_metadata(&make_request(
+                &[1],
+                Some(serde_json::json!({"tables": [{}]})),
+                sources,
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("absent embedding-table resource"), "{err}");
+
+            // Partial subset fails closed.
+            let err = validate_metadata(&make_request(
+                &[0],
+                Some(serde_json::json!({"tables": [{}, {}]})),
+                sources,
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("complete embedding-table catalog"), "{err}");
+
+            // Diffusion-only core_data tables with empty embedding_tables has zero consumers.
+            let err = validate_metadata(&make_request(
+                &[],
+                Some(serde_json::json!({"tables": [{}]})),
+                sources,
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("lacks consuming graph operations"), "{err}");
+        }
+
+        // 2-arg serving_metadata (used by export_serving) propagates index.engram table counts.
+        let make_index = |engram_count: usize| super::super::wire::ModelIndex {
+            engram: (engram_count > 0).then(|| super::super::wire::Engram {
+                tables: (0..engram_count)
+                    .map(|_| super::super::wire::EngramTable::default())
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        serving_metadata(&mut make_index(0), &make_server(&[])).unwrap();
+        serving_metadata(&mut make_index(2), &make_server(&[1, 0])).unwrap();
+        let err = serving_metadata(&mut make_index(0), &make_server(&[0]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("absent embedding-table resource"), "{err}");
+        let err = serving_metadata(&mut make_index(2), &make_server(&[0]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("complete embedding-table catalog"), "{err}");
+        let err = serving_metadata(&mut make_index(1), &make_server(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lacks consuming graph operations"), "{err}");
+
+        // Peer ranks (rank > 0) carry core_data: None during single-host TP export because
+        // offloaded tables are stored once on rank 0; validate_metadata accepts valid
+        // non-empty embedding_tables while still rejecting non-consuming operations and
+        // heterogeneous subsets across graphs.
+        let make_peer_request = |server: serde_json::Value| {
+            serde_json::from_value::<CaptureRequest>(serde_json::json!({
+                "path": "core",
+                "context": 0,
+                "rank": 1,
+                "world_size": 2,
+                "graphs": [],
+                "allocations": [],
+                "server": server,
+                "core_data": null,
+                "sources": true,
+            }))
+            .unwrap()
+        };
+        validate_metadata(&make_peer_request(make_server(&[0]))).unwrap();
+
+        let peer_text = serde_json::json!({
+            "model_id": "test/text-engram",
+            "frontend": {"eos_token_ids": [1]},
+            "sampling_defaults": {
+                "seed": 0, "temperature": 1.0, "top_k": -1, "top_p": 1.0,
+                "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                "frequency_penalty": 0.0
+            },
+            "assets": {"chat_template": "t", "tokenizer": "k"},
+            "model_contract": {
+                "version": 3,
+                "vocabulary": 32000,
+                "cache": {"page_tokens": 16, "regions": [], "page_tables": []},
+                "graphs": [{
+                    "graph": "prefill_b1",
+                    "kind": "PREFILL",
+                    "embedding_tables": [0],
+                    "state_rows_per_request": 1
+                }]
+            }
+        });
+        validate_metadata(&make_peer_request(peer_text)).unwrap();
+
+        let mut peer_non_consuming = make_server(&[0]);
+        peer_non_consuming["model_contract"]["graphs"] = serde_json::json!([{
+            "graph": "denoise_b1",
+            "kind": "DIFFUSION_DENOISE",
+            "embedding_tables": [0],
+            "state_rows_per_request": 1
+        }]);
+        let err = validate_metadata(&make_peer_request(peer_non_consuming))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("embedding-consuming graph operations"), "{err}");
+
+        let mut peer_heterogeneous = make_server(&[0]);
+        peer_heterogeneous["model_contract"]["graphs"] = serde_json::json!([
+            {
+                "graph": "encode_b1",
+                "kind": "DIFFUSION_ENCODE",
+                "embedding_tables": [0],
+                "state_rows_per_request": 1
+            },
+            {
+                "graph": "encode_b2",
+                "kind": "DIFFUSION_ENCODE",
+                "embedding_tables": [1],
+                "state_rows_per_request": 1
+            }
+        ]);
+        let err = validate_metadata(&make_peer_request(peer_heterogeneous))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("same embedding_tables set"), "{err}");
+    }
+
+    #[test]
+    fn finish_rank_validates_embedding_tables_on_rank_zero_and_peer_ranks() {
+        use super::{CaptureRequest, finish_rank};
+        let make_server = |kind: &str, embedding_tables: &[u32]| {
+            serde_json::json!({
+                "model_id": "test/diffusion-engram",
+                "identity": "0000000000000000000000000000000000000000000000000000000000000000",
+                "max_sequence_tokens": 512,
+                "prefill_chunk_size": 0,
+                "pages": 0,
+                "state_rows": 2,
+                "snapshots": 0,
+                "page_tokens": 0,
+                "assets": {"tokenizer": {"text": "{}"}},
+                "frontend": {
+                    "tokenizer": {"eos_token": "</s>"},
+                    "prompt_encoder": "PROMPT_RAW_TEXT",
+                    "eos_token_ids": []
+                },
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 0,
+                    "input_vocabulary": 32000,
+                    "cache": {"page_tokens": 0, "regions": [], "page_tables": []},
+                    "iteration_bounds": {"default_steps": 4, "min_steps": 1, "max_steps": 8},
+                    "graphs": [{
+                        "graph": "diffusion_b1",
+                        "kind": kind,
+                        "embedding_tables": embedding_tables,
+                        "state_rows_per_request": 1
+                    }]
+                }
+            })
+        };
+        let make_request =
+            |rank: usize, world_size: usize, kind: &str, core_data: Option<serde_json::Value>| {
+                serde_json::from_value::<CaptureRequest>(serde_json::json!({
+                    "path": "core",
+                    "context": 0,
+                    "rank": rank,
+                    "world_size": world_size,
+                    "graphs": [],
+                    "allocations": [],
+                    "server": make_server(kind, &[0]),
+                    "core_data": core_data,
+                }))
+                .unwrap()
+            };
+        let make_output = |staging: std::path::PathBuf| super::super::RankOutput {
+            hardware: None,
+            payload_leases: Default::default(),
+            index: super::super::wire::ModelIndex {
+                version: 4,
+                ..Default::default()
+            },
+            allocations: vec![],
+            payload: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: Some(staging),
+            weight_payload: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+        };
+
+        // Rank 0: matching 1-table core_data succeeds and populates output.index.engram.
+        let stage_ok = tempfile::tempdir().unwrap();
+        let mut output_ok = make_output(stage_ok.path().to_path_buf());
+        finish_rank(
+            &make_request(
+                0,
+                1,
+                "DIFFUSION_ENCODE",
+                Some(serde_json::json!({"tables": [{}]})),
+            ),
+            &mut output_ok,
+        )
+        .unwrap();
+        assert_eq!(output_ok.index.engram.as_ref().unwrap().tables.len(), 1);
+        assert_eq!(output_ok.index.assets.len(), 1);
+
+        // Rank 0: absent or partial core_data fails closed before mutating assets or engram.
+        for (core_data, expected) in [
+            (None, "absent embedding-table resource"),
+            (
+                Some(serde_json::json!({"tables": [{}, {}]})),
+                "complete embedding-table catalog",
+            ),
+        ] {
+            let stage = tempfile::tempdir().unwrap();
+            let mut output = make_output(stage.path().to_path_buf());
+            let err = finish_rank(&make_request(0, 1, "DIFFUSION_ENCODE", core_data), &mut output)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+            assert!(output.index.assets.is_empty());
+            assert!(output.index.engram.is_none());
+        }
+
+        // Peer rank (rank 1 of 2, core_data: null): DIFFUSION_ENCODE succeeds without local
+        // engram tables, while non-consuming DIFFUSION_DENOISE fails closed without mutating
+        // assets.
+        let stage_peer_ok = tempfile::tempdir().unwrap();
+        let mut peer_ok = make_output(stage_peer_ok.path().to_path_buf());
+        finish_rank(&make_request(1, 2, "DIFFUSION_ENCODE", None), &mut peer_ok).unwrap();
+        assert!(peer_ok.index.engram.is_none());
+        assert_eq!(peer_ok.index.assets.len(), 1);
+
+        let stage_peer_bad = tempfile::tempdir().unwrap();
+        let mut peer_bad = make_output(stage_peer_bad.path().to_path_buf());
+        let err = finish_rank(&make_request(1, 2, "DIFFUSION_DENOISE", None), &mut peer_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("embedding-consuming graph operations"), "{err}");
+        assert!(peer_bad.index.assets.is_empty());
+        assert!(peer_bad.index.engram.is_none());
     }
 }
 

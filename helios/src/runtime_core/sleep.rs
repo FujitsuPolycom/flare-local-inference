@@ -9280,6 +9280,7 @@ stamp:
                 video_outputs: vec![],
                 audio_output_graphs: vec![],
                 stream_priority: Default::default(),
+                engram_graphs: None,
                 offload: None,
             };
             manifest.validate().unwrap();

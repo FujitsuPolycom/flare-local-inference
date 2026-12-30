@@ -45,6 +45,35 @@ fn rank_layout_includes_resolved_completion_capacity() {
 }
 
 #[test]
+fn rank_layout_checks_engram_graph_participation_without_changing_legacy_digest() {
+    let legacy = crate::execution::tests::omni_manifest();
+    let legacy_bytes = layout(&legacy);
+    // Legacy engram_graphs = None produces no trailing engram_graphs marker.
+    assert!(!legacy_bytes.windows(b"engram_graphs".len()).any(|w| w == b"engram_graphs"));
+
+    // Legacy-equivalent explicit participation (Prefill only) preserves the pre-change HELLO digest.
+    let mut prefill_only = legacy.clone();
+    prefill_only.engram_graphs = Some(vec![0]);
+    assert_eq!(layout(&prefill_only), legacy_bytes);
+
+    // Non-legacy participation (DiffusionEncode) appends engram_graphs and rejects mismatched peers.
+    let mut encode_only = legacy.clone();
+    encode_only.engram_graphs = Some(vec![1]);
+    let mut encode_peer = legacy.clone();
+    encode_peer.engram_graphs = Some(vec![1]);
+    assert_eq!(layout(&encode_only), layout(&encode_peer));
+    assert_ne!(layout(&encode_only), layout(&prefill_only));
+
+    // Order of indices in engram_graphs does not change the layout digest.
+    let mut both_ab = legacy.clone();
+    both_ab.engram_graphs = Some(vec![0, 1]);
+    let mut both_ba = legacy;
+    both_ba.engram_graphs = Some(vec![1, 0]);
+    assert_eq!(layout(&both_ab), layout(&both_ba));
+    assert_ne!(layout(&both_ab), legacy_bytes);
+}
+
+#[test]
 fn rank_layout_requires_equal_cache_capacities_and_snapshot_exclusions() {
     let mut manifest = super::super::tests::manifest();
     let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
@@ -1944,20 +1973,41 @@ mod coordinator_tests {
     }
 
     fn exercise_disk_deadline(source: Option<usize>, complete: bool, tail: Option<GraphKind>) {
+        exercise_disk_deadline_on(
+            || {
+                let mut manifest = crate::execution::tests::manifest();
+                manifest.graphs[0].kind = GraphKind::Prefill;
+                if let Some(kind) = tail {
+                    let mut graph = manifest.graphs[0].clone();
+                    graph.kind = kind;
+                    graph.name = format!("{kind:?}");
+                    manifest.graphs.push(graph);
+                }
+                manifest
+            },
+            0,
+            |_| source,
+            source.is_some(),
+            complete,
+            tail.is_some(),
+        );
+    }
+
+    fn exercise_disk_deadline_on(
+        make_manifest: impl Fn() -> ExecutionManifest,
+        graph: usize,
+        source: impl Fn(usize) -> Option<usize>,
+        expect_renewal: bool,
+        complete: bool,
+        has_tail: bool,
+    ) {
         use crate::engram::{Binding, Index, Shared};
 
         let timeout = Duration::from_millis(800);
         let release = Arc::new(AtomicU64::new(0));
         let barrier = Arc::new(Barrier::new(2));
         let engine = || {
-            let mut manifest = crate::execution::tests::manifest();
-            manifest.graphs[0].kind = GraphKind::Prefill;
-            if let Some(kind) = tail {
-                let mut graph = manifest.graphs[0].clone();
-                graph.kind = kind;
-                graph.name = format!("{kind:?}");
-                manifest.graphs.push(graph);
-            }
+            let mut manifest = make_manifest();
             let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
             let stats = shared.stats();
             manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
@@ -1986,15 +2036,15 @@ mod coordinator_tests {
         let handle = spawn_peer(peer, peer_stream, peer_watchdog.clone(), peer_timeout);
         coord.timeout = timeout;
         let limit = Instant::now() + Duration::from_secs(10);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(graph, &[], false).unwrap(), Some(Fence(1)));
         while !coord.pending[0].committed {
             assert!(Instant::now() < limit, "peer did not commit");
             assert!(coord.poll().unwrap().is_none());
             std::thread::yield_now();
         }
-        if tail.is_some() {
-            let graph = coord.local.manifest.graphs.len() - 1;
-            assert_eq!(coord.submit_step(graph, &[], false, false).unwrap(), Some(Fence(2)));
+        if has_tail {
+            let tail_graph = coord.local.manifest.graphs.len() - 1;
+            assert_eq!(coord.submit_step(tail_graph, &[], false, false).unwrap(), Some(Fence(2)));
             while !coord.pending[1].committed {
                 assert!(Instant::now() < limit, "tail did not commit");
                 assert!(coord.poll().unwrap().is_none());
@@ -2003,16 +2053,18 @@ mod coordinator_tests {
         }
         let activity = |wd: &WatchdogState| wd.activity.0.load(Ordering::Acquire);
         let tick = timeout / 4;
-        let end = if complete { 6 } else if source.is_some() { 20 } else { 4 };
-        for _ in 1..end {
+        let end = if complete { 6 } else if expect_renewal { 20 } else { 4 };
+        for step in 1..end {
             let root_before = activity(&coord.watchdog_state);
             let peer_before = activity(&peer_watchdog);
             *clock.lock().unwrap() += tick;
-            let Some(rank) = source else {
+            if let Some(rank) = source(step) {
+                stats[rank].record_disk_progress(1);
+            }
+            if !expect_renewal {
                 assert!(coord.poll().unwrap().is_none());
                 continue;
-            };
-            stats[rank].record_disk_progress(1);
+            }
             loop {
                 assert!(coord.poll().unwrap().is_none());
                 if activity(&coord.watchdog_state) > root_before && activity(&peer_watchdog) > peer_before {
@@ -2024,18 +2076,20 @@ mod coordinator_tests {
         }
         *clock.lock().unwrap() += tick;
         if complete {
-            let reports = coord.pending[0].peer_results[0].progress_sequence;
-            if source == Some(1) {
-                assert_eq!(stats[0].disk_progress(), 0);
-                assert_eq!(reports, 5);
-            } else {
-                assert_eq!(reports, 0, "rank zero progress must not echo");
-            }
+            let expected_root = (1..end).filter(|&s| source(s) == Some(0)).count() as u64;
+            let expected_peer = (1..end).filter(|&s| source(s) == Some(1)).count() as u64;
+            assert_eq!(stats[0].disk_progress(), expected_root);
+            assert_eq!(
+                coord.pending[0].peer_results[0].progress_sequence,
+                expected_peer,
+                "rank zero progress must not echo"
+            );
             release.store(1, Ordering::Release);
             let frame = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
             assert_eq!(frame.fence, Fence(1));
+            assert_eq!(frame.graph_index, graph);
             assert_eq!(frame.timing.wall_ns, (tick * 6).as_nanos() as u64);
-            if tail.is_some() {
+            if has_tail {
                 *clock.lock().unwrap() += tick * 2;
                 assert!(coord.poll().unwrap().is_none());
                 release.store(2, Ordering::Release);
@@ -2060,6 +2114,27 @@ mod coordinator_tests {
     #[test]
     fn rank_zero_disk_progress_keeps_the_peer_waiting_for_completion() {
         exercise_disk_deadline(Some(0), true, None);
+    }
+
+    #[test]
+    fn diffusion_encode_disk_progress_renews_coordinator_and_peer_only_when_bound() {
+        for (explicit_bind, expect_complete) in [(true, true), (false, false)] {
+            exercise_disk_deadline_on(
+                || {
+                    let mut manifest = crate::execution::tests::omni_manifest();
+                    manifest.graphs[0].kind = GraphKind::Prefill;
+                    if explicit_bind {
+                        manifest.engram_graphs = Some(vec![1]);
+                    }
+                    manifest
+                },
+                1,
+                |step| Some(step % 2),
+                explicit_bind,
+                expect_complete,
+                false,
+            );
+        }
     }
 
     #[test]
@@ -2230,7 +2305,7 @@ mod coordinator_tests {
         assert!(report(&mut started, &fresh).unwrap().is_none());
         assert_eq!(started[0].coordinator_sequence, 1);
         assert!(started[0].progress.deadline.expired(late, TIMEOUT));
-        started[0].progress.deadline.arm(GraphKind::Init, &watchdog);
+        started[0].progress.deadline.arm(false, &watchdog);
         assert!(report(&mut started, &fresh).is_err());
         started.clear();
         assert!(report(&mut started, &progress_packet(Fence(1), 0, 2)).unwrap().is_none());
@@ -7362,7 +7437,7 @@ mod handoff_perf_tests {
         let start = Instant::now();
         let timeout = Duration::from_millis(80);
         let mut progress = FrameProgress::new(start);
-        progress.deadline.arm(crate::execution::GraphKind::Prefill, &wd);
+        progress.deadline.arm(true, &wd);
 
         // Emit one pre-promotion report (sequence = 1), then record stale peer sources.
         progress.sources.record_peer(0);

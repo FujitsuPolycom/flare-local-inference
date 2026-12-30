@@ -474,6 +474,23 @@ before execution so transport completion decoding accepts non-negative
 continuing to reject nonzero field 7 on all other graphs and on inactive or
 error lanes.
 
+When a `ModelContract` declares non-empty `embedding_tables` on any consuming
+graph, `ExecutionManifest::bind_engram_graphs` records the matching execution
+graph indices in `ExecutionManifest.engram_graphs` (`Some(Vec<usize>)`); when
+every graph leaves `embedding_tables` empty, `engram_graphs` remains `None` and
+`ExecutionManifest::graph_consumes_engram` falls back to autoregressive
+text-forward graphs only (never `DiffusionEncode`). `ExecutionManifest::validate`
+checks that every index in `engram_graphs` is in bounds, unique, and refers to an
+embedding-consuming graph kind (`Prefill`, `TerminalPrefill`, `ScoredPrefill`,
+`Decode`, `Speculative`, `Mixed`, or `DiffusionEncode`), while `Bootstrap::load`,
+Heliopause contract binding, `PreparedTables::bind`, and runtime startup fail
+closed whenever a bound embedding catalog has zero consuming execution graphs
+(including when manifest graph selection prunes every declared consumer). On
+multi-rank deployments, `ThreadedExecutor` compares per-graph
+`graph_consumes_engram` agreement across ranks, and `TensorParallelExecutor`
+appends an `engram_graphs` layout section to `HELLO` whenever any graph's
+participation differs from the legacy text-forward default.
+
 On a multi-rank deployment (`world_size > 1`), a binding with
 `rank_zero_only = false` is copied on every rank, and rank zero verifies the
 copies against each other before publishing the frame. `ThreadedExecutor`

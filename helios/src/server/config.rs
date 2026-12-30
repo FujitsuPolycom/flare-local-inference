@@ -172,6 +172,11 @@ impl Bootstrap {
         Self::load_with_preloaded(json, manifest, None)
     }
 
+    /// Bind `manifest.engram_graphs` from the validated `model_contract`.
+    pub fn bind_engram_graphs(&self, manifest: &mut ExecutionManifest) {
+        manifest.bind_engram_graphs(&self.model.contract);
+    }
+
     pub(crate) fn load_with_preloaded(
         json: &str,
         manifest: &ExecutionManifest,
@@ -391,10 +396,32 @@ impl Bootstrap {
                 })?),
             },
         };
+        let engram_table_count = manifest
+            .engram
+            .as_ref()
+            .map_or(0, crate::engram::Binding::table_count);
+        crate::model::contract::validate_contract_embedding_tables(
+            &model.contract,
+            engram_table_count,
+        )?;
+        let had_explicit_consumers =
+            crate::engram::explicit_contract_consumers(&model.contract).is_some();
         model
             .contract
             .graphs
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
+        if had_explicit_consumers
+            && crate::engram::explicit_contract_consumers(&model.contract).is_none()
+        {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::Manifest,
+                "bound embedding catalog has no consuming graph after manifest graph selection",
+            ));
+        }
+        crate::model::contract::validate_contract_embedding_tables(
+            &model.contract,
+            engram_table_count,
+        )?;
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
         if let Some(value) = object
@@ -2425,57 +2452,61 @@ mod tests {
         assert!(wrong_proc_err.contains("max-side patch-merge"), "{wrong_proc_err}");
     }
 
-    #[test]
-    fn bootstrap_applies_and_validates_core_parameter_defaults() {
-        use crate::execution::ExecutionManifest;
-        use crate::model::contract::{
-            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ValueSource,
-        };
-        use serde_json::json;
-        use sha2::{Digest, Sha256};
-        use std::collections::BTreeMap;
-        use std::path::PathBuf;
+    struct BootstrapFixture {
+        _dir: std::path::PathBuf,
+        tokenizer_asset: serde_json::Value,
+        template_asset: serde_json::Value,
+    }
 
-        struct FixtureDirectory(PathBuf);
-        impl Drop for FixtureDirectory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+    impl Drop for BootstrapFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self._dir);
+        }
+    }
+
+    impl BootstrapFixture {
+        fn new(prefix: &str) -> Self {
+            use serde_json::json;
+            use sha2::{Digest, Sha256};
+
+            static SERIAL: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "flare-{prefix}-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let vocab: tokenizers::models::bpe::Vocab = (0..128)
+                .map(|id| ((id as u8 as char).to_string(), id))
+                .collect();
+            let tokenizer = tokenizers::Tokenizer::new(
+                tokenizers::models::bpe::BPE::builder()
+                    .vocab_and_merges(vocab, vec![])
+                    .build()
+                    .unwrap(),
+            );
+            let asset = |name: &str, bytes: &[u8]| {
+                let path = dir.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+            };
+            let tokenizer_asset = asset(
+                "tokenizer.json",
+                tokenizer.to_string(false).unwrap().as_bytes(),
+            );
+            let template_asset =
+                asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+            Self {
+                _dir: dir,
+                tokenizer_asset,
+                template_asset,
             }
         }
-        let directory = FixtureDirectory(std::env::temp_dir().join(format!(
-            "flare-bootstrap-core-params-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-        std::fs::create_dir(&directory.0).unwrap();
-        let vocab: tokenizers::models::bpe::Vocab = (0..128)
-            .map(|id| ((id as u8 as char).to_string(), id))
-            .collect();
-        let tokenizer = tokenizers::Tokenizer::new(
-            tokenizers::models::bpe::BPE::builder()
-                .vocab_and_merges(vocab, vec![])
-                .build()
-                .unwrap(),
-        );
-        let tokenizer_bytes = tokenizer.to_string(false).unwrap().into_bytes();
-        let tokenizer_path = directory.0.join("tokenizer.json");
-        std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
-        let tokenizer_asset = json!({
-            "path": tokenizer_path,
-            "sha256": format!("{:x}", Sha256::digest(&tokenizer_bytes))
-        });
-        let template_bytes = b"{% mark %}{{ messages[0].content }}";
-        let template_path = directory.0.join("chat_template.jinja");
-        std::fs::write(&template_path, template_bytes).unwrap();
-        let template_asset = json!({
-            "path": template_path,
-            "sha256": format!("{:x}", Sha256::digest(template_bytes))
-        });
 
-        let make_fixture = |with_params: bool| {
+        fn base_model() -> ModelConfig {
+            use crate::model::contract::GraphOperation;
+
             let mut model =
                 crate::frontend::test_support::model_config(crate::model::testing::metadata());
             model.prepared_sequence_tokens = 2048;
@@ -2492,6 +2523,45 @@ mod tests {
                 graph.kind != GraphOperation::Speculative
                     && graph.graph.split('-').nth(1) == Some("1")
             });
+            model
+        }
+
+        fn config_json(
+            &self,
+            model_id: &str,
+            model: &ModelConfig,
+            contract: &crate::model::PreparedContract,
+        ) -> serde_json::Value {
+            serde_json::json!({
+                "identity": "11".repeat(32),
+                "model_id": model_id,
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "model_contract": contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+                "assets": {
+                    "tokenizer": self.tokenizer_asset,
+                    "chat_template": self.template_asset,
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn bootstrap_applies_and_validates_core_parameter_defaults() {
+        use crate::execution::ExecutionManifest;
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, InputIndexing, ValueSource,
+        };
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let fixture = BootstrapFixture::new("bootstrap-core-params");
+        let make_fixture = |with_params: bool| {
+            let mut model = BootstrapFixture::base_model();
             if with_params {
                 model.contract.core_parameters = vec![
                     CoreParameter {
@@ -2526,18 +2596,7 @@ mod tests {
             for (index, graph) in manifest.graphs.iter_mut().enumerate() {
                 graph.handle = index + 1;
             }
-            let config = json!({
-                "identity": "11".repeat(32),
-                "model_id": "bootstrap-core-params",
-                "max_sequence_tokens": model.prepared_sequence_tokens,
-                "prefill_chunk_size": model.limits.prefill_chunk_size,
-                "pages": model.limits.pages,
-                "snapshots": model.limits.snapshots,
-                "model_contract": model.contract,
-                "sampling_defaults": model.sampling_defaults,
-                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
-                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset}
-            });
+            let config = fixture.config_json("bootstrap-core-params", &model, &model.contract);
             (config, manifest)
         };
 
@@ -2785,6 +2844,160 @@ mod tests {
                 .to_string();
             assert!(err.contains("does not support video"), "{err}");
         }
+    }
+
+    #[test]
+    fn bootstrap_load_validates_pruned_embedding_tables_and_preserves_explicit_consumers() {
+        use crate::model::contract::GraphOperation;
+
+        let fixture = BootstrapFixture::new("bootstrap-engram");
+        let mut model = BootstrapFixture::base_model();
+        for graph in &mut model.contract.graphs {
+            graph.embedding_tables.clear();
+        }
+        let mut manifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        crate::model::catalog::validate(&model, &manifest).unwrap();
+
+        let make_config = |contract: &crate::model::PreparedContract| {
+            fixture
+                .config_json("bootstrap-engram", &model, contract)
+                .to_string()
+        };
+        let with_binding = |table_count: usize| {
+            let mut bound = manifest.clone();
+            bound.engram = Some(crate::engram::Shared::binding_fixture(table_count));
+            bound
+        };
+        let manifest_1 = with_binding(1);
+        let manifest_2 = with_binding(2);
+
+        let text_manifest_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| crate::engram::consumes_legacy_text(g.kind))
+            .expect("test manifest must include a text-forward graph");
+        let text_contract_idx = model
+            .contract
+            .graphs
+            .iter()
+            .position(|g| g.kind.allows_embedding_tables())
+            .expect("test contract must include an embedding-consuming text graph");
+
+        // Legacy contract (no explicit embedding_tables): bind_engram_graphs keeps None fallback.
+        let legacy_loaded = Bootstrap::load(&make_config(&model.contract), &manifest).unwrap();
+        let mut legacy_manifest = manifest.clone();
+        legacy_loaded.bind_engram_graphs(&mut legacy_manifest);
+        assert_eq!(legacy_manifest.engram_graphs, None);
+        assert!(legacy_manifest.graph_consumes_engram(text_manifest_idx));
+
+        // Explicit Omni contract where the only consuming graph (`diffusion_encode`) is pruned
+        // out of `manifest.graphs`: fail closed instead of leaving a bound catalog with zero
+        // consumers or falling back to legacy text-forward delivery.
+        let mut pruned_explicit = model.contract.clone();
+        pruned_explicit.graphs.push(crate::model::testing::graph_contract(
+            "diffusion_encode",
+            GraphOperation::DiffusionEncode,
+            vec![0],
+        ));
+        let err = Bootstrap::load(&make_config(&pruned_explicit), &manifest_1)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("bound embedding catalog has no consuming graph"),
+            "{err}"
+        );
+
+        // Unbound manifest (engram: None) and bound tables reject absent, out-of-range, and
+        // partial pruned subsets, and reject a complete catalog whose sole consumer is pruned.
+        let err = Bootstrap::load(&make_config(&pruned_explicit), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("absent embedding-table resource"), "{err}");
+
+        let err = Bootstrap::load(&make_config(&pruned_explicit), &manifest_2)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("complete embedding-table catalog"), "{err}");
+
+        let mut pruned_oob = model.contract.clone();
+        pruned_oob.graphs.push(crate::model::testing::graph_contract(
+            "diffusion_encode",
+            GraphOperation::DiffusionEncode,
+            vec![1],
+        ));
+        let err = Bootstrap::load(&make_config(&pruned_oob), &manifest_1)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("absent embedding-table resource"), "{err}");
+
+        let mut pruned_complete_two = model.contract.clone();
+        pruned_complete_two.graphs.push(crate::model::testing::graph_contract(
+            "diffusion_encode",
+            GraphOperation::DiffusionEncode,
+            vec![1, 0],
+        ));
+        let err = Bootstrap::load(&make_config(&pruned_complete_two), &manifest_2)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("bound embedding catalog has no consuming graph"),
+            "{err}"
+        );
+
+        // When a surviving graph still declares the complete catalog alongside a pruned consumer,
+        // Bootstrap::load succeeds and bind_engram_graphs binds the surviving consumer only.
+        let mut surviving_complete_two = pruned_complete_two;
+        surviving_complete_two.graphs[text_contract_idx].embedding_tables = vec![1, 0];
+        let surviving_loaded =
+            Bootstrap::load(&make_config(&surviving_complete_two), &manifest_2).unwrap();
+        let mut surviving_manifest = manifest_2.clone();
+        surviving_loaded.bind_engram_graphs(&mut surviving_manifest);
+        surviving_manifest.validate().unwrap();
+        let expected_idx = surviving_manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == surviving_complete_two.graphs[text_contract_idx].graph)
+            .unwrap();
+        assert_eq!(surviving_manifest.engram_graphs, Some(vec![expected_idx]));
+        assert!(surviving_manifest.graph_consumes_engram(expected_idx));
+
+        // Pruned non-consuming graph declaring embedding_tables fails closed before pruning.
+        let mut pruned_non_consuming = model.contract.clone();
+        pruned_non_consuming.graphs.push(crate::model::testing::graph_contract(
+            "diffusion_denoise",
+            GraphOperation::DiffusionDenoise,
+            vec![0],
+        ));
+        let err = Bootstrap::load(&make_config(&pruned_non_consuming), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("embedding_tables belong only to embedding-consuming"),
+            "{err}"
+        );
+
+        // Pruned graph declaring a heterogeneous embedding_tables subset fails closed before pruning.
+        let mut pruned_heterogeneous = model.contract.clone();
+        pruned_heterogeneous.graphs[text_contract_idx].embedding_tables = vec![0];
+        pruned_heterogeneous.graphs.push(crate::model::testing::graph_contract(
+            "diffusion_encode",
+            GraphOperation::DiffusionEncode,
+            vec![1],
+        ));
+        let err = Bootstrap::load(&make_config(&pruned_heterogeneous), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("same embedding_tables set"), "{err}");
     }
 
     #[test]

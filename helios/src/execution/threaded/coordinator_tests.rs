@@ -557,7 +557,9 @@ fn disk_ranks(
     disk_ranks_with_delays(partitioned, timeout, Duration::ZERO, Duration::ZERO)
 }
 
-pub(super) fn disk_ranks_with_delays(
+fn disk_ranks_with_manifest(
+    make_manifest: impl Fn() -> ExecutionManifest,
+    submit_graph: usize,
     partitioned: bool,
     timeout: Duration,
     ready_delay: Duration,
@@ -572,11 +574,7 @@ pub(super) fn disk_ranks_with_delays(
     let other = if partitioned { group() } else { root.clone() };
     let stats = [root.stats(), other.stats()];
     let rank = |shared, rank| {
-        let mut manifest = test_manifest();
-        let mut init = manifest.graphs[0].clone();
-        init.kind = GraphKind::Init;
-        init.name = "init".into();
-        manifest.graphs.push(init);
+        let mut manifest = make_manifest();
         manifest.engram = Some(Binding { shared, rank, events: vec![] });
         let (mut engine, _) = FakeRankEngine::new(manifest, release.clone());
         let barrier = barrier.clone();
@@ -604,8 +602,31 @@ pub(super) fn disk_ranks_with_delays(
     }
     let mut coord = spawn_coordinator(local, vec![peer], timeout);
     coord.watchdog_state.graph_clock.set(clock).unwrap();
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit_step(submit_graph, &[], false, false).unwrap(), Some(Fence(1)));
     (coord, stats, release)
+}
+
+pub(super) fn disk_ranks_with_delays(
+    partitioned: bool,
+    timeout: Duration,
+    ready_delay: Duration,
+    decision_delay: Duration,
+) -> (ThreadedCoordinator<FakeRankEngine>, [Arc<crate::engram::Stats>; 2], Arc<AtomicU64>) {
+    disk_ranks_with_manifest(
+        || {
+            let mut manifest = test_manifest();
+            let mut init = manifest.graphs[0].clone();
+            init.kind = GraphKind::Init;
+            init.name = "init".into();
+            manifest.graphs.push(init);
+            manifest
+        },
+        0,
+        partitioned,
+        timeout,
+        ready_delay,
+        decision_delay,
+    )
 }
 
 pub(super) fn advance_disk(
@@ -664,6 +685,53 @@ fn threaded_disk_progress_keeps_a_queued_init_alive_until_promotion() {
     assert_eq!(tail.fence, Fence(2));
     assert_eq!(tail.timing.wall_ns, (timeout * 2).as_nanos() as u64);
     assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_diffusion_encode_disk_progress_renews_coordinator_and_peer_only_when_bound() {
+    let timeout = Duration::from_millis(200);
+    for (explicit_bind, expect_complete) in [(true, true), (false, false)] {
+        let (mut coord, stats, release) = disk_ranks_with_manifest(
+            || {
+                let mut manifest = super::super::tests::omni_manifest();
+                manifest.graphs[0].kind = GraphKind::Prefill;
+                if explicit_bind {
+                    manifest.engram_graphs = Some(vec![1]);
+                }
+                manifest
+            },
+            1,
+            false,
+            timeout,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let clock = coord.watchdog_state.graph_clock.get().unwrap().clone();
+        let stats = &stats[0];
+
+        let tick = timeout / 4;
+        if expect_complete {
+            for _ in 0..6 {
+                advance_disk(&mut coord, stats, tick);
+            }
+            release.store(1, Ordering::Release);
+            let frame = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+            assert_eq!(frame.fence, Fence(1));
+            assert_eq!(frame.graph_index, 1);
+        } else {
+            for step in 1..4 {
+                *clock.lock().unwrap() += tick;
+                stats.record_disk_progress(1);
+                assert!(coord.poll().unwrap().is_none(), "unexpected expiry at step {step}");
+            }
+            *clock.lock().unwrap() += tick;
+            stats.record_disk_progress(1);
+            assert_err_contains(coord.poll(), "deadline expired");
+        }
+        let shutdown = coord.close();
+        assert_eq!(shutdown.drained, expect_complete, "{shutdown:?}");
+        assert_eq!(shutdown.error.is_none(), expect_complete, "{shutdown:?}");
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const EXECUTABLE_OFFSET: usize = 64;
 
-struct Fixture {
+pub(in crate::runtime_core) struct Fixture {
     path: PathBuf,
     directory: Option<PathBuf>,
     envelope: wire::ProtectedIndex,
@@ -229,6 +229,21 @@ impl Fixture {
     }
     fn verify(&self) -> Result<LegacyVerified> {
         LegacyVerified::open(&self.path, std::slice::from_ref(&self.publisher), None)
+    }
+
+    pub(in crate::runtime_core) fn authorized_with(
+        mutate: impl FnOnce(&mut wire::ModelIndex),
+    ) -> (Self, AuthorizedCore) {
+        let fixture = Self::new(6, 64);
+        let mut authorized = fixture
+            .verify()
+            .unwrap()
+            .authorize(&fixture.publisher.namespace, false)
+            .unwrap();
+        if let AuthorizedKind::Legacy { ref mut index, .. } = authorized.kind {
+            mutate(index);
+        }
+        (fixture, authorized)
     }
     fn read(&self) -> Result<Vec<u8>> {
         let authorized = self.verify()?.authorize(&self.publisher.namespace, false)?;

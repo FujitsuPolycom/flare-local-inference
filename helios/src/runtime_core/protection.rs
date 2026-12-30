@@ -2146,7 +2146,7 @@ impl Read for EncryptedResourceReader {
 
 #[cfg(test)]
 #[path = "protection/legacy_tests.rs"]
-mod legacy_tests;
+pub(super) mod legacy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2933,6 +2933,12 @@ impl PayloadVerifiedCore {
         let Some(catalog) = descriptor.engram else {
             return Ok(Vec::new());
         };
+        let explicit_consumers = self
+            .verified
+            .deployment()
+            .and_then(|d| d.contract.as_ref())
+            .and_then(|c| c.model_contract.as_ref())
+            .and_then(|m| crate::engram::explicit_wire_consumers(&m.graphs));
         let mut prefetch = vec![None; catalog.tables.len()];
         super::model::embedding_groups(&self.cores, |local, core| {
             super::engram::decode_with_locations(
@@ -2940,6 +2946,7 @@ impl PayloadVerifiedCore {
                 core,
                 local,
                 self.cores.len(),
+                explicit_consumers.as_ref(),
                 &mut prefetch,
                 |span| {
                     let idx = self
@@ -7444,5 +7451,267 @@ mod payload_core_tests {
         assert_eq!(authorized.identity().unwrap().tensor_parallel, 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_core_serving_profile_decodes_diffusion_encode_embedding_groups() {
+        use crate::runtime_core::wire as rwire;
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publishers = vec![Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        }];
+
+        let publish_case = |suffix: &str, include_wider_prefill: bool, encode_tables: Vec<u32>| {
+            let root = std::env::temp_dir().join(format!(
+                "flare-diff-engram-profile-{}-{suffix}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let guard = TempDirGuard(root.clone());
+            let use_of = |id: PayloadId, nbytes: u64, role: pw::PayloadRole| pw::PayloadUse {
+                slice: Some(pw::PayloadSlice {
+                    payload_id: id.as_bytes().to_vec(),
+                    offset: 0,
+                    nbytes,
+                }),
+                role: role as i32,
+            };
+            let payload = |name: &str, bytes: &[u8], role: pw::PayloadRole| {
+                let path = write(&root, &name.replace('/', "-"), bytes);
+                let id = PayloadId::of(bytes);
+                (
+                    id,
+                    bytes.len() as u64,
+                    PublishPayload {
+                        role,
+                        relative: name.into(),
+                        source: crate::core::export::pin_file(&path, bytes.len() as u64)
+                            .unwrap()
+                            .into(),
+                        id,
+                        tensor: None,
+                    },
+                )
+            };
+            let cubin = write(&root, "k.plain", b"fake cubin");
+            let graph = write(&root, "g.plain", b"fake graph");
+            let (asset_id, asset_len, mut asset_payload) = payload(
+                "assets/tokenizer.safetensors",
+                b"tokenizer payload",
+                pw::PayloadRole::Frontend,
+            );
+            asset_payload.relative.clear();
+            asset_payload.tensor = Some("frontend.tokenizer".into());
+            let (weight_id, weight_len, weight_payload) = payload(
+                "weights/rank-0.safetensors",
+                b"rank 0 weights",
+                pw::PayloadRole::Weights,
+            );
+
+            let rows = 8u64;
+            let width = 8u32;
+            let row_bytes = width as u64 * 2;
+            let encode_tokens = 16u64;
+            let (emb_id, emb_len, emb_payload) = payload(
+                "engram/embed-weights.safetensors",
+                &vec![0u8; (rows * row_bytes) as usize],
+                pw::PayloadRole::Weights,
+            );
+
+            let mut body = rank_body("sm120-tp1", 0, weight_id.as_bytes(), weight_len);
+            body.events.push("embed_ready".into());
+            body.allocations.push(pw::Allocation {
+                name: "embed_req_alloc".into(),
+                nbytes: 4096,
+                alignment: 4096,
+                address: Some(0x20_0000),
+                memory: rwire::Memory::MappedHost as i32,
+                sizing: None,
+                relocations: vec![],
+            });
+            let mut exec_graphs = vec![rwire::ExecutionGraph {
+                name: "diffusion_encode_16".into(),
+                kind: "diffusion_encode".into(),
+                batch_capacity: 1,
+                token_capacity: encode_tokens,
+                packed_token_capacity: encode_tokens,
+                ..Default::default()
+            }];
+            let mut contract_graphs = vec![rwire::GraphContract {
+                graph: "diffusion_encode_16".into(),
+                kind: rwire::GraphOperation::DiffusionEncode as i32,
+                embedding_tables: encode_tables,
+                ..Default::default()
+            }];
+            if include_wider_prefill {
+                exec_graphs.push(rwire::ExecutionGraph {
+                    name: "prefill_256".into(),
+                    kind: "prefill".into(),
+                    batch_capacity: 1,
+                    token_capacity: 256,
+                    packed_token_capacity: 256,
+                    ..Default::default()
+                });
+                contract_graphs.push(rwire::GraphContract {
+                    graph: "prefill_256".into(),
+                    kind: rwire::GraphOperation::Prefill as i32,
+                    embedding_tables: vec![],
+                    ..Default::default()
+                });
+            }
+            body.execution = Some(rwire::Execution {
+                abi_version: 2,
+                max_active: 1,
+                buffers: vec![
+                    rwire::Buffer {
+                        name: "embed_hashes".into(),
+                        dtype: "int64".into(),
+                        shape: vec![encode_tokens, 1],
+                        strides: vec![1, 1],
+                        nbytes: encode_tokens * 8,
+                        reference: None,
+                    },
+                    rwire::Buffer {
+                        name: "embed_weights".into(),
+                        dtype: "uint8".into(),
+                        shape: vec![encode_tokens, row_bytes],
+                        strides: vec![row_bytes, 1],
+                        nbytes: encode_tokens * row_bytes,
+                        reference: None,
+                    },
+                    rwire::Buffer {
+                        name: "embed_requests".into(),
+                        dtype: "int64".into(),
+                        shape: vec![encode_tokens + 1],
+                        strides: vec![1],
+                        nbytes: (encode_tokens + 1) * 8,
+                        reference: Some(rwire::Reference {
+                            allocation: "embed_req_alloc".into(),
+                            offset: 0,
+                        }),
+                    },
+                ],
+                graphs: exec_graphs,
+                ..Default::default()
+            });
+
+            let engram = pw::Engram {
+                token_map: vec![],
+                pad_token_id: 0,
+                compressed_vocabulary: rows as u32,
+                tables: vec![pw::EngramTable {
+                    layer: 0,
+                    rows,
+                    embedding_width: width,
+                    scale_block: 0,
+                    weights: Some(use_of(emb_id, emb_len, pw::PayloadRole::Weights)),
+                    hash: Some(pw::EngramHash {
+                        method: pw::engram_hash::Method::Identity as i32,
+                        ..Default::default()
+                    }),
+                    weight_buffer: "embed_weights".into(),
+                    hash_buffer: "embed_hashes".into(),
+                    request_buffer: "embed_requests".into(),
+                    ready_event: "embed_ready".into(),
+                    encoding: pw::engram_table::Encoding::Bf16 as i32,
+                    global_scale: 0.0,
+                    ..Default::default()
+                }],
+            };
+            let request = PublishRequest {
+                core: pw::CoreBody {
+                    format_version: 1,
+                    core_id: [19u8; 32].to_vec(),
+                    model_identity: "diff-engram-model".into(),
+                    hardware_identity: "sm120".into(),
+                    publisher: Some(pw::PublisherMetadata {
+                        namespace: "example".into(),
+                        official_source: "https://huggingface.co/example/model".into(),
+                        development: false,
+                        license_name: "Example".into(),
+                        license_link: String::new(),
+                        ranks: 0,
+                    }),
+                    frontend: Some(rwire::FrontendSettings::default()),
+                    sampling_defaults: Some(rwire::DefaultSamplingParameters::default()),
+                    assets: vec![pw::FrontendAsset {
+                        name: "tokenizer".into(),
+                        payload: Some(use_of(asset_id, asset_len, pw::PayloadRole::Frontend)),
+                        sha256: asset_id.as_bytes().to_vec(),
+                    }],
+                    ..Default::default()
+                },
+                payloads: vec![asset_payload],
+                deployments: vec![PublishDeployment {
+                    body: pw::DeploymentBody {
+                        deployment_id: "sm120-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(rwire::ServingContract {
+                            model_contract: Some(rwire::ModelContract {
+                                graphs: contract_graphs,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        engram: Some(engram),
+                        ..Default::default()
+                    },
+                    payloads: vec![emb_payload],
+                    ranks: vec![PublishRank {
+                        body,
+                        payloads: vec![weight_payload],
+                        resources: vec![
+                            PublishResource {
+                                kind: pw::ExecutableKind::Cubin,
+                                path: cubin,
+                                nbytes: 10,
+                            },
+                            PublishResource {
+                                kind: pw::ExecutableKind::Graph,
+                                path: graph,
+                                nbytes: 10,
+                            },
+                        ],
+                    }],
+                }],
+                core_id: [19u8; 32],
+                public_key,
+                accepted: "example".into(),
+                no_weights: false,
+            };
+            let out = root.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            export::publish(&request, &key, Destination::Directory(&out)).map(|_| (guard, out))
+        };
+
+        // Pure-diffusion and Omni cores declaring embedding_tables on DiffusionEncode(16) decode
+        // against DiffusionEncode(16) rather than failing buffer geometry on wider Prefill(256).
+        for (suffix, include_wider_prefill) in [("pure", false), ("omni", true)] {
+            let (_guard, out) = publish_case(suffix, include_wider_prefill, vec![0]).unwrap();
+            let verified = VerifiedCore::open(&out, &publishers, None).unwrap();
+            let profile = verified.serving_profile().unwrap();
+            assert_eq!(profile.embedding_groups.len(), 1);
+            assert_eq!(profile.embedding_groups[0].0.tables.len(), 1);
+            assert_eq!(profile.embedding_groups[0].0.tables[0].heads, 1);
+        }
+
+        // Pure-diffusion core omitting embedding_tables fails closed at publish time
+        // (legacy fallback never opts DiffusionEncode in).
+        {
+            let err = publish_case("legacy", false, vec![])
+                .err()
+                .expect("legacy pure-diffusion core must not opt DiffusionEncode in")
+                .to_string();
+            assert!(err.contains("lacks consuming graph operations"), "{err}");
+        }
     }
 }

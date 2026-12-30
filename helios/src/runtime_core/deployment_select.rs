@@ -76,7 +76,7 @@ pub struct EngramRankBytes {
 
 /// Per-rank static, runtime-sized memory, and SM-requirement profile extracted from one
 /// authenticated `RankBody`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RankMemoryProfile {
     pub rank: u32,
     pub fixed_device_bytes: u64,
@@ -218,8 +218,14 @@ impl DeploymentCapabilities {
         let architecture = [deployment.architecture[0], deployment.architecture[1]];
         let contract = deployment.contract.as_ref();
         let model_contract = contract.and_then(|c| c.model_contract.as_ref());
+        let table_count = deployment
+            .engram
+            .as_ref()
+            .map_or(0, |engram| engram.tables.len());
         let mode = model_contract
-            .map(crate::core::schema::validate_contract_mode)
+            .map(|model| {
+                crate::core::schema::validate_contract_mode_with_tables(model, Some(table_count))
+            })
             .transpose()?
             .unwrap_or(crate::core::schema::ContractMode::Text);
         let zero_kv = matches!(
@@ -673,7 +679,12 @@ impl DeploymentCapabilities {
             });
         }
 
-        let engram = extract_engram_profile(deployment.engram.as_ref(), ranks, &mut rank_profiles)?;
+        let engram = extract_engram_profile(
+            deployment.engram.as_ref(),
+            ranks,
+            model_graphs,
+            &mut rank_profiles,
+        )?;
 
         let mut transient_video_headroom_bytes = 0u64;
         if model_graphs.iter().any(|g| {
@@ -1289,16 +1300,16 @@ fn aligned_engram_plane_bytes(nbytes: u64) -> Result<u64> {
         .ok_or_else(|| invalid("resident embedding plane exceeds host range"))
 }
 
-fn rank_engram_max_tokens(rank: &pwire::RankBody) -> u64 {
+fn rank_engram_max_tokens(
+    rank: &pwire::RankBody,
+    explicit_consumers: Option<&std::collections::HashSet<&str>>,
+) -> u64 {
     rank.execution
         .as_ref()
         .map(|exec| {
             exec.graphs
                 .iter()
-                .filter(|g| {
-                    crate::execution::GraphKind::try_from(g.kind.as_str())
-                        .is_ok_and(crate::engram::consumes)
-                })
+                .filter(|g| crate::engram::graph_consumes(g, explicit_consumers))
                 .map(|g| g.packed_tokens())
                 .max()
                 .unwrap_or(0)
@@ -1373,11 +1384,13 @@ fn table_prefetch_queue_bytes(rank: &pwire::RankBody, table: &pwire::EngramTable
 fn extract_engram_profile(
     engram: Option<&pwire::Engram>,
     ranks: &[pwire::RankBody],
+    model_graphs: &[rwire::GraphContract],
     rank_profiles: &mut [RankMemoryProfile],
 ) -> Result<EngramMemoryProfile> {
     let Some(catalog) = engram.filter(|e| !e.tables.is_empty()) else {
         return Ok(EngramMemoryProfile::default());
     };
+    let explicit_consumers = crate::engram::explicit_wire_consumers(model_graphs);
     let partitioned = catalog.tables.iter().any(|t| !t.shards.is_empty());
     let mut profile = EngramMemoryProfile {
         has_tables: true,
@@ -1385,7 +1398,7 @@ fn extract_engram_profile(
     };
     let max_tokens_all_ranks = ranks
         .iter()
-        .map(rank_engram_max_tokens)
+        .map(|rank| rank_engram_max_tokens(rank, explicit_consumers.as_ref()))
         .max()
         .unwrap_or(0);
 
@@ -1521,7 +1534,7 @@ fn extract_engram_profile(
                     .checked_add(rank_scale)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
                 let heads = rank_engram_heads(rank, table);
-                let tokens = rank_engram_max_tokens(rank);
+                let tokens = rank_engram_max_tokens(rank, explicit_consumers.as_ref());
                 let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
                 rank_profile.engram.staging_bytes = rank_profile
                     .engram
@@ -5969,6 +5982,139 @@ mod tests {
     }
 
     #[test]
+    fn serving_profile_estimate_sizes_diffusion_encode_and_omni_embedding_staging_from_contract() {
+        use crate::engram::{Index, Plane, Planes, Table};
+        use crate::runtime_core::{RankNeeds, memory::tests::core};
+
+        let gpu = discrete_gpu(94, 96);
+        let host = ram(64 * GIB, 64 * GIB);
+        let options = LoadOptions {
+            kv_cache_extend: KvCacheExtend::Off,
+            ..Default::default()
+        };
+        let index = Index {
+            tables: vec![Table {
+                layer: 0,
+                planes: Planes::single(Plane::single(0, 0, (4 * GIB) as usize, 1024)),
+                partition: None,
+                heads: 1,
+                per_rank: false,
+                weights: "w".into(),
+                scales: None,
+                hashes: "hash".into(),
+                event: "ready".into(),
+                request: None,
+                prefetch: None,
+            }],
+        };
+        let expected_encode_staging = crate::engram::staging_bytes(&index, 16, 1).unwrap();
+        let make_graph = |name: &str, kind: &str, tokens: u64| rwire::ExecutionGraph {
+            name: name.into(),
+            kind: kind.into(),
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: tokens,
+            ..Default::default()
+        };
+        let run = |graphs: Vec<rwire::ExecutionGraph>, contract_graphs: Vec<rwire::GraphContract>| {
+            let mut cap = qwen38_resident(0);
+            cap.ranks[0].kv_planes[0].unit_bytes = 2 * MIB;
+            cap.input_window_bytes = 64 * MIB;
+            cap.engram = EngramMemoryProfile {
+                has_tables: true,
+                has_scale_planes: false,
+                shared_weight_bytes: 4 * GIB,
+                shared_scale_bytes: 0,
+                shared_staging_bytes: expected_encode_staging,
+                ..Default::default()
+            };
+            let mut rank = core(4 * MIB, 2 * MIB, 65536);
+            rank.execution = Some(rwire::Execution {
+                graphs,
+                ..Default::default()
+            });
+            let contract = rwire::ServingContract {
+                model_contract: Some(rwire::ModelContract {
+                    graphs: contract_graphs,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let profile = plan::ServingProfile {
+                shared_ceiling: Default::default(),
+                contract: &contract,
+                candidates: &[],
+                ranks: vec![RankNeeds {
+                    architecture: cap.architecture,
+                    device_bytes: cap.ranks[0].fixed_device_bytes,
+                }],
+                deployment: Some(cap),
+                cores: &[rank],
+                embedding_groups: vec![(index.clone(), vec![0])],
+            };
+            profile.estimate(&[gpu.clone()], host, &options).map(Option::unwrap)
+        };
+
+        let diffusion_graphs = vec![
+            make_graph("diffusion_encode_16", "diffusion_encode", 16),
+            make_graph("diffusion_denoise_256", "diffusion_denoise", 256),
+            make_graph("diffusion_decode_256", "diffusion_decode", 256),
+        ];
+        // Without explicit embedding_tables, legacy fallback never opts DiffusionEncode in.
+        let legacy_err = run(diffusion_graphs.clone(), vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(legacy_err.contains("lack a consuming graph"), "{legacy_err}");
+
+        // Pure diffusion declaring embedding_tables on DiffusionEncode sizes staging for 16 tokens.
+        let pure_estimate = run(
+            diffusion_graphs.clone(),
+            vec![rwire::GraphContract {
+                graph: "diffusion_encode_16".into(),
+                kind: rwire::GraphOperation::DiffusionEncode as i32,
+                embedding_tables: vec![0],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            pure_estimate.memory.embedding_staging_bytes,
+            Some(expected_encode_staging)
+        );
+
+        // Omni core with wider Prefill(256) and explicit embedding_tables only on DiffusionEncode(16)
+        // sizes staging for 16 tokens rather than 256.
+        let mut omni_graphs = diffusion_graphs;
+        omni_graphs.push(make_graph("prefill_256", "prefill", 256));
+        let omni_estimate = run(
+            omni_graphs,
+            vec![
+                rwire::GraphContract {
+                    graph: "prefill_256".into(),
+                    kind: rwire::GraphOperation::Prefill as i32,
+                    embedding_tables: vec![],
+                    ..Default::default()
+                },
+                rwire::GraphContract {
+                    graph: "diffusion_encode_16".into(),
+                    kind: rwire::GraphOperation::DiffusionEncode as i32,
+                    embedding_tables: vec![0],
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            omni_estimate.memory.embedding_staging_bytes,
+            Some(expected_encode_staging)
+        );
+        assert_ne!(
+            expected_encode_staging,
+            crate::engram::staging_bytes(&index, 256, 1).unwrap()
+        );
+    }
+
+    #[test]
     fn preview_reserves_prefix_inputs_and_embedding_tables_before_discrete_kv_extension() {
         use crate::engram::Storage;
         let host = ram(64 * GIB, 64 * GIB);
@@ -6790,22 +6936,7 @@ mod tests {
         };
         let make_profile = |rank: u32| RankMemoryProfile {
             rank,
-            fixed_device_bytes: 0,
-            fixed_mapped_host_bytes: 0,
-            uses_tma: false,
-            min_compute_sms: 0,
-            max_cluster_size: 0,
-            worker_sm_count: 0,
-            device_pools: vec![],
-            kv_planes: vec![],
-            state_row_name: String::new(),
-            state_row_unit_bytes: 0,
-            state_row_alignment: 0,
-            state_row_maximum: 0,
-            codec_fields: vec![],
-            async_channels: vec![],
-            has_external_extents: false,
-            engram: EngramRankBytes::default(),
+            ..Default::default()
         };
         let table = pwire::EngramTable {
             layer: 1,
@@ -6830,7 +6961,7 @@ mod tests {
         // staging and prefetch queue scale by all 4 local ranks, while resident planes stay shared.
         let ranks: Vec<_> = (0..4).map(|r| make_rank(r, 4)).collect();
         let mut profiles: Vec<_> = (0..4).map(make_profile).collect();
-        let engram = extract_engram_profile(Some(&catalog), &ranks, &mut profiles).unwrap();
+        let engram = extract_engram_profile(Some(&catalog), &ranks, &[], &mut profiles).unwrap();
         let expected_lane_staging = ((256 + 8) * 4 * 128 + 4) * 2;
         let expected_lane_prefetch = 768 * 8;
         assert_eq!(engram.shared_staging_bytes, 0);
@@ -6848,7 +6979,7 @@ mod tests {
         let full_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16)).collect();
         let mut full_profiles: Vec<_> = (0..4).map(make_profile).collect();
         let full_engram =
-            extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles).unwrap();
+            extract_engram_profile(Some(&catalog), &full_ranks, &[], &mut full_profiles).unwrap();
         assert_eq!(
             full_engram.shared_staging_bytes,
             ((256 + 8) * 16 * 128 + 4) * 2
@@ -6879,7 +7010,7 @@ mod tests {
         let o3_full_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 16)).collect();
         let mut o3_full_profiles: Vec<_> = (0..2).map(make_profile).collect();
         let o3_full =
-            extract_engram_profile(Some(&order3_catalog), &o3_full_ranks, &mut o3_full_profiles)
+            extract_engram_profile(Some(&order3_catalog), &o3_full_ranks, &[], &mut o3_full_profiles)
                 .unwrap();
         assert_eq!(o3_full.shared_staging_bytes, ((96 + 3) * 16 * 128 + 4) * 2);
         assert!(o3_full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
@@ -6887,11 +7018,198 @@ mod tests {
         let o3_tp2_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 8)).collect();
         let mut o3_tp2_profiles: Vec<_> = (0..2).map(make_profile).collect();
         let o3_tp2 =
-            extract_engram_profile(Some(&order3_catalog), &o3_tp2_ranks, &mut o3_tp2_profiles)
+            extract_engram_profile(Some(&order3_catalog), &o3_tp2_ranks, &[], &mut o3_tp2_profiles)
                 .unwrap();
         assert_eq!(o3_tp2.shared_staging_bytes, 0);
         for rp in &o3_tp2_profiles {
             assert_eq!(rp.engram.staging_bytes, ((96 + 3) * 8 * 128 + 4) * 2);
+        }
+    }
+
+    #[test]
+    fn extract_engram_profile_sizes_staging_from_diffusion_encode_only() {
+        let encode_tokens = 512u64;
+        let width = 2560u32;
+        let row_bytes = width as u64 * 2;
+        let rows = 65_536u64;
+        let rank = pwire::RankBody {
+            rank: 0,
+            execution: Some(rwire::Execution {
+                buffers: vec![rwire::Buffer {
+                    name: "embed_hashes".into(),
+                    dtype: "int64".into(),
+                    shape: vec![encode_tokens, 1],
+                    strides: vec![1, 1],
+                    nbytes: encode_tokens * 8,
+                    ..Default::default()
+                }],
+                graphs: vec![
+                    rwire::ExecutionGraph {
+                        name: "diffusion_encode_512".into(),
+                        kind: "diffusion_encode".into(),
+                        batch_capacity: 1,
+                        token_capacity: encode_tokens,
+                        packed_token_capacity: 0,
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "diffusion_denoise_4096".into(),
+                        kind: "diffusion_denoise".into(),
+                        batch_capacity: 1,
+                        token_capacity: 4096,
+                        packed_token_capacity: 0,
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "diffusion_decode_4096".into(),
+                        kind: "diffusion_decode".into(),
+                        batch_capacity: 1,
+                        token_capacity: 4096,
+                        packed_token_capacity: 0,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut profiles = vec![RankMemoryProfile::default()];
+        let catalog = pwire::Engram {
+            tables: vec![pwire::EngramTable {
+                layer: 0,
+                rows,
+                embedding_width: width,
+                scale_block: 0,
+                encoding: pwire::engram_table::Encoding::Bf16 as i32,
+                hash_buffer: "embed_hashes".into(),
+                hash: Some(pwire::EngramHash {
+                    method: pwire::engram_hash::Method::Identity as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let encode_contract = vec![rwire::GraphContract {
+            graph: "diffusion_encode_512".into(),
+            kind: rwire::GraphOperation::DiffusionEncode as i32,
+            embedding_tables: vec![0],
+            ..Default::default()
+        }];
+
+        let engram =
+            extract_engram_profile(Some(&catalog), &[rank.clone()], &encode_contract, &mut profiles)
+                .unwrap();
+        let expected_staging = (row_bytes * encode_tokens + 4) * 2;
+        let expected_weights = (rows * row_bytes).next_multiple_of(4096);
+        assert!(engram.has_tables);
+        assert!(!engram.has_scale_planes);
+        assert_eq!(engram.shared_weight_bytes, expected_weights);
+        assert_eq!(engram.shared_staging_bytes, expected_staging);
+        assert_eq!(profiles[0].engram.staging_bytes, 0);
+
+        // Omni with wider text Prefill (2048): when only DiffusionEncode declares embedding_tables,
+        // staging stays sized to DiffusionEncode (512); when legacy (empty contract), staging sizes
+        // only to text Prefill (2048) even if DiffusionEncode were wider.
+        let mut omni_rank = rank;
+        omni_rank
+            .execution
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(rwire::ExecutionGraph {
+                name: "prefill_2048".into(),
+                kind: "prefill".into(),
+                batch_capacity: 1,
+                token_capacity: 2048,
+                packed_token_capacity: 2048,
+                ..Default::default()
+            });
+        let mut omni_profiles = vec![RankMemoryProfile::default()];
+        let diff_omni = extract_engram_profile(
+            Some(&catalog),
+            &[omni_rank.clone()],
+            &encode_contract,
+            &mut omni_profiles,
+        )
+        .unwrap();
+        assert_eq!(diff_omni.shared_staging_bytes, expected_staging);
+
+        // Partitioned TP2 Omni table (non-empty shards): per-rank staging sizes from
+        // DiffusionEncode (512) rather than wider text Prefill (2048).
+        let mut omni_rank1 = omni_rank.clone();
+        omni_rank1.rank = 1;
+        let partitioned_catalog = pwire::Engram {
+            tables: vec![pwire::EngramTable {
+                shards: vec![
+                    pwire::EngramTableShard {
+                        rank: 0,
+                        first_row: 0,
+                        rows: rows / 2,
+                        weights: None,
+                        scales: None,
+                    },
+                    pwire::EngramTableShard {
+                        rank: 1,
+                        first_row: rows / 2,
+                        rows: rows / 2,
+                        weights: None,
+                        scales: None,
+                    },
+                ],
+                ..catalog.tables[0].clone()
+            }],
+            ..Default::default()
+        };
+        let mut part_profiles = vec![
+            RankMemoryProfile {
+                rank: 0,
+                ..Default::default()
+            },
+            RankMemoryProfile {
+                rank: 1,
+                ..Default::default()
+            },
+        ];
+        let part_engram = extract_engram_profile(
+            Some(&partitioned_catalog),
+            &[omni_rank.clone(), omni_rank1],
+            &encode_contract,
+            &mut part_profiles,
+        )
+        .unwrap();
+        assert_eq!(part_engram.shared_staging_bytes, 0);
+        for rp in &part_profiles {
+            assert_eq!(rp.engram.staging_bytes, expected_staging);
+        }
+
+        let mut legacy_omni_rank = omni_rank;
+        legacy_omni_rank.execution.as_mut().unwrap().graphs[0].token_capacity = 8192;
+        let mut legacy_profiles = vec![RankMemoryProfile::default()];
+        let legacy_omni =
+            extract_engram_profile(Some(&catalog), &[legacy_omni_rank], &[], &mut legacy_profiles)
+                .unwrap();
+        assert_eq!(legacy_omni.shared_staging_bytes, (row_bytes * 2048 + 4) * 2);
+
+        let mut cap = qwen38_resident(0);
+        cap.ranks = profiles;
+        cap.engram = engram;
+        let disk_uncached_opts = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Disk),
+            embedding_table_cache_bytes: Some(0),
+            ..Default::default()
+        };
+        let ram_opts = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Ram),
+            ..Default::default()
+        };
+        for integrated in [false, true] {
+            let disk_bytes = cap
+                .engram_host_bytes(None, integrated, &disk_uncached_opts)
+                .unwrap();
+            let ram_bytes = cap.engram_host_bytes(None, integrated, &ram_opts).unwrap();
+            assert_eq!(disk_bytes, expected_staging);
+            assert_eq!(ram_bytes, expected_weights + expected_staging);
         }
     }
     #[test]
