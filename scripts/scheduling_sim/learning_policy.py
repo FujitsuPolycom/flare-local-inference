@@ -232,19 +232,12 @@ class LearningScheduler:
                      spec.prefill_capacity, spec.decode_capacity, spec.width,
                      spec.prefill_batch_capacity, spec.packed_token_capacity)
 
-    def _unknown_lane_value(self, lane: Lane) -> float:
-        value = self.utility.lane_value(lane)
-        if lane.expected_output > 0 and lane.name in self.utility.ages:
-            age, reference, weight = self.utility.ages[lane.name]
-            value += exp(-self.utility.log_scale) * self.utility.config.age_price * weight * reference * age
-        return value
-
     def _actions(self, views: list[View], costs: dict[str, float | None],
                  *, filter_unknown_padding: bool = True) -> list[Action]:
         graphs = tuple(self._graph(g, costs[g.name]) for g in self.catalog)
         actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
-                             self._unknown_lane_value(lane) if costs[graph.name] is None
-                             else self.utility.action_lane_value(lane, graph))
+                             self.utility.action_lane_value(
+                                 lane, None if costs[graph.name] is None else graph))
         if not filter_unknown_padding:
             return actions
         result = []
@@ -349,7 +342,7 @@ class LearningScheduler:
                 action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _bootstrap_key(self, action: Action, clocks: dict[str, float]):
-        return (-sum(self._unknown_lane_value(lane) for lane in action.lanes),
+        return (-sum(self.utility.action_lane_value(lane, None) for lane in action.lanes),
                 min(clocks[lane.name] for lane in action.lanes),
                 (action.graph.packed_token_capacity or action.graph.prefill_capacity)
                 + action.graph.decode_capacity * action.graph.width,
@@ -406,9 +399,11 @@ class LearningScheduler:
         cold_seed: int | None = None
         cold_seed_family = False
         yield_backed_off_cold_seed = False
-        active_age_price = (interpolated_discovery
-                            and self.utility.config.age_price > 0.0
-                            and bool(self.utility.ages))
+        active_age_price = (
+            interpolated_discovery
+            and (self.utility.config.age_price > 0.0 or self.utility.config.age_excess_price > 0.0)
+            and bool(self.utility.ages)
+        )
         if native_discovery:
             raw_native = [a for a in self._actions(views, means)
                           if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
@@ -551,7 +546,7 @@ class LearningScheduler:
                   or selected.graph.name in sampled
                   or selected.graph.name in interpolated)
         score = (self.utility.score(selected) if priced
-                 else sum(self._unknown_lane_value(lane) for lane in selected.lanes))
+                 else sum(self.utility.action_lane_value(lane, None) for lane in selected.lanes))
         metadata = {"now_ms": now_ms, "opportunity": opportunity,
                     "opportunity_index": self.opportunities + int(opportunity),
                     "balance_before_ms": self.credit_ms, "mean_costs_ms": means,

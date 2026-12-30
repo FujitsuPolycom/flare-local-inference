@@ -295,8 +295,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   revocation).
 - **Scheduler controls.** `--scheduler-policy balanced|throughput|interactive`
   (`[server] scheduler_policy`, default `balanced`) preserves token-service
-  fairness; `interactive` uses `balanced` coefficients with a `50 ms`
-  first-token wait target (`ttft_target_ms = 50`). Internal scheduler utility,
+  fairness; `interactive` uses a `50 ms` first-token wait target
+  (`ttft_target_ms = 50`) with a bounded-integral soft-knee decode waiting
+  barrier (`decode_age_price = 0`, `decode_age_knee_ms = 360`,
+  `decode_age_cap_ms = 640`, `decode_age_excess_price = 24`, linear tail above
+  `640 ms`; see [scheduling runtime design](scheduling-runtime-design.md#policy-preferences)). Internal scheduler utility,
   TTFT, and prefill-merge coefficients live in code and
   `scripts/scheduling_sim/` rather than CLI flags. `[server]
   scheduler_checkpoint_extra_work_fraction` (default `0.05`, finite `[0,1]`)

@@ -123,7 +123,8 @@ change.
   against solo `Prefill(1, C)`, `Decode`/`Speculative`, and `Mixed` candidates.
   Single long prompts continue selecting solo `B == 1` prefill chunks, while
   concurrent short or warm-prefix bursts coalesce into packed `(B, W_req, P)`
-  replays. While active age-priced streams wait (`age_price > 0`), unmeasured
+  replays. While active age-priced streams wait (linear `decode_age_price > 0`
+  or excess `decode_age_excess_price > 0`), unmeasured
   packed prefill shapes follow the same cold-seed, backoff, and peer
   interpolation/upward-secant extrapolation guard as solo prefill shapes (using
   aggregate token capacity `P`), preventing an unmeasured large packed replay

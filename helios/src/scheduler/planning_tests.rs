@@ -167,7 +167,7 @@ fn host_ranking_scratch_reuse_matches_fresh_scratch_across_changing_cohorts() {
     let mut scheduler = planning_scheduler(16, PrefixAllocation::Host);
     let (values, age, _) = scheduler.lane_values(scheduler.window_remaining().unwrap());
     let mut reused = Vec::new();
-    scheduler.packed_round_candidates(&mut reused, &values, age, false);
+    scheduler.packed_round_candidates(&mut reused, &values, &age, false);
     assert!(!reused.is_empty());
     let initial_high_water = scheduler.rounds_scratch.borrow().host_rankings_allocated();
     assert!(initial_high_water > 0);
@@ -187,7 +187,7 @@ fn host_ranking_scratch_reuse_matches_fresh_scratch_across_changing_cohorts() {
     }
     let (values_after, age_after, _) = scheduler.lane_values(scheduler.window_remaining().unwrap());
     let mut with_reuse = Vec::new();
-    scheduler.packed_round_candidates(&mut with_reuse, &values_after, age_after, true);
+    scheduler.packed_round_candidates(&mut with_reuse, &values_after, &age_after, true);
     assert_eq!(
         scheduler.rounds_scratch.borrow().host_rankings_allocated(),
         initial_high_water,
@@ -197,7 +197,7 @@ fn host_ranking_scratch_reuse_matches_fresh_scratch_across_changing_cohorts() {
     // Compare against a completely fresh `RoundsScratch`.
     *scheduler.rounds_scratch.borrow_mut() = rounds::RoundsScratch::default();
     let mut fresh = Vec::new();
-    scheduler.packed_round_candidates(&mut fresh, &values_after, age_after, true);
+    scheduler.packed_round_candidates(&mut fresh, &values_after, &age_after, true);
     assert_eq!(with_reuse.len(), fresh.len());
     for (a, b) in with_reuse.iter().zip(&fresh) {
         assert_eq!(a.mask, b.mask);

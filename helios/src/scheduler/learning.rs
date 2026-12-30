@@ -5,7 +5,7 @@
 
 //! Cost-bounded acquisition of request-local speculative yield observations.
 
-use super::{policy::{Candidate, CurveCache, bits}, utility::LaneValue, *};
+use super::{policy::{Candidate, CurveCache, bits}, utility::{AgePenalty, LaneValue}, *};
 
 impl RequestScheduler {
     #[cfg(test)]
@@ -14,11 +14,11 @@ impl RequestScheduler {
     }
 
     pub(super) fn acceptance_probe(&self, ordinary: Candidate,
-        values: &[LaneValue; REQUEST_LANES], age_price: f64) -> Option<Candidate> {
+        values: &[LaneValue; REQUEST_LANES], age: &AgePenalty) -> Option<Candidate> {
         let mut candidates = Vec::new();
         let mut curves = CurveCache::new(true);
-        self.packed_round_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves);
-        self.mixed_candidates_with_curves(&mut candidates, values, age_price, true, None, &mut curves);
+        self.packed_round_candidates_with_curves(&mut candidates, values, age, true, &mut curves);
+        self.mixed_candidates_with_curves(&mut candidates, values, age, true, None, &mut curves);
         let count = self.prune_padding(&mut candidates);
         // Round lengths depend only on the candidate, so each is estimated once.
         let widths = |candidate: Candidate, optimistic: bool| -> [usize; REQUEST_LANES] {

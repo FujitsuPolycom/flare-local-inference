@@ -5,7 +5,7 @@
 
 //! Completed speculative forecasts and unified captured generation rounds.
 
-use super::{policy::{Candidate, CurveCache, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
+use super::{policy::{Candidate, CurveCache, bits}, utility::{AgePenalty, LaneValue, ValueRate, best_cohort}, *};
 
 #[cfg(test)]
 thread_local! {
@@ -906,7 +906,7 @@ impl RequestScheduler {
         shape: &cost::PackedRoundShape,
         prefixes: &[(usize, usize, f64)],
         values: &[LaneValue; REQUEST_LANES],
-        age: f64,
+        age: &AgePenalty,
         allowed_mask: u64,
         require_mask: u64,
     ) -> Option<Candidate> {
@@ -1029,7 +1029,7 @@ impl RequestScheduler {
         for &(slot, length, _) in &offers {
             if mask & (1 << slot) != 0 { host_lengths[slot] = length; }
         }
-        let rate = ValueRate::new(shape.nanos, value, age);
+        let rate = ValueRate::with_age(shape.nanos, value, age);
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
             prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
@@ -1106,14 +1106,14 @@ impl RoundsScratch {
 impl RequestScheduler {
     #[cfg(test)]
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
+        values: &[LaneValue; REQUEST_LANES], age: &AgePenalty, optimistic: bool) {
         let mut curves = CurveCache::new(optimistic);
         self.packed_round_candidates_with_curves(output, values, age, optimistic, &mut curves);
     }
 
     /// Price packed speculative rounds while reusing per-lane raw and powered curves for the same `optimistic` mode.
     pub(super) fn packed_round_candidates_with_curves(&self, output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool, curves: &mut CurveCache) {
+        values: &[LaneValue; REQUEST_LANES], age: &AgePenalty, optimistic: bool, curves: &mut CurveCache) {
         let mut scratch_guard = self.rounds_scratch.borrow_mut();
         let scratch = &mut *scratch_guard;
         scratch.available.clear();
@@ -1455,7 +1455,7 @@ impl RequestScheduler {
                 }
                 if let Some((mask, value, host_lengths)) = best {
                     debug_assert_eq!(self.active_spec_bin_for_mask(mask), expected_bin);
-                    let rate = ValueRate::new(nanos, value, age);
+                    let rate = ValueRate::with_age(nanos, value, age);
                     output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                         mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                         prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
