@@ -428,6 +428,12 @@ impl Bootstrap {
             let image_settings = frontend_settings
                 .image
                 .ok_or("vision requires prepared image settings")?;
+            if let crate::frontend::images::ImageSettings::RowNewline(settings) = &image_settings
+                && let Some(tokens) = &model.contract.frontend.image_tokens
+                && settings.image_token_id != tokens.feature_token
+            {
+                return Err("row-newline image_token_id differs from contract feature_token".into());
+            }
             let mut processor = ImageProcessor::load(
                 image_settings,
                 image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?,

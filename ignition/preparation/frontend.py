@@ -46,6 +46,7 @@ IMAGE_PROFILES = frozenset({
     "area_budget",
     "max_side_patch_merge",
     "sliced_canvas",
+    "row_newline",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -374,6 +375,33 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
             raise ValueError("sliced_canvas image_id delimiter tokens must be distinct")
         result.update(tokens, image_id_start_token=id_start, image_id_end_token=id_end)
         return result
+    if profile == "row_newline":
+        expected_keys = {
+            "min_pixels",
+            "max_pixels",
+            "patch_size",
+            "merge_size",
+            "position_side",
+            "image_token_id",
+            "newline_token_id",
+            "video_token_id",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported row_newline image payload fields")
+        min_pixels = _validate_positive_int(payload["min_pixels"], "resize area")
+        max_pixels = _validate_positive_int(payload["max_pixels"], "resize area")
+        if min_pixels > max_pixels:
+            raise ValueError("unsupported row_newline resize area")
+        return {
+            "min_pixels": min_pixels,
+            "max_pixels": max_pixels,
+            "patch_size": _validate_positive_int(payload["patch_size"], "patch_size"),
+            "merge_size": _validate_positive_int(payload["merge_size"], "merge_size"),
+            "position_side": _validate_positive_int(payload["position_side"], "position_side"),
+            "image_token_id": _validate_uint32(payload["image_token_id"], "image_token_id"),
+            "newline_token_id": _validate_uint32(payload["newline_token_id"], "newline_token_id"),
+            "video_token_id": _validate_uint32(payload["video_token_id"], "video_token_id"),
+        }
     raise ValueError("unsupported image preprocessing profile")
 
 

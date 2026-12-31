@@ -75,6 +75,24 @@ def test_engram_inputs_allocate_validation_and_shapes(monkeypatch):
         with pytest.raises(ValueError, match="invalid for world size"):
             EngramInputs.allocate(8, "cpu", timings=timings, heads=heads, world=world)
 
+    order3 = EngramInputs.allocate(16, "cpu", timings=timings, heads=16, world=1, row_bytes=96, scale_bytes=3)
+    assert order3.weights.shape == (16 * 16, 96)
+    assert order3.scales.shape == (16 * 16, 3)
+    assert order3.hashes.shape == (16, 16)
+
+    order3_tp2 = EngramInputs.allocate(
+        16, "cpu", timings=timings, heads=8, world=2, row_bytes=48, scale_bytes=6, canonical_heads=16
+    )
+    assert order3_tp2.weights.shape == (16 * 8, 48)
+    assert order3_tp2.scales.shape == (16 * 8, 6)
+
+    for bad_row, bad_scale in ((0, 8), (-1, 8), (True, 8), (256, 0), (256, -2), (256, False)):
+        with pytest.raises(ValueError, match="positive integer"):
+            EngramInputs.allocate(8, "cpu", timings=timings, row_bytes=bad_row, scale_bytes=bad_scale)
+
+    with pytest.raises(ValueError, match="canonical heads"):
+        EngramInputs.allocate(8, "cpu", timings=timings, heads=8, canonical_heads=8)
+
 
 @pytest.mark.parametrize("world", [1, 2, 3, 4, 6, 8])
 @pytest.mark.parametrize("tokens", [1, 8, 128])
@@ -223,6 +241,50 @@ def test_prepared_engram_lookup_dispatch_validation_and_fx_tracing(monkeypatch):
     ).functional(session=None)
     assert compact_lookup.plan is None
     assert compact_lookup.table_rows == rows
+
+    # Wrong input weight/scale row widths must raise before tuning or capture so _compact_lookup never reads OOB.
+    narrow_weights = EngramInputs(
+        weights=torch.zeros((tokens * 12, 96), dtype=torch.uint8),
+        scales=torch.zeros((tokens * 12, 3), dtype=torch.uint8),
+        hashes=torch.full((tokens, 12), -1, dtype=torch.int64),
+        ready=SimpleNamespace(cuda_event=12345),
+        timings=compact_inputs.timings,
+        interval=0,
+    )
+    with pytest.raises(ValueError, match="supports only 256-byte FP8 weights"):
+        PreparedEngramLookup(
+            narrow_weights, torch.empty((tokens, 12 * 256), dtype=torch.bfloat16), count,
+            layer=1, token_map=token_map, geometry=geometry, session=None, name="narrow_weights",
+            world_size=2,
+        )
+    narrow_scales = EngramInputs(
+        weights=torch.zeros((tokens * 12, 256), dtype=torch.uint8),
+        scales=torch.zeros((tokens * 12, 3), dtype=torch.uint8),
+        hashes=torch.full((tokens, 12), -1, dtype=torch.int64),
+        ready=SimpleNamespace(cuda_event=12345),
+        timings=compact_inputs.timings,
+        interval=0,
+    )
+    with pytest.raises(ValueError, match="supports only 256-byte FP8 weights"):
+        PreparedEngramLookup(
+            narrow_scales, torch.empty((tokens, 12 * 256), dtype=torch.bfloat16), count,
+            layer=1, token_map=token_map, geometry=geometry, session=None, name="narrow_scales",
+            world_size=2,
+        )
+    noncontig_weights = EngramInputs(
+        weights=torch.zeros((tokens * 12, 512), dtype=torch.uint8)[:, ::2],
+        scales=torch.zeros((tokens * 12, 8), dtype=torch.uint8),
+        hashes=torch.full((tokens, 12), -1, dtype=torch.int64),
+        ready=SimpleNamespace(cuda_event=12345),
+        timings=compact_inputs.timings,
+        interval=0,
+    )
+    with pytest.raises(ValueError, match="contiguous uint8 weights"):
+        PreparedEngramLookup(
+            noncontig_weights, torch.empty((tokens, 12 * 256), dtype=torch.bfloat16), count,
+            layer=1, token_map=token_map, geometry=geometry, session=None, name="noncontig_weights",
+            world_size=2,
+        )
 
     # Wrong output width must raise immediately.
     with pytest.raises(ValueError, match="heads \\* 256"):

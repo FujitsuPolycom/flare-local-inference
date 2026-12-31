@@ -535,6 +535,7 @@ enum ToolParserKind {
   TAGGED_JSON = 9;
   DELIMITED_ARGS_JSON = 10;
   XML_FUNCTION_ELEMENTS = 11;
+  HY_ARGUMENT_TAGS = 12;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -560,6 +561,7 @@ enum ImagePreparationKind {
   AREA_BUDGET_IMAGE_PREPARATION = 11;
   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
   SLICED_CANVAS_IMAGE_PREPARATION = 13;
+  ROW_NEWLINE_IMAGE_PREPARATION = 14;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -575,6 +577,7 @@ enum ImageLayoutKind {
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
   ROW_BROKEN_IMAGE_LAYOUT = 11;
   SLICED_CANVAS_IMAGE_LAYOUT = 12;
+  ROW_NEWLINE_IMAGE_LAYOUT = 13;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -777,6 +780,7 @@ message ImageSettings {
     AreaBudgetImageSettings area_budget = 11;
     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
     SlicedCanvasImageSettings sliced_canvas = 13;
+    RowNewlineImageSettings row_newline = 14;
   }
 }
 message SlicedCanvasImageSettings {
@@ -805,6 +809,16 @@ message MaxSidePatchMergeImageSettings {
   string image_token = 6;
   string image_break_token = 7;
   string image_end_token = 8;
+}
+message RowNewlineImageSettings {
+  uint64 min_pixels = 1;
+  uint64 max_pixels = 2;
+  uint32 patch_size = 3;
+  uint32 merge_size = 4;
+  uint32 position_side = 5;
+  uint32 image_token_id = 6;
+  uint32 newline_token_id = 7;
+  uint32 video_token_id = 8;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;

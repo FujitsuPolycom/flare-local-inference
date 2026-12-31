@@ -399,6 +399,7 @@ impl PrefillService for PrefillGrpc {
                 spans,
                 language_index: req.language_index,
                 audio_reference: None,
+                image_ranges: Vec::new(),
             },
             conditioned_inputs,
             conditioning,

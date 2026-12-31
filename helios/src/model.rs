@@ -328,6 +328,9 @@ pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
+    /// Expanded visual ranges whose structural tokens (such as row newlines) carry
+    /// `vision_token_indices == -1` without declaring atomic prefill spans.
+    pub image_ranges: Vec<std::ops::Range<usize>>,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
 }
@@ -336,6 +339,7 @@ impl PromptData {
     pub fn is_image_position(&self, position: usize) -> bool {
         self.vision_token_indices.get(position).is_some_and(|index| *index >= 0)
             || self.spans.iter().any(|span| span.contains(&position))
+            || self.image_ranges.iter().any(|range| range.contains(&position))
     }
 }
 
@@ -558,6 +562,10 @@ pub fn validate_continuation_prompt_data(
                 || s.end > initial_prompt_tokens
                 || (config.limits.prefill_chunk_size > 0
                     && s.len() > config.limits.prefill_chunk_size)
+        })
+        || data.image_ranges.windows(2).any(|p| p[0].end > p[1].start)
+        || data.image_ranges.iter().any(|r| {
+            !config.contract.vision.enabled() || r.start >= r.end || r.end > initial_prompt_tokens
         })
         || tokens[initial_prompt_tokens..]
             .iter()

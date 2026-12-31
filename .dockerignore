@@ -59,3 +59,10 @@ selene-manager/**
 !selene-manager/tests/**
 !selene-manager/src/
 !selene-manager/src/**
+!flare-code/
+flare-code/**
+!flare-code/Cargo.toml
+!flare-code/Cargo.lock
+!flare-code/build.rs
+!flare-code/src/
+!flare-code/src/**

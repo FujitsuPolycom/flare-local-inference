@@ -1195,6 +1195,7 @@ pub(super) fn effort_candidates(effort: super::inference::Effort) -> &'static [&
         Effort::Low => &["low", "minimal", "medium", "high", "xhigh", "max"],
         Effort::Medium => &["medium", "high", "low", "xhigh", "max", "minimal"],
         Effort::High => &["high", "medium", "max", "xhigh", "low", "minimal"],
+        Effort::Xhigh => &["xhigh", "max", "high", "medium", "low", "minimal"],
         Effort::Max => &["max", "xhigh", "high", "medium", "low", "minimal"],
     }
 }
@@ -1219,7 +1220,7 @@ pub(super) fn apply_reasoning_effort(
         "low" => effort_candidates(Effort::Low),
         "medium" => effort_candidates(Effort::Medium),
         "high" => effort_candidates(Effort::High),
-        "xhigh" => &["xhigh", "max", "high", "medium", "low", "minimal"],
+        "xhigh" => effort_candidates(Effort::Xhigh),
         "max" => effort_candidates(Effort::Max),
         other => {
             insert_effort_level(template, other);
@@ -3010,7 +3011,7 @@ mod tests {
                 phase: None,
             },
         ];
-        validate_media_parts(&messages, Some(&processor)).unwrap();
+        validate_media_parts(&messages, Some(&processor), false).unwrap();
         let described = describe_images(&[video_url], Some(&processor), None).unwrap();
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
         assert_eq!(described.len(), 1);

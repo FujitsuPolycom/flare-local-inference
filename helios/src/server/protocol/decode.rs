@@ -829,6 +829,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 Some(Effort::Medium)
             }
             Some("medium" | "high") => Some(Effort::High),
+            Some("xhigh") if protocol == Protocol::Chat && !chat_nested_effort => {
+                Some(Effort::Xhigh)
+            }
             Some("xhigh" | "max") => Some(Effort::Max),
             _ if protocol == Protocol::Chat && !chat_nested_effort => None,
             _ => return Err("unsupported reasoning effort".into()),
@@ -884,7 +887,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         && (chat_nested_effort
             || matches!(
                 body.get("reasoning_effort").and_then(Value::as_str),
-                Some("none" | "minimal" | "low" | "medium" | "high" | "max")
+                Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
             ));
     for key in [
         "documents",
@@ -3495,7 +3498,13 @@ mod native_prompt_tests {
                 .rendered_prompt
                 .starts_with("effort=low;")
         );
-        // Advisory levels resolve against the declaration: `max` selects the highest declared level.
+        // Advisory levels resolve against the declaration: `xhigh` and `max` select the highest declared level.
+        assert!(
+            prepare(json!({"reasoning_effort": "xhigh"}))
+                .unwrap()
+                .rendered_prompt
+                .starts_with("effort=high;")
+        );
         assert!(
             prepare(json!({"reasoning_effort": "max"}))
                 .unwrap()

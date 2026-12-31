@@ -28943,3 +28943,170 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
             });
     });
 }
+
+#[test]
+fn row_newline_image_and_newline_positions_score_as_null_through_packing_and_assembly() {
+    use crate::frontend::{
+        RenderedPrompt,
+        images::{ImageLimits, ImageProcessor, ImageSettings, RgbImage, RowNewlineImageSettings},
+    };
+    use crate::model::contract::{
+        GraphOperation, ImageLayoutKind, ImagePreparationKind, ImageTokenLayout, InputIndexing,
+        ValueSource,
+    };
+
+    let settings = ImageSettings::RowNewline(RowNewlineImageSettings {
+        min_pixels: 4096,
+        max_pixels: 4_194_304,
+        patch_size: 16,
+        merge_size: 2,
+        position_side: 128,
+        image_token_id: 120120,
+        newline_token_id: 120121,
+        video_token_id: 120124,
+    });
+    let processor = ImageProcessor::load(
+        settings.clone(),
+        ImageLimits {
+            max_patches_per_image: 16384,
+            max_total_patches: 16384,
+            patches_per_feature: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let image = RgbImage::new(64, 64, vec![42; 64 * 64 * 3]).unwrap();
+    let desc = processor.describe_image(&image).unwrap();
+    let rendered = RenderedPrompt {
+        text: String::new(),
+        token_ids: vec![10, 120118, 120120, 120119, 11],
+        message_boundaries: vec![],
+        image_sources: vec![],
+        image_checkpoint_hints: vec![],
+        ordinary: vec![],
+    };
+    let prepared = crate::frontend::images::layouts::row_newline::prepare_input(
+        None,
+        Some(&processor),
+        &rendered,
+        &[desc],
+    )
+    .unwrap();
+    assert_eq!(prepared.data.image_ranges, vec![2..8]);
+    assert!(prepared.data.spans.is_empty());
+
+    let mut fixture = Fixture::new();
+    assert!(
+        crate::model::validate_prompt_data(&fixture.config, &prepared.tokens, &prepared.data)
+            .is_err()
+    );
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 64,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend.image_preparation = Some(ImagePreparationKind::RowNewline);
+    fixture.config.contract.frontend.image_layout = Some(ImageLayoutKind::RowNewline);
+    fixture.config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 120120,
+        video_feature_token: None,
+        span: None,
+    });
+    crate::model::validate_prompt_data(&fixture.config, &prepared.tokens, &prepared.data).unwrap();
+    for bad_ranges in [vec![3..3], vec![2..11], vec![2..5, 4..8]] {
+        let mut bad = prepared.data.clone();
+        bad.image_ranges = bad_ranges;
+        assert!(crate::model::validate_prompt_data(&fixture.config, &prepared.tokens, &bad).is_err());
+    }
+
+    let mut scored = fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap()
+        .clone();
+    scored.graph = "scored_prefill-1-64".into();
+    scored.kind = GraphOperation::ScoredPrefill;
+    scored.inputs.retain(|binding| {
+        !matches!(
+            binding.source,
+            ValueSource::ImageFeatureIndex | ValueSource::ImageFeatureSlot
+        )
+    });
+    scored.inputs.push(crate::model::testing::binding(
+        "prompt_target_tokens",
+        ValueSource::PromptTargetToken,
+        InputIndexing::PackedToken,
+        0,
+        -1,
+    ));
+    fixture.config.contract.graphs.push(scored);
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+    let (mut incoming, mut generation) =
+        fixture.incoming_for(prepared.tokens.clone(), 0, prepared.data.clone());
+    incoming.prompt.prompt_logprobs = true;
+    incoming.prompt_score_end = prepared.tokens.len();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.active[0].is_some(), "request admitted");
+    advance(&mut worker, GraphKind::Init, 1, None);
+
+    let step = planned(&mut worker, GraphKind::ScoredPrefill, 2);
+    let upload = worker
+        .inputs
+        .as_ref()
+        .unwrap()
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "prompt_target_tokens")
+        .unwrap();
+    let targets: Vec<i64> = upload
+        .bytes
+        .chunks_exact(8)
+        .take(prepared.tokens.len())
+        .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    assert_eq!(targets, vec![120118, -1, -1, -1, -1, -1, -1, 120119, 11, -1]);
+
+    let mut frame = completion(&worker, &step, 2, None);
+    frame.prompt_logprobs = Some(
+        targets
+            .iter()
+            .map(|&target| {
+                (target >= 0).then(|| crate::execution::PromptLogprobs {
+                    value: crate::execution::TokenLogprobs {
+                        token: target as u32,
+                        logprob: -1.5,
+                        top: vec![],
+                    },
+                    rank: 0,
+                })
+            })
+            .collect(),
+    );
+    worker.complete(GraphKind::ScoredPrefill, frame).unwrap();
+
+    let mut emitted = None;
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::PromptLogprobs { start, tokens, values } = event {
+            assert_eq!(start, 0);
+            assert_eq!(tokens, prepared.tokens);
+            emitted = Some(values);
+        }
+    }
+    let values = emitted.expect("expected PromptLogprobs event");
+    assert_eq!(values.len(), prepared.tokens.len());
+    let scored_tokens: Vec<Option<u32>> =
+        values.iter().map(|v| v.as_ref().map(|p| p.value.token)).collect();
+    assert_eq!(
+        scored_tokens,
+        vec![None, Some(120118), None, None, None, None, None, None, Some(120119), Some(11)]
+    );
+}

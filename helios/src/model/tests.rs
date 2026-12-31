@@ -16,11 +16,11 @@ use crate::{
 #[test]
 fn prompt_scoring_recognizes_features_without_protected_image_spans() {
     let data = PromptData { positions: vec![], vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
-        spans: vec![4..5], ..PromptData::default() };
+        spans: vec![4..5], image_ranges: vec![1..4], ..PromptData::default() };
     assert!(!data.is_image_position(0));
     assert!(data.is_image_position(1));
     assert!(data.is_image_position(2));
-    assert!(!data.is_image_position(3));
+    assert!(data.is_image_position(3));
     assert!(data.is_image_position(4));
     assert!(!data.is_image_position(5));
     assert!(!data.is_image_position(6));

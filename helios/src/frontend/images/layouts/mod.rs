@@ -15,3 +15,4 @@ pub(crate) mod bracketed;
 pub(crate) mod class_token;
 pub(crate) mod row_broken;
 pub(crate) mod sliced_canvas;
+pub(crate) mod row_newline;

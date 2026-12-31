@@ -147,6 +147,8 @@ pub enum Effort {
     /// Between low and high. Prompt formats without a distinct medium level render high effort.
     Medium,
     High,
+    /// Between high and max. Prompt formats without a distinct xhigh level render max or high effort.
+    Xhigh,
     Max,
 }
 
