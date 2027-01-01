@@ -22,12 +22,34 @@ def test_local_export_rank_count_must_fit_the_global_group(local_ranks):
         CoreStorage(world=3, local_ranks=local_ranks)
 
 
-@pytest.mark.parametrize("window", [
-    (CoreStorage.EXTERNAL_FLOOR - (1 << 30), 1 << 36),
-    (CoreStorage.EXTERNAL_FLOOR, 0),
-])
-def test_explicit_device_window_starts_at_the_floor_and_is_nonempty(window):
-    with pytest.raises(ValueError, match="device window"):
+@pytest.mark.parametrize(
+    "is_integrated,major,minor,floor,window",
+    [
+        (False, 12, 0, CoreStorage.EXTERNAL_FLOOR, (CoreStorage.EXTERNAL_FLOOR - (1 << 30), 1 << 36)),
+        (False, 12, 0, CoreStorage.EXTERNAL_FLOOR, (CoreStorage.EXTERNAL_FLOOR, 0)),
+        (True, 12, 1, CoreStorage.EXTERNAL_FLOOR, (0x0e_0000_0000, 8 << 30)),
+        (False, 8, 7, CoreStorage.EXTERNAL_FLOOR, (0x0e_0000_0000, 8 << 30)),
+        (True, 8, 7, 0x900000000, (0x8_0000_0000, 8 << 30)),
+        (True, 8, 7, 0x900000000, (0x0e_0000_0000, 0)),
+    ],
+)
+def test_explicit_device_window_starts_at_the_floor_and_is_nonempty(
+    monkeypatch, is_integrated, major, minor, floor, window
+):
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(
+            is_integrated=is_integrated, major=major, minor=minor, total_memory=32 << 30
+        ),
+    )
+    monkeypatch.setattr(core_storage, "_Cuda", lambda: pytest.fail("_Cuda should not be initialized"))
+    base, extent = window
+    with pytest.raises(ValueError, match=rf"device window {base:#x}\+{extent:#x} .* {floor:#x}"):
         CoreStorage(device_window=window)
 
 
@@ -290,6 +312,56 @@ def test_ga10b_integrated_window_places_external_floor_above_curand_table(monkey
     assert owner.EXTERNAL_FLOOR == 0x900000000
     assert owner.DEVICE_BASE == 0x0c00000000
     assert owner.RESERVATION_BYTES == 48 << 30
+
+
+@pytest.mark.parametrize("base", [0x0e_0000_0000, 0x9_0000_0000])
+def test_ga10b_explicit_device_window_uses_sm87_external_floor(monkeypatch, base):
+    import sys
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage
+
+    init_calls = []
+
+    class StopAfterInit(RuntimeError):
+        pass
+
+    def init_window(rank, world, device, win_base, extent, min_host_base):
+        init_calls.append((rank, world, device, win_base, extent, min_host_base))
+        raise StopAfterInit
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=True, major=8, minor=7, total_memory=8 << 30),
+    )
+    monkeypatch.setattr(core_storage, "_Cuda", lambda: object())
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(flare_heliopause=SimpleNamespace(__file__="fake_heliopause.so")),
+    )
+    monkeypatch.setattr(
+        core_storage.C,
+        "CDLL",
+        lambda _path: SimpleNamespace(
+            flare_core_error=SimpleNamespace(restype=None),
+            flare_core_snapshot=SimpleNamespace(restype=None),
+            flare_core_initialize_window=init_window,
+        ),
+    )
+
+    owner = CoreStorage.__new__(CoreStorage)
+    with pytest.raises(StopAfterInit):
+        CoreStorage.__init__(owner, rank=0, world=1, device=0, device_window=(base, 8 << 30))
+
+    assert owner.integrated is True
+    assert owner.EXTERNAL_FLOOR == 0x900000000
+    assert owner.device_window == (base, 8 << 30)
+    assert owner.DEVICE_BASE == base
+    assert owner.RESERVATION_BYTES == 8 << 30
+    assert owner._persistent_total_bytes == 2 << 30
+    assert init_calls == [(0, 1, 0, base, 8 << 30, 0x900000000)]
 
 
 def test_device_request_state_vocab_ids_records_numeric_tensor():

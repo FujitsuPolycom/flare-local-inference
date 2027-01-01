@@ -130,24 +130,26 @@ class CoreStorage:
         if type(worker_sm_count) is not int or not 0 <= worker_sm_count < (1 << 32):
             raise ValueError("persistent worker SM count must be a nonnegative uint32 integer")
         self.worker_sm_count = worker_sm_count
+        previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
+        properties = torch.cuda.get_device_properties(device)
+        self.integrated = properties.is_integrated
+        if self.integrated and (properties.major, properties.minor) == (8, 7):
+            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX.
+            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB, above cuRAND offset-matrix words in
+            # [0x3_0000_0000, 0x3_0300_0000]) for both default and explicit device windows, and
+            # default DEVICE_BASE to 0x0c_0000_0000 (48 GiB) so [48 GiB, 96 GiB) fits both boards
+            # while leaving [36 GiB, 40 GiB) for external allocations and [40 GiB, 48 GiB) for
+            # host VMM reservations.
+            self.EXTERNAL_FLOOR = 0x900000000
+            if device_window is None:
+                self.DEVICE_BASE = 0x0c00000000
+                self.RESERVATION_BYTES = 48 << 30
         if device_window is not None:
             base, extent = (int(value) for value in device_window)
             if base < self.EXTERNAL_FLOOR or extent <= 0:
                 raise ValueError(f"device window {base:#x}+{extent:#x} must start at or above "
                                  f"{self.EXTERNAL_FLOOR:#x} and be nonempty")
             self.DEVICE_BASE, self.RESERVATION_BYTES = base, extent
-        previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
-        properties = torch.cuda.get_device_properties(device)
-        self.integrated = properties.is_integrated
-        if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
-            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX.
-            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB, above cuRAND offset-matrix words in
-            # [0x3_0000_0000, 0x3_0300_0000]) and DEVICE_BASE at 0x0c_0000_0000 (48 GiB) so
-            # [48 GiB, 96 GiB) fits both boards while leaving [36 GiB, 40 GiB) for external
-            # allocations and [40 GiB, 48 GiB) for host VMM reservations.
-            self.EXTERNAL_FLOOR = 0x900000000
-            self.DEVICE_BASE = 0x0c00000000
-            self.RESERVATION_BYTES = 48 << 30
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
         self._retention_pool = None
