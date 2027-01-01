@@ -532,3 +532,42 @@ def test_audio_input_prepared_body_limit_raises_small_context_cap():
     plain_prepared = SimpleNamespace(server_config={"model_contract": {}})
     assert _audio_input_body_bytes(plain_prepared) == 0
     assert _server_options(cfg, model, small_plan, prepared=plain_prepared)["max_body_bytes"] == 1024 * _BODY_BYTES_PER_TOKEN
+
+
+def test_hy_argument_tags_frontend_contract_roundtrip_and_delimiter_rejection():
+    from google.protobuf import json_format
+    from ignition.preparation import contract, runtime_core_pb2 as p
+
+    assert p.HY_ARGUMENT_TAGS == 12
+    fc_dict = contract.frontend(
+        tools=p.HY_ARGUMENT_TAGS,
+        reasoning_open="<think:opensource>",
+        reasoning_close="</think:opensource>",
+        terminal_markers=("<tool_calls:opensource>",),
+        assistant_marker="<｜hy_middle:opensource｜>",
+        message_end_markers=("<｜hy_end:opensource｜>",),
+        prefix_boundary=None,
+    )
+    fc_proto = json_format.ParseDict(fc_dict, p.FrontendContract())
+    fc_decoded = p.FrontendContract()
+    fc_decoded.ParseFromString(fc_proto.SerializeToString())
+    assert fc_decoded.tools.kind == p.HY_ARGUMENT_TAGS
+    assert list(fc_decoded.reasoning.terminal_markers) == ["<tool_calls:opensource>"]
+
+    for kwarg in (
+        {"tool_open": "<tool_calls:opensource>"},
+        {"tool_close": "</tool_calls:opensource>"},
+        {"args_marker": "<arg_key:opensource>"},
+        {"call_id_marker": "id="},
+        {"terminal_markers": ("<tool_call>",)},
+    ):
+        with pytest.raises(ValueError):
+            contract.frontend(
+                tools=p.HY_ARGUMENT_TAGS,
+                reasoning_open="<think:opensource>",
+                reasoning_close="</think:opensource>",
+                assistant_marker="<｜hy_middle:opensource｜>",
+                message_end_markers=("<｜hy_end:opensource｜>",),
+                prefix_boundary=None,
+                **kwarg,
+            )

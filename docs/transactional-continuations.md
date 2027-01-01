@@ -55,7 +55,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `AnswerConstraint`; passing an empty `allowed_tools` list with
   `require_tool_call = false` and no `AnswerConstraint` compiles a no-tool wire
   grammar on supported tool syntaxes (`DelimitedArgsJson`, `Dsml`, `QwenCoder`,
-  `GlmArgumentTags`; `TmlJson` enforces it via `TmlFrameGuard`) unless opted
+  `GlmArgumentTags`, `HyArgumentTags`; `TmlJson` enforces it via `TmlFrameGuard`) unless opted
   out by custom token stops, `ignore_eos`, or `continue_final_message`, while
   other tool syntaxes (`Atem`, `GemmaCall`, `MiniMaxXml`, `TaggedJson`,
   `XmlFunctionElements`, `Xtml`) leave plain-text empty `TOOL_CHOICE_ALLOWED`

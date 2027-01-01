@@ -5082,6 +5082,10 @@ SOURCE: /[\s\S]+/
         for (kind, call) in [
             (ToolParserKind::QwenCoder, "<tool_call><function=get_weather></function></tool_call>"),
             (ToolParserKind::GlmArgumentTags, "<tool_call>get_weather</tool_call>"),
+            (
+                ToolParserKind::HyArgumentTags,
+                "<tool_calls:opensource><tool_call:opensource>get_weather</tool_call:opensource></tool_calls:opensource>",
+            ),
             (ToolParserKind::XmlFunctionElements, "<function name=\"get_weather\"></function>"),
             (ToolParserKind::GemmaCall, ""),
         ] {

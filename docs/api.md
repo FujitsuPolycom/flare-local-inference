@@ -932,7 +932,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `<![CDATA[...]]>` parameter bodies verbatim, unescapes XML named and numeric
   character entities (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&#...;`,
   `&#x...;`) in non-CDATA string parameters, rejects duplicate `<param>` names,
-  and never recovers unclosed `</function>` calls at EOS. XTML retains the
+  and never recovers unclosed `</function>` calls at EOS. `HY_ARGUMENT_TAGS`
+  parses wrapped `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`
+  and bare `<tool_call:opensource>...</tool_call:opensource>` calls using the
+  same schema-aware container and scalar argument coercion as `GLM_ARGUMENT_TAGS`,
+  rejecting duplicate or empty keys and requiring `<tool_call:opensource>` for
+  unclosed non-strict EOS recovery. XTML retains the
   original text
   of a typed argument (`number`, `boolean`, `object`, `array`, or `null`) that
   is not valid JSON as a string, while rejecting unknown `type` attributes,
@@ -947,11 +952,13 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 - **Delimiters & termination.** Single-token reasoning delimiters (`<think>`,
   `</think>`, `</mm:think>`, `<channel|>`, contract tokens) toggle only on that
   token ID (never ordinary text pieces, including under grammars); multi-token
-  delimiters (`<|channel>thought`, DeepSeek) match as text. Qwen `<tool_call>`
-  and `XML_FUNCTION_ELEMENTS` `<function` (when listed in
-  `reasoning.terminal_markers`) implicitly end reasoning; Qwen
-  `<tool_call>`/`<function=`, GLM `<tool_call>`, and `XML_FUNCTION_ELEMENTS`
-  `<function` open a call only with a valid header + parameter/closer (Gemma 4
+  delimiters (`<|channel>thought`, DeepSeek) match as text. Qwen `<tool_call>`,
+  `HY_ARGUMENT_TAGS` `<tool_calls:opensource>`, and `XML_FUNCTION_ELEMENTS`
+  `<function` (when listed in `reasoning.terminal_markers`) implicitly end
+  reasoning; Qwen `<tool_call>`/`<function=`, GLM `<tool_call>`,
+  `HY_ARGUMENT_TAGS` `<tool_calls:opensource>`/`<tool_call:opensource>`, and
+  `XML_FUNCTION_ELEMENTS` `<function` open a call only with a valid header +
+  parameter/closer (Gemma 4
   `<|tool_call>`, MiniMax, and `TAGGED_JSON` always open; missing `</parameter>`
   closes at the next parameter/function boundary). Output limits report `length`
   (Chat/Completions), `max_tokens` (Messages), or `incomplete`/`max_output_tokens`
@@ -972,7 +979,7 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
   DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
-  Qwen/ChatML, GLM, `XML_FUNCTION_ELEMENTS`, TMLv0, ATEM, and
+  Qwen/ChatML, GLM, `HY_ARGUMENT_TAGS`, `XML_FUNCTION_ELEMENTS`, TMLv0, ATEM, and
   `DELIMITED_ARGS_JSON` constrain required
   and named calls during generation even for non-strict tools. Non-strict
   arguments still stream without schema validation (ATEM enforces closed
@@ -985,14 +992,14 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   remain terminal. A forced choice alone does not add a grammar for assistant
   continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
   starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
-  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, GLM, and
-  `XML_FUNCTION_ELEMENTS`,
+  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, GLM,
+  `HY_ARGUMENT_TAGS`, and `XML_FUNCTION_ELEMENTS`,
   or DSML selected tool names outside the wire identifier set (quotes, angle
   brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
   which fall back to unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
-  grammars enforced during generation on DSML, Qwen/ChatML, GLM, and
-  `XML_FUNCTION_ELEMENTS`, regex
+  grammars enforced during generation on DSML, Qwen/ChatML, GLM,
+  `HY_ARGUMENT_TAGS`, and `XML_FUNCTION_ELEMENTS`, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
   post-completion validation across all syntaxes), hoists `input` items with
   `type: "additional_tools"` into the request tool catalog before validation,
@@ -1015,13 +1022,13 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
   Anthropic Messages client tools across DSML, Qwen/ChatML, GLM,
-  `XML_FUNCTION_ELEMENTS`, TMLv0, and
+  `HY_ARGUMENT_TAGS`, `XML_FUNCTION_ELEMENTS`, TMLv0, and
   `DELIMITED_ARGS_JSON` (rejected on Responses `type: "custom"` tools,
   `TAGGED_JSON` and other unsupported tool syntaxes, and with Lark answer
-  grammars on DSML/Qwen/GLM/`XML_FUNCTION_ELEMENTS`). Active Responses
+  grammars on DSML/Qwen/GLM/`HY_ARGUMENT_TAGS`/`XML_FUNCTION_ELEMENTS`). Active Responses
   `type: "custom"` tools with
   `format: {type: "grammar"}` compile into the same whole-generation tool
-  grammar (Lark and regex on DSML/Qwen/GLM/`XML_FUNCTION_ELEMENTS`; regex on
+  grammar (Lark and regex on DSML/Qwen/GLM/`HY_ARGUMENT_TAGS`/`XML_FUNCTION_ELEMENTS`; regex on
   TMLv0 and
   `DELIMITED_ARGS_JSON`), while standalone Lark custom tools on
   TMLv0/`DELIMITED_ARGS_JSON` and custom tool grammars on other syntaxes remain
@@ -1029,7 +1036,7 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   validate at admission even when unselected: root/nested objects require
   `"type": "object"`, `"additionalProperties": false`, every property in
   `"required"`, no mixed `"string"` + non-string top-level types on
-  function-tag/GLM/`XML_FUNCTION_ELEMENTS`, property names excluding `<`, `>`, whitespace (plus control
+  function-tag/GLM/`HY_ARGUMENT_TAGS`/`XML_FUNCTION_ELEMENTS`, property names excluding `<`, `>`, whitespace (plus control
   chars, `"`, `'`, `&`, `\`, `｜` at top level), `enum`/`const` combinable only
   with a compatible `type`, and numeric `enum`/`const` strictly `< 2^53`
   (`±9,007,199,254,740,991`). **Exact decimal range bounds:**
@@ -1057,11 +1064,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 | DeepSeek DSML | `｜DSML｜` control token (schema literals and custom tool regex/Lark terminals also exclude literal `｜DSML｜` text) |
 | Qwen function tags | `</parameter>`, `<parameter=`, `</function>`, `</tool_call>` |
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
+| `HY_ARGUMENT_TAGS` | `</arg_value:opensource>`, `</tool_call:opensource>`, `</tool_calls:opensource>` |
 | `XML_FUNCTION_ELEMENTS` | `<` and `&` in unescaped plain `<param>` bodies; `]]>` in `<![CDATA[...]]>` `<param>` bodies (`const`/`enum` literals containing `<` or `&` without `]]>` emit `<![CDATA[...]]>`, literals containing `]]>` without `<` or `&` emit plain `<param>`, and literals containing both `]]>` and `<` or `&` emit `&amp;`/`&lt;`-escaped plain `<param>` bodies; open regex/free string schemas admit unescaped plain bodies without `<`/`&` and CDATA bodies without `]]>`, while custom tool grammars exclude `]]>` in their CDATA branch and `<`/`&` in their plain branch) |
 
   Standalone admission pre-validation compiles raw custom tool grammars
-  directly (`compile_text`) for all syntaxes. On DSML, Qwen/ChatML, GLM, and
-  `XML_FUNCTION_ELEMENTS`,
+  directly (`compile_text`) for all syntaxes. On DSML, Qwen/ChatML, GLM,
+  `HY_ARGUMENT_TAGS`, and `XML_FUNCTION_ELEMENTS`,
   generation-compiled custom tool Lark grammars are additionally rewritten so
   the right frontier of `start` consumes the closing parameter delimiter;
   syntaxes that only post-validate custom tool grammars keep full `llguidance`

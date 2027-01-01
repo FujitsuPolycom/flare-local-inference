@@ -499,7 +499,11 @@ custom tool delimiters and `tag_separator` require a declared tool parser.
 and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
 and `close` resolve as single-token controls) or no reasoning;
 `XML_FUNCTION_ELEMENTS` parses `<function name="..."><param name="...">...</param></function>`
-calls (including `<![CDATA[...]]>` parameter blocks) with empty custom delimiters; `DSML` pairs only
+calls (including `<![CDATA[...]]>` parameter blocks) with empty custom delimiters;
+`HY_ARGUMENT_TAGS` parses `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`
+calls (and bare `<tool_call:opensource>...</tool_call:opensource>` calls) with
+empty custom delimiters and `<tool_calls:opensource>` as the matching reasoning
+terminal marker; `DSML` pairs only
 with fixed `<think>`/`</think>` or no reasoning; `XTML` and `XTML_THINK` require
 each other; and `RECIPIENT_HEADERS` pairs with `ATEM`. Wrapping newlines, tag
 separators, assistant boundaries, and reasoning terminal markers (matching the

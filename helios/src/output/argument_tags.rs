@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! GLM think envelopes and raw-string/JSON argument tags from the chat template.
+//! GLM and Hy think envelopes and raw-string/JSON argument tags from the chat template.
 
 use crate::{
     Result,
@@ -20,76 +20,130 @@ use crate::output::tagged::{OutputConfig, TaggedOutput};
 pub(crate) const ARGUMENT_MARKERS: [&str; 4] =
     ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"];
 
+/// The argument tags that `HyArgumentTags::parse` reads.
+pub(crate) const HY_ARGUMENT_MARKERS: [&str; 4] = [
+    "<arg_key:opensource>",
+    "</arg_key:opensource>",
+    "<arg_value:opensource>",
+    "</arg_value:opensource>",
+];
+
+const HY_CALL_OPEN: &str = "<tool_call:opensource>";
+const HY_CALL_CLOSE: &str = "</tool_call:opensource>";
+
+fn parse_argument_body(
+    body: &str,
+    tools: &[Value],
+    key_open: &str,
+    key_close: &str,
+    value_open: &str,
+    value_close: &str,
+    label: &str,
+    eos: bool,
+) -> Result<Candidate> {
+    let body = body.trim();
+    let split = body.find(key_open).unwrap_or(body.len());
+    let name = body[..split].trim();
+    if name.is_empty() {
+        return Err("tool function name is empty".into());
+    }
+    if eos && name.chars().any(|c| c == '<' || c == '>' || c.is_whitespace()) {
+        return Err(format!("incomplete {label} tool call").into());
+    }
+    let mut rest = &body[split..];
+    let (name, function) = crate::output::resolve_tool(tools, name);
+    let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
+    if eos && strict {
+        return Err(format!("incomplete strict {label} tool call").into());
+    }
+    if eos && rest.trim().is_empty() {
+        return Err(format!("incomplete {label} tool call").into());
+    }
+    let parameters = function.and_then(|function| function.get("parameters"));
+    let mut work = super::tagged::SchemaWork::new(parameters);
+    let mut arguments = RawArguments::new();
+    while !rest.trim().is_empty() {
+        let key = rest
+            .trim_start()
+            .strip_prefix(key_open)
+            .ok_or_else(|| format!("{label} tool call requires an argument key"))?;
+        let (key, tail) = key
+            .split_once(key_close)
+            .ok_or_else(|| format!("unterminated {label} argument key"))?;
+        if key.is_empty() || arguments.contains_key(key) {
+            return Err(format!("{label} argument names must be nonempty and unique").into());
+        }
+        let value = tail
+            .trim_start()
+            .strip_prefix(value_open)
+            .ok_or_else(|| format!("{label} argument requires a value tag"))?;
+        work.reset_budget();
+        let schema = parameters.and_then(|p| super::tagged::lookup_property(p, key, &mut work));
+        let Ok(container) =
+            super::tagged::container_parameter(value, schema.filter(|_| strict), &mut work)
+        else {
+            return Ok(Candidate::InJsonString);
+        };
+        if let Some((parsed, remaining)) = container
+            && let Some(next) = remaining.strip_prefix(value_close)
+        {
+            arguments.insert(key.to_owned(), parsed);
+            rest = next;
+            continue;
+        }
+        let Some((value, tail)) = value.split_once(value_close) else {
+            return Ok(Candidate::IncompleteValue);
+        };
+        if let Some(raw_json) =
+            strict_nonstring_raw(value, schema.filter(|_| strict), &mut work)
+        {
+            arguments.insert(key.to_owned(), raw_json);
+        } else {
+            arguments
+                .insert_value(key.to_owned(), &parameter_value(value, schema, &mut work)?)?;
+        }
+        rest = tail;
+    }
+    Ok(Candidate::Complete(vec![(
+        name.to_owned(),
+        arguments.to_json_string()?,
+    )]))
+}
+
+fn starts_argument_call(text: &str, open: &str, key_open: &str, close: &str) -> Option<bool> {
+    // Calls continue with the function name and an argument key or closing tag;
+    // quoted tags followed by prose remain text.
+    let text = text.strip_prefix(open).unwrap_or(text).trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace())?;
+    if end == 0 {
+        return Some(false);
+    }
+    let next = text[end..].trim_start();
+    if [key_open, close].iter().any(|tag| next.starts_with(tag)) {
+        Some(true)
+    } else if [key_open, close].iter().any(|tag| tag.starts_with(next)) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 pub struct ArgumentTags;
 impl ArgumentTags {
     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
-        let body = body.trim();
-        let split = body.find("<arg_key>").unwrap_or(body.len());
-        let name = body[..split].trim();
-        if name.is_empty() {
-            return Err("tool function name is empty".into());
-        }
-        if eos && name.chars().any(|c| c == '<' || c == '>' || c.is_whitespace()) {
-            return Err("incomplete GLM tool call".into());
-        }
-        let mut rest = &body[split..];
-        let (name, function) = crate::output::resolve_tool(tools, name);
-        let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
-        if eos && strict {
-            return Err("incomplete strict GLM tool call".into());
-        }
-        if eos && rest.trim().is_empty() {
-            return Err("incomplete GLM tool call".into());
-        }
-        let parameters = function.and_then(|function| function.get("parameters"));
-        let mut work = super::tagged::SchemaWork::new(parameters);
-        let mut arguments = RawArguments::new();
-        while !rest.trim().is_empty() {
-            let key = rest
-                .trim_start()
-                .strip_prefix("<arg_key>")
-                .ok_or("GLM tool call requires an argument key")?;
-            let (key, tail) = key
-                .split_once("</arg_key>")
-                .ok_or("unterminated GLM argument key")?;
-            if key.is_empty() || arguments.contains_key(key) {
-                return Err("GLM argument names must be nonempty and unique".into());
-            }
-            let value = tail
-                .trim_start()
-                .strip_prefix("<arg_value>")
-                .ok_or("GLM argument requires a value tag")?;
-            work.reset_budget();
-            let schema = parameters.and_then(|p| super::tagged::lookup_property(p, key, &mut work));
-            let Ok(container) =
-                super::tagged::container_parameter(value, schema.filter(|_| strict), &mut work)
-            else {
-                return Ok(Candidate::InJsonString);
-            };
-            if let Some((parsed, remaining)) = container
-                && let Some(next) = remaining.strip_prefix("</arg_value>")
-            {
-                arguments.insert(key.to_owned(), parsed);
-                rest = next;
-                continue;
-            }
-            let Some((value, tail)) = value.split_once("</arg_value>") else {
-                return Ok(Candidate::IncompleteValue);
-            };
-            if let Some(raw_json) =
-                strict_nonstring_raw(value, schema.filter(|_| strict), &mut work)
-            {
-                arguments.insert(key.to_owned(), raw_json);
-            } else {
-                arguments
-                    .insert_value(key.to_owned(), &parameter_value(value, schema, &mut work)?)?;
-            }
-            rest = tail;
-        }
-        Ok(Candidate::Complete(vec![(
-            name.to_owned(),
-            arguments.to_json_string()?,
-        )]))
+        parse_argument_body(
+            body,
+            tools,
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+            "GLM",
+            eos,
+        )
     }
 }
 impl ToolDialect for ArgumentTags {
@@ -125,30 +179,106 @@ impl ToolDialect for ArgumentTags {
         }
     }
     fn starts_call(text: &str) -> Option<bool> {
-        // Calls continue with the function name and an argument key or closing tag;
-        // quoted tags followed by prose remain text.
-        let text = text.strip_prefix(Self::OPEN).unwrap_or(text).trim_start();
-        if text.is_empty() {
-            return None;
+        starts_argument_call(text, Self::OPEN, "<arg_key>", Self::CLOSE)
+    }
+}
+
+pub struct HyArgumentTags;
+impl ToolDialect for HyArgumentTags {
+    type State = ();
+    const NAME: &'static str = "Hy";
+    const TRIM_NEWLINES: bool = false;
+    const OPEN: &'static str = "<tool_calls:opensource>";
+    const CLOSE: &'static str = "</tool_calls:opensource>";
+    const FUNCTION: Option<(&'static str, &'static str)> = Some((HY_CALL_OPEN, HY_CALL_CLOSE));
+
+    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        match Self::parse_candidate(body, tools)? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString => Err("incomplete JSON argument".into()),
+            Candidate::IncompleteValue => Err("unterminated Hy argument value".into()),
         }
-        let end = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace())?;
-        if end == 0 {
+    }
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        let rest = body.trim();
+        if rest.is_empty() {
+            return Ok(Candidate::Complete(Vec::new()));
+        }
+        let after_open = rest
+            .strip_prefix(HY_CALL_OPEN)
+            .ok_or("Hy tool call requires a <tool_call:opensource> tag")?;
+        if let Some(inner) = after_open.strip_suffix(HY_CALL_CLOSE) {
+            return parse_argument_body(
+                inner,
+                tools,
+                HY_ARGUMENT_MARKERS[0],
+                HY_ARGUMENT_MARKERS[1],
+                HY_ARGUMENT_MARKERS[2],
+                HY_ARGUMENT_MARKERS[3],
+                "Hy",
+                false,
+            );
+        }
+        match parse_argument_body(
+            after_open,
+            tools,
+            HY_ARGUMENT_MARKERS[0],
+            HY_ARGUMENT_MARKERS[1],
+            HY_ARGUMENT_MARKERS[2],
+            HY_ARGUMENT_MARKERS[3],
+            "Hy",
+            false,
+        ) {
+            Ok(incomplete @ (Candidate::InJsonString | Candidate::IncompleteValue)) => {
+                Ok(incomplete)
+            }
+            _ => Err("unterminated Hy tool call".into()),
+        }
+    }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        const CLOSE: &str = HY_ARGUMENT_MARKERS[3];
+        match tail.find(CLOSE) {
+            Some(at) => Ok(at + CLOSE.len()),
+            None => Err(tail.len() - super::tagged::partial_marker(tail, &[CLOSE])),
+        }
+    }
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        let rest = body.trim();
+        let after_open = rest
+            .strip_prefix(HY_CALL_OPEN)
+            .ok_or("incomplete Hy tool call")?;
+        let inner = after_open.strip_suffix(HY_CALL_CLOSE).unwrap_or(after_open);
+        match parse_argument_body(
+            inner,
+            tools,
+            HY_ARGUMENT_MARKERS[0],
+            HY_ARGUMENT_MARKERS[1],
+            HY_ARGUMENT_MARKERS[2],
+            HY_ARGUMENT_MARKERS[3],
+            "Hy",
+            true,
+        )? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString | Candidate::IncompleteValue => {
+                Err("incomplete Hy tool call".into())
+            }
+        }
+    }
+    fn starts_call(text: &str) -> Option<bool> {
+        if let Some(after_outer) = text.strip_prefix(Self::OPEN) {
+            let next = after_outer.trim_start();
+            if next.is_empty() {
+                return None;
+            }
+            if next.starts_with(HY_CALL_OPEN) {
+                return starts_argument_call(next, HY_CALL_OPEN, HY_ARGUMENT_MARKERS[0], HY_CALL_CLOSE);
+            }
+            if HY_CALL_OPEN.starts_with(next) {
+                return None;
+            }
             return Some(false);
         }
-        let next = text[end..].trim_start();
-        if ["<arg_key>", "</tool_call>"]
-            .iter()
-            .any(|tag| next.starts_with(tag))
-        {
-            Some(true)
-        } else if ["<arg_key>", "</tool_call>"]
-            .iter()
-            .any(|tag| tag.starts_with(next))
-        {
-            None
-        } else {
-            Some(false)
-        }
+        starts_argument_call(text, HY_CALL_OPEN, HY_ARGUMENT_MARKERS[0], HY_CALL_CLOSE)
     }
 }
 
@@ -1111,5 +1241,198 @@ mod tests {
             strict_output.message()["tool_calls"][0]["function"]["arguments"],
             r#"{"exhaust":42,"big":123456789012345678901234567890,"payload":{"text":"a</arg_value>b</tool_call>c"}}"#
         );
+    }
+
+    #[test]
+    fn hy_argument_tags_stream_multiple_calls_and_preserve_prose_mentions() {
+        type HyOutput = TaggedOutput<HyArgumentTags>;
+        let text = "Answer\n<tool_calls:opensource><tool_call:opensource>run<arg_key:opensource>text</arg_key:opensource><arg_value:opensource>hello α </tool_call:opensource> and </tool_calls:opensource></arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>7</arg_value:opensource><arg_key:opensource>options</arg_key:opensource><arg_value:opensource>{\"s\":\"</tool_call:opensource>\"}</arg_value:opensource></tool_call:opensource><tool_call:opensource>run</tool_call:opensource></tool_calls:opensource>\ntail";
+        let hy_cfg = OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::Content,
+            tools: vec![json!({"type":"function", "function": {
+                "name":"run",
+                "strict": true,
+                "parameters":{"type":"object", "properties":{
+                    "text":{"type":"string"}, "count":{"type":"integer"}, "enabled":{"type":"boolean"},
+                    "items":{"type":"array"}, "options":{"type":"object"}, "empty":{"type":"null"}
+                }}
+            }})],
+        };
+        for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let mut parser = HyOutput::new(hy_cfg.clone());
+            let mut output = Accumulator::new("hy".into());
+            output
+                .apply(parser.push(Input::Text(&text[..split])).unwrap())
+                .unwrap();
+            output
+                .apply(parser.push(Input::Text(&text[split..])).unwrap())
+                .unwrap();
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let message = output.message();
+            assert_eq!(message["content"], "Answer\n\ntail", "split {split}");
+            let calls = message["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 2, "split {split}");
+            assert_eq!(calls[0]["function"]["name"], "run");
+            let args: Value = serde_json::from_str(
+                calls[0]["function"]["arguments"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                args,
+                json!({"text": "hello α </tool_call:opensource> and </tool_calls:opensource>", "count": 7, "options": {"s": "</tool_call:opensource>"}})
+            );
+            assert_eq!(calls[1]["function"]["name"], "run");
+            assert_eq!(calls[1]["function"]["arguments"], "{}");
+        }
+        // Prose mentions of the wrapper/call tags (including empty wrappers) remain content.
+        for prose in [
+            "Use `<tool_calls:opensource>` and `<tool_call:opensource>foo` as examples.",
+            "Wrap calls in <tool_calls:opensource></tool_calls:opensource>.",
+        ] {
+            let mut parser = HyOutput::new(hy_cfg.clone());
+            let mut output = Accumulator::new("hy-prose".into());
+            for ch in prose.chars() {
+                output
+                    .apply(parser.push(Input::Text(&ch.to_string())).unwrap())
+                    .unwrap();
+            }
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            assert_eq!(output.message()["content"], prose);
+            assert!(output.message().get("tool_calls").is_none());
+        }
+
+        // Bare `<tool_call:opensource>` streams without an outer `<tool_calls:opensource>` wrapper.
+        let bare = "Note: <tool_call:opensource>run<arg_key:opensource>count</arg_key:opensource><arg_value:opensource>4</arg_value:opensource></tool_call:opensource>";
+        let mut parser = HyOutput::new(hy_cfg.clone());
+        let mut output = Accumulator::new("hy-bare".into());
+        for ch in bare.chars() {
+            output
+                .apply(parser.push(Input::Text(&ch.to_string())).unwrap())
+                .unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(output.message()["content"], "Note: ");
+        assert_eq!(output.message()["tool_calls"][0]["function"]["name"], "run");
+        assert_eq!(output.message()["tool_calls"][0]["function"]["arguments"], "{\"count\":4}");
+
+        // Under `OutputStart::ToolBody`, missing `<tool_call:opensource>` fails at EOS rather than recovering.
+        let non_strict_tool = json!({"type":"function", "function": {
+            "name":"run",
+            "parameters":{"type":"object", "properties":{"count":{"type":"integer"}}}
+        }});
+        let tool_body_cfg = OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::ToolBody,
+            tools: vec![non_strict_tool.clone()],
+        };
+        let mut bad_body = HyOutput::new(tool_body_cfg);
+        bad_body
+            .push(Input::Text("run<arg_key:opensource>count</arg_key:opensource><arg_value:opensource>4</arg_value:opensource>"))
+            .unwrap();
+        assert!(bad_body.finish(Termination::Eos).is_err());
+
+        // Unclosed non-strict call with complete arguments recovers at EOS, strict rejects, and OutputLimit omits.
+        let unclosed = "<tool_calls:opensource><tool_call:opensource>run<arg_key:opensource>count</arg_key:opensource><arg_value:opensource>9</arg_value:opensource>";
+        let non_strict_cfg = OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::Content,
+            tools: vec![non_strict_tool],
+        };
+        let mut eos_ok = HyOutput::new(non_strict_cfg.clone());
+        let mut acc = Accumulator::new("hy-eos-ok".into());
+        acc.apply(eos_ok.push(Input::Text(unclosed)).unwrap()).unwrap();
+        acc.apply(eos_ok.finish(Termination::Eos).unwrap()).unwrap();
+        acc.finish().unwrap();
+        assert_eq!(acc.message()["tool_calls"][0]["function"]["arguments"], "{\"count\":9}");
+
+        let mut eos_strict = HyOutput::new(hy_cfg);
+        eos_strict.push(Input::Text(unclosed)).unwrap();
+        assert!(eos_strict.finish(Termination::Eos).is_err());
+
+        let mut limited = HyOutput::new(non_strict_cfg);
+        let mut acc_lim = Accumulator::new("hy-limit".into());
+        acc_lim.apply(limited.push(Input::Text(unclosed)).unwrap()).unwrap();
+        acc_lim.apply(limited.finish(Termination::OutputLimit).unwrap()).unwrap();
+        acc_lim.finish().unwrap();
+        assert!(acc_lim.message().get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn hy_starts_call_is_prefix_monotonic_and_scan_value_end_preserves_boundaries() {
+        let samples = [
+            ("<tool_calls:opensource><tool_call:opensource>run<arg_key:opensource>", true),
+            ("<tool_calls:opensource> <tool_call:opensource>run</tool_call:opensource>", true),
+            ("<tool_calls:opensource></tool_calls:opensource>", false),
+            ("<tool_calls:opensource> prose", false),
+            ("<tool_call:opensource>run<arg_key:opensource>", true),
+            ("<tool_call:opensource>run</tool_call:opensource>", true),
+            ("<tool_call:opensource>run prose", false),
+            ("<tool_call:opensource><bad>", false),
+        ];
+        let mut saw_none = false;
+        for (full, expected) in samples {
+            assert_eq!(HyArgumentTags::starts_call(full), Some(expected), "{full:?}");
+            let opener_len = if full.starts_with(HyArgumentTags::OPEN) {
+                HyArgumentTags::OPEN.len()
+            } else {
+                HY_CALL_OPEN.len()
+            };
+            let mut prev = None;
+            for (split, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                if split < opener_len {
+                    continue;
+                }
+                let decision = HyArgumentTags::starts_call(&full[..split]);
+                if decision.is_none() {
+                    saw_none = true;
+                }
+                if let Some(earlier) = prev {
+                    assert_eq!(
+                        decision,
+                        Some(earlier),
+                        "non-monotonic starts_call on {full:?} at {split}"
+                    );
+                }
+                if decision.is_some() {
+                    assert_eq!(decision, Some(expected), "wrong early decision on {full:?} at {split}");
+                    prev = decision;
+                }
+            }
+        }
+        assert!(saw_none);
+
+        const CLOSE: &str = HY_ARGUMENT_MARKERS[3];
+        for tail in [
+            "",
+            "plain text",
+            "αβ</arg_value:opensour",
+            "世界</arg_value:opensource>tail",
+            "é</arg_value:opensource>",
+            "😀<",
+            "</arg_value:opensource>",
+            "x</arg_value:open",
+        ] {
+            match HyArgumentTags::scan_value_end(tail) {
+                Ok(advance) => {
+                    assert!(advance <= tail.len() && tail.is_char_boundary(advance));
+                    assert!(tail[..advance].ends_with(CLOSE));
+                }
+                Err(safe_advance) => {
+                    assert!(safe_advance <= tail.len() && tail.is_char_boundary(safe_advance));
+                    let held = &tail[safe_advance..];
+                    assert!(held.is_empty() || CLOSE.starts_with(held));
+                }
+            }
+        }
     }
 }
