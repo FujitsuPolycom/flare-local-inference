@@ -2026,6 +2026,7 @@ impl Frontend {
                 .declared_control_tokens()
                 .into_iter()
                 .filter_map(|tok| self.tokenizer.token_to_id(tok))
+                .chain(settings.declared_control_token_ids())
                 .collect();
             self = self.with_controls(ids);
         }

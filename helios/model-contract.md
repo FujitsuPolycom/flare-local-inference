@@ -600,6 +600,41 @@ a `SLICED_CANVAS_IMAGE_PREPARATION` processor and `frontend.image_tokens`
 checks `patch_features` and `patches_per_feature`, and verifies that all
 declared image, slice, and optional image-ID delimiter tokens resolve to single
 tokens consistent with `frontend.image_tokens.feature_token`.
+For `RowNewline` vision cores, `ROW_NEWLINE_IMAGE_PREPARATION` (`14`) with
+`RowNewlineImageSettings` (`ImageSettings.row_newline`, field `14`, carrying
+`min_pixels`, `max_pixels`, `patch_size` in `1..=64`, `merge_size` in `1..=16`,
+`position_side`, and distinct `image_token_id` and `newline_token_id`) enforces
+aspect ratio `<= 200:1`, snaps image extents onto `patch_size * merge_size`
+boundaries using `smart_resize` round-ties-even semantics over
+`[min_pixels, max_pixels]` (where `min_pixels` ceiling rounding or the
+`patch_size * merge_size` single-block floor can exceed `max_pixels` when
+`max_pixels` is tight, bounded by `max_patches_per_image`), resizes with bicubic
+anti-aliasing, packs row-major `[-1, 1]` CHW patches
+(`patch_features = 3 * patch_size^2`, requiring nonzero `vision.patch_features`),
+and computes bilinear interpolation indices and weights over the
+`position_side * position_side` learned position grid (exact identity when
+`size == position_side`). Unsupported video tokens are declared via
+`FrontendContract.rejected_tokens` (matching `AreaBudget`, `MaxSidePatchMerge`,
+and `SlicedCanvas`) rather than a profile-specific video token field.
+`ROW_NEWLINE_IMAGE_LAYOUT` (`13`) registers `image_token_id` and
+`newline_token_id` as protocol controls in `Frontend.controls`, expands each
+image placeholder into `H` merged rows of `W` feature tokens each terminated by
+`newline_token_id`, computes 3D `[T, H, W]` M-RoPE positions advancing by
+`max(H, W + 1)` per image, rejects unexpanded `newline_token_id` tokens, lifts
+spatial-merge packing's single-axis patch limit to the core's maximum
+`vision.patch_capacities` entry so wide-aspect grids fit prepared patch
+capacities, and records non-atomic `PromptData::image_ranges` (sorted,
+non-overlapping, non-empty ranges within the initial prompt prefix without a
+single-chunk length bound, rejected on text-only cores by
+`validate_continuation_prompt_data`) so `PromptData::is_image_position`
+excludes both feature tokens and structural row-newline tokens from prompt
+scoring without restricting multi-chunk prefill. Load-time validation requires
+exact pairing between `ROW_NEWLINE_IMAGE_PREPARATION` and
+`ROW_NEWLINE_IMAGE_LAYOUT`, `position_dimensions == 3`, absent
+`frontend.image_tokens.span`, in-vocabulary `image_token_id` and
+`newline_token_id`, `image_token_id == frontend.image_tokens.feature_token` when
+`frontend.image_tokens` is declared, nonzero `vision.patch_features` matching
+`3 * patch_size^2`, and matching `patches_per_feature`.
 For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
 `3`) declares the optional video feature placeholder token ID (validated within
 `input_vocabulary`, and permitted to equal `feature_token` for layouts that

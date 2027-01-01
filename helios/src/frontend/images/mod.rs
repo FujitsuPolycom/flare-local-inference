@@ -31,6 +31,7 @@ pub(crate) mod sliced_canvas;
 mod qwen;
 mod radio;
 mod resize;
+mod row_newline;
 mod step;
 pub mod video;
 
@@ -347,6 +348,7 @@ pub enum ImageSettings {
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
     SlicedCanvas(SlicedCanvasImageSettings),
+    RowNewline(RowNewlineImageSettings),
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -385,6 +387,17 @@ impl ImageSettings {
         }
     }
 
+    /// Added delimiter token IDs owned by the image layout that must be treated as
+    /// protocol controls (neutralized to ordinary text when spelled in request prose)
+    /// even when the tokenizer marks them `special: false` and the chat template does
+    /// not write them.
+    pub fn declared_control_token_ids(&self) -> Vec<u32> {
+        match self {
+            Self::RowNewline(cfg) => vec![cfg.image_token_id, cfg.newline_token_id],
+            _ => Vec::new(),
+        }
+    }
+
     pub fn preparation_kind(&self) -> crate::model::contract::ImagePreparationKind {
         use crate::model::contract::ImagePreparationKind;
         match self {
@@ -401,8 +414,21 @@ impl ImageSettings {
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
             Self::SlicedCanvas(_) => ImagePreparationKind::SlicedCanvas,
+            Self::RowNewline(_) => ImagePreparationKind::RowNewline,
         }
     }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowNewlineImageSettings {
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub patch_size: usize,
+    pub merge_size: usize,
+    pub position_side: usize,
+    pub image_token_id: u32,
+    pub newline_token_id: u32,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -501,6 +527,7 @@ enum Profile {
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
     SlicedCanvas(sliced_canvas::Processor),
+    RowNewline(row_newline::RowNewlineProcessor),
 }
 
 impl ImageProcessor {
@@ -545,6 +572,9 @@ impl ImageProcessor {
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
             ImageSettings::Qwen(settings) => {
                 Profile::Qwen(qwen::QwenProcessor::load(&settings, limits)?)
+            }
+            ImageSettings::RowNewline(settings) => {
+                Profile::RowNewline(row_newline::RowNewlineProcessor::load(&settings, limits)?)
             }
         };
         Ok(Self {
@@ -980,6 +1010,7 @@ impl ImageProcessor {
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
             Profile::SlicedCanvas(_) => ImagePreparationKind::SlicedCanvas,
+            Profile::RowNewline(_) => ImagePreparationKind::RowNewline,
         }
     }
 
@@ -1008,6 +1039,7 @@ impl ImageProcessor {
             Profile::AreaBudget(processor) => processor.patch_features(),
             Profile::MaxSidePatchMerge(processor) => processor.patch_features(),
             Profile::SlicedCanvas(processor) => processor.patch_features(),
+            Profile::RowNewline(processor) => processor.patch_features(),
             _ => unreachable!("every fixed profile returns Some from fixed_patch_features"),
         }
     }
@@ -1038,6 +1070,7 @@ impl ImageProcessor {
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
             Profile::SlicedCanvas(processor) => Some(processor.patches_per_feature()),
+            Profile::RowNewline(processor) => Some(processor.patches_per_feature()),
             _ => None,
         }
     }
@@ -1551,6 +1584,13 @@ impl ImageProcessor {
         Ok(image)
     }
 
+    pub(crate) fn row_newline_tokens(&self) -> Option<(u32, u32)> {
+        match &self.profile {
+            Profile::RowNewline(profile) => Some(profile.tokens()),
+            _ => None,
+        }
+    }
+
     pub fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
         match &self.profile {
             Profile::Qwen(profile) => profile.patches.geometry(width, height),
@@ -1566,6 +1606,7 @@ impl ImageProcessor {
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
             Profile::SlicedCanvas(profile) => profile.geometry(width, height),
+            Profile::RowNewline(profile) => profile.geometry(width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1583,6 +1624,7 @@ impl ImageProcessor {
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
             Profile::SlicedCanvas(profile) => profile.resized_rgb(image),
+            Profile::RowNewline(profile) => profile.resized_rgb(image),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1605,6 +1647,7 @@ impl ImageProcessor {
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
             Profile::SlicedCanvas(profile) => profile.process(images),
+            Profile::RowNewline(profile) => profile.process(images),
         }
     }
     pub fn expand_prompt(
@@ -1652,6 +1695,9 @@ impl ImageProcessor {
             Profile::SlicedCanvas(_) => {
                 Err("sliced-canvas image expansion requires its prepared layout".into())
             }
+            Profile::RowNewline(_) => {
+                Err("row-newline image expansion requires its prepared layout".into())
+            }
         }
     }
 }
@@ -1672,7 +1718,8 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::PatchMerge
         | ImagePreparationKind::AreaBudget
         | ImagePreparationKind::MaxSidePatchMerge
-        | ImagePreparationKind::SlicedCanvas => None,
+        | ImagePreparationKind::SlicedCanvas
+        | ImagePreparationKind::RowNewline => None,
     }
 }
 fn check_input_extent(limits: ImageLimits, width: usize, height: usize) -> Result<()> {
@@ -1799,6 +1846,10 @@ mod tests {
             ImageSettings::DeepseekRowMajor(DeepseekRowMajorImageSettings { min_pixels: 46656,
                 max_tokens: 1024, max_width_height_ratio: None }),
             ImageSettings::Moonvit {}, ImageSettings::Step {}, ImageSettings::Radio {},
+            ImageSettings::RowNewline(RowNewlineImageSettings {
+                min_pixels: 4096, max_pixels: 4_194_304, patch_size: 16, merge_size: 2,
+                position_side: 128, image_token_id: 120120, newline_token_id: 120121,
+            }),
         ];
         for settings in settings {
             let limits = ImageLimits { max_patches_per_image: 65536, max_total_patches: 65536,
