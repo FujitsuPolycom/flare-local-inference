@@ -4053,8 +4053,8 @@ mod tests {
                     tables: vec![wire::EngramTable {
                         layer: 1,
                         rows: 4,
-                        embedding_width: 2,
-                        scale_block: 16,
+                        embedding_width: 32,
+                        scale_block: 32,
                         weights: Some(use_of(weights_id, 14, wire::PayloadRole::Weights)),
                         scales: Some(use_of(scales_id, 14, wire::PayloadRole::TunedWeights)),
                         hash: Some(wire::EngramHash {

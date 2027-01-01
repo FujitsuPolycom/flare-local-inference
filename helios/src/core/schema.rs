@@ -833,8 +833,22 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         }
         bounded_name(&table.weight_buffer, 64, "engram weight buffer")?;
         let single_plane_row_bytes = match encoding {
-            wire::engram_table::Encoding::Fp8E4m3E8m0
-            | wire::engram_table::Encoding::Nvfp4E4m3Global => {
+            wire::engram_table::Encoding::Fp8E4m3E8m0 => {
+                if table.scale_block != 32 || !table.embedding_width.is_multiple_of(32) {
+                    return Err(invalid("invalid FP8 engram width or scale block"));
+                }
+                bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+                None
+            }
+            wire::engram_table::Encoding::Nvfp4E4m3Global => {
+                if table.scale_block != 16 || !table.embedding_width.is_multiple_of(16) {
+                    return Err(invalid("invalid NVFP4 engram width or scale block"));
+                }
+                if !(table.global_scale.is_finite() && table.global_scale > 0.0) {
+                    return Err(invalid(
+                        "NVFP4 engram table requires a finite positive global scale",
+                    ));
+                }
                 bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
                 None
             }
@@ -909,10 +923,24 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                     "identity engram index cannot carry hash arrays or mismatched vocabulary",
                 ));
             }
-        } else if !hash.orders.is_empty()
-            && (hash.orders.len() != hash.primes.len() || hash.orders.len() != hash.offsets.len())
-        {
-            return Err(invalid("engram hash head arrays disagree"));
+        } else {
+            if method == wire::engram_hash::Method::XorModulo && !hash.multipliers.is_empty() {
+                let order = hash.multipliers.len();
+                if !matches!(order, 3 | 4) {
+                    return Err(invalid(
+                        "XOR-modulo engram hash requires 3 or 4 multipliers",
+                    ));
+                }
+                if !hash.orders.is_empty() && hash.orders.len() != (order - 1) * 8 {
+                    return Err(invalid("engram hash head arrays disagree"));
+                }
+            }
+            if !hash.orders.is_empty()
+                && (hash.orders.len() != hash.primes.len()
+                    || hash.orders.len() != hash.offsets.len())
+            {
+                return Err(invalid("engram hash head arrays disagree"));
+            }
         }
         if table.shards.is_empty() {
             let weights = table
@@ -3575,6 +3603,132 @@ mod tests {
                 "expected rejection for shard ranks {bad_ranks:?}"
             );
         }
+    }
+
+    #[test]
+    fn validates_generalized_fp8_and_nvfp4_engram_widths_and_order3_hashing() {
+        let mut catalog = Catalog::new();
+        catalog.insert(&descriptor(1, 512)).unwrap();
+        catalog.insert(&descriptor(2, 64)).unwrap();
+        let use_ = |id: u8, nbytes: u64| wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: vec![id; 32],
+                offset: 0,
+                nbytes,
+            }),
+            role: wire::PayloadRole::Weights as i32,
+        };
+        let make_engram = |encoding: wire::engram_table::Encoding,
+                           width: u32,
+                           scale_block: u32,
+                           global_scale: f32,
+                           order: usize| {
+            let heads = order.saturating_sub(1) * 8;
+            wire::Engram {
+                token_map: vec![0, 1, 2],
+                pad_token_id: 2,
+                compressed_vocabulary: 3,
+                tables: vec![wire::EngramTable {
+                    layer: 1,
+                    rows: 64,
+                    embedding_width: width,
+                    scale_block,
+                    weights: Some(use_(1, 512)),
+                    scales: Some(use_(2, 64)),
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::XorModulo as i32,
+                        orders: (2..=order as u32).flat_map(|n| [n; 8]).collect(),
+                        multipliers: vec![3; order],
+                        primes: vec![17; heads],
+                        offsets: (0..heads as u64).map(|i| i * 2).collect(),
+                    }),
+                    weight_buffer: "engram_w".into(),
+                    scale_buffer: "engram_s".into(),
+                    hash_buffer: "engram_h".into(),
+                    ready_event: "engram_ready".into(),
+                    encoding: encoding as i32,
+                    global_scale,
+                    ..Default::default()
+                }],
+            }
+        };
+
+        let assert_err = |candidate: &wire::Engram, needle: &str| {
+            let err = validate_engram(candidate, 1, &catalog)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "expected {needle:?}, got {err:?}");
+        };
+
+        // Valid generalized order-3 (16-head) width-96 and order-4 (24-head) width-256 tables.
+        assert!(validate_engram(
+            &make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 3),
+            1,
+            &catalog,
+        )
+        .is_ok());
+        assert!(validate_engram(
+            &make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 256, 32, 0.0, 4),
+            1,
+            &catalog,
+        )
+        .is_ok());
+        assert!(validate_engram(
+            &make_engram(wire::engram_table::Encoding::Nvfp4E4m3Global, 96, 16, 1.5, 3),
+            1,
+            &catalog,
+        )
+        .is_ok());
+
+        // FP8_E4M3_E8M0 width must be divisible by 32 and scale_block must be 32.
+        assert_err(
+            &make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 80, 32, 0.0, 3),
+            "invalid FP8 engram width or scale block",
+        );
+        assert_err(
+            &make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 16, 0.0, 3),
+            "invalid FP8 engram width or scale block",
+        );
+
+        // NVFP4_E4M3_GLOBAL width must be divisible by 16, scale_block == 16, finite positive global_scale.
+        assert_err(
+            &make_engram(wire::engram_table::Encoding::Nvfp4E4m3Global, 24, 16, 1.5, 3),
+            "invalid NVFP4 engram width or scale block",
+        );
+        assert_err(
+            &make_engram(wire::engram_table::Encoding::Nvfp4E4m3Global, 96, 32, 1.5, 3),
+            "invalid NVFP4 engram width or scale block",
+        );
+        for bad_scale in [0.0f32, -1.5, f32::NAN, f32::INFINITY] {
+            assert_err(
+                &make_engram(
+                    wire::engram_table::Encoding::Nvfp4E4m3Global,
+                    96,
+                    16,
+                    bad_scale,
+                    3,
+                ),
+                "finite positive global scale",
+            );
+        }
+
+        // Non-empty XOR_MODULO multipliers must be order 3 or 4 and agree with orders length.
+        for bad_order in [2usize, 5usize] {
+            assert_err(
+                &make_engram(
+                    wire::engram_table::Encoding::Fp8E4m3E8m0,
+                    96,
+                    32,
+                    0.0,
+                    bad_order,
+                ),
+                "requires 3 or 4 multipliers",
+            );
+        }
+        let mut mismatched_heads =
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 4);
+        mismatched_heads.tables[0].hash.as_mut().unwrap().multipliers = vec![3; 3];
+        assert_err(&mismatched_heads, "hash head arrays disagree");
     }
 
     #[test]

@@ -1307,14 +1307,15 @@ fn rank_engram_max_tokens(rank: &pwire::RankBody) -> u64 {
 }
 
 fn table_full_heads(table: &pwire::EngramTable) -> u64 {
-    match table
-        .hash
-        .as_ref()
-        .and_then(|h| pwire::engram_hash::Method::try_from(h.method).ok())
-    {
-        Some(pwire::engram_hash::Method::XorModulo) => 24,
-        Some(pwire::engram_hash::Method::EosXorModulo) => 16,
-        Some(pwire::engram_hash::Method::Identity) => 1,
+    match table.hash.as_ref().and_then(|h| {
+        pwire::engram_hash::Method::try_from(h.method)
+            .ok()
+            .map(|method| (method, h.multipliers.len()))
+    }) {
+        Some((pwire::engram_hash::Method::XorModulo, 3)) => 16,
+        Some((pwire::engram_hash::Method::XorModulo, _)) => 24,
+        Some((pwire::engram_hash::Method::EosXorModulo, _)) => 16,
+        Some((pwire::engram_hash::Method::Identity, _)) => 1,
         _ => 0,
     }
 }
@@ -6854,6 +6855,44 @@ mod tests {
         );
         assert_eq!(full_engram.shared_prefetch_queue_bytes, expected_lane_prefetch);
         assert!(full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
+
+        // Order-3 XOR_MODULO table with width-96 FP8_E4M3_E8M0 (96 B weights + 3 B scales, 16 full heads):
+        // full-head staging counts once (per_rank = false), while compact 8-head TP2 scales per rank.
+        let order3_catalog = pwire::Engram {
+            tables: vec![pwire::EngramTable {
+                layer: 1,
+                rows: 1024,
+                embedding_width: 96,
+                scale_block: 32,
+                encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                hash_buffer: "engram_hashes".into(),
+                prefetch_buffer: "engram_prefetch".into(),
+                hash: Some(pwire::EngramHash {
+                    method: pwire::engram_hash::Method::XorModulo as i32,
+                    multipliers: vec![1, 3, 5],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let o3_full_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 16)).collect();
+        let mut o3_full_profiles: Vec<_> = (0..2).map(make_profile).collect();
+        let o3_full =
+            extract_engram_profile(Some(&order3_catalog), &o3_full_ranks, &mut o3_full_profiles)
+                .unwrap();
+        assert_eq!(o3_full.shared_staging_bytes, ((96 + 3) * 16 * 128 + 4) * 2);
+        assert!(o3_full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
+
+        let o3_tp2_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 8)).collect();
+        let mut o3_tp2_profiles: Vec<_> = (0..2).map(make_profile).collect();
+        let o3_tp2 =
+            extract_engram_profile(Some(&order3_catalog), &o3_tp2_ranks, &mut o3_tp2_profiles)
+                .unwrap();
+        assert_eq!(o3_tp2.shared_staging_bytes, 0);
+        for rp in &o3_tp2_profiles {
+            assert_eq!(rp.engram.staging_bytes, ((96 + 3) * 8 * 128 + 4) * 2);
+        }
     }
     #[test]
     fn check_feasibility_rejects_kv_extend_when_pinned_planes_exceed_vram() {

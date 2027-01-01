@@ -3886,8 +3886,8 @@ mod tests {
             tables: vec![pwire::EngramTable {
                 layer: 1,
                 rows: 4,
-                embedding_width: 16,
-                scale_block: 4,
+                embedding_width: 32,
+                scale_block: 32,
                 encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
                 global_scale: 1.0,
                 weight_buffer: "engram_w".into(),
@@ -3895,10 +3895,10 @@ mod tests {
                 hash_buffer: "engram_h".into(),
                 hash: Some(pwire::EngramHash {
                     method: pwire::engram_hash::Method::XorModulo as i32,
-                    orders: vec![2],
-                    multipliers: vec![17],
-                    primes: vec![3],
-                    offsets: vec![0],
+                    orders: (2..=3).flat_map(|n| [n; 8]).collect(),
+                    multipliers: vec![17, 19, 23],
+                    primes: vec![3; 16],
+                    offsets: vec![0; 16],
                 }),
                 weights: Some(pwire::PayloadUse {
                     slice: Some(pwire::PayloadSlice {
@@ -4177,8 +4177,8 @@ mod tests {
             tables: vec![pwire::EngramTable {
                 layer: 1,
                 rows: 8,
-                embedding_width: 16,
-                scale_block: 4,
+                embedding_width: 32,
+                scale_block: 32,
                 encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
                 global_scale: 1.0,
                 weight_buffer: "engram_w".into(),
@@ -4187,10 +4187,10 @@ mod tests {
                 request_buffer: "engram_req".into(),
                 hash: Some(pwire::EngramHash {
                     method: pwire::engram_hash::Method::XorModulo as i32,
-                    orders: vec![2],
-                    multipliers: vec![17],
-                    primes: vec![3],
-                    offsets: vec![0],
+                    orders: (2..=3).flat_map(|n| [n; 8]).collect(),
+                    multipliers: vec![17, 19, 23],
+                    primes: vec![3; 16],
+                    offsets: vec![0; 16],
                 }),
                 shards: vec![
                     pwire::EngramTableShard {

@@ -151,18 +151,20 @@ fn single_plane_geometry(
 }
 
 /// Row byte widths `(weight_row_bytes, scale_row_bytes)` for a payload or legacy Engram table
-/// encoding, matching [`decode_rank`]. Legacy pre-encoding tables (`Unspecified`) use `Fp8E4m3E8m0`.
+/// encoding, matching [`decode_rank`]. Legacy pre-encoding tables (`Unspecified` with
+/// `embedding_width == 0`) use `Fp8E4m3E8m0` width 256.
 pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u64, Option<u64>)> {
-    let resolved = if encoding == wire::engram_table::Encoding::Unspecified as i32 {
+    match wire::engram_table::Encoding::try_from(encoding)
+        .map_err(|_| invalid("unknown n-gram encoding"))?
+    {
+        wire::engram_table::Encoding::Unspecified if embedding_width == 0 => Ok((256, Some(8))),
         wire::engram_table::Encoding::Fp8E4m3E8m0
-    } else {
-        wire::engram_table::Encoding::try_from(encoding)
-            .map_err(|_| invalid("unknown n-gram encoding"))?
-    };
-    match resolved {
-        wire::engram_table::Encoding::Fp8E4m3E8m0 => Ok((256, Some(8))),
+            if embedding_width > 0 && embedding_width.is_multiple_of(32) =>
+        {
+            Ok((u64::from(embedding_width), Some(u64::from(embedding_width / 32))))
+        }
         wire::engram_table::Encoding::Nvfp4E4m3Global
-            if embedding_width > 0 && embedding_width % 16 == 0 =>
+            if embedding_width > 0 && embedding_width.is_multiple_of(16) =>
         {
             Ok((u64::from(embedding_width / 2), Some(u64::from(embedding_width / 16))))
         }
@@ -292,16 +294,24 @@ pub(super) fn decode_with_locations(
         let gpu = !table.request_buffer.is_empty();
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
             .map_err(|_| invalid("unknown n-gram encoding"))?;
-        let (width, block, row_bytes, scale_bytes) = match encoding {
-            wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256usize, Some(8usize)),
+        let (_width, block, row_bytes, scale_bytes) = match encoding {
+            wire::engram_table::Encoding::Fp8E4m3E8m0
+                if table.scale_block == 32
+                    && table.embedding_width > 0
+                    && table.embedding_width.is_multiple_of(32) =>
+            {
+                let width = table.embedding_width;
+                (width, 32u32, width as usize, Some((width / 32) as usize))
+            }
             wire::engram_table::Encoding::Nvfp4E4m3Global
                 if table.global_scale.is_finite()
                     && table.global_scale > 0.0
+                    && table.scale_block == 16
                     && table.embedding_width > 0
-                    && table.embedding_width % 16 == 0 =>
+                    && table.embedding_width.is_multiple_of(16) =>
             {
                 let width = table.embedding_width;
-                (width, 16, (width / 2) as usize, Some((width / 16) as usize))
+                (width, 16u32, (width / 2) as usize, Some((width / 16) as usize))
             }
             wire::engram_table::Encoding::Bf16
                 if table.embedding_width > 0 && table.global_scale.to_bits() == 0 =>
@@ -315,6 +325,9 @@ pub(super) fn decode_with_locations(
             {
                 single_plane_geometry(table.embedding_width, 1, "FP8 global")?
             }
+            wire::engram_table::Encoding::Fp8E4m3E8m0 => {
+                return Err(invalid("invalid FP8 n-gram width or scale block"));
+            }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
         let has_scales = scale_bytes.is_some();
@@ -326,7 +339,13 @@ pub(super) fn decode_with_locations(
         let method = wire::engram_hash::Method::try_from(geometry.method)
             .map_err(|_| invalid("unsupported n-gram hash method or request source"))?;
         let (order, heads) = match method {
-            wire::engram_hash::Method::XorModulo if !value.token_map.is_empty() => (Some(4usize), 24usize),
+            wire::engram_hash::Method::XorModulo
+                if !value.token_map.is_empty()
+                    && matches!(geometry.multipliers.len(), 3 | 4) =>
+            {
+                let order = geometry.multipliers.len();
+                (Some(order), (order - 1) * 8)
+            }
             wire::engram_hash::Method::EosXorModulo if gpu && value.token_map.is_empty() => {
                 (Some(3usize), 16usize)
             }
@@ -337,7 +356,6 @@ pub(super) fn decode_with_locations(
         };
         if !layers.insert(table.layer)
             || table.rows == 0
-            || table.embedding_width != width
             || table.scale_block != block
             || !events.insert(table.ready_event.clone())
             || table.ready_event.is_empty()
@@ -1672,5 +1690,355 @@ mod tests {
         partial_missing.tables[0].shards[3].weights = None;
         partial_missing.tables[0].shards[3].scales = None;
         assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
+    }
+
+    #[test]
+    fn engram_accepts_generalized_widths_and_order3_or_order4_hashing() {
+        use super::super::format::{Allocation, Context};
+        use std::collections::HashMap;
+
+        let files = StubFiles::new();
+
+        let make_core = |heads: u64, row_bytes: u64, scale_bytes: u64, with_mailbox: bool| {
+            let mut buffers = vec![
+                wire::Buffer {
+                    name: "weights".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![heads, row_bytes],
+                    strides: vec![row_bytes, 1],
+                    nbytes: heads * row_bytes,
+                    reference: None,
+                },
+                wire::Buffer {
+                    name: "scales".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![heads, scale_bytes],
+                    strides: vec![scale_bytes, 1],
+                    nbytes: heads * scale_bytes,
+                    reference: None,
+                },
+                wire::Buffer {
+                    name: "hashes".into(),
+                    dtype: "int64".into(),
+                    shape: vec![1, heads],
+                    strides: vec![heads, 1],
+                    nbytes: heads * 8,
+                    reference: None,
+                },
+            ];
+            let mut allocations = vec![];
+            let mut input_bindings = vec![];
+            if with_mailbox {
+                allocations.push(Allocation {
+                    name: "mailbox_alloc".into(),
+                    sizing: None,
+                    nbytes: (heads as usize + 1) * 8,
+                    alignment: 64,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::MappedHost,
+                });
+                buffers.push(wire::Buffer {
+                    name: "requests".into(),
+                    dtype: "int64".into(),
+                    shape: vec![heads + 1],
+                    strides: vec![1],
+                    nbytes: (heads + 1) * 8,
+                    reference: Some(wire::Reference {
+                        allocation: "mailbox_alloc".into(),
+                        offset: 0,
+                    }),
+                });
+            } else {
+                input_bindings.push(wire::InputBinding {
+                    buffer_name: "hashes".into(),
+                    host_offset: 0,
+                    nbytes: heads * 8,
+                });
+            }
+            Core {
+                resources: HashMap::new(),
+                architecture: [12, 0],
+                allocations,
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                context: Context::default(),
+                strided_initializers: vec![],
+                external_extents: vec![],
+                events: vec!["engram_ready".into()],
+                execution: Some(wire::Execution {
+                    graphs: vec![wire::ExecutionGraph {
+                        name: "decode1".into(),
+                        kind: "decode".into(),
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        packed_token_capacity: 1,
+                        input_bindings,
+                        ..Default::default()
+                    }],
+                    buffers,
+                    ..Default::default()
+                }),
+            }
+        };
+
+        let make_engram = |encoding: wire::engram_table::Encoding,
+                           width: u32,
+                           scale_block: u32,
+                           global_scale: f32,
+                           order: usize,
+                           with_mailbox: bool| {
+            let heads = (order - 1) * 8;
+            let (row_bytes, scale_bytes) = match encoding {
+                wire::engram_table::Encoding::Fp8E4m3E8m0 => (width as u64, (width / scale_block) as u64),
+                _ => ((width / 2) as u64, (width / scale_block) as u64),
+            };
+            wire::Engram {
+                token_map: vec![0, 1, 2],
+                pad_token_id: 2,
+                compressed_vocabulary: 3,
+                tables: vec![wire::EngramTable {
+                    layer: 1,
+                    rows: 500,
+                    embedding_width: width,
+                    scale_block,
+                    encoding: encoding as i32,
+                    global_scale,
+                    hash: Some(wire::EngramHash {
+                        method: wire::engram_hash::Method::XorModulo as i32,
+                        orders: (2..=order as u32).flat_map(|n| [n; 8]).collect(),
+                        multipliers: vec![3; order],
+                        primes: vec![17; heads],
+                        offsets: (0..heads as u64).map(|i| i * 17).collect(),
+                    }),
+                    weights: Some(wire::Span {
+                        filename: "w.bin".into(),
+                        offset: 0,
+                        nbytes: 500 * row_bytes,
+                    }),
+                    scales: Some(wire::Span {
+                        filename: "s.bin".into(),
+                        offset: 0,
+                        nbytes: 500 * scale_bytes,
+                    }),
+                    weight_buffer: "weights".into(),
+                    scale_buffer: "scales".into(),
+                    hash_buffer: "hashes".into(),
+                    ready_event: "engram_ready".into(),
+                    request_buffer: if with_mailbox { "requests".into() } else { String::new() },
+                    ..Default::default()
+                }],
+            }
+        };
+
+        assert_eq!(
+            table_row_bytes(wire::engram_table::Encoding::Fp8E4m3E8m0 as i32, 96).unwrap(),
+            (96, Some(3))
+        );
+        assert_eq!(
+            table_row_bytes(wire::engram_table::Encoding::Nvfp4E4m3Global as i32, 96).unwrap(),
+            (48, Some(6))
+        );
+        assert_eq!(
+            table_row_bytes(wire::engram_table::Encoding::Unspecified as i32, 0).unwrap(),
+            (256, Some(8))
+        );
+        assert!(table_row_bytes(wire::engram_table::Encoding::Unspecified as i32, 96).is_err());
+        assert!(table_row_bytes(wire::engram_table::Encoding::Unspecified as i32, 256).is_err());
+        assert!(table_row_bytes(wire::engram_table::Encoding::Fp8E4m3E8m0 as i32, 0).is_err());
+        assert!(table_row_bytes(wire::engram_table::Encoding::Fp8E4m3E8m0 as i32, 80).is_err());
+        assert!(table_row_bytes(wire::engram_table::Encoding::Nvfp4E4m3Global as i32, 0).is_err());
+
+        // Generalized host-hash geometry: FP8_E4M3_E8M0 width 96, block 32 (96B + 3B), order-3 (16 heads).
+        let idx = decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 3, false),
+            &files,
+            &make_core(16, 96, 3, false),
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(idx.tables.len(), 1);
+        assert_eq!(idx.tables[0].heads, 16);
+        assert!(!idx.tables[0].per_rank);
+        assert_eq!(idx.tables[0].planes.weights.row_bytes, 96);
+        assert_eq!(idx.tables[0].planes.scales.as_ref().unwrap().row_bytes, 3);
+        assert!(idx.tables[0].request.is_none());
+
+        // Existing order-4 host-hash geometry: FP8_E4M3_E8M0 width 256, block 32 (256B + 8B), 24 heads.
+        let ds_idx = decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 256, 32, 0.0, 4, false),
+            &files,
+            &make_core(24, 256, 8, false),
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(ds_idx.tables[0].heads, 24);
+        assert_eq!(ds_idx.tables[0].planes.weights.row_bytes, 256);
+        assert_eq!(ds_idx.tables[0].planes.scales.as_ref().unwrap().row_bytes, 8);
+
+        // Order-3 (16 heads) width-96 GPU-mailbox geometry for both FP8_E4M3_E8M0 and NVFP4_E4M3_GLOBAL.
+        let fp8_mb = decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 3, true),
+            &files,
+            &make_core(16, 96, 3, true),
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(fp8_mb.tables[0].heads, 16);
+        assert_eq!(fp8_mb.tables[0].planes.weights.row_bytes, 96);
+        assert_eq!(fp8_mb.tables[0].planes.scales.as_ref().unwrap().row_bytes, 3);
+        assert_eq!(fp8_mb.tables[0].request.as_deref(), Some("requests"));
+
+        let fp4_mb = decode(
+            make_engram(wire::engram_table::Encoding::Nvfp4E4m3Global, 96, 16, 1.5, 3, true),
+            &files,
+            &make_core(16, 48, 6, true),
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(fp4_mb.tables[0].heads, 16);
+        assert_eq!(fp4_mb.tables[0].planes.weights.row_bytes, 48);
+        assert_eq!(fp4_mb.tables[0].planes.scales.as_ref().unwrap().row_bytes, 6);
+        assert_eq!(fp4_mb.tables[0].request.as_deref(), Some("requests"));
+
+        // Compact TP2 GPU-mailbox staging for order-3 (8 of 16 heads) marks per_rank = true.
+        let tp2_mb = decode(
+            make_engram(wire::engram_table::Encoding::Nvfp4E4m3Global, 96, 16, 1.5, 3, true),
+            &files,
+            &make_core(8, 48, 6, true),
+            0,
+            2,
+        )
+        .unwrap();
+        assert_eq!(tp2_mb.tables[0].heads, 8);
+        assert!(tp2_mb.tables[0].per_rank);
+
+        // Width not divisible by scale_block 32 is rejected with updated diagnostic text.
+        let bad_width = decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 80, 32, 0.0, 3, false),
+            &files,
+            &make_core(16, 80, 2, false),
+            0,
+            1,
+        )
+        .unwrap_err();
+        assert!(bad_width.to_string().contains("width"));
+
+        // Wrong scale_block is rejected for both FP8_E4M3_E8M0 and NVFP4_E4M3_GLOBAL.
+        let bad_fp8_block = decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 16, 0.0, 3, false),
+            &files,
+            &make_core(16, 96, 6, false),
+            0,
+            1,
+        )
+        .unwrap_err();
+        assert!(bad_fp8_block.to_string().contains("scale block"));
+        assert!(decode(
+            make_engram(wire::engram_table::Encoding::Nvfp4E4m3Global, 96, 32, 1.5, 3, true),
+            &files,
+            &make_core(16, 48, 3, true),
+            0,
+            1,
+        )
+        .is_err());
+
+        // Unsupported order 2 is rejected.
+        assert!(decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 2, false),
+            &files,
+            &make_core(8, 96, 3, false),
+            0,
+            1,
+        )
+        .is_err());
+
+        // ScoredPrefill is counted as an Engram consumer for both compact buffer sizing
+        // and per-graph host-hash binding validation (matching crate::engram::consumes).
+        let mut core_under = make_core(16, 96, 3, false);
+        core_under.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+            name: "scored4".into(),
+            kind: "scored_prefill".into(),
+            batch_capacity: 1,
+            token_capacity: 4,
+            packed_token_capacity: 4,
+            input_bindings: vec![wire::InputBinding {
+                buffer_name: "hashes".into(),
+                host_offset: 0,
+                nbytes: 4 * 16 * 8,
+            }],
+            ..Default::default()
+        });
+        assert!(decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 3, false),
+            &files,
+            &core_under,
+            0,
+            1,
+        )
+        .is_err());
+
+        // Sizing compact buffers to match scored_prefill succeeds, while omitting
+        // scored_prefill's host hash binding is rejected.
+        let make_scored_core = |with_binding: bool| {
+            let mut core = make_core(16, 96, 3, false);
+            for buf in &mut core.execution.as_mut().unwrap().buffers {
+                if buf.name == "weights" {
+                    buf.shape = vec![4 * 16, 96];
+                    buf.nbytes = 4 * 16 * 96;
+                } else if buf.name == "scales" {
+                    buf.shape = vec![4 * 16, 3];
+                    buf.nbytes = 4 * 16 * 3;
+                } else if buf.name == "hashes" {
+                    buf.shape = vec![4, 16];
+                    buf.nbytes = 4 * 16 * 8;
+                }
+            }
+            core.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+                name: "scored4".into(),
+                kind: "scored_prefill".into(),
+                batch_capacity: 1,
+                token_capacity: 4,
+                packed_token_capacity: 4,
+                input_bindings: if with_binding {
+                    vec![wire::InputBinding {
+                        buffer_name: "hashes".into(),
+                        host_offset: 0,
+                        nbytes: 4 * 16 * 8,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            });
+            core
+        };
+        assert!(decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 3, false),
+            &files,
+            &make_scored_core(true),
+            0,
+            1,
+        )
+        .is_ok());
+
+        let missing_err = decode(
+            make_engram(wire::engram_table::Encoding::Fp8E4m3E8m0, 96, 32, 0.0, 3, false),
+            &files,
+            &make_scored_core(false),
+            0,
+            1,
+        )
+        .unwrap_err();
+        assert!(missing_err.to_string().contains("hash input binding"));
     }
 }

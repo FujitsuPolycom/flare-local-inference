@@ -260,7 +260,11 @@ the local process's store). When a core declares `prefetch_buffer`
 mailboxes and `--no-embedding-table-prefetch` is unset, each reader snapshots
 advisory row IDs before signaling `engram_ready` and warms the cache between
 gathers, pinning warmed entries with a 1-bit flag until consumed or aged out
-after one cache turnover.
+after one cache turnover. Engram tables support `FP8_E4M3_E8M0` (any positive
+width divisible by 32), `NVFP4_E4M3_GLOBAL` (any positive width divisible by 16
+with a positive finite global scale), `BF16`, and `FP8_E4M3_GLOBAL`, with
+order-3 (16-head) or order-4 (24-head) `XOR_MODULO` hashing, order-3
+`EOS_XOR_MODULO` GPU-mailbox hashing, or `IDENTITY` GPU-mailbox lookups.
 
 ## Prefix checkpoint policy
 

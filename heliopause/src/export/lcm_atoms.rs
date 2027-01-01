@@ -4521,10 +4521,10 @@ mod tests {
                 ready_event: "engram_e".into(),
                 hash: Some(pwire::EngramHash {
                     method: pwire::engram_hash::Method::XorModulo as i32,
-                    orders: vec![2],
-                    multipliers: vec![3, 5],
-                    primes: vec![rows],
-                    offsets: vec![0],
+                    orders: (2..=3).flat_map(|n| [n; 8]).collect(),
+                    multipliers: vec![3, 5, 7],
+                    primes: vec![rows; 16],
+                    offsets: vec![0; 16],
                 }),
                 weights: Some(pwire::PayloadUse {
                     slice: Some(pwire::PayloadSlice {

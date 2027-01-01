@@ -4688,8 +4688,8 @@ mod payload_core_tests {
                 pw::EngramTable {
                     layer: 1,
                     rows: 1,
-                    embedding_width: 2,
-                    scale_block: 16,
+                    embedding_width: 32,
+                    scale_block: 32,
                     weights: Some(use_of(shared_w_id, shared_w_len, pw::PayloadRole::Weights)),
                     scales: Some(use_of(
                         shared_s_id,
@@ -4712,8 +4712,8 @@ mod payload_core_tests {
                 pw::EngramTable {
                     layer: 2,
                     rows: 4,
-                    embedding_width: 2,
-                    scale_block: 16,
+                    embedding_width: 32,
+                    scale_block: 32,
                     hash: Some(pw::EngramHash {
                         method: pw::engram_hash::Method::XorModulo as i32,
                         ..Default::default()
