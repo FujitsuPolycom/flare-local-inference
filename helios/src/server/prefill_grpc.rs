@@ -397,6 +397,7 @@ impl PrefillService for PrefillGrpc {
                 positions,
                 vision_token_indices: req.vision_token_indices,
                 spans,
+                image_ranges: Vec::new(),
                 language_index: req.language_index,
                 audio_reference: None,
             },

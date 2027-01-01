@@ -155,6 +155,7 @@ fn prompts_match_for_handoff(left: &Prompt, right: &Prompt) -> bool {
         || left.cache_write_policy != right.cache_write_policy
         || left.data.language_index != right.data.language_index
         || left.data.spans != right.data.spans
+        || left.data.image_ranges != right.data.image_ranges
         || left.data.positions != right.data.positions
         || left.data.vision_token_indices != right.data.vision_token_indices
         || left.message_boundaries != right.message_boundaries

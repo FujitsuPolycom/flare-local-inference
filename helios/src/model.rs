@@ -327,15 +327,26 @@ pub struct PreparedAudioInput {
 pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
+    /// Sorted, non-overlapping, non-empty atomic prefill spans within the initial prompt prefix.
     pub spans: Vec<std::ops::Range<usize>>,
+    /// Sorted, non-overlapping, non-empty visual ranges within the initial prompt prefix whose
+    /// structural non-feature tokens (such as per-row newlines or image delimiters) carry
+    /// `vision_token_indices == -1` without requiring atomic prefill spans.
+    pub image_ranges: Vec<std::ops::Range<usize>>,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
+}
+
+fn sorted_ranges_contain(ranges: &[std::ops::Range<usize>], position: usize) -> bool {
+    let idx = ranges.partition_point(|range| range.end <= position);
+    ranges.get(idx).is_some_and(|range| range.contains(&position))
 }
 
 impl PromptData {
     pub fn is_image_position(&self, position: usize) -> bool {
         self.vision_token_indices.get(position).is_some_and(|index| *index >= 0)
-            || self.spans.iter().any(|span| span.contains(&position))
+            || sorted_ranges_contain(&self.spans, position)
+            || sorted_ranges_contain(&self.image_ranges, position)
     }
 }
 
@@ -558,6 +569,10 @@ pub fn validate_continuation_prompt_data(
                 || s.end > initial_prompt_tokens
                 || (config.limits.prefill_chunk_size > 0
                     && s.len() > config.limits.prefill_chunk_size)
+        })
+        || data.image_ranges.windows(2).any(|p| p[0].end > p[1].start)
+        || data.image_ranges.iter().any(|r| {
+            !config.contract.vision.enabled() || r.start >= r.end || r.end > initial_prompt_tokens
         })
         || tokens[initial_prompt_tokens..]
             .iter()

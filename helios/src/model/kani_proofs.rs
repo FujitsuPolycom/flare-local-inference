@@ -385,3 +385,26 @@ fn iteration_bounds_validation_enforces_ordered_positive_step_range() {
         && bounds.default_steps <= bounds.max_steps;
     assert_eq!(bounds.validate().is_ok(), expected);
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn sorted_ranges_contain_matches_linear_scan_over_valid_ranges() {
+    let len = usize::from(kani::any::<u8>());
+    kani::assume(len <= 4);
+    let raw: [(usize, usize); 4] = kani::any();
+    let mut ranges = [0..0, 0..0, 0..0, 0..0];
+    let mut i = 0;
+    while i < len {
+        let (start, end) = raw[i];
+        kani::assume(start < end);
+        if i > 0 {
+            kani::assume(ranges[i - 1].end <= start);
+        }
+        ranges[i] = start..end;
+        i += 1;
+    }
+    let slice = &ranges[..len];
+    let position: usize = kani::any();
+    let expected = slice.iter().any(|range| range.contains(&position));
+    assert_eq!(sorted_ranges_contain(slice, position), expected);
+}

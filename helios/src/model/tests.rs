@@ -26,6 +26,72 @@ fn prompt_scoring_recognizes_features_without_protected_image_spans() {
     assert!(!data.is_image_position(6));
 }
 
+#[test]
+fn prompt_scoring_image_ranges_lookup_and_boundaries() {
+    // Single range: check start, interior, end - 1, and exclusive end boundaries.
+    let single = PromptData {
+        image_ranges: vec![2..5],
+        ..PromptData::default()
+    };
+    assert!(!single.is_image_position(0));
+    assert!(!single.is_image_position(1));
+    assert!(single.is_image_position(2));
+    assert!(single.is_image_position(3));
+    assert!(single.is_image_position(4));
+    assert!(!single.is_image_position(5));
+    assert!(!single.is_image_position(6));
+
+    // Multiple disjoint and adjacent ranges combined with vision_token_indices and spans.
+    let multi = PromptData {
+        vision_token_indices: vec![-1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        spans: vec![10..11],
+        image_ranges: vec![2..4, 4..6, 8..9],
+        ..PromptData::default()
+    };
+    for (pos, expected) in [
+        (0, false),
+        (1, true),  // vision_token_indices[1] == 0
+        (2, true),  // image_ranges[0] start
+        (3, true),  // image_ranges[0] end - 1
+        (4, true),  // adjacent image_ranges[1] start
+        (5, true),  // adjacent image_ranges[1] end - 1
+        (6, false), // gap between ranges
+        (7, false), // gap between ranges
+        (8, true),  // singleton image_ranges[2]
+        (9, false), // gap before span
+        (10, true), // atomic span
+        (11, false),
+        (12, false),
+    ] {
+        assert_eq!(multi.is_image_position(pos), expected, "position {pos}");
+    }
+
+    // Large M parity against linear scan across all positions and gaps.
+    let ranges: Vec<std::ops::Range<usize>> = (0..256)
+        .map(|i| {
+            let start = i * 8 + 1;
+            let len = (i % 5) + 1;
+            start..start + len
+        })
+        .collect();
+    let spans: Vec<std::ops::Range<usize>> = (0..64)
+        .map(|i| {
+            let start = i * 32 + 6;
+            start..start + 2
+        })
+        .collect();
+    let large = PromptData {
+        spans: spans.clone(),
+        image_ranges: ranges.clone(),
+        ..PromptData::default()
+    };
+    for pos in 0..2060 {
+        let expected = spans.iter().any(|r| r.contains(&pos))
+            || ranges.iter().any(|r| r.contains(&pos));
+        assert_eq!(large.is_image_position(pos), expected, "position {pos}");
+    }
+}
+
 pub(super) fn config() -> ModelConfig {
     ModelConfig {
         completion_token_capacity: 16,
@@ -3100,6 +3166,97 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         ..PromptData::default()
     };
     assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
+}
+
+#[test]
+fn continuation_prompt_validation_checks_image_ranges() {
+    let mut cfg = config();
+    cfg.contract.vocabulary = 100;
+    cfg.contract.frontend.position_dimensions = 3;
+    cfg.contract.vision = VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_features: 0,
+        patch_capacities: vec![256],
+    };
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 18,
+        span: None,
+        video_feature_token: None,
+    });
+    cfg.limits.prefill_chunk_size = 4;
+    let positions = |len: usize| (0..len).map(|i| [i as i64; 3]).collect::<Vec<_>>();
+
+    // Valid single, disjoint, adjacent, and wider-than-prefill_chunk_size image_ranges pass.
+    let tokens = vec![1, 18, 19, 18, 19, 18, 2, 3, 4];
+    let valid_disjoint = PromptData {
+        positions: positions(tokens.len()),
+        vision_token_indices: vec![-1, 0, -1, 1, -1, 2, -1, -1, -1],
+        image_ranges: vec![1..3, 4..6],
+        ..PromptData::default()
+    };
+    validate_continuation_prompt_data(&cfg, &tokens, &valid_disjoint, 7).unwrap();
+
+    let valid_adjacent = PromptData {
+        image_ranges: vec![1..3, 3..6],
+        ..valid_disjoint.clone()
+    };
+    validate_continuation_prompt_data(&cfg, &tokens, &valid_adjacent, 7).unwrap();
+
+    // Non-atomic image_ranges may exceed prefill_chunk_size (4) without failing validation.
+    let valid_wider_than_chunk = PromptData {
+        image_ranges: vec![1..6],
+        ..valid_disjoint.clone()
+    };
+    validate_continuation_prompt_data(&cfg, &tokens, &valid_wider_than_chunk, 7).unwrap();
+    validate_prompt_data(&cfg, &tokens[..7], &PromptData {
+        positions: positions(7),
+        vision_token_indices: vec![-1, 0, -1, 1, -1, 2, -1],
+        image_ranges: vec![1..6],
+        ..PromptData::default()
+    })
+    .unwrap();
+
+    // Rejects unsorted, overlapping, duplicate, empty, inverted, and out-of-bounds image_ranges.
+    for bad_ranges in [
+        vec![4..6, 1..3],   // unsorted
+        vec![1..4, 3..6],   // overlapping
+        vec![1..3, 1..3],   // duplicate
+        vec![2..2],         // empty
+        vec![4..2],         // inverted
+        vec![1..8],         // extends into continuation suffix (> initial_prompt_tokens = 7)
+        vec![1..10],        // exceeds tokens.len()
+    ] {
+        let bad = PromptData {
+            image_ranges: bad_ranges.clone(),
+            ..valid_disjoint.clone()
+        };
+        assert!(
+            validate_continuation_prompt_data(&cfg, &tokens, &bad, 7).is_err(),
+            "expected rejection for image_ranges={bad_ranges:?}"
+        );
+    }
+
+    // Rejects non-empty image_ranges when vision is disabled, while allowing empty image_ranges.
+    let mut text_only_cfg = cfg.clone();
+    text_only_cfg.contract.vision = VisionCapabilities::disabled();
+    text_only_cfg.contract.frontend.image_tokens = None;
+    let text_only_empty = PromptData {
+        positions: positions(tokens.len()),
+        vision_token_indices: vec![-1; tokens.len()],
+        image_ranges: vec![],
+        ..PromptData::default()
+    };
+    validate_continuation_prompt_data(&text_only_cfg, &tokens, &text_only_empty, 7).unwrap();
+    let text_only_nonempty = PromptData {
+        image_ranges: vec![1..3],
+        ..text_only_empty
+    };
+    assert!(
+        validate_continuation_prompt_data(&text_only_cfg, &tokens, &text_only_nonempty, 7).is_err()
+    );
 }
 
 #[test]
