@@ -1423,7 +1423,8 @@ supported.
   Responses `medium`, DeepSeek V4/V4.1 `low/high/xhigh/max` (default thinking
   on, high; V4.1 also accepts integer `1..100` via `reasoning_effort` or
   `chat_template_kwargs` with `low=50`, `high/xhigh=75`, `max=100`; both reject
-  `drop_thinking`, continuation, `add_generation_prompt=false`). Chat assistant
+  `drop_thinking` and support `continue_final_message` and
+  `add_generation_prompt=false`). Chat assistant
   messages accept prior reasoning via `reasoning_content`, `thinking`, or
   `reasoning` (in precedence order) and nested `reasoning.effort` when top-level
   `reasoning_effort` is absent/null. A core that declares a reasoning-effort

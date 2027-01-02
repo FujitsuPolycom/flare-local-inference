@@ -369,10 +369,27 @@ fn options_use_official_defaults_aliases_and_explicit_errors() {
             .text
             .ends_with("</think>")
     );
+    let no_gen = frontend
+        .render_chat(
+            &messages,
+            json!({"add_generation_prompt":false}).as_object().unwrap(),
+        )
+        .unwrap();
+    assert!(!no_gen.text.contains("<｜Assistant｜>"));
+    assert!(
+        frontend
+            .render_chat(&messages, &Map::new())
+            .unwrap()
+            .text
+            .starts_with(&no_gen.text)
+    );
     for value in [
-        json!({"add_generation_prompt":false}),
+        json!({"add_generation_prompt":"false"}),
+        json!({"add_generation_prompt":1}),
         json!({"continue_final_message":true}),
         json!({"continue_final_message":"reasoning_content"}),
+        json!({"continue_final_message":"invalid"}),
+        json!({"continue_final_message":1}),
         json!({"drop_thinking":false}),
         json!({"reasoning_effort":101}),
         json!({"tool_choice":false}),
@@ -600,11 +617,26 @@ fn unsupported_native_defaults_fail_loading_and_text_only_needs_no_image_binding
         json!({"drop_thinking":true}),
         json!({"reasoning_effort":101}),
         json!({"unrecognized":true}),
-        json!({"add_generation_prompt":false}),
+        json!({"add_generation_prompt":"false"}),
         json!({"continue_final_message":true}),
+        json!({"continue_final_message":"invalid"}),
     ] {
         assert!(configured_frontend(PromptEncoder::DeepseekV41, defaults, 0, None).is_err());
     }
+    let no_gen_default = configured_frontend(
+        PromptEncoder::DeepseekV41,
+        json!({"add_generation_prompt":false}),
+        0,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !no_gen_default
+            .render_chat(&[json!({"role":"user","content":"Hello"})], &Map::new())
+            .unwrap()
+            .text
+            .contains("<｜Assistant｜>")
+    );
     assert!(configured_frontend(PromptEncoder::DeepseekV41, json!({}), 1, None).is_err());
     let frontend = configured_frontend(PromptEncoder::DeepseekV41, json!({}), 0, None).unwrap();
     assert!(
@@ -707,4 +739,397 @@ fn assistant_block_checkpoint_follows_rendered_content_after_reasoning() {
         assert!(!plain.message_boundaries.contains(&cut));
         assert!(marked.message_boundaries.contains(&cut));
     }
+}
+
+#[test]
+fn continue_final_message_and_add_generation_prompt_false_follow_both_encoders() {
+    let eos = "<｜end▁of▁sentence｜>";
+    let assistant = "<｜Assistant｜>";
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let frontend = frontend(encoder, json!({}));
+        let count_messages = [
+            json!({
+                "role": "user",
+                "content": "Count from 1 to 10. Use digits separated by a comma and a space. No explanation."
+            }),
+            json!({"role": "assistant", "content": "1, 2, 3, 4, 5,"}),
+        ];
+
+        // 1. enable_thinking=false continuation (issue #1600): omitted vs false vs "content".
+        let explicit = frontend
+            .render_chat(
+                &count_messages,
+                json!({
+                    "continue_final_message": true,
+                    "add_generation_prompt": false,
+                    "enable_thinking": false
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let omitted = frontend
+            .render_chat(
+                &count_messages,
+                json!({"continue_final_message": true, "enable_thinking": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let by_field = frontend
+            .render_chat(
+                &count_messages,
+                json!({
+                    "continue_final_message": "content",
+                    "add_generation_prompt": false,
+                    "enable_thinking": false
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(omitted.text, explicit.text, "{encoder:?}");
+        assert_eq!(omitted.token_ids, explicit.token_ids, "{encoder:?}");
+        assert_eq!(by_field.text, explicit.text, "{encoder:?}");
+        assert_eq!(by_field.token_ids, explicit.token_ids, "{encoder:?}");
+        assert!(
+            explicit.text.ends_with("<｜Assistant｜></think>1, 2, 3, 4, 5,"),
+            "{encoder:?}: {}",
+            explicit.text
+        );
+        assert!(!explicit.text.contains(eos), "{encoder:?}: {}", explicit.text);
+        assert_eq!(explicit.text.matches(assistant).count(), 1, "{encoder:?}");
+
+        // 2. enable_thinking=true content continuation: with and without reasoning, plus empty content.
+        let think_content = frontend
+            .render_chat(
+                &count_messages,
+                json!({"continue_final_message": true, "add_generation_prompt": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            think_content.text.ends_with("</think>1, 2, 3, 4, 5,"),
+            "{encoder:?}: {}",
+            think_content.text
+        );
+        assert!(!think_content.text.contains(eos), "{encoder:?}");
+        assert_eq!(think_content.text.matches(assistant).count(), 1, "{encoder:?}");
+
+        let with_reasoning = [
+            json!({"role": "user", "content": "Solve"}),
+            json!({"role": "assistant", "reasoning_content": "step 1", "content": "answer: "}),
+        ];
+        let think_both = frontend
+            .render_chat(
+                &with_reasoning,
+                json!({"continue_final_message": true, "add_generation_prompt": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            think_both
+                .text
+                .ends_with("<｜Assistant｜><think>step 1</think>answer: "),
+            "{encoder:?}: {}",
+            think_both.text
+        );
+        assert!(!think_both.text.contains(eos), "{encoder:?}");
+
+        // Empty content with reasoning_content and continue_final_message="content" closes </think>.
+        let close_reasoning = [
+            json!({"role": "user", "content": "Solve"}),
+            json!({"role": "assistant", "reasoning_content": "kept plan", "content": ""}),
+        ];
+        let closed_for_content = frontend
+            .render_chat(
+                &close_reasoning,
+                json!({"continue_final_message": "content", "add_generation_prompt": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            closed_for_content
+                .text
+                .ends_with("<｜Assistant｜><think>kept plan</think>"),
+            "{encoder:?}: {}",
+            closed_for_content.text
+        );
+        assert!(!closed_for_content.text.contains(eos), "{encoder:?}");
+
+        // Empty content with enable_thinking=false ignores reasoning_content on both V4 and V4.1.
+        let chat_ignores_reasoning = frontend
+            .render_chat(
+                &with_reasoning,
+                json!({"continue_final_message": true, "enable_thinking": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            chat_ignores_reasoning
+                .text
+                .ends_with("<｜Assistant｜></think>answer: "),
+            "{encoder:?}: {}",
+            chat_ignores_reasoning.text
+        );
+
+        // 3. Partial reasoning_content continuation keeps <think> open without </think> or EOS.
+        let open_reasoning = frontend
+            .render_chat(
+                &close_reasoning,
+                json!({"continue_final_message": "reasoning_content", "add_generation_prompt": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            open_reasoning
+                .text
+                .ends_with("<｜Assistant｜><think>kept plan"),
+            "{encoder:?}: {}",
+            open_reasoning.text
+        );
+        assert!(!open_reasoning.text.contains("</think>"), "{encoder:?}");
+        assert!(!open_reasoning.text.contains(eos), "{encoder:?}");
+
+        let empty_reasoning = frontend
+            .render_chat(
+                &[
+                    json!({"role": "user", "content": "Solve"}),
+                    json!({"role": "assistant", "content": ""}),
+                ],
+                json!({"continue_final_message": "reasoning_content"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            empty_reasoning.text.ends_with("<｜Assistant｜><think>"),
+            "{encoder:?}: {}",
+            empty_reasoning.text
+        );
+
+        // 4. add_generation_prompt=false without continuation closes messages and omits generation header.
+        let user_only = [json!({"role": "user", "content": "Hello"})];
+        for thinking in [false, true] {
+            let without = frontend
+                .render_chat(
+                    &user_only,
+                    json!({"add_generation_prompt": false, "enable_thinking": thinking})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+            let with = frontend
+                .render_chat(
+                    &user_only,
+                    json!({"add_generation_prompt": true, "enable_thinking": thinking})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+            assert!(!without.text.contains(assistant), "{encoder:?}");
+            assert!(with.text.starts_with(&without.text), "{encoder:?}");
+            assert!(with.token_ids.starts_with(&without.token_ids), "{encoder:?}");
+            assert_eq!(
+                &with.text[without.text.len()..],
+                if thinking {
+                    "<｜Assistant｜><think>"
+                } else {
+                    "<｜Assistant｜></think>"
+                },
+                "{encoder:?}"
+            );
+        }
+        let closed_assistant = frontend
+            .render_chat(
+                &count_messages,
+                json!({"add_generation_prompt": false, "enable_thinking": false})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            closed_assistant
+                .text
+                .ends_with("<｜Assistant｜></think>1, 2, 3, 4, 5,<｜end▁of▁sentence｜>"),
+            "{encoder:?}: {}",
+            closed_assistant.text
+        );
+        // tool_choice=required with add_generation_prompt=false must not append a trailing DSML block.
+        let required_no_gen = frontend
+            .render_chat(
+                &user_only,
+                json!({
+                    "add_generation_prompt": false,
+                    "enable_thinking": false,
+                    "tools": [{"function": {"name": "lookup"}}],
+                    "tool_choice": "required"
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(required_no_gen.text.ends_with("<｜User｜>Hello"), "{encoder:?}");
+
+        // 5. Default add_generation_prompt=true behavior is preserved for non-continuing values.
+        let default_gen = frontend.render_chat(&user_only, &Map::new()).unwrap();
+        for non_cont in [
+            json!({"continue_final_message": false}),
+            json!({"continue_final_message": ""}),
+            json!({"continue_final_message": null}),
+            json!({"add_generation_prompt": true, "continue_final_message": false}),
+        ] {
+            let rendered = frontend
+                .render_chat(&user_only, non_cont.as_object().unwrap())
+                .unwrap();
+            assert_eq!(rendered.text, default_gen.text, "{encoder:?} {non_cont}");
+            assert_eq!(rendered.token_ids, default_gen.token_ids, "{encoder:?} {non_cont}");
+        }
+
+        // 6. Multi-turn incremental prefix reuse parity across continuation and follow-up turns.
+        let turn0_opts = json!({"enable_thinking": false, "add_generation_prompt": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (turn0, pref0, _) = frontend
+            .render_chat_with_prefix(&count_messages[..1], &turn0_opts, None)
+            .unwrap();
+        let cont_opts = json!({
+            "enable_thinking": false,
+            "continue_final_message": true,
+            "add_generation_prompt": false
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (turn1_warm, pref1, reused1) = frontend
+            .render_chat_with_prefix(&count_messages, &cont_opts, pref0.as_ref())
+            .unwrap();
+        assert_eq!(reused1, turn0.token_ids.len(), "{encoder:?}");
+        assert_eq!(turn1_warm.text, explicit.text, "{encoder:?}");
+        assert_eq!(turn1_warm.token_ids, explicit.token_ids, "{encoder:?}");
+        assert_eq!(turn1_warm.message_boundaries, explicit.message_boundaries, "{encoder:?}");
+        assert_eq!(turn1_warm.ordinary, explicit.ordinary, "{encoder:?}");
+
+        let turn2_msgs = [
+            count_messages[0].clone(),
+            json!({"role": "assistant", "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"}),
+            json!({"role": "user", "content": "Now reverse it."}),
+        ];
+        let (turn2_warm, _, reused2) = frontend
+            .render_chat_with_prefix(&turn2_msgs, &turn0_opts, pref1.as_ref())
+            .unwrap();
+        let turn2_cold = frontend.render_chat(&turn2_msgs, &turn0_opts).unwrap();
+        assert!(reused2 > 0, "{encoder:?}");
+        assert_eq!(turn2_warm.text, turn2_cold.text, "{encoder:?}");
+        assert_eq!(turn2_warm.token_ids, turn2_cold.token_ids, "{encoder:?}");
+        assert_eq!(turn2_warm.message_boundaries, turn2_cold.message_boundaries, "{encoder:?}");
+        assert_eq!(turn2_warm.ordinary, turn2_cold.ordinary, "{encoder:?}");
+
+        // Reasoning continuation -> content continuation prefix reuse parity.
+        let r_opts = json!({"continue_final_message": "reasoning_content", "add_generation_prompt": false})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (_, pref_r, _) = frontend
+            .render_chat_with_prefix(&close_reasoning, &r_opts, None)
+            .unwrap();
+        let c_opts = json!({"continue_final_message": "content", "add_generation_prompt": false})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (warm_c, _, reused_r) = frontend
+            .render_chat_with_prefix(&close_reasoning, &c_opts, pref_r.as_ref())
+            .unwrap();
+        assert!(reused_r > 0, "{encoder:?}");
+        assert_eq!(warm_c.text, closed_for_content.text, "{encoder:?}");
+        assert_eq!(warm_c.token_ids, closed_for_content.token_ids, "{encoder:?}");
+        assert_eq!(warm_c.ordinary, closed_for_content.ordinary, "{encoder:?}");
+
+        // 7. Fail-closed validation on invalid inputs and conflicting combinations.
+        let tool_call_msg = [
+            json!({"role": "user", "content": "Call tool"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "1", "function": {"name": "lookup", "arguments": "{}"}}]
+            }),
+        ];
+        for (msgs, opts) in [
+            (vec![], json!({"continue_final_message": true})),
+            (vec![json!({"role": "user", "content": "hi"})], json!({"continue_final_message": true})),
+            (vec![json!({"role": "system", "content": "sys"})], json!({"continue_final_message": true})),
+            (
+                vec![
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "tool", "tool_call_id": "1", "content": "ok"}),
+                ],
+                json!({"continue_final_message": true}),
+            ),
+            (
+                count_messages.to_vec(),
+                json!({"continue_final_message": true, "add_generation_prompt": true}),
+            ),
+            (
+                count_messages.to_vec(),
+                json!({"continue_final_message": "content", "add_generation_prompt": true}),
+            ),
+            (
+                close_reasoning.to_vec(),
+                json!({"continue_final_message": "reasoning_content", "add_generation_prompt": true}),
+            ),
+            (
+                count_messages.to_vec(),
+                json!({"continue_final_message": "thinking"}),
+            ),
+            (
+                count_messages.to_vec(),
+                json!({"continue_final_message": 1}),
+            ),
+            (
+                count_messages.to_vec(),
+                json!({"continue_final_message": true, "add_generation_prompt": "false"}),
+            ),
+            (
+                close_reasoning.to_vec(),
+                json!({"continue_final_message": "reasoning_content", "enable_thinking": false}),
+            ),
+            (
+                close_reasoning.to_vec(),
+                json!({"continue_final_message": "reasoning_content", "thinking_mode": "chat"}),
+            ),
+            (
+                with_reasoning.to_vec(),
+                json!({"continue_final_message": "reasoning_content"}),
+            ),
+            (
+                tool_call_msg.to_vec(),
+                json!({"continue_final_message": true}),
+            ),
+            (
+                tool_call_msg.to_vec(),
+                json!({"continue_final_message": "reasoning_content"}),
+            ),
+        ] {
+            assert!(
+                frontend.render_chat(&msgs, opts.as_object().unwrap()).is_err(),
+                "{encoder:?}: expected error for {opts} on {msgs:?}"
+            );
+        }
+    }
+
+    // DeepSeek V4.1 does not render reasoning on an assistant message at index 0, so fail closed.
+    let v41 = frontend(PromptEncoder::DeepseekV41, json!({}));
+    assert!(
+        v41.render_chat(
+            &[json!({"role": "assistant", "reasoning_content": "orphan", "content": ""})],
+            json!({"continue_final_message": "reasoning_content"}).as_object().unwrap(),
+        )
+        .is_err()
+    );
 }

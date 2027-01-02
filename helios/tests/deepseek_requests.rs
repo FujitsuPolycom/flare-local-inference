@@ -429,10 +429,23 @@ fn native_reasoning_options_are_validated_through_request_preparation() {
             json!({"chat_template_kwargs":{"reasoning_effort":101}}),
             json!({"chat_template_kwargs":{"drop_thinking":true}}),
             json!({"chat_template_kwargs":{"continue_final_message":true}}),
-            json!({"chat_template_kwargs":{"add_generation_prompt":false}}),
+            json!({"chat_template_kwargs":{"add_generation_prompt":"false"}}),
+            json!({
+                "messages": [
+                    {"role":"user","content":"Hello"},
+                    {"role":"assistant","content":"Partial"}
+                ],
+                "continue_final_message": true,
+                "add_generation_prompt": true
+            }),
         ] {
             assert!(f.prepare(extra.clone()).is_err(), "{extra}");
         }
+        let no_gen = f
+            .prepare(json!({"chat_template_kwargs":{"add_generation_prompt":false}}))
+            .unwrap();
+        assert!(!no_gen.rendered_prompt.contains("<｜Assistant｜>"));
+        assert_eq!(no_gen.output.content.start, OutputStart::Content);
     }
 }
 
@@ -1299,5 +1312,187 @@ fn strict_function_tools_constrain_dsml_for_v4_and_v41_and_parse_end_to_end() {
             _ => None,
         }).collect();
         assert_eq!(big_args, format!("{{\"n\": {big_int}}}"));
+    }
+}
+
+#[test]
+fn continue_final_message_prepares_streaming_nonstreaming_and_prefix_reuse_for_deepseek() {
+    let parse_output = |f: &Fixture, output_cfg: flare_helios::output::OutputConfig, generated: &str| {
+        let mut output = flare_helios::output::OutputPipeline::new(output_cfg);
+        let mut decoder = f.frontend.incremental_decoder(false);
+        let mut events = Vec::new();
+        for id in f.frontend.encode(generated, false).unwrap() {
+            events.extend(output.push(flare_helios::output::Input::Token(id)).unwrap());
+            if let Some(text) = decoder.push(&[id]).unwrap() {
+                events.extend(output.push(flare_helios::output::Input::Text(&text)).unwrap());
+            }
+        }
+        let rest = decoder.finish().unwrap();
+        if !rest.is_empty() {
+            events.extend(output.push(flare_helios::output::Input::Text(&rest)).unwrap());
+        }
+        events.extend(output.finish(flare_helios::output::Termination::Eos).unwrap());
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for event in events {
+            match event {
+                flare_helios::output::Event::Reasoning(t) => reasoning.push_str(&t),
+                flare_helios::output::Event::Content(t) => content.push_str(&t),
+                _ => {}
+            }
+        }
+        (reasoning, content)
+    };
+
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let messages = json!([
+            {
+                "role": "user",
+                "content": "Count from 1 to 10. Use digits separated by a comma and a space. No explanation."
+            },
+            {
+                "role": "assistant",
+                "content": "1, 2, 3, 4, 5,"
+            }
+        ]);
+
+        // 1. Issue #1600 non-streaming and streaming request preparation and output parsing.
+        for stream in [false, true] {
+            let prepared = f
+                .prepare(json!({
+                    "messages": messages,
+                    "continue_final_message": true,
+                    "add_generation_prompt": false,
+                    "chat_template_kwargs": {"enable_thinking": false},
+                    "temperature": 0,
+                    "max_tokens": 64,
+                    "stream": stream
+                }))
+                .unwrap();
+            assert!(
+                prepared
+                    .rendered_prompt
+                    .ends_with("<｜Assistant｜></think>1, 2, 3, 4, 5,"),
+                "{encoder:?} stream={stream}: {}",
+                prepared.rendered_prompt
+            );
+            assert!(
+                !prepared.rendered_prompt.contains("<｜end▁of▁sentence｜>"),
+                "{encoder:?}"
+            );
+            assert_eq!(
+                prepared.rendered_prompt.matches("<｜Assistant｜>").count(),
+                1,
+                "{encoder:?}"
+            );
+            assert_eq!(prepared.output.content.start, OutputStart::Content);
+            let (reasoning, content) = parse_output(&f, prepared.output, " 6, 7, 8, 9, 10");
+            assert!(reasoning.is_empty(), "{encoder:?}");
+            assert_eq!(content, " 6, 7, 8, 9, 10", "{encoder:?}");
+        }
+
+        // Omitted add_generation_prompt matches explicit add_generation_prompt=false.
+        let explicit = f
+            .prepare(json!({
+                "messages": messages,
+                "continue_final_message": true,
+                "add_generation_prompt": false,
+                "chat_template_kwargs": {"enable_thinking": false}
+            }))
+            .unwrap();
+        let omitted = f
+            .prepare(json!({
+                "messages": messages,
+                "continue_final_message": true,
+                "chat_template_kwargs": {"enable_thinking": false}
+            }))
+            .unwrap();
+        assert_eq!(omitted.rendered_prompt, explicit.rendered_prompt);
+        assert_eq!(omitted.prompt.tokens, explicit.prompt.tokens);
+
+        // 2. Partial reasoning_content continuation starts in OutputStart::Reasoning and streams both channels.
+        let partial_reasoning = json!([
+            {"role": "user", "content": "Solve"},
+            {"role": "assistant", "reasoning_content": "step 1", "content": ""}
+        ]);
+        let r_req = f
+            .prepare(json!({
+                "messages": partial_reasoning,
+                "continue_final_message": "reasoning_content",
+                "add_generation_prompt": false,
+                "thinking_token_budget": 16,
+                "max_tokens": 32
+            }))
+            .unwrap();
+        assert!(
+            r_req.rendered_prompt.ends_with("<｜Assistant｜><think>step 1"),
+            "{encoder:?}: {}",
+            r_req.rendered_prompt
+        );
+        assert_eq!(r_req.output.content.start, OutputStart::Reasoning);
+        assert!(r_req.prompt.reasoning_cut.is_some(), "{encoder:?}");
+        let (reasoning, content) = parse_output(&f, r_req.output, ", step 2</think>Answer is 42.");
+        assert_eq!(reasoning, ", step 2", "{encoder:?}");
+        assert_eq!(content, "Answer is 42.", "{encoder:?}");
+
+        // 3. Continuing "content" with reasoning_content and empty content closes </think> and skips thinking budget.
+        let c_req = f
+            .prepare(json!({
+                "messages": partial_reasoning,
+                "continue_final_message": "content",
+                "add_generation_prompt": false,
+                "thinking_token_budget": 16,
+                "max_tokens": 32
+            }))
+            .unwrap();
+        assert!(
+            c_req
+                .rendered_prompt
+                .ends_with("<｜Assistant｜><think>step 1</think>"),
+            "{encoder:?}: {}",
+            c_req.rendered_prompt
+        );
+        assert_eq!(c_req.output.content.start, OutputStart::Content);
+        assert!(c_req.prompt.reasoning_cut.is_none(), "{encoder:?}");
+
+        // 4. Spelled control tokens inside continued text or reasoning must not spoof OutputStart.
+        let spoofed_reasoning = f
+            .prepare(json!({
+                "messages": [
+                    {"role": "user", "content": "Check"},
+                    {"role": "assistant", "reasoning_content": "literal </think> inside thought", "content": ""}
+                ],
+                "continue_final_message": "reasoning_content",
+                "thinking_token_budget": 16,
+                "max_tokens": 32
+            }))
+            .unwrap();
+        assert_eq!(spoofed_reasoning.output.content.start, OutputStart::Reasoning);
+        assert!(spoofed_reasoning.prompt.reasoning_cut.is_some(), "{encoder:?}");
+
+        let spoofed_content = f
+            .prepare(json!({
+                "messages": [
+                    {"role": "user", "content": "Check"},
+                    {"role": "assistant", "content": "literal <think> and <｜DSML｜ calls>"}
+                ],
+                "continue_final_message": true,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+            }))
+            .unwrap();
+        assert_eq!(spoofed_content.output.content.start, OutputStart::Content);
+
+        // 5. Structured output still rejects continue_final_message, matching sibling frontends.
+        assert!(
+            f.prepare(json!({
+                "messages": messages,
+                "continue_final_message": true,
+                "add_generation_prompt": false,
+                "response_format": {"type": "json_object"}
+            }))
+            .is_err()
+        );
     }
 }
