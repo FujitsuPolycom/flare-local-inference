@@ -73,9 +73,73 @@ impl ServicePrice {
     }
 }
 
+/// Bounded-integral per-step barrier `E_bar(u)` and monotone waiting-age flush rate `c_age(A)`.
+///
+/// `barrier(u)` is zero below `knee_ms`, cubic `unit * (u - K)^3 / 3` on `(K, cap_ms]` (or
+/// unbounded when `cap_ms <= knee_ms`, including `cap_ms == 0.0`), and linear
+/// `tail_unit * (3 * cap_ms + (u - cap_ms))` above `cap_ms`, where
+/// `tail_unit = unit * (cap_ms - K)^3 / (9 * cap_ms)` so `3 * cap_ms * tail_unit = E_max`.
+/// `age_rate(A)` is zero for `A <= K`, `slope_unit * (A - K)` when bounded (`cap_ms > knee_ms`,
+/// with `slope_unit = 3 * tail_unit / (cap_ms - K)`), or `unit * (A - K)^2` when unbounded.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ExcessAge {
+    pub knee_ms: f64,
+    pub cap_ms: f64,
+    pub unit: f64,
+    pub tail_unit: f64,
+    pub slope_unit: f64,
+}
+
+impl ExcessAge {
+    pub const ZERO: Self = Self {
+        knee_ms: 0.0,
+        cap_ms: 0.0,
+        unit: 0.0,
+        tail_unit: 0.0,
+        slope_unit: 0.0,
+    };
+
+    pub fn is_active(&self) -> bool {
+        self.unit > 0.0 || self.tail_unit > 0.0
+    }
+
+    pub fn rescale(&mut self, factor: f64) {
+        self.unit *= factor;
+        self.tail_unit *= factor;
+        self.slope_unit *= factor;
+    }
+
+    pub fn barrier(&self, age_ms: f64) -> f64 {
+        let x = (age_ms - self.knee_ms).max(0.0);
+        if x <= 0.0 || !self.is_active() {
+            return 0.0;
+        }
+        let width = self.cap_ms - self.knee_ms;
+        if width <= 0.0 || x <= width {
+            (((self.unit * x) * x) * x) / 3.0
+        } else {
+            self.tail_unit * (3.0 * self.cap_ms + (x - width))
+        }
+    }
+
+    pub fn age_rate(&self, age_ms: f64) -> f64 {
+        let over = (age_ms - self.knee_ms).max(0.0);
+        if over <= 0.0 {
+            return 0.0;
+        }
+        if self.cap_ms > self.knee_ms {
+            self.slope_unit * over
+        } else {
+            (self.unit * over) * over
+        }
+    }
+}
+
 /// Values share one positive scaling factor across all candidates in a plan.
 /// `delivery` is a served-time fairness price (value per served millisecond);
 /// `reference_delivery_ms` is the expected excluded wait per served round `sigma_i`.
+/// `excess` holds log-scaled `(q_i, c_tail, p_age)` coefficients and `(knee_ms, cap_ms)`
+/// bounds for the decoupled soft-knee barrier and waiting-age flush rate.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LaneValue {
     pub prefill_token: f64,
@@ -83,6 +147,7 @@ pub(super) struct LaneValue {
     pub delivery: f64,
     pub terminal: f64,
     pub age_price: f64,
+    pub excess: ExcessAge,
     pub age_ms: f64,
     pub reference_delivery_ms: f64,
     /// Scaled first-output waiting credit for a prompt competing against active decoders:
@@ -97,6 +162,7 @@ impl LaneValue {
         self.delivery *= factor;
         self.terminal *= factor;
         self.age_price *= factor;
+        self.excess.rescale(factor);
         self.first_output_value *= factor;
     }
 
@@ -118,6 +184,16 @@ impl LaneValue {
         self.decode_within(expected_output, 0.0, duration_ms)
     }
 
+    fn served_excess_credit(&self, preceding_ms: f64, horizon_ms: f64) -> f64 {
+        if !self.excess.is_active() {
+            return 0.0;
+        }
+        let service_ms = (horizon_ms - preceding_ms).max(0.0);
+        let a_bar = self.age_ms.min(self.excess.knee_ms);
+        self.excess.barrier(a_bar + service_ms)
+            + self.excess.age_rate(self.age_ms) * (service_ms + self.reference_delivery_ms)
+    }
+
     /// Decode value when the lane waits during `[0, preceding_ms]` and is served
     /// during `[preceding_ms, horizon_ms]`.
     pub fn decode_within(
@@ -137,7 +213,7 @@ impl LaneValue {
                 * service_ms
                 * (self.age_ms + (horizon_ms + preceding_ms) / 2.0);
         }
-        value
+        value + self.served_excess_credit(preceding_ms, horizon_ms)
     }
 
     pub fn finish(&self, completion_ms: f64, horizon_ms: f64) -> f64 {
@@ -152,6 +228,75 @@ impl LaneValue {
     }
 }
 
+/// Aggregated waiting-age penalty across active age-priced lanes for one planning pass.
+/// Linear terms contribute `linear_price * T / 2`; bounded-integral soft-knee terms evaluate
+/// `sum_i E_bar(min(A_i, K) + T) / T + sum_i c_age(A_i)` over active excess decoders.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AgePenalty {
+    pub linear_price: f64,
+    excess: ExcessAge,
+    excess_age_rate_sum: f64,
+    excess_count: usize,
+    excess_starts: [f64; super::REQUEST_LANES],
+}
+
+impl AgePenalty {
+    pub const ZERO: Self = Self {
+        linear_price: 0.0,
+        excess: ExcessAge::ZERO,
+        excess_age_rate_sum: 0.0,
+        excess_count: 0,
+        excess_starts: [0.0; super::REQUEST_LANES],
+    };
+
+    pub const fn linear(linear_price: f64) -> Self {
+        Self {
+            linear_price,
+            ..Self::ZERO
+        }
+    }
+
+    pub const fn new(excess: ExcessAge) -> Self {
+        Self {
+            excess,
+            ..Self::ZERO
+        }
+    }
+
+    pub fn add_linear(&mut self, price: f64) {
+        self.linear_price += price;
+    }
+
+    pub fn add_excess_decoder(&mut self, age_ms: f64) {
+        debug_assert!(self.excess_count < super::REQUEST_LANES);
+        self.excess_starts[self.excess_count] = age_ms.min(self.excess.knee_ms);
+        self.excess_count += 1;
+        self.excess_age_rate_sum += self.excess.age_rate(age_ms);
+    }
+
+    pub fn rescale(&mut self, factor: f64) {
+        self.linear_price *= factor;
+        self.excess.rescale(factor);
+        self.excess_age_rate_sum *= factor;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.linear_price > 0.0 || (self.excess.is_active() && self.excess_count > 0)
+    }
+
+    pub fn rate_ms(&self, duration_ms: f64) -> f64 {
+        let mut rate = self.linear_price * duration_ms / 2.0;
+        if self.excess_count > 0 && duration_ms > 0.0 {
+            let mut barrier_sum = 0.0;
+            for &a_bar in &self.excess_starts[..self.excess_count] {
+                barrier_sum += self.excess.barrier(a_bar + duration_ms);
+            }
+            rate += barrier_sum / duration_ms + self.excess_age_rate_sum;
+        }
+        rate
+    }
+}
+
 /// Expected net value per time, up to terms common to every candidate.
 /// Zero duration marks an optimistic exploration candidate, not a divisor.
 #[derive(Clone, Copy, Debug)]
@@ -162,13 +307,17 @@ pub struct ValueRate {
 
 impl ValueRate {
     pub fn new(duration_ns: u64, expected_value: f64, decode_age_price: f64) -> Self {
+        Self::with_age(duration_ns, expected_value, &AgePenalty::linear(decode_age_price))
+    }
+
+    pub(super) fn with_age(duration_ns: u64, expected_value: f64, age: &AgePenalty) -> Self {
         let duration_ms = duration_ns as f64 / 1e6;
         Self {
             duration_ns,
             score: if duration_ns == 0 {
                 expected_value
             } else {
-                expected_value / duration_ms - decode_age_price * duration_ms / 2.0
+                expected_value / duration_ms - age.rate_ms(duration_ms)
             },
         }
     }
@@ -182,11 +331,25 @@ impl ValueRate {
         sequence_value: f64,
         decode_age_price: f64,
     ) -> Self {
+        Self::sequence_with_age(
+            duration_ns,
+            sequence_ns,
+            sequence_value,
+            &AgePenalty::linear(decode_age_price),
+        )
+    }
+
+    pub(super) fn sequence_with_age(
+        duration_ns: u64,
+        sequence_ns: u64,
+        sequence_value: f64,
+        age: &AgePenalty,
+    ) -> Self {
         debug_assert!(duration_ns != 0 && sequence_ns >= duration_ns);
         Self {
             duration_ns,
             score: sequence_value / (sequence_ns as f64 / 1e6)
-                - decode_age_price * (duration_ns as f64 / 1e6) / 2.0,
+                - age.rate_ms(duration_ns as f64 / 1e6),
         }
     }
 
@@ -525,5 +688,166 @@ mod tests {
             }
         }
         assert!(best_two_stage_cohort::<16>(&[], &[(0, 1.0)], &[], 1, 1, 1).is_none());
+    }
+
+    #[test]
+    fn convex_soft_knee_monotone_barrier_cancels_full_cohort_and_preserves_scale() {
+        let knee = 360.0f64;
+        let cap = 640.0f64;
+        let width = cap - knee;
+        let q = 24.0 / 100.0;
+        let tail = q * width.powi(3) / (9.0 * cap);
+        let slope = 3.0 * tail / width;
+
+        let unbounded = ExcessAge { knee_ms: knee, cap_ms: 0.0, unit: q, tail_unit: 0.0, slope_unit: 0.0 };
+        let bounded_cfg = ExcessAge { knee_ms: knee, cap_ms: cap, unit: q, tail_unit: tail, slope_unit: slope };
+
+        for excess in [unbounded, bounded_cfg] {
+            let mut penalty = AgePenalty::new(excess);
+            penalty.add_excess_decoder(10.0);
+            penalty.add_excess_decoder(200.0);
+
+            // Below the knee for every waiting decoder (`min(A, K) + T <= K` and `A <= K`): exact zero.
+            assert_eq!(penalty.rate_ms(100.0), 0.0);
+            assert_eq!(penalty.rate_ms(160.0), 0.0);
+
+            // Above the knee: `E_bar(min(A, K) + T) / T + c_age(A)`.
+            let t = 240.0; // decoder 0 reaches 250 (<=360 -> 0); decoder 1 reaches 440 (+80 over knee)
+            let expected_rate = q * (80.0f64.powi(3) / 3.0) / t;
+            assert!((penalty.rate_ms(t) - expected_rate).abs() < 1e-12);
+
+            // Pre-existing age above knee clamps the barrier start at `K` and adds `c_age(A)`.
+            let mut aged = AgePenalty::new(excess);
+            aged.add_excess_decoder(390.0);
+            let d = 100.0;
+            let expected_aged = excess.barrier(knee + d) / d + excess.age_rate(390.0);
+            assert!((aged.rate_ms(d) - expected_aged).abs() < 1e-12);
+
+            // Full-cohort decode (sigma = 0, preceding = 0, horizon = T) cancels excess penalty identically.
+            let full = LaneValue {
+                output_token: 64.0,
+                delivery: 4.0,
+                excess,
+                age_ms: 900.0,
+                reference_delivery_ms: 0.0,
+                ..Default::default()
+            };
+            let mut full_pen = AgePenalty::new(excess);
+            full_pen.add_excess_decoder(full.age_ms);
+            let full_score = ValueRate::with_age(
+                (80.0 * 1e6) as u64,
+                full.decode_within(5.0, 0.0, 80.0),
+                &full_pen,
+            )
+            .score;
+            assert!((full_score - (64.0 * 5.0 + 4.0 * 80.0) / 80.0).abs() < 1e-11);
+
+            // Partial cohort with preceding_ms > 0 and sigma > 0 matches exact barrier + c_age(A) credit
+            // and is monotonically non-decreasing in A across cap_ms for all p and sigma.
+            let served = LaneValue {
+                output_token: 64.0,
+                delivery: 4.0,
+                excess,
+                age_ms: 380.0,
+                reference_delivery_ms: 30.0,
+                ..Default::default()
+            };
+            let excluded = LaneValue {
+                excess,
+                age_ms: 350.0,
+                reference_delivery_ms: 20.0,
+                ..Default::default()
+            };
+            let mut both = AgePenalty::new(excess);
+            both.add_excess_decoder(served.age_ms);
+            both.add_excess_decoder(excluded.age_ms);
+            let horizon = 120.0;
+            let preceding = 35.0;
+            let score = ValueRate::with_age(
+                (horizon * 1e6) as u64,
+                served.decode_within(5.0, preceding, horizon),
+                &both,
+            )
+            .score;
+            let service = horizon - preceding;
+            let expected_credit = excess.barrier(knee + service)
+                + excess.age_rate(served.age_ms) * (service + served.reference_delivery_ms);
+            let expected_score =
+                (64.0 * 5.0 + 4.0 * service + expected_credit) / horizon - both.rate_ms(horizon);
+            assert!((score - expected_score).abs() < 1e-11);
+
+            // Global monotonicity in A for both p = 0 and Mixed p > 0 across cap = 640 ms and sigma > 0.
+            let ages = [0.0, 200.0, 359.0, 360.0, 450.0, 639.0, 640.0, 700.0, 1700.0, 5000.0];
+            for sigma in [0.0, 300.0, 600.0] {
+                for p in [0.0, 30.0, 50.0] {
+                    let mut prev = f64::NEG_INFINITY;
+                    for &age_ms in &ages {
+                        let lane = LaneValue {
+                            age_ms,
+                            reference_delivery_ms: sigma,
+                            ..served
+                        };
+                        let val = lane.decode_within(5.0, p, 100.0);
+                        assert!(
+                            val >= prev - 1e-12,
+                            "decode_within must be monotone in age (cap={}, sigma={sigma}, p={p}, age={age_ms}): {val} < {prev}",
+                            excess.cap_ms
+                        );
+                        prev = val;
+                    }
+                }
+            }
+
+            // Scale invariance: rescaling LaneValue and AgePenalty by any positive factor scales score linearly.
+            let mut scaled_served = served;
+            let mut scaled_both = both;
+            let factor = 0.0125;
+            scaled_served.rescale(factor);
+            scaled_both.rescale(factor);
+            let scaled_score = ValueRate::with_age(
+                (horizon * 1e6) as u64,
+                scaled_served.decode_within(5.0, preceding, horizon),
+                &scaled_both,
+            )
+            .score;
+            assert!((scaled_score - score * factor).abs() < 1e-12);
+
+            // sequence_with_age spreads sequence value over sequence_ns and charges age only on launch duration_ns.
+            let seq = ValueRate::sequence_with_age(
+                (200.0 * 1e6) as u64,
+                (600.0 * 1e6) as u64,
+                1200.0,
+                &both,
+            );
+            assert!((seq.score - (1200.0 / 600.0 - both.rate_ms(200.0))).abs() < 1e-12);
+        }
+
+        // Above cap = 640 ms, the bounded barrier amortizes lower penalty rate over longer chunks,
+        // and stalled decoders at large A receive strictly >= 3 * c_tail * (H + sigma) credit.
+        let mut bounded = AgePenalty::new(bounded_cfg);
+        bounded.add_excess_decoder(0.0);
+        assert!(
+            bounded.rate_ms(1682.0) < bounded.rate_ms(1140.0),
+            "bounded stall-event barrier must amortize lower penalty rate over longer chunks above cap"
+        );
+        let e_max = q * width.powi(3) / 3.0;
+        assert!((e_max - 1_756_160.0).abs() < 1e-6);
+        assert!((tail - (1_756_160.0 / 1_920.0)).abs() < 1e-9);
+        assert!((slope - 9.8).abs() < 1e-9);
+        for age_ms in [640.0, 1700.0, 5000.0] {
+            for sigma in [0.0, 300.0, 600.0] {
+                let lane = LaneValue {
+                    excess: bounded_cfg,
+                    age_ms,
+                    reference_delivery_ms: sigma,
+                    ..Default::default()
+                };
+                let credit = lane.decode_within(0.0, 0.0, 100.0);
+                assert!(
+                    credit >= 3.0 * tail * (100.0 + sigma) - 1e-9,
+                    "stalled credit floor broken at age={age_ms}, sigma={sigma}: {credit}"
+                );
+            }
+        }
     }
 }

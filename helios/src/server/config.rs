@@ -499,6 +499,9 @@ impl Bootstrap {
             ("scheduler_token_fairness", &mut scheduling_policy.token_fairness, false),
             ("scheduler_delivery_fairness", &mut scheduling_policy.delivery_fairness, false),
             ("scheduler_decode_age_price", &mut scheduling_policy.decode_age_price, false),
+            ("scheduler_decode_age_knee_ms", &mut scheduling_policy.decode_age_knee_ms, false),
+            ("scheduler_decode_age_cap_ms", &mut scheduling_policy.decode_age_cap_ms, false),
+            ("scheduler_decode_age_excess_price", &mut scheduling_policy.decode_age_excess_price, false),
             ("scheduler_adaptation_ms", &mut scheduling_policy.adaptation_ms, true),
             ("scheduler_ttft_target_ms", &mut scheduling_policy.ttft_target_ms, false),
         ] {
@@ -582,6 +585,7 @@ impl Bootstrap {
                 }
             }
         }
+        scheduling_policy.validate()?;
         let sleep_from_config = object
             .get("sleep_on_idle_from_config")
             .and_then(Value::as_bool)
@@ -1510,7 +1514,13 @@ mod tests {
                 overrides["scheduler_checkpoint_extra_work_fraction"] = invalid;
                 assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_checkpoint_extra_work_fraction"));
             }
-            for key in ["scheduler_terminal_value", "scheduler_terminal_age_price"] {
+            for key in [
+                "scheduler_terminal_value",
+                "scheduler_terminal_age_price",
+                "scheduler_decode_age_knee_ms",
+                "scheduler_decode_age_cap_ms",
+                "scheduler_decode_age_excess_price",
+            ] {
                 for number in [0.0, 0.5, 512.0] {
                     let mut overrides = configured.clone();
                     overrides[key] = number.into();
@@ -1519,6 +1529,12 @@ mod tests {
                         if key == "scheduler_terminal_value" { number } else { 256.0 });
                     assert_eq!(loaded.server.scheduling_policy.terminal_age_price,
                         if key == "scheduler_terminal_age_price" { number } else { 1.0 });
+                    assert_eq!(loaded.server.scheduling_policy.decode_age_knee_ms,
+                        if key == "scheduler_decode_age_knee_ms" { number } else { 0.0 });
+                    assert_eq!(loaded.server.scheduling_policy.decode_age_cap_ms,
+                        if key == "scheduler_decode_age_cap_ms" { number } else { 0.0 });
+                    assert_eq!(loaded.server.scheduling_policy.decode_age_excess_price,
+                        if key == "scheduler_decode_age_excess_price" { number } else { 0.0 });
                 }
                 for invalid in [json!(-1), json!("NaN"), json!(null)] {
                     let mut overrides = configured.clone();
@@ -1526,6 +1542,20 @@ mod tests {
                     assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap()
                         .to_string().contains(key));
                 }
+            }
+            for (knee, cap) in [(360.0, 360.0), (360.0, 200.0)] {
+                let mut overrides = configured.clone();
+                overrides["scheduler_decode_age_knee_ms"] = knee.into();
+                overrides["scheduler_decode_age_cap_ms"] = cap.into();
+                assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap()
+                    .to_string().contains("scheduler_decode_age_cap_ms"));
+            }
+            {
+                let mut overrides = configured.clone();
+                overrides["scheduler_policy"] = "interactive".into();
+                overrides["scheduler_decode_age_cap_ms"] = 360.0.into();
+                assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap()
+                    .to_string().contains("scheduler_decode_age_cap_ms"));
             }
             configured["mtp_adaptive_verification_alpha"] = 0.5.into();
             let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();

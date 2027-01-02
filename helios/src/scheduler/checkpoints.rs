@@ -384,7 +384,7 @@ impl<'a> IntervalPrefillPricer<'a> {
             let tail_units = cover.tail_units();
             let dp = self.const_tail_dp.get_or_insert_with(|| {
                 let mut table = Vec::new();
-                let units = cover.solve_dp_into(0, self.cover_tail_tokens, 0.0, &mut table);
+                let units = cover.solve_dp_into(0, self.cover_tail_tokens, false, &mut table);
                 #[cfg(test)]
                 {
                     tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
@@ -405,7 +405,7 @@ impl<'a> IntervalPrefillPricer<'a> {
             let entry = &mut self.rem_tail_entries[r];
             if entry.hits == 0 {
                 entry.hits = 1;
-                let units = cover.solve_dp_into(0, rem, 0.0, &mut self.dp_scratch);
+                let units = cover.solve_dp_into(0, rem, false, &mut self.dp_scratch);
                 #[cfg(test)]
                 {
                     tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
@@ -422,7 +422,7 @@ impl<'a> IntervalPrefillPricer<'a> {
                     self.cover_tail_tokens - unit + r
                 };
                 entry.tail_start = end_r;
-                let units = cover.solve_dp_into(0, end_r, 0.0, &mut entry.dp);
+                let units = cover.solve_dp_into(0, end_r, false, &mut entry.dp);
                 #[cfg(test)]
                 {
                     tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
@@ -486,7 +486,7 @@ impl<'a> IntervalPrefillPricer<'a> {
                 if entry.generation != self.suffix_gen {
                     entry.generation = self.suffix_gen;
                     entry.hits = 1;
-                    let units = cover.solve_dp_into(start, limit, 0.0, &mut self.dp_scratch);
+                    let units = cover.solve_dp_into(start, limit, false, &mut self.dp_scratch);
                     #[cfg(test)]
                     {
                         tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
@@ -501,7 +501,7 @@ impl<'a> IntervalPrefillPricer<'a> {
                     let max_k = max_len.saturating_sub(r) / unit;
                     let tail_start = limit - (max_k * unit + r);
                     entry.tail_start = tail_start;
-                    let units = cover.solve_dp_into(tail_start, limit, 0.0, &mut entry.dp);
+                    let units = cover.solve_dp_into(tail_start, limit, false, &mut entry.dp);
                     #[cfg(test)]
                     {
                         tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
@@ -512,7 +512,7 @@ impl<'a> IntervalPrefillPricer<'a> {
                 entry.dp[(start - entry.tail_start) / unit][def_idx]
             }
             _ => {
-                let units = cover.solve_dp_into(start, limit, 0.0, &mut self.dp_scratch);
+                let units = cover.solve_dp_into(start, limit, false, &mut self.dp_scratch);
                 #[cfg(test)]
                 {
                     tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
@@ -7925,9 +7925,9 @@ mod tests {
         // Starting with 512 at pos=0 sets `cur_deferred = true`, forcing every remaining chunk
         // to use 512 (ending with terminal 512) rather than crossing over to non-terminal 256.
         let deferred_from_512 =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, false)[0][1];
         let illegal_with_256 =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, false)[0][0];
         assert!(
             deferred_from_512 > illegal_with_256 + 10_000,
             "test setup must separate legal deferred-512 cost ({deferred_from_512}) from illegal 256 crossover ({illegal_with_256})"
@@ -8246,7 +8246,7 @@ mod tests {
                             &mut cross,
                             &mut win_dp,
                         );
-                        let expected = cover.solve_dp(start, end, 0.0)[0]
+                        let expected = cover.solve_dp(start, end, false)[0]
                             [usize::from(start_deferred)];
                         assert_eq!(
                             got, expected,
@@ -8329,9 +8329,9 @@ mod tests {
             "transition guard should step chunk 0 once and stride [512, bound) in a single run"
         );
         let expected_dp =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, false)[0][1];
         let illegal_with_256 =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, false)[0][0];
         assert!(
             expected_dp > illegal_with_256 + 10_000,
             "test must separate deferred-512 ({expected_dp}) from illegal 256 ({illegal_with_256})"

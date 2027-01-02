@@ -718,3 +718,237 @@ def test_utility_cheapest_cover_preserves_smaller_chunk_under_decode_age_pressur
     a128 = Action(graphs[0], (Lane("pre", 128, 0, 0.0, 1.0),))
     a256 = Action(graphs[1], (Lane("pre", 161, 0, 1.0, 1.0),))
     assert policy.score(a128) > policy.score(a256)
+
+
+_INTERACTIVE_CFG = UtilityConfig(
+    16, 4, 100, 0.0, "service",
+    age_knee_ms=360.0, age_cap_ms=640.0, age_excess_price=24.0,
+)
+
+
+def _prefill_scores(sched: UtilityScheduler, graphs: tuple[Graph, ...]) -> dict[int, float]:
+    return {
+        g.prefill_capacity: sched.score(Action(g, (Lane("p0", g.prefill_capacity, 0, 0.0, 1.0),)))
+        for g in graphs if g.prefill_capacity
+    }
+
+
+def _views(
+    n_dec: int, acc: tuple[float, ...], *, dec_out: int = 256, prompt: int | None = 32768
+) -> list[View]:
+    views = [View(f"d{i}", 0, dec_out, acc, last_service_ms=0.0) for i in range(n_dec)]
+    if prompt is not None:
+        views.append(View("p0", prompt, 256, acc, last_service_ms=0.0))
+    return views
+
+
+def test_convex_soft_knee_config_rejects_invalid_parameters():
+    for kwargs in (
+        {"age_knee_ms": -1.0},
+        {"age_knee_ms": float("nan")},
+        {"age_knee_ms": float("inf")},
+        {"age_cap_ms": -1.0},
+        {"age_cap_ms": float("nan")},
+        {"age_cap_ms": float("inf")},
+        {"age_knee_ms": 360.0, "age_cap_ms": 360.0},
+        {"age_knee_ms": 360.0, "age_cap_ms": 200.0},
+        {"age_excess_price": -0.1},
+        {"age_excess_price": float("nan")},
+        {"age_excess_price": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            UtilityConfig(16, 4, 100, 0.0, "service", **kwargs)
+
+
+def test_convex_soft_knee_zero_distortion_below_knee_on_fast_gpu():
+    fast_graphs = (
+        Graph("p16384", 90.0, prefill_capacity=16384),
+        Graph("p8192", 48.0, prefill_capacity=8192),
+        Graph("p4096", 26.0, prefill_capacity=4096),
+        Graph("d8", 12.0, decode_capacity=8, width=8),
+    )
+    views = _views(8, (0.75,) * 7)
+
+    base = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.0, "service"))
+    bounded = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+    base.prepare(views, fast_graphs, now_ms=12.0)
+    bounded.prepare(views, fast_graphs, now_ms=12.0)
+    # 12 ms + 90 ms = 102 ms << 360 ms knee: every unscaled score matches identically (0% distortion).
+    for graph in fast_graphs[:3]:
+        action = Action(graph, (Lane("p0", graph.prefill_capacity, 0, 0.0, 1.0),))
+        assert bounded.score(action) * exp(bounded.log_scale) == pytest.approx(
+            base.score(action) * exp(base.log_scale), rel=0.0, abs=1e-11
+        )
+    assert bounded.choose(views, fast_graphs, now_ms=12.0).graph.name in ("p16384", "d8")
+
+
+def test_convex_soft_knee_gb10_chunking_stateless_flush_and_c1_c8_parity():
+    gb10_graphs = (
+        Graph("p16384", 1150.0, prefill_capacity=16384),
+        Graph("p8192", 600.0, prefill_capacity=8192),
+        Graph("p4096", 338.0, prefill_capacity=4096),
+        Graph("p2048", 200.0, prefill_capacity=2048),
+        Graph("p1024", 130.0, prefill_capacity=1024),
+        Graph("d8", 80.0, decode_capacity=8, width=8),
+        Graph("d1", 35.0, decode_capacity=1, width=8),
+    )
+    acc = (0.75,) * 7
+
+    # C1 vs C8 parity: at age=0, 4K (338 ms) beats 8K (600 ms) and 16K (1,150 ms) for both 1 and 8 decoders.
+    for n_dec in (1, 8):
+        sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+        sched.prepare(_views(n_dec, acc), gb10_graphs, now_ms=0.0)
+        scores = _prefill_scores(sched, gb10_graphs)
+        assert max(scores, key=scores.get) == 4096
+
+    # Moderate-latency 4K=352 ms with C8 decode=74 ms stays on 4096 (below 360 ms knee) instead of 2048.
+    ring_graphs = (
+        Graph("p16384", 1200.0, prefill_capacity=16384),
+        Graph("p8192", 640.0, prefill_capacity=8192),
+        Graph("p4096", 352.0, prefill_capacity=4096),
+        Graph("p2048", 200.0, prefill_capacity=2048),
+        Graph("p1024", 125.0, prefill_capacity=1024),
+        Graph("d8", 74.0, decode_capacity=8, width=8),
+        Graph("d1", 35.0, decode_capacity=1, width=8),
+    )
+    ring_sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+    ring_sched.prepare(_views(8, acc), ring_graphs, now_ms=0.0)
+    ring_scores = _prefill_scores(ring_sched, ring_graphs)
+    assert max(ring_scores, key=ring_scores.get) == 4096
+
+    # Solo prompt (no active decoders) preserves full 16K chunks.
+    solo = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+    assert solo.choose([View("p0", 32768, 256, acc)], gb10_graphs, now_ms=0.0).graph.name == "p16384"
+
+    # Persistent stateless decode flush across pre_age = 0..1700 ms (including well above cap=640 ms).
+    choices = {}
+    views = _views(8, acc, dec_out=512)
+    for pre_age_ms in (0.0, 150.0, 250.0, 300.0, 350.0, 1700.0):
+        sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+        sched.prepare(views, gb10_graphs, now_ms=0.0)
+        for _ in range(30):
+            sched.observe(80.0, [{"request": f"d{i}", "prefill": 0, "emitted": 4} for i in range(8)])
+        choices[pre_age_ms] = sched.choose(views, gb10_graphs, now_ms=pre_age_ms).graph.name
+    assert choices == {
+        0.0: "p4096", 150.0: "p2048", 250.0: "p1024", 300.0: "d8", 350.0: "d8", 1700.0: "d8",
+    }
+
+
+def test_bounded_integral_barrier_pcie_offload_prefers_4096_over_512_and_flushes_at_1700ms():
+    offload_graphs = (
+        Graph("p4096", 1682.0, prefill_capacity=4096),
+        Graph("p3072", 1652.0, prefill_capacity=3072),
+        Graph("p2048", 1622.0, prefill_capacity=2048),
+        Graph("p1024", 1562.0, prefill_capacity=1024),
+        Graph("p512", 1140.0, prefill_capacity=512),
+        Graph("p256", 1067.4, prefill_capacity=256),
+        Graph("d16", 140.0, decode_capacity=16, width=4),
+        Graph("d4", 99.8, decode_capacity=4, width=4),
+        Graph("d1", 47.4, decode_capacity=1, width=4),
+    )
+    acc = (0.60, 0.42, 0.20)
+
+    # Above cap = 640 ms, 4096 beats 512 (and 256) at both C3 and C16 active decoders.
+    for n_dec in (3, 16):
+        sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+        sched.prepare(_views(n_dec, acc, dec_out=512), offload_graphs, now_ms=0.0)
+        scores = _prefill_scores(sched, offload_graphs)
+        assert scores[4096] > scores[512]
+        assert max(scores, key=scores.get) == 4096
+
+    # Persistent stateless decode flush at pre_age = 1700 ms between 4096 chunks.
+    sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+    views = _views(3, acc, dec_out=512)
+    sched.prepare(views, offload_graphs, now_ms=0.0)
+    for _ in range(30):
+        sched.observe(99.8, [{"request": f"d{i}", "prefill": 0, "emitted": 2} for i in range(3)])
+    assert sched.choose(views, offload_graphs, now_ms=1700.0).graph.name == "d4"
+
+
+def test_bounded_barrier_monotone_in_age_prevents_n_gt_b_starvation_and_flushes_stalled():
+    # 1. Global monotonicity in waiting age A across cap = 640 ms for p = 0 and Mixed p > 0 with sigma > 0.
+    acc = (0.60, 0.42, 0.20)
+    d4 = Graph("d4", 100.0, decode_capacity=4, width=4)
+    p4096 = Graph("p4096", 1682.0, prefill_capacity=4096)
+    graphs_16 = (p4096, d4)
+    ages = (0.0, 200.0, 359.0, 360.0, 450.0, 639.0, 640.0, 700.0, 1700.0, 5000.0)
+    for preceding_ms in (0.0, 25.0, 50.0):
+        vals = []
+        for age_ms in ages:
+            sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+            sched.prepare(_views(16, acc, dec_out=512, prompt=None), graphs_16, now_ms=age_ms)
+            lane = Lane("d0", 0, 4, 2.0, 1.0)
+            vals.append(sched.action_lane_value(lane, d4, preceding_ms=preceding_ms))
+        assert all(b >= a - 1e-12 for a, b in zip(vals, vals[1:])), (
+            f"non-monotone action_lane_value for preceding_ms={preceding_ms}: {vals}"
+        )
+
+    # 2. N > b offload (16 decoders on d4=100 ms + 32K prompt p4096=1682 ms, 65 s):
+    #    bounded gaps (~2 s) and uniform tokens across all 16 decoders without starvation.
+    reqs_offload = [
+        *(Request(f"d{i}", 0, 1000, acceptance=acc) for i in range(16)),
+        Request("p0", 32768, 256, acceptance=acc),
+    ]
+    res_offload = run(
+        reqs_offload,
+        graphs_16,
+        Value(64),
+        horizon_ms=65_000.0,
+        scheduler=UtilityScheduler(Value(64), _INTERACTIVE_CFG),
+    )
+    assert res_offload.summary["max_output_gap_ms"] <= 2_200.0
+    dec_toks = [row["output_tokens"] for row in res_offload.requests if row["name"].startswith("d")]
+    assert min(dec_toks) >= 250 and max(dec_toks) - min(dec_toks) <= 60
+
+    # 3. N > b pure decode (56 decoders on d8=100 ms, 60 s):
+    #    700 ms max gap with uniform tokens across all 56 decoders.
+    d8 = Graph("d8", 100.0, decode_capacity=8, width=4)
+    reqs_pure = [Request(f"d{i}", 0, 1000, acceptance=acc) for i in range(56)]
+    res_pure = run(
+        reqs_pure,
+        (d8,),
+        Value(64),
+        horizon_ms=60_000.0,
+        scheduler=UtilityScheduler(Value(64), _INTERACTIVE_CFG),
+    )
+    assert res_pure.summary["max_output_gap_ms"] <= 800.0
+    pure_toks = [row["output_tokens"] for row in res_pure.requests]
+    assert min(pure_toks) >= 130 and max(pure_toks) - min(pure_toks) <= 70
+
+    # 4. N > b stalled flush (56 decoders, sigma=600 ms, A=1700 ms and 5000 ms vs starved p4096).
+    for stall_ms in (1700.0, 5000.0):
+        sched = UtilityScheduler(Value(64), _INTERACTIVE_CFG)
+        views = _views(56, acc, dec_out=512)
+        sched.prepare(views, (p4096, d8), now_ms=0.0)
+        for _ in range(30):
+            sched.observe(100.0, [{"request": f"d{i}", "prefill": 0, "emitted": 2} for i in range(8)])
+        assert sched.choose(views, (p4096, d8), now_ms=stall_ms).graph.name == "d8"
+
+
+def test_convex_soft_knee_large_finite_parameters_stay_finite():
+    graphs = (
+        Graph("p4096", 338.0, prefill_capacity=4096),
+        Graph("p16384", 1150.0, prefill_capacity=16384),
+        Graph("d8", 80.0, decode_capacity=8, width=8),
+    )
+    views = _views(8, (0.75,) * 7)
+    for excess, knee, cap in (
+        (1e305, 360.0, 640.0),
+        (24.0, 360.0, 1e103),
+        (1e305, 360.0, 1e103),
+        (24.0, 360.0, 1e305),
+        (1e305, 360.0, 0.0),
+    ):
+        cfg = UtilityConfig(
+            16, 4, 100, 0.0, "service",
+            age_knee_ms=knee, age_cap_ms=cap, age_excess_price=excess,
+        )
+        sched = UtilityScheduler(Value(64), cfg)
+        sched.prepare(views, graphs, now_ms=1700.0)
+        assert isfinite(sched.log_scale)
+        assert sched._excess_unit > 0.0 or sched._excess_tail > 0.0
+        for graph in graphs[:2]:
+            score = sched.score(Action(graph, (Lane("p0", graph.prefill_capacity, 0, 0.0, 1.0),)))
+            assert isfinite(score)
+        chosen = sched.choose(views, graphs, now_ms=1700.0)
+        assert chosen.graph.name in ("p4096", "p16384", "d8")

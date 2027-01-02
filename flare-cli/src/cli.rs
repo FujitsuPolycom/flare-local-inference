@@ -1360,7 +1360,7 @@ pub struct ServerOptions {
     pub core_parameter: Vec<(String, f32)>,
 
     /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
-    /// Interactive is balanced with a 50 ms first-token target.
+    /// Interactive adds a 50 ms first-token target and a bounded-integral soft-knee decode waiting barrier (360-640 ms).
     #[arg(long, value_name = "MODE", default_value = "balanced",
         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: String,

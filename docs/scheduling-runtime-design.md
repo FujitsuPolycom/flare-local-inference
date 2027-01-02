@@ -221,34 +221,73 @@ with no remaining interior cut or prefill limit, where the completing launch
 receives the full unlocked surplus; zero when saturated or
 `max_new_tokens == 1`).
 
-Only excluded decoders pay linear waiting cost `c_j*(A_j*T + T^2/2)` over `T`
-(`A_j' = A_j + T`); served decoders pay zero during service and reset `A_i' = 0`
-at completion. Across `K` delivery-bearing streams (`Decode`, `Speculative`,
-`Resume`, terminal `Snapshot`; prefill-only excluded), each family of `k`
-streams selects the measured graph minimizing `T / min(batch_capacity, k)`
-(ties: larger `b = min(batch_capacity, k)`), yielding served share `s_i = b/K`
-and excluded-only waiting reference `sigma_i = (K - b)*T/b` (`0` when `b == K`;
+Only excluded decoders pay waiting cost over `u in [0, T]` (`A_j' = A_j + T`),
+combining a linear rate `p_j*(A_j + u)` (`p_j = decode_age_price`) with a
+decoupled bounded-integral per-step barrier `E_bar` and monotone waiting-age
+flush rate `c_age` scaled by `q_j = decode_age_excess_price / 100`
+(`K = decode_age_knee_ms`, `cap = decode_age_cap_ms`, `W = cap - K`; `cap == 0`
+leaves the cubic unbounded, and any positive `cap` must satisfy `cap > K`):
+
+```text
+E_bar(u) = 0                                  for u <= K
+         = q * (u - K)^3 / 3                  for K < u <= cap  (or u > K when cap == 0)
+         = E_max + c_tail * (u - cap)         for u > cap
+where E_max = q * W^3 / 3,  c_tail = E_max / (3 * cap)
+
+c_age(A) = 0                                  for A <= K
+         = p_age * (A - K)                    for A > K when cap > K,  p_age = E_max / (W * cap) = 3 * c_tail / W
+         = q * (A - K)^2                      for A > K when cap == 0
+
+excl_j(A_j, T) = E_bar(min(A_j, K) + T) + c_age(A_j) * T
+```
+
+Served decoders pay zero during service and reset `A_i' = 0` at completion.
+Across `N` delivery-bearing streams (`Decode`, `Speculative`, `Resume`, terminal
+`Snapshot`; prefill-only excluded), each family of `k` streams selects the
+measured graph minimizing `T / min(batch_capacity, k)` (ties: larger
+`b = min(batch_capacity, k)`), yielding served share `s_i = b/N` and
+excluded-only waiting reference `sigma_i = (N - b)*T/b` (`0` when `b == N`;
 multistage blocked streams use `b = 1`). For horizon `H` and prerequisite wait
-`preceding_ms` (`service_ms = H - preceding_ms`), `LaneValue::decode_within`
-credits `output_token*E[out] + delivery_price*service_ms + c_i*sigma_i*(A_i + H)
-+ c_i*service_ms*(A_i + (H + preceding_ms)/2)` to the served lane's numerator.
-For a ready single-stage graph (`preceding_ms = 0`, `service_ms = H = T`),
-selection maximizes:
+`preceding_ms` (`service_ms = max(0, H - preceding_ms)`),
+`LaneValue::decode_within` credits
+`output_token*E[out] + delivery_price*service_ms + p_i*sigma_i*(A_i + H)
++ p_i*service_ms*(A_i + (H + preceding_ms)/2)
++ E_bar(min(A_i, K) + service_ms) + c_age(A_i)*(service_ms + sigma_i)` to the
+served lane's numerator. For a ready single-stage graph (`preceding_ms = 0`,
+`service_ms = H = T`), selection maximizes:
 
 ```text
 [sum of expected priced token service
- + sum_{served decode i} (delivery_price_i*T + c_i*sigma_i*(A_i + T)
-                          + c_i*T*(A_i + T/2))
+ + sum_{served decode i} (delivery_price_i*T + p_i*sigma_i*(A_i + T)
+                          + p_i*T*(A_i + T/2)
+                          + E_bar(min(A_i, K) + T) + c_age(A_i)*(T + sigma_i))
  + sum_{served waiting prompt p} decode_age_price*(b_served*T_dec)*A_first*frac] / T
-- (T / 2) * sum_{active age-priced j} c_j
+- (T / 2) * sum_{active age-priced j} p_j
+- sum_{active excess j} (E_bar(min(A_j, K) + T) / T + c_age(A_j))
 ```
 
-When all active decoders are served and `sigma_i = 0`, `+delivery_price_i` and
-`+c_i*A_i` are independent of `T`, maximizing priced throughput; duration
-trade-offs scale strictly with excluded active decoders.
+Both `E_bar(min(A_i, K) + service_ms)` and `c_age(A_i)*(service_ms + sigma_i)`
+are monotonically non-decreasing in waiting age `A_i` for every `preceding_ms`,
+`H`, and `sigma_i >= 0` (and strictly increasing for `A_i > K` whenever
+`service_ms + sigma_i > 0`), preventing cohort starvation across `cap` when
+`N > b`. When all active decoders are served and `sigma_i = 0`,
+`+delivery_price_i`, `+p_i*A_i`, and both excess terms cancel identically
+against the excluded penalty, maximizing priced throughput; duration trade-offs
+scale strictly with excluded active decoders. When `A_j <= K` and `A_j + T <= K`
+across all waiting decoders, every excess term is identically zero. For
+`T >= cap` and any `A_j >= 0`, `excl_j(A_j, T) / T = c_tail + c_age(A_j) +
+(E_max - c_tail*(cap - min(A_j, K))) / T` decreases strictly with `T`,
+preventing chunk collapse when even the smallest prepared prefill exceeds `cap`,
+while `c_age(A_i) >= 3 * c_tail` for `A_i >= cap` flushes stalled cohorts
+regardless of `sigma_i`. Log-space normalization scales `q`, `c_tail`, and
+`p_age` directly before exponentiation so large finite configurations do not
+overflow `W^3` or underflow `exp(-log_scale)`. When an overdue prompt triggers
+`ttft_target_ms`, forced candidates filter to eligible rounds containing the
+overdue slot (with `Mixed` prefill bounded by `ttft_max_chunk`) and rank them
+by this same `ValueRate` score rather than raw token count.
 
 Waiting prompts (`max_new_tokens > 0`, not `prompt_logprobs`) hold no delivery
-coordinate and omit `-(T/2)*sum c_j`. Under `decode_age_price > 0` with a
+coordinate and omit `-(T/2)*sum p_j` and excess decode-age penalties. Under `decode_age_price > 0` with a
 measured active decoder, they earn the first-output credit above: `b_served *
 T_dec` is the fastest pure incumbent `Decode`/`Speculative` stream-ms
 (excluding `Mixed`), `A_first` is elapsed ms from `first_output_wait_ns` (set
@@ -286,9 +325,10 @@ Prefill planning predicts checkpoint-cut work without quoting storage (estimate
 and quote selections cache separately per planning scope, reusing entries with
 non-anchor cuts or unreached guarded/charged/spent anchors); submission quotes
 storage for the winning row. If storage shortage changes quoted work, mixed
-plans and pure prefills with `age_price == 0` or required terminal completion
-advance toward the cut up to catalog max, while age-priced non-terminal prefills
-cap growth at the winning capacity; both pick the smallest eligible capacity
+plans and pure prefills without active decode-age pricing or with required
+terminal completion advance toward the cut up to catalog max, while age-priced
+non-terminal prefills cap growth at the winning capacity; both pick the smallest
+eligible capacity
 (restricting `deferred_prefill` to `TERMINAL_PREFILL`) and recompute duration/value
 (mixed resizes only prompt capacity; unavailable lookups, refresh, and discovery
 keep capacity and clip work). Atomic spans, feature windows, and prompt length
@@ -892,7 +932,10 @@ resizable range stay mapped outside the hole.
 | `output_token_value` | 64 | Prompt-value units per output token |
 | `token_fairness` | 16 | Token-rate log-utility coefficient, value/ms |
 | `delivery_fairness` | 4 | Delivery-share log-utility coefficient, value/ms |
-| `decode_age_price` | 0.1 | Linear output-age cost coefficient, value/ms² |
+| `decode_age_price` | 0.1 (`interactive`: 0) | Linear output-age cost coefficient, value/ms² |
+| `decode_age_knee_ms` | 0 (`interactive`: 360) | Waiting-age knee (ms) above which `decode_age_excess_price` charges the stall-event cubic integral |
+| `decode_age_cap_ms` | 0 (`interactive`: 640) | Waiting-age cap (ms) where the cubic stall-event integral transitions to linear ongoing slope `E_max / (3 * cap)` (`0` leaves the cubic unbounded; positive values must exceed `decode_age_knee_ms`) |
+| `decode_age_excess_price` | 0 (`interactive`: 24) | Stall-event output-age cost coefficient applied above `decode_age_knee_ms` (`q = decode_age_excess_price / 100`, value/ms³) |
 | `terminal_value` | 256 | Value per terminal retirement, in prompt-token units |
 | `terminal_age_price` | 1 | Linear terminal-wait cost coefficient, value/ms² |
 | `adaptation_ms` | 100 | Service-price adaptation time |
@@ -915,13 +958,18 @@ Coefficients express throughput/cadence preferences, not hard latency guarantees
 (zeroing `delivery_fairness` and `decode_age_price` while keeping token
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
-`step_age_price`); `--scheduler-policy interactive` keeps `balanced`
-coefficients with `ttft_target_ms = 50`. The CLI selects among these three named
+`step_age_price`); `--scheduler-policy interactive` sets `ttft_target_ms = 50`,
+`decode_age_price = 0`, `decode_age_knee_ms = 360`, `decode_age_cap_ms = 640`,
+and `decode_age_excess_price = 24` (retaining `balanced` token/delivery fairness
+and terminal coefficients). The CLI selects among these three named
 presets through `--scheduler-policy` (`balanced`, `throughput`, `interactive`)
 while `[server] scheduler_checkpoint_extra_work_fraction` remains configurable
 in `config.toml`; individual internal utility coefficients are configured only
 in Helios server configuration JSON and the scheduling simulator
-([CLI design](cli-design.md)). On Linux, authenticated single-device and
+([CLI design](cli-design.md)). Internal server JSON configurations that pair
+`scheduler_ttft_target_ms > 0` with linear `decode_age_price > 0` shrink forced
+TTFT chunks under `ValueRate` ranking and should zero `decode_age_price` with
+bounded excess pricing as `interactive` does. On Linux, authenticated single-device and
 local-TP deployments persist measured graph duration priors (including separate
 shallow/deep speculative context bins and prefill/mixed context slopes; solo
 prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`)

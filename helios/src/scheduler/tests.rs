@@ -6479,7 +6479,7 @@ fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_f
     let handle = s.admit(prefill_spec.clone()).unwrap();
     assert!(!s.has_active_age_priced_stream());
     let (values, age_price, _) = s.lane_values(0);
-    assert_eq!(age_price, 0.0);
+    assert!(!age_price.is_active());
     assert_eq!(values[handle.slot as usize].age_price, 0.0);
 
     // Step 1: Init (GPU sets status=2 for max_new_tokens == 0).
@@ -6512,7 +6512,7 @@ fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_f
     assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
     assert!(!s.has_active_age_priced_stream());
     let (values, age_price, _) = s.lane_values(0);
-    assert_eq!(age_price, 0.0);
+    assert!(!age_price.is_active());
     assert_eq!(values[handle.slot as usize].age_price, 0.0);
 
     // Step 3: Snapshot completes and publishes prompt-end Anchor, transitioning to Finishing.

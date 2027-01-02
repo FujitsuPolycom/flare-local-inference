@@ -12,7 +12,7 @@ use super::{
     Fence, PolicyConfig, PrefixCheckpointCache, RequestHandle, RequestScheduler,
     SchedulerCapabilities, SchedulerLimits, SchedulerStats, Slot, Submission, SubmissionPayload,
     TimingOrigin, cache_memory, cost, policy, refresh, rounds, service,
-    utility::{LaneValue, ServicePrice, ValueRate, best_cohort, best_two_stage_cohort},
+    utility::{AgePenalty, LaneValue, ServicePrice, ValueRate, best_cohort, best_two_stage_cohort},
 };
 use crate::{
     Result, Shutdown,
@@ -1428,10 +1428,11 @@ impl RequestScheduler {
             .saturating_sub(effective_now);
         let (values, total_age_price, log_scale, bonuses) =
             self.compute_diffusion_lane_values(&live_slots, effective_now, window_ns);
+        let age_penalty = AgePenalty::linear(total_age_price);
         self.select_diffusion_plan_with_values(
             &live_slots,
             &values,
-            total_age_price,
+            &age_penalty,
             log_scale,
             &bonuses,
             effective_now,
@@ -1445,7 +1446,7 @@ impl RequestScheduler {
         &self,
         live_slots: &[usize],
         values: &[LaneValue; REQUEST_LANES],
-        total_age_price: f64,
+        age_penalty: &AgePenalty,
         log_scale: f64,
         bonuses: &[CoalesceBonus; REQUEST_LANES],
         effective_now: u64,
@@ -1480,7 +1481,7 @@ impl RequestScheduler {
                 let duration_ns = diff.costs.duration(entry.cost_key()).unwrap_or(0);
                 let duration_ms = duration_ns as f64 / 1e6;
                 let value = values[slot].finish(duration_ms, duration_ms);
-                let rate = ValueRate::new(duration_ns, value, total_age_price);
+                let rate = ValueRate::with_age(duration_ns, value, age_penalty);
                 decode_candidates.push(Candidate {
                     entry,
                     lanes: vec![self.make_diffusion_lane(req, 0)],
@@ -1519,7 +1520,7 @@ impl RequestScheduler {
                     let vision_ms = self.effective_vision_step_ms(req, patches);
                     let vision_value = values[slot].output_token * vision_ms
                         + values[slot].first_output_value;
-                    let rate = ValueRate::new(duration_ns, vision_value, total_age_price);
+                    let rate = ValueRate::with_age(duration_ns, vision_value, age_penalty);
                     candidates.push(Candidate {
                         entry,
                         lanes: vec![self.make_diffusion_lane(req, req.vision_encoded as u32)],
@@ -1545,7 +1546,7 @@ impl RequestScheduler {
                 let encode_value = values[slot].output_token * enc_ms
                     + values[slot].first_output_value
                     + bonuses[slot].at_scale(log_scale);
-                let mut rate = ValueRate::new(duration_ns, encode_value, total_age_price);
+                let mut rate = ValueRate::with_age(duration_ns, encode_value, age_penalty);
                 if duration_ns > 0 && diff.policy.two_stage_lookahead {
                     if let Some(lookahead) = self.two_stage_encode_rate(
                         slot,
@@ -1553,7 +1554,7 @@ impl RequestScheduler {
                         encode_value,
                         live_slots,
                         values,
-                        total_age_price,
+                        age_penalty,
                     ) && lookahead > rate.score
                     {
                         rate.score = lookahead;
@@ -1648,7 +1649,7 @@ impl RequestScheduler {
                         mask,
                         &offers,
                         duration_ns,
-                        total_age_price,
+                        age_penalty,
                         allow_barrier,
                         requires_empty_queue,
                     ) {
@@ -1662,7 +1663,7 @@ impl RequestScheduler {
                             mask,
                             &offers,
                             duration_ns,
-                            total_age_price,
+                            age_penalty,
                             allow_barrier,
                             requires_empty_queue,
                         ) {
@@ -2792,7 +2793,7 @@ impl RequestScheduler {
         encode_value: f64,
         live_slots: &[usize],
         values: &[LaneValue; REQUEST_LANES],
-        total_age_price: f64,
+        age_penalty: &AgePenalty,
     ) -> Option<f64> {
         let diff = self.diffusion.as_ref()?;
         let enc_req = self.slots[enc_slot].diffusion.as_ref().unwrap();
@@ -2850,7 +2851,7 @@ impl RequestScheduler {
                     1,
                 ) {
                     let score =
-                        ValueRate::new(total_duration_ns, combined_val, total_age_price).score;
+                        ValueRate::with_age(total_duration_ns, combined_val, age_penalty).score;
                     if best.is_none_or(|prev| score > prev) {
                         best = Some(score);
                     }
@@ -2866,7 +2867,7 @@ impl RequestScheduler {
         mask: u64,
         offers: &[(usize, f64)],
         duration_ns: u64,
-        total_age_price: f64,
+        age_penalty: &AgePenalty,
         allow_barrier: bool,
         requires_empty_queue: bool,
     ) -> Option<Candidate> {
@@ -2917,7 +2918,7 @@ impl RequestScheduler {
             blocks_following,
             resolution_index: if mixed_res { None } else { common_res },
             duration_ns,
-            rate: ValueRate::new(duration_ns, total_value, total_age_price),
+            rate: ValueRate::with_age(duration_ns, total_value, age_penalty),
             min_arrival_ns,
             min_admission_order,
         })
@@ -5493,6 +5494,7 @@ mod omni_tests {
     fn unified_scheduler_updates_cross_modality_service_price_and_interleaves_without_starvation() {
         for (text_policy, diff_policy) in [
             (PolicyConfig::default(), DiffusionPolicyConfig::default()),
+            (PolicyConfig::interactive(), DiffusionPolicyConfig::default()),
             (PolicyConfig::throughput(), DiffusionPolicyConfig::throughput()),
         ] {
             let mut scheduler = omni_scheduler(2, text_policy, diff_policy);
@@ -5644,6 +5646,136 @@ mod omni_tests {
             scheduler.assert_idle().unwrap();
             assert!(!scheduler.resources_in_flight());
         }
+    }
+
+    #[test]
+    fn unified_scheduler_interactive_excess_barrier_flushes_aged_text_above_knee() {
+        let mut scheduler = omni_scheduler(
+            2,
+            PolicyConfig::interactive(),
+            DiffusionPolicyConfig::default(),
+        );
+        let denoise_key = scheduler
+            .diffusion_catalog()
+            .unwrap()
+            .denoise_graphs[0]
+            .cost_key();
+        let text_h = scheduler.admit(text_spec(16, 40)).unwrap();
+        let diff_h = scheduler.admit_diffusion(diff_spec(2)).unwrap();
+        let slots = scheduler.limits.request_capacity();
+
+        let step_unified =
+            |scheduler: &mut RequestScheduler, fence: &mut u64, now_ns: &mut u64, denoise_dur: u64| {
+                scheduler.advance_to(*now_ns).unwrap();
+                *fence += 1;
+                let f = Fence(*fence);
+                let (mut text_fin, mut diff_fin) = (false, false);
+                match scheduler.plan_unified().unwrap() {
+                    UnifiedPlan::Text(plan) => {
+                        let dur = match plan.kind {
+                            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => MS,
+                            GraphKind::Prefill => 12 * MS,
+                            _ => 4 * MS,
+                        };
+                        scheduler.commit(&plan, f).unwrap();
+                        *now_ns += dur;
+                        scheduler.advance_to(*now_ns).unwrap();
+                        let recs = text_records(scheduler, &plan, f, slots);
+                        if !scheduler.complete(f, &recs, gpu_timing(dur, false)).unwrap().is_empty() {
+                            scheduler.published_output(text_h, f).unwrap();
+                        }
+                        if scheduler
+                            .request(text_h)
+                            .is_ok_and(|r| r.phase == RequestPhase::Finishing)
+                        {
+                            scheduler.finish(text_h).unwrap();
+                            text_fin = true;
+                        }
+                    }
+                    UnifiedPlan::Diffusion(plan) => {
+                        let dur = match plan.step.kind {
+                            GraphKind::DiffusionEncode => 80 * MS,
+                            GraphKind::DiffusionDenoise => denoise_dur,
+                            GraphKind::DiffusionDecode => 100 * MS,
+                            _ => unreachable!(),
+                        };
+                        scheduler.commit_diffusion(&plan, f).unwrap();
+                        *now_ns += dur;
+                        scheduler.advance_to(*now_ns).unwrap();
+                        let recs = diff_records(&plan.step, f, slots);
+                        for ev in scheduler.complete_diffusion(f, &recs, gpu_timing(dur, false)).unwrap() {
+                            if ev.kind == GraphKind::DiffusionDenoise && !ev.failed && !ev.cancelled {
+                                scheduler.published_diffusion_output(ev.handle, f).unwrap();
+                            }
+                            if ev.kind == GraphKind::DiffusionDecode && ev.finished {
+                                diff_fin = true;
+                            }
+                        }
+                    }
+                }
+                (text_fin, diff_fin)
+            };
+
+        let mut fence = 0u64;
+        let mut now_ns = 0u64;
+        // Advance until text reaches Decode and diffusion completes DiffusionEncode.
+        for _ in 0..40 {
+            let text_ready = scheduler
+                .request(text_h)
+                .is_ok_and(|r| r.phase == RequestPhase::Decode);
+            let diff_in_denoise = scheduler.slots[diff_h.slot as usize]
+                .diffusion
+                .as_ref()
+                .is_some_and(|r| r.phase == DiffusionPhase::Denoise);
+            if text_ready && diff_in_denoise {
+                break;
+            }
+            step_unified(&mut scheduler, &mut fence, &mut now_ns, 200 * MS);
+        }
+        assert_eq!(scheduler.request(text_h).unwrap().phase, RequestPhase::Decode);
+        assert_eq!(
+            scheduler.slots[diff_h.slot as usize]
+                .diffusion
+                .as_ref()
+                .unwrap()
+                .phase,
+            DiffusionPhase::Denoise
+        );
+
+        // Set denoise duration above the 360 ms soft knee and age the active text decoder past
+        // 360 ms so `A + T > 360 ms` exercises non-zero excess barrier and `text_age.rescale` +
+        // `combined_age.add_linear` in `plan_unified`, flushing the aged text decoder first.
+        scheduler.set_measured_diffusion_cost(denoise_key, 450 * MS);
+        now_ns += 380 * MS;
+        scheduler.advance_to(now_ns).unwrap();
+        let (_, text_age, _) = scheduler.lane_values(0);
+        assert!(text_age.is_active());
+        assert!(
+            text_age.rate_ms(450.0) > 0.0,
+            "interactive excess penalty must be strictly positive when A + T > 360 ms"
+        );
+        let flushed = scheduler.plan_unified().unwrap();
+        match flushed {
+            UnifiedPlan::Text(plan) => assert_eq!(plan.kind, GraphKind::Decode),
+            UnifiedPlan::Diffusion(plan) => panic!(
+                "aged text decoder above 360 ms knee must flush ahead of 450 ms diffusion step, got {:?}",
+                plan.step.kind
+            ),
+        }
+
+        // Continue until both modalities complete cleanly.
+        let mut text_done = false;
+        let mut diff_done = false;
+        for _ in 0..250 {
+            if text_done && diff_done {
+                break;
+            }
+            let (tf, df) = step_unified(&mut scheduler, &mut fence, &mut now_ns, 450 * MS);
+            text_done |= tf;
+            diff_done |= df;
+        }
+        assert!(text_done && diff_done, "both modalities must complete after aged-text flush");
+        scheduler.assert_idle().unwrap();
     }
 
     #[test]

@@ -1550,7 +1550,7 @@ impl RequestScheduler {
             if policy::terminal_cleanup(r) {
                 self.policy.terminal_age_price > 0.0
             } else {
-                self.policy.decode_age_price > 0.0
+                self.policy.has_decode_age_pricing()
                     && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
             }
         })
@@ -1560,9 +1560,9 @@ impl RequestScheduler {
         &self,
         request: &LiveRequest,
         cut: Option<usize>,
-        age_price: f64,
+        age_active: bool,
     ) -> bool {
-        if age_price > 0.0 {
+        if age_active {
             self.prefill_must_complete_terminally_from(
                 request,
                 Self::prefill_cursor(request),
@@ -5699,7 +5699,7 @@ impl RequestScheduler {
             for value in &mut text_values {
                 value.rescale(text_rescale);
             }
-            text_age *= text_rescale;
+            text_age.rescale(text_rescale);
         }
         if diff_rescale != 1.0 {
             for value in &mut diff_values {
@@ -5707,14 +5707,15 @@ impl RequestScheduler {
             }
             diff_age *= diff_rescale;
         }
-        let combined_age = text_age + diff_age;
+        let mut combined_age = text_age;
+        combined_age.add_linear(diff_age);
 
-        let text_plan = self.select_plan_with_values(&text_values, combined_age, common_scale, true);
+        let text_plan = self.select_plan_with_values(&text_values, &combined_age, common_scale, true);
         let allow_empty_queue_diff = queue_empty || text_in_flight;
         let diff_plan = self.select_diffusion_plan_with_values(
             live_diff_slots,
             &diff_values,
-            combined_age,
+            &combined_age,
             common_scale,
             &diff_bonuses,
             self.now_ns,

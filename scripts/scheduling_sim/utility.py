@@ -12,6 +12,31 @@ from .scheduler import candidates
 COALESCING_HORIZON_TOKENS = 64.0
 
 
+def excess_barrier(
+    age_ms: float, knee_ms: float, cap_ms: float, excess_unit: float, tail_unit: float
+) -> float:
+    """Bounded-integral per-step barrier E_bar(u) scaled by (excess_unit, tail_unit)."""
+    x = max(0.0, age_ms - knee_ms)
+    if x <= 0.0 or (excess_unit <= 0.0 and tail_unit <= 0.0):
+        return 0.0
+    width = cap_ms - knee_ms
+    if width <= 0.0 or x <= width:
+        return (((excess_unit * x) * x) * x) / 3.0
+    return tail_unit * (3.0 * cap_ms + (x - width))
+
+
+def excess_age_rate(
+    age_ms: float, knee_ms: float, cap_ms: float, excess_unit: float, slope_unit: float
+) -> float:
+    """Monotone waiting-age flush rate c_age(A)."""
+    over = max(0.0, age_ms - knee_ms)
+    if over <= 0.0:
+        return 0.0
+    if cap_ms > knee_ms:
+        return slope_unit * over
+    return (excess_unit * over) * over
+
+
 @dataclass(frozen=True)
 class UtilityConfig:
     token_fairness: float
@@ -20,6 +45,9 @@ class UtilityConfig:
     age_price: float = 0.0
     rate_history: str = "exponential"
     coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
+    age_knee_ms: float = 0.0
+    age_cap_ms: float = 0.0
+    age_excess_price: float = 0.0
 
     def __post_init__(self):
         if any(not isfinite(v) or v < 0 for v in (
@@ -27,8 +55,13 @@ class UtilityConfig:
             self.delivery_fairness,
             self.age_price,
             self.coalescing_horizon_tokens,
+            self.age_knee_ms,
+            self.age_cap_ms,
+            self.age_excess_price,
         )):
             raise ValueError("fairness values must be finite and nonnegative")
+        if self.age_cap_ms > 0.0 and self.age_cap_ms <= self.age_knee_ms:
+            raise ValueError("age_cap_ms must be zero or greater than age_knee_ms")
         if not isfinite(self.adaptation_ms) or self.adaptation_ms <= 0:
             raise ValueError("price adaptation time must be positive and finite")
         if self.rate_history not in ("exponential", "cumulative", "service"):
@@ -122,6 +155,9 @@ class UtilityScheduler:
         self.config = config
         self.prices: dict[str, RequestPrices] = {}
         self.log_scale = 0.0
+        self._excess_unit = 0.0
+        self._excess_tail = 0.0
+        self._excess_slope = 0.0
         self.ages: dict[str, tuple[float, float, float]] = {}
         self._references: dict[str, float] = {}
         self._token_normalizers: set[str] = set()
@@ -268,13 +304,29 @@ class UtilityScheduler:
                                 view.weight * best_surplus_per_horizon * horizon
                                 / denom
                             )
+        excess_rate = self.config.age_excess_price / 100.0
+        log_excess = log(excess_rate) if excess_rate > 0.0 else float("-inf")
+        if excess_rate > 0.0 and self.config.age_cap_ms > self.config.age_knee_ms:
+            width = self.config.age_cap_ms - self.config.age_knee_ms
+            log_excess_tail = (
+                log_excess + 3.0 * log(width) - log(9.0) - log(self.config.age_cap_ms)
+            )
+            log_excess_slope = log_excess_tail + log(3.0) - log(width)
+        else:
+            log_excess_tail = float("-inf")
+            log_excess_slope = float("-inf")
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
+                             log_excess,
+                             log_excess_tail,
                              *(log(value) for value in raw_coalesce.values() if value > 0),
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
         unit = exp(-self.log_scale)
+        self._excess_unit = exp(log_excess - self.log_scale)
+        self._excess_tail = exp(log_excess_tail - self.log_scale)
+        self._excess_slope = exp(log_excess_slope - self.log_scale)
         if raw_coalesce:
             self._coalesce_token = {name: unit * value for name, value in raw_coalesce.items()}
         if self.config.age_price > 0 and incumbent_decode_batch_ms > 0:
@@ -331,6 +383,25 @@ class UtilityScheduler:
             )
         return self._prefill_cover_cache[tokens]
 
+    def _age_penalty_rate(self, duration: float) -> float:
+        unit = exp(-self.log_scale)
+        penalty = (unit * self.config.age_price * duration / 2
+                   * sum(w for _, _, w in self.ages.values()))
+        if (self._excess_unit > 0.0 or self._excess_tail > 0.0) and self.ages and duration > 0:
+            knee = self.config.age_knee_ms
+            cap = self.config.age_cap_ms
+            barrier_sum = 0.0
+            age_rate_sum = 0.0
+            for age, _, weight in self.ages.values():
+                barrier_sum += weight * excess_barrier(
+                    min(age, knee) + duration, knee, cap, self._excess_unit, self._excess_tail
+                )
+                age_rate_sum += weight * excess_age_rate(
+                    age, knee, cap, self._excess_unit, self._excess_slope
+                )
+            penalty += barrier_sum / duration + age_rate_sum
+        return penalty
+
     def score(self, action: Action, *, preceding_ms: float = 0.0) -> float:
         """Value a delivery graph after any non-delivering prerequisite work."""
         if not isfinite(preceding_ms) or preceding_ms < 0:
@@ -338,8 +409,7 @@ class UtilityScheduler:
         duration = preceding_ms + action.graph.duration_ms
         graph = replace(action.graph, duration_ms=duration)
         reward = sum(self.action_lane_value(lane, graph, preceding_ms=preceding_ms) for lane in action.lanes)
-        age_penalty = (exp(-self.log_scale) * self.config.age_price * duration / 2
-                       * sum(w for _, _, w in self.ages.values()))
+        age_penalty = self._age_penalty_rate(duration)
         normal_score = reward / duration - age_penalty
         if (preceding_ms == 0.0
                 and len(action.lanes) == 1
@@ -374,9 +444,9 @@ class UtilityScheduler:
                             return seq_score
         return normal_score
 
-    def action_lane_value(self, lane: Lane, graph: Graph, *, preceding_ms: float = 0.0) -> float:
+    def action_lane_value(self, lane: Lane, graph: Graph | None, *, preceding_ms: float = 0.0) -> float:
         reward = self.lane_value(lane)
-        horizon = graph.duration_ms
+        horizon = 0.0 if graph is None else graph.duration_ms
         service = max(0.0, horizon - preceding_ms)
         prices = self.prices[lane.name]
         if prices.deliveries is not None and lane.expected_output > 0 and service > 0 and (
@@ -384,8 +454,19 @@ class UtilityScheduler:
             reward += prices.deliveries.value(service, self.log_scale)
         if lane.name in self.ages and lane.expected_output > 0:
             age, excluded_wait, weight = self.ages[lane.name]
-            reward += exp(-self.log_scale) * self.config.age_price * weight * (
-                excluded_wait * (age + horizon) + service * (age + (horizon + preceding_ms) / 2))
+            if self.config.age_price > 0:
+                reward += exp(-self.log_scale) * self.config.age_price * weight * (
+                    excluded_wait * (age + horizon) + service * (age + (horizon + preceding_ms) / 2))
+            if self._excess_unit > 0.0 or self._excess_tail > 0.0:
+                knee = self.config.age_knee_ms
+                cap = self.config.age_cap_ms
+                barrier = excess_barrier(
+                    min(age, knee) + service, knee, cap, self._excess_unit, self._excess_tail
+                )
+                age_rate = excess_age_rate(
+                    age, knee, cap, self._excess_unit, self._excess_slope
+                )
+                reward += weight * (barrier + age_rate * (service + excluded_wait))
         return reward
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:

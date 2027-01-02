@@ -2152,3 +2152,58 @@ def test_run_learning_median9_retains_large_prefill_through_post_ttl_spike():
     assert med9 > ttl * 1.10
     assert trim9 > ema * 1.10
     assert trim9 > ttl * 1.10
+
+
+def test_interpolated_discovery_and_unknown_lane_value_activate_under_convex_only_excess_age():
+    graphs = (
+        GraphSpec("prefill-128", prefill_capacity=128),
+        GraphSpec("prefill-512", prefill_capacity=512),
+        GraphSpec("prefill-4096", prefill_capacity=4096),
+        GraphSpec("decode-2", decode_capacity=2),
+    )
+    convex_only = UtilityConfig(
+        16, 4, 100, 0.0, "service",
+        age_knee_ms=360.0, age_cap_ms=640.0, age_excess_price=24.0,
+    )
+    cold = LearningScheduler(
+        Value(64), convex_only, graphs,
+        PolicyConfig(policy="retained-refresh", initial_discovery="interpolated"),
+        seed=7,
+    )
+    seed(cold, "decode-2", 45.0)
+    views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("d1", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("prompt", 16_384, 64, (0.0,) * 7, last_service_ms=0.0),
+    ]
+    decision = cold.choose(views, 100.0)
+    assert decision.action.graph.name == "prefill-128"
+    assert decision.category == "bootstrap"
+    assert decision.reason == "initial_unknown_graph"
+
+    # Unknown-graph lane valuation (graph=None) increases monotonically in waiting age when N > b
+    # and matches UtilityScheduler.action_lane_value(lane, None) directly.
+    aged_views = [
+        View("d_old0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("d_old1", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("d_mid", 0, 128, (0.0,) * 7, last_service_ms=1400.0),
+        View("d_young", 0, 128, (0.0,) * 7, last_service_ms=1600.0),
+    ]
+    # Prepare with measured reference wait via a dummy known decode, then query unknown decode-4.
+    graphs_unknown = (
+        GraphSpec("decode-2", decode_capacity=2),
+        GraphSpec("decode-4", decode_capacity=4),
+    )
+    u_sched = LearningScheduler(
+        Value(64), convex_only, graphs_unknown,
+        PolicyConfig(policy="retained-refresh", initial_discovery="interpolated"),
+        seed=7,
+    )
+    seed(u_sched, "decode-2", 100.0)
+    u_decision = u_sched.choose(aged_views, 1700.0)
+    assert u_decision.action.graph.name == "decode-4"
+    assert u_decision.metadata["score_kind"] == "unknown_value"
+    val_old = u_sched.utility.action_lane_value(Lane("d_old0", 0, 1, 1.0, 1.0), None)
+    val_mid = u_sched.utility.action_lane_value(Lane("d_mid", 0, 1, 1.0, 1.0), None)
+    val_young = u_sched.utility.action_lane_value(Lane("d_young", 0, 1, 1.0, 1.0), None)
+    assert val_old > val_mid >= val_young > 0.0

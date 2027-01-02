@@ -5,7 +5,7 @@
  */
 
 use super::*;
-use super::{policy::Candidate, utility::ValueRate};
+use super::{policy::Candidate, utility::{AgePenalty, ValueRate}};
 use crate::execution::{ExecutionTiming, SamplingMode, TokenVector};
 
 const MS: u64 = 1_000_000;
@@ -26,7 +26,7 @@ fn padding_pruning_keeps_three_requests_on_batch_four_and_two_requests_on_batch_
     }
     let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     assert!(candidates.iter().any(|c| c.kind == GraphKind::Decode && c.batch == 8 && c.mask.count_ones() == 3));
     let count = s.prune_padding(&mut candidates);
     candidates.truncate(count);
@@ -127,7 +127,7 @@ fn tight_batch_prunes_wider_padded_ragged_speculative_shapes_for_active_cohort()
 
     let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     assert!(
         candidates.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.packed_token_capacity == 11),
         "setup must expose padded B=8 P=11 candidate before pruning"
@@ -200,7 +200,7 @@ fn wider_speculative_batch_is_retained_when_tighter_batch_lacks_token_capacity()
 
     let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     let count = s.prune_padding(&mut candidates);
     let retained = &candidates[..count];
     assert!(
@@ -309,14 +309,14 @@ fn prefill_keeps_candidate_without_resized_duration() {
     s.request_mut(handle).unwrap().phase = RequestPhase::Prefill;
     let (values, age_price, scale) = s.lane_values(s.window_remaining().unwrap());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age_price);
+    s.candidates(&mut candidates, &values, &age_price);
     let mut candidate = *candidates.iter()
         .find(|c| c.kind == GraphKind::Prefill && c.capacity == 128)
         .unwrap();
     // The retained estimate stopped at a cut that the quoted selection omits.
     candidate.work = 100;
     assert_eq!(s.costs.duration(GraphKind::Prefill, 1, 256), None);
-    let plan = s.available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
+    let plan = s.available_plan(candidate, &values, &age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!((plan.token_capacity, plan.lanes[0].tokens), (128, 128));
     assert_eq!(plan.estimated_duration_ns(), candidate.duration_ns);
@@ -3049,7 +3049,7 @@ fn width_one_wakeup_probe_ranks_by_optimistic_value_rate_and_respects_guards() {
 
     let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
     let mut ordinary_candidates = Vec::new();
-    s.candidates(&mut ordinary_candidates, &values, age_price);
+    s.candidates(&mut ordinary_candidates, &values, &age_price);
     let ordinary_count = s.prune_padding(&mut ordinary_candidates);
     let ordinary = ordinary_candidates[..ordinary_count]
         .iter()
@@ -3060,7 +3060,7 @@ fn width_one_wakeup_probe_ranks_by_optimistic_value_rate_and_respects_guards() {
     assert_eq!((ordinary.draft_tokens, ordinary.capacity), (0, 1));
 
     let mut optimistic_candidates = Vec::new();
-    s.packed_round_candidates(&mut optimistic_candidates, &values, age_price, true);
+    s.packed_round_candidates(&mut optimistic_candidates, &values, &age_price, true);
     assert!(
         optimistic_candidates
             .iter()
@@ -3070,36 +3070,36 @@ fn width_one_wakeup_probe_ranks_by_optimistic_value_rate_and_respects_guards() {
     );
 
     // Fallback selects width 4 over narrower width 2 because width 4 has higher optimistic ValueRate.
-    let probe = s.acceptance_probe(ordinary, &values, age_price).unwrap();
+    let probe = s.acceptance_probe(ordinary, &values, &age_price).unwrap();
     assert_eq!(probe.capacity, 4);
 
     // Non-speculative or non-width-one ordinary winners must not enter the wakeup fallback.
     let decode_ordinary = Candidate { kind: GraphKind::Decode, ..ordinary };
-    assert!(s.acceptance_probe(decode_ordinary, &values, age_price).is_none());
+    assert!(s.acceptance_probe(decode_ordinary, &values, &age_price).is_none());
     let wide_ordinary = Candidate { draft_tokens: 1, capacity: 2, ..ordinary };
-    assert!(s.acceptance_probe(wide_ordinary, &values, age_price).is_none());
+    assert!(s.acceptance_probe(wide_ordinary, &values, &age_price).is_none());
 
     // eligible_probe requires strictly more remaining output tokens than the probe width.
     let orig_max_new = s.request(handle).unwrap().max_new_tokens;
     s.request_mut(handle).unwrap().max_new_tokens = generated + 4;
-    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    assert_eq!(s.acceptance_probe(ordinary, &values, &age_price).unwrap().capacity, 2);
     s.request_mut(handle).unwrap().max_new_tokens = generated + 2;
-    assert!(s.acceptance_probe(ordinary, &values, age_price).is_none());
+    assert!(s.acceptance_probe(ordinary, &values, &age_price).is_none());
     s.request_mut(handle).unwrap().max_new_tokens = orig_max_new;
 
     // eligible_probe requires strictly more remaining sequence tokens than the probe width.
     let orig_max_seq = s.limits.max_sequence_tokens;
     let consumed = s.request(handle).unwrap().scheduled_consumed as usize;
     s.limits.max_sequence_tokens = consumed + 4;
-    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    assert_eq!(s.acceptance_probe(ordinary, &values, &age_price).unwrap().capacity, 2);
     s.limits.max_sequence_tokens = consumed + 2;
-    assert!(s.acceptance_probe(ordinary, &values, age_price).is_none());
+    assert!(s.acceptance_probe(ordinary, &values, &age_price).is_none());
     s.limits.max_sequence_tokens = orig_max_seq;
 
     // Reversing the duration advantage selects width 2 over width 4.
     set_cost(&mut s, GraphKind::Speculative, 1, 2, 13 * MS);
     set_cost(&mut s, GraphKind::Speculative, 1, 4, 25 * MS);
-    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    assert_eq!(s.acceptance_probe(ordinary, &values, &age_price).unwrap().capacity, 2);
 
     // Verify exact ValueRate::compare score tie prefers shorter duration under max_by.
     let shorter = ValueRate { duration_ns: 13 * MS, score: 0.08 };
@@ -4087,7 +4087,7 @@ fn terminal_cohort_matches_exhaustive_common_utility_scoring() {
         let ns = s.costs.duration(GraphKind::Snapshot, batch, 1).unwrap();
         let ms = ns as f64 / 1e6;
         let work = policy::bits(mask).map(|slot| values[slot].finish(ms, ms)).sum();
-        best = best.max(ValueRate::new(ns, work, age).score);
+        best = best.max(ValueRate::with_age(ns, work, &age).score);
     }
     let plan = s.plan().unwrap();
     assert!((plan.selection_value_rate() - best).abs() < 1e-12);
@@ -4675,7 +4675,7 @@ fn fixed_host_round_does_not_shorten_prefixes_to_enter_a_smaller_physical_graph(
     assert!(plan.packed_token_capacity >= 16);
     let (values, age, _) = scheduler.lane_values(0);
     let mut candidates = Vec::new();
-    scheduler.packed_round_candidates(&mut candidates, &values, age, false);
+    scheduler.packed_round_candidates(&mut candidates, &values, &age, false);
     assert!(!candidates.iter().any(|candidate| candidate.batch == 4 && candidate.packed_token_capacity == 5));
 }
 
@@ -4705,7 +4705,7 @@ fn fixed_host_cohort_competes_by_full_prefix_utility_within_the_row_budget() {
         values[handle.slot as usize].output_token = value / scheduler.expected_speculative_tokens(request, 4, length);
     }
     let mut candidates = Vec::new();
-    scheduler.packed_round_candidates(&mut candidates, &values, 0.0, false);
+    scheduler.packed_round_candidates(&mut candidates, &values, &AgePenalty::ZERO, false);
     let candidate = candidates.iter().find(|candidate|
         candidate.batch == 4 && candidate.packed_token_capacity == 8).unwrap();
     let expected = handles[1..].iter().fold(0, |mask, handle| mask | 1 << handle.slot);
@@ -4798,7 +4798,7 @@ fn continuation_candidate_ignores_unmeasured_full_speculative_sibling() {
     );
     let (values, age_price, _) = scheduler.lane_values(0);
     let mut candidates = Vec::new();
-    scheduler.candidates(&mut candidates, &values, age_price);
+    scheduler.candidates(&mut candidates, &values, &age_price);
     let snapshot = candidates
         .iter()
         .find(|candidate| candidate.kind == GraphKind::Snapshot)
@@ -4860,7 +4860,7 @@ fn fixed_host_cohort_enforces_lane_capacity_when_three_short_tails_would_be_more
         values[handle.slot as usize].output_token = value / scheduler.expected_speculative_tokens(request, 2, length);
     }
     let mut candidates = Vec::new();
-    scheduler.packed_round_candidates(&mut candidates, &values, 0.0, false);
+    scheduler.packed_round_candidates(&mut candidates, &values, &AgePenalty::ZERO, false);
     let candidate = candidates.iter().find(|candidate|
         candidate.batch == 2 && candidate.packed_token_capacity == 8).unwrap();
     assert_eq!(candidate.mask, (1 << handles[0].slot) | (1 << handles[1].slot));
@@ -5680,7 +5680,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
     // mixed_candidates must not pair the deferred-prefill request into a Mixed step.
     let (values, age_price, _) = s.lane_values(0);
     let mut mixed_out = Vec::new();
-    s.mixed_candidates(&mut mixed_out, &values, age_price, false);
+    s.mixed_candidates(&mut mixed_out, &values, &age_price, false);
     assert!(
         mixed_out
             .iter()
@@ -5837,7 +5837,7 @@ fn mixed_graphs_excluded_for_multimodal_prefill_requests() {
     // mixed_candidates must never place the vision request in prefill_slot.
     let (values, age_price, _) = s.lane_values(0);
     let mut mixed_out = Vec::new();
-    s.mixed_candidates(&mut mixed_out, &values, age_price, false);
+    s.mixed_candidates(&mut mixed_out, &values, &age_price, false);
     assert!(
         mixed_out
             .iter()
@@ -5868,7 +5868,7 @@ fn mixed_graphs_excluded_for_multimodal_prefill_requests() {
     );
     let (values, age_price, _) = s.lane_values(0);
     let mut audio_mixed = Vec::new();
-    s.mixed_candidates(&mut audio_mixed, &values, age_price, false);
+    s.mixed_candidates(&mut audio_mixed, &values, &age_price, false);
     assert!(
         audio_mixed
             .iter()
@@ -5891,7 +5891,7 @@ fn mixed_graphs_excluded_for_multimodal_prefill_requests() {
     );
     let (values, age_price, _) = s.lane_values(0);
     let mut audio_mixed_pos = Vec::new();
-    s.mixed_candidates(&mut audio_mixed_pos, &values, age_price, false);
+    s.mixed_candidates(&mut audio_mixed_pos, &values, &age_price, false);
     assert!(
         audio_mixed_pos
             .iter()
@@ -6037,7 +6037,7 @@ fn mixed_prerequisite_scoring_excludes_ineligible_mixed_for_vision() {
                 MS,
                 &[(img_slot, 0.0)],
                 &values,
-                age_price,
+                &age_price,
                 discovery,
                 &mut curves,
             )
@@ -6450,7 +6450,7 @@ fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[u
             if let Some(normalizer) = s.service_rates(r).0 {
                 let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
                 let mut candidates = Vec::new();
-                s.candidates(&mut candidates, &values, age);
+                s.candidates(&mut candidates, &values, &age);
                 let kept = s.prune_padding(&mut candidates);
                 let offered = candidates[..kept]
                     .iter()
@@ -6516,7 +6516,7 @@ fn near_full_large_prefill_does_not_undercut_tail_in_cover_dp_or_unmeasured_norm
     }
     assert!(s.request(warm).is_err(), "warm-up prompt should finish");
     let cover = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
-    let tail_ns = cover.solve_dp(1481, 1483, 0.0)[0][0];
+    let tail_ns = cover.solve_dp(1481, 1483, false)[0][0];
     assert_eq!(
         tail_ns,
         8 * MS,
@@ -6655,7 +6655,7 @@ fn mixed_chunk_normalizer(
     }
     let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     let kept = s.prune_padding(&mut candidates);
     let offered: Vec<_> = candidates[..kept]
         .iter()
@@ -6751,7 +6751,7 @@ fn mixed_normalizer_and_offers(
     }
     let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     let kept = s.prune_padding(&mut candidates);
     let offered = candidates[..kept]
         .iter()
@@ -8279,7 +8279,7 @@ fn balanced_unexcluded_decoders_maximize_throughput_without_delivery_or_age_pena
     let h1 = add_decoder(&mut s, 1);
     let (values, age_price, _) = s.lane_values(0);
     assert!(values[h1.slot as usize].delivery > 0.0);
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
     assert_eq!(values[h1.slot as usize].reference_delivery_ms, 0.0);
     let solo_plan = s.plan().unwrap();
     assert_eq!(solo_plan.kind, GraphKind::Speculative);
@@ -8852,7 +8852,7 @@ fn first_output_wait_scales_by_incumbent_decode_batch_and_chunk_fraction() {
         .iter()
         .map(|d| values[d.slot as usize].age_price)
         .sum::<f64>();
-    assert!((age_price - expected_age_sum).abs() < 1e-12);
+    assert!((age_price.linear_price - expected_age_sum).abs() < 1e-12);
 
     // Partial chunk receives `work / initial_prefill` (128/512 = 0.25); finishing receives 1.0.
     let v = values[p.slot as usize];
@@ -9753,7 +9753,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
     // Exhaust free snapshots so checkpoint_cut returns None when available_plan resolves the cut.
     s.free_snapshots.clear();
     let (values, age_price, scale) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
     let slot = heavy.slot as usize;
     let candidate = Candidate {
         host_lengths: None,
@@ -9767,12 +9767,12 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         prefill_slot: None,
         work: 2048,
         duration_ns: 239 * MS,
-        rate: ValueRate::new(239 * MS, 1.0, age_price),
+        rate: ValueRate::with_age(239 * MS, 1.0, &age_price),
         feedback: true,
         cold_seed_prefill: false,
     };
     let plan = s
-        .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
+        .available_plan(candidate, &values, &age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!(plan.kind, GraphKind::Prefill);
     assert!(
@@ -9875,9 +9875,9 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
     assert!(plan.token_capacity >= 256);
     // Also verify ordinary s.plan() (with decoder age_price > 0) never picks Prefill(128).
     let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age_price);
+    s.candidates(&mut candidates, &values, &age_price);
     assert!(
         !candidates.iter().any(|c| c.kind == GraphKind::Prefill && c.capacity == 128),
         "Prefill(128) candidate must be excluded while deferred_prefill is set"
@@ -9974,7 +9974,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
     // instead of 128 (unregistered in TerminalPrefill) and falling through to stale TerminalPrefill.
     s.free_snapshots.clear();
     let (values, age_price, scale) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
     let slot = heavy.slot as usize;
     let candidate = Candidate {
         host_lengths: None,
@@ -9988,12 +9988,12 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         prefill_slot: None,
         work: 128,
         duration_ns: 76 * MS,
-        rate: ValueRate::new(76 * MS, 1.0, age_price),
+        rate: ValueRate::with_age(76 * MS, 1.0, &age_price),
         feedback: true,
         cold_seed_prefill: false,
     };
     let plan = s
-        .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
+        .available_plan(candidate, &values, &age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!(
         (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
@@ -10002,7 +10002,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
     );
     // Also verify zero-age solo path resizes cleanly to Prefill(256, work=128).
     let solo_plan = s
-        .available_plan(candidate, &values, 0.0, scale, PlanOrigin::Ordinary)
+        .available_plan(candidate, &values, &AgePenalty::ZERO, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!(
         (solo_plan.kind, solo_plan.token_capacity, solo_plan.lanes[0].tokens),
@@ -10442,9 +10442,9 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
     initialize(&mut s, prompt);
 
     let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age_price);
+    s.candidates(&mut candidates, &values, &age_price);
     assert!(
         !candidates.iter().any(|c| c.kind == GraphKind::TerminalPrefill && c.capacity > 128),
         "oversized unmeasured TerminalPrefill > nat_fit=128 must be excluded in add_candidate"
@@ -10528,12 +10528,12 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
 
 
     let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
 
     // Precondition: interpolated Prefill(512) has positive duration, wins ordinary selection,
     // and acceptance_probe would fire if select_plan() failed to detect ordinary_unmeasured.
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age_price);
+    s.candidates(&mut candidates, &values, &age_price);
     let ordinary_count = s.prune_padding(&mut candidates);
     let interp_512 = candidates[..ordinary_count]
         .iter()
@@ -10542,7 +10542,7 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
         .expect("interpolated Prefill(512) candidate must be generated");
     assert!(interp_512.rate.duration_ns > 0);
     assert!(
-        s.acceptance_probe(interp_512, &values, age_price).is_some(),
+        s.acceptance_probe(interp_512, &values, &age_price).is_some(),
         "precondition: acceptance_probe must return Some so this test catches AcceptanceStart leaks"
     );
 
@@ -11200,7 +11200,7 @@ fn waiting_init_prices_each_decoding_lane_curve_once_per_candidate_pass() {
     let (values, age, _) = s.lane_values(0);
     let mut candidates = Vec::new();
     super::rounds::CURVE_EVALUATIONS.set(0);
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     let evaluations = super::rounds::CURVE_EVALUATIONS.get();
 
     assert!(candidates.iter().any(|c| c.kind == GraphKind::Init));
@@ -11231,7 +11231,7 @@ fn mixed_candidates_price_each_decoding_lane_curve_once_per_call() {
     for optimistic in [false, true] {
         let mut candidates = Vec::new();
         super::rounds::CURVE_EVALUATIONS.set(0);
-        s.mixed_candidates(&mut candidates, &values, age, optimistic);
+        s.mixed_candidates(&mut candidates, &values, &age, optimistic);
         let evaluations = super::rounds::CURVE_EVALUATIONS.get();
 
         assert!(candidates.len() >= shapes.len());
@@ -11254,7 +11254,7 @@ fn decode_only_candidate_pass_builds_no_forecast_curve() {
     let (values, age, _) = s.lane_values(0);
     let mut candidates = Vec::new();
     super::rounds::CURVE_EVALUATIONS.set(0);
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
 
     assert!(candidates.iter().any(|c| c.kind == GraphKind::Decode));
     assert!(candidates.iter().any(|c| c.kind == GraphKind::Init));
@@ -11372,7 +11372,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
 
         let mut candidates = Vec::new();
         super::rounds::CURVE_EVALUATIONS.set(0);
-        s.candidates(&mut candidates, &values, age);
+        s.candidates(&mut candidates, &values, &age);
         assert_eq!(
             super::rounds::CURVE_EVALUATIONS.get(),
             wide_decoders.len(),
@@ -11380,14 +11380,14 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         );
         // Repeated passes produce the exact same ordered candidate vector and selected winner.
         let mut repeat = Vec::new();
-        s.candidates(&mut repeat, &values, age);
+        s.candidates(&mut repeat, &values, &age);
         let keys: Vec<_> = candidates.iter().map(candidate_key).collect();
         let repeat_keys: Vec<_> = repeat.iter().map(candidate_key).collect();
         assert_eq!(keys, repeat_keys);
 
         // Packed speculative candidates from the shared pass match standalone packed_round_candidates.
         let mut standalone_packed = Vec::new();
-        s.packed_round_candidates(&mut standalone_packed, &values, age, false);
+        s.packed_round_candidates(&mut standalone_packed, &values, &age, false);
         let shared_packed: Vec<_> = candidates
             .iter()
             .filter(|c| c.kind == GraphKind::Speculative)
@@ -11402,7 +11402,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         for optimistic in [false, true] {
             let mut mixed = Vec::new();
             super::rounds::CURVE_EVALUATIONS.set(0);
-            s.mixed_candidates(&mut mixed, &values, age, optimistic);
+            s.mixed_candidates(&mut mixed, &values, &age, optimistic);
             assert_eq!(
                 super::rounds::CURVE_EVALUATIONS.get(),
                 wide_decoders.len(),
@@ -11449,7 +11449,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
                             values[slot].decode(expected_tokens, c.duration_ns as f64 / 1e6);
                     }
                 }
-                let reference_rate = ValueRate::new(c.duration_ns, expected, age);
+                let reference_rate = ValueRate::with_age(c.duration_ns, expected, &age);
                 assert_eq!(c.rate.score.to_bits(), reference_rate.score.to_bits());
             }
         }
@@ -11493,7 +11493,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         // across packed and mixed pricing without mixing curve modes.
         let mut opt_packed = Vec::new();
         super::rounds::CURVE_EVALUATIONS.set(0);
-        s.packed_round_candidates(&mut opt_packed, &values, age, true);
+        s.packed_round_candidates(&mut opt_packed, &values, &age, true);
         assert!(!opt_packed.is_empty());
         assert_eq!(
             super::rounds::CURVE_EVALUATIONS.get(),
@@ -11505,7 +11505,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
             .max_by(|a, b| a.rate.compare(b.rate))
             .unwrap();
         super::rounds::CURVE_EVALUATIONS.set(0);
-        let _probe = s.acceptance_probe(ordinary_winner, &values, age);
+        let _probe = s.acceptance_probe(ordinary_winner, &values, &age);
         assert_eq!(
             super::rounds::CURVE_EVALUATIONS.get(),
             wide_decoders.len(),
@@ -14599,9 +14599,9 @@ fn prefill_sequence_rating_preserves_smaller_chunk_under_high_decode_age_price()
     initialize(&mut s, pre);
 
     let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age_price);
+    s.candidates(&mut candidates, &values, &age_price);
     let c128 = candidates
         .iter()
         .find(|c| c.kind == GraphKind::Prefill && c.capacity == 128)
@@ -14754,12 +14754,12 @@ fn unmeasured_prefill_graphs_do_not_penalize_measured_first_launches() {
     assert_eq!(measured_step(&mut s, MS / 10, 0).kind, GraphKind::Init);
     let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
     let mut candidates = Vec::new();
-    s.candidates(&mut candidates, &values, age);
+    s.candidates(&mut candidates, &values, &age);
     let c128 = candidates
         .iter()
         .find(|c| c.kind == GraphKind::Prefill && c.capacity == 128)
         .expect("measured 128-token candidate must remain available");
-    let expected_rate = ValueRate::new(
+    let expected_rate = ValueRate::with_age(
         215 * MS,
         s.lane_value_for_tokens_within(
             s.request(h).unwrap(),
@@ -14770,7 +14770,7 @@ fn unmeasured_prefill_graphs_do_not_penalize_measured_first_launches() {
             215 * MS,
             values[h.slot as usize],
         ),
-        age,
+        &age,
     );
     assert!((c128.rate.score - expected_rate.score).abs() < 1e-12);
 }
@@ -14786,11 +14786,11 @@ fn bulk_slot_cover_reuses_shared_tail_dp_across_candidate_capacities() {
     // Exercise both a long segment well above 3 * max_capacity (512 * 3 = 1536) and a boundary
     // segment just above 3 * max_capacity where `start + work` lands inside `tail_dp`.
     for segment in [1536 + 64, 4096 + 161] {
-        let exact_dp = catalog.solve_dp(0, segment, 0.0);
+        let exact_dp = catalog.solve_dp(0, segment, false);
         let mut cache = super::policy::PrefillCoverCache::default();
         for work in [64, 128, 256, 512] {
             let (best_ns, rest_ns, has_terminal) = cache
-                .cover_pair(&s, 0, false, 0, segment, false, work, false, 0.0)
+                .cover_pair(&s, 0, false, 0, segment, false, work, false, false)
                 .expect("bulk cover should resolve");
             assert!(!has_terminal);
             assert_eq!(best_ns, exact_dp[0][0], "best_ns mismatch for segment={segment}");
@@ -14839,7 +14839,7 @@ fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
     let segment = 64 * 2500 + 32;
     let mut cache = super::policy::PrefillCoverCache::default();
     let (best_ns, rest_ns, has_terminal) = cache
-        .cover_pair(&s, 0, false, 0, segment, false, 64, false, 0.0)
+        .cover_pair(&s, 0, false, 0, segment, false, 64, false, false)
         .expect("affine bulk stride must resolve segments needing >2048 chunks");
     assert!(!has_terminal);
     assert!(rest_ns < best_ns && rest_ns > 0);
@@ -15462,7 +15462,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
         2,
         mixed_mask,
         &direct_values,
-        direct_age,
+        &direct_age,
         super::cost::PrefillDiscoveryAvailability::default(),
         &mut direct_curves,
     );
@@ -15809,7 +15809,7 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
         assert_eq!(pure.checkpoint_cut(req), Some(24_000));
     }
     let (_, age_price, _) = pure.lane_values(pure.window_remaining().unwrap());
-    assert_eq!(age_price, 0.0);
+    assert!(!age_price.is_active());
     let plan = pure.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Prefill);
     assert!(
@@ -16157,7 +16157,7 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
         &mut ttft,
         scheduler.request(audio_req).unwrap(),
         &values,
-        age_price,
+        &age_price,
         &mut curves,
     );
     assert!(
@@ -16790,7 +16790,7 @@ fn ttft_interleave_preserved_by_acceptance_probe_and_discovery() {
 
 #[test]
 fn ttft_interleave_ordinary_non_overdue_steps_decrement_even_without_age_price() {
-    // Under both interactive (decode_age_price > 0) and throughput + ttft_target_ms
+    // Under both interactive (active convex decode age pricing) and throughput + ttft_target_ms
     // (decode_age_price == 0.0), ordinary steps excluding the overdue request—including another
     // prompt's Prefill while decoders wait—decrement ttft_interleave so the overdue prompt
     // retains a strict round bound and is never starved.
@@ -16912,7 +16912,7 @@ fn partial_terminal_prefill_sibling_does_not_lock_out_prefill_discovery() {
     initialize(&mut s, prompt);
 
     let (_, age_price, _) = s.lane_values(s.window_remaining().unwrap());
-    assert!(age_price > 0.0);
+    assert!(age_price.is_active());
 
     // With unanchored partial-sibling clamping, Prefill(4096) is priced at the 2K..8K bracket
     // (370_133_333 ns) instead of 764.6 ms, wins discovery over 2K and 8K, commits, and records
@@ -17397,4 +17397,1117 @@ fn decode_only_workload_does_not_loop_refresh_start_on_mixed_with_fresh_zero_fil
     assert_eq!(sel.freshness, CostFreshness::Stale);
     assert_eq!(sel.observed_at_ns, None);
     assert!(sel.retained_ns > 0);
+}
+
+#[test]
+fn policy_config_interactive_and_convex_age_validation() {
+    let balanced = PolicyConfig::default();
+    assert_eq!(balanced.decode_age_price, 0.1);
+    assert_eq!(balanced.decode_age_knee_ms, 0.0);
+    assert_eq!(balanced.decode_age_cap_ms, 0.0);
+    assert_eq!(balanced.decode_age_excess_price, 0.0);
+    assert!(balanced.has_decode_age_pricing());
+
+    let throughput = PolicyConfig::throughput();
+    assert_eq!(throughput.decode_age_price, 0.0);
+    assert_eq!(throughput.decode_age_knee_ms, 0.0);
+    assert_eq!(throughput.decode_age_cap_ms, 0.0);
+    assert_eq!(throughput.decode_age_excess_price, 0.0);
+    assert!(!throughput.has_decode_age_pricing());
+
+    let interactive = PolicyConfig::interactive();
+    assert_eq!(interactive.ttft_target_ms, 50.0);
+    assert_eq!(interactive.decode_age_price, 0.0);
+    assert_eq!(interactive.decode_age_knee_ms, 360.0);
+    assert_eq!(interactive.decode_age_cap_ms, 640.0);
+    assert_eq!(interactive.decode_age_excess_price, 24.0);
+    assert!(interactive.has_decode_age_pricing());
+    interactive.validate().unwrap();
+
+    let mut invalid = Vec::new();
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        invalid.extend([
+            PolicyConfig { decode_age_knee_ms: bad, ..Default::default() },
+            PolicyConfig { decode_age_cap_ms: bad, ..Default::default() },
+            PolicyConfig { decode_age_excess_price: bad, ..Default::default() },
+        ]);
+    }
+    for (knee, cap) in [(360.0, 360.0), (360.0, 200.0)] {
+        invalid.push(PolicyConfig {
+            decode_age_knee_ms: knee,
+            decode_age_cap_ms: cap,
+            ..Default::default()
+        });
+    }
+    for cfg in invalid {
+        assert!(cfg.validate().is_err());
+    }
+}
+
+fn interactive_prefill_engine(
+    max_active: usize,
+    prefill_caps: &[usize],
+    decode_batches: &[usize],
+    spec_batches: &[usize],
+    prefill_ms: impl Fn(usize) -> u64,
+    decode_ms: impl Fn(usize) -> u64,
+    spec_ms: impl Fn(usize) -> u64,
+) -> RequestScheduler {
+    let chunk_max = *prefill_caps.iter().max().unwrap();
+    let mut s = RequestScheduler::new(
+        [29; 32],
+        SchedulerLimits {
+            max_active,
+            request_slots: max_active,
+            max_sequence_tokens: 65_536,
+            prefill_chunk_size: chunk_max,
+            pages: 32_768,
+            snapshots: 256,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: max_active.min(16),
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(prefill_caps).unwrap();
+    if !spec_batches.is_empty() {
+        s.enable_speculation(spec_batches).unwrap();
+    }
+    let mut graphs = super::tests::duration_graphs(max_active);
+    graphs.retain(|g| match g.kind {
+        GraphKind::Prefill => false,
+        GraphKind::Speculative => {
+            spec_batches.contains(&g.batch_capacity) && matches!(g.token_capacity, 1 | 8)
+        }
+        GraphKind::Decode => decode_batches.contains(&g.batch_capacity),
+        _ => true,
+    });
+    for (idx, &cap) in prefill_caps.iter().enumerate() {
+        graphs.push(graph_desc(format!("prefill-{cap}"), GraphKind::Prefill, 1, cap, 0, 0, 1000 + idx, 0));
+    }
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Prefill => prefill_ms(g.token_capacity) * MS,
+            GraphKind::Speculative => spec_ms(g.batch_capacity) * MS,
+            GraphKind::Decode => decode_ms(g.batch_capacity) * MS,
+            _ => MS,
+        };
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    s
+}
+
+fn gb10_interactive_engine(fast_gpu: bool) -> RequestScheduler {
+    interactive_prefill_engine(
+        16,
+        &[256, 512, 1024, 2048, 4096, 8192, 16384],
+        &[1, 8],
+        &[1, 8],
+        move |cap| {
+            if fast_gpu {
+                match cap { 256 => 4, 512 => 5, 1024 => 7, 2048 => 9, 4096 => 14, 8192 => 24, _ => 45 }
+            } else {
+                match cap { 256 => 65, 512 => 90, 1024 => 130, 2048 => 200, 4096 => 338, 8192 => 600, _ => 1150 }
+            }
+        },
+        move |_| if fast_gpu { 10 } else { 60 },
+        move |b| if fast_gpu { if b == 1 { 8 } else { 12 } } else if b == 1 { 35 } else { 80 },
+    )
+}
+
+fn offload_interactive_engine(max_active: usize, decode_batches: &[usize]) -> RequestScheduler {
+    interactive_prefill_engine(
+        max_active,
+        &[256, 512, 1024, 2048, 3072, 4096],
+        decode_batches,
+        &[],
+        |cap| match cap {
+            256 => 1_067,
+            512 => 1_140,
+            1024 => 1_562,
+            2048 => 1_622,
+            3072 => 1_652,
+            _ => 1_682,
+        },
+        |b| if b <= 1 { 47 } else { 100 },
+        |_| 0,
+    )
+}
+
+fn admit_decoding(
+    s: &mut RequestScheduler,
+    id: u32,
+    prompt: usize,
+    max_new: u32,
+) -> RequestHandle {
+    let h = add(s, id, prompt, max_new);
+    let now = s.now_ns;
+    let r = s.request_mut(h).unwrap();
+    r.phase = RequestPhase::Decode;
+    r.consumed_tokens = prompt as u64;
+    r.scheduled_consumed = prompt as u64;
+    r.generated_tokens = 1;
+    r.accounting.last_output_ns = Some(now);
+    h
+}
+
+fn page128_capabilities() -> SchedulerCapabilities {
+    SchedulerCapabilities {
+        completion_token_capacity: 1,
+        vocabulary: 1024,
+        page_tokens: 128,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        async_grammar_graphs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: None,
+        core_parameters: vec![],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graph_desc(
+    name: impl Into<String>,
+    kind: GraphKind,
+    batch: usize,
+    cap: usize,
+    packed: usize,
+    prefill: usize,
+    handle: usize,
+    ms: u64,
+) -> crate::execution::GraphDescriptor {
+    crate::execution::GraphDescriptor {
+        name: name.into(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        confidence_width: 0,
+        draft_tokens: 0,
+        handle,
+        batch_capacity: batch,
+        token_capacity: cap,
+        packed_token_capacity: packed,
+        prefill_capacity: prefill,
+        estimated_duration_ns: ms * MS,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+        output_bindings: vec![],
+        grammar_delivery: false,
+    }
+}
+
+fn setup_overdue_prompt_with_decoders(
+    s: &mut RequestScheduler,
+    n_dec: usize,
+    decoder_age_ms: u64,
+) -> RequestHandle {
+    let decs: Vec<_> = (1..=n_dec as u32).map(|id| add(s, id, 256, 512)).collect();
+    ready(s, &decs);
+    let prompt = add(s, 99, 32_768, 256);
+    initialize(s, prompt);
+    s.advance_to(s.now_ns + decoder_age_ms.max(100) * MS).unwrap();
+    let now = s.now_ns;
+    for &d in &decs {
+        s.request_mut(d).unwrap().accounting.last_output_ns = Some(now - decoder_age_ms * MS);
+    }
+    prompt
+}
+
+fn starve_prompt_with_decodes(
+    s: &mut RequestScheduler,
+    kind: GraphKind,
+    draft_accepted: usize,
+) {
+    for _ in 0..30 {
+        s.ttft_interleave = 1;
+        let dec_plan = s.phase_plan(kind, None);
+        let dur = dec_plan.estimated_duration_ns();
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&dec_plan, f).unwrap();
+        s.advance_to(s.now_ns + dur).unwrap();
+        complete_timed(s, &dec_plan, f, draft_accepted, true, gpu_time(dur));
+    }
+}
+
+#[test]
+fn interactive_convex_soft_knee_bounds_gb10_chunks_preserves_solo_and_fast_gpu_and_flushes_aged_decoders() {
+    // 1. GB10-like C8 and C1 parity: TTFT-forced overdue 32K prompt picks 4K (not 16K and not 512).
+    for n_dec in [1usize, 8] {
+        let mut s = gb10_interactive_engine(false);
+        let prompt = setup_overdue_prompt_with_decoders(&mut s, n_dec, 0);
+        s.ttft_interleave = 0;
+
+        let forced = s.plan().unwrap();
+        assert_eq!(forced.kind, GraphKind::Prefill, "n_dec={n_dec}");
+        assert_eq!(
+            forced.token_capacity, 4096,
+            "interactive convex soft-knee must pick 4096 on GB10 for n_dec={n_dec}, got {}",
+            forced.token_capacity
+        );
+        assert_eq!(forced.lanes[0].request, prompt);
+    }
+
+    // 2. Solo 32K prompt (no active decoders) preserves full 16K chunks.
+    {
+        let mut s = gb10_interactive_engine(false);
+        let prompt = add(&mut s, 1, 32_768, 256);
+        initialize(&mut s, prompt);
+        s.advance_to(s.now_ns + 100 * MS).unwrap();
+        s.ttft_interleave = 0;
+        let solo = s.plan().unwrap();
+        assert_eq!((solo.kind, solo.token_capacity), (GraphKind::Prefill, 16384));
+    }
+
+    // 3. Fast GPU (RTX 5090-like, 12 + 45 = 57 ms << 360 ms knee): TTFT-forced prompt keeps 16K.
+    {
+        let mut s = gb10_interactive_engine(true);
+        setup_overdue_prompt_with_decoders(&mut s, 8, 12);
+        s.ttft_interleave = 0;
+        let fast = s.plan().unwrap();
+        assert_eq!((fast.kind, fast.token_capacity), (GraphKind::Prefill, 16384));
+    }
+
+    // 4. Stateless decode flush as pre-existing decoder age rises (including well above cap=640 ms).
+    let mut chosen = Vec::new();
+    for pre_age_ms in [0u64, 150, 350, 1700] {
+        let mut s = gb10_interactive_engine(false);
+        let decs: Vec<_> = (1..=8).map(|id| add(&mut s, id, 256, 512)).collect();
+        ready(&mut s, &decs);
+        let prompt = add(&mut s, 99, 32_768, 256);
+        initialize(&mut s, prompt);
+        starve_prompt_with_decodes(&mut s, GraphKind::Speculative, 3);
+        s.advance_to(s.now_ns + pre_age_ms * MS).unwrap();
+        s.ttft_interleave = 1;
+        s.refresh.acceptance_credit_ns = 0.0;
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.origin, PlanOrigin::Ordinary);
+        chosen.push((pre_age_ms, plan.kind, plan.token_capacity));
+    }
+    assert_eq!(chosen[0], (0, GraphKind::Prefill, 4096));
+    assert_eq!(chosen[1], (150, GraphKind::Prefill, 2048));
+    assert_eq!(chosen[2].1, GraphKind::Speculative);
+    assert_eq!(chosen[3].1, GraphKind::Speculative);
+
+    // 5. Moderate-latency GB10 curve (4K = 352 ms <= 360 ms knee, C8 decode = 74 ms):
+    //    stays on 4K instead of collapsing to 2K while still keeping 8K/16K bounded.
+    {
+        let mut s = gb10_interactive_engine(false);
+        set_cost(&mut s, GraphKind::Prefill, 1, 1024, 125 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 2048, 200 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 352 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 8192, 640 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 16384, 1200 * MS);
+        set_cost(&mut s, GraphKind::Speculative, 8, 8, 74 * MS);
+        set_cost(&mut s, GraphKind::Decode, 8, 1, 74 * MS);
+        setup_overdue_prompt_with_decoders(&mut s, 8, 0);
+        s.ttft_interleave = 0;
+        let forced = s.plan().unwrap();
+        assert_eq!(
+            (forced.kind, forced.token_capacity),
+            (GraphKind::Prefill, 4096),
+            "4K=352 ms with C8 decode=74 ms must stay on 4096 under 360 ms knee instead of collapsing to 2048"
+        );
+    }
+
+    // 6. Held-back non-publishing decode keeps last_output_ns age intact for convex pricing.
+    {
+        let mut s = gb10_interactive_engine(false);
+        let dec = add(&mut s, 1, 256, 512);
+        ready(&mut s, &[dec]);
+        let published_at = s.now_ns;
+        s.request_mut(dec).unwrap().accounting.last_output_ns = Some(published_at);
+        let dec_plan = s.phase_plan(GraphKind::Speculative, Some(dec));
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&dec_plan, f).unwrap();
+        s.advance_to(published_at + 260 * MS).unwrap();
+        // Complete without calling published_output (simulating held-back UTF-8/reasoning bytes).
+        complete_timed(&mut s, &dec_plan, f, 0, false, gpu_time(35 * MS));
+        let (values, age_penalty, _) = s.lane_values(0);
+        assert!(age_penalty.is_active());
+        assert_eq!(values[dec.slot as usize].age_ms, 260.0);
+        assert!(age_penalty.rate_ms(200.0) > 0.0);
+    }
+}
+
+#[test]
+fn interactive_convex_only_age_pricing_activates_non_terminal_discovery_cover_and_resize_caps() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 4_096,
+            pages: 2_048,
+            snapshots: 2,
+        },
+        &[512, 1024, 2048, 4096],
+        &[1024, 2048, 4096],
+        false,
+        |_| 0,
+        |_| 0,
+    );
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    assert_eq!(s.policy.decode_age_price, 0.0);
+    assert!(s.policy.decode_age_excess_price > 0.0);
+    set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 25 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 2 * MS);
+
+    let _dec = admit_decoding(&mut s, 1, 256, 256);
+    assert!(s.has_active_age_priced_stream());
+    let prompt = add(&mut s, 2, 4096, 64);
+    s.request_mut(prompt).unwrap().phase = RequestPhase::Prefill;
+
+    // 1. Cold-seed discovery activates under convex-only age pricing (smallest cap 512, not 4096).
+    let (values, age_penalty, _) = s.lane_values(0);
+    assert!(age_penalty.is_active());
+    let mut cands = Vec::new();
+    s.candidates(&mut cands, &values, &age_penalty);
+    let seed = cands
+        .iter()
+        .find(|c| c.cold_seed_prefill)
+        .expect("convex-only interactive policy must emit cold-seed prefill candidate");
+    assert_eq!(seed.capacity, 512);
+
+    // 2. Measure 512 and 4096, keeping 1024/2048 unmeasured: interpolation prices 2048,
+    //    and non-terminal splitting + cover_pair are enabled despite prompt fitting max terminal cap.
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 90 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 700 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 4096, 720 * MS);
+    let req = s.request(prompt).unwrap();
+    assert!(!s.prefill_requires_terminal_completion_for_age(req, None, age_penalty.is_active()));
+    let mut cands2 = Vec::new();
+    s.candidates(&mut cands2, &values, &age_penalty);
+    let interp_2048 = cands2
+        .iter()
+        .find(|c| c.kind == GraphKind::Prefill && c.capacity == 2048)
+        .expect("interpolated Prefill(2048) must be emitted under convex-only interactive policy");
+    assert!(interp_2048.duration_ns > 90 * MS && interp_2048.duration_ns < 700 * MS);
+
+    let mut cover = super::policy::PrefillCoverCache::default();
+    let (_, rest_ns, has_term) = cover
+        .cover_pair(&s, 0, false, 0, 4096, false, 512, false, age_penalty.is_active())
+        .expect("cover_pair must allow non-terminal 512 split when age_penalty.is_active()");
+    assert!(has_term && rest_ns > 0);
+
+    // 3. prefill_sequence_rate caps a non-cheapest-cover solo prefill under active excess pricing.
+    //    Set remaining covers so 2048 (400 ms) + cheapest rest (TerminalPrefill(2048) = 600 ms < 720 ms)
+    //    = 1,000 ms > 4096 (720 ms), forcing ValueRate::sequence_with_age with the excess AgePenalty.
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 200 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 350 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 1024, 700 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 400 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 2048, 600 * MS);
+    let (seq_values, seq_age, _) = s.lane_values(0);
+    let mut seq_cands = Vec::new();
+    s.candidates(&mut seq_cands, &seq_values, &seq_age);
+    let c2048 = seq_cands
+        .iter()
+        .find(|c| c.kind == GraphKind::Prefill && c.capacity == 2048)
+        .expect("measured Prefill(2048) candidate");
+    let raw_2048 = ValueRate::with_age(
+        400 * MS,
+        seq_values[prompt.slot as usize].prefill_within(2048, 4096, false),
+        &seq_age,
+    );
+    let expected_seq = ValueRate::sequence_with_age(
+        400 * MS,
+        1_000 * MS,
+        seq_values[prompt.slot as usize].prefill_within(4096, 4096, true),
+        &seq_age,
+    );
+    assert!(expected_seq.score < raw_2048.score);
+    assert!((c2048.rate.score - expected_seq.score).abs() < 1e-12);
+
+    // 4. resize_prefill caps growth at winning candidate capacity on refused interior checkpoint cut.
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 150 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 1024, 160 * MS);
+    s.request_mut(prompt).unwrap().message_boundaries = vec![1024, 4096];
+    s.free_snapshots.clear();
+    let (values, age_penalty, scale) = s.lane_values(0);
+    let candidate = Candidate {
+        host_lengths: None,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        kind: GraphKind::TerminalPrefill,
+        mask: 1u64 << prompt.slot,
+        batch: 1,
+        capacity: 1024,
+        prefill_capacity: 0,
+        prefill_slot: None,
+        work: 1024,
+        duration_ns: 160 * MS,
+        rate: ValueRate::with_age(160 * MS, 1.0, &age_penalty),
+        feedback: true,
+        cold_seed_prefill: false,
+    };
+    let resized = s
+        .available_plan(candidate, &values, &age_penalty, scale, PlanOrigin::Ordinary)
+        .unwrap();
+    assert_eq!(resized.kind, GraphKind::Prefill);
+    assert!(
+        resized.token_capacity <= 1024 && resized.lanes[0].tokens <= 1024,
+        "convex-only interactive resize_prefill must cap capacity at 1024, got cap={} tokens={}",
+        resized.token_capacity,
+        resized.lanes[0].tokens
+    );
+}
+
+#[test]
+fn interactive_bounded_integral_barrier_keeps_full_chunks_above_cap_and_flushes_aged_decoders() {
+    // 1. Above cap = 640 ms (PCIe-offload floor: 512 = 1,140 ms, 4096 = 1,682 ms) with C3 decoders,
+    //    Prefill(4096) strictly outscores Prefill(512) and wins the TTFT-forced round.
+    {
+        let mut s = offload_interactive_engine(4, &[1, 4]);
+        setup_overdue_prompt_with_decoders(&mut s, 3, 0);
+        let (values, age_penalty, _) = s.lane_values(0);
+        let mut cands = Vec::new();
+        s.candidates(&mut cands, &values, &age_penalty);
+        let c512 = cands
+            .iter()
+            .find(|c| c.kind == GraphKind::Prefill && c.capacity == 512)
+            .expect("Prefill(512) candidate");
+        let c4096 = cands
+            .iter()
+            .find(|c| c.kind == GraphKind::Prefill && c.capacity == 4096)
+            .expect("Prefill(4096) candidate");
+        assert!(
+            c4096.rate.compare(c512.rate).is_gt(),
+            "above cap=640 ms, Prefill(4096) must beat Prefill(512): 4096={:?} vs 512={:?}",
+            c4096.rate,
+            c512.rate
+        );
+
+        s.ttft_interleave = 0;
+        let forced = s.plan().unwrap();
+        assert_eq!(
+            (forced.kind, forced.token_capacity),
+            (GraphKind::Prefill, 4096),
+            "bounded-integral barrier must keep 4096-token chunks above cap instead of collapsing to 512"
+        );
+    }
+
+    // 2. Persistent stateless decode flush at large stall age (1,700 ms and 5,000 ms) for both
+    //    N <= b (3 decoders on b=4) and N > b (56 decoders on b=8, sigma = 600 ms).
+    for (n_dec, batch, stall_ms) in [
+        (3usize, 4usize, 1_700u64),
+        (56, 8, 1_700),
+        (56, 8, 5_000),
+    ] {
+        let mut s = offload_interactive_engine(n_dec + 1, &[1, batch]);
+        let decs: Vec<_> = (1..=n_dec as u32).map(|id| add(&mut s, id, 64, 512)).collect();
+        ready(&mut s, &decs);
+        let prompt = add(&mut s, 99, 32_768, 256);
+        initialize(&mut s, prompt);
+        starve_prompt_with_decodes(&mut s, GraphKind::Decode, 0);
+        s.advance_to(s.now_ns + stall_ms * MS).unwrap();
+        s.ttft_interleave = 1;
+        let plan = s.plan().unwrap();
+        assert_eq!(
+            plan.kind,
+            GraphKind::Decode,
+            "stalled decoders at {stall_ms} ms (n_dec={n_dec}, batch={batch}) must flush ahead of Prefill(4096)"
+        );
+    }
+
+    // 3. N > b cohort selection picks the oldest aged cohort above cap_ms = 640 ms rather than
+    //    younger decoders cycling below cap_ms.
+    {
+        let mut s = offload_interactive_engine(17, &[1, 4]);
+        let decs: Vec<_> = (1..=16).map(|id| add(&mut s, id, 64, 512)).collect();
+        ready(&mut s, &decs);
+        s.advance_to(s.now_ns + 5_000 * MS).unwrap();
+        let now = s.now_ns;
+        for (i, &d) in decs.iter().enumerate() {
+            let age_ms = match i {
+                0..=3 => 900,   // oldest cohort above cap = 640 ms
+                4..=7 => 300,   // younger cohort below the 360 ms knee
+                8..=11 => 200,
+                _ => 100,
+            };
+            s.request_mut(d).unwrap().accounting.last_output_ns = Some(now - age_ms * MS);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Decode);
+        let served: Vec<_> = plan.lanes.iter().map(|l| l.request).collect();
+        assert_eq!(
+            served,
+            decs[..4],
+            "oldest cohort above cap_ms must be selected ahead of younger cohorts"
+        );
+    }
+}
+
+#[test]
+fn interactive_excess_large_finite_parameters_avoid_overflow_and_nan() {
+    for (excess, knee, cap) in [
+        (1e305, 360.0, 640.0),
+        (24.0, 360.0, 1e103),
+        (1e305, 360.0, 1e103),
+        (24.0, 360.0, 1e305),
+        (1e305, 360.0, 0.0),
+    ] {
+        let mut s = gb10_interactive_engine(false);
+        s.configure_policy(PolicyConfig {
+            decode_age_knee_ms: knee,
+            decode_age_cap_ms: cap,
+            decode_age_excess_price: excess,
+            ..PolicyConfig::interactive()
+        })
+        .unwrap();
+        setup_overdue_prompt_with_decoders(&mut s, 4, 1_700);
+        let (values, age_penalty, scale) = s.lane_values(0);
+        assert!(
+            scale.is_finite(),
+            "scale must remain finite for excess={excess:e}, cap={cap:e}: {scale}"
+        );
+        assert!(age_penalty.is_active(), "age_penalty must stay active for excess={excess:e}, cap={cap:e}");
+        let rate = age_penalty.rate_ms(338.0);
+        assert!(rate.is_finite() && rate >= 0.0, "rate_ms must be finite for excess={excess:e}, cap={cap:e}: {rate}");
+        for v in values.iter().filter(|v| v.age_ms > 0.0) {
+            let credit = v.decode_within(4.0, 0.0, 80.0);
+            assert!(credit.is_finite() && credit > 0.0, "credit must be finite positive: {credit}");
+        }
+        let plan = s.plan().expect("scheduler must produce a valid plan under extreme finite excess parameters");
+        assert!(plan.selection_value_rate().is_finite());
+    }
+}
+
+#[test]
+fn interactive_continuous_multistep_interleaving_bounds_gaps_for_n_le_b_and_n_gt_b() {
+    // 1. N <= b (8 decoders on GB10 b=8 + 32K prompt): continuous plan -> commit -> advance -> complete
+    //    with zero manual ttft_interleave or last_output_ns overrides.
+    {
+        let mut s = gb10_interactive_engine(false);
+        let decs: Vec<_> = (1..=8).map(|id| add(&mut s, id, 256, 512)).collect();
+        ready(&mut s, &decs);
+        let prompt = add(&mut s, 99, 32_768, 256);
+        initialize(&mut s, prompt);
+
+        let mut last_pub = [s.now_ns; 8];
+        let mut max_gap_ms = 0.0f64;
+        let mut prefill_caps = Vec::new();
+        let mut decode_steps = 0usize;
+        for _ in 0..24 {
+            let plan = step(&mut s, 3);
+            if plan.kind == GraphKind::Prefill {
+                prefill_caps.push(plan.token_capacity);
+            } else if matches!(plan.kind, GraphKind::Speculative | GraphKind::Decode) {
+                decode_steps += 1;
+                for lane in &plan.lanes {
+                    if let Some(idx) = decs.iter().position(|&h| h == lane.request) {
+                        max_gap_ms = max_gap_ms.max((s.now_ns - last_pub[idx]) as f64 / 1e6);
+                        last_pub[idx] = s.now_ns;
+                    }
+                }
+            }
+            if s.request(prompt).unwrap().consumed_tokens >= 32_768 {
+                break;
+            }
+        }
+        assert!(prefill_caps.len() >= 4, "prompt must advance multiple chunks: {prefill_caps:?}");
+        assert!(
+            prefill_caps.iter().all(|&c| c <= 4096),
+            "continuous GB10 interleaving must never launch 8K/16K chunks: {prefill_caps:?}"
+        );
+        assert!(decode_steps >= 6, "decoders must interleave continuously: {decode_steps}");
+        assert!(
+            max_gap_ms <= 500.0,
+            "continuous N<=b max decode gap must stay <= 500 ms, got {max_gap_ms:.1} ms"
+        );
+    }
+
+    // 2. N > b (16 decoders on offload b=4 + 32K prompt): continuous multi-step loop must advance
+    //    every single decoder without starvation across cap_ms = 640 ms.
+    {
+        let mut s = offload_interactive_engine(17, &[1, 4]);
+        let decs: Vec<_> = (1..=16).map(|id| add(&mut s, id, 64, 512)).collect();
+        ready(&mut s, &decs);
+        let prompt = add(&mut s, 99, 32_768, 256);
+        initialize(&mut s, prompt);
+
+        let mut last_pub = [s.now_ns; 16];
+        let mut counts = [0usize; 16];
+        let mut max_gap_ms = 0.0f64;
+        let mut prefill_caps = Vec::new();
+        for _ in 0..48 {
+            let remaining_before =
+                32_768usize.saturating_sub(s.request(prompt).unwrap().consumed_tokens as usize);
+            let plan = step(&mut s, 0);
+            if plan.kind == GraphKind::Prefill
+                && plan.origin == PlanOrigin::Ordinary
+                && remaining_before >= 4096
+            {
+                prefill_caps.push(plan.token_capacity);
+            } else if plan.kind == GraphKind::Decode {
+                for lane in &plan.lanes {
+                    if let Some(idx) = decs.iter().position(|&h| h == lane.request) {
+                        max_gap_ms = max_gap_ms.max((s.now_ns - last_pub[idx]) as f64 / 1e6);
+                        last_pub[idx] = s.now_ns;
+                        counts[idx] += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            !prefill_caps.is_empty() && prefill_caps.iter().all(|&c| c == 4096),
+            "offload N>b loop must keep full 4096 chunks: {prefill_caps:?}"
+        );
+        let min_tok = *counts.iter().min().unwrap();
+        let max_tok = *counts.iter().max().unwrap();
+        assert!(
+            min_tok >= 8 && max_tok - min_tok <= 2,
+            "all 16 N>b decoders must advance uniformly without starvation: counts={counts:?}"
+        );
+        assert!(
+            max_gap_ms <= 9_000.0,
+            "continuous N>b offload max decode gap must stay bounded (4 cohorts * ~1.8s + optional refresh), got {max_gap_ms:.1} ms"
+        );
+    }
+}
+
+#[test]
+fn interactive_forced_ttft_preserves_discovery_origin_and_cold_seed_backoff() {
+    let setup = |max_active: usize, decode_ms: u64, with_prefills: bool| {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active,
+                request_slots: max_active,
+                max_sequence_tokens: 65_536,
+                prefill_chunk_size: 16_384,
+                pages: 8_192,
+                snapshots: 16,
+            },
+            &[512, 4096, 16384],
+            &[512, 4096, 16384],
+            false,
+            |_| 0,
+            |_| 0,
+        );
+        s.configure_policy(PolicyConfig::interactive()).unwrap();
+        set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, decode_ms * MS);
+        if with_prefills {
+            set_cost(&mut s, GraphKind::Prefill, 1, 512, 90 * MS);
+            set_cost(&mut s, GraphKind::Prefill, 1, 16384, 1150 * MS);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, 16384, 1150 * MS);
+        }
+        let dec = admit_decoding(&mut s, 1, 256, 512);
+        let prompt = add(&mut s, 99, 32_768, 256);
+        s.request_mut(prompt).unwrap().phase = RequestPhase::Prefill;
+        s.advance_to(100 * MS).unwrap();
+        s.request_mut(dec).unwrap().accounting.last_output_ns = Some(100 * MS);
+        s
+    };
+
+    // 1. Unmeasured interpolated forced-TTFT winner (Prefill(4096) between measured 512 and 16384)
+    //    must report PlanOrigin::Discovery when ordinary winner is measured Decode.
+    {
+        let mut s = setup(10, 1, true);
+        // Verify ordinary plan (ttft_interleave = 1) is measured Decode so ttft_interleave = 0
+        // enters the forced-TTFT branch rather than early ordinary discovery.
+        s.ttft_interleave = 1;
+        let ordinary_plan = s.plan().unwrap();
+        assert_eq!((ordinary_plan.kind, ordinary_plan.origin), (GraphKind::Decode, PlanOrigin::Ordinary));
+
+        s.ttft_interleave = 0;
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Prefill);
+        assert_eq!(plan.token_capacity, 4096);
+        assert_eq!(
+            plan.origin,
+            PlanOrigin::Discovery,
+            "unmeasured interpolated forced-TTFT winner must carry PlanOrigin::Discovery"
+        );
+    }
+
+    // 2. Backed-off forced cold-seed prefill must preserve PlanOrigin::Discovery and
+    //    cold_seed_prefill so missing GPU timing re-arms cold-seed backoff on completion.
+    {
+        let mut s = setup(4, 10, false);
+        s.costs.arm_cold_seed_backoff(GraphKind::Prefill);
+        s.ttft_interleave = 0;
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Prefill);
+        assert_eq!(plan.token_capacity, 512);
+        assert_eq!(
+            plan.origin,
+            PlanOrigin::Discovery,
+            "backed-off forced cold-seed must preserve PlanOrigin::Discovery"
+        );
+        assert!(
+            plan.cold_seed_prefill,
+            "backed-off forced cold-seed must preserve cold_seed_prefill"
+        );
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        s.advance_to(s.now_ns + 50 * MS).unwrap();
+        complete_timed(&mut s, &plan, f, 0, true, ExecutionTiming::default());
+        assert!(
+            s.costs
+                .prefill_discovery_availability()
+                .ordinary_cold_seed_backed_off,
+            "missing GPU timing on forced cold-seed must re-arm cold-seed backoff"
+        );
+    }
+}
+
+#[test]
+fn interactive_valuerate_ttft_ablation_linear_age_collapses_while_bounded_barrier_holds() {
+    let linear_ttft = PolicyConfig {
+        ttft_target_ms: 50.0,
+        ..PolicyConfig::default()
+    };
+
+    let run_ablation = |s: &mut RequestScheduler,
+                        n_dec: usize,
+                        n_prompts: usize,
+                        stagger_ms: u64,
+                        accepted: usize|
+     -> (Vec<usize>, u64, u64) {
+        let decs: Vec<_> = (1..=n_dec as u32)
+            .map(|id| add(s, id, 256, 4096))
+            .collect();
+        ready(s, &decs);
+        let start_ns = s.now_ns;
+        let mut last_pub = vec![start_ns; n_dec];
+        let mut max_gap_ms = 0u64;
+        let mut prompts = vec![add(s, 100, 32_768, 256)];
+        initialize(s, prompts[0]);
+        let mut caps = Vec::new();
+        for _ in 0..1_200 {
+            while prompts.len() < n_prompts
+                && s.now_ns >= start_ns + (prompts.len() as u64) * stagger_ms * MS
+            {
+                let p = add(s, 100 + prompts.len() as u32, 32_768, 256);
+                initialize(s, p);
+                prompts.push(p);
+            }
+            let plan = step(s, accepted);
+            if plan.kind == GraphKind::Prefill {
+                caps.push(plan.token_capacity);
+            } else if matches!(plan.kind, GraphKind::Speculative | GraphKind::Decode) {
+                for lane in &plan.lanes {
+                    if let Some(idx) = decs.iter().position(|&h| h == lane.request) {
+                        max_gap_ms = max_gap_ms.max((s.now_ns - last_pub[idx]) / MS);
+                        last_pub[idx] = s.now_ns;
+                    }
+                }
+            }
+            if prompts.len() == n_prompts
+                && prompts
+                    .iter()
+                    .all(|&p| s.request(p).unwrap().consumed_tokens >= 32_768)
+            {
+                break;
+            }
+        }
+        assert_eq!(prompts.len(), n_prompts);
+        assert!(prompts
+            .iter()
+            .all(|&p| s.request(p).unwrap().consumed_tokens >= 32_768));
+        for &lp in &last_pub {
+            max_gap_ms = max_gap_ms.max((s.now_ns - lp) / MS);
+        }
+        (caps, (s.now_ns - start_ns) / MS, max_gap_ms)
+    };
+
+    // 1. GB10 catalog (32K + 8 decoders): ValueRate TTFT with linear decode_age_price = 0.1
+    //    collapses chunks to 512 tokens with >2x TTFT inflation, while interactive keeps 8x4,096
+    //    chunks with bounded max decode gap (<= 450 ms).
+    let mut gb10_linear = gb10_interactive_engine(false);
+    gb10_linear.configure_policy(linear_ttft.clone()).unwrap();
+    let (lin_gb10_caps, lin_gb10_ttft_ms, _lin_gb10_gap_ms) =
+        run_ablation(&mut gb10_linear, 8, 1, 0, 3);
+    assert!(
+        lin_gb10_caps.iter().any(|&c| c <= 512) && lin_gb10_caps.len() >= 32,
+        "linear decode_age_price=0.1 must collapse GB10 forced TTFT chunks to <=512: {lin_gb10_caps:?}"
+    );
+
+    let mut gb10_bounded = gb10_interactive_engine(false);
+    let (bnd_gb10_caps, bnd_gb10_ttft_ms, bnd_gb10_gap_ms) =
+        run_ablation(&mut gb10_bounded, 8, 1, 0, 3);
+    assert!(
+        bnd_gb10_caps.iter().all(|&c| c == 4096) && bnd_gb10_caps.len() == 8,
+        "interactive bounded barrier must complete 32K in 8x4096 chunks: {bnd_gb10_caps:?}"
+    );
+    assert!(
+        bnd_gb10_gap_ms <= 450,
+        "interactive bounded barrier 32K + 8 max decode gap must stay <= 450 ms, got {bnd_gb10_gap_ms} ms"
+    );
+    assert!(
+        lin_gb10_ttft_ms > bnd_gb10_ttft_ms * 2,
+        "linear collapse TTFT ({lin_gb10_ttft_ms} ms) must exceed 2x bounded barrier TTFT ({bnd_gb10_ttft_ms} ms)"
+    );
+
+    // 2. GB10 catalog (4x32K @ 0.5 s + 4 decoders): interactive bounded barrier keeps worst
+    //    decode gap well below linear 0.1 without collapsing into 512-token chunks.
+    let mut storm_linear = gb10_interactive_engine(false);
+    storm_linear.configure_policy(linear_ttft.clone()).unwrap();
+    let (_lin_storm_caps, _lin_storm_ms, lin_storm_gap_ms) =
+        run_ablation(&mut storm_linear, 4, 4, 500, 3);
+
+    let mut storm_bounded = gb10_interactive_engine(false);
+    let (bnd_storm_caps, _bnd_storm_ms, bnd_storm_gap_ms) =
+        run_ablation(&mut storm_bounded, 4, 4, 500, 3);
+    assert!(
+        bnd_storm_gap_ms <= 550 && bnd_storm_gap_ms < lin_storm_gap_ms,
+        "4x32K + 4 decoders bounded barrier gap ({bnd_storm_gap_ms} ms) must stay <= 550 ms and beat linear ({lin_storm_gap_ms} ms)"
+    );
+    assert!(
+        bnd_storm_caps.iter().all(|&c| c <= 4096),
+        "4x32K + 4 decoders bounded barrier must keep chunks <= 4096: {bnd_storm_caps:?}"
+    );
+
+    // 3. PCIe offload catalog (32K + 3 decoders): full 32K multi-step run shows linear 0.1
+    //    collapses chunks to <=512 with inflated TTFT, while interactive keeps 8x4,096 chunks.
+    let mut offload_linear = offload_interactive_engine(4, &[1, 4]);
+    offload_linear.configure_policy(linear_ttft).unwrap();
+    let (lin_off_caps, lin_off_ttft_ms, _lin_off_gap_ms) =
+        run_ablation(&mut offload_linear, 3, 1, 0, 0);
+    assert!(
+        lin_off_caps.iter().any(|&c| c <= 512) && lin_off_caps.len() >= 16,
+        "linear decode_age_price=0.1 must collapse offload 32K chunks to <=512: {lin_off_caps:?}"
+    );
+
+    let mut offload_bounded = offload_interactive_engine(4, &[1, 4]);
+    let (bnd_off_caps, bnd_off_ttft_ms, _bnd_off_gap_ms) =
+        run_ablation(&mut offload_bounded, 3, 1, 0, 0);
+    assert!(
+        bnd_off_caps.iter().all(|&c| c == 4096) && bnd_off_caps.len() == 8,
+        "interactive bounded barrier must preserve 8x4096 chunks on offload: {bnd_off_caps:?}"
+    );
+    assert!(
+        lin_off_ttft_ms > bnd_off_ttft_ms + 5_000,
+        "offload linear collapse TTFT ({lin_off_ttft_ms} ms) must significantly exceed bounded barrier TTFT ({bnd_off_ttft_ms} ms)"
+    );
+}
+
+#[test]
+fn interactive_overdue_ttft_mixed_valuerate_and_max_chunk_bound() {
+    let build = |policy: PolicyConfig| {
+        let caps = [512usize, 1024, 2048, 4096, 8192];
+        let mut s = RequestScheduler::new(
+            [17; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 65_536,
+                prefill_chunk_size: 8_192,
+                pages: 4_096,
+                snapshots: 2,
+            },
+            page128_capabilities(),
+        )
+        .unwrap();
+        s.configure_policy(policy).unwrap();
+        s.prefill_graphs(&caps).unwrap();
+        s.terminal_prefill_graphs(&caps).unwrap();
+        let mixed_caps = [(2usize, 1usize, 1024usize), (2, 1, 2048), (2, 1, 4096), (2, 1, 8192)];
+        s.mixed_graphs(&mixed_caps).unwrap();
+        let mut graphs = vec![
+            graph_desc("init-1", GraphKind::Init, 1, 1, 0, 0, 1, 1),
+            graph_desc("decode-1", GraphKind::Decode, 1, 1, 0, 0, 2, 20),
+            graph_desc("decode-2", GraphKind::Decode, 2, 1, 0, 0, 3, 30),
+            graph_desc("snap-1", GraphKind::Snapshot, 1, 1, 0, 0, 4, 1),
+        ];
+        for (i, &c) in caps.iter().enumerate() {
+            let ms = match c { 512 => 100, 1024 => 145, 2048 => 220, 4096 => 358, _ => 620 };
+            graphs.push(graph_desc(format!("p-{c}"), GraphKind::Prefill, 1, c, 0, 0, 100 + i, ms));
+            graphs.push(graph_desc(format!("t-{c}"), GraphKind::TerminalPrefill, 1, c, 0, 0, 200 + i, ms + 2));
+        }
+        for (i, &(b, w, p)) in mixed_caps.iter().enumerate() {
+            // Mixed serves one decoder alongside prefill while leaving the second decoder excluded.
+            let ms = match p { 1024 => 130, 2048 => 200, 4096 => 338, _ => 600 };
+            graphs.push(graph_desc(format!("m-{p}"), GraphKind::Mixed, b, w, 0, p, 300 + i, ms));
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s
+    };
+
+    // 1. With ttft_max_chunk = 0 and 2 decoders (1 served in Mixed, 1 excluded), ValueRate selects
+    //    Mixed(4096) below the 360 ms knee rather than Mixed(8192) at 600 ms.
+    {
+        let mut s = build(PolicyConfig::interactive());
+        setup_overdue_prompt_with_decoders(&mut s, 2, 0);
+        s.ttft_interleave = 0;
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Mixed);
+        let mixed = plan.step.mixed.as_ref().unwrap();
+        assert_eq!(
+            mixed.prefill_capacity, 4096,
+            "interactive ValueRate TTFT must pick Mixed(4096) instead of 600 ms Mixed(8192), got {}",
+            mixed.prefill_capacity
+        );
+    }
+
+    // 2. With ttft_max_chunk = 2048 and a refused interior checkpoint cut, both candidate filtering
+    //    and resize_prefill keep Mixed prefill <= 2048 under convex-only interactive policy.
+    {
+        let mut s = build(PolicyConfig {
+            ttft_max_chunk: 2048,
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::interactive()
+        });
+        let dec = add(&mut s, 1, 256, 128);
+        ready(&mut s, &[dec]);
+        let overdue = add(&mut s, 2, 24_000, 64);
+        s.request_mut(overdue).unwrap().message_boundaries = vec![768, 24_000];
+        initialize(&mut s, overdue);
+        s.advance_to(s.now_ns + 100 * MS).unwrap();
+        s.request_mut(dec).unwrap().accounting.last_output_ns = Some(s.now_ns);
+        s.free_snapshots.clear();
+        s.ttft_interleave = 0;
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Mixed);
+        let mixed = plan.step.mixed.as_ref().unwrap();
+        let prefill_tokens = plan.lanes[mixed.prefill_row.unwrap()].tokens;
+        assert!(
+            mixed.prefill_capacity <= 2048 && prefill_tokens <= 2048,
+            "interactive Mixed TTFT must respect ttft_max_chunk=2048, got cap={} tokens={}",
+            mixed.prefill_capacity,
+            prefill_tokens
+        );
+    }
+}
+
+#[test]
+fn interactive_convex_only_packed_prefill_cold_seed_interpolation_and_backoff() {
+    let build = |solo_caps: &[usize], packed_shapes: &[(GraphKind, usize, usize, usize)]| {
+        let mut s = RequestScheduler::new(
+            [23; 32],
+            SchedulerLimits {
+                max_active: 16,
+                request_slots: 16,
+                max_sequence_tokens: 16_384,
+                prefill_chunk_size: 2048,
+                pages: 4096,
+                snapshots: 64,
+            },
+            page128_capabilities(),
+        )
+        .unwrap();
+        s.configure_policy(PolicyConfig::interactive()).unwrap();
+        s.prefill_graphs(solo_caps).unwrap();
+        s.terminal_prefill_graphs(solo_caps).unwrap();
+        s.packed_prefill_graphs(packed_shapes).unwrap();
+        let mut graphs = vec![
+            graph_desc("init-16", GraphKind::Init, 16, 1, 0, 0, 1, 0),
+            graph_desc("snap-16", GraphKind::Snapshot, 16, 1, 0, 0, 2, 0),
+            graph_desc("decode-2", GraphKind::Decode, 2, 1, 0, 0, 12, 0),
+        ];
+        for &c in solo_caps {
+            graphs.push(graph_desc(format!("prefill-{c}"), GraphKind::Prefill, 1, c, 0, 0, 100 + c, 0));
+            graphs.push(graph_desc(format!("tprefill-{c}"), GraphKind::TerminalPrefill, 1, c, 0, 0, 1000 + c, 0));
+        }
+        for (idx, &(kind, batch, width, packed)) in packed_shapes.iter().enumerate() {
+            graphs.push(graph_desc(format!("packed-{idx}"), kind, batch, width, packed, 0, 2000 + idx, 0));
+        }
+        s.graph_durations(&graphs).unwrap();
+        set_cost(&mut s, GraphKind::Init, 16, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Snapshot, 16, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 45 * MS);
+        s
+    };
+
+    // 1. Cold-seed solo 128 + upward secant packed interpolation under convex-only interactive,
+    //    plus direct service_rates non-terminal coverage.
+    let packed_catalog = [
+        (GraphKind::TerminalPrefill, 4, 128, 512),
+        (GraphKind::TerminalPrefill, 8, 128, 1024),
+        (GraphKind::TerminalPrefill, 16, 128, 2048),
+    ];
+    let mut s = build(&[128, 256, 512, 2048], &packed_catalog);
+    for id in 1..=2u32 {
+        admit_decoding(&mut s, id, 256, 64);
+    }
+    for id in 10..20u32 {
+        let p = add(&mut s, id, 128, 16);
+        initialize(&mut s, p);
+    }
+    let first = s.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.batch_capacity, first.token_capacity, first.origin),
+        (GraphKind::TerminalPrefill, 1, 128, PlanOrigin::Discovery)
+    );
+    assert!(first.cold_seed_prefill);
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+    s.advance_to(s.now_ns + 95 * MS).unwrap();
+    complete_timed(&mut s, &first, f1, 1, true, gpu_time(95 * MS));
+    // Direct service_rates assertion: for a 512-token prompt that fits in TerminalPrefill(512),
+    // active convex-only pricing includes non-terminal Prefill(128) in service_rates.
+    let mut s_rate = build(&[128, 512, 2048], &[]);
+    admit_decoding(&mut s_rate, 1, 256, 64);
+    let rp = add(&mut s_rate, 2, 512, 16);
+    s_rate.request_mut(rp).unwrap().phase = RequestPhase::Prefill;
+    set_cost(&mut s_rate, GraphKind::Prefill, 1, 128, 40 * MS);
+    set_cost(&mut s_rate, GraphKind::TerminalPrefill, 1, 512, 512 * MS);
+    let (tok_rate, del_rate) = s_rate.service_rates(s_rate.request(rp).unwrap());
+    assert!(
+        tok_rate.is_some_and(|r| r >= 128.0 / 40.0 - 1e-6) && del_rate.is_none(),
+        "convex-only interactive service_rates must evaluate non-terminal prefill catalog: {tok_rate:?}"
+    );
+    s_rate.policy = PolicyConfig::throughput();
+    let (tp_rate, _) = s_rate.service_rates(s_rate.request(rp).unwrap());
+    assert!(
+        tp_rate.is_some_and(|r| r < 1.5),
+        "throughput without age pricing must stay terminal-only in service_rates: {tp_rate:?}"
+    );
+
+    let mut next_packed = None;
+    for _ in 0..20 {
+        let plan = s.plan().unwrap();
+        if plan.kind == GraphKind::TerminalPrefill && plan.batch_capacity >= 2 {
+            next_packed = Some((plan.batch_capacity, plan.packed_token_capacity, plan.origin));
+            break;
+        }
+        let dur = if plan.kind == GraphKind::Decode { 45 * MS } else { 95 * MS };
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        s.advance_to(s.now_ns + dur).unwrap();
+        complete_timed(&mut s, &plan, f, 1, true, gpu_time(dur));
+    }
+    let (_, chosen_p, chosen_origin) =
+        next_packed.expect("post-seed extrapolated packed prefill should be discovered");
+    assert_eq!(chosen_origin, PlanOrigin::Discovery);
+    assert!(chosen_p <= 1024, "upward secant must avoid unmeasured 2048 packed stall, got P={chosen_p}");
+
+    // 2. Smaller packed cold-seed (2, 128, 256) arms backoff on missing timing and yields to Decode.
+    let mut s_small = build(
+        &[512, 2048],
+        &[
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ],
+    );
+    admit_decoding(&mut s_small, 1, 256, 64);
+    for id in 2..=3u32 {
+        let p = add(&mut s_small, id, 256, 16);
+        initialize(&mut s_small, p);
+    }
+    let p_seed = s_small.plan().unwrap();
+    assert_eq!(
+        (p_seed.kind, p_seed.batch_capacity, p_seed.packed_token_capacity, p_seed.origin),
+        (GraphKind::TerminalPrefill, 2, 256, PlanOrigin::Discovery)
+    );
+    let fs = Fence(s_small.submitted.0 + 1);
+    s_small.commit(&p_seed, fs).unwrap();
+    s_small.advance_to(s_small.now_ns + 40 * MS).unwrap();
+    complete_timed(&mut s_small, &p_seed, fs, 0, true, ExecutionTiming::default());
+    assert!(s_small.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    assert_eq!(s_small.plan().unwrap().kind, GraphKind::Decode);
 }

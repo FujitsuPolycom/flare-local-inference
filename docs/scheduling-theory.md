@@ -20,7 +20,7 @@ modeled as one execution resource.
 |---|---|
 | `model.py`, `scheduler.py`, `simulator.py` | Graph/request primitives, fixed-value baseline (`sum_i w_i*(P_i + beta*D_i)/T`), and discrete-event runner |
 | `workloads.py` | Synthetic pure/mixed catalogs, 21 standard workloads, plus synthetic 16,384-token 4x GB10 TP4 fixtures (`gb10_catalog`, `prefill_storm_gb10`) |
-| `utility.py` | Ongoing service utility (`UtilityScheduler`, `ServicePrice`), coalescing bonus, and first-output wait age |
+| `utility.py` | Ongoing service utility (`UtilityScheduler`, `ServicePrice`), bounded-integral soft-knee decode-age barrier (`excess_barrier`, `excess_age_rate`), coalescing bonus, and first-output wait age |
 | `analysis.py` | Offline exact references: `fair_allocation`, `prefill_completion_ms`, `conditional_remaining`, `output_age_area` |
 | `oracle.py`, `continuation.py`, `oracle_sweep.py` | Finite-episode backward DP oracle, rollout improvement, `SerialReference`, and 11-workload sweep CLI |
 | `timing.py`, `learning_policy.py`, `learning_run.py`, `learning_scenarios.py`, `learning_analysis.py`, `learning.py` | Synthetic timing-learning estimators, exploration/refresh policies (including `retained-refresh`), scenario suite, paired bootstrap gates, and CLI |
@@ -203,8 +203,9 @@ heldout validation protocol in `scripts/scheduling_sim/learning.py` (using
 `--reference ttl` for retained-cost evaluations; `--output` must name a
 nonexistent directory; `--comparison-configs` adds fixed controls outside
 nomination and multiplicity). In `learning_policy.py`, `initial_discovery =
-"interpolated"` matches `native` when `age_price == 0` or no active decoding
-stream waits; when `age_price > 0` with active decoders and a decode graph is
+"interpolated"` matches `native` when neither `age_price` nor `age_excess_price`
+is positive or no active decoding stream waits; when decode-age pricing is active
+with active decoders and a decode graph is
 measured before any solo or packed pure-prefill peer, cold discovery seeds from
 the smallest eligible pure-prefill token capacity (preferring solo on ties),
 backs off on missing/zero timing whenever a measured `decode_capacity > 0`
