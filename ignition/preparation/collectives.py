@@ -99,10 +99,13 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
     """Allocate RoCEnante for ranks on separate DGX Sparks: BF16 hidden reductions and logit gathers.
 
     One runtime serves every reduction and gather in rank-serial order. Reductions of up
-    to `max_tokens` rows, and at least the two-shot threshold, run one-shot: every rank
-    sends its whole payload to every peer, which is fastest for decode rows. Longer
-    reductions, up to `pipe_tokens` rows, run as a pipelined two-shot reduce-scatter and
-    all-gather, which moves a ring's bytes for prefill chunks.
+    to `max_tokens` rows, and below the pipelined threshold, run one-shot (or 1-hop two-step
+    ring on 4-rank closed rings): every rank sends directly to peers, which is fastest for
+    decode rows. Longer reductions, up to `pipe_tokens` rows, run as pipelined reduce-scatter
+    and all-gather: closed rings (`ring=True, ring_open=False`) enable 1-hop bidirectional
+    ring reduce-scatter + all-gather (`ring_rsag_allreduce=True`) for eligible payloads
+    (3..16 ranks at or above `DEFAULT_RING_RS_MIN_BYTES` (4 MiB)), avoiding CPU mailbox relays, while
+    open chains, meshes, smaller payloads, and unsupported world sizes use two-shot.
 
     With `core_storage`, the pinned region is core host storage at a recorded address and
     the runtime is registered for export, so a native rank can rebuild the transport over it.
@@ -169,6 +172,7 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              traffic_class=traffic_class,
                              **gid_kwargs,
                              ring=ring, **({"ring_open": True} if ring_open else {}),
+                             **({"ring_rsag_allreduce": True} if ring and not ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
         try:
