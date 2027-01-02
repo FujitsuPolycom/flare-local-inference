@@ -2168,7 +2168,7 @@ mod native_prompt_tests {
     }
 
     #[test]
-    fn anthropic_assistant_prefill_is_rejected_by_native_prompt_preparation() {
+    fn anthropic_assistant_prefill_continues_final_message_on_native_deepseek() {
         for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
             let (frontend, compiler, config) = native(encoder);
             let decoded = decode(
@@ -2182,7 +2182,7 @@ mod native_prompt_tests {
                 decoded.request.options.template["continue_final_message"],
                 true
             );
-            let error = crate::server::request::prepare_inference(
+            let prepared = crate::server::request::prepare_inference(
                 &frontend,
                 None,
                 &compiler,
@@ -2191,9 +2191,27 @@ mod native_prompt_tests {
                 0,
                 false,
             )
-            .err()
             .unwrap();
-            assert!(error.to_string().contains("does not support continue_final_message"), "{error}");
+            assert!(
+                prepared.rendered_prompt.ends_with("</think>Prefix"),
+                "{encoder:?}: {}",
+                prepared.rendered_prompt
+            );
+            assert!(
+                !prepared.rendered_prompt.contains("<｜end▁of▁sentence｜>"),
+                "{encoder:?}: {}",
+                prepared.rendered_prompt
+            );
+            assert_eq!(
+                prepared.rendered_prompt.matches("<｜Assistant｜>").count(),
+                1,
+                "{encoder:?}: {}",
+                prepared.rendered_prompt
+            );
+            assert_eq!(
+                prepared.output.unwrap().content.start,
+                crate::output::tagged::OutputStart::Content
+            );
         }
     }
 

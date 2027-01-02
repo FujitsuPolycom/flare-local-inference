@@ -141,11 +141,58 @@ fn tool_arguments(value: &Json) -> Result<String> {
     serde_json::to_string(&parsed).map_err(|e| invalid(e.to_string()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Continuation {
+    Content,
+    Reasoning,
+}
+
+struct PreparedConversation {
+    conversation: Conversation,
+    assistant_hints: Vec<(String, Vec<usize>)>,
+    reasoning_effort_score: Option<u8>,
+    add_generation_prompt: bool,
+    continued: Option<Continuation>,
+}
+
+fn continuation(options: &Map<String, Json>) -> Result<Option<Continuation>> {
+    match options.get("continue_final_message") {
+        None | Some(Json::Null | Json::Bool(false)) => Ok(None),
+        Some(Json::Bool(true)) => Ok(Some(Continuation::Content)),
+        Some(Json::String(field)) if field.is_empty() => Ok(None),
+        Some(Json::String(field)) if field == "content" => Ok(Some(Continuation::Content)),
+        Some(Json::String(field)) if field == "reasoning_content" => {
+            Ok(Some(Continuation::Reasoning))
+        }
+        Some(_) => Err(invalid(
+            "continue_final_message must be a boolean, content, or reasoning_content",
+        )),
+    }
+}
+
+fn ordinary_ranges(
+    prompt_len: usize,
+    special_ranges: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
+    let mut ordinary = Vec::with_capacity(special_ranges.len() + 1);
+    let mut pos = 0;
+    for range in special_ranges {
+        if pos < range.start {
+            ordinary.push(pos..range.start);
+        }
+        pos = range.end;
+    }
+    if pos < prompt_len {
+        ordinary.push(pos..prompt_len);
+    }
+    ordinary
+}
+
 fn conversation(
     frontend: &Frontend,
     messages: &[Json],
     options: &Map<String, Json>,
-) -> Result<(Conversation, Vec<(String, Vec<usize>)>, Option<u8>)> {
+) -> Result<PreparedConversation> {
     if messages.is_empty() {
         return Err(invalid("cannot encode an empty conversation"));
     }
@@ -173,6 +220,13 @@ fn conversation(
         }
         if options.contains_key("thinking_mode") {
             merged.remove("enable_thinking");
+        }
+        if !options.contains_key("add_generation_prompt")
+            && options.get("continue_final_message").is_some_and(|v| {
+                *v == Json::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty())
+            })
+        {
+            merged.insert("add_generation_prompt".into(), Json::Bool(false));
         }
         merged.extend(options.clone());
         merged
@@ -207,16 +261,20 @@ fn conversation(
     if !options.contains_key("thinking_mode") && !options.contains_key("enable_thinking") {
         options.insert("thinking_mode".into(), "thinking".into());
     }
-    if let Some(value) = options.get("continue_final_message") {
-        if !matches!(value, Json::Null | Json::Bool(false)) && value.as_str() != Some("") {
-            return Err(invalid(
-                "DeepSeek prompt encoding does not support continue_final_message",
-            ));
-        }
-    }
-    if options.get("add_generation_prompt") != Some(&Json::Bool(true)) {
+    let continued = continuation(&options)?;
+    let add_generation_prompt = match options.get("add_generation_prompt") {
+        None | Some(Json::Null | Json::Bool(false)) => false,
+        Some(Json::Bool(true)) => true,
+        Some(_) => return Err(invalid("add_generation_prompt must be a boolean")),
+    };
+    if continued.is_some() && add_generation_prompt {
         return Err(invalid(
-            "DeepSeek prompt encoding requires add_generation_prompt=true",
+            "continue_final_message and add_generation_prompt are not compatible",
+        ));
+    }
+    if continued.is_some() && messages.last().is_none_or(|m| m["role"] != "assistant") {
+        return Err(invalid(
+            "continue_final_message requires a final assistant message",
         ));
     }
     if options.contains_key("drop_thinking") {
@@ -239,6 +297,11 @@ fn conversation(
             _ => return Err(invalid("enable_thinking must be a boolean")),
         },
     };
+    if continued == Some(Continuation::Reasoning) && !thinking_mode {
+        return Err(invalid(
+            "continue_final_message=reasoning_content requires thinking mode",
+        ));
+    }
     let effort_error = || {
         invalid(if frontend.prompt_encoder == PromptEncoder::DeepseekV41 {
             "reasoning_effort must be an integer from 1 through 100 or low, high, xhigh, or max"
@@ -290,8 +353,11 @@ fn conversation(
     if tool_choice == ToolChoice::Required && tools.is_empty() {
         return Err(invalid("required tool choice needs at least one tool"));
     }
-    // Required calls are checked at completion; thinking starts before the tool block.
-    let tool_choice = if tool_choice == ToolChoice::Required && thinking_mode {
+    // Required calls are checked at completion; thinking, continuations, and closed prompts do not
+    // open a trailing DSML tool-call block.
+    let tool_choice = if tool_choice == ToolChoice::Required
+        && (thinking_mode || !add_generation_prompt || continued.is_some())
+    {
         ToolChoice::Auto
     } else {
         tool_choice
@@ -306,7 +372,7 @@ fn conversation(
     };
     let mut converted = Vec::new();
     let mut assistant_hints = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         if message.get("task").is_some() || message.get("prefix").is_some() {
             return Err(invalid(
                 "DeepSeek task and assistant-prefill fields are unsupported",
@@ -356,11 +422,8 @@ fn conversation(
                 },
             },
             "assistant" => {
-                assistant_hints.push((
-                    prompt.as_str().to_owned(),
-                    prompt.checkpoint_hints().to_vec(),
-                ));
-                let reasoning_content = message
+                let is_continued = continued.is_some() && index + 1 == messages.len();
+                let mut reasoning_content = message
                     .get("reasoning_content")
                     .or_else(|| message.get("thinking"))
                     .filter(|v| !v.is_null())
@@ -370,7 +433,7 @@ fn conversation(
                             .ok_or_else(|| invalid("assistant reasoning must be text"))
                     })
                     .transpose()?;
-                let tool_calls = message
+                let mut tool_calls = message
                     .get("tool_calls")
                     .filter(|v| !v.is_null())
                     .map(|calls| {
@@ -392,18 +455,53 @@ fn conversation(
                             .collect::<Result<Vec<_>>>()
                     })
                     .transpose()?;
+                if is_continued {
+                    let has_tool_calls = tool_calls.as_ref().is_some_and(|calls| !calls.is_empty());
+                    match continued {
+                        Some(Continuation::Reasoning) => {
+                            if !prompt.as_str().is_empty() || has_tool_calls {
+                                return Err(invalid(
+                                    "continue_final_message=reasoning_content requires a final assistant message without content or tool calls",
+                                ));
+                            }
+                            if reasoning_content.is_none() {
+                                reasoning_content = Some(String::new());
+                            }
+                        }
+                        Some(Continuation::Content) => {
+                            if has_tool_calls {
+                                return Err(invalid(
+                                    "continue_final_message requires a final assistant message without tool calls",
+                                ));
+                            }
+                            if !thinking_mode {
+                                reasoning_content = None;
+                            }
+                        }
+                        None => unreachable!(),
+                    }
+                    tool_calls = None;
+                }
+                if is_continued && continued == Some(Continuation::Reasoning) {
+                    assistant_hints.push((String::new(), Vec::new()));
+                } else {
+                    assistant_hints.push((
+                        prompt.as_str().to_owned(),
+                        prompt.checkpoint_hints().to_vec(),
+                    ));
+                }
                 InputMessage::Assistant {
                     content: prompt.as_str().to_owned(),
                     reasoning_content,
                     tool_calls,
-                    prefix: false,
+                    prefix: is_continued,
                 }
             }
             _ => return Err(invalid("unsupported DeepSeek message role")),
         });
     }
-    Ok((
-        Conversation {
+    Ok(PreparedConversation {
+        conversation: Conversation {
             messages: converted,
             thinking_mode,
             tools,
@@ -413,7 +511,9 @@ fn conversation(
         },
         assistant_hints,
         reasoning_effort_score,
-    ))
+        add_generation_prompt,
+        continued,
+    })
 }
 
 /// Named reasoning efforts a request may pass to either DeepSeek prompt encoder.
@@ -473,13 +573,81 @@ pub(super) fn render_with_prefix(
     previous: Option<&super::RenderedPrefix>,
     build_prefix: bool,
 ) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
-    let (conversation, assistant_hints, reasoning_effort_score) =
-        conversation(frontend, messages, options)?;
-    let rendered = official(
+    let prepared = conversation(frontend, messages, options)?;
+    let mut rendered = official(
         frontend.prompt_encoder,
-        &conversation,
-        reasoning_effort_score,
+        &prepared.conversation,
+        prepared.reasoning_effort_score,
     )?;
+    let assistant = SpecialToken::Assistant.default_str();
+    let thinking_start = SpecialToken::ThinkingStart.default_str();
+    let thinking_end = SpecialToken::ThinkingEnd.default_str();
+    if !prepared.add_generation_prompt && prepared.continued.is_none() {
+        let len = rendered.special_ranges.len();
+        if len >= 2 {
+            let assist_range = rendered.special_ranges[len - 2].clone();
+            let think_range = rendered.special_ranges[len - 1].clone();
+            if assist_range.end == think_range.start
+                && think_range.end == rendered.prompt.len()
+                && &rendered.prompt[assist_range.clone()] == assistant
+                && matches!(
+                    &rendered.prompt[think_range],
+                    token if token == thinking_start || token == thinking_end
+                )
+            {
+                rendered.prompt.truncate(assist_range.start);
+                rendered.special_ranges.truncate(len - 2);
+            } else {
+                return Err(invalid("unexpected DeepSeek generation prompt suffix"));
+            }
+        } else {
+            return Err(invalid("unexpected DeepSeek generation prompt suffix"));
+        }
+    } else if let Some(continued) = prepared.continued {
+        let last_assistant_end = rendered
+            .special_ranges
+            .iter()
+            .rev()
+            .find(|r| &rendered.prompt[(*r).clone()] == assistant)
+            .map(|r| r.end)
+            .ok_or_else(|| invalid("continued assistant message lacks an assistant marker"))?;
+        let mut saw_open = false;
+        let mut saw_close = false;
+        for range in rendered
+            .special_ranges
+            .iter()
+            .rev()
+            .take_while(|r| r.start >= last_assistant_end)
+        {
+            let token = &rendered.prompt[range.clone()];
+            if token == thinking_start {
+                saw_open = true;
+            } else if token == thinking_end {
+                saw_close = true;
+            }
+        }
+        match continued {
+            Continuation::Content => {
+                if !saw_close {
+                    let start = rendered.prompt.len();
+                    rendered.prompt.push_str(thinking_end);
+                    let end = rendered.prompt.len();
+                    rendered.special_ranges.push(start..end);
+                    if let Some(last_boundary) = rendered.message_boundaries.last_mut() {
+                        *last_boundary = end;
+                    }
+                }
+            }
+            Continuation::Reasoning => {
+                if !saw_open || saw_close {
+                    return Err(invalid(
+                        "continue_final_message=reasoning_content requires a preceding message",
+                    ));
+                }
+            }
+        }
+    }
+    let assistant_hints = prepared.assistant_hints;
     let image_sources = rendered
         .image_sources
         .into_iter()
@@ -490,8 +658,6 @@ pub(super) fn render_with_prefix(
         .collect::<Result<Vec<_>>>()?;
     let mut checkpoint_hints = rendered.checkpoint_hints.clone();
     if assistant_hints.iter().any(|(_, hints)| !hints.is_empty()) {
-        let assistant = SpecialToken::Assistant.default_str();
-        let thinking_end = SpecialToken::ThinkingEnd.default_str();
         let mut messages = assistant_hints.iter();
         for bounds in rendered.message_boundaries.windows(2) {
             let ranges = rendered
@@ -642,13 +808,14 @@ pub(super) fn render_with_prefix(
                         },
                     }
                 });
+                let ordinary = ordinary_ranges(rendered.prompt.len(), &rendered.special_ranges);
                 return Ok((
                     RenderedPrompt {
                         text: rendered.prompt,
                         token_ids,
                         image_sources,
                         image_checkpoint_hints: Vec::new(),
-                        ordinary: Vec::new(),
+                        ordinary,
                         message_boundaries,
                     },
                     next_prefix,
@@ -691,13 +858,14 @@ pub(super) fn render_with_prefix(
             },
         }
     });
+    let ordinary = ordinary_ranges(rendered.prompt.len(), &rendered.special_ranges);
     Ok((
         RenderedPrompt {
             text: rendered.prompt,
             token_ids,
             image_sources,
             image_checkpoint_hints: Vec::new(),
-            ordinary: Vec::new(),
+            ordinary,
             message_boundaries,
         },
         next_prefix,
