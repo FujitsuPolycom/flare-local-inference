@@ -42,6 +42,7 @@ import numpy as np
 from ignition.components.capacity import completion_token_capacity
 from ignition.preparation import runtime_core_pb2 as wire
 from ignition.preparation.contract import wire_fp32
+from ignition.preparation.execution import PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL
 
 from .policy import Accounting, Policy
 
@@ -351,7 +352,14 @@ class Acceptance:
         self.native_confidence = False
 
     def confidence(self, values):
-        self.depths[:len(values)] = [[float(p), 2.] for p in values]
+        cut = False
+        updated = []
+        for value in values:
+            p = float(value)
+            if p == PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL:
+                cut = True
+            updated.append([0.0 if cut else p, 2.])
+        self.depths[:len(updated)] = updated
         self.native_confidence = True
 
     def observe(self, offered, accepted, rejected):
@@ -794,7 +802,9 @@ class Scheduler:
                 raise CompletionError(f"{step.graph} token vector disagrees for request {request.ident}")
             tokens = [int(token) for token in record[16:16 + emitted]]
             if step.kind in ("speculative",):
-                if step.graph in layout.confidence_widths:
+                if (step.graph in layout.confidence_widths
+                        and status == RUNNING
+                        and int(record[3]) < request.max_new_tokens):
                     request.acceptance.confidence(confidence[row][:step.draft_tokens])
                 offered = min(int(record[9]), lane.tokens - 1)
                 accepted = min(int(record[10]), offered)
@@ -869,9 +879,10 @@ class Scheduler:
                     or record[2] > self.layout.context or record[3] > request.max_new_tokens
                     or (status == RUNNING and emitted == 0)):
                 raise CompletionError("packed completion exceeds its frozen output or context limits")
-            if not np.all(np.isfinite(confidence[row, :step.draft_tokens])
-                          & (confidence[row, :step.draft_tokens] >= 0)
-                          & (confidence[row, :step.draft_tokens] <= 1)):
+            row_conf = confidence[row, :step.draft_tokens]
+            in_unit = (row_conf >= 0) & (row_conf <= 1)
+            if not (np.all(in_unit[:offered])
+                    and np.all(in_unit[offered:] | (row_conf[offered:] == PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL))):
                 raise CompletionError("packed completion has invalid terminal confidence")
             physical += offered + 1
         if physical > step.packed_tokens:

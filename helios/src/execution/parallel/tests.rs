@@ -681,7 +681,17 @@ fn proposal_confidence_validates_each_rank_without_changing_root_values() {
     let authoritative = root.proposal_confidence.clone();
     agree(&root, &peer).unwrap();
     assert_eq!(root.proposal_confidence, authoritative);
-    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.000001, 1.000001] {
+    // Exact -1.0 marks an economic cut and is accepted when both ranks agree on its extent.
+    root.proposal_confidence.as_mut().unwrap()[1][2] = -1.0;
+    peer.proposal_confidence.as_mut().unwrap()[1][2] = -1.0;
+    agree(&root, &peer).unwrap();
+    // Disagreement on whether a slot carries the -1.0 economic-cut sentinel must fail.
+    peer.proposal_confidence.as_mut().unwrap()[1][2] = 0.0;
+    assert!(agree(&root, &peer).is_err());
+    root.proposal_confidence.as_mut().unwrap()[1][2] = 0.0;
+    peer.proposal_confidence.as_mut().unwrap()[1][2] = -1.0;
+    assert!(agree(&root, &peer).is_err());
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.000001, -0.5, -2.0, 1.000001] {
         root.proposal_confidence = authoritative.clone();
         peer.proposal_confidence = authoritative.clone();
         root.proposal_confidence.as_mut().unwrap()[1][2] = invalid;
