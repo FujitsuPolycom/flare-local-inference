@@ -4320,3 +4320,494 @@ fn mixed_prompt_conditioning_derives_audio_and_vision_bindings_from_contract() {
         ]
     );
 }
+
+#[test]
+fn mixed_prompt_conditioning_intersects_duplicate_shape_variants() {
+    let mut cfg = config();
+    let mut m = mixed_manifest(&mut cfg, 1);
+
+    // Clone Mixed(2, 1, 64) as a second variant sharing (batch=2, width=1, prefill=64)
+    // and strip vision bindings from only the clone.
+    let mut variant_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == "mixed-64")
+        .unwrap()
+        .clone();
+    variant_contract.graph = "mixed-64-text-only".into();
+    variant_contract.inputs.retain(|i| {
+        !matches!(
+            i.source,
+            ValueSource::ImageFeatureIndex
+                | ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    });
+    cfg.contract.graphs.push(variant_contract);
+
+    let mut variant_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.name == "mixed-64")
+        .unwrap()
+        .clone();
+    variant_graph.name = "mixed-64-text-only".into();
+    variant_graph.handle = m.graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+    variant_graph.draft_tokens = 1;
+    variant_graph.input_bindings.retain(|b| {
+        !matches!(
+            b.buffer_name.as_str(),
+            "vision_token_indices" | "vision_feature_slot"
+        )
+    });
+    m.graphs.push(variant_graph);
+
+    // Only Mixed(2, 1, 128) retains vision conditioning across every variant of its shape.
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![(
+            (2, 1, 128),
+            crate::scheduler::MixedPromptConditioning {
+                vision: true,
+                audio: false,
+            },
+        )]
+    );
+
+    // If both variants of Mixed(2, 1, 64) bind AudioFeatureSlot, audio remains advertised
+    // while vision stays excluded because one variant omits vision inputs.
+    for name in ["mixed-64", "mixed-64-text-only"] {
+        cfg.contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == name)
+            .unwrap()
+            .inputs
+            .push(testing::binding(
+                "audio_feature_slot",
+                ValueSource::AudioFeatureSlot,
+                InputIndexing::Scalar,
+                0,
+                -1,
+            ));
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![
+            (
+                (2, 1, 64),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: false,
+                    audio: true,
+                },
+            ),
+            (
+                (2, 1, 128),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: true,
+                    audio: false,
+                },
+            ),
+        ]
+    );
+}
+
+#[test]
+fn pack_inputs_fails_closed_when_mixed_or_prefill_graph_omits_declared_conditioning() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    use crate::scheduler::{MixedStep, ScheduledLane, ScheduledStep};
+
+    let mut cfg = config();
+    let image_contract: PreparedContract =
+        serde_json::from_str(include_str!("../../tests/support/contracts/qwen38.json")).unwrap();
+    cfg.contract.vision = image_contract.vision;
+    cfg.contract.frontend = image_contract.frontend;
+    let mut m = mixed_manifest(&mut cfg, 1);
+
+    // Add an audio_feature_slot buffer so Mixed(2, 1, 128) can bind it for the positive test.
+    let audio_offset = m.input_frame_bytes.next_multiple_of(8);
+    let audio_addr = m
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    m.buffers.push(BufferDescriptor {
+        name: "audio_feature_slot".into(),
+        address: audio_addr,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    m.input_frame_bytes = audio_offset + 8;
+
+    // Strip vision bindings from Mixed(2, 1, 64) (matching text-only Mixed graphs) and bind
+    // AudioFeatureSlot only on Mixed(2, 1, 128).
+    let is_vision_input = |s: ValueSource| {
+        matches!(
+            s,
+            ValueSource::ImageFeatureIndex
+                | ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    };
+    cfg.contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == "mixed-64")
+        .unwrap()
+        .inputs
+        .retain(|i| !is_vision_input(i.source));
+    m.graphs
+        .iter_mut()
+        .find(|g| g.name == "mixed-64")
+        .unwrap()
+        .input_bindings
+        .retain(|b| {
+            !matches!(
+                b.buffer_name.as_str(),
+                "vision_token_indices" | "vision_feature_slot"
+            )
+        });
+    cfg.contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == "mixed-128")
+        .unwrap()
+        .inputs
+        .push(testing::binding(
+            "audio_feature_slot",
+            ValueSource::AudioFeatureSlot,
+            InputIndexing::Scalar,
+            0,
+            -1,
+        ));
+    m.graphs
+        .iter_mut()
+        .find(|g| g.name == "mixed-128")
+        .unwrap()
+        .input_bindings
+        .push(InputBinding {
+            buffer_name: "audio_feature_slot".into(),
+            host_offset: audio_offset,
+            nbytes: 4,
+        });
+
+    let mut scheduler = RequestScheduler::new(
+        cfg.identity,
+        cfg.limits,
+        scheduler_capabilities(&cfg),
+    )
+    .unwrap();
+    scheduler.set_audio_input_slots(2);
+    scheduler.mixed_graphs(&[(2, 1, 64), (2, 1, 128)]).unwrap();
+    let patch_cap = cfg.contract.vision.patch_capacities[0];
+    let mut sched_graphs = m.graphs.clone();
+    let next_handle = sched_graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+    sched_graphs.push(crate::execution::GraphDescriptor {
+        name: "vision-test".into(),
+        kind: GraphKind::Vision,
+        sampling_mode: crate::execution::SamplingMode::General,
+        draft_tokens: 0,
+        confidence_width: 0,
+        handle: next_handle,
+        batch_capacity: 1,
+        token_capacity: patch_cap,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: vec![],
+        output_bindings: vec![],
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+    });
+    sched_graphs.push(crate::execution::GraphDescriptor {
+        name: "audio-encode-test".into(),
+        kind: GraphKind::AudioEncode,
+        sampling_mode: crate::execution::SamplingMode::General,
+        draft_tokens: 0,
+        confidence_width: 0,
+        handle: next_handle + 1,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: vec![],
+        output_bindings: vec![],
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+    });
+    scheduler.measured_graph_durations(&sched_graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let make_spec = |len: usize, token: u32| RequestSpec {
+        prompt: vec![token; len],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 8,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let make_adm = |handle, len: usize, token: u32, with_vision_index: bool| Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: vec![token; len],
+        data: PromptData {
+            positions: (0..len as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: (0..len)
+                .map(|i| if with_vision_index && i == 1 { 0 } else { -1 })
+                .collect(),
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+    };
+
+    // Advance all three requests through Init (and Vision / AudioEncode) into RequestPhase::Prefill.
+    let mut seq = 1u64;
+    let mut run_plan = |scheduler: &mut RequestScheduler, plan: &crate::scheduler::ScheduledPlan| {
+        let fence = Fence(seq);
+        scheduler.commit(plan, fence).unwrap();
+        let mut records = vec![CompletionRecord::default(); cfg.limits.request_capacity()];
+        for lane in &plan.lanes {
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: seq as i64,
+                status: 1,
+                token_id: -1,
+                ..Default::default()
+            };
+        }
+        scheduler.complete(fence, &records, Default::default()).unwrap();
+        seq += 1;
+    };
+
+    let vision_req = scheduler.admit(make_spec(32, 10)).unwrap();
+    scheduler.set_vision_images(vision_req, &[patch_cap]).unwrap();
+    admissions[vision_req.slot as usize] = Some(make_adm(vision_req, 32, 10, true));
+    let init = scheduler.phase_plan(GraphKind::Init, Some(vision_req));
+    run_plan(&mut scheduler, &init);
+    let vis_plan = scheduler.plan().unwrap();
+    assert_eq!(vis_plan.kind, GraphKind::Vision);
+    run_plan(&mut scheduler, &vis_plan);
+
+    let audio_req = scheduler.admit(make_spec(32, 11)).unwrap();
+    scheduler.assign_audio_input(audio_req).unwrap();
+    admissions[audio_req.slot as usize] = Some(make_adm(audio_req, 32, 11, false));
+    let init = scheduler.phase_plan(GraphKind::Init, Some(audio_req));
+    run_plan(&mut scheduler, &init);
+    let ae_plan = scheduler.phase_plan(GraphKind::AudioEncode, Some(audio_req));
+    run_plan(&mut scheduler, &ae_plan);
+
+    let text_req = scheduler.admit(make_spec(32, 12)).unwrap();
+    admissions[text_req.slot as usize] = Some(make_adm(text_req, 32, 12, false));
+    let init = scheduler.phase_plan(GraphKind::Init, Some(text_req));
+    run_plan(&mut scheduler, &init);
+
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+
+    // Mixed(2, 1, 64) omits vision bindings: packing an image-conditioned prompt row must fail closed.
+    let mixed_64_vision = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        mixed: Some(MixedStep {
+            prefill_capacity: 64,
+            prefill_row: Some(0),
+            speculative: false,
+        }),
+        requires_feedback: true,
+        lanes: vec![ScheduledLane {
+            request: vision_req,
+            start_position: 0,
+            tokens: 32,
+        }],
+    };
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &mixed_64_vision, &admissions)
+        .expect_err("text-only Mixed graph must reject image-conditioned prompt lane");
+    assert!(
+        err.to_string().contains("vision conditioning"),
+        "unexpected error: {err}"
+    );
+
+    // Mixed(2, 1, 64) omits AudioFeatureSlot: packing an audio-conditioned prompt row must fail closed.
+    let mixed_64_audio = ScheduledStep {
+        lanes: vec![ScheduledLane {
+            request: audio_req,
+            start_position: 0,
+            tokens: 32,
+        }],
+        ..mixed_64_vision.clone()
+    };
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &mixed_64_audio, &admissions)
+        .expect_err("Mixed graph without AudioFeatureSlot must reject audio-conditioned prompt lane");
+    assert!(
+        err.to_string().contains("audio conditioning"),
+        "unexpected error: {err}"
+    );
+
+    // Control: text-only prompt packs cleanly onto text-only Mixed(2, 1, 64).
+    let mixed_64_text = ScheduledStep {
+        lanes: vec![ScheduledLane {
+            request: text_req,
+            start_position: 0,
+            tokens: 32,
+        }],
+        ..mixed_64_vision.clone()
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &mixed_64_text, &admissions).unwrap();
+
+    // Positive controls: Mixed(2, 1, 128) declares both vision and audio bindings and packs both.
+    let mixed_128_vision = ScheduledStep {
+        mixed: Some(MixedStep {
+            prefill_capacity: 128,
+            prefill_row: Some(0),
+            speculative: false,
+        }),
+        ..mixed_64_vision.clone()
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &mixed_128_vision, &admissions).unwrap();
+    assert!(
+        inputs
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "vision_feature_slot")
+            && inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "vision_token_indices")
+    );
+
+    let mixed_128_audio = ScheduledStep {
+        mixed: Some(MixedStep {
+            prefill_capacity: 128,
+            prefill_row: Some(0),
+            speculative: false,
+        }),
+        ..mixed_64_audio.clone()
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &mixed_128_audio, &admissions).unwrap();
+    assert!(
+        inputs
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "audio_feature_slot")
+    );
+
+    // Partial vision bindings (ImageFeatureSlot without ImageFeatureIndex) must also fail closed.
+    let mut partial_cfg = cfg.clone();
+    let mut partial_m = m.clone();
+    partial_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == "mixed-128")
+        .unwrap()
+        .inputs
+        .retain(|i| i.source != ValueSource::ImageFeatureIndex);
+    partial_m
+        .graphs
+        .iter_mut()
+        .find(|g| g.name == "mixed-128")
+        .unwrap()
+        .input_bindings
+        .retain(|b| b.buffer_name != "vision_token_indices");
+    let mut partial_inputs = Inputs::new(&partial_cfg, &partial_m).unwrap();
+    let err = pack_inputs(
+        &mut partial_inputs,
+        &partial_cfg,
+        &scheduler,
+        &mixed_128_vision,
+        &admissions,
+    )
+    .expect_err("Mixed graph missing required ImageFeatureIndex must fail closed");
+    assert!(
+        err.to_string().contains("vision conditioning"),
+        "unexpected error: {err}"
+    );
+
+    // Single-batch Prefill omitting vision bindings must reject both image_slot and vision_token_indices.
+    let mut text_only_prefill_cfg = cfg.clone();
+    let mut text_only_prefill_m = m.clone();
+    for graph in &mut text_only_prefill_cfg.contract.graphs {
+        if graph.kind == GraphOperation::Prefill {
+            graph.inputs.retain(|i| !is_vision_input(i.source));
+        }
+    }
+    for graph in &mut text_only_prefill_m.graphs {
+        if graph.kind == GraphKind::Prefill {
+            graph.input_bindings.retain(|b| {
+                !matches!(
+                    b.buffer_name.as_str(),
+                    "vision_token_indices" | "vision_feature_slot"
+                )
+            });
+        }
+    }
+    let mut prefill_inputs = Inputs::new(&text_only_prefill_cfg, &text_only_prefill_m).unwrap();
+    let prefill_vision = ScheduledStep {
+        kind: GraphKind::Prefill,
+        batch_capacity: 1,
+        token_capacity: cfg.limits.prefill_chunk_size,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        mixed: None,
+        requires_feedback: true,
+        lanes: vec![ScheduledLane {
+            request: vision_req,
+            start_position: 0,
+            tokens: 32,
+        }],
+    };
+    let err = pack_inputs(
+        &mut prefill_inputs,
+        &text_only_prefill_cfg,
+        &scheduler,
+        &prefill_vision,
+        &admissions,
+    )
+    .expect_err("single-batch Prefill without vision bindings must reject image-conditioned lane");
+    assert!(
+        err.to_string().contains("vision conditioning"),
+        "unexpected error: {err}"
+    );
+
+    // Even without image_slot, a slice carrying non-negative vision_token_indices must fail closed.
+    admissions[text_req.slot as usize] = Some(make_adm(text_req, 32, 12, true));
+    let prefill_indices_only = ScheduledStep {
+        lanes: vec![ScheduledLane {
+            request: text_req,
+            start_position: 0,
+            tokens: 32,
+        }],
+        ..prefill_vision
+    };
+    let err = pack_inputs(
+        &mut prefill_inputs,
+        &text_only_prefill_cfg,
+        &scheduler,
+        &prefill_indices_only,
+        &admissions,
+    )
+    .expect_err("Prefill without vision bindings must reject non-negative vision_token_indices");
+    assert!(
+        err.to_string().contains("vision conditioning"),
+        "unexpected error: {err}"
+    );
+}
