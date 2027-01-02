@@ -22,7 +22,6 @@ const QWEN_FORBIDDEN_DELIMITERS: &[&str] = &[
     "</function>",
     "</tool_call>",
 ];
-const GLM_FORBIDDEN_DELIMITERS: &[&str] = &["</arg_value>", "</tool_call>"];
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ToolConstraint<'a> {
@@ -42,7 +41,8 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
         ToolParserKind::Dsml
         | ToolParserKind::QwenCoder
         | ToolParserKind::GlmArgumentTags
-        | ToolParserKind::XmlFunctionElements => matches!(syntax, "lark" | "regex"),
+        | ToolParserKind::XmlFunctionElements
+        | ToolParserKind::HyArgumentTags => matches!(syntax, "lark" | "regex"),
         ToolParserKind::TmlJson | ToolParserKind::DelimitedArgsJson => syntax == "regex",
         _ => false,
     }
@@ -58,7 +58,8 @@ pub(crate) fn compiles_forced_tool_choice(
         ToolParserKind::DelimitedArgsJson => true,
         ToolParserKind::QwenCoder
         | ToolParserKind::GlmArgumentTags
-        | ToolParserKind::XmlFunctionElements => !has_lark_answer,
+        | ToolParserKind::XmlFunctionElements
+        | ToolParserKind::HyArgumentTags => !has_lark_answer,
         ToolParserKind::TmlJson | ToolParserKind::Atem => matches!(
             start,
             Some(
@@ -98,7 +99,9 @@ pub(crate) fn compiles_no_tool_choice(
             }
         }),
         ToolParserKind::Dsml => dsml_token.is_some(),
-        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => true,
+        ToolParserKind::QwenCoder
+        | ToolParserKind::GlmArgumentTags
+        | ToolParserKind::HyArgumentTags => true,
         _ => false,
     }
 }
@@ -127,6 +130,49 @@ pub(crate) enum AnswerConstraint<'a> {
 pub(super) fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
+
+struct ArgumentTagDialect<'a> {
+    prefix: &'a str,
+    upper: &'a str,
+    label: &'a str,
+    key_open: &'a str,
+    key_close: &'a str,
+    val_open: &'a str,
+    val_close: &'a str,
+    call_close: &'a str,
+    forbidden_closes: &'a [&'a str],
+    always_emit_undeclared: bool,
+}
+
+const GLM_ARGUMENT_TAG_DIALECT: ArgumentTagDialect<'static> = ArgumentTagDialect {
+    prefix: "glm",
+    upper: "GLM",
+    label: "GLM",
+    key_open: "<arg_key>",
+    key_close: "</arg_key>",
+    val_open: "<arg_value>",
+    val_close: "</arg_value>",
+    call_close: "</tool_call>",
+    forbidden_closes: &["</arg_value>", "</tool_call>"],
+    always_emit_undeclared: true,
+};
+
+const HY_ARGUMENT_TAG_DIALECT: ArgumentTagDialect<'static> = ArgumentTagDialect {
+    prefix: "hy",
+    upper: "HY",
+    label: "Hy",
+    key_open: "<arg_key:opensource>",
+    key_close: "</arg_key:opensource>",
+    val_open: "<arg_value:opensource>",
+    val_close: "</arg_value:opensource>",
+    call_close: "</tool_call:opensource>",
+    forbidden_closes: &[
+        "</arg_value:opensource>",
+        "</tool_call:opensource>",
+        "</tool_calls:opensource>",
+    ],
+    always_emit_undeclared: false,
+};
 
 pub(crate) fn valid_wire_ident(name: &str) -> bool {
     !name.is_empty()
@@ -2974,6 +3020,9 @@ impl GrammarCompiler {
             ToolParserKind::GlmArgumentTags => {
                 self.compile_strict_glm(answer_constraint, envelope, plan, presentation)
             }
+            ToolParserKind::HyArgumentTags => {
+                self.compile_strict_hy_argument_tags(answer_constraint, envelope, plan, presentation)
+            }
             ToolParserKind::XmlFunctionElements => self.compile_strict_xml_function(
                 answer_constraint,
                 envelope,
@@ -3947,31 +3996,41 @@ impl GrammarCompiler {
         self.finish_composed(rules, subgrammars)
     }
 
-    fn compile_strict_glm(
+    fn compile_argument_tag_calls(
         &self,
-        answer_constraint: Option<AnswerConstraint<'_>>,
-        envelope: &OutputEnvelope,
+        dialect: &ArgumentTagDialect<'_>,
         plan: &ToolGrammarPlan,
         mut presentation: Option<&mut crate::output::tagged::OutputConfig>,
-    ) -> Result<RequestGrammar> {
-        let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
-        let mut subgrammars = Vec::new();
-        let has_structured_answer = self.prepare_answer_subgrammar(
-            answer_constraint,
-            true,
-            !plan.require_call,
-            &mut subgrammars,
-        )?;
-        if !has_structured_answer {
-            push_tagged_answer(&mut subgrammars, r"<tool_call>");
-        }
-
-        let tc_open_id = self.token_id("<tool_call>");
-        let tc_open_rule = self.marker("<tool_call>");
-        let tc_close_rule = self.marker("</tool_call>");
+        rules: &mut String,
+        subgrammars: &mut Vec<GrammarWithLexer>,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let prefix = dialect.prefix;
+        let upper = dialect.upper;
+        let key_open_rule = self.marker(dialect.key_open);
+        let key_close_rule = self.marker(dialect.key_close);
+        let val_open_rule = self.marker(dialect.val_open);
+        let val_close_id = self.token_id(dialect.val_close);
+        let val_close_rule = self.marker(dialect.val_close);
+        let val_close_param = match val_close_id {
+            Some(id) => ParameterClose::Token(id),
+            None => ParameterClose::Text(dialect.val_close),
+        };
+        let call_close_rule = self.marker(dialect.call_close);
         let mut call_alts = Vec::new();
+        let invalid_name = |name: &str| {
+            name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| c == '<' || c == '>' || c.is_whitespace())
+        };
 
         for (t_idx, tool) in plan.tools.iter().enumerate() {
+            if invalid_name(&tool.name) || tool.bare_alias.as_deref().is_some_and(invalid_name) {
+                return Err(grammar_err(format!(
+                    "tool {:?} name contains characters unsupported by {} argument-tag framing",
+                    tool.name, dialect.label
+                )));
+            }
             let nlit = serde_json::to_string(&tool.name).unwrap();
             match tool.constraint {
                 ToolConstraint::StrictSchema(schema) => {
@@ -3984,27 +4043,26 @@ impl GrammarCompiler {
                         wire_hints(presentation.as_deref_mut(), &tool.name, !props.is_empty())?;
                     let mut param_seq = Vec::with_capacity(props.len());
                     for (p_idx, (prop_name, prop_schema)) in props.iter().enumerate() {
-                        let open_lit = serde_json::to_string(&format!(
-                            "<arg_key>{prop_name}</arg_key><arg_value>"
-                        ))
-                        .unwrap();
-                        let pname = format!("glm_param_{t_idx}_{p_idx}");
+                        let prop_lit = serde_json::to_string(prop_name).unwrap();
+                        let open_head =
+                            format!("{key_open_rule} {prop_lit} {key_close_rule} {val_open_rule}");
+                        let pname = format!("{prefix}_param_{t_idx}_{p_idx}");
                         match split_top_property(schema, prop_schema) {
                             SplitBranches::Pure {
                                 string_branch: Some(sb),
                                 nonstring_branch: None,
                             } => {
                                 set_wire_hint(&mut hints, prop_name, prop_schema, true);
-                                let s_sub = format!("glm_s_{t_idx}_{p_idx}");
+                                let s_sub = format!("{prefix}_s_{t_idx}_{p_idx}");
                                 let g = build_raw_string_with_close_subgrammar(
                                     &tool.name,
                                     s_sub.clone(),
                                     &sb,
-                                    ParameterClose::Text("</arg_value>"),
-                                    GLM_FORBIDDEN_DELIMITERS,
+                                    val_close_param,
+                                    dialect.forbidden_closes,
                                 )?;
                                 subgrammars.push(g);
-                                rules.push_str(&format!("{pname}: {open_lit} @{s_sub}\n"));
+                                rules.push_str(&format!("{pname}: {open_head} @{s_sub}\n"));
                             }
                             SplitBranches::Pure {
                                 string_branch: None,
@@ -4012,42 +4070,42 @@ impl GrammarCompiler {
                             } => {
                                 set_wire_hint(&mut hints, prop_name, prop_schema, false);
                                 let j_ref = push_json_param_subgrammar(
-                                    &mut subgrammars,
-                                    format!("glm_j_{t_idx}_{p_idx}"),
+                                    subgrammars,
+                                    format!("{prefix}_j_{t_idx}_{p_idx}"),
                                     schema,
                                     &nb,
                                 );
                                 rules.push_str(&format!(
-                                    "{pname}: {open_lit} {j_ref} \"</arg_value>\"\n"
+                                    "{pname}: {open_head} {j_ref} {val_close_rule}\n"
                                 ));
                             }
                             _ => {
                                 return Err(grammar_err(format!(
-                                    "strict tool {:?} property {prop_name:?} mixes string and non-string types, which is ambiguous in GLM argument-tag syntax",
-                                    tool.name
+                                    "strict tool {:?} property {prop_name:?} mixes string and non-string types, which is ambiguous in {} argument-tag syntax",
+                                    tool.name, dialect.label
                                 )));
                             }
                         }
                         param_seq.push(pname);
                     }
-                    let cname = format!("glm_call_{t_idx}");
+                    let cname = format!("{prefix}_call_{t_idx}");
                     if param_seq.is_empty() {
-                        rules.push_str(&format!("{cname}: ws {nlit} ws {tc_close_rule}\n"));
+                        rules.push_str(&format!("{cname}: ws {nlit} ws {call_close_rule}\n"));
                     } else {
                         rules.push_str(&format!(
-                            "{cname}: ws {nlit} ws {} ws {tc_close_rule}\n",
+                            "{cname}: ws {nlit} ws {} ws {call_close_rule}\n",
                             param_seq.join(" ws ")
                         ));
                     }
                     call_alts.push(cname);
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
-                    let open_lit =
-                        serde_json::to_string("<arg_key>input</arg_key><arg_value>").unwrap();
-                    let pname = format!("glm_param_{t_idx}_0");
-                    let c_sub = format!("glm_c_{t_idx}");
-                    let close = ParameterClose::Text("</arg_value>");
-                    let forbidden = GLM_FORBIDDEN_DELIMITERS;
+                    let open_head =
+                        format!("{key_open_rule} \"input\" {key_close_rule} {val_open_rule}");
+                    let pname = format!("{prefix}_param_{t_idx}_0");
+                    let c_sub = format!("{prefix}_c_{t_idx}");
+                    let close = val_close_param;
+                    let forbidden = dialect.forbidden_closes;
                     let g = if syntax == "lark" {
                         build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
@@ -4064,31 +4122,46 @@ impl GrammarCompiler {
                         )?
                     };
                     subgrammars.push(g);
-                    rules.push_str(&format!("{pname}: {open_lit} @{c_sub}\n"));
-                    let cname = format!("glm_call_{t_idx}");
+                    rules.push_str(&format!("{pname}: {open_head} @{c_sub}\n"));
+                    let cname = format!("{prefix}_call_{t_idx}");
                     rules.push_str(&format!(
-                        "{cname}: ws {nlit} ws {pname} ws {tc_close_rule}\n"
+                        "{cname}: ws {nlit} ws {pname} ws {call_close_rule}\n"
                     ));
                     call_alts.push(cname);
                 }
                 ToolConstraint::Free => {
-                    call_alts.push(format!("(ws {nlit} @glm_free_tail)"));
+                    call_alts.push(format!("(ws {nlit} @{prefix}_free_tail)"));
                 }
             }
         }
 
         if plan.tools.iter().any(|t| t.constraint.is_free()) || plan.allow_undeclared {
+            let key_close_rx = dialect.key_close.replace('/', r"\/");
+            let forbidden_union = dialect
+                .forbidden_closes
+                .iter()
+                .map(|s| serde_json::to_string(s).unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let free_val_rule = match val_close_id {
+                Some(id) => format!("{prefix}_free_val: {upper}_FREE_BODY <[{id}]>\n"),
+                None => format!(
+                    "{prefix}_free_val[suffix={}]: {upper}_FREE_BODY\n",
+                    serde_json::to_string(dialect.val_close).unwrap()
+                ),
+            };
             let mut fg = GrammarWithLexer::from_lark(format!(
                 "ws: /[ \\t\\r\\n]*/\n\
-                 GLM_FREE_KEY: (/[^<]+/ & ~(/.*<\\/arg_key>.*/))\n\
-                 GLM_FREE_BODY: (/(?s:.*)/ & ~(/(?s:.*)/ (\"</arg_value>\" | \"</tool_call>\") /(?s:.*)/))\n\
-                 glm_free_val[suffix=\"</arg_value>\"]: GLM_FREE_BODY\n\
-                 glm_free_arg: \"<arg_key>\" GLM_FREE_KEY \"</arg_key>\" ws \"<arg_value>\" glm_free_val\n\
-                 start: (ws glm_free_arg)* ws {tc_close_rule}\n"
+                 {upper}_FREE_KEY: (/[^<]+/ & ~(/.*{key_close_rx}.*/))\n\
+                 {upper}_FREE_BODY: (/(?s:.*)/ & ~(/(?s:.*)/ ({forbidden_union}) /(?s:.*)/))\n\
+                 {free_val_rule}\
+                 {prefix}_free_arg: {key_open_rule} {upper}_FREE_KEY {key_close_rule} ws {val_open_rule} {prefix}_free_val\n\
+                 start: (ws {prefix}_free_arg)* ws {call_close_rule}\n"
             ));
-            fg.name = Some("glm_free_tail".into());
+            fg.name = Some(format!("{prefix}_free_tail"));
             subgrammars.push(fg);
         }
+
         let mut all_declared = Vec::new();
         for tool in &plan.tools {
             let lit = serde_json::to_string(&tool.name).unwrap();
@@ -4104,17 +4177,50 @@ impl GrammarCompiler {
                 }
             }
         }
-        if all_declared.is_empty() {
-            rules.push_str("GLM_UNDECLARED_NAME: /[^<>\\s]+/\n");
-        } else {
-            rules.push_str(&format!(
-                "GLM_UNDECLARED_NAME: (/[^<>\\s]+/ & ~({}))\n",
-                all_declared.join(" | ")
-            ));
+        if dialect.always_emit_undeclared || plan.allow_undeclared {
+            if all_declared.is_empty() {
+                rules.push_str(&format!("{upper}_UNDECLARED_NAME: /[^<>\\s]+/\n"));
+            } else {
+                rules.push_str(&format!(
+                    "{upper}_UNDECLARED_NAME: (/[^<>\\s]+/ & ~({}))\n",
+                    all_declared.join(" | ")
+                ));
+            }
         }
         if plan.allow_undeclared {
-            call_alts.push("(ws GLM_UNDECLARED_NAME @glm_free_tail)".into());
+            call_alts.push(format!("(ws {upper}_UNDECLARED_NAME @{prefix}_free_tail)"));
         }
+        Ok((call_alts, all_declared))
+    }
+
+    fn compile_strict_glm(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        presentation: Option<&mut crate::output::tagged::OutputConfig>,
+    ) -> Result<RequestGrammar> {
+        let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
+        if !has_structured_answer {
+            push_tagged_answer(&mut subgrammars, r"<tool_call>");
+        }
+
+        let tc_open_id = self.token_id("<tool_call>");
+        let tc_open_rule = self.marker("<tool_call>");
+        let (call_alts, all_declared) = self.compile_argument_tag_calls(
+            &GLM_ARGUMENT_TAG_DIALECT,
+            plan,
+            presentation,
+            &mut rules,
+            &mut subgrammars,
+        )?;
 
         rules.push_str(&format!(
             "tool_after_open: {}\n\
@@ -4190,6 +4296,141 @@ impl GrammarCompiler {
             rg.name = Some("glm_reasoning".into());
             subgrammars.push(rg);
             rules.push_str(&format!("start: @glm_reasoning ws {body_branches} ws\n"));
+        } else {
+            rules.push_str(&format!("start: ws {body_branches} ws\n"));
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_strict_hy_argument_tags(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        presentation: Option<&mut crate::output::tagged::OutputConfig>,
+    ) -> Result<RequestGrammar> {
+        let mut rules = String::from("HY_WS1: /\\s+/\nws: HY_WS1?\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call && !envelope.tool_body_start,
+            &mut subgrammars,
+        )?;
+        if !envelope.tool_body_start && !has_structured_answer {
+            push_tagged_answer(
+                &mut subgrammars,
+                r"(?:<tool_calls:opensource>|<tool_call:opensource>)",
+            );
+        }
+
+        let outer_open_id = self.token_id("<tool_calls:opensource>");
+        let inner_open_id = self.token_id("<tool_call:opensource>");
+        let outer_open_rule = self.marker("<tool_calls:opensource>");
+        let outer_close_rule = self.marker("</tool_calls:opensource>");
+        let inner_open_rule = self.marker("<tool_call:opensource>");
+        let (call_alts, _) = self.compile_argument_tag_calls(
+            &HY_ARGUMENT_TAG_DIALECT,
+            plan,
+            presentation,
+            &mut rules,
+            &mut subgrammars,
+        )?;
+        if call_alts.is_empty() {
+            return Err(grammar_err(
+                "strict Hy argument-tag tool grammar requires at least one tool",
+            ));
+        }
+
+        rules.push_str(&format!(
+            "hy_call_after_open: {}\n\
+             hy_single_call: {inner_open_rule} hy_call_after_open\n",
+            call_alts.join(" | ")
+        ));
+        let tail_blocks = if plan.single_call {
+            rules.push_str(&format!(
+                "hy_calls_after_open: ws hy_single_call ws {outer_close_rule}\n\
+                 tool_block: {outer_open_rule} hy_calls_after_open | hy_single_call\n\
+                 tools: tool_block\n"
+            ));
+            ""
+        } else {
+            rules.push_str(&format!(
+                "hy_calls_after_open: ws hy_single_call (ws hy_single_call)* ws {outer_close_rule}\n\
+                 tool_block: {outer_open_rule} hy_calls_after_open | hy_single_call\n\
+                 tools: tool_block (ws tool_block)*\n"
+            ));
+            " (ws tool_block)*"
+        };
+
+        if envelope.tool_body_start {
+            rules.push_str(&format!("start: hy_calls_after_open{tail_blocks} ws\n"));
+            return self.finish_composed(rules, subgrammars);
+        }
+
+        let body_branches = if has_structured_answer {
+            if plan.require_call {
+                "tools".to_owned()
+            } else {
+                "(@answer | tools)".to_owned()
+            }
+        } else {
+            let pre_outer_end = match outer_open_id {
+                Some(id) => format!("start: PRE <[{id}]>\n"),
+                None => "start[suffix=\"<tool_calls:opensource>\"]: PRE\n".to_owned(),
+            };
+            let mut pre_outer = GrammarWithLexer::from_lark(format!(
+                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_calls:opensource>\" | \"<tool_call:opensource>\") /(?s:.*)/))\n\
+                 {pre_outer_end}"
+            ));
+            pre_outer.name = Some("hy_pre_outer".into());
+            subgrammars.push(pre_outer);
+            let pre_inner_end = match inner_open_id {
+                Some(id) => format!("start: PRE <[{id}]>\n"),
+                None => "start[suffix=\"<tool_call:opensource>\"]: PRE\n".to_owned(),
+            };
+            let mut pre_inner = GrammarWithLexer::from_lark(format!(
+                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_calls:opensource>\" | \"<tool_call:opensource>\") /(?s:.*)/))\n\
+                 {pre_inner_end}"
+            ));
+            pre_inner.name = Some("hy_pre_inner".into());
+            subgrammars.push(pre_inner);
+            rules.push_str(&format!(
+                "hy_call_from_prose: (@hy_pre_outer hy_calls_after_open | @hy_pre_inner hy_call_after_open){tail_blocks} (ws @plain_answer)?\n"
+            ));
+            if plan.require_call {
+                "hy_call_from_prose".to_owned()
+            } else {
+                "(@plain_answer | hy_call_from_prose)".to_owned()
+            }
+        };
+
+        if let Some(end) = envelope.reasoning_end.as_deref() {
+            if envelope.tool_ends_reasoning {
+                let mut rd = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_done\n",
+                    self.hy_reasoning_region("reasoning_done", end, end)
+                ));
+                rd.name = Some("hy_rdone".into());
+                subgrammars.push(rd);
+                let mut rt = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_tool\n",
+                    self.hy_reasoning_region("reasoning_tool", end, "<tool_calls:opensource>")
+                ));
+                rt.name = Some("hy_rtool".into());
+                subgrammars.push(rt);
+                rules.push_str(&format!(
+                    "start: (@hy_rdone ws {body_branches} | @hy_rtool hy_calls_after_open{tail_blocks}) ws\n"
+                ));
+            } else {
+                let mut rg = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning\n",
+                    self.region("reasoning", end)
+                ));
+                rg.name = Some("hy_reasoning".into());
+                subgrammars.push(rg);
+                rules.push_str(&format!("start: @hy_reasoning ws {body_branches} ws\n"));
+            }
         } else {
             rules.push_str(&format!("start: ws {body_branches} ws\n"));
         }
@@ -4751,6 +4992,7 @@ impl GrammarCompiler {
             ToolParserKind::Dsml => self.compile_no_tools_dsml(envelope, dsml_token.as_ref()),
             ToolParserKind::QwenCoder => self.compile_no_tools_qwen(envelope),
             ToolParserKind::GlmArgumentTags => self.compile_no_tools_glm(envelope),
+            ToolParserKind::HyArgumentTags => self.compile_no_tools_hy_argument_tags(envelope),
             other => Err(grammar_err(format!(
                 "no-tool wire grammar is not supported for {other:?} tool syntax"
             ))),
@@ -5048,6 +5290,70 @@ impl GrammarCompiler {
             rules.push_str("start: @glm_reasoning ws glm_after ws\n");
         } else {
             rules.push_str("start: ws glm_after ws\n");
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn hy_reasoning_region(&self, name: &str, end: &str, close: &str) -> String {
+        let mut forbidden = Vec::new();
+        if self.token_id(end).is_none() {
+            forbidden.push(serde_json::to_string(end).unwrap());
+        }
+        // `ThinkReasoning` matches `tool_open` (`<tool_calls:opensource>`) on
+        // decoded text without token-ID gating, so ordinary-byte
+        // `<tool_calls:opensource>` inside reasoning must stay forbidden even when
+        // `<tool_calls:opensource>` is a special token.
+        forbidden.push(serde_json::to_string("<tool_calls:opensource>").unwrap());
+        let text = format!(
+            "(/(?s:.*)/ & ~(/(?s:.*)/ ({}) /(?s:.*)/))",
+            forbidden.join(" | ")
+        );
+        let excluded: Vec<u32> = [end, "<tool_calls:opensource>"]
+            .into_iter()
+            .filter_map(|e| self.token_id(e))
+            .collect();
+        let specials: Vec<String> = self
+            .special_tokens
+            .iter()
+            .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        let terminal = format!("{}_TEXT", name.to_uppercase());
+        let ending = if let Some(id) = self.token_id(close) {
+            format!("{name}_end: {terminal} <[{id}]>\n")
+        } else {
+            format!(
+                "{name}_end[suffix={}]: {terminal}\n",
+                serde_json::to_string(close).unwrap()
+            )
+        };
+        let prefix = if specials.is_empty() {
+            String::new()
+        } else {
+            format!("({terminal} <[{}]>)* ", specials.join(","))
+        };
+        format!("{terminal}: {text}\n{ending}{name}: {prefix}{name}_end\n")
+    }
+
+    fn compile_no_tools_hy_argument_tags(&self, envelope: &OutputEnvelope) -> Result<RequestGrammar> {
+        let mut rules = String::from("HY_WS1: /\\s+/\nws: HY_WS1?\n");
+        let mut subgrammars = Vec::new();
+        push_tagged_answer(
+            &mut subgrammars,
+            r"(?:<tool_calls:opensource>|<tool_call:opensource>)",
+        );
+        if let Some(end) = envelope.reasoning_end.as_deref() {
+            let body = if envelope.tool_ends_reasoning {
+                self.hy_reasoning_region("reasoning", end, end)
+            } else {
+                self.region("reasoning", end)
+            };
+            let mut rg = GrammarWithLexer::from_lark(format!("{body}start: reasoning\n"));
+            rg.name = Some("hy_reasoning".into());
+            subgrammars.push(rg);
+            rules.push_str("start: @hy_reasoning ws @plain_answer ws\n");
+        } else {
+            rules.push_str("start: ws @plain_answer ws\n");
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -12602,7 +12908,172 @@ SOURCE: /[\s\S]+/
             assert!(!plain_env.tool_ends_reasoning);
         }
 
-        // 5. Predicate rejects ToolBody, TmlJson (handled by TmlFrameGuard), and missing envelope.
+        // 5. HyArgumentTags via OutputPipeline::grammar_envelope (including tool_ends_reasoning
+        // with empty content.tools, ordinary-byte and special-token delimiters, and Content start).
+        {
+            let special_tags = [
+                "<think:opensource>",
+                "</think:opensource>",
+                "<tool_calls:opensource>",
+                "</tool_calls:opensource>",
+                "<tool_call:opensource>",
+                "</tool_call:opensource>",
+                "<arg_key:opensource>",
+                "</arg_key:opensource>",
+                "<arg_value:opensource>",
+                "</arg_value:opensource>",
+            ];
+            let hy_no_tool_envelope =
+                |start: OutputStart, terminal_markers: Vec<String>| -> OutputEnvelope {
+                    let mut syntax = crate::model::testing::metadata().frontend;
+                    syntax.tools = Some(ToolParser {
+                        kind: ToolParserKind::HyArgumentTags,
+                        wrapping_newlines: 0,
+                        tag_separator: String::new(),
+                        open: String::new(),
+                        close: String::new(),
+                        args_marker: String::new(),
+                        call_id_marker: String::new(),
+                    });
+                    syntax.reasoning = Some(ReasoningParser {
+                        kind: ReasoningParserKind::ThinkTags,
+                        open: "<think:opensource>".into(),
+                        close: "</think:opensource>".into(),
+                        wrapping_newlines: 0,
+                        terminal_markers,
+                    });
+                    OutputPipeline::grammar_envelope(&OutputConfig {
+                        syntax,
+                        control_tokens: Vec::new(),
+                        content: TaggedConfig {
+                            structured: false,
+                            start,
+                            tools: Vec::new(),
+                        },
+                        structured_allows_tools: false,
+                    })
+                    .unwrap()
+                };
+
+            let env = hy_no_tool_envelope(
+                OutputStart::Reasoning,
+                vec!["<tool_calls:opensource>".into()],
+            );
+            assert!(env.tool.is_none());
+            assert!(env.tool_ends_reasoning);
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::HyArgumentTags,
+                Some(&env),
+                None,
+            ));
+
+            let plain_env = hy_no_tool_envelope(OutputStart::Reasoning, Vec::new());
+            assert!(!plain_env.tool_ends_reasoning);
+
+            let content_env = hy_no_tool_envelope(OutputStart::Content, Vec::new());
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::HyArgumentTags,
+                Some(&content_env),
+                None,
+            ));
+
+            for use_special_tags in [false, true] {
+                let tok = if use_special_tags {
+                    byte_tokenizer_with_special(&special_tags)
+                } else {
+                    byte_tokenizer()
+                };
+                let compiler = GrammarCompiler::new(&tok, 320, &[256, 257], &[]).unwrap();
+                let encode = |wire: &str| -> Vec<u32> {
+                    if !use_special_tags {
+                        return wire.bytes().map(u32::from).collect();
+                    }
+                    let mut ids = Vec::new();
+                    let mut rest = wire;
+                    while !rest.is_empty() {
+                        let mut matched = false;
+                        for marker in special_tags {
+                            if let Some(after) = rest.strip_prefix(marker) {
+                                ids.push(tok.token_to_id(marker).unwrap());
+                                rest = after;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            ids.push(u32::from(rest.as_bytes()[0]));
+                            rest = &rest[1..];
+                        }
+                    }
+                    ids
+                };
+                let accepts_ids = |g: &RequestGrammar, ids: &[u32]| {
+                    let mut g = g.clone();
+                    ids.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+                };
+                let g = compiler
+                    .compile_no_tools(
+                        Some(&env),
+                        Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                        None,
+                    )
+                    .unwrap();
+                assert!(accepts_ids(&g, &encode("plan</think:opensource>Final answer.")));
+                assert!(accepts_ids(&g, &encode("plan</think:opensource>")));
+                assert!(!accepts_ids(
+                    &g,
+                    &encode(
+                        "plan</think:opensource><tool_calls:opensource><tool_call:opensource>read<arg_key:opensource>p</arg_key:opensource><arg_value:opensource>a</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+                    ),
+                ));
+                assert!(!accepts_ids(
+                    &g,
+                    &encode("plan</think:opensource><tool_call:opensource>read</tool_call:opensource>"),
+                ));
+                assert!(!accepts_ids(
+                    &g,
+                    &encode("plan<tool_calls:opensource><tool_call:opensource>read</tool_call:opensource></tool_calls:opensource>"),
+                ));
+                assert!(!accepts_ids(
+                    &g,
+                    &encode("plan<tool_calls:opensource><tool_call:opensource>read</tool_call:opensource></tool_calls:opensource></think:opensource>Final answer."),
+                ));
+                if use_special_tags {
+                    // Ordinary-byte `<tool_calls:opensource>` inside open reasoning must also be
+                    // blocked when `<tool_calls:opensource>` is a special token.
+                    let mut byte_smuggle: Vec<u32> =
+                        "plan<tool_calls:opensource><tool_call:opensource>read</tool_call:opensource></tool_calls:opensource>"
+                            .bytes()
+                            .map(u32::from)
+                            .collect();
+                    byte_smuggle.extend(encode("</think:opensource>Final answer."));
+                    assert!(!accepts_ids(&g, &byte_smuggle));
+                    let mut literal_close: Vec<u32> =
+                        "Quote </think:opensource> in thought.".bytes().map(u32::from).collect();
+                    literal_close.extend(encode("</think:opensource>Final answer."));
+                    assert!(accepts_ids(&g, &literal_close));
+                }
+
+                let cg = compiler
+                    .compile_no_tools(
+                        Some(&content_env),
+                        Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                        None,
+                    )
+                    .unwrap();
+                assert!(accepts_ids(&cg, &encode("Final answer with <b>tags</b>.")));
+                assert!(!accepts_ids(
+                    &cg,
+                    &encode("<tool_calls:opensource><tool_call:opensource>read</tool_call:opensource></tool_calls:opensource>"),
+                ));
+                assert!(!accepts_ids(
+                    &cg,
+                    &encode("<tool_call:opensource>read</tool_call:opensource>"),
+                ));
+            }
+        }
+
+        // 6. Predicate rejects ToolBody, TmlJson (handled by TmlFrameGuard), and missing envelope.
         let tool_body_env = OutputEnvelope {
             recipient: None,
             delimited_args: None,
@@ -12620,6 +13091,11 @@ SOURCE: /[\s\S]+/
             None,
         ));
         assert!(!compiles_no_tool_choice(
+            ToolParserKind::HyArgumentTags,
+            Some(&tool_body_env),
+            None,
+        ));
+        assert!(!compiles_no_tool_choice(
             ToolParserKind::TmlJson,
             Some(&OutputEnvelope {
                 tool_body_start: false,
@@ -12632,5 +13108,702 @@ SOURCE: /[\s\S]+/
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn strict_hy_argument_tags_enforces_schema_variants_and_roundtrips_with_parser() {
+        use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser};
+        use crate::output::tagged::{OutputConfig as TaggedConfig, OutputStart};
+        use crate::output::{Event, Input, OutputConfig, OutputPipeline, Termination};
+
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["city", "count"],
+            "properties": {
+                "city": {"type": "string", "minLength": 2},
+                "count": {"type": "integer", "minimum": 1, "maximum": 10}
+            }
+        });
+        let strict_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "strict": true,
+                "parameters": schema.clone()
+            }
+        });
+        let free_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "notes",
+                "parameters": {"type": "object", "properties": {"body": {"type": "string"}}}
+            }
+        });
+        let custom_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "record_id",
+                "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}
+            }
+        });
+        let special_tags = [
+            "<think:opensource>",
+            "</think:opensource>",
+            "<tool_calls:opensource>",
+            "</tool_calls:opensource>",
+            "<tool_call:opensource>",
+            "</tool_call:opensource>",
+            "<arg_key:opensource>",
+            "</arg_key:opensource>",
+            "<arg_value:opensource>",
+            "</arg_value:opensource>",
+        ];
+
+        for use_special_tags in [false, true] {
+            let tok = if use_special_tags {
+                byte_tokenizer_with_special(&special_tags)
+            } else {
+                byte_tokenizer()
+            };
+            let control_tokens: Vec<(u32, String)> = if use_special_tags {
+                [("<think:opensource>", "<think:opensource>"), ("</think:opensource>", "</think:opensource>")]
+                    .into_iter()
+                    .map(|(m, s)| (tok.token_to_id(m).unwrap(), s.to_owned()))
+                    .collect()
+            } else {
+                vec![]
+            };
+            let compiler = GrammarCompiler::new(&tok, 320, &[256, 257], &control_tokens).unwrap();
+
+            let encode = |wire: &str| -> Vec<u32> {
+                if !use_special_tags {
+                    return wire.bytes().map(u32::from).collect();
+                }
+                let mut ids = Vec::new();
+                let mut rest = wire;
+                while !rest.is_empty() {
+                    let mut matched = false;
+                    for marker in special_tags {
+                        if let Some(after) = rest.strip_prefix(marker) {
+                            ids.push(tok.token_to_id(marker).unwrap());
+                            rest = after;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        ids.push(u32::from(rest.as_bytes()[0]));
+                        rest = &rest[1..];
+                    }
+                }
+                ids
+            };
+
+            let make_cfg = |start: OutputStart,
+                            structured: bool,
+                            terminal_markers: Vec<String>,
+                            tools: Vec<Value>| {
+                let mut syntax = crate::model::testing::metadata().frontend;
+                syntax.tools = Some(ToolParser {
+                    kind: ToolParserKind::HyArgumentTags,
+                    wrapping_newlines: 0,
+                    tag_separator: String::new(),
+                    open: String::new(),
+                    close: String::new(),
+                    args_marker: String::new(),
+                    call_id_marker: String::new(),
+                });
+                syntax.reasoning = Some(ReasoningParser {
+                    kind: ReasoningParserKind::ThinkTags,
+                    open: "<think:opensource>".into(),
+                    close: "</think:opensource>".into(),
+                    wrapping_newlines: 0,
+                    terminal_markers,
+                });
+                OutputConfig {
+                    syntax,
+                    control_tokens: control_tokens.clone(),
+                    content: TaggedConfig {
+                        structured,
+                        start,
+                        tools,
+                    },
+                    structured_allows_tools: false,
+                }
+            };
+
+            let check_tokens = |cfg: &OutputConfig,
+                                answer: Option<AnswerConstraint<'_>>,
+                                plan: &ToolGrammarPlan,
+                                mut tokens: Vec<u32>,
+                                label: &str,
+                                accepted: bool| {
+                let env = OutputPipeline::grammar_envelope(cfg).unwrap();
+                let mut presented = cfg.clone();
+                let mut grammar = compiler
+                    .compile_presented_strict_tools(
+                        answer,
+                        Some(&env),
+                        plan,
+                        Some(&mut presented.content),
+                    )
+                    .unwrap();
+                tokens.push(256);
+                let rejection = tokens
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(at, token)| grammar.advance(token).err().map(|e| (at, token, e)));
+                if accepted {
+                    assert!(
+                        rejection.is_none(),
+                        "special={use_special_tags} rejected valid {label:?}: {rejection:?}"
+                    );
+                    assert!(grammar.is_stopped());
+                } else {
+                    assert!(
+                        rejection.is_some(),
+                        "special={use_special_tags} accepted invalid {label:?}"
+                    );
+                }
+            };
+            let check = |cfg: &OutputConfig,
+                         answer: Option<AnswerConstraint<'_>>,
+                         plan: &ToolGrammarPlan,
+                         wire: &str,
+                         accepted: bool| {
+                check_tokens(cfg, answer, plan, encode(wire), wire, accepted);
+            };
+            let decode_events = |cfg: OutputConfig, wire: &str| {
+                let mut parser = OutputPipeline::new(cfg);
+                let mut events = if use_special_tags {
+                    let mut out = Vec::new();
+                    for id in encode(wire) {
+                        out.extend(parser.push(Input::Token(id)).unwrap());
+                        if let Some((_, text)) = control_tokens.iter().find(|(cid, _)| *cid == id) {
+                            out.extend(parser.push(Input::Text(text)).unwrap());
+                        } else if let Some(marker) =
+                            special_tags.iter().find(|m| tok.token_to_id(m) == Some(id))
+                        {
+                            out.extend(parser.push(Input::Text(marker)).unwrap());
+                        } else {
+                            let bytes = [id as u8];
+                            out.extend(
+                                parser
+                                    .push(Input::Text(std::str::from_utf8(&bytes).unwrap()))
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                    out
+                } else {
+                    parser.push(Input::Text(wire)).unwrap()
+                };
+                events.extend(parser.finish(Termination::Eos).unwrap());
+                events
+            };
+            let decode_calls = |cfg: OutputConfig, wire: &str| {
+                decode_events(cfg, wire)
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        Event::ToolArguments { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let paris = "<tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource>";
+            let tokyo = "<tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>5</arg_value:opensource></tool_call:opensource>";
+
+            let make_plan = |require_call: bool, single_call: bool| ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "weather".into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::StrictSchema(&schema),
+                }],
+                syntax: Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call,
+                single_call,
+            };
+
+            let cfg_reason = make_cfg(
+                OutputStart::Reasoning,
+                false,
+                vec![],
+                vec![strict_tool.clone()],
+            );
+            let plan_req = make_plan(true, false);
+            let multi = format!(
+                "plan</think:opensource><tool_calls:opensource>{paris}{tokyo}</tool_calls:opensource>"
+            );
+            check(&cfg_reason, None, &plan_req, &multi, true);
+            assert_eq!(
+                decode_calls(cfg_reason.clone(), &multi),
+                vec![r#"{"city":"Paris","count":3}"#, r#"{"city":"Tokyo","count":5}"#]
+            );
+            let bare = format!("plan</think:opensource>Checking weather. {paris}");
+            check(&cfg_reason, None, &plan_req, &bare, true);
+            assert_eq!(
+                decode_calls(cfg_reason.clone(), &bare),
+                vec![r#"{"city":"Paris","count":3}"#]
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_req,
+                "plan</think:opensource><tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>99</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                false,
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_req,
+                "plan</think:opensource><tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>P</arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                false,
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_req,
+                "plan</think:opensource><tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                false,
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_req,
+                "plan</think:opensource>plain prose only",
+                false,
+            );
+            // Without `terminal_markers`, implicit reasoning-to-tool transition without `</think:opensource>` is rejected.
+            let implicit_call = format!("plan<tool_calls:opensource>{paris}</tool_calls:opensource>");
+            check(&cfg_reason, None, &plan_req, &implicit_call, false);
+
+            // With `terminal_markers = ["<tool_calls:opensource>"]` (`tool_ends_reasoning = true`):
+            // implicit reasoning-to-tool transition succeeds, explicit close succeeds, and invalid
+            // `<tool_calls:opensource>` smuggled inside reasoning (special token OR ordinary bytes)
+            // is rejected.
+            let cfg_term = make_cfg(
+                OutputStart::Reasoning,
+                false,
+                vec!["<tool_calls:opensource>".into()],
+                vec![strict_tool.clone()],
+            );
+            assert!(OutputPipeline::grammar_envelope(&cfg_term).unwrap().tool_ends_reasoning);
+            check(&cfg_term, None, &plan_req, &implicit_call, true);
+            let implicit_events = decode_events(cfg_term.clone(), &implicit_call);
+            let implicit_reasoning: String = implicit_events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Reasoning(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let implicit_args: Vec<&str> = implicit_events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ToolArguments { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(implicit_reasoning, "plan");
+            assert_eq!(implicit_args, vec![r#"{"city":"Paris","count":3}"#]);
+            check(&cfg_term, None, &plan_req, &multi, true);
+            let bypass_wire = format!(
+                "plan<tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>99</arg_value:opensource></tool_call:opensource></tool_calls:opensource></think:opensource><tool_calls:opensource>{paris}</tool_calls:opensource>"
+            );
+            check(&cfg_term, None, &plan_req, &bypass_wire, false);
+            if use_special_tags {
+                // Even when `<tool_calls:opensource>` is a special token, ordinary-byte spelling
+                // inside reasoning must be rejected because `ThinkReasoning` matches decoded text.
+                let mut byte_smuggle: Vec<u32> =
+                    "plan<tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>count</arg_key:opensource><arg_value:opensource>99</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+                        .bytes()
+                        .map(u32::from)
+                        .collect();
+                byte_smuggle.extend(encode(&format!(
+                    "</think:opensource><tool_calls:opensource>{paris}</tool_calls:opensource>"
+                )));
+                check_tokens(
+                    &cfg_term,
+                    None,
+                    &plan_req,
+                    byte_smuggle,
+                    "ordinary-byte tool_calls inside reasoning",
+                    false,
+                );
+                // Token-gated `</think:opensource>` still allows literal ordinary-byte `</think:opensource>` inside thought.
+                let mut literal_think_close: Vec<u32> =
+                    "Quote </think:opensource> in thought.".bytes().map(u32::from).collect();
+                literal_think_close.extend(encode(&format!(
+                    "</think:opensource><tool_calls:opensource>{paris}</tool_calls:opensource>"
+                )));
+                check_tokens(
+                    &cfg_term,
+                    None,
+                    &plan_req,
+                    literal_think_close,
+                    "literal </think:opensource> inside token-gated reasoning",
+                    true,
+                );
+            }
+
+            let plan_opt_single = make_plan(false, true);
+            check(
+                &cfg_reason,
+                None,
+                &plan_opt_single,
+                "plan</think:opensource>Plain prose.",
+                true,
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_opt_single,
+                "plan</think:opensource>Use `<tool_calls:opensource>` as an example.",
+                false,
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_opt_single,
+                "plan</think:opensource>Use `<tool_call:opensource>foo` as an example.",
+                false,
+            );
+            check(
+                &cfg_reason,
+                None,
+                &plan_opt_single,
+                &format!(
+                    "plan</think:opensource>Sure. <tool_calls:opensource>{paris}</tool_calls:opensource>"
+                ),
+                true,
+            );
+            check(&cfg_reason, None, &plan_opt_single, &multi, false);
+            check(
+                &cfg_reason,
+                None,
+                &plan_opt_single,
+                &format!("plan</think:opensource><tool_calls:opensource>{paris}</tool_calls:opensource><tool_calls:opensource>{tokyo}</tool_calls:opensource>"),
+                false,
+            );
+
+            let cfg_content = make_cfg(
+                OutputStart::Content,
+                false,
+                vec![],
+                vec![strict_tool.clone()],
+            );
+            check(
+                &cfg_content,
+                None,
+                &plan_req,
+                &format!("<tool_calls:opensource>{paris}</tool_calls:opensource>"),
+                true,
+            );
+            let cfg_tool_body = make_cfg(
+                OutputStart::ToolBody,
+                false,
+                vec![],
+                vec![strict_tool.clone()],
+            );
+            check(
+                &cfg_tool_body,
+                None,
+                &plan_req,
+                &format!("{paris}</tool_calls:opensource>"),
+                true,
+            );
+            check(
+                &cfg_tool_body,
+                None,
+                &plan_req,
+                &format!("<tool_calls:opensource>{paris}</tool_calls:opensource>"),
+                false,
+            );
+
+            let cfg_mixed = make_cfg(
+                OutputStart::Content,
+                false,
+                vec![],
+                vec![strict_tool.clone(), free_tool.clone(), custom_tool.clone()],
+            );
+            let plan_mixed = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "weather".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::StrictSchema(&schema),
+                    },
+                    StrictToolSpec {
+                        name: "notes".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::Free,
+                    },
+                    StrictToolSpec {
+                        name: "record_id".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::CustomGrammar {
+                            syntax: "regex",
+                            source: "^ID-[0-9]+$",
+                        },
+                    },
+                ],
+                syntax: Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: true,
+                require_call: true,
+                single_call: false,
+            };
+            let mixed_wire = "<tool_calls:opensource><tool_call:opensource>notes<arg_key:opensource>body</arg_key:opensource><arg_value:opensource>hello</arg_value:opensource></tool_call:opensource><tool_call:opensource>record_id<arg_key:opensource>input</arg_key:opensource><arg_value:opensource>ID-42</arg_value:opensource></tool_call:opensource><tool_call:opensource>extra_fn<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>42</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+            check(&cfg_mixed, None, &plan_mixed, mixed_wire, true);
+            assert_eq!(
+                decode_calls(cfg_mixed.clone(), mixed_wire),
+                vec![r#"{"body":"hello"}"#, r#"{"input":"ID-42"}"#, r#"{"k":"42"}"#]
+            );
+            check(
+                &cfg_mixed,
+                None,
+                &plan_mixed,
+                "<tool_calls:opensource><tool_call:opensource>record_id<arg_key:opensource>input</arg_key:opensource><arg_value:opensource>ID-abc</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                false,
+            );
+            check(
+                &cfg_mixed,
+                None,
+                &plan_mixed,
+                "<tool_calls:opensource><tool_call:opensource>notes<arg_key:opensource>body</arg_key:opensource><arg_value:opensource>unclosed</tool_call:opensource></tool_calls:opensource>",
+                false,
+            );
+
+            let answer_schema = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok"],
+                "properties": {"ok": {"type": "boolean"}}
+            });
+            let cfg_struct = make_cfg(
+                OutputStart::Content,
+                true,
+                vec![],
+                vec![strict_tool.clone()],
+            );
+            let plan_struct = make_plan(false, false);
+            check(
+                &cfg_struct,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &plan_struct,
+                r#"{"ok":true}"#,
+                true,
+            );
+            check(
+                &cfg_struct,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &plan_struct,
+                &format!("<tool_calls:opensource>{paris}</tool_calls:opensource>"),
+                true,
+            );
+            check(
+                &cfg_struct,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &plan_struct,
+                "not json or tool",
+                false,
+            );
+
+            // `OutputStart::ToolBody` still validates `answer_constraint` without emitting an
+            // unused `@answer` subgrammar.
+            check(
+                &cfg_tool_body,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &plan_req,
+                &format!("{paris}</tool_calls:opensource>"),
+                true,
+            );
+            let env_tool_body = OutputPipeline::grammar_envelope(&cfg_tool_body).unwrap();
+            let invalid_answer_schema = json!({"$ref": "#/$defs/missing"});
+            for bad_answer in [
+                AnswerConstraint::Lark("start: \"ok\""),
+                AnswerConstraint::Json(&invalid_answer_schema),
+            ] {
+                let Err(err) = compiler.compile_presented_strict_tools(
+                    Some(bad_answer),
+                    Some(&env_tool_body),
+                    &plan_req,
+                    None,
+                ) else {
+                    panic!("expected grammar admission error for invalid answer constraint under OutputStart::ToolBody");
+                };
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "unexpected error for invalid answer constraint under OutputStart::ToolBody: {err:?}"
+                );
+            }
+
+            // Empty tool plan without undeclared calls is rejected explicitly.
+            let empty_plan = ToolGrammarPlan {
+                tools: vec![],
+                syntax: Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: true,
+                single_call: false,
+            };
+            let env = OutputPipeline::grammar_envelope(&cfg_content).unwrap();
+            assert!(
+                compiler
+                    .compile_presented_strict_tools(None, Some(&env), &empty_plan, None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn argument_tag_free_tool_names_fail_closed() {
+        use crate::model::contract::ToolParser;
+        use crate::output::tagged::{OutputConfig as TaggedConfig, OutputStart};
+        use crate::output::{OutputConfig, OutputPipeline};
+
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["city"],
+            "properties": {
+                "city": {"type": "string", "minLength": 1}
+            }
+        });
+        let tok = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tok, 320, &[256, 257], &[]).unwrap();
+        let make_env = |kind: ToolParserKind| {
+            let mut syntax = crate::model::testing::metadata().frontend;
+            syntax.tools = Some(ToolParser {
+                kind,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            syntax.reasoning = None;
+            let cfg = OutputConfig {
+                syntax,
+                control_tokens: vec![],
+                content: TaggedConfig {
+                    structured: false,
+                    start: OutputStart::Content,
+                    tools: vec![],
+                },
+                structured_allows_tools: false,
+            };
+            OutputPipeline::grammar_envelope(&cfg).unwrap()
+        };
+        let hy_env = make_env(ToolParserKind::HyArgumentTags);
+
+        // `ToolConstraint::Free` tool names and `bare_alias` values containing empty text, `<`,
+        // `>`, or Unicode whitespace fail closed with `AdmissionError::Grammar` rather than
+        // compiling markup that `starts_argument_call` classifies as prose.
+        for bad_free_name in [
+            "",
+            "bad name",
+            "bad<lt",
+            "bad>gt",
+            "bad\nnewline",
+            "bad\u{00a0}nbsp",
+        ] {
+            let forced_bad = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: bad_free_name.into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::Free,
+                }],
+                syntax: Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+            };
+            let mixed_bad = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "weather".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::StrictSchema(&schema),
+                    },
+                    StrictToolSpec {
+                        name: bad_free_name.into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::Free,
+                    },
+                ],
+                syntax: Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: false,
+                single_call: false,
+            };
+            for bad_plan in [forced_bad, mixed_bad] {
+                let Err(err) =
+                    compiler.compile_presented_strict_tools(None, Some(&hy_env), &bad_plan, None)
+                else {
+                    panic!("expected grammar admission error for {bad_free_name:?}");
+                };
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "unexpected error for bad free tool name {bad_free_name:?}: {err:?}"
+                );
+            }
+        }
+
+        for bad_alias in ["", "bad alias", "bad<lt", "bad>gt", "bad\nnewline"] {
+            let bad_alias_plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "notes".into(),
+                    bare_alias: Some(bad_alias.into()),
+                    constraint: ToolConstraint::Free,
+                }],
+                syntax: Some((ToolParserKind::HyArgumentTags, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+            };
+            let Err(err) =
+                compiler.compile_presented_strict_tools(None, Some(&hy_env), &bad_alias_plan, None)
+            else {
+                panic!("expected grammar admission error for bare_alias {bad_alias:?}");
+            };
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                "unexpected error for bad bare_alias {bad_alias:?}: {err:?}"
+            );
+        }
+
+        // GLM argument-tag framing shares `compile_argument_tag_calls` and fails closed on the
+        // same unparseable free tool names.
+        let glm_env = make_env(ToolParserKind::GlmArgumentTags);
+        let glm_bad_free = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "bad name".into(),
+                bare_alias: None,
+                constraint: ToolConstraint::Free,
+            }],
+            syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let Err(err) =
+            compiler.compile_presented_strict_tools(None, Some(&glm_env), &glm_bad_free, None)
+        else {
+            panic!("expected grammar admission error for GLM bad free tool name");
+        };
+        assert!(
+            matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+            "unexpected error for GLM bad free tool name: {err:?}"
+        );
     }
 }

@@ -461,6 +461,8 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
             expected_tool_open = "<|tool_call>"
         elif tools_kind == p.XML_FUNCTION_ELEMENTS:
             expected_tool_open = "<function"
+        elif tools_kind == p.HY_ARGUMENT_TAGS:
+            expected_tool_open = "<tool_calls:opensource>"
         else:
             expected_tool_open = None
         tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
