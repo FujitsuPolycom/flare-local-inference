@@ -344,6 +344,11 @@ fn sorted_ranges_contain(ranges: &[std::ops::Range<usize>], position: usize) -> 
     ranges.get(idx).is_some_and(|range| range.contains(&position))
 }
 
+fn sorted_ranges_contain(ranges: &[std::ops::Range<usize>], position: usize) -> bool {
+    let idx = ranges.partition_point(|range| range.end <= position);
+    ranges.get(idx).is_some_and(|range| range.contains(&position))
+}
+
 impl PromptData {
     pub fn is_image_position(&self, position: usize) -> bool {
         self.vision_token_indices.get(position).is_some_and(|index| *index >= 0)
